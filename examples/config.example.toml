@@ -19,6 +19,7 @@ api_key_env = "PRIVACY_GATEWAY_API_KEY"
 [budgets]
 daily_chunk_char_budget = 25000
 query_char_budget = 28000
+query_multi_chat_char_cap = 4500
 query_default_effort = "medium"
 archive_retention_days = 30
 

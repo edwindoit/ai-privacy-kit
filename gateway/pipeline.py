@@ -6,8 +6,21 @@ import hashlib
 import json
 from typing import Any, Callable
 
-from gateway.models import GatewayConfig, Message
+from gateway.models import ChatRule, GatewayConfig, Message
 from gateway.redactor import assert_no_leaks, redact_canonical
+
+
+def listed_work_rule(msg: Message, config: GatewayConfig) -> ChatRule | None:
+    """Return the matching work-chat rule only when BOTH chat_id and network match."""
+    rule = config.work_chats.get(msg.chat_id)
+    if rule is not None and rule.network == msg.network:
+        return rule
+    return None
+
+
+def is_listed_work_chat(msg: Message, config: GatewayConfig) -> bool:
+    """Return True only when a message belongs to a work_chats rule on the same network."""
+    return listed_work_rule(msg, config) is not None
 
 
 def opaque_chat_id(network: str, chat_id: str) -> str:
@@ -36,7 +49,7 @@ def normalize_project_id(raw: Any, config: GatewayConfig) -> str:
 
 def infer_project_id(msg: Message, config: GatewayConfig) -> str:
     """Deterministic project inference shared by offline `--mock` extractors."""
-    rule = config.work_chats.get(msg.chat_id)
+    rule = listed_work_rule(msg, config)
     if rule and rule.project and rule.project in allowed_project_ids(config):
         return rule.project
     hay = f"{msg.chat} {msg.subject} {msg.text} {msg.sender}".lower()

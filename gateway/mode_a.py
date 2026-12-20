@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
+import json
 import os
 from pathlib import Path
 import re
@@ -13,9 +14,17 @@ from zoneinfo import ZoneInfo
 from gateway.config import build_project_cheat_sheet
 from gateway.llm_client import CompletionResult, LocalOpenAIClient
 from gateway.models import GatewayConfig, Message, PolicyStats, ValidationError
-from gateway.pipeline import finalize_output, infer_project_id, normalize_project_id, opaque_chat_id
+from gateway.pipeline import (
+    finalize_output,
+    infer_project_id,
+    is_listed_work_chat,
+    listed_work_rule,
+    normalize_project_id,
+    opaque_chat_id,
+)
 from gateway.policy import compute_private_markers, filter_messages
 from gateway.prompts import DAILY_CHUNK_SCHEMAS, DAILY_SECTIONS, build_daily_chunk_prompt
+from gateway.redactor import assert_no_leaks
 from gateway.sources.base import MessageSource
 
 DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -72,7 +81,7 @@ def _format_message_block(msg: Message, config: GatewayConfig, tz: ZoneInfo) -> 
             f"- [{local_ts}] MAIL ({msg.workspace or 'default'}) [{direction}] "
             f"from={msg.sender} <{msg.from_addr}> | subject={msg.subject!r} | id={msg.id}: {_clip(msg.text)}"
         )
-    rule = config.work_chats.get(msg.chat_id)
+    rule = listed_work_rule(msg, config)
     tag = f"[LISTED WORK CHAT project={rule.project or 'unspecified'}]" if rule else "[UNLISTED]"
     chat_ref = opaque_chat_id(msg.network, msg.chat_id)
     return f"- [{local_ts}] {msg.network} {tag} chat={msg.chat} chat_id={chat_ref} | {who}: {_clip(msg.text)}"
@@ -138,7 +147,7 @@ def _build_chunks(kept: list[Message], config: GatewayConfig, tz: ZoneInfo) -> l
 
 
 def _looks_personal_mock(msg: Message, config: GatewayConfig) -> bool:
-    if msg.network in config.work_networks or msg.chat_id in config.work_chats:
+    if msg.network in config.work_networks or is_listed_work_chat(msg, config):
         return False
     hay = f"{msg.subject} {msg.text} {msg.sender} {msg.from_addr}".lower()
     if any(k in hay for k in PERSONAL_KEYWORDS):
@@ -174,19 +183,19 @@ def _mock_extract_chunk(chunk: DailyChunk, config: GatewayConfig, tz: ZoneInfo) 
                 "open_for_owner": open_for,
             })
     elif chunk.section == "direct_and_group_chats":
-        by_chat: dict[str, list[Message]] = {}
+        by_chat: dict[tuple[str, str, str], list[Message]] = {}
         for m in chunk.messages:
             if _looks_personal_mock(m, config):
                 continue
-            by_chat.setdefault(m.chat_id, []).append(m)
-        for chat_id, rows in by_chat.items():
+            by_chat.setdefault((m.network, m.workspace, m.chat_id), []).append(m)
+        for (_net, _ws, chat_id), rows in by_chat.items():
             last = rows[-1]
             proj = next((infer_project_id(r, config) for r in rows if infer_project_id(r, config)), "")
             items.append({
                 "network": last.network,
                 "chat_id": opaque_chat_id(last.network, chat_id),
                 "chat": last.chat,
-                "unlisted": chat_id not in config.work_chats,
+                "unlisted": not is_listed_work_chat(last, config),
                 "project": proj,
                 "time": last.ts.astimezone(tz).strftime("%H:%M"),
                 "own": any(r.mine for r in rows),
@@ -274,7 +283,7 @@ def validate_daily_chunk(
                 continue
             network = src.network if src else _req_str(it, "network", ctx).strip().lower()
             chat_name = src.chat if src else _req_str(it, "chat", ctx)
-            unlisted = (src.chat_id not in config.work_chats) if src else _req_bool(it, "unlisted", ctx)
+            unlisted = (not is_listed_work_chat(src, config)) if src else _req_bool(it, "unlisted", ctx)
             safe_chat_id = opaque_chat_id(src.network, src.chat_id) if src else opaque_chat_id(network, chat_ref)
             out.append({
                 "network": network,
@@ -437,6 +446,8 @@ def run_daily(
                 effort=effort,
             )
             raw_chunk_out = res.parsed
+        # Check complete raw chunk JSON BEFORE validate_daily_chunk normalizes/drops unexpected keys.
+        assert_no_leaks(json.dumps(raw_chunk_out, ensure_ascii=False), "", private_ids, private_markers)
         merged[chunk.section].extend(
             validate_daily_chunk(
                 chunk.section,

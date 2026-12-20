@@ -143,6 +143,7 @@ class GatewayConfig:
     projects: tuple[ProjectInfo, ...]
     daily_chunk_char_budget: int = 25_000
     query_char_budget: int = 28_000
+    query_multi_chat_char_cap: int = 4_500
     query_default_effort: str = "medium"
     archive_retention_days: int = 30
     extra_private_markers: tuple[str, ...] = field(default_factory=tuple)

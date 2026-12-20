@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from gateway.models import GatewayConfig, Message, PolicyStats
+from gateway.pipeline import is_listed_work_chat
 from gateway.redactor import has_word
 
 SLACK_SYSTEM_TEXT_RE = re.compile(r"^\S.* has (joined|left) the channel$")
@@ -156,7 +157,7 @@ def compute_private_markers(config: GatewayConfig, kept_messages: list[Message])
     trusted_work_corpus = "\n".join(
         f"{m.chat} {m.sender} {m.subject} {m.text}"
         for m in kept_messages
-        if m.network in config.work_networks or m.chat_id in config.work_chats
+        if m.network in config.work_networks or is_listed_work_chat(m, config)
     )
 
     inferred: list[str] = []

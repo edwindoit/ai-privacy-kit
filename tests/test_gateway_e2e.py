@@ -14,8 +14,8 @@ import unittest
 from gateway.cli import main as cli_main
 from gateway.config import load_config
 from gateway.mode_a import run_daily
-from gateway.mode_b import run_query, select_query_messages, validate_and_ground_query
-from gateway.models import GatewayConfig, Message
+from gateway.mode_b import SelectedMessage, extract_query_terms, render_query_markdown, run_query, select_query_messages, validate_and_ground_query
+from gateway.models import GatewayConfig, GatewayConfigError, Message, PrivacyLeakError
 from gateway.pipeline import opaque_chat_id, opaque_msg_id
 from gateway.policy import filter_messages
 from gateway.sources.jsonl_source import JsonlMessageSource
@@ -138,8 +138,10 @@ class GatewayEndToEndTests(unittest.TestCase):
         self.assertGreaterEqual(len(selected), 2)
         payload_lines = payload.splitlines()
         self.assertEqual(len(payload_lines), len(selected))
-        for (_chat_ref, msg_ref, _msg), line in zip(selected, payload_lines):
-            self.assertIn(f"msg_id={msg_ref}", line)
+        for item, line in zip(selected, payload_lines):
+            self.assertIn(f"ref={item.ref}", line)
+            self.assertNotIn("msg_id=", line)
+            self.assertNotIn("chat_id=", line)
 
     def test_mode_b_grounding_reconstructs_source_metadata_and_constrains_project(self) -> None:
         cfg = load_config(EXAMPLE_CONFIG)
@@ -148,12 +150,13 @@ class GatewayEndToEndTests(unittest.TestCase):
         sl001 = msgs["sl-001"]
         chat_ref = opaque_chat_id(sl001.network, sl001.chat_id)
         msg_ref = opaque_msg_id(sl001)
+        sel = SelectedMessage(ref="r1", chat_ref=chat_ref, msg_ref=msg_ref, message=sl001)
         raw = {
             "answered": True,
             "summary": "Summary",
             "findings": [
                 {
-                    "msg_id": msg_ref,
+                    "ref": "r1",
                     "chat_id": "SPOOFED",
                     "network": "spoofed",
                     "workspace": "secret-leak@gmail.com",
@@ -161,12 +164,14 @@ class GatewayEndToEndTests(unittest.TestCase):
                     "project": "sk-proj-fakeSecretInProjectField",
                     "excerpt": "real excerpt",
                 },
-                {"msg_id": "hallucinated-999", "chat_id": "C99", "excerpt": "fake"},
+                {"ref": "r1", "project": "Atlas", "excerpt": "duplicate ref"},
+                {"ref": "r999", "project": "Atlas", "excerpt": "hallucinated ref"},
+                {"msg_id": msg_ref, "chat_id": chat_ref, "project": "Atlas", "excerpt": "missing ref bypass"},
             ],
             "uncertain_or_missing": "",
         }
-        canonical, dropped = validate_and_ground_query(raw, {msg_ref: (chat_ref, sl001)}, cfg)
-        self.assertEqual(dropped, 1)
+        canonical, dropped = validate_and_ground_query(raw, {"r1": sel}, cfg)
+        self.assertEqual(dropped, 2)
         self.assertEqual(len(canonical["findings"]), 1)
         f0 = canonical["findings"][0]
         # Trusted source fields override model-supplied spoofing; opaque IDs emitted
@@ -214,20 +219,20 @@ class GatewayEndToEndTests(unittest.TestCase):
         # Even when both messages share raw id="dup-1" and are both selected, opaque refs stay distinct.
         selected, _payload = select_query_messages([work_msg, personal_msg], question="results deadline", config=cfg)
         self.assertEqual(len(selected), 2)
-        refs = [msg_ref for _chat_ref, msg_ref, _m in selected]
-        self.assertEqual(len(set(refs)), 2)
+        msg_refs = [item.msg_ref for item in selected]
+        self.assertEqual(len(set(msg_refs)), 2)
 
         # Grounding a finding by the work ref resolves strictly to Maya Lin (never overwritten by dup-1 personal mail).
-        msg_by_ref = {msg_ref: (chat_ref, m) for chat_ref, msg_ref, m in selected}
-        work_ref = next(msg_ref for _chat_ref, msg_ref, m in selected if m.network == "slack")
+        by_ref = {item.ref: item for item in selected}
+        work_item = next(item for item in selected if item.message.network == "slack")
         canonical, dropped = validate_and_ground_query(
             {
                 "answered": True,
                 "summary": "Deadline Friday.",
-                "findings": [{"msg_id": work_ref, "project": "Atlas", "excerpt": "Deadline confirmed."}],
+                "findings": [{"ref": work_item.ref, "project": "Atlas", "excerpt": "Deadline confirmed."}],
                 "uncertain_or_missing": "",
             },
-            msg_by_ref,
+            by_ref,
             cfg,
         )
         self.assertEqual(dropped, 0)
@@ -239,6 +244,247 @@ class GatewayEndToEndTests(unittest.TestCase):
         self.assertIn("Maya Lin", out)
         self.assertNotIn("Dr. Secret Clinic", out)
         self.assertNotIn("Medical Lab Results", out)
+
+    def test_mode_b_terms_and_unlisted_chat_isolation(self) -> None:
+        from datetime import datetime, timezone
+
+        cfg = load_config(EXAMPLE_CONFIG)
+
+        # 1. Prompt-instruction filler words stripped; version tags (`v2`) and hyphenated subterms retained.
+        verbose_q = (
+            "What is the latest status on the Atlas-v2 OAuth migration? "
+            "Include exact dates, channels/mail threads, senders, key points, decisions, blockers, and next steps."
+        )
+        self.assertEqual(extract_query_terms(verbose_q), ["atlas-v2", "atlas", "v2", "oauth", "migration"])
+
+        # 2. Unlisted chat guard blocks version-only hits (`v2`), stopword-only queries, substring grep, and `person="v2"`.
+        unlisted_car = Message(
+            id="u-v2", ts=datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc),
+            network="whatsapp", workspace="", chat_id="wa:unlisted-hobby", chat="Hobby Group",
+            sender="Friend v2", text="New v2 version engine kit arrived",
+        )
+        self.assertEqual(select_query_messages([unlisted_car], question="Atlas-v2", config=cfg)[0], [])
+        self.assertEqual(select_query_messages([unlisted_car], question="blockers", config=cfg)[0], [])
+        self.assertEqual(select_query_messages([unlisted_car], question="", grep="ion", config=cfg)[0], [])
+        self.assertEqual(select_query_messages([unlisted_car], question="", person="v2", config=cfg)[0], [])
+
+        # 3. Workspace isolation: identical `chat_id` across two workspaces must NOT cross-admit unrelated messages.
+        ws_a = Message(
+            id="ws-a", ts=datetime(2026, 10, 15, 9, 0, tzinfo=timezone.utc),
+            network="slack", workspace="Northstar", chat_id="C_SHARED", chat="#eng",
+            sender="Maya Lin", text="Atlas migration milestone reached.",
+        )
+        ws_b = Message(
+            id="ws-b", ts=datetime(2026, 10, 15, 9, 5, tzinfo=timezone.utc),
+            network="slack", workspace="OtherWorkspace", chat_id="C_SHARED", chat="#eng",
+            sender="Other User", text="Completely unrelated lunch menu.",
+        )
+        sel_ws, _ = select_query_messages([ws_a, ws_b], question="Atlas migration", config=cfg)
+        self.assertEqual([item.message.id for item in sel_ws], ["ws-a"])
+
+        # 4. Work-chat rule must match BOTH chat_id AND network across policy, pipeline, Mode A, and Mode B:
+        #    an unlisted Telegram chat reusing a listed WhatsApp work chat_id must NOT suppress private markers
+        #    or be classified as a Beacon work finding!
+        from gateway.policy import compute_private_markers
+
+        spoof_net = Message(
+            id="tg-spoof", ts=datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
+            network="telegram", workspace="", chat_id="wa:work-beacon-ops", chat="Unlisted TG",
+            sender="Friend", text="Mercer Family weekend plans",
+        )
+        self.assertEqual(select_query_messages([spoof_net], question="blockers", config=cfg)[0], [])
+        markers = compute_private_markers(cfg, [spoof_net])
+        self.assertIn("Mercer Family", markers)
+
+        class _SpoofSource:
+            def fetch_messages(self, **_kw):
+                return [spoof_net]
+
+        res_b = run_query(config=cfg, source=_SpoofSource(), question="weekend plans", mock=True)
+        self.assertFalse(res_b.canonical["answered"])
+        self.assertEqual(res_b.canonical["findings"], [])
+        self.assertNotIn("Mercer Family", res_b.markdown)
+
+        res_a = run_daily(config=cfg, source=_SpoofSource(), day_str="2026-10-15", mock=True, save_archive=False)
+        self.assertEqual(res_a.canonical["direct_and_group_chats"], [])
+        self.assertNotIn("Mercer Family", res_a.markdown)
+
+    def test_mode_b_budget_per_chat_cap_and_redaction_before_clipping(self) -> None:
+        from datetime import datetime, timezone
+
+        cfg = load_config(EXAMPLE_CONFIG)
+        verbose_q = (
+            "What is the latest status on the Atlas-v2 OAuth migration? "
+            "Include exact dates, channels/mail threads, senders, key points, decisions, blockers, and next steps."
+        )
+
+        # 1. Multi-chat cap (`4_500`) prevents two verbose chats + meta-word noise channels from evicting a third chat.
+        msgs: list[Message] = []
+        for i in range(6):
+            msgs.append(Message(
+                id=f"c1-{i}", ts=datetime(2026, 10, 15, 9, i, tzinfo=timezone.utc),
+                network="slack", workspace="Northstar", chat_id="C01BIG", chat="#eng-atlas",
+                sender="Maya Lin", text=f"Atlas-v2 OAuth migration detail {i}: " + ("a" * 1100),
+            ))
+            msgs.append(Message(
+                id=f"c2-{i}", ts=datetime(2026, 10, 15, 10, i, tzinfo=timezone.utc),
+                network="slack", workspace="Northstar", chat_id="C02BIG", chat="#standup",
+                sender="Devon Brooks", text=f"Atlas-v2 OAuth migration note {i}: " + ("b" * 1100),
+            ))
+        msgs.append(Message(
+            id="noise-1", ts=datetime(2026, 10, 15, 11, 0, tzinfo=timezone.utc),
+            network="slack", workspace="Northstar", chat_id="C03NOISE", chat="#general",
+            sender="Colleague", text="Include exact dates, channels, senders, key points, blockers and next steps.",
+        ))
+        msgs.append(Message(
+            id="dm-target", ts=datetime(2026, 10, 15, 18, 30, tzinfo=timezone.utc),
+            network="slack", workspace="Northstar", chat_id="D09TARGET", chat="Priya Nair",
+            sender="Alex Mercer", mine=True,
+            text="Nudge on Atlas v2 OAuth rollout checklist before Monday.",
+        ))
+        selected, payload = select_query_messages(msgs, question=verbose_q, config=cfg)
+        self.assertLessEqual(len(payload), cfg.query_char_budget)
+        selected_ids = {item.message.id for item in selected}
+        self.assertIn("dm-target", selected_ids)
+        self.assertNotIn("noise-1", selected_ids)
+
+        # 2. Exact per-chat cap holds even when chronological reordering shifts a chat past `r10`.
+        cap_cfg = GatewayConfig(**{**cfg.__dict__, "query_multi_chat_char_cap": 1_500})
+        reorder_msgs: list[Message] = []
+        for i in range(12):
+            reorder_msgs.append(Message(
+                id=f"early-{i}", ts=datetime(2026, 10, 15, 8, i, tzinfo=timezone.utc),
+                network="slack", workspace="Northstar", chat_id="C_EARLY", chat="#early",
+                sender="Devon Brooks", text=f"Atlas early note {i} " + ("e" * 120),
+            ))
+        for i in range(6):
+            reorder_msgs.append(Message(
+                id=f"late-{i}", ts=datetime(2026, 10, 15, 18, i, tzinfo=timezone.utc),
+                network="slack", workspace="Northstar", chat_id="C_LATE", chat="#late",
+                sender="Maya Lin", text=f"Atlas OAuth migration late {i} " + ("l" * 240),
+            ))
+        sel_cap, cap_payload = select_query_messages(reorder_msgs, question="Atlas OAuth migration", config=cap_cfg)
+        lines_by_chat: dict[str, list[str]] = {}
+        for item, line in zip(sel_cap, cap_payload.splitlines()):
+            lines_by_chat.setdefault(item.message.chat_id, []).append(line)
+        for cid, chat_lines in lines_by_chat.items():
+            self.assertLessEqual(len("\n".join(chat_lines)), 1_500, cid)
+
+        # 3. Hard budget holds even for small direct config budgets (<200), and TOML rejects budgets < 200 fail-closed.
+        small_cfg = GatewayConfig(**{**cfg.__dict__, "query_char_budget": 100})
+        _sel_small, small_payload = select_query_messages([msgs[-1]], question="Atlas v2", config=small_cfg)
+        self.assertLessEqual(len(small_payload), 100)
+        with tempfile.TemporaryDirectory() as td:
+            bad_toml = Path(td) / "bad.toml"
+            bad_toml.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace("query_char_budget = 28000", "query_char_budget = 100"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(GatewayConfigError):
+                load_config(bad_toml)
+
+        # 4. Complete sender/body/chat are redacted BEFORE clipping in BOTH prompt lines AND `--mock` excerpts,
+        #    and whitespace-normalized `chat == chat_id` falls back neutrally.
+        long_pii_msg = Message(
+            id="pii-1", ts=datetime(2026, 10, 15, 13, 0, tzinfo=timezone.utc),
+            network="mail", workspace="", chat_id="mail:raw  id  999", chat="mail:raw   id 999",
+            sender="Very Long External Display Name Prefix <contact123@gmail.com>",
+            text="Atlas contract " + ("x" * 155) + " mock_tail789@gmail.com " + ("y" * 1050) + " tail456@gmail.com",
+        )
+        _sel_pii, pii_payload = select_query_messages([long_pii_msg], question="Atlas contract", config=cfg)
+        self.assertNotIn("raw", pii_payload)
+        self.assertNotIn("contact123", pii_payload)
+        self.assertNotIn("mock_tail789", pii_payload)
+        self.assertNotIn("tail456", pii_payload)
+        self.assertIn("Mail chat", pii_payload)
+
+        class _PiiSource:
+            def fetch_messages(self, **_kw):
+                return [long_pii_msg]
+
+        mock_res = run_query(config=cfg, source=_PiiSource(), question="Atlas contract", mock=True)
+        mock_dump = mock_res.markdown + "\n" + json.dumps(mock_res.canonical)
+        self.assertNotIn("mock_tail789", mock_dump)
+        self.assertNotIn("contact123", mock_dump)
+
+    def test_mode_b_compact_ref_cap_render_clips_and_parsed_leak_guard(self) -> None:
+        from datetime import datetime, timezone
+
+        cfg = load_config(EXAMPLE_CONFIG)
+        target_msg = Message(
+            id="dm-target", ts=datetime(2026, 10, 15, 18, 30, tzinfo=timezone.utc),
+            network="slack", workspace="Northstar", chat_id="D09TARGET", chat="Priya Nair",
+            sender="Alex Mercer", mine=True,
+            text="Nudge on Atlas v2 OAuth rollout checklist before Monday.",
+        )
+
+        # 1. Parsed leak guard rejects excluded private IDs hidden inside unexpected extra JSON keys (Mode B + Mode A).
+        class _LeakyClient:
+            model = "fake-local"
+
+            def complete_json(self, _prompt, **_kw):
+                from gateway.llm_client import CompletionResult
+                return CompletionResult(
+                    parsed={
+                        "answered": True,
+                        "summary": "Clean summary",
+                        "findings": [{"ref": "r1", "project": "Atlas", "excerpt": "Clean", "hidden": "wa:priv-family-01"}],
+                        "uncertain_or_missing": "",
+                    },
+                    model="fake-local",
+                    effort="medium",
+                    latency_ms=10,
+                )
+
+        class _OneMsgSource:
+            def fetch_messages(self, **_kw):
+                return [target_msg]
+
+        with self.assertRaises(PrivacyLeakError):
+            run_query(config=cfg, source=_OneMsgSource(), question="Atlas v2", client=_LeakyClient())
+
+        class _LeakyDailyClient:
+            model = "fake-local"
+
+            def complete_json(self, _prompt, **_kw):
+                from gateway.llm_client import CompletionResult
+                return CompletionResult(
+                    parsed={"work_channels": [], "extra_hidden": "wa:priv-family-01"},
+                    model="fake-local",
+                    effort="high",
+                    latency_ms=10,
+                )
+
+        with self.assertRaises(PrivacyLeakError):
+            run_daily(config=cfg, source=_OneMsgSource(), day_str="2026-10-15", client=_LeakyDailyClient(), save_archive=False)
+
+        # 2. Findings are capped at 8, and Markdown rendering enforces 1,200-char summary & 240-char excerpt caps.
+        ten_msgs = [
+            Message(
+                id=f"m-{i}", ts=datetime(2026, 10, 15, 9, i, tzinfo=timezone.utc),
+                network="slack", workspace="Northstar", chat_id="C01BIG", chat="#eng-atlas",
+                sender="Maya Lin", text=f"Atlas item {i}",
+            )
+            for i in range(10)
+        ]
+        sel10, _ = select_query_messages(ten_msgs, question="Atlas", config=cfg)
+        by_ref10 = {item.ref: item for item in sel10}
+        can10, _ = validate_and_ground_query(
+            {
+                "answered": True,
+                "summary": "S" * 1400,
+                "findings": [{"ref": item.ref, "project": "Atlas", "excerpt": "E" * 300} for item in sel10],
+                "uncertain_or_missing": "",
+            },
+            by_ref10,
+            cfg,
+        )
+        self.assertEqual(len(can10["findings"]), 8)
+        rendered = render_query_markdown(canonical=can10, backend="fake-local")
+        self.assertIn("S" * 1199 + "…", rendered)
+        self.assertNotIn("S" * 1200, rendered)
+        self.assertIn("E" * 239 + "…", rendered)
+        self.assertNotIn("E" * 240, rendered)
 
     def test_mode_a_and_mode_b_emit_opaque_ids_never_exposing_phone_or_email_source_ids(self) -> None:
         from datetime import datetime, timezone

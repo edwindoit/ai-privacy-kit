@@ -64,6 +64,17 @@ Tested `low` vs `medium` reasoning effort across `12k` vs `28k` character payloa
 
 **Practical takeaway:** Shrinking context (`28k -> 12k`) hurt recall badly by truncating relevant messages. Keeping the full `28k` budget and lowering effort (`high -> medium`) cut median latency **1.59x** across all 11 cases (**2.3x** on focused work queries) while beating `high-28k` on focused work recall and project accuracy.
 
+#### Follow-Up Latency Optimization: Output Decode Bottleneck & Compact `ref` Hydration
+Profiling a dense 7-day multi-network (Slack + mail) live Mode B query on `Muse-Glimmer-1.5-30B` (`Q4_K`, `medium`, `28k`) showed that **83% of wall time** went to decoding verbose JSON (`205.6 s` for 3,785 completion tokens at `~18 tok/s`), not prefill (`41.6 s` for 11,873 prompt tokens at `~285 tok/s`).
+
+Switching Mode B from verbose 15-finding full-metadata JSON to **compact `ref`-hydrated JSON** (`{"ref", "project", "excerpt"}`, up to 8 findings, `4.5k` per-chat cap, meta-stopword filtering) on that exact multi-network query produced:
+
+| Metric | Before (15 findings, echoed metadata, 12k chat cap) | After (8 findings, compact `ref` hydration, 4.5k chat cap) | Change |
+|---|---:|---:|---:|
+| Prompt tokens / prefill | 11,873 tok / 41.6 s | **10,922 tok / 36.4 s** | **-13% prefill** (and prevented smaller-DM eviction) |
+| Completion tokens / decode | 3,785 tok / 205.6 s | **1,279 tok / 73.1 s** | **-66% tokens · 2.81x faster decode** |
+| Total local inference | 247.3 s (`4m 07s`) | **109.6 s (`1m 49s`)** | **2.26x faster** (`0` fallbacks, `8/8` grounded) |
+
 ---
 
 ### Layer 3 — Structured PII & Secret Redactor Audit (64 Real Gateway Outputs)

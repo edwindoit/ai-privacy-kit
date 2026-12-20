@@ -190,6 +190,11 @@ def load_config(path: str | Path) -> GatewayConfig:
 
     daily_chunk_budget = int(budgets_tbl.get("daily_chunk_char_budget", 25_000))
     query_budget = int(budgets_tbl.get("query_char_budget", 28_000))
+    if query_budget < 200:
+        raise GatewayConfigError(f"budgets.query_char_budget must be >= 200, got {query_budget}")
+    query_multi_chat_cap = int(budgets_tbl.get("query_multi_chat_char_cap", 4_500))
+    if query_multi_chat_cap < 200:
+        raise GatewayConfigError(f"budgets.query_multi_chat_char_cap must be >= 200, got {query_multi_chat_cap}")
     query_effort = str(budgets_tbl.get("query_default_effort", "medium")).strip().lower()
     if query_effort not in ("low", "medium", "high"):
         raise GatewayConfigError(f"budgets.query_default_effort must be low|medium|high, got {query_effort!r}")
@@ -215,6 +220,7 @@ def load_config(path: str | Path) -> GatewayConfig:
         projects=projects,
         daily_chunk_char_budget=daily_chunk_budget,
         query_char_budget=query_budget,
+        query_multi_chat_char_cap=query_multi_chat_cap,
         query_default_effort=query_effort,
         archive_retention_days=retention,
         extra_private_markers=extra_markers,
