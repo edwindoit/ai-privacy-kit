@@ -25,7 +25,7 @@ case "$MODE" in
     ;;
 
   lora-gate)
-    # Track 2: Small fine-tuned System-1 binary triage gate (always-on 32 GB box)
+    # Track 2: Small fine-tuned binary triage LoRA gate (always-on 32 GB box)
     # Use --lora-scaled <path>:<scale> (for example 0.50 to 1.00) to tune recall vs false positives.
     MODEL_PATH="${MODEL_PATH:-./models/gemma-4-12b-it-UD-Q6_K_XL.gguf}"
     LORA_PATH="${LORA_PATH:-./models/gemma4-12b-gate-lora.gguf}"

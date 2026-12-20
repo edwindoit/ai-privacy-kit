@@ -31,7 +31,7 @@ flowchart LR
 |---|---|---|---|
 | **1. Deterministic code (pre-filter + post-redactor & leak guard)** | Black-and-white rules: hard-dropping listed private chat IDs, bots, social channels, auto-mail; checksum-validated PII/secret redaction and fail-closed leak blocking | Gray-area human emails (bank, doctor, friend) and unlisted DMs | Hard boundary before any AI sees input and again before any output leaves the host |
 | **2. Strong local reader (~30B)** | Messy multilingual reading comprehension, separating personal vs work in gray-area threads, fact extraction | Running every 30 min on an always-on 32 GB box; instant <5 s interactive answers | Nightly Mode A digest & deliberate Mode B scoped queries |
-| **3. Small fine-tuned LoRA (~12B, separate track)** | Fast, high-volume, narrow System-1 yes/no judgment on one thread (~13 s locally) | Open-ended reading across unseen multi-channel topics | 24/7 inbox triage gate ("act or skip?"); positive work items still pass Layer-1/Layer-3 redaction and explicit scope checks before cloud escalation |
+| **3. Small fine-tuned LoRA (~12B, separate track)** | Fast, high-volume, context-aware binary judgment on one bounded thread (~13 s locally) | Open-ended reading across unseen multi-channel topics | 24/7 inbox triage gate ("act or skip?"); positive work items still pass Layer-1/Layer-3 redaction and explicit scope checks before cloud escalation |
 | **4. Frontier cloud models** | Cross-project planning, complex synthesis, nuanced drafting, tool orchestration | Seeing raw personal life and unredacted secrets | Operates only on clean, minimized, redacted work outputs |
 
 ---

@@ -93,4 +93,4 @@ This is the exact gap `ai-privacy-kit` targets:
 
 Think of this architecture as a **sliding privacy dial**:
 - **Today:** Deterministic code hard-drops configured private chats and scrubs validated structured PII/secrets; a local 30B reader screens gray-area personal mail and unlisted DMs on-device (observing **0 personal leaks** in our 6-day Mode A and `medium-28k` Mode B benchmarks, though model-based screening is probabilistic rather than a mathematical guarantee); and a local 12B LoRA gate handles narrow yes/no triage locally.
-- **Over time:** As open-weight models, local rerankers, fast System-1 decision models, and local pseudonymization airlocks get faster and smarter, you move **more** work to the local layers — shrinking **both latency and exposed data** without rewriting your entire agent stack.
+- **Over time:** As open-weight models, local rerankers, smaller triage models, and local pseudonymization airlocks get faster and smarter, you move **more** work to the local layers — shrinking **both latency and exposed data** without rewriting your entire agent stack.

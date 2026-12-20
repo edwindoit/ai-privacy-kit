@@ -2,23 +2,23 @@
 
 The local gateway (Track 1) solves **reading and summarizing** messy multi-channel work history on a strong ~30B local model.
 
-Track 2 solves a completely different problem: **a fast, always-on System-1 decision loop** that checks incoming messages every 30 minutes and answers one narrow question:
+Track 2 solves a completely different problem: **a fast, always-on local triage loop** that checks incoming messages every 30 minutes and answers one narrow question:
 
 > *"Does this message or open thread actually need my attention right now?"*
 
-Think of this as a **local Jev-style System-1 decision gate** (fast typed decision on a bounded item, rather than chatty open-ended text) running 24/7 on a 32 GB home box (~13 seconds per check) instead of burning frontier tokens on every incoming message.
+Rather than burning frontier tokens on every incoming message, Track 2 uses a **small fine-tuned local LLM (`Gemma 4 12B` + custom QLoRA)** running 24/7 on an always-on 32 GB box (~13 seconds per check) to return a structured `act: true | false` decision grounded in your own rules.
 
 ---
 
-## Why a Small LoRA Fits Triage — and Fails at Mode B
+## Why a Fine-Tuned 12B LoRA — and Why Not a Dedicated Classifier Yet?
 
-| Dimension | Track 2: Inbox Triage Gate (Good LoRA Fit) | Track 1: Mode B Scoped Search (Bad Small-LoRA Fit) |
-|---|---|---|
-| **Task shape** | Narrow binary judgment (`act: true \| false`) on **one** bounded thread (2k–6k tokens) | Open-ended reading comprehension across unseen multi-channel topics (15k–28k tokens) |
-| **What LoRA learns** | Your personal taste, standing rules, and edge-case boundaries (e.g., *"ignore pure FYIs and side-offer nudges, act on direct asks and active Google Docs comments"*) | Cannot magically add strong multilingual comprehension to a weak 12B base model |
-| **Runtime** | `Gemma 4 12B` (`Q6_K_XL`, ~10 GB) + 125 MB GGUF LoRA on an always-on 32 GB server (~13 s/check) | Needs a stronger ~30B reader (`Muse-Glimmer-1.5-30B` Q4_K) with prompt engineering + chunking |
+| Dimension | Track 2: Fine-Tuned 12B LoRA (Chosen Today) | Dedicated Tiny Classifier (Future Experiment) | Track 1: Mode B Scoped Search (Bad Small-LoRA Fit) |
+|---|---|---|---|
+| **Task shape** | Narrow binary judgment (`act: true \| false`) on **one** multi-turn thread (2k–6k tokens) | Ultra-fast classification score (<1 s) on shorter text | Open-ended reading comprehension across unseen multi-channel topics (15k–28k tokens) |
+| **Strengths** | Preserves rich conversational context (thread history, multilingual nuance, implicit asks, open-loop state) while learning your personal standing rules via QLoRA | Very low latency and tiny RAM footprint | Needs a stronger ~30B reader (`Muse-Glimmer-1.5-30B` Q4_K) with prompt engineering + chunking |
+| **Trade-offs** | ~13 s per check (fast enough for every-30-min background loops, not instant) | **Less context-rich** — we have not yet evaluated whether a tiny classifier handles multi-turn threads, mixed Dutch/English nuance, or subtle personal rules without losing recall | Small 12B LoRAs cannot add broad comprehension to a weak base model |
 
-**Key lesson:** Use a small fine-tuned LoRA to **encode your personal binary judgment rules fast**; use a stronger base reader when broad reading comprehension matters.
+**Why we started with a 12B LoRA instead of a tiny classifier:** Real inbox triage depends heavily on surrounding thread context (who initiated the thread, whether a promise was conditional, whether a colleague already answered, or whether an email is an active collaborative document comment). A fine-tuned 12B instruction-tuned model keeps that rich context comprehension while fitting comfortably in ~10 GB RAM. Evaluating smaller dedicated classifier models (and measuring how much context richness they give up for sub-second speed) is on our **Next Up** list.
 
 ---
 
@@ -115,4 +115,11 @@ llama-server \
 
 **Why `--lora-scaled` is a superpower:** Base `Gemma 4 12B` (`scale=0.0`) is over-eager (100% recall, ~49% false positives), while full LoRA (`scale=1.0`) is ultra-conservative (~7–9% false positives, lower recall). Sweeping `scale` between `0.50` and `1.00` gives you a smooth, zero-retraining Pareto dial between recall and noise!
 
-See the exact benchmark numbers in [docs/06-benchmarking-and-results.md](06-benchmarking-and-results.md).
+### Stage 6: Re-Training When Newer Base Models Drop
+Because your **locked chat-grouped eval split**, **blinded human gold grades**, and **standing rules** stay constant across generations, adopting a newer 8B–14B open base model is mechanical:
+1. Keep the exact same eval split (`cases.json` + `grades.json`) so scores remain apples-to-apples.
+2. Re-export the PII-scrubbed SFT dataset (including any newly harvested live traces) and verify `scrub-audit.json`.
+3. Re-run QLoRA training with the new model's chat template and target-module regex, convert to GGUF LoRA, and sweep `--lora-scaled`.
+4. Promote the new model **only** if it clears your standing promotion bars (`>= 95%` recall, `<= 12%` FP, `>= 95%` valid JSON) or strictly improves latency at equal/better quality.
+
+See the exact benchmark numbers and continuous upgrade loop in [docs/06-benchmarking-and-results.md](06-benchmarking-and-results.md).

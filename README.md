@@ -45,7 +45,7 @@ Do not force one local model to do everything:
 
 1. **Plain deterministic code (Layer 1 & Layer 3):** Hard-drops known private chats by stable chat ID, bots, social channels, and automated mail before any AI sees a byte. After extraction, strips IBANs, checksum-validated national IDs, payment cards, phone numbers, API keys, OTPs, magic-link URL tokens, and masks raw emails.
 2. **Strong local reader (Layer 2 — e.g., `Muse-Glimmer-1.5-30B` Q4_K):** Handles the messy gray area locally (personal human emails and unlisted DMs) and turns raw work threads into compact structured JSON facts. Earlier local models failed badly here; 30B-class models are the first local tier that held up in benchmarks (**94.0% fact recall**, **97.7% project accuracy**, **0 personal leaks**, cutting another **~64%** of text after code filtering).
-3. **Small fine-tuned local LoRA (Separate Track — e.g., `Gemma 4 12B` QLoRA):** Runs a fast (~13 s) repetitive System-1 judgment loop (*"does this incoming item need action?"*) trained on your own rules — a local Jev-style binary decision gate.
+3. **Small fine-tuned local LoRA (Separate Track — e.g., `Gemma 4 12B` QLoRA):** Runs a fast (~13 s), context-aware binary triage check (*"does this incoming thread need my attention?"*) trained on your own judgment rules, without sending every incoming message to a frontier model.
 4. **Cloud frontier models (Layer 4):** Receive only the clean, minimized, PII-redacted facts for hard synthesis, planning, and drafting.
 
 ---
@@ -96,8 +96,8 @@ python3 -m gateway.cli query --config examples/config.example.toml --q "When doe
 - [docs/02-architecture.md](docs/02-architecture.md) — 4-layer architecture, data-flow diagram, and honest threat model
 - [docs/03-gateway-design.md](docs/03-gateway-design.md) — Mode A (chunked daily digest + archive) vs Mode B (scoped queries), leak guard, bounded client
 - [docs/04-pii-and-redaction.md](docs/04-pii-and-redaction.md) — Deterministic checksum-validated PII & secret redaction and false-positive guardrails
-- [docs/05-lora-triage-and-finetuning.md](docs/05-lora-triage-and-finetuning.md) — System-1 binary triage gate, blinded gold grading, and complete Colab L4 QLoRA-to-GGUF recipe
-- [docs/06-benchmarking-and-results.md](docs/06-benchmarking-and-results.md) — Benchmarking methodology, promotion bars, anonymized real-world numbers, and what failed
+- [docs/05-lora-triage-and-finetuning.md](docs/05-lora-triage-and-finetuning.md) — Fine-tuned local LoRA triage gate, why we chose a 12B LoRA over a tiny classifier for now, blinded gold grading, and the Colab L4 QLoRA-to-GGUF recipe
+- [docs/06-benchmarking-and-results.md](docs/06-benchmarking-and-results.md) — Benchmarking methodology, speed vs quality trade-offs across modes, how to test and adopt newer models over time, anonymized real-world numbers, and what failed
 
 ### Code & Fixtures (Phase 1)
 
@@ -107,13 +107,22 @@ python3 -m gateway.cli query --config examples/config.example.toml --q "When doe
 - `scripts/serve_llama.sh` — Loopback/Tailscale `llama-server` launch examples for both local tracks
 - `tests/` — Unit and end-to-end tests covering redaction, false positives, policy fail-closed checks, host allowlisting, leak guard, and synthetic runs
 
-### Roadmap (Phase 2)
+### Next Up / Privacy Roadmap
 
-Phase 1 ships the full educational docs, runnable gateway, standalone PII redactor, synthetic demo, and tests. Planned Phase 2 additions:
+Phase 1 ships the full educational guides, runnable gateway, standalone deterministic PII redactor, synthetic demo, and tests. Things we are exploring next to shrink **both exposed data and latency** over time:
 
-- Standalone sanitized `triage_lora/` scripts (frozen trace capture, blinded Markdown grading sheet tool, PII-scrubbed SFT exporter, reusable QLoRA-to-GGUF trainer, and `--lora-scaled` Pareto evaluator)
-- Standalone `benchmarks/` harness for running local-vs-frontier rubric comparisons on your own frozen snapshots
-- Future experiments to reduce latency and residual data exposure (local rerankers, open-weight System-1 routers, and local entity-swapping airlocks)
+- **Phase 2 code release:** Standalone sanitized `triage_lora/` pipeline scripts (trace capture, blinded Markdown grade-sheet tool, PII-scrubbed SFT exporter, QLoRA-to-GGUF trainer, `--lora-scaled` Pareto evaluator) and a reusable frozen-snapshot benchmark harness (`benchmarks/`).
+- **Continuous model upgrades:** Re-benchmarking newer local open-weight models against our frozen Mode A, Mode B, and LoRA gold splits as they release (especially aiming to push Mode B scoped queries under 30–60 s without sacrificing recall — see [docs/06-benchmarking-and-results.md](docs/06-benchmarking-and-results.md)).
+- **Dedicated classifier models (experiment):** Benchmarking smaller encoder/classifier models against the fine-tuned 12B LoRA for ultra-fast triage, explicitly measuring the speed gain against their lower context richness on messy multi-turn threads.
+- **Local "Airlock" pseudonymization:** Reversible local entity swapping (`Person_A`, `Client_X`) plus date/number perturbation so even work names and client identities stay off frontier APIs, re-hydrated locally on the way back.
+- **Query decomposition & schema-only local execution:** Keeping personal context local, sending only schemas or context-free sub-queries to frontier models, and executing generated queries/scripts locally against real data.
+- **Stronger OS isolation & private transport:** Enforcing hard disk/user boundaries so full-access frontier agents cannot bypass the gateway, and revisiting hardware-attested TEE enclaves (Tinfoil / Confidential GPUs) and unlinkable relays (OHTTP + blind-signed / ecash tokens) as open-model quality rises and loop costs drop.
+
+---
+
+### Note on AI-Assisted Authoring & Review
+
+This reference repository (architecture write-ups, Python implementation, synthetic demo, and tests) was drafted from a real production setup with **`Gemini 4 Neon` (`xhigh`)** and audited across multiple independent read-only code, privacy, and documentation review rounds by **`GPT-6.3 Astra` (`high`)**.
 
 ---
 

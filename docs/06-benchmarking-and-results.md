@@ -97,6 +97,33 @@ Evaluation across **107 locked eval cases** and **39 blinded human-graded gold c
 
 ---
 
+## Speed vs Quality by Mode — and How to Upgrade as Newer Models Release
+
+Local open-weight models improve every few months. The single highest-leverage habit in this setup is **keeping your frozen benchmark snapshots and locked gold eval set intact** so you can objectively test every promising new release in an afternoon instead of guessing from public leaderboards.
+
+### Why Speed and Quality Matter Differently Across Modes
+
+| Mode / Track | Quality Priority | Speed Priority | Current Bottleneck | What New Models Unlock |
+|---|---|---|---|---|
+| **Mode A (Nightly daily digest)** | **Critical** (must hit ~94%+ fact recall, ~98% project accuracy, 0 leaks so downstream weekly/time-tracking agents stay reliable) | **Moderate** (5–10 min unattended overnight is completely fine) | Reading dense multilingual threads without dropping subtle decisions | Stronger dense or MoE local readers push recall closer to 98%+ and allow tighter compression |
+| **Mode B (Scoped on-demand query)** | **High** (grounded citations, 0 leaks, ~90%+ focused recall) | **High** (~1.5–2 min today works for deliberate lookups, not yet "instant" interactive chat) | Latency at 28k context (`medium` effort) | Faster sparse MoE models, better prompt caching, and faster Apple Silicon / GPU bandwidth to push scoped queries **under 30–60 s** at equal or higher recall |
+| **Track 2 (Fine-tuned LoRA triage gate)** | **High** (must clear both `>= 95%` recall and `<= 12%` FP on skip) | **High** (runs every 30 min on an always-on 32 GB box; ~13 s/check today) | Training data volume + fitting rich thread context in ~10 GB RAM | Stronger 8B–14B base models (and later testing dedicated fast classifiers) to clear both bars with even lower latency |
+
+### Repeatable New-Model Upgrade Loop
+
+Whenever a strong new local model releases (for example, a faster 20B–35B MoE reader or a better 8B–14B base model for LoRA triage):
+
+1. **Freeze your inputs once, reuse them forever:** Never change your locked eval cases (`Mode A` frozen workdays, `Mode B` query + privacy-control set, `Track 2` chat-grouped gold eval) when comparing two models.
+2. **Swap only the model (or model + effort level):** Download the new GGUF, start `llama-server` on loopback, and run the exact same prompt templates and JSON schemas.
+3. **Measure BOTH axes together (quality + latency):**
+   - For **Mode A**, check fact recall, project attribution accuracy, valid JSON rate, and `0` leaks.
+   - For **Mode B**, run a small effort grid (`low` vs `medium` at full `28k` context) and compare median latency alongside recall, citation grounding, and privacy negative controls.
+   - For **Track 2**, fine-tune on the latest scrubbed trace harvest, sweep `--lora-scaled`, and check your promotion bars on both the full eval split and your human-graded gold subset.
+4. **Inspect the misses, not just percentages:** Read the concrete missed facts or false positives. Sometimes a 1-line prompt or standing-rule tweak fixes a recurring miss without needing a bigger model.
+5. **Promote only on measured wins:** Flip your live config only when the new model strictly improves the speed/quality Pareto frontier with **0 privacy regressions**.
+
+---
+
 ## Honest Summary: What Failed Along the Way
 
 Sharing failures saves others weeks of wasted effort:
