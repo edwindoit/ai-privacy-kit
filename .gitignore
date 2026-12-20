@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+.DS_Store
+
+# Never commit local configs, archives, or real inbox exports
+config.local.toml
+local_state/
+*.jsonl.local
+*.gguf
+*.bin

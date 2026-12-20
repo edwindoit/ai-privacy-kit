@@ -1,0 +1,142 @@
+"""Unit tests for deterministic structured PII & secret redaction and leak guards."""
+
+from __future__ import annotations
+
+import unittest
+
+from gateway.models import PrivacyLeakError
+from gateway.redactor import (
+    assert_no_leaks,
+    is_valid_iban,
+    is_valid_luhn,
+    is_valid_nl_bsn,
+    is_valid_us_ssn,
+    redact_canonical,
+    redact_pii_and_secrets,
+)
+
+
+class RedactorTests(unittest.TestCase):
+    def test_iban_checksum_and_prose_boundary(self) -> None:
+        self.assertTrue(is_valid_iban("NL91ABNA0417164300"))
+        self.assertTrue(is_valid_iban("NL91 ABNA 0417 1643 00"))
+        self.assertFalse(is_valid_iban("NL00ABNA0417164300"))
+        self.assertFalse(is_valid_iban("de89deadbeef1234567890"))  # lowercase hex digest
+
+        text = "Transfer to NL91 ABNA 0417 1643 00 before Friday please."
+        out = redact_pii_and_secrets(text)
+        self.assertEqual(out, "Transfer to [IBAN_REDACTED] before Friday please.")
+
+    def test_luhn_cards_and_non_pii_business_ids(self) -> None:
+        self.assertTrue(is_valid_luhn("4111 1111 1111 1111"))
+        self.assertFalse(is_valid_luhn("4111 1111 1111 1112"))
+
+        text = (
+            "Card 4111 1111 1111 1111 failed. "
+            "Order #884120934, KvK 12345678, AGB 98765432, PR #482, CVE-2026-41201, "
+            "and IP 192.168.10.25 stay intact."
+        )
+        out = redact_pii_and_secrets(text)
+        self.assertIn("Card [CARD_REDACTED] failed.", out)
+        self.assertIn("Order #884120934", out)
+        self.assertIn("KvK 12345678", out)
+        self.assertIn("AGB 98765432", out)
+        self.assertIn("PR #482", out)
+        self.assertIn("CVE-2026-41201", out)
+        self.assertIn("192.168.10.25", out)
+
+    def test_national_id_plugins(self) -> None:
+        self.assertTrue(is_valid_nl_bsn("111222333"))
+        self.assertFalse(is_valid_nl_bsn("111222334"))
+        self.assertTrue(is_valid_us_ssn("123-45-6789"))
+        self.assertFalse(is_valid_us_ssn("666-45-6789"))
+        self.assertFalse(is_valid_us_ssn("900-12-3456"))
+
+        sample = "NL BSN 111222333, US 123-45-6789, Order 111222333."
+        out_both = redact_pii_and_secrets(sample, national_id_validators=("nl_bsn", "us_ssn"))
+        self.assertEqual(out_both, "NL BSN [BSN_REDACTED], US [SSN_REDACTED], Order 111222333.")
+
+        out_none = redact_pii_and_secrets(sample, national_id_validators=())
+        self.assertIn("111222333", out_none)
+        self.assertIn("123-45-6789", out_none)
+
+    def test_provider_secrets_pem_headers_and_otps(self) -> None:
+        fake_gh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+        fake_sk = "sk-proj-" + "fakeDemoKey1234567890"
+        text = (
+            f"Tokens: {fake_gh} and {fake_sk}. "
+            "Header: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456. "
+            "Prose: Bearer authentication stays untouched. "
+            "Your verification code is 482910. "
+            "739104 is your login code. "
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"
+        )
+        out = redact_pii_and_secrets(text)
+        self.assertNotIn(fake_gh, out)
+        self.assertNotIn(fake_sk, out)
+        self.assertNotIn("eyJhbGci", out)
+        self.assertNotIn("482910", out)
+        self.assertNotIn("739104", out)
+        self.assertNotIn("MIIEvQIB", out)
+        self.assertIn("Bearer authentication stays untouched.", out)
+        self.assertIn("[SECRET_REDACTED]", out)
+
+    def test_urls_magic_links_and_markdown_links(self) -> None:
+        text = (
+            "Magic: [Verify](https://app.northstar-labs.example/auth/verify?token=abc123&next=/home) "
+            "SPA: https://portal.example/#/reset?idToken=xyz999 "
+            "Clean: https://status.beacon-logistics.example/v2/hooks/111222333 "
+            "Creds: https://admin:s3cr3t@internal.example/api"
+        )
+        out = redact_pii_and_secrets(text)
+        self.assertIn("[Verify](https://app.northstar-labs.example/auth/verify?[AUTH_REDACTED])", out)
+        self.assertIn("https://portal.example/?[AUTH_REDACTED]", out)
+        # Clean URL numeric path segment must NOT be redacted as a BSN/phone!
+        self.assertIn("https://status.beacon-logistics.example/v2/hooks/111222333", out)
+        self.assertIn("https://[AUTH_REDACTED]@internal.example/api", out)
+        self.assertNotIn("abc123", out)
+        self.assertNotIn("xyz999", out)
+        self.assertNotIn("s3cr3t", out)
+
+    def test_email_domain_preserving_and_idempotency(self) -> None:
+        preserve = frozenset({"alex@northstar-labs.example"})
+        text = (
+            "From alex@northstar-labs.example to maria.gomez@beacon-logistics.example "
+            "and personal maria.private@gmail.com; file ref notes@v2.py stays."
+        )
+        once = redact_pii_and_secrets(text, preserve_emails=preserve)
+        twice = redact_pii_and_secrets(once, preserve_emails=preserve)
+        self.assertEqual(once, twice)
+        self.assertIn("alex@northstar-labs.example", once)
+        self.assertIn("[EMAIL_REDACTED]@beacon-logistics.example", once)
+        self.assertIn("personal [EMAIL_REDACTED];", once)
+        self.assertIn("notes@v2.py", once)
+
+    def test_phone_numbers_and_dates(self) -> None:
+        text = "Call +31 6 1234 5678 or 06-12345678 on 2026-10-15."
+        out = redact_pii_and_secrets(text)
+        self.assertEqual(out, "Call [PHONE_REDACTED] or [PHONE_REDACTED] on 2026-10-15.")
+
+    def test_redact_canonical_redacts_every_field_including_ids_and_workspace(self) -> None:
+        obj = {
+            "chat_id": "wa:+31 6 1234 5678",
+            "msg_id": "msg:alice.personal@gmail.com",
+            "workspace": "private.user@gmail.com",
+            "summary": "Pay NL91ABNA0417164300 and call +31 6 1234 5678.",
+        }
+        red = redact_canonical(obj)
+        self.assertNotIn("+31 6 1234 5678", red["chat_id"])
+        self.assertNotIn("alice.personal@gmail.com", red["msg_id"])
+        self.assertEqual(red["workspace"], "[EMAIL_REDACTED]")
+        self.assertEqual(red["summary"], "Pay [IBAN_REDACTED] and call [PHONE_REDACTED].")
+
+    def test_fail_closed_leak_guard(self) -> None:
+        assert_no_leaks('{"ok": true}', "Clean work digest", ["wa:priv-family-01"], ["Aunt Clara"])
+        with self.assertRaises(PrivacyLeakError) as ctx:
+            assert_no_leaks('{"summary": "Mentioned Aunt Clara"}', "Clean", ["wa:priv-family-01"], ["Aunt Clara"])
+        # Error text must report counts only, never echo private markers!
+        self.assertNotIn("Aunt Clara", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
