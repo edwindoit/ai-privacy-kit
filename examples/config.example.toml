@@ -14,12 +14,19 @@ archive_dir = "../local_state/daily"
 # Loopback or Tailscale IP (100.64.0.0/10) only by default.
 base_url = "http://127.0.0.1:8080"
 model = "muse-glimmer-1.5-30b-q4"
+# Optional dual-model setup: keep a fast MoE model loaded for Mode B queries while Mode A swaps
+# in `model` for nightly digests and restores `query_model` via POST /models/load afterward.
+# When enabling a fast MoE `query_model`, also set `budgets.query_default_effort` to "none" or "low"
+# (some MoE chat templates reject "medium").
+# query_model = "qwen4-35b-a3b-q4"
+# auto_swap_models = true
 api_key_env = "PRIVACY_GATEWAY_API_KEY"
 
 [budgets]
 daily_chunk_char_budget = 25000
 query_char_budget = 28000
 query_multi_chat_char_cap = 4500
+# Supported values: "none" (disable thinking for fast MoE), "low", "medium", "high".
 query_default_effort = "medium"
 archive_retention_days = 30
 

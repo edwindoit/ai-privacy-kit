@@ -45,7 +45,7 @@ def cmd_health(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     client = LocalOpenAIClient(
         args.base_url or cfg.local_base_url,
-        args.model or cfg.local_model,
+        args.model or cfg.effective_query_model,
         api_key_env=cfg.local_api_key_env,
     )
     ok, detail = client.health()
@@ -115,23 +115,21 @@ def cmd_daily(args: argparse.Namespace) -> int:
         effort=args.effort,
         mock=args.mock,
         save_archive=not args.no_save,
+        auto_swap=not args.no_restore,
     )
     if args.audit_stats:
         print(json.dumps({"local_audit_stats": res.stats.to_dict()}, ensure_ascii=False), file=sys.stderr)
     if args.json:
         # Cloud-facing JSON intentionally excludes local private-drop counts.
-        print(
-            json.dumps(
-                {
-                    "day": res.day,
-                    "backend": res.backend,
-                    "chunk_count": res.chunk_count,
-                    "canonical": res.canonical,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        out_payload = {
+            "day": res.day,
+            "backend": res.backend,
+            "chunk_count": res.chunk_count,
+            "canonical": res.canonical,
+        }
+        if res.restored_model:
+            out_payload["restored_model"] = res.restored_model
+        print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     else:
         print(res.markdown, end="")
     return 0
@@ -144,7 +142,7 @@ def cmd_query(args: argparse.Namespace) -> int:
     if not args.mock:
         client = LocalOpenAIClient(
             args.base_url or cfg.local_base_url,
-            args.model or cfg.local_model,
+            args.model or cfg.effective_query_model,
             api_key_env=cfg.local_api_key_env,
         )
     res = run_query(
@@ -226,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daily.add_argument("--model", help="Override local_llm.model.")
     p_daily.add_argument("--mock", action="store_true", help="Run offline deterministic extractor (demo/CI).")
     p_daily.add_argument("--no-save", action="store_true", help="Do not write daily archive files.")
+    p_daily.add_argument("--no-restore", action="store_true", help="Skip swapping back to local_llm.query_model after Mode A.")
     p_daily.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
     p_daily.add_argument("--audit-stats", action="store_true", help="Print local Layer-1 filter counts to stderr only.")
     p_daily.set_defaults(func=cmd_daily)
@@ -241,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--chat", help="Filter by chat_id or chat name substring.")
     p_query.add_argument("--person", help="Filter by sender/recipient substring.")
     p_query.add_argument("--grep", help="Filter by text/subject substring.")
-    p_query.add_argument("--effort", choices=("low", "medium", "high"))
+    p_query.add_argument("--effort", choices=("none", "low", "medium", "high"))
     p_query.add_argument("--base-url", help="Override local_llm.base_url.")
     p_query.add_argument("--model", help="Override local_llm.model.")
     p_query.add_argument("--mock", action="store_true", help="Run offline deterministic solver (demo/CI).")

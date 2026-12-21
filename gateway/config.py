@@ -7,6 +7,7 @@ import tomllib
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from gateway.llm_client import SAFE_MODEL_RE
 from gateway.models import ChatRule, GatewayConfig, GatewayConfigError, ProjectInfo
 
 DEFAULT_SOCIAL_CHANNELS = frozenset({
@@ -132,6 +133,15 @@ def load_config(path: str | Path) -> GatewayConfig:
 
     local_base_url = str(local_tbl.get("base_url") or "http://127.0.0.1:8080").strip()
     local_model = str(local_tbl.get("model") or "muse-glimmer-1.5-30b-q4").strip()
+    if not SAFE_MODEL_RE.fullmatch(local_model):
+        raise GatewayConfigError(f"invalid local_llm.model alias: {local_model!r}")
+    local_query_model = str(local_tbl.get("query_model") or "").strip()
+    if local_query_model and not SAFE_MODEL_RE.fullmatch(local_query_model):
+        raise GatewayConfigError(f"invalid local_llm.query_model alias: {local_query_model!r}")
+    raw_auto_swap = local_tbl.get("auto_swap_models", True)
+    if not isinstance(raw_auto_swap, bool):
+        raise GatewayConfigError("local_llm.auto_swap_models must be a boolean")
+    auto_swap_models = raw_auto_swap
     local_api_key_env = str(local_tbl.get("api_key_env") or "PRIVACY_GATEWAY_API_KEY").strip()
 
     work_chats = _parse_chat_rules(policy_tbl.get("work_chats"), "work_chats")
@@ -196,8 +206,8 @@ def load_config(path: str | Path) -> GatewayConfig:
     if query_multi_chat_cap < 200:
         raise GatewayConfigError(f"budgets.query_multi_chat_char_cap must be >= 200, got {query_multi_chat_cap}")
     query_effort = str(budgets_tbl.get("query_default_effort", "medium")).strip().lower()
-    if query_effort not in ("low", "medium", "high"):
-        raise GatewayConfigError(f"budgets.query_default_effort must be low|medium|high, got {query_effort!r}")
+    if query_effort not in ("none", "low", "medium", "high"):
+        raise GatewayConfigError(f"budgets.query_default_effort must be none|low|medium|high, got {query_effort!r}")
     retention = max(1, int(budgets_tbl.get("archive_retention_days", 30)))
 
     return GatewayConfig(
@@ -218,6 +228,8 @@ def load_config(path: str | Path) -> GatewayConfig:
         preserve_emails=preserve_emails,
         national_id_validators=national_ids,
         projects=projects,
+        local_query_model=local_query_model,
+        auto_swap_models=auto_swap_models,
         daily_chunk_char_budget=daily_chunk_budget,
         query_char_budget=query_budget,
         query_multi_chat_char_cap=query_multi_chat_cap,

@@ -556,6 +556,243 @@ class GatewayEndToEndTests(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertEqual(buf2.getvalue().strip(), "IBAN [IBAN_REDACTED]")
 
+    def test_dual_model_config_and_cli_effort_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "dual.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8")
+                .replace('model = "muse-glimmer-1.5-30b-q4"',
+                         'model = "muse-glimmer-1.5-30b-q4"\nquery_model = "fast-moe-q4"\nauto_swap_models = true')
+                .replace('query_default_effort = "medium"', 'query_default_effort = "none"')
+                .replace('jsonl_path = "synthetic_inbox.jsonl"',
+                         f'jsonl_path = "{(REPO_ROOT / "examples/synthetic_inbox.jsonl").resolve()}"'),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.local_model, "muse-glimmer-1.5-30b-q4")
+            self.assertEqual(cfg.local_query_model, "fast-moe-q4")
+            self.assertEqual(cfg.effective_query_model, "fast-moe-q4")
+            self.assertEqual(cfg.query_default_effort, "none")
+            self.assertTrue(cfg.auto_swap_models)
+
+            from gateway.cli import build_parser
+            parser = build_parser()
+            q_args = parser.parse_args(["query", "--config", str(cfg_path), "--q", "Beacon", "--effort", "none"])
+            self.assertEqual(q_args.effort, "none")
+            d_args = parser.parse_args(["daily", "--config", str(cfg_path), "--date", "2026-10-15", "--no-restore"])
+            self.assertTrue(d_args.no_restore)
+
+            # P1: CLI `daily` uses cfg.local_model (not effective_query_model) and swaps to/from query_model,
+            # while CLI `query` and `health` use cfg.effective_query_model.
+            from unittest import mock
+            from gateway.llm_client import CompletionResult
+            created_models: list[str] = []
+            preload_calls: list[str] = []
+
+            class RecordingClient:
+                def __init__(self, base_url, model, **_kw):
+                    self.base_url = base_url
+                    self.model = model
+                    created_models.append(model)
+
+                def health(self):
+                    return True, f"ok (model={self.model}, status=loaded)"
+
+                def preload_model(self, model=None, **_kw):
+                    preload_calls.append(model or self.model)
+                    return True, "loaded"
+
+                def complete_json(self, prompt_text, *, schema=None, effort="medium", max_tokens=None):
+                    if schema and "answered" in schema.get("properties", {}):
+                        return CompletionResult(
+                            parsed={"answered": False, "summary": "", "findings": [], "uncertain_or_missing": ""},
+                            model=self.model, effort=effort, latency_ms=5,
+                        )
+                    sec = next(iter((schema or {}).get("properties", {}).keys()))
+                    return CompletionResult(parsed={sec: []}, model=self.model, effort=effort, latency_ms=5)
+
+            with mock.patch("gateway.cli.LocalOpenAIClient", RecordingClient):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["daily", "--config", str(cfg_path), "--date", "2026-10-15", "--no-save"]), 0)
+                    self.assertEqual(cli_main(["query", "--config", str(cfg_path), "--q", "Beacon"]), 0)
+                    self.assertEqual(cli_main(["health", "--config", str(cfg_path)]), 0)
+            self.assertEqual(created_models, ["muse-glimmer-1.5-30b-q4", "fast-moe-q4", "fast-moe-q4"])
+            self.assertEqual(preload_calls, ["muse-glimmer-1.5-30b-q4", "fast-moe-q4"])
+
+            # P2: Positional GatewayConfig constructor compatibility (optional fields remain at end).
+            pos_cfg = GatewayConfig(
+                cfg.owner_name, cfg.owner_aliases, cfg.timezone, cfg.source_path, cfg.archive_dir,
+                cfg.local_base_url, cfg.local_model, cfg.local_api_key_env, cfg.work_networks,
+                cfg.work_chats, cfg.private_chats, cfg.social_channels, cfg.bot_senders,
+                cfg.service_chats, cfg.preserve_emails, cfg.national_id_validators, cfg.projects,
+                25_000, 28_000, 4_500, "medium", 30, (),
+            )
+            self.assertEqual(pos_cfg.effective_query_model, cfg.local_model)
+
+            # Invalid query_model alias fails closed at config load.
+            bad_cfg = Path(tmp) / "bad.toml"
+            bad_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace('query_model = "fast-moe-q4"', 'query_model = "bad model!"'),
+                encoding="utf-8",
+            )
+            with self.assertRaises(GatewayConfigError):
+                load_config(bad_cfg)
+
+    def test_mode_b_privacy_first_prompt_and_double_pass_summary_cleanup(self) -> None:
+        from gateway.llm_client import CompletionResult
+        from gateway.mode_b import clean_query_summary
+        from gateway.prompts import build_query_prompt
+
+        prompt = build_query_prompt(owner_name="Alex", question="Beacon status", cheat_sheet="CS", payload="P")
+        self.assertIn("1. STRICT PRIVACY GATE FIRST", prompt)
+        self.assertLess(prompt.index("STRICT PRIVACY GATE FIRST"), prompt.index("HIGH-SIGNAL WORK RECALL"))
+
+        # Summary cleanup strips known refs, preserves bare r4 and out-of-bundle revision tags, handles empty/punct not_found.
+        self.assertEqual(
+            clean_query_summary("Shipped r4 and spec (r12) for Beacon (r1).", True, known_refs={"r1"}),
+            "Shipped r4 and spec (r12) for Beacon.",
+        )
+        self.assertEqual(clean_query_summary("", False), "No qualifying work messages matched this query.")
+        self.assertEqual(clean_query_summary("(r1).", False, known_refs={"r1"}), "No qualifying work messages matched this query.")
+        self.assertEqual(clean_query_summary("...", False), "No qualifying work messages matched this query.")
+
+        # End-to-end double-pass redaction protects BOTH reassembled OTPs AND contiguous secrets/URLs split by refs.
+        cfg = load_config(EXAMPLE_CONFIG)
+        src = JsonlMessageSource(cfg.source_path)
+
+        class FakeQueryClient:
+            model = "fast-moe-q4"
+
+            def __init__(self, summary_text: str) -> None:
+                self.summary_text = summary_text
+
+            def complete_json(self, prompt_text: str, *, schema=None, effort="none", max_tokens=None):
+                return CompletionResult(
+                    parsed={
+                        "answered": True,
+                        "summary": self.summary_text,
+                        "findings": [{"ref": "r1", "project": "Beacon", "excerpt": "Beacon rollout ready."}],
+                        "uncertain_or_missing": "",
+                    },
+                    model=self.model,
+                    effort=effort,
+                    latency_ms=10,
+                )
+
+        for summary_in, forbidden_sub, expected_marker in (
+            ("Beacon OTP (r1) 123456 sent.", "123456", "[SECRET_REDACTED]"),
+            ("Beacon password= (r1) abcDEF123 shared.", "abcDEF123", "[SECRET_REDACTED]"),
+            ("Beacon(r1)password=abcDEF123 shared.", "abcDEF123", "[SECRET_REDACTED]"),
+            ("Beacon[r1]OTP 123456 sent.", "123456", "[SECRET_REDACTED]"),
+            ('Beacon password="ab(r1)cdef" shared.', "cdef", "[SECRET_REDACTED]"),
+            ("Beacon password=abcd[r1]xyz123 shared.", "xyz123", "[SECRET_REDACTED]"),
+            ("Beacon link https://example.test/?token=(r1)abcDEF123 sent.", "abcDEF123", "[AUTH_REDACTED]"),
+        ):
+            with self.subTest(summary_in=summary_in):
+                res = run_query(
+                    config=cfg,
+                    source=src,
+                    question="Beacon rollout",
+                    effort="none",
+                    client=FakeQueryClient(summary_in),  # type: ignore[arg-type]
+                )
+                self.assertNotIn(forbidden_sub, res.canonical["summary"])
+                self.assertNotIn(forbidden_sub, res.markdown)
+                self.assertIn(expected_marker, res.canonical["summary"])
+
+        # Standalone prose refs ARE stripped cleanly, while non-standalone refs inside tokens are never split.
+        res_prose = run_query(
+            config=cfg,
+            source=src,
+            question="Beacon rollout",
+            effort="none",
+            client=FakeQueryClient("Beacon shipped (r1) yesterday, [r1] confirmed."),  # type: ignore[arg-type]
+        )
+        self.assertEqual(res_prose.canonical["summary"], "Beacon shipped yesterday, confirmed.")
+        self.assertNotIn("(r1)", res_prose.markdown)
+        self.assertNotIn("[r1]", res_prose.markdown)
+
+        # A private marker split by `(r1)` is reassembled by cleanup and caught by the final leak guard.
+        with self.assertRaises(PrivacyLeakError):
+            run_query(
+                config=cfg,
+                source=src,
+                question="Beacon rollout",
+                effort="none",
+                client=FakeQueryClient("Follow up with Oakridge (r1) Clinic."),  # type: ignore[arg-type]
+            )
+
+    def test_mode_a_auto_swaps_to_daily_model_and_restores_query_model(self) -> None:
+        from dataclasses import replace
+        from gateway.llm_client import CompletionResult
+        from gateway.models import GatewayUnavailableError, ValidationError
+
+        base_cfg = load_config(EXAMPLE_CONFIG)
+        dual_cfg = replace(base_cfg, local_model="dense-reader-q4", local_query_model="fast-moe-q4", auto_swap_models=True)
+        src = JsonlMessageSource(dual_cfg.source_path)
+
+        class FakeSwapClient:
+            def __init__(self, *, preload_ok: bool = True, fail_exc: Exception | None = None) -> None:
+                self.model = "dense-reader-q4"
+                self.preload_ok = preload_ok
+                self.fail_exc = fail_exc
+                self.events: list[str] = []
+
+            def preload_model(self, model: str | None = None, **_kw):
+                target = model or self.model
+                self.events.append(f"preload:{target}")
+                if target == self.model:
+                    return (self.preload_ok, "loaded" if self.preload_ok else "unreachable")
+                return (True, f"loaded ({target})")
+
+            def complete_json(self, prompt_text: str, *, schema=None, effort="medium", max_tokens=None):
+                self.events.append(f"complete:{self.model}:{effort}")
+                if self.fail_exc is not None:
+                    raise self.fail_exc
+                sec = next(iter((schema or {}).get("properties", {}).keys()))
+                return CompletionResult(parsed={sec: []}, model=self.model, effort=effort, latency_ms=5)
+
+        # 1. Normal dual-model daily run: preloads daily model, runs chunks, restores query model.
+        c_ok = FakeSwapClient()
+        res = run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_ok, save_archive=False)  # type: ignore[arg-type]
+        self.assertEqual(c_ok.events[0], "preload:dense-reader-q4")
+        self.assertEqual(c_ok.events[-1], "preload:fast-moe-q4")
+        self.assertEqual(res.restored_model, "fast-moe-q4")
+
+        # 2. Mid-run non-unavailable exception (e.g. ValidationError) STILL restores query model in finally.
+        c_err = FakeSwapClient(fail_exc=ValidationError("bad json"))
+        with self.assertRaises(ValidationError):
+            run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_err, save_archive=False)  # type: ignore[arg-type]
+        self.assertEqual(c_err.events, ["preload:dense-reader-q4", "complete:dense-reader-q4:medium", "preload:fast-moe-q4"])
+
+        # 3. Preload failed AND complete_json raised GatewayUnavailableError -> skips redundant restore on dead server.
+        c_dead = FakeSwapClient(preload_ok=False, fail_exc=GatewayUnavailableError("down"))
+        with self.assertRaises(GatewayUnavailableError):
+            run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_dead, save_archive=False)  # type: ignore[arg-type]
+        self.assertEqual(c_dead.events, ["preload:dense-reader-q4", "complete:dense-reader-q4:medium"])
+
+        # 4. auto_swap=False (--no-restore), quiet day, and single-model config all skip swap.
+        c_no = FakeSwapClient()
+        res_no = run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_no, save_archive=False, auto_swap=False)  # type: ignore[arg-type]
+        self.assertFalse(any(e.startswith("preload:") for e in c_no.events))
+        self.assertIsNone(res_no.restored_model)
+
+        c_quiet = FakeSwapClient()
+        res_q = run_daily(config=dual_cfg, source=src, day_str="2026-04-01", client=c_quiet, save_archive=False)  # type: ignore[arg-type]
+        self.assertEqual(c_quiet.events, [])
+        self.assertIsNone(res_q.restored_model)
+
+        c_single = FakeSwapClient()
+        res_s = run_daily(config=base_cfg, source=src, day_str="2026-10-15", client=c_single, save_archive=False)  # type: ignore[arg-type]
+        self.assertFalse(any(e.startswith("preload:") for e in c_single.events))
+        self.assertIsNone(res_s.restored_model)
+
+        # 5. Invalid effort fails fast BEFORE any swap occurs.
+        c_bad_eff = FakeSwapClient()
+        with self.assertRaises(GatewayConfigError):
+            run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_bad_eff, effort="bogus", save_archive=False)  # type: ignore[arg-type]
+        self.assertEqual(c_bad_eff.events, [])
+
 
 if __name__ == "__main__":
     unittest.main()

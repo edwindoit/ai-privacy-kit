@@ -10,8 +10,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from gateway.config import build_project_cheat_sheet
-from gateway.llm_client import LocalOpenAIClient
-from gateway.models import GatewayConfig, Message, PolicyStats, ValidationError
+from gateway.llm_client import LocalOpenAIClient, VALID_EFFORTS
+from gateway.models import GatewayConfig, GatewayConfigError, Message, PolicyStats, ValidationError
 from gateway.pipeline import (
     finalize_output,
     infer_project_id,
@@ -49,6 +49,34 @@ STOPWORDS = frozenset({
 })
 
 _SHORT_VERSION_TERM_RE = re.compile(r"^v\d+$")
+_INLINE_REF_CODE_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s))(?:\(\s*r\d+(?:\s*[,;–-]\s*r\d+)*\s*\)|\[\s*r\d+(?:\s*[,;–-]\s*r\d+)*\s*\])(?=$|[\s,.;:!?])"
+)
+_REF_TOKEN_RE = re.compile(r"r\d+")
+
+
+def clean_query_summary(
+    summary: str,
+    answered: bool,
+    *,
+    known_refs: set[str] | frozenset[str] | None = None,
+) -> str:
+    """Strip standalone internal prompt row-ref codes (`(r12)`, `[r4]`) at token boundaries
+    (never splitting or gluing adjacent tokens), and provide a crisp not-found fallback."""
+    def _strip_ref(match: re.Match[str]) -> str:
+        if known_refs is None:
+            return ""
+        tokens = _REF_TOKEN_RE.findall(match.group(0))
+        if tokens and all(tok in known_refs for tok in tokens):
+            return ""
+        return match.group(0)
+
+    cleaned = _INLINE_REF_CODE_RE.sub(_strip_ref, str(summary or ""))
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if not answered and not re.search(r"[A-Za-z0-9]", cleaned):
+        return "No qualifying work messages matched this query."
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -577,8 +605,11 @@ def run_query(
     selected, payload = select_query_messages(kept, question=question, config=config, person=person, grep=grep)
     selected_by_ref = {item.ref: item for item in selected}
 
-    chosen_effort = effort or config.query_default_effort
-    backend = "mock-local" if mock else (client.model if client else config.local_model)
+    chosen_effort = (effort or config.query_default_effort).strip().lower()
+    if chosen_effort not in VALID_EFFORTS:
+        raise GatewayConfigError(f"unsupported effort {chosen_effort!r}; expected one of {sorted(VALID_EFFORTS)}")
+    query_model = client.model if client else config.effective_query_model
+    backend = "mock-local" if mock else query_model
 
     if not selected:
         raw_out: Any = {
@@ -592,7 +623,7 @@ def run_query(
     else:
         active_client = client or LocalOpenAIClient(
             config.local_base_url,
-            config.local_model,
+            config.effective_query_model,
             api_key_env=config.local_api_key_env,
         )
         prompt = build_query_prompt(
@@ -610,6 +641,25 @@ def run_query(
     canonical, dropped_ungrounded = validate_and_ground_query(raw_out, selected_by_ref, config)
     # Check unredacted hydrated canonical output BEFORE redaction so redaction cannot mask a private marker.
     assert_no_leaks(json.dumps(canonical, ensure_ascii=False), "", private_ids, private_markers)
+
+    # Redact BEFORE and AFTER stripping standalone known `(rN)`/`[rN]` prompt refs:
+    # - First pass preserves redaction coverage on all original tokens (including secrets/URLs/OTPs
+    #   adjacent to or containing a ref, such as `Beacon(r1)password=abcDEF123`, `password=abcd[r1]xyz123`,
+    #   or `?token=(r1)abcDEF123`).
+    # - Standalone boundary cleanup strips only prose refs (`(r1)` / `[r1]` bounded by whitespace/punctuation),
+    #   so it can never split a secret or glue adjacent words together.
+    # - `finalize_output` runs the second redaction pass (catching reassembled secrets such as
+    #   `OTP (r1) 123456` or `password= (r1) abcDEF123`) plus the final fail-closed leak guard.
+    first_pass_summary = redact_pii_and_secrets(
+        str(canonical.get("summary") or ""),
+        preserve_emails=config.preserve_emails,
+        national_id_validators=config.national_id_validators,
+    )
+    canonical["summary"] = clean_query_summary(
+        first_pass_summary,
+        bool(canonical["answered"]),
+        known_refs=set(selected_by_ref),
+    )
 
     redacted, markdown, _serialized = finalize_output(
         canonical=canonical,

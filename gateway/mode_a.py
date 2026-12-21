@@ -8,12 +8,20 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from gateway.config import build_project_cheat_sheet
-from gateway.llm_client import CompletionResult, LocalOpenAIClient
-from gateway.models import GatewayConfig, Message, PolicyStats, ValidationError
+from gateway.llm_client import CompletionResult, LocalOpenAIClient, SAFE_MODEL_RE, VALID_EFFORTS
+from gateway.models import (
+    GatewayConfig,
+    GatewayConfigError,
+    GatewayUnavailableError,
+    Message,
+    PolicyStats,
+    ValidationError,
+)
 from gateway.pipeline import (
     finalize_output,
     infer_project_id,
@@ -62,6 +70,7 @@ class DailyResult:
     chunk_count: int
     backend: str
     archive_paths: tuple[Path, Path] | None = None
+    restored_model: str | None = None
 
 
 def _clip(text: str, limit: int = 800) -> str:
@@ -399,10 +408,15 @@ def run_daily(
     mock: bool = False,
     save_archive: bool = True,
     prune_ref_day: date | None = None,
+    restore_model: str | None = None,
+    auto_swap: bool = True,
 ) -> DailyResult:
-    """Execute Mode A: fetch -> deterministic filter -> local chunk extraction -> PII redact -> leak guard -> save."""
+    """Execute Mode A: fetch -> deterministic filter -> (optional swap) -> local chunk extraction -> PII redact -> leak guard -> save."""
     if not DAY_RE.match(day_str):
         raise ValueError(f"day must be YYYY-MM-DD, got {day_str!r}")
+    chosen_effort = (effort or "medium").strip().lower()
+    if chosen_effort not in VALID_EFFORTS:
+        raise GatewayConfigError(f"unsupported effort {effort!r}; expected one of {sorted(VALID_EFFORTS)}")
     target_day = date.fromisoformat(day_str)
     tz = ZoneInfo(config.timezone)
     since = datetime.combine(target_day, dt_time.min, tzinfo=tz)
@@ -426,36 +440,91 @@ def run_daily(
             api_key_env=config.local_api_key_env,
         )
 
-    for chunk in chunks:
-        if mock:
-            raw_chunk_out = _mock_extract_chunk(chunk, config, tz)
-        else:
-            assert active_client is not None
-            prompt = build_daily_chunk_prompt(
-                owner_name=config.owner_name,
-                day=day_str,
-                timezone=config.timezone,
-                section=chunk.section,
-                chunk_label=chunk.label,
-                cheat_sheet=cheat_sheet,
-                payload=chunk.payload,
+    target_restore = (
+        restore_model.strip()
+        if restore_model is not None
+        else (config.local_query_model if (auto_swap and config.auto_swap_models) else "")
+    )
+    if target_restore and not SAFE_MODEL_RE.fullmatch(target_restore):
+        raise GatewayConfigError(f"invalid restore_model alias: {target_restore!r}")
+    can_swap = (
+        not mock
+        and bool(chunks)
+        and active_client is not None
+        and callable(getattr(active_client, "preload_model", None))
+        and bool(target_restore)
+        and target_restore != active_client.model
+    )
+    local_activated = False
+    restored_model: str | None = None
+
+    if can_swap:
+        assert active_client is not None
+        try:
+            ok_pre, _ = active_client.preload_model(active_client.model)
+            if ok_pre:
+                local_activated = True
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"privacy-gateway: pre-daily model swap failed ({type(exc).__name__})",
+                file=sys.stderr,
             )
-            res: CompletionResult = active_client.complete_json(
-                prompt,
-                schema=DAILY_CHUNK_SCHEMAS[chunk.section],
-                effort=effort,
+
+    try:
+        for chunk in chunks:
+            if mock:
+                raw_chunk_out = _mock_extract_chunk(chunk, config, tz)
+            else:
+                assert active_client is not None
+                prompt = build_daily_chunk_prompt(
+                    owner_name=config.owner_name,
+                    day=day_str,
+                    timezone=config.timezone,
+                    section=chunk.section,
+                    chunk_label=chunk.label,
+                    cheat_sheet=cheat_sheet,
+                    payload=chunk.payload,
+                )
+                try:
+                    res: CompletionResult = active_client.complete_json(
+                        prompt,
+                        schema=DAILY_CHUNK_SCHEMAS[chunk.section],
+                        effort=chosen_effort,
+                    )
+                    local_activated = True
+                except GatewayUnavailableError:
+                    raise
+                except Exception:
+                    # Server answered (e.g. validation/refusal/HTTP error) and may have loaded `active_client.model`.
+                    local_activated = True
+                    raise
+                raw_chunk_out = res.parsed
+            # Check complete raw chunk JSON BEFORE validate_daily_chunk normalizes/drops unexpected keys.
+            assert_no_leaks(json.dumps(raw_chunk_out, ensure_ascii=False), "", private_ids, private_markers)
+            merged[chunk.section].extend(
+                validate_daily_chunk(
+                    chunk.section,
+                    raw_chunk_out,
+                    config=config,
+                    chunk_messages=chunk.messages,
+                )
             )
-            raw_chunk_out = res.parsed
-        # Check complete raw chunk JSON BEFORE validate_daily_chunk normalizes/drops unexpected keys.
-        assert_no_leaks(json.dumps(raw_chunk_out, ensure_ascii=False), "", private_ids, private_markers)
-        merged[chunk.section].extend(
-            validate_daily_chunk(
-                chunk.section,
-                raw_chunk_out,
-                config=config,
-                chunk_messages=chunk.messages,
-            )
-        )
+    finally:
+        if can_swap and local_activated and active_client is not None:
+            try:
+                ok_rest, _ = active_client.preload_model(target_restore)
+                if ok_rest:
+                    restored_model = target_restore
+                else:
+                    print(
+                        f"privacy-gateway: post-daily swap back to {target_restore} skipped",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"privacy-gateway: post-daily swap back to {target_restore} failed ({type(exc).__name__})",
+                    file=sys.stderr,
+                )
 
     redacted, markdown, serialized = finalize_output(
         canonical=merged,
@@ -483,4 +552,5 @@ def run_daily(
         chunk_count=len(chunks),
         backend=backend,
         archive_paths=archive_paths,
+        restored_model=restored_model,
     )

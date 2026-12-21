@@ -147,3 +147,10 @@ class GatewayConfig:
     query_default_effort: str = "medium"
     archive_retention_days: int = 30
     extra_private_markers: tuple[str, ...] = field(default_factory=tuple)
+    local_query_model: str = ""
+    auto_swap_models: bool = True
+
+    @property
+    def effective_query_model(self) -> str:
+        """Model used for Mode B queries (defaults to `local_model` when `local_query_model` is unset)."""
+        return self.local_query_model or self.local_model

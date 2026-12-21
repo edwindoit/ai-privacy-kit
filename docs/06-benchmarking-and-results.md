@@ -75,6 +75,27 @@ Switching Mode B from verbose 15-finding full-metadata JSON to **compact `ref`-h
 | Completion tokens / decode | 3,785 tok / 205.6 s | **1,279 tok / 73.1 s** | **-66% tokens · 2.81x faster decode** |
 | Total local inference | 247.3 s (`4m 07s`) | **109.6 s (`1m 49s`)** | **2.26x faster** (`0` fallbacks, `8/8` grounded) |
 
+#### Fast Local Model Sweep & Offline Prompt Optimization (10 Frozen Compact-Ref Cases)
+To push interactive Mode B lookups under 30 seconds without sacrificing privacy, we benchmarked 6 local model/effort combinations on a frozen 10-case compact-ref suite (7 multi-channel work queries + 3 privacy/negative controls) on a 64 GB unified-memory laptop (plus one 12B fallback on a 32 GB always-on host):
+
+| Model & Effort | Valid JSON | Hard Leaks | Median Latency | Max Latency | Distinct Work Chats | Privacy Controls | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Muse-Glimmer-1.5-30B Q4_K` (`medium`, ref) | 10/10 | 0 | 76.7 s | 119.1 s | 28 | **3/3** | 0 role flips; highest standalone summary precision |
+| `Muse-Glimmer-1.5-30B Q4_K` (`low`) | 10/10 | 0 | 62.8 s | 92.4 s | 28 | **3/3** | 0 role flips; zero swaps needed with Mode A |
+| `Qwen4-35B-A3B Q4` (`none`, baseline prompt) | 10/10 | 0 | 22.2 s | 27.4 s | 32 | **3/3** | 3.5x faster (~73 tok/s), but 2 empty `not_found` summaries & 3 raw `(rN)` tokens |
+| **`Qwen4-35B-A3B Q4` (`none`, privacy-first prompt)** | **10/10** | **0** | **21.1 s** | **24.5 s** | **28** | **3/3** | **3.6x faster**, +9.4 pp ref overlap vs baseline, 0 empty summaries, 0 raw refs after cleanup; 2 sender/recipient flips on ambiguous phrasing |
+| `Qwen4-35B-A3B Q4` (`low`, privacy-first prompt) | 10/10 | 0 | 33.8 s | 75.8 s | **29** | 2/3* | Fixed most no-think misses; still had 1 header-vs-body role flip & a 75.8 s tail spike |
+| `Gemma 4 12B` (`none`, 32 GB host) | 10/10 | 0 | 164.0 s | 212.5 s | — | 3/3 | Too slow on smaller host bandwidth |
+| `Inkling-2-Mini Q8` (`low`) | 6/10 | 0 | 280.9 s | timeout | — | — | 4/10 timeouts on dense multi-chat prompts |
+
+*\*0 private leaks: on one personal-topic negative control, `Qwen4 low` over-matched social posts inside an allowed work channel rather than any private chat.*
+
+**Key findings from offline prompt optimization (5 Propose–Probe–Compose iterations on `Qwen4-35B-A3B Q4`):**
+1. **Model-specific effort incompatibilities:** `Muse-Glimmer-1.5-30B` hung under `enable_thinking: false` with strict JSON schema constraints, whereas `Qwen4-35B-A3B` rejected `reasoning_effort="medium"` with HTTP 400 (supporting `none`, `low`, `high`, `xhigh`). Fail-fast model/effort validation avoids silent stalls.
+2. **Keep `summary` before `findings` for non-thinking MoE models:** Reordering JSON keys to `findings`-first dropped baseline chat recall from `89.3%` to `67.9%` — when thinking is disabled, generating `summary` first acts as a global cross-chat scan step.
+3. **Privacy controls must be hard pass/fail gates in automated prompt tuning:** Recall-first prompt rewrites pushed raw reference overlap up to `79.2%` (`+15 pp`), but slipped an `[UNLISTED]` non-work chat on a negative control. Promoting the hard `[UNLISTED]` exclusion rule to **Rule 1** (`p5-privacy-first`) restored `3/3` controls while retaining `+9.4 pp` ref overlap and `21.1 s` median latency.
+4. **Honest speed-vs-trust trade-off:** Manual line-by-line review showed that turning thinking off (`effort="none"`) produced equal chat coverage (`28` vs `28`) at **3.6x lower latency** (`21.1 s` vs `76.7 s`), making it well suited for on-demand agent lookups where grounded excerpts are also inspected — while `Muse-Glimmer-1.5-30B` (`low` `62.8 s` / `medium` `76.7 s`) remains stronger when zero sender/recipient inversions are required (such as unattended nightly Mode A digests). Using `local_llm.query_model` + automatic Mode A swap (`5.5–6.9 s` per `POST /models/load` swap on a 64 GB unified-memory laptop) lets both coexist on one machine.
+
 ---
 
 ### Layer 3 — Structured PII & Secret Redactor Audit (64 Real Gateway Outputs)
@@ -117,7 +138,7 @@ Local open-weight models improve every few months. The single highest-leverage h
 | Mode / Track | Quality Priority | Speed Priority | Current Bottleneck | What New Models Unlock |
 |---|---|---|---|---|
 | **Mode A (Nightly daily digest)** | **Critical** (must hit ~94%+ fact recall, ~98% project accuracy, 0 leaks so downstream weekly/time-tracking agents stay reliable) | **Moderate** (5–10 min unattended overnight is completely fine) | Reading dense multilingual threads without dropping subtle decisions | Stronger dense or MoE local readers push recall closer to 98%+ and allow tighter compression |
-| **Mode B (Scoped on-demand query)** | **High** (grounded citations, 0 leaks, ~90%+ focused recall) | **High** (~1.5–2 min today works for deliberate lookups, not yet "instant" interactive chat) | Latency at 28k context (`medium` effort) | Faster sparse MoE models, better prompt caching, and faster Apple Silicon / GPU bandwidth to push scoped queries **under 30–60 s** at equal or higher recall |
+| **Mode B (Scoped on-demand query)** | **High** (grounded citations, 0 leaks, broad chat coverage) | **High** (`~21 s` on no-think MoE or `~34 s` at `low` effort; `~63 s` on dense `low` when maximum standalone summary accuracy matters) | Trade-off between no-think speed (~21 s, occasional subtle role flips) and light-thinking precision | Stronger sparse MoE models that eliminate role flips even at `none`/`low` effort while keeping `<25 s` interactive latency |
 | **Track 2 (Fine-tuned LoRA triage gate)** | **High** (must clear both `>= 95%` recall and `<= 12%` FP on skip) | **High** (runs every 30 min on an always-on 32 GB box; ~13 s/check today) | Training data volume + fitting rich thread context in ~10 GB RAM | Stronger 8B–14B base models (and later testing dedicated fast classifiers) to clear both bars with even lower latency |
 
 ### Repeatable New-Model Upgrade Loop
