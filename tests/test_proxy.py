@@ -1,0 +1,2065 @@
+#!/usr/bin/env python3
+"""Comprehensive tests for Wave 3 Track B: Local Streaming Privacy Proxy & Audit Telemetry."""
+
+from __future__ import annotations
+
+import ast
+import http.client
+import http.server
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gateway import core  # noqa: E402
+from gateway.core.airlock import AirlockConfig  # noqa: E402
+from gateway.core.contracts import (  # noqa: E402
+    AUDIT_SCHEMA_VERSION,
+    ContractValidationError,
+    EgressBlockedError,
+    GatewayAuditRecord,
+    ModelPricing,
+    Preset,
+    RoutingDecision,
+    SensitivityLevel,
+    SpendBudget,
+    Tier,
+)
+from gateway.core.egress import SpendGuard  # noqa: E402
+from gateway.core.proxy import (  # noqa: E402
+    HttpUpstreamDispatcher,
+    PrivacyProxyServer,
+    ProxyAuthError,
+    ProxyBindError,
+    ProxyConfig,
+    SECURITY_HEADERS,
+    UpstreamEndpoint,
+    UpstreamRequest,
+    UpstreamResult,
+    _SessionStore,
+    load_bearer_token,
+    parse_strict_json,
+    resolve_preset_and_model,
+    validate_bind_host,
+    validate_host_header,
+)
+from gateway.core.router import PrivacyRouter, TierAvailability  # noqa: E402
+from gateway.core.telemetry import (  # noqa: E402
+    AuditLedger,
+    TelemetrySecurityError,
+    build_audit_record,
+    sanitize_audit_text,
+    sanitize_error_code,
+    serialize_audit_entry,
+)
+
+CORE_DIR = Path(core.__file__).resolve().parent
+
+
+def _make_high_entropy_token() -> str:
+    return "tok_" + secrets.token_urlsafe(32)
+
+
+def _write_token_file(directory: Path, name: str, token: str, mode: int = 0o600) -> Path:
+    path = directory / name
+    path.write_text(token + "\n", encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+def _http_raw_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    host_header: str | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection(host, port, timeout=10.0)
+    try:
+        req_headers: dict[str, str] = {}
+        if host_header is not None:
+            req_headers["Host"] = host_header
+        if body is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+            req_headers["Content-Length"] = str(len(body))
+        if headers:
+            req_headers.update(headers)
+        conn.putrequest(method, path, skip_host=(host_header is not None))
+        for k, v in req_headers.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        if body is not None:
+            conn.send(body)
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, raw
+    finally:
+        conn.close()
+
+
+def _parse_sse_events(raw: bytes) -> list[tuple[str | None, str]]:
+    text = raw.decode("utf-8")
+    events: list[tuple[str | None, str]] = []
+    for block in text.split("\n\n"):
+        block = block.strip()
+        if not block:
+            continue
+        event_name: str | None = None
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append((event_name, "\n".join(data_lines)))
+    return events
+
+
+class _RecordingDispatcher:
+    """Fake upstream dispatcher recording masked outbound requests and emitting controlled replies."""
+
+    def __init__(self, *, mode: str = "echo", split_chunks: bool = False, multi_block: bool = False) -> None:
+        self.mode = mode
+        self.split_chunks = split_chunks
+        self.multi_block = multi_block
+        self.requests: list[UpstreamRequest] = []
+
+    def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+        self.requests.append(request)
+        token_re = re.compile(r"<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+        all_text = "\n".join(
+            ([request.system] if request.system else []) + [m["content"] for m in request.messages]
+        )
+        tokens = token_re.findall(all_text)
+        if tokens:
+            reply = "Reviewed for " + " and ".join(tokens) + " — approved."
+        else:
+            reply = f"Local reply: {request.messages[-1]['content']}"
+
+        if not request.stream:
+            return UpstreamResult(
+                provider_id="mock-upstream",
+                model=request.model,
+                content=reply,
+                input_tokens=42,
+                output_tokens=18,
+                actual_cost_usd=0.0004 if request.decision.tier != Tier.TIER_1_LOCAL else 0.0,
+            )
+
+        if self.multi_block and len(tokens) >= 2:
+            # Split tokens aggressively across chunk boundaries in TWO separate Anthropic blocks.
+            t0, t1 = tokens[0], tokens[1]
+            b0 = f"Primary contact: {t0}."
+            b1 = f"Reachable at {t1} anytime."
+            chunks: list[tuple[int, str]] = []
+            # Slice every 3 characters so every <<...>> token crosses multiple SSE delta events.
+            for idx in range(0, len(b0), 3):
+                chunks.append((0, b0[idx : idx + 3]))
+            for idx in range(0, len(b1), 3):
+                chunks.append((1, b1[idx : idx + 3]))
+            return UpstreamResult(
+                provider_id="mock-upstream-stream",
+                model=request.model,
+                chunks=chunks,
+                input_tokens=50,
+                output_tokens=25,
+                actual_cost_usd=0.0005,
+            )
+
+        if self.split_chunks:
+            # Slice every 3 characters to split every <<PERSON_...>> / <<EMAIL_...>> token mid-marker.
+            str_chunks = [reply[i : i + 3] for i in range(0, len(reply), 3)]
+            return UpstreamResult(
+                provider_id="mock-upstream-stream",
+                model=request.model,
+                chunks=str_chunks,
+                input_tokens=45,
+                output_tokens=20,
+                actual_cost_usd=0.0005,
+            )
+
+        return UpstreamResult(
+            provider_id="mock-upstream-stream",
+            model=request.model,
+            chunks=[reply],
+            input_tokens=45,
+            output_tokens=20,
+            actual_cost_usd=0.0005,
+        )
+
+
+def _default_availability() -> TierAvailability:
+    pricing = {
+        "frontier-airlock": ModelPricing(
+            model="frontier-airlock", input_usd_per_1m=2.0, output_usd_per_1m=8.0, provider="frontier"
+        ),
+        "gpt-5.4": ModelPricing(
+            model="gpt-5.4", input_usd_per_1m=2.5, output_usd_per_1m=10.0, provider="openai"
+        ),
+        "claude-sonnet": ModelPricing(
+            model="claude-sonnet", input_usd_per_1m=3.0, output_usd_per_1m=15.0, provider="anthropic"
+        ),
+        "tee-flash": ModelPricing(
+            model="tee-flash", input_usd_per_1m=0.5, output_usd_per_1m=1.5, provider="tee"
+        ),
+    }
+    return TierAvailability(
+        local_available=True,
+        local_fast=True,
+        local_model="local-default",
+        tee_available=True,
+        tee_attested=True,
+        tee_model="tee-flash",
+        frontier_available=True,
+        airlock_model="frontier-airlock",
+        split_available=False,
+        split_distinct_operators=0,
+        pricing=pricing,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Purity, Stdlib-Only & Core DAG Tests
+# ---------------------------------------------------------------------------
+
+
+class ProxyAndTelemetryPurityTests(unittest.TestCase):
+    """Ensure `core/telemetry.py` and `core/proxy.py` use stdlib only and contain zero private data."""
+
+    def test_stdlib_only_and_acyclic_core_dag(self) -> None:
+        allowed_internal: dict[str, set[str]] = {
+            "telemetry": {"contracts"},
+            "proxy": {"contracts", "egress", "router", "airlock", "telemetry", "tier2_tee", "splitter"},
+        }
+        for mod_name, allowed_deps in allowed_internal.items():
+            path = CORE_DIR / f"{mod_name}.py"
+            self.assertTrue(path.is_file(), f"Missing module {path}")
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            found_internal: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    self.assertLessEqual(
+                        node.level, 1, f"{mod_name}.py must not use parent-package relative imports"
+                    )
+                    if node.level == 1:
+                        if node.module:
+                            found_internal.add(node.module.split(".")[0])
+                        else:
+                            found_internal.update(a.name for a in node.names)
+                    elif node.level == 0 and node.module:
+                        top = node.module.split(".")[0]
+                        self.assertIn(
+                            top,
+                            sys.stdlib_module_names,
+                            f"{mod_name}.py imports non-stdlib module {node.module!r}",
+                        )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertIn(
+                            top,
+                            sys.stdlib_module_names,
+                            f"{mod_name}.py imports non-stdlib module {alias.name!r}",
+                        )
+            unexpected = found_internal - allowed_deps
+            self.assertEqual(unexpected, set(), f"{mod_name}.py had unexpected core imports: {unexpected}")
+
+    def test_zero_private_strings_paths_or_real_tailscale_ips(self) -> None:
+        forbidden_patterns = (
+            r"/" + r"(?:Users|home)/",
+            r"routing\.toml",
+            r"infra\.routines",
+        )
+        compiled = [re.compile(p, re.IGNORECASE) for p in forbidden_patterns]
+        for mod_name in ("telemetry", "proxy"):
+            src = (CORE_DIR / f"{mod_name}.py").read_text(encoding="utf-8")
+            for pat in compiled:
+                self.assertIsNone(
+                    pat.search(src),
+                    f"Purity violation in {mod_name}.py: matched {pat.pattern!r}",
+                )
+
+
+# ---------------------------------------------------------------------------
+# 2. AuditLedger & Redaction Safety Guard Tests
+# ---------------------------------------------------------------------------
+
+
+class AuditLedgerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_audit_ledger_enforces_0600_permissions_and_rejects_symlinks(self) -> None:
+        ledger_path = self.root / "audit" / "gateway_audit.jsonl"
+        ledger = AuditLedger(ledger_path)
+
+        decision = RoutingDecision(
+            tier=Tier.TIER_1_LOCAL,
+            preset=Preset.LOCAL,
+            reason="On-device local model",
+            leaves_machine_summary="Zero bytes leave local hardware.",
+            fallback_policy="none",
+            estimated_max_cost_usd=0.0,
+            detected_sensitivity=SensitivityLevel.HIGH,
+            selected_model="local-default",
+        )
+        rec = build_audit_record(
+            request_id="req_001",
+            routing=decision,
+            outcome="ok",
+            egress_bytes=0,
+            settled_cost_usd=0.0,
+            latency_ms=14.2,
+            entities_masked_counts={},
+        )
+        ledger.record(rec, provider_ids=("local-ollama",))
+
+        st = os.lstat(ledger_path)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+
+        # Even if permissions are externally loosened, the next append re-hardens via descriptor fchmod.
+        os.chmod(ledger_path, 0o644)
+        ledger.record(rec, provider_ids=("local-ollama",))
+        self.assertEqual(stat.S_IMODE(os.lstat(ledger_path).st_mode), 0o600)
+
+        # Symlink target must be rejected.
+        real_file = self.root / "real.jsonl"
+        real_file.write_text("", encoding="utf-8")
+        sym_target = self.root / "link.jsonl"
+        os.symlink(real_file, sym_target)
+        with self.assertRaises(TelemetrySecurityError):
+            AuditLedger(sym_target)
+
+        # Symlink ancestor directory must be rejected.
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir()
+        sym_dir = self.root / "sym_dir"
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(TelemetrySecurityError):
+            AuditLedger(sym_dir / "audit.jsonl")
+
+    def test_redaction_guard_scrubs_secrets_and_pii_from_summary_and_error_code(self) -> None:
+        ledger_path = self.root / "scrubbed.jsonl"
+        ledger = AuditLedger(ledger_path)
+
+        dirty_summary = (
+            "Failed for alice.smith@example.org with key sk-proj-SecretTokenValue1234567890 "
+            "and IBAN NL93DEMO0123456789 and Bearer superSecretAuthToken9999\nINJECTED_LINE"
+        )
+        scrubbed = sanitize_audit_text(dirty_summary)
+        self.assertNotIn("alice.smith@example.org", scrubbed)
+        self.assertNotIn("sk-proj-SecretTokenValue1234567890", scrubbed)
+        self.assertNotIn("NL93DEMO0123456789", scrubbed)
+        self.assertNotIn("superSecretAuthToken9999", scrubbed)
+        self.assertNotIn("\n", scrubbed)
+
+        self.assertEqual(
+            sanitize_error_code("err_sk-proj-SecretTokenValue1234567890"),
+            "redacted_error",
+        )
+        self.assertEqual(sanitize_error_code("upstream_timeout\r\nfake"), "upstream_timeout_fake")
+
+        decision = RoutingDecision(
+            tier=Tier.TIER_3A_AIRLOCK,
+            preset=Preset.SAFE_FRONTIER,
+            reason="Airlock frontier call",
+            leaves_machine_summary=dirty_summary,
+            fallback_policy="none",
+            estimated_max_cost_usd=0.012,
+            detected_sensitivity=SensitivityLevel.MEDIUM,
+            selected_model="frontier-airlock",
+        )
+        rec = build_audit_record(
+            request_id="req_002",
+            routing=decision,
+            outcome="error",
+            egress_bytes=256,
+            settled_cost_usd=0.002,
+            entities_masked_counts={"PERSON": 2, "EMAIL": 1},
+            provider_calls_metadata=[
+                {
+                    "provider_id": "frontier-a",
+                    "prompt": "RAW PROMPT MUST BE STRIPPED",
+                    "api_key": "sk-proj-MustNeverPersist999999999",
+                    "bytes_outbound": 256,
+                }
+            ],
+        )
+        persisted = ledger.record(
+            rec,
+            provider_ids=("frontier-a",),
+            error_code="auth_fail_alice@example.org",
+            leaves_machine_summary=dirty_summary,
+        )
+        self.assertEqual(persisted["error_code"], "redacted_error")
+
+        raw_disk = ledger_path.read_text(encoding="utf-8")
+        for forbidden in (
+            "alice.smith@example.org",
+            "sk-proj-SecretTokenValue1234567890",
+            "NL93DEMO0123456789",
+            "superSecretAuthToken9999",
+            "RAW PROMPT MUST BE STRIPPED",
+            "sk-proj-MustNeverPersist999999999",
+        ):
+            self.assertNotIn(forbidden, raw_disk)
+
+        recent = ledger.recent(limit=10)
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]["schema_version"], AUDIT_SCHEMA_VERSION)
+        self.assertEqual(recent[0]["entities_masked_counts"], {"PERSON": 2, "EMAIL": 1})
+
+        stats = ledger.summary_stats()
+        self.assertEqual(stats["total_requests"], 1)
+        self.assertEqual(stats["error_requests"], 1)
+        self.assertEqual(stats["total_bytes_outbound"], 256)
+        self.assertEqual(stats["total_entities_masked"], 3)
+        self.assertEqual(stats["entities_masked_by_type"], {"PERSON": 2, "EMAIL": 1})
+
+
+# ---------------------------------------------------------------------------
+# 3. Bind Policy, Bearer Auth, Host Header, Size Limit & Strict JSON Tests
+# ---------------------------------------------------------------------------
+
+
+class BindAndAuthPolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_bind_policy_refuses_wildcard_lan_and_public_ips(self) -> None:
+        for illegal_host in (
+            "0.0.0.0",
+            "::",
+            "192.168.1.42",
+            "10.0.0.15",
+            "172.16.4.9",
+            "8.8.8.8",
+            "example.com",
+            "169.254.1.1",
+        ):
+            with self.assertRaises(ProxyBindError, msg=f"Should refuse {illegal_host}"):
+                validate_bind_host(illegal_host, allow_tailscale_bind=False)
+            with self.assertRaises(ProxyBindError, msg=f"Should refuse {illegal_host} even with Tailscale enabled"):
+                validate_bind_host(illegal_host, allow_tailscale_bind=True)
+
+        # Synthetic Tailscale CGNAT address refused unless allow_tailscale_bind=True.
+        with self.assertRaises(ProxyBindError):
+            validate_bind_host("100.64.12.34", allow_tailscale_bind=False)
+
+        self.assertEqual(validate_bind_host("127.0.0.1"), ("127.0.0.1", "loopback"))
+        self.assertEqual(validate_bind_host("localhost"), ("127.0.0.1", "loopback"))
+        self.assertEqual(validate_bind_host("::1"), ("::1", "loopback"))
+        self.assertEqual(
+            validate_bind_host("100.64.12.34", allow_tailscale_bind=True),
+            ("100.64.12.34", "tailscale"),
+        )
+
+    def test_tailscale_bind_requires_valid_0600_token_file_or_secret_env(self) -> None:
+        # Missing token -> refused before bind.
+        with self.assertRaises(ProxyAuthError):
+            PrivacyProxyServer(ProxyConfig(host="100.64.12.34", port=0, allow_tailscale_bind=True))
+
+        # World-readable 0644 token file -> refused.
+        good_token = _make_high_entropy_token()
+        bad_644 = _write_token_file(self.root, "token_644", good_token, mode=0o644)
+        with self.assertRaises(ProxyAuthError):
+            PrivacyProxyServer(
+                ProxyConfig(host="100.64.12.34", port=0, allow_tailscale_bind=True, token_file=bad_644)
+            )
+
+        # Group-readable 0640 token file -> refused.
+        bad_640 = _write_token_file(self.root, "token_640", good_token, mode=0o640)
+        with self.assertRaises(ProxyAuthError):
+            load_bearer_token(token_file=bad_640)
+
+        # Symlink token file -> refused even if target is 0600.
+        good_600 = _write_token_file(self.root, "token_600", good_token, mode=0o600)
+        sym_tok = self.root / "token_link"
+        os.symlink(good_600, sym_tok)
+        with self.assertRaises(ProxyAuthError):
+            load_bearer_token(token_file=sym_tok)
+
+        # Low-entropy token -> refused.
+        weak_file = _write_token_file(self.root, "token_weak", "a" * 40, mode=0o600)
+        with self.assertRaises(ProxyAuthError):
+            load_bearer_token(token_file=weak_file)
+
+        # Valid 0600 high-entropy token file -> accepted cleanly.
+        srv = PrivacyProxyServer(
+            ProxyConfig(
+                host="100.64.12.34",
+                port=0,
+                allow_tailscale_bind=True,
+                token_file=good_600,
+                audit_ledger_path=self.root / "ts_audit.jsonl",
+            )
+        )
+        self.assertEqual(srv.bind_mode, "tailscale")
+        self.assertTrue(srv.auth_required)
+        srv.shutdown()
+
+        # Explicit secret env var also works.
+        with mock.patch.dict(os.environ, {"TEST_PRIVACY_PROXY_TOKEN": good_token}):
+            srv_env = PrivacyProxyServer(
+                ProxyConfig(
+                    host="100.64.12.34",
+                    port=0,
+                    allow_tailscale_bind=True,
+                    token_env_var="TEST_PRIVACY_PROXY_TOKEN",
+                    audit_ledger_path=self.root / "ts_env_audit.jsonl",
+                )
+            )
+            self.assertEqual(srv_env.bind_mode, "tailscale")
+            self.assertTrue(srv_env.auth_required)
+            srv_env.shutdown()
+
+    def test_live_bearer_auth_dns_rebinding_413_and_strict_json(self) -> None:
+        token = _make_high_entropy_token()
+        token_file = _write_token_file(self.root, "proxy.token", token, mode=0o600)
+        dispatcher = _RecordingDispatcher()
+
+        # Server with bearer auth enabled and small max_body_bytes to test 413 cleanly.
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allow_tailscale_bind=False,
+            token_file=token_file,
+            max_body_bytes=512,
+            audit_ledger_path=self.root / "sec_audit.jsonl",
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            # 1. GET /health exempt from bearer auth, includes security headers, exposes no secrets.
+            status, hdrs, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/health")
+            self.assertEqual(status, 200)
+            for k, v in SECURITY_HEADERS:
+                self.assertEqual(hdrs.get(k.lower()), v)
+            health = json.loads(raw.decode("utf-8"))
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["bind_mode"], "loopback")
+            self.assertTrue(health["auth_required"])
+            self.assertNotIn(token, raw.decode("utf-8"))
+
+            # 2. Non-/health endpoints enforce constant-time Bearer auth.
+            status, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/audit/recent")
+            self.assertEqual(status, 401)
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/audit/recent",
+                headers={"Authorization": "Bearer wrong-token-value-1234567890"},
+            )
+            self.assertEqual(status, 401)
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/audit/recent",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 200)
+
+            # 3. DNS rebinding protection: reject attacker Host headers AND .ts.net when disabled.
+            for bad_host in (
+                f"evil.example:{srv.port}",
+                f"127.0.0.1.evil.example:{srv.port}",
+                f"node.tailnet.ts.net:{srv.port}",
+                "127.0.0.1:9999",
+            ):
+                status, hdrs, _ = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/health", host_header=bad_host
+                )
+                self.assertEqual(status, 403, f"Expected 403 for Host={bad_host!r}")
+                self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+
+            # Valid Host headers succeed.
+            for good_host in (f"localhost:{srv.port}", f"127.0.0.1:{srv.port}", f"[::1]:{srv.port}"):
+                status, _, _ = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/health", host_header=good_host
+                )
+                self.assertEqual(status, 200, f"Expected 200 for Host={good_host!r}")
+
+            # 4. Oversized body (> 512 bytes) -> 413 Payload Too Large.
+            oversized = json.dumps(
+                {"model": "local-default", "messages": [{"role": "user", "content": "x" * 700}]}
+            ).encode("utf-8")
+            status, hdrs, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=oversized,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 413)
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+            # 5. Strict JSON rejects duplicate keys and NaN/Infinity.
+            dup_json = b'{"model":"a","model":"b","messages":[{"role":"user","content":"hi"}]}'
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=dup_json,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 400)
+
+            nan_json = b'{"model":"a","temperature":NaN,"messages":[{"role":"user","content":"hi"}]}'
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=nan_json,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 400)
+
+            inf_json = b'{"model":"a","top_p":Infinity,"messages":[{"role":"user","content":"hi"}]}'
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=inf_json,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 400)
+
+        # Verify .ts.net Host header IS permitted when allow_tailscale_bind=True (with valid 0600 token).
+        cfg_ts = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allow_tailscale_bind=True,
+            token_file=token_file,
+            audit_ledger_path=self.root / "sec_ts_audit.jsonl",
+        )
+        with PrivacyProxyServer(cfg_ts, availability=_default_availability(), dispatcher=dispatcher) as srv_ts:
+            status, _, _ = _http_raw_request(
+                "127.0.0.1", srv_ts.port, "GET", "/health", host_header=f"box.demo.ts.net:{srv_ts.port}"
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(
+                validate_host_header(
+                    ["evil.ts.net.attacker.com"],
+                    bind_host="127.0.0.1",
+                    bind_port=srv_ts.port,
+                    allow_tailscale_bind=True,
+                )
+            )
+
+
+# ---------------------------------------------------------------------------
+# 4. OpenAI /v1/chat/completions Non-Streaming & SSE Streaming Airlock Tests
+# ---------------------------------------------------------------------------
+
+
+class OpenAIProxyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_openai_non_streaming_airlock_masks_outbound_and_rehydrates(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        audit_path = self.root / "openai_audit.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            prompt = (
+                "Client: Clara Vance (clara.vance@example.org, +31 6 5550 1928). "
+                "Please draft a short contract summary."
+            )
+            payload = {
+                "model": "privacy:safe-frontier/gpt-5.4",
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            status, hdrs, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            self.assertEqual(hdrs.get("x-privacy-tier"), Tier.TIER_3A_AIRLOCK.value)
+            self.assertEqual(hdrs.get("x-privacy-preset"), Preset.SAFE_FRONTIER.value)
+            self.assertGreater(int(hdrs.get("x-privacy-entities-masked", "0")), 0)
+
+            # Outbound message seen by upstream MUST NOT contain real PII!
+            self.assertEqual(len(dispatcher.requests), 1)
+            outbound_text = dispatcher.requests[0].messages[0]["content"]
+            self.assertNotIn("Clara Vance", outbound_text)
+            self.assertNotIn("clara.vance@example.org", outbound_text)
+            self.assertNotIn("+31 6 5550 1928", outbound_text)
+            self.assertIn("<<PERSON_", outbound_text)
+            self.assertIn("<<EMAIL_", outbound_text)
+
+            # Client receives fully re-hydrated response!
+            resp = json.loads(raw.decode("utf-8"))
+            content = resp["choices"][0]["message"]["content"]
+            self.assertIn("Clara Vance", content)
+            self.assertIn("clara.vance@example.org", content)
+            self.assertNotIn("<<PERSON_", content)
+            self.assertNotIn("<<EMAIL_", content)
+
+    def test_openai_sse_streaming_rehydrates_split_tokens_without_flashing_markers(self) -> None:
+        dispatcher = _RecordingDispatcher(split_chunks=True)
+        audit_path = self.root / "openai_stream_audit.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            prompt = (
+                "Client: Jonas Richter (jonas.richter@example.net, +31 6 4411 2233). "
+                "Review the renewal contract."
+            )
+            payload = {
+                "model": "gpt-5.4",
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": True,
+            }
+            status, hdrs, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"X-Privacy-Preset": "safe-frontier"},
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+            self.assertEqual(hdrs.get("x-privacy-tier"), Tier.TIER_3A_AIRLOCK.value)
+            self.assertEqual(hdrs.get("x-privacy-preset"), Preset.SAFE_FRONTIER.value)
+
+            # Outbound was masked.
+            outbound = dispatcher.requests[0].messages[0]["content"]
+            self.assertNotIn("Jonas Richter", outbound)
+            self.assertNotIn("jonas.richter@example.net", outbound)
+
+            events = _parse_sse_events(raw)
+            self.assertEqual(events[-1][1], "[DONE]")
+
+            collected: list[str] = []
+            for _, data in events:
+                if data == "[DONE]":
+                    continue
+                obj = json.loads(data)
+                delta = obj["choices"][0]["delta"]
+                piece = delta.get("content", "")
+                if piece:
+                    # No partial raw marker may EVER flash in any streamed delta!
+                    self.assertNotIn("<<", piece)
+                    self.assertNotIn(">>", piece)
+                    self.assertNotIn("PERSON_", piece)
+                    self.assertNotIn("EMAIL_", piece)
+                    collected.append(piece)
+
+            full_text = "".join(collected)
+            self.assertIn("Jonas Richter", full_text)
+            self.assertIn("jonas.richter@example.net", full_text)
+            self.assertIn("+31 6 4411 2233", full_text)
+
+    def test_conflicting_preset_header_vs_model_prefix_fails_closed(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "conflict.jsonl")
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            payload = {
+                "model": "privacy:local/qwen4",
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"X-Privacy-Preset": "safe-frontier"},
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(len(dispatcher.requests), 0)
+
+    def test_local_preset_records_zero_bytes_outbound_and_forced_none_fallback(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        audit_path = self.root / "local_audit.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            payload = {
+                "model": "privacy:local/local-default",
+                "messages": [{"role": "user", "content": "Draft a private reflection note."}],
+            }
+            status, hdrs, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            self.assertEqual(hdrs.get("x-privacy-tier"), Tier.TIER_1_LOCAL.value)
+            self.assertEqual(hdrs.get("x-privacy-egress-bytes"), "0")
+
+            entries = srv.ledger.recent(limit=5)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["bytes_outbound"], 0)
+            self.assertEqual(entries[0]["fallback_policy"], "none")
+            self.assertEqual(entries[0]["selected_tier"], Tier.TIER_1_LOCAL.value)
+
+    def test_multi_turn_session_header_preserves_bijective_airlock_tokens(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "session_audit.jsonl")
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            for turn_idx, text in enumerate(
+                (
+                    "Client: Clara Vance (clara.vance@example.org). Start contract review.",
+                    "Follow-up for Clara Vance: confirm clause 9 pricing.",
+                ),
+                start=1,
+            ):
+                status, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": text}],
+                        }
+                    ).encode("utf-8"),
+                    headers={"X-Privacy-Session": "sess-contract-42"},
+                )
+                self.assertEqual(status, 200, f"turn {turn_idx} failed: {raw.decode('utf-8')}")
+                reply_text = json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"]
+                self.assertIn("Clara Vance", reply_text)
+
+            # Both turns must map Clara Vance to the exact same session-scoped token!
+            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+            t1 = tok_re.findall(dispatcher.requests[0].messages[0]["content"])
+            t2 = tok_re.findall(dispatcher.requests[1].messages[0]["content"])
+            self.assertTrue(t1 and t1 == t2, f"Expected consistent session token across turns: {t1} vs {t2}")
+
+            # Invalid session header format fails closed with 400.
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {"model": "privacy:local", "messages": [{"role": "user", "content": "Hi"}]}
+                ).encode("utf-8"),
+                headers={"X-Privacy-Session": "../bad session!"},
+            )
+            self.assertEqual(status, 400)
+
+
+# ---------------------------------------------------------------------------
+# 5. Anthropic /v1/messages Non-Streaming & SSE Streaming Airlock Tests
+# ---------------------------------------------------------------------------
+
+
+class AnthropicProxyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_anthropic_non_streaming_masks_system_and_messages_and_rehydrates(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "anth_audit.jsonl")
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            payload = {
+                "model": "privacy:safe-frontier/claude-sonnet",
+                "max_tokens": 256,
+                "system": "Author: Maya Lind (maya.lind@example.org). Assist with contract redlines.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Client: Owen Brooks (owen.brooks@example.net). Summarize clause 4.",
+                    }
+                ],
+                "stream": False,
+            }
+            status, hdrs, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(payload).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            self.assertEqual(hdrs.get("x-privacy-tier"), Tier.TIER_3A_AIRLOCK.value)
+
+            # Both `system` and `messages` MUST be masked outbound!
+            req = dispatcher.requests[0]
+            self.assertIsNotNone(req.system)
+            self.assertNotIn("Maya Lind", req.system or "")
+            self.assertNotIn("maya.lind@example.org", req.system or "")
+            self.assertNotIn("Owen Brooks", req.messages[0]["content"])
+            self.assertNotIn("owen.brooks@example.net", req.messages[0]["content"])
+
+            resp = json.loads(raw.decode("utf-8"))
+            self.assertEqual(resp["type"], "message")
+            self.assertEqual(resp["role"], "assistant")
+            text = resp["content"][0]["text"]
+            self.assertIn("Maya Lind", text)
+            self.assertIn("maya.lind@example.org", text)
+            self.assertIn("Owen Brooks", text)
+            self.assertIn("owen.brooks@example.net", text)
+            self.assertNotIn("<<PERSON_", text)
+
+    def test_anthropic_sse_streaming_per_block_rehydration_with_chunk_splits(self) -> None:
+        dispatcher = _RecordingDispatcher(multi_block=True)
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "anth_stream.jsonl")
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            payload = {
+                "model": "claude-sonnet",
+                "max_tokens": 512,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Client: Tessa Novak (tessa.novak@example.org). Draft vendor reply.",
+                    }
+                ],
+                "stream": True,
+            }
+            status, hdrs, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"X-Privacy-Preset": "safe-frontier"},
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+            self.assertEqual(hdrs.get("x-privacy-tier"), Tier.TIER_3A_AIRLOCK.value)
+
+            events = _parse_sse_events(raw)
+            event_names = [e[0] for e in events]
+            self.assertEqual(event_names[0], "message_start")
+            self.assertIn("content_block_start", event_names)
+            self.assertIn("content_block_delta", event_names)
+            self.assertIn("content_block_stop", event_names)
+            self.assertIn("message_delta", event_names)
+            self.assertEqual(event_names[-1], "message_stop")
+
+            blocks: dict[int, list[str]] = {}
+            for evt_name, data in events:
+                if evt_name != "content_block_delta":
+                    continue
+                obj = json.loads(data)
+                idx = obj["index"]
+                piece = obj["delta"]["text"]
+                # Zero raw markers may ever flash in any content_block_delta event!
+                self.assertNotIn("<<", piece)
+                self.assertNotIn(">>", piece)
+                self.assertNotIn("PERSON_", piece)
+                self.assertNotIn("EMAIL_", piece)
+                blocks.setdefault(idx, []).append(piece)
+
+            self.assertIn(0, blocks)
+            self.assertIn(1, blocks)
+            block0_text = "".join(blocks[0])
+            block1_text = "".join(blocks[1])
+            self.assertIn("Tessa Novak", block0_text)
+            self.assertIn("tessa.novak@example.org", block1_text)
+
+
+# ---------------------------------------------------------------------------
+# 6. /v1/audit/recent Zero-Leakage & Real HttpUpstreamDispatcher Tests
+# ---------------------------------------------------------------------------
+
+
+class AuditEndpointAndHttpDispatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_audit_recent_endpoint_and_0600_jsonl_leak_zero_pii_or_prompts(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        audit_path = self.root / "e2e_audit.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+
+        secret_prompt = (
+            "Client: Nadia Koster (nadia.koster@example.org, +31 6 8822 9911). "
+            "Confidential project zebra-alpha-99 contract review."
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            # 1. Safe-frontier Airlock call.
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": secret_prompt}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(status, 200)
+
+            # 2. Local zero-egress call.
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:local/local-default",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "Private local journal note zebra-beta-77"}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(status, 200)
+
+            # Query GET /v1/audit/recent.
+            status, hdrs, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/audit/recent?limit=10")
+            self.assertEqual(status, 200)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            audit_payload = json.loads(raw.decode("utf-8"))
+            self.assertEqual(audit_payload["schema_version"], AUDIT_SCHEMA_VERSION)
+            self.assertEqual(len(audit_payload["entries"]), 2)
+            self.assertEqual(audit_payload["stats"]["total_requests"], 2)
+            self.assertEqual(audit_payload["stats"]["zero_egress_requests"], 1)
+            self.assertGreater(audit_payload["stats"]["total_entities_masked"], 0)
+
+            # Verify strict 0600 permissions on disk.
+            self.assertEqual(stat.S_IMODE(os.lstat(audit_path).st_mode), 0o600)
+
+            # Verify ZERO raw prompts, names, emails, phones, or secrets in EITHER disk JSONL or HTTP output!
+            disk_text = audit_path.read_text(encoding="utf-8")
+            http_text = raw.decode("utf-8")
+            for leaked in (
+                "Nadia Koster",
+                "nadia.koster@example.org",
+                "+31 6 8822 9911",
+                "zebra-alpha-99",
+                "zebra-beta-77",
+                "Confidential project",
+            ):
+                self.assertNotIn(leaked, disk_text)
+                self.assertNotIn(leaked, http_text)
+
+    def test_http_upstream_dispatcher_streams_and_blocks_redirects(self) -> None:
+        # Spin up a tiny loopback fake upstream that supports /ok, /stream, and /redirect (302).
+        received_bodies: list[dict[str, Any]] = []
+
+        class _FakeUpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(cl).decode("utf-8"))
+                received_bodies.append(body)
+
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1/ok")
+                    self.end_headers()
+                    return
+
+                text = body["messages"][-1]["content"]
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    reply = f"Ack: {text}"
+                    for idx in range(0, len(reply), 4):
+                        chunk = {
+                            "choices": [{"index": 0, "delta": {"content": reply[idx : idx + 4]}}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                resp = {
+                    "model": body.get("model", "mock"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": f"Ack: {text}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        upstream_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstreamHandler)
+        up_port = upstream_srv.server_address[1]
+        up_thread = threading.Thread(target=upstream_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+        try:
+            # 1. Normal Airlock SSE streaming through real HttpUpstreamDispatcher.
+            dispatcher = HttpUpstreamDispatcher(
+                endpoints={
+                    Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                        url=f"http://127.0.0.1:{up_port}/ok",
+                        provider_id="loopback-frontier-test",
+                        protocol="openai",
+                    ),
+                    Tier.TIER_1_LOCAL: UpstreamEndpoint(
+                        url=f"http://127.0.0.1:{up_port}/redirect",
+                        provider_id="loopback-redirect-test",
+                        protocol="openai",
+                    ),
+                }
+            )
+            cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "http_disp.jsonl")
+            with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+                status, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [
+                                {"role": "user", "content": "Client: Devon Mercer (devon.mercer@example.org)."}
+                            ],
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(status, 200)
+                # Upstream saw masked token, NOT real PII.
+                self.assertNotIn("Devon Mercer", received_bodies[-1]["messages"][-1]["content"])
+                # Streamed response to client re-hydrated cleanly.
+                events = _parse_sse_events(raw)
+                assembled = "".join(
+                    json.loads(d)["choices"][0]["delta"].get("content", "")
+                    for _, d in events
+                    if d != "[DONE]"
+                )
+                self.assertIn("Devon Mercer", assembled)
+                self.assertIn("devon.mercer@example.org", assembled)
+
+                # 2. HTTP 302 redirect MUST be fail-closed blocked (HTTP 403).
+                status, _, raw_redir = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:local/local-default",
+                            "messages": [{"role": "user", "content": "Test redirect block"}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(status, 403, raw_redir.decode("utf-8"))
+        finally:
+            upstream_srv.shutdown()
+            upstream_srv.server_close()
+            up_thread.join(timeout=5.0)
+
+    def test_spend_guard_budget_exceeded_returns_402_and_audits_zero_bytes(self) -> None:
+        tiny_guard = SpendGuard(
+            SpendBudget(max_cost_usd=0.000001),
+            pricing={
+                "frontier-airlock": ModelPricing(
+                    model="frontier-airlock", input_usd_per_1m=10.0, output_usd_per_1m=30.0
+                )
+            },
+        )
+        avail = TierAvailability(
+            local_available=False,
+            frontier_available=True,
+            airlock_model="frontier-airlock",
+            split_available=False,
+            spend_guard=tiny_guard,
+        )
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "budget_audit.jsonl")
+        with PrivacyProxyServer(cfg, availability=avail, dispatcher=dispatcher) as srv:
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier",
+                        "messages": [{"role": "user", "content": "Review this client contract."}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(status, 402)
+            self.assertEqual(len(dispatcher.requests), 0)
+            entries = srv.ledger.recent(limit=5)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["status"], "blocked_budget")
+            self.assertEqual(entries[0]["bytes_outbound"], 0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-1 Security & Hardening Regression Tests (P1, P2, S1-S3)
+# ---------------------------------------------------------------------------
+
+
+def _raw_socket_exchange(host: str, port: int, payload: bytes, *, timeout: float = 5.0) -> bytes:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+class SecurityHardeningRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_two_pass_airlock_propagates_entities_to_system_and_multipart_blocks(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "twopass.jsonl")
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            # 1. Anthropic with multi-part `system` (unanchored name) + multi-part `messages` (anchored name).
+            anth_payload = {
+                "model": "privacy:safe-frontier/claude-sonnet",
+                "max_tokens": 256,
+                "system": [
+                    {"type": "text", "text": "You are reviewing notes for Clara Vance."},
+                    {"type": "text", "text": "Keep Clara Vance's priorities concise."},
+                ],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Client: Clara Vance (clara.vance@example.org)."},
+                            {"type": "text", "text": "Summarize clause 4 for Clara Vance."},
+                        ],
+                    }
+                ],
+                "stream": False,
+            }
+            status, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(anth_payload).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            req = dispatcher.requests[0]
+            self.assertIsNotNone(req.system)
+            # Unanchored mentions of Clara Vance in `system` MUST be masked by Pass 2!
+            self.assertNotIn("Clara Vance", req.system or "")
+            self.assertNotIn("Clara Vance", req.messages[0]["content"])
+            self.assertNotIn("clara.vance@example.org", req.messages[0]["content"])
+            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+            sys_tokens = set(tok_re.findall(req.system or ""))
+            msg_tokens = set(tok_re.findall(req.messages[0]["content"]))
+            self.assertTrue(sys_tokens and sys_tokens == msg_tokens)
+
+            # 2. OpenAI multi-message with multi-part content blocks (system msg before user msg).
+            oai_payload = {
+                "model": "privacy:safe-frontier/gpt-5.4",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": [{"type": "text", "text": "Assist Jonas Richter with this draft."}],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Client: Jonas Richter (jonas.richter@example.net)."},
+                            {"type": "text", "text": "Check termination clause."},
+                        ],
+                    },
+                ],
+                "stream": False,
+            }
+            status, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(oai_payload).encode("utf-8"),
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            oai_req = dispatcher.requests[1]
+            self.assertNotIn("Jonas Richter", oai_req.messages[0]["content"])
+            self.assertNotIn("Jonas Richter", oai_req.messages[1]["content"])
+            self.assertIn("Jonas Richter", json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"])
+
+    def test_multi_message_clinical_guard_not_clobbered_by_trailing_nonclinical_message(self) -> None:
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            airlock_mode="plausible_surrogate",
+            audit_ledger_path=self.root / "clinical_multi.jsonl",
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            payload = {
+                "model": "privacy:safe-frontier/gpt-5.4",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Patient: Clara Vance (clara.vance@example.org). "
+                            "Lab results on 2026-03-15: HbA1c 6.8%, glucose 112 mg/dL."
+                        ),
+                    },
+                    {"role": "assistant", "content": "Noted."},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Now summarize the 2026-03-15 visit and EUR 1500 invoice for Clara Vance."
+                        ),
+                    },
+                ],
+                "stream": False,
+            }
+            status, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(payload).encode("utf-8"),
+                headers={"X-Privacy-Sensitivity": "high"},
+            )
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            req = dispatcher.requests[0]
+            # Clinical values & dates/amounts MUST stay intact across EVERY message (never shifted/scaled).
+            self.assertIn("2026-03-15", req.messages[0]["content"])
+            self.assertIn("6.8%", req.messages[0]["content"])
+            self.assertIn("112 mg/dL", req.messages[0]["content"])
+            self.assertIn("2026-03-15", req.messages[2]["content"])
+            self.assertIn("EUR 1500", req.messages[2]["content"])
+            # PII is still masked across both messages.
+            self.assertNotIn("Clara Vance", req.messages[0]["content"])
+            self.assertNotIn("Clara Vance", req.messages[2]["content"])
+            self.assertNotIn("clara.vance@example.org", req.messages[0]["content"])
+
+    def test_sse_premature_eof_and_error_frame_abort_without_flushing_partial_tokens(self) -> None:
+        class _BrokenSSEHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(cl).decode("utf-8"))
+                msg_text = "\n".join(m["content"] for m in body.get("messages", []))
+                person_tokens = re.findall(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>", msg_text)
+                email_tokens = re.findall(r"<<EMAIL_[0-9a-f]{6,16}_[1-9]\d{0,4}>>", msg_text)
+                partial_person = (person_tokens[0][:12] if person_tokens else "<<PERSON_abc")
+                partial_email = (email_tokens[0][:11] if email_tokens else "<<EMAIL_abc")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                if self.path == "/openai-eof":
+                    # Emit safe prefix + partial real minted token prefix then disconnect without [DONE]!
+                    frame = {"choices": [{"index": 0, "delta": {"content": f"Hello {partial_person}"}}]}
+                    self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    return
+
+                if self.path == "/openai-error":
+                    frame = {"choices": [{"index": 0, "delta": {"content": f"Start {partial_email}"}}]}
+                    self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"event: error\ndata: {\"error\":{\"message\":\"upstream boom\"}}\n\n")
+                    self.wfile.flush()
+                    return
+
+                if self.path == "/anthropic-eof":
+                    evt = {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": f"Hi {partial_person}"},
+                    }
+                    self.wfile.write(f"event: content_block_delta\ndata: {json.dumps(evt)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    return
+
+                if self.path == "/oversized-line":
+                    huge = "data: " + ("x" * 1024) + "\n\n"
+                    self.wfile.write(huge.encode("utf-8"))
+                    self.wfile.flush()
+                    return
+
+                if self.path == "/oversized-stream":
+                    try:
+                        for _ in range(20):
+                            chunk = {"choices": [{"index": 0, "delta": {"content": "a" * 100}}]}
+                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BrokenSSEHandler)
+        up_port = up_srv.server_address[1]
+        up_thread = threading.Thread(target=up_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        up_thread.start()
+        try:
+            # 1. OpenAI premature EOF: no partial "<<PERSON_" leaked, no fake [DONE], explicit error event, audit status=error.
+            disp_oai_eof = HttpUpstreamDispatcher(
+                endpoints={
+                    Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                        url=f"http://127.0.0.1:{up_port}/openai-eof",
+                        provider_id="broken-oai",
+                        protocol="openai",
+                    )
+                }
+            )
+            cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "oai_eof.jsonl")
+            with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=disp_oai_eof) as srv:
+                status, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": "Client: Clara Vance (clara.vance@example.org)."}],
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(status, 200)
+                text_wire = raw.decode("utf-8")
+                self.assertNotIn("<<PERSON_", text_wire)
+                self.assertNotIn("<<", text_wire)
+                self.assertNotIn("[DONE]", text_wire)
+                events = _parse_sse_events(raw)
+                self.assertEqual(events[-1][0], "error")
+                entries = srv.ledger.recent(limit=5)
+                self.assertEqual(entries[0]["status"], "error")
+
+            # 2. OpenAI upstream SSE error frame aborts cleanly.
+            disp_oai_err = HttpUpstreamDispatcher(
+                endpoints={
+                    Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                        url=f"http://127.0.0.1:{up_port}/openai-error",
+                        provider_id="err-oai",
+                        protocol="openai",
+                    )
+                }
+            )
+            cfg2 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "oai_err.jsonl")
+            with PrivacyProxyServer(cfg2, availability=_default_availability(), dispatcher=disp_oai_err) as srv:
+                status, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": "Client: Clara Vance (clara.vance@example.org)."}],
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(status, 200)
+                text_wire = raw.decode("utf-8")
+                self.assertNotIn("<<EMAIL_", text_wire)
+                self.assertNotIn("[DONE]", text_wire)
+                self.assertEqual(_parse_sse_events(raw)[-1][0], "error")
+                self.assertEqual(srv.ledger.recent(limit=5)[0]["status"], "error")
+
+            # 3. Anthropic premature EOF before message_stop: no partial token, no fake message_stop, audit status=error.
+            disp_anth_eof = HttpUpstreamDispatcher(
+                endpoints={
+                    Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                        url=f"http://127.0.0.1:{up_port}/anthropic-eof",
+                        provider_id="broken-anth",
+                        protocol="anthropic",
+                    )
+                }
+            )
+            cfg3 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "anth_eof.jsonl")
+            with PrivacyProxyServer(cfg3, availability=_default_availability(), dispatcher=disp_anth_eof) as srv:
+                status, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/messages",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/claude-sonnet",
+                            "max_tokens": 128,
+                            "messages": [{"role": "user", "content": "Client: Clara Vance (clara.vance@example.org)."}],
+                            "stream": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(status, 200)
+                text_wire = raw.decode("utf-8")
+                self.assertNotIn("<<PERSON_", text_wire)
+                self.assertNotIn("message_stop", text_wire)
+                self.assertEqual(_parse_sse_events(raw)[-1][0], "error")
+                self.assertEqual(srv.ledger.recent(limit=5)[0]["status"], "error")
+
+            # 4. Bounded SSE per-line and total-stream caps abort cleanly.
+            for path_cap, line_cap, stream_cap in (
+                ("/oversized-line", 512, 4096),
+                ("/oversized-stream", 512, 1024),
+            ):
+                disp_cap = HttpUpstreamDispatcher(
+                    endpoints={
+                        Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                            url=f"http://127.0.0.1:{up_port}{path_cap}",
+                            provider_id="cap-oai",
+                            protocol="openai",
+                            max_sse_line_bytes=line_cap,
+                            max_sse_stream_bytes=stream_cap,
+                        )
+                    }
+                )
+                cfg_cap = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=self.root / f"cap_{path_cap.strip('/')}.jsonl",
+                )
+                with PrivacyProxyServer(cfg_cap, availability=_default_availability(), dispatcher=disp_cap) as srv:
+                    status, _, raw = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        body=json.dumps(
+                            {
+                                "model": "privacy:safe-frontier/gpt-5.4",
+                                "messages": [{"role": "user", "content": "Client: Clara Vance (clara.vance@example.org)."}],
+                                "stream": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertNotIn("[DONE]", raw.decode("utf-8"))
+                    self.assertEqual(_parse_sse_events(raw)[-1][0], "error")
+                    self.assertEqual(srv.ledger.recent(limit=5)[0]["status"], "error")
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()
+            up_thread.join(timeout=5.0)
+
+        # 5. UpstreamEndpoint.timeout_s rejects <= 0, NaN, Inf, bool.
+        for bad_timeout in (0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ContractValidationError, msg=f"Should reject timeout_s={bad_timeout!r}"):
+                UpstreamEndpoint(url="http://127.0.0.1:8080/v1", provider_id="p", timeout_s=bad_timeout)  # type: ignore[arg-type]
+
+    def test_all_http_methods_enforce_host_auth_security_headers_and_close_on_unread_body(self) -> None:
+        token = _make_high_entropy_token()
+        token_file = _write_token_file(self.root, "methods.token", token, mode=0o600)
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            token_file=token_file,
+            audit_ledger_path=self.root / "methods_audit.jsonl",
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=_RecordingDispatcher()) as srv:
+            for method, path in (
+                ("POST", "/health"),
+                ("HEAD", "/v1/audit/recent"),
+                ("HEAD", "/health"),
+                ("OPTIONS", "/v1/chat/completions"),
+                ("PUT", "/v1/chat/completions"),
+                ("DELETE", "/v1/audit/recent"),
+                ("PATCH", "/v1/messages"),
+                ("TRACE", "/health"),
+            ):
+                # 1. Evil Host -> 403 + SECURITY_HEADERS.
+                status, hdrs, _ = _http_raw_request(
+                    "127.0.0.1", srv.port, method, path, host_header=f"evil.example:{srv.port}"
+                )
+                self.assertEqual(status, 403, f"{method} {path} bad Host expected 403, got {status}")
+                for k, v in SECURITY_HEADERS:
+                    self.assertEqual(hdrs.get(k.lower()), v, f"{method} {path} missing {k}")
+
+                # 2. Missing Bearer auth -> 401 + SECURITY_HEADERS (ONLY GET /health is exempt).
+                status, hdrs, _ = _http_raw_request("127.0.0.1", srv.port, method, path)
+                self.assertEqual(status, 401, f"{method} {path} no auth expected 401, got {status}")
+                for k, v in SECURITY_HEADERS:
+                    self.assertEqual(hdrs.get(k.lower()), v, f"{method} {path} missing {k} on 401")
+
+                # 3. Valid Bearer auth -> 405 + SECURITY_HEADERS.
+                status, hdrs, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    method,
+                    path,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                self.assertEqual(status, 405, f"{method} {path} authed expected 405, got {status}")
+                for k, v in SECURITY_HEADERS:
+                    self.assertEqual(hdrs.get(k.lower()), v, f"{method} {path} missing {k} on 405")
+                if method == "HEAD":
+                    self.assertEqual(raw, b"")
+                else:
+                    self.assertIn("error", json.loads(raw.decode("utf-8")))
+
+            # 4. Rejecting POST with unread body MUST set Connection: close.
+            for path, headers, expected_status in (
+                ("/v1/chat/completions", {}, 401),
+                ("/health", {"Authorization": f"Bearer {token}"}, 405),
+                ("/v1/unknown", {"Authorization": f"Bearer {token}"}, 404),
+            ):
+                status, hdrs, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    path,
+                    body=b'{"model":"x","messages":[{"role":"user","content":"hi"}]}',
+                    headers=headers,
+                )
+                self.assertEqual(status, expected_status)
+                self.assertEqual(hdrs.get("connection", "").lower(), "close")
+
+            # 5. Malformed raw HTTP request exercises overridden send_error -> JSON + SECURITY_HEADERS.
+            raw_resp = _raw_socket_exchange("127.0.0.1", srv.port, b"MALFORMED_LINE\r\n\r\n")
+            resp_text = raw_resp.decode("utf-8", errors="replace")
+            self.assertIn("400", resp_text.splitlines()[0])
+            self.assertIn("x-content-type-options: nosniff", resp_text.lower())
+            self.assertIn("application/json", resp_text.lower())
+
+    def test_framing_smuggling_5000_digit_int_dos_and_socket_timeout(self) -> None:
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            request_timeout_s=0.35,
+            audit_ledger_path=self.root / "framing_audit.jsonl",
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=_RecordingDispatcher()) as srv:
+            # 1. Duplicate Transfer-Encoding headers -> 400 + Connection: close.
+            dup_te = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Transfer-Encoding: identity\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            resp = _raw_socket_exchange("127.0.0.1", srv.port, dup_te).decode("utf-8", errors="replace")
+            self.assertIn("400", resp.splitlines()[0])
+            self.assertIn("connection: close", resp.lower())
+
+            # 2. Ambiguous Transfer-Encoding + Content-Length together -> 400 + Connection: close.
+            te_cl = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Content-Length: 10\r\n"
+                f"\r\n"
+                f"0123456789"
+            ).encode("ascii")
+            resp = _raw_socket_exchange("127.0.0.1", srv.port, te_cl).decode("utf-8", errors="replace")
+            self.assertIn("400", resp.splitlines()[0])
+            self.assertIn("connection: close", resp.lower())
+
+            # 3. 5,000-digit Content-Length -> 400 (never crashes int() with ValueError).
+            huge_cl = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Content-Length: {'9' * 5000}\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            resp = _raw_socket_exchange("127.0.0.1", srv.port, huge_cl).decode("utf-8", errors="replace")
+            self.assertIn("400", resp.splitlines()[0])
+            self.assertIn("connection: close", resp.lower())
+
+            # 4. 5,000-digit ?limit= query param -> 400 (never crashes int()).
+            status, _, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "GET", f"/v1/audit/recent?limit={'9' * 5000}"
+            )
+            self.assertEqual(status, 400)
+
+            # 5. 5,000-digit Host port -> 403 (never crashes int()).
+            status, _, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "GET", "/health", host_header=f"127.0.0.1:{'9' * 5000}"
+            )
+            self.assertEqual(status, 403)
+
+            # 6. Slowloris stalled body triggers explicit socket timeout (408) instead of hanging.
+            stalled_req = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{srv.port}\r\n"
+                f"Content-Length: 100\r\n"
+                f"\r\n"
+                f"{{\"model\":\"local\""
+            ).encode("ascii")
+            resp = _raw_socket_exchange("127.0.0.1", srv.port, stalled_req, timeout=2.5).decode("utf-8", errors="replace")
+            self.assertIn("408", resp.splitlines()[0])
+
+    def test_session_entropy_ttl_lru_and_concurrent_multithread_safety(self) -> None:
+        # 1. _SessionStore TTL eviction and LRU max_sessions cap.
+        now = [100.0]
+        store = _SessionStore(
+            airlock_config=AirlockConfig(mode="typed_token"),
+            max_sessions=2,
+            ttl_s=60.0,
+            clock=lambda: now[0],
+        )
+        s1, lock1 = store.get_or_create("sess_alpha_0123456789")
+        s1_same, lock1_same = store.get_or_create("sess_alpha_0123456789")
+        self.assertIs(s1, s1_same)
+        self.assertIs(lock1, lock1_same)
+
+        # LRU eviction when > max_sessions=2.
+        s2, _ = store.get_or_create("sess_beta_9876543210")
+        _s3, _ = store.get_or_create("sess_gamma_abcdef1234")
+        # s1 was LRU and must have been evicted -> fresh session on next lookup.
+        s1_recreated, _ = store.get_or_create("sess_alpha_0123456789")
+        self.assertIsNot(s1, s1_recreated)
+
+        # TTL eviction after clock advances past 60s.
+        now[0] += 61.0
+        s2_after_ttl, _ = store.get_or_create("sess_beta_9876543210")
+        self.assertIsNot(s2, s2_after_ttl)
+
+        # 2. Live HTTP session entropy enforcement + concurrent multi-thread stress test.
+        dispatcher = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "concurrent.jsonl")
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
+            for weak_sid in ("default", "s1", "short_12345", "a" * 24, "bad/session/id/12345"):
+                status, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {"model": "privacy:local", "messages": [{"role": "user", "content": "Hi"}]}
+                    ).encode("utf-8"),
+                    headers={"X-Privacy-Session": weak_sid},
+                )
+                self.assertEqual(status, 400, f"Weak session {weak_sid!r} should be rejected with 400")
+
+            shared_sid = "sess_" + secrets.token_urlsafe(18)
+            errors: list[Exception] = []
+            seen_tokens: list[str] = []
+            tok_lock = threading.Lock()
+            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+
+            def _worker(worker_idx: int) -> None:
+                try:
+                    for j in range(3):
+                        status, _, raw = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/chat/completions",
+                            body=json.dumps(
+                                {
+                                    "model": "privacy:safe-frontier/gpt-5.4",
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                f"Client: Clara Vance (clara.vance@example.org). "
+                                                f"Review clause {worker_idx}-{j}."
+                                            ),
+                                        }
+                                    ],
+                                    "stream": (j % 2 == 1),
+                                }
+                            ).encode("utf-8"),
+                            headers={"X-Privacy-Session": shared_sid},
+                        )
+                        if status != 200:
+                            raise AssertionError(f"Worker {worker_idx}-{j} got HTTP {status}: {raw!r}")
+                        text = raw.decode("utf-8")
+                        if "Clara Vance" not in text:
+                            raise AssertionError(f"Worker {worker_idx}-{j} failed to rehydrate: {text!r}")
+                except Exception as exc:
+                    with tok_lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+            self.assertEqual(errors, [], f"Concurrent session errors: {errors}")
+
+            for req in dispatcher.requests:
+                found = tok_re.findall(req.messages[0]["content"])
+                self.assertTrue(found)
+                seen_tokens.append(found[0])
+            self.assertEqual(len(set(seen_tokens)), 1, f"Session token diverged under concurrency: {set(seen_tokens)}")
+
+    def test_tier1_local_blocks_public_allowed_hosts_and_pre_egress_releases_spend(self) -> None:
+        # 1. TIER_1_LOCAL MUST block public URL even when listed in endpoint.allowed_hosts!
+        disp_bad_local = HttpUpstreamDispatcher(
+            endpoints={
+                Tier.TIER_1_LOCAL: UpstreamEndpoint(
+                    url="https://api.openai.com/v1/chat/completions",
+                    provider_id="misconfigured-local",
+                    allowed_hosts=("api.openai.com",),
+                )
+            }
+        )
+        cfg1 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "bad_local.jsonl")
+        with PrivacyProxyServer(cfg1, availability=_default_availability(), dispatcher=disp_bad_local) as srv:
+            status, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:local/local-default",
+                        "messages": [{"role": "user", "content": "Private local note"}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(status, 403, raw.decode("utf-8"))
+            self.assertEqual(srv.ledger.recent(limit=5)[0]["status"], "blocked_policy")
+
+        # 2. P2: Pre-egress EgressBlockedError from validate_egress_url() releases SpendGuard reservation ($0 spent)!
+        guard = SpendGuard(
+            SpendBudget(max_cost_usd=1.0),
+            pricing={
+                "frontier-airlock": ModelPricing(
+                    model="frontier-airlock", input_usd_per_1m=2.0, output_usd_per_1m=8.0
+                )
+            },
+        )
+        avail = TierAvailability(
+            local_available=False,
+            frontier_available=True,
+            airlock_model="frontier-airlock",
+            split_available=False,
+            spend_guard=guard,
+        )
+        disp_blocked_frontier = HttpUpstreamDispatcher(
+            endpoints={
+                Tier.TIER_3A_AIRLOCK: UpstreamEndpoint(
+                    url="https://unlisted.example.org/v1/chat/completions",
+                    provider_id="unlisted-frontier",
+                    allowed_hosts=("api.openai.com",),
+                )
+            }
+        )
+        cfg2 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "pre_egress.jsonl")
+        with PrivacyProxyServer(cfg2, availability=avail, dispatcher=disp_blocked_frontier) as srv:
+            status, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier",
+                        "messages": [{"role": "user", "content": "Summarize contract terms."}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(status, 403)
+            self.assertEqual(guard.spent_usd, 0.0)
+            self.assertEqual(guard.reserved_usd, 0.0)
+
+    def test_telemetry_quoted_secrets_lowercase_iban_routing_scrub_pretruncation_and_single_pass(self) -> None:
+        # 1. Quoted secrets and lowercase IBANs redacted.
+        sample = (
+            'Failed with api_key="SuperSecretKey9999", token=\'MyPrivateToken1234\', '
+            '{"api_key": "JsonSecret8888"} and iban nl93demo0123456789 / de89 3704 0044 0532 0130 00'
+        )
+        cleaned = sanitize_audit_text(sample)
+        for leaked in (
+            "SuperSecretKey9999",
+            "MyPrivateToken1234",
+            "JsonSecret8888",
+            "nl93demo0123456789",
+            "de89 3704 0044 0532 0130 00",
+        ):
+            self.assertNotIn(leaked, cleaned)
+        self.assertIn("[SECRET_REDACTED]", cleaned)
+        self.assertIn("[IBAN_REDACTED]", cleaned)
+
+        # 2. sanitize_error_code redacts & checks _REDACTED] BEFORE truncating to 64 chars.
+        long_err_secret = ("a" * 58) + "bob@example.org"
+        self.assertEqual(sanitize_error_code(long_err_secret), "redacted_error")
+        very_long_err = ("prefix_" * 12) + 'token="HiddenToken9999"'
+        self.assertEqual(sanitize_error_code(very_long_err), "redacted_error")
+
+        # 3. Direct GatewayAuditRecord serialization scrubs routing["selected_model"] & blocked_tiers
+        #    and drops duplicate alias fields (timestamp_iso, egress_bytes, outcome).
+        raw_decision = RoutingDecision(
+            tier=Tier.TIER_3A_AIRLOCK,
+            preset=Preset.SAFE_FRONTIER,
+            reason="Routed with token='SecretReason9999'",
+            leaves_machine_summary="Summary clean",
+            fallback_policy="none",
+            estimated_max_cost_usd=0.01,
+            detected_sensitivity=SensitivityLevel.MEDIUM,
+            selected_model="model-sk-proj-LeakedKeyValue1234567890",
+            blocked_tiers={"tier2a": "Blocked for alice@example.org nl93demo0123456789"},
+        )
+        direct_rec = GatewayAuditRecord(
+            trace_id="tr_abcdef1234567890",
+            timestamp_iso="2026-12-21T12:00:00Z",
+            request_id="req_direct_1",
+            routing=raw_decision,
+            outcome="ok",
+            egress_bytes=128,
+        )
+        serialized = serialize_audit_entry(direct_rec)
+        dump = json.dumps(serialized)
+        for leaked in ("sk-proj-LeakedKeyValue1234567890", "alice@example.org", "nl93demo0123456789", "SecretReason9999"):
+            self.assertNotIn(leaked, dump)
+        # S3: duplicate alias keys dropped; canonical keys present.
+        for canonical in ("timestamp", "bytes_outbound", "status"):
+            self.assertIn(canonical, serialized)
+        for duplicate in ("timestamp_iso", "egress_bytes", "outcome"):
+            self.assertNotIn(duplicate, serialized)
+
+        # 4. S2: GET /v1/audit/recent reads ledger in a single pass via recent_and_stats().
+        ledger_path = self.root / "single_pass.jsonl"
+        ledger = AuditLedger(ledger_path)
+        ledger.record(direct_rec, provider_ids=("frontier-a",))
+        cfg = ProxyConfig(host="127.0.0.1", port=0)
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=_RecordingDispatcher(), ledger=ledger) as srv:
+            with mock.patch.object(ledger, "_read_all_entries", wraps=ledger._read_all_entries) as spy_read:
+                status, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/audit/recent?limit=10")
+                self.assertEqual(status, 200)
+                self.assertEqual(spy_read.call_count, 1)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertEqual(len(data["entries"]), 1)
+                self.assertEqual(data["stats"]["total_requests"], 1)
+
+    def test_spend_guard_settlement_never_zeros_unknown_cost_or_post_dispatch_timeout(self) -> None:
+        from gateway.core.contracts import ModelPricing, SpendBudget
+        from gateway.core.egress import SpendGuard
+        from gateway.core.proxy import UpstreamUnavailableError
+
+        pricing = {
+            "gpt-5.4": ModelPricing(model="gpt-5.4", input_usd_per_1m=2.0, output_usd_per_1m=10.0),
+        }
+        # Budget enough for 1 call, NOT 2 calls.
+        guard = SpendGuard(SpendBudget(max_cost_usd=0.05), pricing=pricing)
+        avail = TierAvailability(
+            local_available=False,
+            frontier_available=True,
+            airlock_model="gpt-5.4",
+            pricing=pricing,
+            spend_guard=guard,
+        )
+
+        class _NullCostDispatcher:
+            def dispatch(self, req):
+                res = req.decision.reservation
+                if res is not None and res.dispatched_attempts == 0:
+                    res.mark_dispatched(1)
+                return UpstreamResult(
+                    provider_id="frontier-a",
+                    model="gpt-5.4",
+                    content="Done.",
+                    input_tokens=0,
+                    output_tokens=0,
+                    actual_cost_usd=None,
+                )
+
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "spend_null.jsonl")
+        with PrivacyProxyServer(cfg, availability=avail, dispatcher=_NullCostDispatcher()) as srv:
+            status1, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({
+                    "model": "privacy:safe-frontier/gpt-5.4",
+                    "messages": [{"role": "user", "content": "Review clause."}],
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status1, 200)
+            self.assertGreater(guard.spent_usd, 0.0)
+            self.assertGreater(srv.ledger.recent(limit=5)[0]["actual_cost_usd"], 0.0)
+
+        # Post-dispatch UpstreamUnavailableError retains worst-case spend and records bytes_outbound > 0.
+        guard2 = SpendGuard(SpendBudget(max_cost_usd=0.05), pricing=pricing)
+        avail2 = TierAvailability(
+            local_available=False,
+            frontier_available=True,
+            airlock_model="gpt-5.4",
+            pricing=pricing,
+            spend_guard=guard2,
+        )
+
+        class _PostDispatchTimeoutDispatcher:
+            def dispatch(self, req):
+                res = req.decision.reservation
+                if res is not None and res.dispatched_attempts == 0:
+                    res.mark_dispatched(1)
+                raise UpstreamUnavailableError("read timed out after send")
+
+        cfg2 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "spend_to.jsonl")
+        with PrivacyProxyServer(cfg2, availability=avail2, dispatcher=_PostDispatchTimeoutDispatcher()) as srv2:
+            status2, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv2.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({
+                    "model": "privacy:safe-frontier/gpt-5.4",
+                    "messages": [{"role": "user", "content": "Review clause."}],
+                }).encode("utf-8"),
+            )
+            self.assertEqual(status2, 503)
+            self.assertGreater(guard2.spent_usd, 0.0)
+            entry = srv2.ledger.recent(limit=5)[0]
+            self.assertGreater(entry["actual_cost_usd"], 0.0)
+            self.assertGreater(entry["bytes_outbound"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

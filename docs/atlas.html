@@ -1,0 +1,1467 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-2R62sfS/yKLp3ljnks1cwi+fJ6Y6kI5p2k+NPTrk1/o='; img-src data:; base-uri 'none'; form-action 'none'">
+<title>ai-privacy-kit — Architecture &amp; Component Atlas</title>
+<style>
+
+/* ai-privacy-kit Architecture & Component Atlas.
+ * Dark is the default; [data-theme="light"] overrides. */
+:root {
+  --bg: #0d1016;
+  --bg-2: #121722;
+  --panel: #161c28;
+  --panel-2: #1b2231;
+  --line: #263044;
+  --line-2: #354461;
+  --text: #e6eaf2;
+  --text-2: #a9b3c6;
+  --muted: #7d889e;
+  --accent: #7aa2ff;
+  --accent-2: #a78bfa;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --off: #64748b;
+
+  /* Privacy layer & tier tones */
+  --tier0: #2dd4bf;
+  --tier1: #4ade80;
+  --tier2: #38bdf8;
+  --layer3: #fbbf24;
+  --tier3: #a78bfa;
+  --ops: #f472b6;
+
+  --shadow: 0 12px 32px rgba(0, 0, 0, .38);
+  --radius: 10px;
+  --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #f6f7fb;
+  --bg-2: #eef1f7;
+  --panel: #ffffff;
+  --panel-2: #f7f8fc;
+  --line: #dfe4ee;
+  --line-2: #c6cfe0;
+  --text: #141a26;
+  --text-2: #445066;
+  --muted: #68738a;
+  --accent: #3b6cf6;
+  --accent-2: #7c3aed;
+  --ok: #16a34a;
+  --warn: #b45309;
+  --bad: #dc2626;
+  --off: #94a3b8;
+
+  --tier0: #0d9488;
+  --tier1: #16a34a;
+  --tier2: #0284c7;
+  --layer3: #b45309;
+  --tier3: #7c3aed;
+  --ops: #be185d;
+
+  --shadow: 0 12px 32px rgba(20, 26, 38, .12);
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
+p { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-size: 12.2px; }
+.muted { color: var(--muted); }
+.eyebrow {
+  text-transform: uppercase; letter-spacing: .08em;
+  font-size: 10.8px; color: var(--muted); font-weight: 650;
+}
+.hidden { display: none !important; }
+
+/* Top bar */
+.topbar {
+  position: sticky; top: 0; z-index: 25;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; flex-wrap: wrap;
+  padding: 12px 24px;
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand h1 { font-size: 16px; }
+.brand-sub { font-size: 12px; color: var(--muted); }
+.brand-mark {
+  width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0;
+  background: conic-gradient(from 200deg, var(--tier0), var(--tier1), var(--tier2), var(--layer3), var(--tier3), var(--tier0));
+  box-shadow: inset 0 0 0 6px var(--bg);
+}
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#search {
+  width: 290px; max-width: 100%;
+  padding: 7px 11px; border-radius: 8px;
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); outline: none;
+}
+#search:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); }
+
+.btn {
+  padding: 6px 12px; border-radius: 8px; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--line); color: var(--text);
+  white-space: nowrap; transition: border-color .14s, background .14s;
+}
+.btn:hover { border-color: var(--line-2); background: var(--panel-2); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn-icon { width: 34px; padding: 6px 0; text-align: center; }
+.btn-small { padding: 3px 9px; font-size: 12px; border-radius: 6px; }
+.btn-accent {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--accent);
+}
+.btn-accent:hover {
+  background: color-mix(in srgb, var(--accent) 26%, var(--panel));
+}
+
+/* Pills & Tags */
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  border: 1px solid var(--line); background: var(--panel); white-space: nowrap;
+}
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.pill-warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); }
+.pill-bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--line)); }
+.pill-muted { color: var(--muted); }
+.pill-accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.pill-tier0 { color: var(--tier0); border-color: color-mix(in srgb, var(--tier0) 40%, var(--line)); }
+.pill-tier1 { color: var(--tier1); border-color: color-mix(in srgb, var(--tier1) 40%, var(--line)); }
+.pill-tier2 { color: var(--tier2); border-color: color-mix(in srgb, var(--tier2) 40%, var(--line)); }
+.pill-layer3 { color: var(--layer3); border-color: color-mix(in srgb, var(--layer3) 40%, var(--line)); }
+.pill-tier3 { color: var(--tier3); border-color: color-mix(in srgb, var(--tier3) 40%, var(--line)); }
+.pill-ops { color: var(--ops); border-color: color-mix(in srgb, var(--ops) 40%, var(--line)); }
+
+.tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: 6px; font-size: 11px;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--text-2);
+  font-family: var(--mono); white-space: nowrap;
+}
+
+/* Tabs */
+.tabs {
+  display: flex; gap: 4px; padding: 0 24px; overflow-x: auto;
+  border-bottom: 1px solid var(--line); background: var(--bg);
+}
+.tab {
+  padding: 11px 15px; background: none; border: none; cursor: pointer;
+  color: var(--muted); font-weight: 560; border-bottom: 2px solid transparent;
+  white-space: nowrap; transition: color .14s;
+}
+.tab:hover { color: var(--text); }
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+
+/* Layout */
+.view { padding: 20px 24px 64px; max-width: 1540px; margin: 0 auto; }
+.section { margin-bottom: 26px; }
+.section-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.section-head h2 { font-size: 15.5px; }
+.section-head .sub { color: var(--muted); font-size: 12.5px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.panel-pad { padding: 14px 16px; }
+.grid { display: grid; gap: 12px; }
+.grid-kpi { grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); }
+.grid-cards { grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); }
+.grid-flows { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.grid-2 { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+
+/* KPI strip */
+.kpi { padding: 12px 15px; }
+.kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .07em; font-weight: 600; }
+.kpi-value { font-size: 23px; font-weight: 680; letter-spacing: -.02em; margin: 3px 0 1px; font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: 11.8px; color: var(--text-2); }
+.kpi-ok .kpi-value { color: var(--ok); }
+.kpi-warn .kpi-value { color: var(--warn); }
+.kpi-accent .kpi-value { color: var(--accent); }
+
+/* Filters & chips */
+.toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.chip {
+  padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text-2);
+  transition: background .12s, border-color .12s, color .12s;
+}
+.chip:hover { border-color: var(--line-2); color: var(--text); }
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chip .count { font-family: var(--mono); font-size: 10.8px; opacity: .82; margin-left: 4px; }
+.toggle-label {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12.2px;
+  color: var(--text-2); cursor: pointer; user-select: none;
+  padding: 4px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line);
+}
+.toggle-label input { accent-color: var(--accent); }
+
+/* Layered Map */
+.map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 16px; align-items: start; }
+.diagram { position: relative; padding: 10px 14px; }
+.diagram svg.edges {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  pointer-events: none; overflow: visible; z-index: 2;
+}
+.edges path {
+  fill: none; stroke: var(--line-2); stroke-width: 1.25; opacity: .48;
+  transition: opacity .15s, stroke .15s, stroke-width .15s;
+}
+.edges path.planned-edge { stroke-dasharray: 4 4; opacity: .35; }
+.edges path.hot-out { stroke: var(--accent); stroke-width: 2.2; opacity: 1; }
+.edges path.hot-in { stroke: var(--ok); stroke-width: 2.2; opacity: 1; }
+.edges path.dim { opacity: .07; }
+.edges marker path { fill: var(--line-2); stroke: none; }
+.edges marker.hot-out path { fill: var(--accent); }
+.edges marker.hot-in path { fill: var(--ok); }
+
+.layer-band {
+  position: relative; display: grid; grid-template-columns: 205px minmax(0, 1fr);
+  gap: 14px; padding: 14px 4px; border-top: 1px dashed var(--line);
+}
+.layer-band:first-of-type { border-top: none; }
+.layer-meta {
+  border-left: 3px solid var(--tone, var(--accent));
+  padding-left: 11px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.layer-meta .layer-short { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; font-weight: 700; color: var(--tone, var(--accent)); }
+.layer-meta h3 { font-size: 13px; line-height: 1.3; }
+.layer-meta .layer-posture { font-size: 11.2px; font-family: var(--mono); color: var(--muted); }
+.layer-nodes { display: flex; flex-wrap: wrap; gap: 10px; position: relative; z-index: 3; align-content: flex-start; }
+
+.node-card {
+  position: relative; text-align: left; cursor: pointer;
+  min-width: 175px; max-width: 235px; flex: 1 1 185px;
+  padding: 9px 11px 10px 13px;
+  border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 4px;
+  transition: opacity .15s, border-color .15s, transform .15s, box-shadow .15s;
+}
+.node-card::before {
+  content: ""; position: absolute; left: 0; top: 8px; bottom: 8px;
+  width: 3px; border-radius: 0 3px 3px 0; background: var(--tone, var(--accent));
+}
+.node-card.status-planned {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--panel) 84%, var(--bg));
+}
+.node-card:hover { border-color: var(--line-2); transform: translateY(-1px); }
+.node-card.selected {
+  border-style: solid; border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.node-card.linked-out { border-color: color-mix(in srgb, var(--accent) 65%, var(--line)); }
+.node-card.linked-in { border-color: color-mix(in srgb, var(--ok) 65%, var(--line)); }
+.node-card.dim { opacity: .24; }
+.node-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.node-status {
+  font-size: 10px; font-family: var(--mono); font-weight: 700; text-transform: uppercase;
+  padding: 1px 6px; border-radius: 4px;
+}
+.node-status.live { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.node-status.planned { color: var(--accent-2); background: color-mix(in srgb, var(--accent-2) 14%, transparent); }
+.node-loc { font-size: 10.5px; font-family: var(--mono); color: var(--muted); }
+.node-title { font-weight: 630; font-size: 12.8px; line-height: 1.25; color: var(--text); }
+.node-path { font-size: 11px; font-family: var(--mono); color: var(--muted); word-break: break-all; }
+.node-boundary { font-size: 10.6px; color: var(--text-2); margin-top: 2px; }
+
+.tone-tier0 { --tone: var(--tier0); }
+.tone-tier1 { --tone: var(--tier1); }
+.tone-tier2 { --tone: var(--tier2); }
+.tone-layer3 { --tone: var(--layer3); }
+.tone-tier3 { --tone: var(--tier3); }
+.tone-ops { --tone: var(--ops); }
+
+.legend-bar {
+  display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
+  margin-top: 12px; font-size: 11.8px; color: var(--text-2);
+}
+.legend-bar span { display: inline-flex; align-items: center; gap: 6px; }
+.legend-dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.legend-line { width: 18px; height: 0; border-top: 2px solid var(--accent); display: inline-block; }
+.legend-line.in { border-top-color: var(--ok); }
+.legend-line.planned { border-top-style: dashed; border-top-color: var(--muted); }
+
+/* Inspector Panel */
+.inspector {
+  position: sticky; top: 82px; max-height: 760px;
+  overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+}
+.inspector h3 { font-size: 16px; line-height: 1.3; }
+.inspector .summary { color: var(--text-2); font-size: 13px; }
+.inspector .doc-quote {
+  padding: 8px 10px; border-radius: 7px; font-size: 12px;
+  background: var(--bg-2); border: 1px solid var(--line); color: var(--text-2);
+}
+.inspector h4 {
+  font-size: 10.8px; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--muted); margin: 8px 0 4px;
+}
+.inspector ul { margin: 0; padding-left: 18px; font-size: 12.8px; color: var(--text-2); }
+.inspector li { margin: 2px 0; }
+.inspector ul.guarantees li::marker { content: "✓  "; color: var(--ok); font-weight: 700; }
+.inspector ul.caveats li::marker { content: "!  "; color: var(--warn); font-weight: 700; }
+.inspector .pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.sym-list { display: flex; flex-direction: column; gap: 5px; }
+.sym-item {
+  padding: 5px 8px; border-radius: 6px; background: var(--bg-2);
+  border: 1px solid var(--line); font-size: 12px;
+}
+.sym-item .sym-name { font-family: var(--mono); color: var(--text); font-weight: 600; }
+.sym-item .sym-kind { font-family: var(--mono); font-size: 10.5px; color: var(--accent); margin-right: 6px; }
+.sym-item .sym-doc { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+
+/* Data-Flow Tracer */
+.flow-card {
+  text-align: left; cursor: pointer; padding: 13px 15px;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: border-color .14s, transform .14s, box-shadow .14s;
+}
+.flow-card:hover { border-color: var(--line-2); transform: translateY(-1px); }
+.flow-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.flow-card h3 { font-size: 14px; }
+.flow-card .flow-egress { font-size: 12px; color: var(--text-2); }
+.flow-card .flow-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
+
+.tier-strip {
+  display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr));
+  gap: 8px; margin-bottom: 14px; overflow-x: auto;
+}
+.tier-pill-box {
+  padding: 9px 10px; border-radius: 8px; background: var(--panel);
+  border: 1px solid var(--line); border-top: 3px solid var(--tone, var(--accent));
+  opacity: .42; transition: opacity .15s, transform .15s, box-shadow .15s;
+}
+.tier-pill-box.active-layer { opacity: .92; }
+.tier-pill-box.current-layer {
+  opacity: 1; border-color: var(--tone, var(--accent));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tone, var(--accent)) 28%, transparent);
+}
+.tier-pill-box .tp-short { font-size: 10.8px; font-weight: 700; color: var(--tone, var(--accent)); text-transform: uppercase; letter-spacing: .06em; }
+.tier-pill-box .tp-posture { font-size: 11px; color: var(--text-2); margin-top: 2px; }
+
+.hop-card {
+  padding: 13px 15px; border-radius: 10px; background: var(--panel);
+  border: 1px solid var(--line); border-left: 4px solid var(--tone, var(--accent));
+  display: flex; flex-direction: column; gap: 10px; cursor: pointer;
+  transition: border-color .14s, opacity .14s;
+}
+.hop-card.current-hop {
+  border-color: var(--accent); border-left-color: var(--tone, var(--accent));
+  background: var(--panel-2);
+}
+.hop-card.dim-hop { opacity: .48; }
+.hop-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.hop-title { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.hop-num {
+  width: 24px; height: 24px; border-radius: 50%; display: inline-flex;
+  align-items: center; justify-content: center; font-size: 12px; font-weight: 700;
+  background: color-mix(in srgb, var(--tone, var(--accent)) 20%, var(--bg));
+  color: var(--tone, var(--accent)); border: 1px solid var(--tone, var(--accent));
+}
+.hop-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.hop-box {
+  padding: 9px 11px; border-radius: 8px; background: var(--bg-2);
+  border: 1px solid var(--line); font-size: 12.5px; color: var(--text-2);
+}
+.hop-box h5 {
+  margin: 0 0 4px; font-size: 10.6px; text-transform: uppercase;
+  letter-spacing: .07em; font-weight: 700;
+}
+.hop-box.local h5 { color: var(--ok); }
+.hop-box.egress h5 { color: var(--accent); }
+.hop-box.egress.zero h5 { color: var(--tier0); }
+.hop-box.guard h5 { color: var(--warn); }
+
+/* Tables */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th {
+  font-size: 10.8px; text-transform: uppercase; letter-spacing: .07em;
+  color: var(--muted); font-weight: 650; background: var(--panel-2);
+  white-space: nowrap;
+}
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--text); }
+tr:last-child td { border-bottom: none; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover td { background: color-mix(in srgb, var(--panel-2) 72%, transparent); }
+
+/* Threat badges */
+.risk-badge {
+  display: inline-block; padding: 2px 7px; border-radius: 5px;
+  font-size: 11px; font-weight: 650; white-space: nowrap;
+  border: 1px solid var(--line);
+}
+.risk-eliminated { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.risk-mitigated { color: var(--tier0); background: color-mix(in srgb, var(--tier0) 14%, transparent); border-color: color-mix(in srgb, var(--tier0) 40%, var(--line)); }
+.risk-reduced { color: var(--tier2); background: color-mix(in srgb, var(--tier2) 14%, transparent); border-color: color-mix(in srgb, var(--tier2) 40%, var(--line)); }
+.risk-partial { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); }
+.risk-vulnerable { color: var(--bad); background: color-mix(in srgb, var(--bad) 15%, transparent); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.risk-na, .risk-out_of_scope { color: var(--muted); background: var(--panel-2); }
+.cell-note { font-size: 11.2px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+
+/* Tier comparison cards */
+.tier-card {
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 7px;
+  border-top: 3px solid var(--tone, var(--accent));
+}
+.tier-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tier-card dl {
+  margin: 4px 0 0; display: grid; grid-template-columns: 92px 1fr;
+  gap: 4px 10px; font-size: 12.4px;
+}
+.tier-card dt { color: var(--muted); font-weight: 600; }
+.tier-card dd { margin: 0; color: var(--text-2); }
+
+/* Slide-over Drawer */
+.backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .48); z-index: 40; }
+.drawer {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 50;
+  width: min(560px, 100vw); display: flex; flex-direction: column;
+  background: var(--bg-2); border-left: 1px solid var(--line); box-shadow: var(--shadow);
+  transform: translateX(104%); transition: transform .2s ease;
+}
+.drawer.open { transform: none; }
+.drawer-head {
+  display: flex; justify-content: space-between; align-items: flex-start;
+  gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid var(--line);
+}
+.drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px 36px; display: flex; flex-direction: column; gap: 10px; }
+
+@media (max-width: 1120px) {
+  .map-layout { grid-template-columns: 1fr; }
+  .inspector { position: static; max-height: none; }
+  .hop-cols { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .topbar { padding: 10px 14px; }
+  .tabs { padding: 0 8px; }
+  .view { padding: 14px 14px 50px; }
+  #search { width: 100%; }
+  .layer-band { grid-template-columns: 1fr; }
+  .diagram svg.edges { display: none; }
+  .tier-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <div>
+      <h1>ai-privacy-kit Atlas</h1>
+      <p class="brand-sub">Interactive Architecture, Privacy Boundaries &amp; Live AST Map · self-contained</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="status-pill" class="pill pill-muted">loading…</span>
+    <input id="search" type="search" placeholder="Search modules, symbols, threats (/)" aria-label="Search atlas" autocomplete="off">
+    <button id="theme" class="btn btn-icon" type="button" title="Switch dark/light theme" aria-label="Switch theme">◐</button>
+  </div>
+</header>
+<nav class="tabs" role="tablist" aria-label="Atlas Views">
+  <button class="tab" role="tab" data-tab="map" aria-selected="true" type="button">Layered Map</button>
+  <button class="tab" role="tab" data-tab="flows" aria-selected="false" type="button">Data-Flow Tracer</button>
+  <button class="tab" role="tab" data-tab="catalog" aria-selected="false" type="button">Module Catalog &amp; Matrix</button>
+  <button class="tab" role="tab" data-tab="threats" aria-selected="false" type="button">Threat Model &amp; Tiers</button>
+</nav>
+<main id="view" class="view" aria-live="polite"></main>
+<div id="backdrop" class="backdrop" hidden></div>
+<aside id="drawer" class="drawer" aria-hidden="true" aria-label="Module Inspector Drawer">
+  <div class="drawer-head">
+    <div>
+      <p id="drawer-eyebrow" class="eyebrow"></p>
+      <h2 id="drawer-title"></h2>
+      <p id="drawer-path" class="mono muted"></p>
+    </div>
+    <button id="drawer-close" class="btn btn-icon" type="button" aria-label="Close inspector">×</button>
+  </div>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
+<script id="atlas-data" type="application/json">{"schema_version":"ai_privacy_kit_atlas.v1","generated_at":"2026-12-21T15:21:26Z","package_name":"gateway","layers":[{"id":"tier0","short":"Layer 1 / Tier 0","title":"Layer 1 / Tier 0: Deterministic Filter, Policy \u0026 Schema-Only Execution","detail":"Fail-closed chat policy, noise drops, tiered request routing, spend/egress guards, and local declarative/restricted-SQLite/placeholder-template execution where zero real rows leave the host.","posture":"0 real rows leave host","tone":"tier0"},{"id":"tier1","short":"Layer 2 / Tier 1","title":"Layer 2 / Tier 1: Local Reader \u0026 Inbox Pipelines","detail":"100% on-device local LLM inference over loopback or private Tailscale link with forced fallback=\"none\" (fail-closed) so raw messages never silently fall back to cloud APIs.","posture":"100% local (fallback=none)","tone":"tier1"},{"id":"tier2","short":"Tier 2","title":"Tier 2: Attested TEE Cloud vs Explicit Opt-In Policy-ZDR Cloud","detail":"Distinct tiers that never blur cryptography with policy: Tier 2A hardware-attested TEEs (Tinfoil local proxy / Privatemode EU with request-bound verified transport and hard pre-reserved spend caps) vs Tier 2B policy-ZDR clouds (explicit opt-in consent required and hard-blocked on STRICT).","posture":"Attested TEE vs Opt-in ZDR","tone":"tier2"},{"id":"layer3","short":"Layer 3","title":"Layer 3: Deterministic Redactor, Leak Guard \u0026 Local Airlock","detail":"Checksum-validated PII/secret redaction, fail-closed outbound leak checks, bidirectional pseudonymization (typed tokens or plausible surrogates), clinical-guarded numeric/date perturbation, and streaming SSE re-hydration.","posture":"Sanitized / pseudonymized only","tone":"layer3"},{"id":"tier3","short":"Layer 4 / Tier 3","title":"Layer 4 / Tier 3: Safest-Path Frontier Routing (Airlock Proxy + Semantic Splitter)","detail":"Drop-in local OpenAI/Anthropic streaming proxy (`127.0.0.1:8787` default), multi-provider context-free semantic query splitting with strict vendor isolation, and optional unlinkable relay roadmap.","posture":"Context-free slice / airlocked only","tone":"tier3"},{"id":"ops","short":"Verification \u0026 Ops","title":"Verification \u0026 Ops: Adversarial Privacy Benchmark, CLI, Audit Ledger \u0026 Atlas","detail":"100% synthetic 12-scenario adversarial privacy-vs-utility benchmark across 6 pipelines, unified v1+v2 CLI, metadata-only 0600 `gateway_audit.v2` ledger, and this self-contained Atlas.","posture":"Synthetic evals \u0026 0600 audit","tone":"ops"}],"boundaries":{"never leaves host":{"short":"Never leaves host","tone":"ok","detail":"Executes strictly on local hardware; zero bytes leave the host or private tailnet."},"schema + synthetic dummy rows only":{"short":"Schema + dummy rows","tone":"tier0","detail":"Only PII-scrubbed column schemas and synthetic placeholder rows leave the host; real data executes locally via restricted SQLite or declarative placeholder templates and results stay local."},"attested TEE":{"short":"Attested TEE","tone":"tier2","detail":"Encrypted over request-bound verified transport (tinfoil-proxy / Privatemode EU) to a hardware-attested confidential enclave with hard pre-reserved spend caps."},"policy-private ZDR (opt-in)":{"short":"Policy ZDR (opt-in)","tone":"warn","detail":"Contractual zero-data-retention promise only (not cryptographic); requires explicit opt-in consent and is hard-blocked on STRICT sensitivity."},"sanitized/pseudonymized only":{"short":"Sanitized / Airlocked","tone":"layer3","detail":"Secrets hard-redacted; entities pseudonymized and numbers/dates perturbed locally; fail-closed outbound leak check before send."},"context-free split slice only":{"short":"Context-free split slice","tone":"tier3","detail":"Full personal context remains local; distinct non-colluding corporate operators each see only one stateless, context-free domain sub-query."}},"components":[{"id":"models.py","rel_path":"models.py","name":"v1 Gateway Data Models \u0026 Exceptions","layer":"tier0","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Typed stdlib dataclasses (`Message`, `ChatRule`, `ProjectInfo`, `GatewayConfig`, `PolicyStats`) and fail-closed v1 exception hierarchy.","inputs":["Parsed TOML configuration","Normalized inbox records"],"outputs":["Frozen domain dataclasses","Typed fail-closed exceptions"],"guarantees":["Zero network or disk side effects at import time","Explicit typed exceptions (`PrivacyLeakError`, `GatewayUnavailableError`, `GatewayRefusalError`)"],"caveats":["v2 tiered proxy/router/splitter contracts live in portable `core/contracts.py`"],"loc":156,"classes":[{"name":"GatewayError","bases":["RuntimeError"],"methods":[]},{"name":"GatewayConfigError","bases":["GatewayError"],"methods":[]},{"name":"GatewayUnavailableError","bases":["GatewayError"],"methods":[]},{"name":"PrivacyLeakError","bases":["GatewayError"],"methods":[]},{"name":"GatewayRefusalError","bases":["GatewayError"],"methods":[]},{"name":"ValidationError","bases":["GatewayError"],"methods":[]},{"name":"Message","bases":[],"methods":["to_dict"]},{"name":"ChatRule","bases":[],"methods":[]},{"name":"ProjectInfo","bases":[],"methods":[]},{"name":"PolicyStats","bases":[],"methods":["to_dict"]},{"name":"GatewayConfig","bases":[],"methods":["effective_query_model"]}],"functions":[],"planned_symbols":[],"imports":[],"imported_by":["__init__.py","cli.py","config.py","llm_client.py","mode_a.py","mode_b.py","pipeline.py","policy.py","redactor.py","sources/base.py","sources/jsonl_source.py"],"uncovered":false},{"id":"config.py","rel_path":"config.py","name":"Fail-Closed TOML Config Loader","layer":"tier0","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Loads and strictly validates gateway TOML configs, rejecting missing policy sections, duplicate or overlapping work/private chat IDs, and unknown national-ID validators.","inputs":["Local gateway TOML file"],"outputs":["Validated `GatewayConfig`","Compact project cheat sheet"],"guarantees":["Fail-closed: refuses to run without explicit `[policy]` or when a chat appears in both work and private lists","Validates model aliases, timezones, and national-ID plugin names before inference"],"caveats":["Keep `work_chats` and `private_chats` updated as new personal threads appear"],"loc":258,"classes":[],"functions":[{"name":"load_config","is_async":false},{"name":"build_project_cheat_sheet","is_async":false}],"planned_symbols":[],"imports":["llm_client.py","models.py"],"imported_by":["cli.py","mode_a.py","mode_b.py"],"uncovered":false},{"id":"policy.py","rel_path":"policy.py","name":"Layer-1 Chat Policy \u0026 Noise Filter","layer":"tier0","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Deterministically drops private chats, bots, service accounts, social channels, and automated notifications before any LLM sees a byte, and builds collision-safe private markers.","inputs":["Raw local `Message` list","`GatewayConfig`"],"outputs":["Filtered work-candidate messages","`PolicyStats` drop counts","Private-marker sets"],"guarantees":["Private chats are dropped deterministically in Python before prompt construction","Filters inferred private markers against kept work text to prevent false-positive collisions"],"caveats":["Gray-area personal human emails and unlisted DMs are screened in Layer 2"],"loc":206,"classes":[],"functions":[{"name":"is_slack_bot_row","is_async":false},{"name":"is_slack_social_row","is_async":false},{"name":"is_service_chat_row","is_async":false},{"name":"is_collaborative_doc_notification","is_async":false},{"name":"is_automated_mail_row","is_async":false},{"name":"is_private_target","is_async":false},{"name":"filter_messages","is_async":false},{"name":"compute_private_markers","is_async":false}],"planned_symbols":[],"imports":["models.py","pipeline.py","redactor.py"],"imported_by":["cli.py","mode_a.py","mode_b.py"],"uncovered":false},{"id":"sources/__init__.py","rel_path":"sources/__init__.py","name":"Read-Only Sources Hub","layer":"tier0","subpackage":"sources","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Pluggable read-only `MessageSource` protocol and JSONL adapter for local demos, tests, and custom inbox integrations.","inputs":["Time window \u0026 filter parameters"],"outputs":["Chronologically ordered `Message` objects"],"guarantees":["Strictly read-only; never mutates message stores or sends messages"],"caveats":["Production IMAP/Slack/Matrix adapters follow the single-method `MessageSource` protocol"],"loc":6,"classes":[],"functions":[],"planned_symbols":[],"imports":["sources/base.py","sources/jsonl_source.py"],"imported_by":[],"uncovered":false},{"id":"sources/base.py","rel_path":"sources/base.py","name":"MessageSource Protocol","layer":"tier0","subpackage":"sources","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Defines the single-method read-only `MessageSource` protocol used by Mode A and Mode B pipelines.","inputs":["Filter keyword arguments (`since`, `until`, `network`, `chat`, `grep`, etc.)"],"outputs":["Chronological `list[Message]` contract"],"guarantees":["Decouples privacy filtering from proprietary chat or mail apps"],"caveats":["Adapters must honor `include_ignored`/`include_screened`/`include_bulk` safely"],"loc":35,"classes":[{"name":"MessageSource","bases":["Protocol"],"methods":["fetch_messages"]}],"functions":[],"planned_symbols":[],"imports":["models.py"],"imported_by":["mode_a.py","mode_b.py","sources/__init__.py"],"uncovered":false},{"id":"sources/jsonl_source.py","rel_path":"sources/jsonl_source.py","name":"JSONL Message Source","layer":"tier0","subpackage":"sources","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"File-backed read-only JSONL message adapter supporting synthetic multi-channel demos, local exports, and CI tests.","inputs":["Local `.jsonl` file path","Optional query scope filters"],"outputs":["Sorted `list[Message]`"],"guarantees":["Fails closed on missing files or malformed JSON lines"],"caveats":["Designed for local exports and bounded fixture datasets"],"loc":136,"classes":[{"name":"JsonlMessageSource","bases":[],"methods":["fetch_messages"]}],"functions":[],"planned_symbols":[],"imports":["models.py"],"imported_by":["cli.py","sources/__init__.py"],"uncovered":false},{"id":"core/__init__.py","rel_path":"core/__init__.py","name":"v2 Core Package Hub","layer":"tier0","subpackage":"core","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Zero-dependency public entrypoint exporting v2 core contracts, fail-closed egress/spend guard, tiered router, and Tier 0 schema-only executor.","inputs":["Direct Python imports"],"outputs":["Unified v2 core API symbols"],"guarantees":["Zero third-party imports; strictly acyclic module dependency DAG"],"caveats":["Tier 2A TEE, Tier 3A Airlock, Tier 3B Splitter, and Proxy live in dedicated `core/` modules"],"loc":113,"classes":[],"functions":[],"planned_symbols":[],"imports":["core/contracts.py","core/egress.py","core/router.py","core/schema_exec.py"],"imported_by":[],"uncovered":false},{"id":"core/contracts.py","rel_path":"core/contracts.py","name":"v2 Core Contracts \u0026 Schemas","layer":"tier0","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Stdlib enums (`Tier`, `Preset`, `SensitivityLevel`, `TrustGuarantee`), `RequestEnvelope`, `RoutingDecision`, `GatewayAuditRecord`, `SpendBudget`, and fail-closed exceptions.","inputs":["Normalized request envelopes","SpendBudget","ModelPricing"],"outputs":["RequestEnvelope","RoutingDecision","GatewayAuditRecord","SchemaExecutionResult"],"guarantees":["100% portable Python stdlib; zero external dependencies","No raw STRICT bypass flag or metadata override exists anywhere in the contract"],"caveats":["Schema evolution keeps `gateway_audit.v2` additive and versioned"],"loc":693,"classes":[{"name":"Tier","bases":["str","Enum"],"methods":[]},{"name":"Preset","bases":["str","Enum"],"methods":[]},{"name":"SensitivityLevel","bases":["str","Enum"],"methods":["rank"]},{"name":"TrustGuarantee","bases":["str","Enum"],"methods":[]},{"name":"CoreGatewayError","bases":["RuntimeError"],"methods":[]},{"name":"ContractValidationError","bases":["CoreGatewayError","ValueError"],"methods":[]},{"name":"EgressPolicyError","bases":["CoreGatewayError"],"methods":[]},{"name":"EgressBlockedError","bases":["EgressPolicyError"],"methods":[]},{"name":"Tier2BConsentError","bases":["EgressPolicyError"],"methods":[]},{"name":"LocalUnavailableError","bases":["CoreGatewayError"],"methods":[]},{"name":"SpendError","bases":["CoreGatewayError"],"methods":[]},{"name":"UnknownPricingError","bases":["SpendError"],"methods":[]},{"name":"BudgetExceededError","bases":["SpendError"],"methods":[]},{"name":"SchemaExecutionError","bases":["CoreGatewayError"],"methods":[]},{"name":"SqlPolicyViolationError","bases":["SchemaExecutionError"],"methods":[]},{"name":"SchemaLeakError","bases":["EgressBlockedError"],"methods":[]},{"name":"ModelPricing","bases":[],"methods":["estimate_cost_usd","to_dict"]},{"name":"SpendBudget","bases":[],"methods":["stricter","to_dict"]},{"name":"RequestEnvelope","bases":[],"methods":["spend_budget","combined_text","to_dict"]},{"name":"RoutingDecision","bases":[],"methods":["to_dict"]},{"name":"GatewayAuditRecord","bases":[],"methods":["to_dict"]},{"name":"SchemaExecutionResult","bases":[],"methods":["to_dict"]}],"functions":[{"name":"normalize_preset","is_async":false},{"name":"normalize_sensitivity","is_async":false},{"name":"normalize_tier","is_async":false}],"planned_symbols":[],"imports":[],"imported_by":["core/__init__.py","core/egress.py","core/proxy.py","core/router.py","core/schema_exec.py","core/splitter.py","core/telemetry.py","v2_cli.py"],"uncovered":false},{"id":"core/egress.py","rel_path":"core/egress.py","name":"Fail-Closed Egress \u0026 SpendGuard","layer":"tier0","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Enforces forced `fallback=\"none\"` for local-only calls, double-opt-in Tier 2B consent, thread-safe atomic worst-case Decimal spend pre-reservation, and proxy/redirect-blocked URL validation.","inputs":["ModelPricing","SpendBudget","Target endpoint URLs","Consent flags"],"outputs":["Atomic spend `Reservation` handles","Validated URLs and safe `urllib` openers"],"guarantees":["Fails closed on unknown model pricing and budget/retry/fan-out overflow before dispatch","Retains worst-case spend for post-dispatch failures so potentially billed attempts never vanish","Disables system HTTP proxies (`ProxyHandler({})`) and blocks all 3xx redirects"],"caveats":["Callers must call `mark_dispatched()` immediately before network I/O"],"loc":725,"classes":[{"name":"Reservation","bases":[],"methods":["reserved_usd","per_attempt_worst_case_usd","dispatched_attempts","status","settled_usd","mark_dispatched","record_dispatch_attempt","commit","release"]},{"name":"SpendGuard","bases":[],"methods":["budget","max_cost_usd","spent_usd","reserved_usd","remaining_usd","register_pricing","get_pricing","estimate_worst_case_usd","check_can_afford","reserve","mark_dispatched","commit"]},{"name":"NoRedirectHandler","bases":[],"methods":["redirect_request","http_error_301","http_error_302","http_error_303","http_error_307","http_error_308"]}],"functions":[{"name":"enforce_local_fallback_policy","is_async":false},{"name":"is_tier2b_allowed","is_async":false},{"name":"check_tier2b_consent","is_async":false},{"name":"validate_egress_url","is_async":false},{"name":"build_safe_opener","is_async":false}],"planned_symbols":[],"imports":["core/contracts.py"],"imported_by":["core/__init__.py","core/proxy.py","core/router.py","core/splitter.py","ohttp_relay","tier2_zdr","v2_cli.py"],"uncovered":false},{"id":"core/router.py","rel_path":"core/router.py","name":"Tiered Privacy-Intelligence Router","layer":"tier0","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Deterministically classifies sensitivity (LOW/MEDIUM/HIGH/STRICT) and task shape across 3 user presets (`local`, `fast-private`, `safe-frontier`) plus `auto`, selecting the lowest-exposure tier.","inputs":["`RequestEnvelope`","`TierAvailability`","Detector hits \u0026 spend budget"],"outputs":["`RoutingDecision` (selected tier, rationale, blocked tiers, cost estimate, egress summary)"],"guarantees":["Inspectable dry-run routing (`route`) with zero external bytes sent","Hard-blocks Tier 2B (policy ZDR) and raw Tier 3 on STRICT sensitivity data","Never silently downgrades privacy tier when a local model is unreachable"],"caveats":["Preset selection requires configuring upstream endpoints for non-local tiers"],"loc":813,"classes":[{"name":"TierAvailability","bases":[],"methods":[]},{"name":"PrivacyRouter","bases":[],"methods":["route","route_and_reserve"]}],"functions":[{"name":"classify_sensitivity","is_async":false}],"planned_symbols":[],"imports":["core/contracts.py","core/egress.py"],"imported_by":["core/__init__.py","core/proxy.py","tier2_zdr","v2_cli.py"],"uncovered":false},{"id":"core/schema_exec.py","rel_path":"core/schema_exec.py","name":"Tier 0 Schema-Only Local Executor","layer":"tier0","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"schema + synthetic dummy rows only","summary":"Profiles CSV/JSON tables locally, extracts PII-scrubbed column schemas + synthetic dummy rows, and executes restricted read-only SQLite queries or declarative placeholder templates strictly on-device.","inputs":["Local tabular files (CSV/JSON)","Natural-language task","Read-only SQL or template"],"outputs":["Sanitized schema payload (0 real rows)","Local-only `SchemaExecutionResult`"],"guarantees":["Zero real table rows leave the machine; outbound guard verifies no unique real cell leaks","Strictly declarative transforms, read-only SQLite authorizer (blocks writes/ATTACH/PRAGMA), and placeholder templates only — zero arbitrary Python execution and no sandbox override","Execution and computed results remain strictly local"],"caveats":["Watch identifying column names; unsupported imperative computations fail closed instead of executing arbitrary code"],"loc":1478,"classes":[{"name":"SanitizedColumnSchema","bases":[],"methods":["to_dict"]},{"name":"SanitizedTableSchema","bases":[],"methods":["to_dict"]},{"name":"SanitizedSchema","bases":[],"methods":["outbound_payload"]}],"functions":[{"name":"extract_sanitized_schema","is_async":false},{"name":"execute_restricted_sqlite","is_async":false},{"name":"render_placeholder_template","is_async":false},{"name":"evaluate_declarative_rubric","is_async":false}],"planned_symbols":[],"imports":["core/contracts.py"],"imported_by":["core/__init__.py","v2_cli.py"],"uncovered":false},{"id":"llm_client.py","rel_path":"llm_client.py","name":"Local OpenAI-Compatible Client","layer":"tier1","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Bounded tool-less HTTP client for local `llama-server`, Ollama, or LM Studio with loopback/Tailscale CGNAT (`100.64.0.0/10`) host allowlisting, model preloading, and strict JSON parsing.","inputs":["Prepared Mode A/B prompt + strict JSON schema","Model and effort selection"],"outputs":["Validated JSON response","Server health status"],"guarantees":["Enforces loopback/Tailscale host allowlist by default — refuses public hosts","Tool-less text inference only with forced `fallback=\"none\"` (fails closed with `GatewayUnavailableError`)"],"caveats":["Local inference latency depends on hardware memory bandwidth (~21–110 s on 30B Q4)"],"loc":380,"classes":[{"name":"CompletionResult","bases":[],"methods":[]},{"name":"LocalOpenAIClient","bases":[],"methods":["health","preload_model","complete_json"]}],"functions":[{"name":"host_allowed","is_async":false},{"name":"strip_thinking_and_parse_json","is_async":false}],"planned_symbols":[],"imports":["models.py"],"imported_by":["cli.py","config.py","mode_a.py","mode_b.py"],"uncovered":false},{"id":"prompts.py","rel_path":"prompts.py","name":"Untrusted-Data Prompt \u0026 Schema Builders","layer":"tier1","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Defines Mode A and Mode B system prompts, strict JSON schemas, explicit untrusted-data delimiters, and privacy-first `[UNLISTED]` exclusion rules.","inputs":["Project cheat sheet","Target date or scoped question"],"outputs":["System/user prompts","Strict JSON schema dicts"],"guarantees":["Separates untrusted inbox text from instructions with explicit delimiters and zero tools","Rule-1 `[UNLISTED]` privacy gate prevents personal unlisted chats from slipping into answers"],"caveats":["Prompt tuning must preserve privacy negative controls as hard pass/fail gates"],"loc":214,"classes":[],"functions":[{"name":"build_daily_chunk_prompt","is_async":false},{"name":"build_query_prompt","is_async":false}],"planned_symbols":[],"imports":[],"imported_by":["mode_a.py","mode_b.py"],"uncovered":false},{"id":"mode_a.py","rel_path":"mode_a.py","name":"Mode A: Nightly Work Digest","layer":"tier1","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Builds budget-capped daily inbox chunks, runs local extraction (or offline `--mock`), validates and redacts output, and writes `0600` rolling archives with automatic query-model restore.","inputs":["24h filtered messages","`GatewayConfig`","Local LLM client or `--mock`"],"outputs":["Leak-checked canonical JSON \u0026 Markdown digest","`0600` daily archive file"],"guarantees":["Re-runs Layer-3 redaction and fail-closed leak guard before archiving or returning","Enforces `0600` permissions on saved archive files"],"caveats":["Very high-volume days split into ordered chunks merged deterministically"],"loc":556,"classes":[{"name":"DailyChunk","bases":[],"methods":[]},{"name":"DailyResult","bases":[],"methods":[]}],"functions":[{"name":"validate_daily_chunk","is_async":false},{"name":"render_daily_markdown","is_async":false},{"name":"run_daily","is_async":false}],"planned_symbols":[],"imports":["config.py","llm_client.py","models.py","pipeline.py","policy.py","prompts.py","redactor.py","sources/base.py"],"imported_by":["cli.py"],"uncovered":false},{"id":"mode_b.py","rel_path":"mode_b.py","name":"Mode B: Scoped Work Query","layer":"tier1","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Performs deterministic IDF retrieval, fail-closed private-chat refusal, compact `ref` hydration, local extraction (or `--mock`), citation grounding, and double-pass summary cleanup.","inputs":["Focused work question","Optional `--net`/`--chat`/`--grep` filters","`GatewayConfig`"],"outputs":["Grounded, leak-checked Markdown/JSON answer"],"guarantees":["Refuses queries targeting private chats before inference (`GatewayRefusalError`)","Drops any ungrounded or hallucinated citations deterministically"],"caveats":["Lexical/IDF ranking can miss synonyms unless `--grep` or broader terms are passed"],"loc":953,"classes":[{"name":"SelectedMessage","bases":[],"methods":[]},{"name":"QueryResult","bases":[],"methods":[]}],"functions":[{"name":"clean_query_summary","is_async":false},{"name":"parse_net_filter","is_async":false},{"name":"parse_chat_filter","is_async":false},{"name":"parse_grep_filter","is_async":false},{"name":"extract_query_terms","is_async":false},{"name":"select_query_messages","is_async":false},{"name":"validate_and_ground_query","is_async":false},{"name":"render_query_markdown","is_async":false},{"name":"run_query","is_async":false}],"planned_symbols":[],"imports":["config.py","llm_client.py","models.py","pipeline.py","policy.py","prompts.py","redactor.py","sources/base.py"],"imported_by":["cli.py"],"uncovered":false},{"id":"pipeline.py","rel_path":"pipeline.py","name":"Shared Post-Inference Finalizer","layer":"tier1","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Shared post-inference helpers: opaque source-scoped IDs, exact configured project ID normalization, recursive canonical redaction, and fail-closed `assert_no_leaks` enforcement.","inputs":["Canonical model output","Configured projects \u0026 private markers"],"outputs":["Redacted canonical JSON","Leak-checked Markdown"],"guarantees":["Fail-closed `finalize_output` blocks emission if any private chat ID or marker survives","Replaces raw source IDs with opaque hashes before cloud-facing output"],"caveats":["Relies on accurate private-chat policy configuration for deterministic marker checks"],"loc":85,"classes":[],"functions":[{"name":"listed_work_rule","is_async":false},{"name":"is_listed_work_chat","is_async":false},{"name":"opaque_chat_id","is_async":false},{"name":"opaque_msg_id","is_async":false},{"name":"allowed_project_ids","is_async":false},{"name":"normalize_project_id","is_async":false},{"name":"infer_project_id","is_async":false},{"name":"finalize_output","is_async":false}],"planned_symbols":[],"imports":["models.py","redactor.py"],"imported_by":["mode_a.py","mode_b.py","policy.py"],"uncovered":false},{"id":"core/tier2_tee.py","rel_path":"core/tier2_tee.py","name":"Tier 2A: Attested TEE Cloud (Tinfoil / Privatemode EU)","layer":"tier2","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"attested TEE","summary":"Hardware-attested single-shot open-model client \u0026 `PrivacyPipeline` adapter for `tinfoil-proxy` and `Privatemode EU`, using request-bound verified local proxy transport, same-origin affirmative attestation pre-flight, and pre-reserved spend caps.","inputs":["Sanitized single-shot prompt","Same-origin attested local proxy profile","`TeeSpendLedger` \u0026 `TeePricingTable`"],"outputs":["Confidential enclave completion + `PipelineTrace` (`tee_attested` / `tee_unverified_transport`)"],"guarantees":["Enforces loopback-only default, disables system proxies \u0026 3xx redirects, and requires affirmative attestation + cryptographic evidence before marking `tee_attested`","Pre-reserves worst-case UTF-8 byte-bounded spend BEFORE pre-flight or inference dispatch and retains spend on post-dispatch failures"],"caveats":["Trusts hardware vendor enclave root of trust; account/billing metadata remains visible to provider","Single-shot (`max_turns=1`, tool-less) by default to prevent runaway agent-loop costs"],"loc":2226,"classes":[{"name":"TeeClientError","bases":["RuntimeError"],"methods":[]},{"name":"AttestedTransportError","bases":["TeeClientError"],"methods":[]},{"name":"AttestationPreflightError","bases":["AttestedTransportError"],"methods":[]},{"name":"SingleShotViolationError","bases":["TeeClientError"],"methods":[]},{"name":"ToolUseNotAllowedError","bases":["SingleShotViolationError"],"methods":[]},{"name":"UnknownModelPricingError","bases":["TeeClientError"],"methods":[]},{"name":"SpendCapExceededError","bases":["TeeClientError"],"methods":[]},{"name":"TeeTransportError","bases":["TeeClientError"],"methods":[]},{"name":"TeeProviderProfile","bases":[],"methods":[]},{"name":"ModelPrice","bases":[],"methods":["compute_cost_usd"]},{"name":"TeePricingTable","bases":[],"methods":["resolve"]},{"name":"SpendReservation","bases":[],"methods":[]},{"name":"TeeSpendLedger","bases":[],"methods":["calculate_worst_case_usd","reserve","commit","commit_failed_dispatch","release","committed_usd","reserved_usd","remaining_usd","snapshot"]},{"name":"PreflightResult","bases":[],"methods":[]},{"name":"TeeClientConfig","bases":[],"methods":["should_run_preflight","profile","resolved_base_url","resolved_model","resolved_api_key","chat_completions_url","resolved_preflight_url"]},{"name":"TeeCompletionResult","bases":[],"methods":[]},{"name":"Tier2TeeClient","bases":[],"methods":["check_preflight","complete"]},{"name":"Tier2TeePipeline","bases":[],"methods":["run"]}],"functions":[{"name":"parse_strict_json","is_async":false},{"name":"build_attested_opener","is_async":false},{"name":"validate_attested_proxy_url","is_async":false},{"name":"validate_preflight_same_origin","is_async":false},{"name":"worst_case_input_tokens","is_async":false},{"name":"worst_case_messages_tokens","is_async":false},{"name":"estimate_tokens","is_async":false},{"name":"estimate_messages_tokens","is_async":false},{"name":"get_tee_profile","is_async":false},{"name":"build_default_pricing_table","is_async":false},{"name":"check_proxy_preflight","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/models.py","redactor.py"],"imported_by":["core/proxy.py","privacy_bench/pipelines.py","v2_cli.py"],"uncovered":false},{"id":"tier2_zdr","rel_path":null,"name":"Tier 2B: Policy-Private ZDR Cloud (Explicit Opt-In)","layer":"tier2","subpackage":"cloud","map_primary":true,"status":"planned","privacy_boundary":"policy-private ZDR (opt-in)","summary":"Optional fast open-model cloud relying on contractual zero-data-retention policy (no hardware attestation) for MEDIUM work-sensitive tasks; disabled by default and requires double opt-in.","inputs":["MEDIUM/LOW sanitized prompt","Explicit config + per-request opt-in consent \u0026 spend cap"],"outputs":["Fast open-model response tagged `policy_zdr_only`"],"guarantees":["Explicitly separated from Tier 2A TEE in `core/contracts.py` and `core/router.py`","Disabled by default; requires explicit opt-in consent and is hard-blocked on STRICT sensitivity data"],"caveats":["Contractual policy promise only — cloud operator can technically observe prompts in memory"],"loc":0,"classes":[],"functions":[],"planned_symbols":["TrustGuarantee.POLICY_ZDR_ONLY"],"imports":["core/router.py","core/egress.py"],"imported_by":[],"uncovered":false},{"id":"redactor.py","rel_path":"redactor.py","name":"Layer-3 Deterministic PII \u0026 Secret Redactor","layer":"layer3","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"sanitized/pseudonymized only","summary":"Checksum-validated deterministic redactor for ISO 13616 IBANs, Dutch BSN (11-proef), US SSN, IIN+Luhn payment cards, phone numbers, emails, API secrets, PEM keys, OTPs, and auth URLs, plus fail-closed leak guard.","inputs":["Untrusted text or canonical JSON","Optional preserved mailbox labels \u0026 national-ID validators"],"outputs":["Idempotently redacted text/JSON","`find_privacy_leaks` / `assert_no_leaks` check"],"guarantees":["Checksum validation minimizes false positives on benign order IDs, PR numbers, CVEs, and dates","Idempotent across repeated calls; hard-strips secrets before any cloud handoff"],"caveats":["Deterministic regexes do not pseudonymize free-text person/org names — use Tier 3A Airlock for that"],"loc":681,"classes":[],"functions":[{"name":"is_valid_iban","is_async":false},{"name":"is_valid_nl_bsn","is_async":false},{"name":"is_valid_us_ssn","is_async":false},{"name":"is_valid_luhn","is_async":false},{"name":"redact_pii_and_secrets","is_async":false},{"name":"redact_canonical","is_async":false},{"name":"has_word","is_async":false},{"name":"find_privacy_leaks","is_async":false},{"name":"assert_no_leaks","is_async":false}],"planned_symbols":[],"imports":["models.py"],"imported_by":["__init__.py","cli.py","core/airlock.py","core/tier2_tee.py","mode_a.py","mode_b.py","pipeline.py","policy.py","privacy_bench/pipelines.py"],"uncovered":false},{"id":"core/airlock.py","rel_path":"core/airlock.py","name":"Tier 3A Local Airlock \u0026 StreamRehydrator","layer":"layer3","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"sanitized/pseudonymized only","summary":"Reversible local pseudonymizer (`typed_token` `[PERSON_1]` or `plausible_surrogate`), optional GLiNER NER hook, CSPRNG numeric/date perturbation with clinical/physical unit guard, RAM or optional AES-256-GCM vault, quasi-ID analyzer, and streaming SSE re-hydrator.","inputs":["Sensitive prompt/chat turn","`AirlockConfig`","Frontier SSE response deltas"],"outputs":["Pseudonymized outbound prompt","`QuasiIdentifierWarning` list","Re-hydrated streaming answer"],"guarantees":["Clinical/physical unit guard disables numeric scaling on medical labs \u0026 dosages","Per-block `StreamRehydrator` tail buffer prevents chunk-split placeholder flashes","RAM-ephemeral vault by default; opt-in AES-256-GCM persistence fails closed if `cryptography` is absent"],"caveats":["Partially vulnerable to rare quasi-identifier tuples and long verbatim stylometry (warns/blocks on STRICT)"],"loc":3008,"classes":[{"name":"AirlockError","bases":["RuntimeError"],"methods":[]},{"name":"OptionalDependencyError","bases":["AirlockError"],"methods":[]},{"name":"AirlockSecurityError","bases":["AirlockError"],"methods":[]},{"name":"EntitySpan","bases":[],"methods":[]},{"name":"QuasiIdentifierWarning","bases":[],"methods":["to_dict"]},{"name":"MaskResult","bases":[],"methods":[]},{"name":"AirlockConfig","bases":[],"methods":[]},{"name":"EntityDetector","bases":["Protocol"],"methods":["detect"]},{"name":"HeuristicEntityDetector","bases":[],"methods":["detect"]},{"name":"GlinerSpanDetector","bases":[],"methods":["detect"]},{"name":"CompositeEntityDetector","bases":[],"methods":["detect"]},{"name":"SessionVault","bases":[],"methods":["size","mask_to_real","real_to_mask","real_to_label","reserved_literals","reserve_literal","get_or_create","lookup_real","lookup_mask","to_payload_dict","from_payload_dict"]},{"name":"EncryptedVaultStore","bases":[],"methods":["save","load"]},{"name":"StreamRehydrator","bases":[],"methods":["session_id","finished","aborted","pending_buffer_len","feed","finish","finish_ok","abort"]},{"name":"QuasiIdentifierTracker","bases":[],"methods":["turn_count","cumulative_categories","unique_descriptor_count","record_turn","check_quasi_identifiers"]},{"name":"AirlockSession","bases":[],"methods":["mask","mask_existing","verify_no_outbound_leaks","new_stream_rehydrator","rehydrate","rehydrate_stream","record_turn","check_quasi_identifiers"]},{"name":"AirlockPipeline","bases":[],"methods":["get_session","run"]}],"functions":[{"name":"is_clinical_context","is_async":false},{"name":"is_percentage_or_ratio","is_async":false},{"name":"is_protected_numeric_span","is_async":false},{"name":"build_airlock_pipeline","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/llm_client.py","privacy_bench/models.py","redactor.py"],"imported_by":["core/proxy.py","core/splitter.py","privacy_bench/pipelines.py","v2_cli.py"],"uncovered":false},{"id":"core/splitter.py","rel_path":"core/splitter.py","name":"Tier 3B Semantic Query Splitter","layer":"tier3","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"context-free split slice only","summary":"Decomposes complex sensitive problems locally into atomic context-free sub-queries, fans them out across distinct non-colluding corporate operators, and re-synthesizes privately on-device (max 2 rounds).","inputs":["Sensitive multi-facet question + private local facts","Distinct `OperatorEndpoint` pool"],"outputs":["Personalized local synthesis","Operator-isolated `SplitTrace` / `PipelineTrace`"],"guarantees":["Strict distinct-operator isolation invariant: no two linkable isolation groups share a corporate operator","Cross-round concept ledger prevents one operator from reconstructing the full profile on Round 2","Fails closed (`InsufficientProviderIsolationError`) if distinct operators \u003c isolation groups"],"caveats":["Vulnerable if distinct corporate operators collude or correlate IP/billing metadata without an unlinkable relay"],"loc":3719,"classes":[{"name":"SplitterError","bases":["CoreGatewayError"],"methods":[]},{"name":"InsufficientProviderIsolationError","bases":["EgressBlockedError"],"methods":[]},{"name":"IsolationValidationError","bases":["EgressBlockedError"],"methods":[]},{"name":"LocalDecomposerError","bases":["LocalUnavailableError"],"methods":[]},{"name":"OperatorEndpoint","bases":[],"methods":["plaintext_relay_id","resolve_api_key"]},{"name":"SubQuery","bases":[],"methods":["plaintext_relay_id"]},{"name":"SplitPlan","bases":[],"methods":["to_dict"]},{"name":"DecomposedSlice","bases":[],"methods":[]},{"name":"SubQueryResult","bases":[],"methods":[]},{"name":"SplitterConfig","bases":[],"methods":[]},{"name":"SplitterRunResult","bases":[],"methods":["all_provider_calls"]},{"name":"SplitterSessionTracker","bases":[],"methods":["record_dispatch","has_used_session","prior_request_round","prior_request_operator_concepts","prior_request_relay_concepts","prior_request_universe","prior_session_universe","prior_operator_entities","prior_relay_entities","prior_operator_concepts","prior_relay_concepts","operator_turn_count"]},{"name":"LocalDecomposer","bases":["Protocol"],"methods":["decompose"]},{"name":"HeuristicLocalDecomposer","bases":[],"methods":["decompose"]},{"name":"LiveLocalLLMDecomposer","bases":[],"methods":["decompose"]},{"name":"SynthesisOutput","bases":[],"methods":[]},{"name":"LocalSynthesizer","bases":["Protocol"],"methods":["synthesize"]},{"name":"LiveLocalLLMSynthesizer","bases":[],"methods":["synthesize"]},{"name":"HeuristicLocalSynthesizer","bases":[],"methods":["synthesize"]},{"name":"SemanticSplitter","bases":[],"methods":["get_session_tracker","execute"]},{"name":"SemanticSplitterPipeline","bases":[],"methods":["run"]}],"functions":[{"name":"wrap_untrusted_sub_answer","is_async":false},{"name":"extract_semantic_concepts","is_async":false},{"name":"extract_identifying_entities","is_async":false},{"name":"validate_split_isolation","is_async":false},{"name":"build_semantic_splitter_pipeline","is_async":false}],"planned_symbols":[],"imports":["core/airlock.py","core/contracts.py","core/egress.py","privacy_bench/models.py"],"imported_by":["core/proxy.py","ohttp_relay","privacy_bench/pipelines.py","v2_cli.py"],"uncovered":false},{"id":"core/proxy.py","rel_path":"core/proxy.py","name":"Local OpenAI \u0026 Anthropic Privacy Proxy","layer":"tier3","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"sanitized/pseudonymized only","summary":"Drop-in local HTTP/SSE proxy exposing `/v1/chat/completions`, `/v1/messages`, `/health`, and `/v1/audit/recent` with `MultiTierDispatcher` (Tier 1 local, Tier 2A attested TEE, Tier 3A Airlock streaming, Tier 3B Splitter), bearer auth, DNS-rebinding guard, and privacy headers.","inputs":["Standard OpenAI/Anthropic client requests","Virtual model (`privacy:\u003cpreset\u003e/...`) or `X-Privacy-*` headers"],"outputs":["Streaming/JSON completions with `X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, `X-Privacy-Trace-Id` headers"],"guarantees":["Binds `127.0.0.1:8787` by default; opt-in Tailscale bind requires a strict `0600` bearer token file or secret env var","Per-block `StreamRehydrator` for Tier 3A SSE and clean OpenAI `[DONE]` / Anthropic `message_stop` framing for Tier 2A/3B"],"caveats":["Never bind to `0.0.0.0` or public interfaces; strict JSON and request-size caps fail closed"],"loc":3403,"classes":[{"name":"ProxyError","bases":["CoreGatewayError"],"methods":[]},{"name":"ProxyBindError","bases":["ProxyError"],"methods":[]},{"name":"ProxyAuthError","bases":["ProxyError"],"methods":[]},{"name":"UpstreamUnavailableError","bases":["ProxyError"],"methods":[]},{"name":"UpstreamDispatchError","bases":["ProxyError"],"methods":[]},{"name":"UpstreamRequest","bases":[],"methods":[]},{"name":"UpstreamResult","bases":[],"methods":[]},{"name":"UpstreamDispatcher","bases":["Protocol"],"methods":["dispatch"]},{"name":"UpstreamEndpoint","bases":[],"methods":[]},{"name":"HttpUpstreamDispatcher","bases":[],"methods":["dispatch"]},{"name":"MultiTierDispatcher","bases":[],"methods":["dispatch"]},{"name":"ProxyConfig","bases":[],"methods":[]},{"name":"PrivacyProxyServer","bases":[],"methods":["host","port","bind_mode","auth_required","ledger","base_url","start","serve_forever","shutdown"]}],"functions":[{"name":"validate_bearer_token_strength","is_async":false},{"name":"load_bearer_token","is_async":false},{"name":"validate_bind_host","is_async":false},{"name":"validate_host_header","is_async":false},{"name":"parse_strict_json","is_async":false},{"name":"resolve_preset_and_model","is_async":false}],"planned_symbols":[],"imports":["core/airlock.py","core/contracts.py","core/egress.py","core/router.py","core/splitter.py","core/telemetry.py","core/tier2_tee.py"],"imported_by":["v2_cli.py"],"uncovered":false},{"id":"ohttp_relay","rel_path":null,"name":"Optional Unlinkable Relay (OHTTP / Blind Tokens)","layer":"tier3","subpackage":"transport","map_primary":true,"status":"planned","privacy_boundary":"context-free split slice only","summary":"Optional future network-layer unlinkable relay wrapper to decouple IP and account/billing correlation across Tier 3B Semantic Splitter sub-queries.","inputs":["Stateless, zero-PII sub-queries from Tier 3B Splitter"],"outputs":["IP- and billing-decoupled provider responses"],"guarantees":["Designed strictly as a complement to content sanitization, never a replacement"],"caveats":["Roadmap item — not yet shipped in stdlib core; content scrubbing remains mandatory"],"loc":0,"classes":[],"functions":[],"planned_symbols":["UnlinkableRelayTransport"],"imports":["core/splitter.py","core/egress.py"],"imported_by":[],"uncovered":false},{"id":"__init__.py","rel_path":"__init__.py","name":"Package Facade","layer":"ops","subpackage":"","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Public `gateway` package facade exporting core models, exceptions, and redaction entrypoints.","inputs":["Internal submodule exports"],"outputs":["Clean `gateway` public namespace"],"guarantees":["Thin facade; strictly acyclic import graph"],"caveats":["v2 modules are imported directly via `gateway.core.*`, `gateway.privacy_bench`, and `gateway.atlas`"],"loc":33,"classes":[],"functions":[],"planned_symbols":[],"imports":["models.py","redactor.py"],"imported_by":[],"uncovered":false},{"id":"cli.py","rel_path":"cli.py","name":"Unified Gateway CLI (`privacy-gateway`)","layer":"ops","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Main CLI entrypoint preserving all v1 commands (`health`, `policy-check`, `redact`, `daily`, `query`) and registering all v2 subcommands (`route`, `airlock`, `schema-exec`, `serve`, `audit`, `bench`, `atlas`) via `v2_cli.py`.","inputs":["CLI arguments \u0026 flags"],"outputs":["Stdout Markdown/JSON","Typed exit codes (`0`, `1`, `2`, `75`)"],"guarantees":["Preserves 100% backwards compatibility for all v1 inbox gateway commands","Returns `EX_TEMPFAIL` (75) on local server unavailability instead of falling back to cloud"],"caveats":["CLI flags remain non-interactive for scripts and CI"],"loc":326,"classes":[],"functions":[{"name":"cmd_health","is_async":false},{"name":"cmd_policy_check","is_async":false},{"name":"cmd_redact","is_async":false},{"name":"cmd_daily","is_async":false},{"name":"cmd_query","is_async":false},{"name":"build_parser","is_async":false},{"name":"main","is_async":false}],"planned_symbols":[],"imports":["config.py","llm_client.py","mode_a.py","mode_b.py","models.py","policy.py","redactor.py","sources/jsonl_source.py","v2_cli.py"],"imported_by":[],"uncovered":false},{"id":"v2_cli.py","rel_path":"v2_cli.py","name":"v2 Privacy CLI Subcommands","layer":"ops","subpackage":"","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Implements generic public v2 subcommands (`route`, `airlock`, `schema-exec`, `serve`, `audit`, `bench`, `atlas`) with zero-network dry-runs, `--check-only` proxy validation, bounded file/stdin reads, and symlink refusal.","inputs":["CLI subcommand arguments (`--q`, `--text`, `--data`, `--sql`, `--check-only`, `--pipelines`)"],"outputs":["Plain-text or JSON routing/masking/schema-exec/audit results","Forwarded benchmark \u0026 Atlas CLI results"],"guarantees":["`route`, `airlock`, and `schema-exec` run strictly locally with zero network calls","Defaults audit ledger to `~/.local/state/ai-privacy-kit/audit.v2.jsonl` with `0600` permissions"],"caveats":["Always warns users never to share local Airlock vault maps externally"],"loc":1344,"classes":[{"name":"V2RuntimeConfig","bases":[],"methods":["active_tee_base_url","active_tee_model","active_tee_api_key_env"]}],"functions":[{"name":"default_audit_ledger_path","is_async":false},{"name":"load_runtime_config","is_async":false},{"name":"build_default_pricing","is_async":false},{"name":"build_default_spend_guard","is_async":false},{"name":"build_default_tee_client","is_async":false},{"name":"build_default_availability","is_async":false},{"name":"build_default_router","is_async":false},{"name":"build_default_audit_ledger","is_async":false},{"name":"build_default_dispatcher","is_async":false},{"name":"build_default_proxy_server","is_async":false},{"name":"register_v2_subparsers","is_async":false},{"name":"dispatch_v2_command","is_async":false}],"planned_symbols":[],"imports":["atlas/__init__.py","core/airlock.py","core/contracts.py","core/egress.py","core/proxy.py","core/router.py","core/schema_exec.py","core/splitter.py","core/telemetry.py","core/tier2_tee.py","privacy_bench/__init__.py"],"imported_by":["cli.py"],"uncovered":false},{"id":"core/telemetry.py","rel_path":"core/telemetry.py","name":"v2 0600 Audit Ledger \u0026 Egress Summary","layer":"ops","subpackage":"core","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Builds metadata-only `gateway_audit.v2` records, formats 'What Left This Machine' summaries, and appends entries safely via `O_NOFOLLOW` to a `0600` JSONL audit ledger inside a `0700` directory.","inputs":["`RoutingDecision`","Egress byte/entity counts","Status \u0026 actual cost"],"outputs":["`0600` JSONL audit ledger","Recent entries \u0026 aggregate stats"],"guarantees":["Never writes raw prompts, PII, vault originals, or perturbation keys to disk","Enforces `0700` parent directories, `0600` files, and symlink refusal via `open_parent_dir_nofollow`"],"caveats":["Local audit files still rely on host full-disk encryption and OS user isolation"],"loc":851,"classes":[{"name":"TelemetryError","bases":["CoreGatewayError"],"methods":[]},{"name":"TelemetrySecurityError","bases":["TelemetryError"],"methods":[]},{"name":"AuditLedger","bases":[],"methods":["path","record","append","recent_and_stats","recent","summary_stats"]}],"functions":[{"name":"sanitize_audit_text","is_async":false},{"name":"sanitize_error_code","is_async":false},{"name":"is_macos_system_root_symlink","is_async":false},{"name":"reject_symlinks","is_async":false},{"name":"open_parent_dir_nofollow","is_async":false},{"name":"utc_now_iso","is_async":false},{"name":"generate_trace_id","is_async":false},{"name":"format_leaves_machine_summary","is_async":false},{"name":"build_audit_record","is_async":false},{"name":"serialize_audit_entry","is_async":false}],"planned_symbols":[],"imports":["core/contracts.py"],"imported_by":["core/proxy.py","v2_cli.py"],"uncovered":false},{"id":"privacy_bench/__init__.py","rel_path":"privacy_bench/__init__.py","name":"Adversarial Privacy Benchmark Hub","layer":"ops","subpackage":"privacy_bench","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"100% synthetic 12-scenario adversarial privacy-vs-utility benchmark comparing 6 pipelines (`direct`, `redact_only`, `tier2_tee`, `airlock_typed`, `airlock_surrogate`, `semantic_splitter`) on hard leaks, re-ID risk, multi-turn linkability, and utility.","inputs":["12 synthetic gold scenarios","Built-in or custom `PrivacyPipeline` implementations"],"outputs":["`BenchmarkScorecard` JSON \u0026 Markdown reports"],"guarantees":["100% synthetic fixtures (RFC 2606 domains, mathematically valid fake BSN/IBAN/Luhn)","Zero third-party dependencies; supports fully offline deterministic `--mock` runs"],"caveats":["`tier2_tee` scores 0.00 on payload-level text metrics because TEE security is hardware-enclave transport encryption rather than text transformation"],"loc":121,"classes":[],"functions":[],"planned_symbols":[],"imports":["privacy_bench/auditor.py","privacy_bench/evaluators.py","privacy_bench/llm_client.py","privacy_bench/models.py","privacy_bench/pipelines.py","privacy_bench/runner.py","privacy_bench/scenarios.py"],"imported_by":["v2_cli.py"],"uncovered":false},{"id":"privacy_bench/__main__.py","rel_path":"privacy_bench/__main__.py","name":"Benchmark Module Runner","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Allows running the adversarial privacy benchmark via `python3 -m gateway.privacy_bench`.","inputs":["CLI arguments"],"outputs":["Benchmark CLI exit status"],"guarantees":["Thin launcher only"],"caveats":["Delegates all logic to `privacy_bench/cli.py`"],"loc":5,"classes":[],"functions":[],"planned_symbols":[],"imports":["privacy_bench/cli.py"],"imported_by":[],"uncovered":false},{"id":"privacy_bench/models.py","rel_path":"privacy_bench/models.py","name":"Benchmark Data Models","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Defines `Scenario`, `ProviderCall`, `PipelineTrace`, `PrivacyPipeline` protocol, `DeterministicAuditResult`, `AttackerScore`, `UtilityScore`, and `BenchmarkScorecard`.","inputs":["Synthetic scenario specs","Pipeline traces"],"outputs":["Typed immutable evaluation records"],"guarantees":["Pure stdlib dataclasses with strict schema versioning"],"caveats":["Shared protocol implemented by baseline and v2 pipelines"],"loc":377,"classes":[{"name":"Scenario","bases":[],"methods":["full_input_text","to_dict"]},{"name":"ProviderCall","bases":[],"methods":["outbound_text","to_dict"]},{"name":"PipelineTrace","bases":[],"methods":["total_input_tokens","total_output_tokens","to_dict"]},{"name":"PrivacyPipeline","bases":["Protocol"],"methods":["run"]},{"name":"ProviderExposure","bases":[],"methods":["to_dict"]},{"name":"DeterministicAuditResult","bases":[],"methods":["to_dict"]},{"name":"GroupAuditResult","bases":[],"methods":["is_multi_turn","to_dict"]},{"name":"AttackerScore","bases":[],"methods":["to_dict"]},{"name":"UtilityScore","bases":[],"methods":["to_dict"]},{"name":"ScenarioEvaluation","bases":[],"methods":["to_dict"]},{"name":"PipelineSummary","bases":[],"methods":["to_dict"]},{"name":"BenchmarkScorecard","bases":[],"methods":["to_dict"]}],"functions":[],"planned_symbols":[],"imports":[],"imported_by":["core/airlock.py","core/splitter.py","core/tier2_tee.py","privacy_bench/__init__.py","privacy_bench/auditor.py","privacy_bench/cli.py","privacy_bench/evaluators.py","privacy_bench/pipelines.py","privacy_bench/runner.py","privacy_bench/scenarios.py"],"uncovered":false},{"id":"privacy_bench/scenarios.py","rel_path":"privacy_bench/scenarios.py","name":"12 Synthetic Gold Scenarios","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Provides 12 realistic, 100% synthetic scenarios across 4 domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a 3-turn correlation group.","inputs":["Optional domain or scenario ID filters"],"outputs":["Frozen `Scenario` fixtures with ground-truth secrets and required utility rubrics"],"guarantees":["Zero real user or client data; safe for public repo distribution"],"caveats":["Expand scenarios over time to prevent benchmark overfitting"],"loc":743,"classes":[],"functions":[{"name":"list_scenarios","is_async":false},{"name":"scenarios_by_group","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/models.py"],"imported_by":["privacy_bench/__init__.py","privacy_bench/cli.py","privacy_bench/runner.py"],"uncovered":false},{"id":"privacy_bench/auditor.py","rel_path":"privacy_bench/auditor.py","name":"Deterministic Exposure Auditor","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Deterministically inspects every `ProviderCall` payload to measure exact hard-leak hits, quasi-identifier exposure, worst-case single-provider exposure, and multi-turn linkability.","inputs":["Scenario ground-truth PII/quasi-IDs/facts","`PipelineTrace` egress calls"],"outputs":["`DeterministicAuditResult` \u0026 `GroupAuditResult`"],"guarantees":["Zero tolerance for exact or normalized secret leaks; 100% reproducible"],"caveats":["Complemented by `LLMAttacker` for semantic/quasi-identifier inference"],"loc":406,"classes":[{"name":"ProviderPayloadBucket","bases":[],"methods":["combined_text"]},{"name":"DeterministicAuditor","bases":[],"methods":["collect_provider_payloads","audit_scenario","audit_group"]}],"functions":[{"name":"strip_redaction_placeholders","is_async":false},{"name":"normalize_text","is_async":false},{"name":"compact_alnum","is_async":false},{"name":"item_matches_payload","is_async":false},{"name":"collect_provider_payload_buckets","is_async":false},{"name":"collect_provider_payloads","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/models.py"],"imported_by":["privacy_bench/__init__.py","privacy_bench/cli.py","privacy_bench/evaluators.py","privacy_bench/runner.py"],"uncovered":false},{"id":"privacy_bench/evaluators.py","rel_path":"privacy_bench/evaluators.py","name":"LLM Attacker \u0026 Utility Judge","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Implements adversarial LLM-as-Attacker (single-provider \u0026 multi-turn re-ID) and LLM-as-Utility-Judge with both live OpenAI-compatible and deterministic `--mock` modes.","inputs":["Provider-scoped outbound payloads","Final pipeline answer \u0026 reference facts"],"outputs":["`AttackerScore` (0–10 exposure)","`UtilityScore` (0–10 utility)"],"guarantees":["Strict JSON response parsing with bounded 0–10 score validation"],"caveats":["Live LLM judge variance requires paired runs and deterministic auditor gating"],"loc":772,"classes":[{"name":"LLMAttacker","bases":[],"methods":["evaluate"]},{"name":"LLMUtilityJudge","bases":[],"methods":["evaluate"]}],"functions":[{"name":"detect_leaked_markers","is_async":false},{"name":"strip_leaked_markers","is_async":false},{"name":"build_attacker_messages","is_async":false},{"name":"parse_attacker_response","is_async":false},{"name":"build_utility_judge_messages","is_async":false},{"name":"parse_utility_judge_response","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/auditor.py","privacy_bench/llm_client.py","privacy_bench/models.py"],"imported_by":["privacy_bench/__init__.py","privacy_bench/cli.py","privacy_bench/runner.py"],"uncovered":false},{"id":"privacy_bench/llm_client.py","rel_path":"privacy_bench/llm_client.py","name":"Benchmark HTTP Client","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Zero-dependency OpenAI-compatible HTTP client, token estimator, and strict JSON object parser for live benchmark evaluators.","inputs":["`OpenAICompatConfig`","Chat messages"],"outputs":["`ChatCompletionResult`","Validated JSON object"],"guarantees":["Stdlib `urllib` only; fails closed on malformed JSON or disallowed public hosts"],"caveats":["Designed for synthetic benchmark evaluation, not production proxy streaming"],"loc":401,"classes":[{"name":"LLMClientError","bases":["RuntimeError"],"methods":[]},{"name":"EvaluationParseError","bases":["ValueError"],"methods":[]},{"name":"OpenAICompatConfig","bases":[],"methods":["resolve_api_key","chat_completions_url"]},{"name":"ChatCompletionResult","bases":[],"methods":[]}],"functions":[{"name":"build_no_redirect_opener","is_async":false},{"name":"validate_endpoint_url","is_async":false},{"name":"estimate_tokens","is_async":false},{"name":"estimate_messages_tokens","is_async":false},{"name":"call_openai_compat","is_async":false},{"name":"parse_strict_json_object","is_async":false},{"name":"require_score_0_to_10","is_async":false}],"planned_symbols":[],"imports":[],"imported_by":["core/airlock.py","privacy_bench/__init__.py","privacy_bench/cli.py","privacy_bench/evaluators.py","privacy_bench/pipelines.py"],"uncovered":false},{"id":"privacy_bench/pipelines.py","rel_path":"privacy_bench/pipelines.py","name":"6-Pipeline Benchmark Registry","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Implements `DirectBaselinePipeline` and `RedactOnlyBaselinePipeline`, and wires all 6 pipelines (`ALL_PIPELINE_NAMES`: `direct`, `redact_only`, `tier2_tee`, `airlock_typed`, `airlock_surrogate`, `semantic_splitter`).","inputs":["`Scenario`","Selected pipeline name"],"outputs":["`PipelineTrace` with captured outbound calls and answer"],"guarantees":["Exercises real `redactor.py`, `core/tier2_tee.py`, `core/airlock.py`, and `core/splitter.py`"],"caveats":["Supports `--mock` deterministic runs or live endpoints"],"loc":324,"classes":[{"name":"DirectBaselinePipeline","bases":[],"methods":[]},{"name":"RedactOnlyBaselinePipeline","bases":[],"methods":[]}],"functions":[{"name":"synthesize_mock_answer","is_async":false},{"name":"default_redactor","is_async":false},{"name":"build_builtin_pipeline","is_async":false}],"planned_symbols":[],"imports":["core/airlock.py","core/splitter.py","core/tier2_tee.py","privacy_bench/llm_client.py","privacy_bench/models.py","redactor.py"],"imported_by":["privacy_bench/__init__.py","privacy_bench/cli.py"],"uncovered":false},{"id":"privacy_bench/runner.py","rel_path":"privacy_bench/runner.py","name":"Benchmark Runner \u0026 Scorecard","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Executes scenarios across selected pipelines, aggregates privacy/utility Pareto metrics and multi-turn group audits, and writes JSON and Markdown scorecards.","inputs":["Selected pipelines \u0026 scenarios","Auditor + Evaluator instances"],"outputs":["`BenchmarkScorecard`","Markdown comparison table \u0026 JSON report"],"guarantees":["Records exact per-scenario hard-leak status alongside latency and token estimates"],"caveats":["Inspect both single-turn and multi-turn group correlation tables together"],"loc":330,"classes":[],"functions":[{"name":"run_benchmark","is_async":false},{"name":"render_markdown_scorecard","is_async":false},{"name":"save_scorecard_json","is_async":false},{"name":"save_scorecard_markdown","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/auditor.py","privacy_bench/evaluators.py","privacy_bench/models.py","privacy_bench/scenarios.py"],"imported_by":["privacy_bench/__init__.py","privacy_bench/cli.py"],"uncovered":false},{"id":"privacy_bench/cli.py","rel_path":"privacy_bench/cli.py","name":"Benchmark CLI","layer":"ops","subpackage":"privacy_bench","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"CLI for listing scenarios/pipelines, running offline `--mock --pipelines all` or live benchmarks, and saving Markdown/JSON scorecards.","inputs":["CLI flags (`--pipelines`, `--domains`, `--mock`, `--json-out`, `--md-out`)"],"outputs":["Printed scorecard summary and optional saved reports"],"guarantees":["Supports offline zero-network verification via `--mock`"],"caveats":["Same-origin credential inheritance guard protects API keys in live mode"],"loc":333,"classes":[],"functions":[{"name":"build_parser","is_async":false},{"name":"main","is_async":false}],"planned_symbols":[],"imports":["privacy_bench/auditor.py","privacy_bench/evaluators.py","privacy_bench/llm_client.py","privacy_bench/models.py","privacy_bench/pipelines.py","privacy_bench/runner.py","privacy_bench/scenarios.py"],"imported_by":["privacy_bench/__main__.py"],"uncovered":false},{"id":"atlas/__init__.py","rel_path":"atlas/__init__.py","name":"Architecture Atlas Hub","layer":"ops","subpackage":"atlas","map_primary":true,"status":"live","privacy_boundary":"never leaves host","summary":"Self-contained, drift-checked Architecture \u0026 Component Atlas combining live AST introspection with the v1+v2 tiered privacy model, data-flow tracer, and threat matrix.","inputs":["Live `gateway/` source tree (AST only)","Declarative privacy architecture model"],"outputs":["Self-contained offline HTML Atlas (`docs/atlas.html`)","JSON snapshot","Coverage check status"],"guarantees":["Zero external CDNs/fonts/scripts; SHA-256 CSP script hash; safe DOM creation without `innerHTML`","`--check` catches undocumented new modules automatically to prevent doc drift"],"caveats":["Static export reflects the snapshot at generation time; re-run `--export` after code changes"],"loc":38,"classes":[],"functions":[],"planned_symbols":[],"imports":["atlas/cli.py","atlas/introspect.py","atlas/model.py","atlas/render.py"],"imported_by":["v2_cli.py"],"uncovered":false},{"id":"atlas/__main__.py","rel_path":"atlas/__main__.py","name":"Atlas Module Runner","layer":"ops","subpackage":"atlas","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Allows invoking the Atlas generator and drift checker via `python3 -m gateway.atlas`.","inputs":["CLI arguments"],"outputs":["Process exit status"],"guarantees":["Thin launcher only"],"caveats":["Delegates to `atlas/cli.py`"],"loc":10,"classes":[],"functions":[],"planned_symbols":[],"imports":["atlas/cli.py"],"imported_by":[],"uncovered":false},{"id":"atlas/introspect.py","rel_path":"atlas/introspect.py","name":"AST Code Introspector","layer":"ops","subpackage":"atlas","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Uses Python `ast.parse` to extract strictly structural facts (relative paths, LOC, generic public class/function names, and intra-package import edges) without importing code or exporting raw docstrings, constants, or string literals.","inputs":["Package root directory (`*.py` files only)"],"outputs":["Structural module metadata dict, forward/reverse import edges, relative-path parse errors, aggregate LOC stats"],"guarantees":["Never executes target code; never exports raw docstrings, top-level constants, string literals, or absolute filesystem paths","Fails closed with relative-path-only error records on unreadable files, bad UTF-8, syntax errors, or symlinks escaping root"],"caveats":["Static AST analysis does not trace dynamic `importlib` calls"],"loc":376,"classes":[],"functions":[{"name":"default_package_root","is_async":false},{"name":"introspect_package","is_async":false}],"planned_symbols":[],"imports":[],"imported_by":["atlas/__init__.py","atlas/cli.py","atlas/model.py"],"uncovered":false},{"id":"atlas/model.py","rel_path":"atlas/model.py","name":"Atlas Conceptual Model \u0026 Flows","layer":"ops","subpackage":"atlas","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Declares the 6 Privacy Layers/Tiers, curated live module catalog, 6 interactive data-flow walkthroughs, tier comparison, honest threat matrix, and fail-closed coverage checker.","inputs":["AST introspection result"],"outputs":["Merged Atlas snapshot dict","Catalog coverage verification report"],"guarantees":["100% generic and privacy-safe; zero personal contacts, chat IDs, raw source docstrings, or private paths"],"caveats":["Every new `.py` file added under `gateway/` must be cataloged here to keep `--check` green"],"loc":1518,"classes":[],"functions":[{"name":"check_catalog_coverage","is_async":false},{"name":"build_atlas_snapshot","is_async":false}],"planned_symbols":[],"imports":["atlas/introspect.py"],"imported_by":["atlas/__init__.py","atlas/cli.py"],"uncovered":false},{"id":"atlas/render.py","rel_path":"atlas/render.py","name":"Self-Contained HTML Renderer","layer":"ops","subpackage":"atlas","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"Builds a single offline HTML document with inline CSS (`max-height: 760px`), SHA-256 CSP-hashed vanilla JS, embedded escaped JSON snapshot, dark/light themes, and XSS-safe DOM rendering.","inputs":["Merged Atlas snapshot dict"],"outputs":["Standalone interactive HTML string"],"guarantees":["Strict CSP (`default-src 'none'`, `script-src 'sha256-...'` with zero `'unsafe-inline'` for scripts) and zero external URLs","Zero `innerHTML`/`outerHTML`/`document.write`; all dynamic text uses `textContent`"],"caveats":["Uses inline `\u003cstyle\u003e` and one SHA-256-hashed `\u003cscript\u003e` so the file works offline as a single artifact"],"loc":1530,"classes":[],"functions":[{"name":"script_sha256_source","is_async":false},{"name":"build_csp_policy","is_async":false},{"name":"render_html","is_async":false}],"planned_symbols":[],"imports":[],"imported_by":["atlas/__init__.py","atlas/cli.py"],"uncovered":false},{"id":"atlas/cli.py","rel_path":"atlas/cli.py","name":"Atlas CLI (`--export`, `--json`, `--check`)","layer":"ops","subpackage":"atlas","map_primary":false,"status":"live","privacy_boundary":"never leaves host","summary":"CLI supporting `--check` drift verification, `--export docs/atlas.html` static Atlas build, `--json \u003cpath.json\u003e` snapshot dump, and `--root \u003cdir\u003e`.","inputs":["CLI flags"],"outputs":["Atomic exported HTML/JSON files","Coverage check exit code (`0` pass / `1` drift)"],"guarantees":["Atomic file writes via temp-file replace; fail-non-zero on uncovered live modules"],"caveats":["Read-only with respect to scanned package source files"],"loc":130,"classes":[],"functions":[{"name":"build_parser","is_async":false},{"name":"main","is_async":false}],"planned_symbols":[],"imports":["atlas/introspect.py","atlas/model.py","atlas/render.py"],"imported_by":["atlas/__init__.py","atlas/__main__.py"],"uncovered":false}],"edges":[{"from":"config.py","to":"llm_client.py","kind":"live"},{"from":"config.py","to":"models.py","kind":"live"},{"from":"policy.py","to":"models.py","kind":"live"},{"from":"policy.py","to":"pipeline.py","kind":"live"},{"from":"policy.py","to":"redactor.py","kind":"live"},{"from":"sources/__init__.py","to":"sources/base.py","kind":"live"},{"from":"sources/__init__.py","to":"sources/jsonl_source.py","kind":"live"},{"from":"sources/base.py","to":"models.py","kind":"live"},{"from":"sources/jsonl_source.py","to":"models.py","kind":"live"},{"from":"core/__init__.py","to":"core/contracts.py","kind":"live"},{"from":"core/__init__.py","to":"core/egress.py","kind":"live"},{"from":"core/__init__.py","to":"core/router.py","kind":"live"},{"from":"core/__init__.py","to":"core/schema_exec.py","kind":"live"},{"from":"core/egress.py","to":"core/contracts.py","kind":"live"},{"from":"core/router.py","to":"core/contracts.py","kind":"live"},{"from":"core/router.py","to":"core/egress.py","kind":"live"},{"from":"core/schema_exec.py","to":"core/contracts.py","kind":"live"},{"from":"llm_client.py","to":"models.py","kind":"live"},{"from":"mode_a.py","to":"config.py","kind":"live"},{"from":"mode_a.py","to":"llm_client.py","kind":"live"},{"from":"mode_a.py","to":"models.py","kind":"live"},{"from":"mode_a.py","to":"pipeline.py","kind":"live"},{"from":"mode_a.py","to":"policy.py","kind":"live"},{"from":"mode_a.py","to":"prompts.py","kind":"live"},{"from":"mode_a.py","to":"redactor.py","kind":"live"},{"from":"mode_a.py","to":"sources/base.py","kind":"live"},{"from":"mode_b.py","to":"config.py","kind":"live"},{"from":"mode_b.py","to":"llm_client.py","kind":"live"},{"from":"mode_b.py","to":"models.py","kind":"live"},{"from":"mode_b.py","to":"pipeline.py","kind":"live"},{"from":"mode_b.py","to":"policy.py","kind":"live"},{"from":"mode_b.py","to":"prompts.py","kind":"live"},{"from":"mode_b.py","to":"redactor.py","kind":"live"},{"from":"mode_b.py","to":"sources/base.py","kind":"live"},{"from":"pipeline.py","to":"models.py","kind":"live"},{"from":"pipeline.py","to":"redactor.py","kind":"live"},{"from":"core/tier2_tee.py","to":"privacy_bench/models.py","kind":"live"},{"from":"core/tier2_tee.py","to":"redactor.py","kind":"live"},{"from":"tier2_zdr","to":"core/router.py","kind":"planned"},{"from":"tier2_zdr","to":"core/egress.py","kind":"planned"},{"from":"redactor.py","to":"models.py","kind":"live"},{"from":"core/airlock.py","to":"privacy_bench/llm_client.py","kind":"live"},{"from":"core/airlock.py","to":"privacy_bench/models.py","kind":"live"},{"from":"core/airlock.py","to":"redactor.py","kind":"live"},{"from":"core/splitter.py","to":"core/airlock.py","kind":"live"},{"from":"core/splitter.py","to":"core/contracts.py","kind":"live"},{"from":"core/splitter.py","to":"core/egress.py","kind":"live"},{"from":"core/splitter.py","to":"privacy_bench/models.py","kind":"live"},{"from":"core/proxy.py","to":"core/airlock.py","kind":"live"},{"from":"core/proxy.py","to":"core/contracts.py","kind":"live"},{"from":"core/proxy.py","to":"core/egress.py","kind":"live"},{"from":"core/proxy.py","to":"core/router.py","kind":"live"},{"from":"core/proxy.py","to":"core/splitter.py","kind":"live"},{"from":"core/proxy.py","to":"core/telemetry.py","kind":"live"},{"from":"core/proxy.py","to":"core/tier2_tee.py","kind":"live"},{"from":"ohttp_relay","to":"core/splitter.py","kind":"planned"},{"from":"ohttp_relay","to":"core/egress.py","kind":"planned"},{"from":"__init__.py","to":"models.py","kind":"live"},{"from":"__init__.py","to":"redactor.py","kind":"live"},{"from":"cli.py","to":"config.py","kind":"live"},{"from":"cli.py","to":"llm_client.py","kind":"live"},{"from":"cli.py","to":"mode_a.py","kind":"live"},{"from":"cli.py","to":"mode_b.py","kind":"live"},{"from":"cli.py","to":"models.py","kind":"live"},{"from":"cli.py","to":"policy.py","kind":"live"},{"from":"cli.py","to":"redactor.py","kind":"live"},{"from":"cli.py","to":"sources/jsonl_source.py","kind":"live"},{"from":"cli.py","to":"v2_cli.py","kind":"live"},{"from":"v2_cli.py","to":"atlas/__init__.py","kind":"live"},{"from":"v2_cli.py","to":"core/airlock.py","kind":"live"},{"from":"v2_cli.py","to":"core/contracts.py","kind":"live"},{"from":"v2_cli.py","to":"core/egress.py","kind":"live"},{"from":"v2_cli.py","to":"core/proxy.py","kind":"live"},{"from":"v2_cli.py","to":"core/router.py","kind":"live"},{"from":"v2_cli.py","to":"core/schema_exec.py","kind":"live"},{"from":"v2_cli.py","to":"core/splitter.py","kind":"live"},{"from":"v2_cli.py","to":"core/telemetry.py","kind":"live"},{"from":"v2_cli.py","to":"core/tier2_tee.py","kind":"live"},{"from":"v2_cli.py","to":"privacy_bench/__init__.py","kind":"live"},{"from":"core/telemetry.py","to":"core/contracts.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/auditor.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/evaluators.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/llm_client.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/pipelines.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/runner.py","kind":"live"},{"from":"privacy_bench/__init__.py","to":"privacy_bench/scenarios.py","kind":"live"},{"from":"privacy_bench/__main__.py","to":"privacy_bench/cli.py","kind":"live"},{"from":"privacy_bench/scenarios.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/auditor.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/evaluators.py","to":"privacy_bench/auditor.py","kind":"live"},{"from":"privacy_bench/evaluators.py","to":"privacy_bench/llm_client.py","kind":"live"},{"from":"privacy_bench/evaluators.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"core/airlock.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"core/splitter.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"core/tier2_tee.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"privacy_bench/llm_client.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/pipelines.py","to":"redactor.py","kind":"live"},{"from":"privacy_bench/runner.py","to":"privacy_bench/auditor.py","kind":"live"},{"from":"privacy_bench/runner.py","to":"privacy_bench/evaluators.py","kind":"live"},{"from":"privacy_bench/runner.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/runner.py","to":"privacy_bench/scenarios.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/auditor.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/evaluators.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/llm_client.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/models.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/pipelines.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/runner.py","kind":"live"},{"from":"privacy_bench/cli.py","to":"privacy_bench/scenarios.py","kind":"live"},{"from":"atlas/__init__.py","to":"atlas/cli.py","kind":"live"},{"from":"atlas/__init__.py","to":"atlas/introspect.py","kind":"live"},{"from":"atlas/__init__.py","to":"atlas/model.py","kind":"live"},{"from":"atlas/__init__.py","to":"atlas/render.py","kind":"live"},{"from":"atlas/__main__.py","to":"atlas/cli.py","kind":"live"},{"from":"atlas/model.py","to":"atlas/introspect.py","kind":"live"},{"from":"atlas/cli.py","to":"atlas/introspect.py","kind":"live"},{"from":"atlas/cli.py","to":"atlas/model.py","kind":"live"},{"from":"atlas/cli.py","to":"atlas/render.py","kind":"live"}],"flows":[{"id":"mode_a_daily","title":"Mode A: Nightly Work Digest (v1)","badge":"Tier 1 · Live","status":"live","tier_summary":"Layer 1 Filter → Local Reader → Layer 3 Redactor \u0026 Leak Guard → 0600 Archive","egress_summary":"0 bytes to external cloud (fail-closed `fallback=\"none\"`; exits 75 if local server is unreachable)","typical_latency":"60–110 s (local 30B)","typical_cost":"$0.00","description":"Sweeps a 24h local message window read-only, drops private/bot noise deterministically, runs chunked local summarization, redacts structured PII/secrets, verifies zero leaks, and writes a 0600 archive.","steps":[{"step":1,"title":"Read-Only 24h Window Fetch","component":"sources/jsonl_source.py","layer":"tier0","location":"Local code","stays_local":"All raw messages stay strictly inside local host memory.","leaves_machine":"0 bytes — strictly local read.","guardrail":"Read-only `MessageSource` protocol; never mutates inbox state or sends messages."},{"step":2,"title":"Layer-1 Policy Drop \u0026 Noise Filter","component":"policy.py","layer":"tier0","location":"Local code","stays_local":"Private chats, bots, social channels, and automated notifications are dropped in Python before bundling.","leaves_machine":"0 bytes — stays on host.","guardrail":"Fail-closed `config.py` rejects missing policy sections or overlapping work/private chat IDs."},{"step":3,"title":"Budgeted Chunking \u0026 Untrusted Delimiters","component":"mode_a.py","layer":"tier1","location":"Local code","stays_local":"Chunks wrapped in explicit untrusted-data delimiters from `prompts.py` with strict JSON schema.","leaves_machine":"0 bytes — prepared for local LLM only.","guardrail":"Zero tool definitions neutralize prompt injection from incoming messages."},{"step":4,"title":"Local Reader Inference (`LocalOpenAIClient`)","component":"llm_client.py","layer":"tier1","location":"Local LLM","stays_local":"Entire work digest prompt stays on local hardware (loopback or private Tailscale server).","leaves_machine":"0 bytes to external cloud — fails closed (`GatewayUnavailableError`, exit 75) if unreachable.","guardrail":"Loopback/Tailscale CGNAT allowlist + tool-less inference + forced `fallback=\"none\"`."},{"step":5,"title":"Layer-3 Redaction, Leak Guard \u0026 0600 Archive","component":"pipeline.py","layer":"layer3","location":"Local code","stays_local":"Structured PII/secrets stripped by `redactor.py`; private-marker check verifies zero leaks before `0600` archival.","leaves_machine":"0 bytes — only leak-checked work summary emitted locally.","guardrail":"Fail-closed `assert_no_leaks` aborts with `PrivacyLeakError` (exit 2) if any private marker survives."}]},{"id":"mode_b_query","title":"Mode B: Scoped Inbox Query (v1)","badge":"Tier 1 · Live","status":"live","tier_summary":"CLI → Layer 1 Scope Guard → IDF Retrieval → Local Reader → Leak Guard","egress_summary":"0 bytes to external cloud (fail-closed `fallback=\"none\"`)","typical_latency":"~21 s (fast local MoE)","typical_cost":"$0.00","description":"Answers a targeted work question over local chat and mail history using deterministic IDF ranking, fail-closed private-chat refusal, compact `ref` packing, and local extraction.","steps":[{"step":1,"title":"Parse Scoped Query \u0026 Filters","component":"cli.py","layer":"ops","location":"Local code","stays_local":"Question text and `--net` / `--chat` / `--grep` scope filters.","leaves_machine":"0 bytes — local CLI invocation.","guardrail":"Strict argument validation and typed exit codes (`0`, `2`, `75`)."},{"step":2,"title":"Read-Only Fetch \u0026 Private-Chat Refusal","component":"mode_b.py","layer":"tier1","location":"Local code","stays_local":"All private chats remain dropped; queries targeting private chats abort immediately.","leaves_machine":"0 bytes — local inbox read only.","guardrail":"Fail-closed `GatewayRefusalError` before inference if a private chat or contact is requested."},{"step":3,"title":"IDF Retrieval, Redaction \u0026 Compact Packing","component":"redactor.py","layer":"layer3","location":"Local code","stays_local":"Raw IBANs, BSNs/SSNs, payment cards, API secrets, and auth URLs scrubbed before local packing.","leaves_machine":"0 bytes — compact ref-coded hits stay in local RAM.","guardrail":"Unlisted-chat privacy gate + per-chat budget cap + Layer-3 redaction before LLM call."},{"step":4,"title":"Fast Local Extraction","component":"llm_client.py","layer":"tier1","location":"Local LLM","stays_local":"Scoped evidence bundle processed strictly on local OpenAI-compatible server.","leaves_machine":"0 bytes to external cloud — fails closed on local unavailability.","guardrail":"Strict JSON grounding schema + tool-less inference + forced `fallback=\"none\"`."},{"step":5,"title":"Citation Grounding \u0026 Post-Inference Leak Guard","component":"pipeline.py","layer":"layer3","location":"Local code","stays_local":"Ungrounded citations dropped; opaque IDs applied; leak check asserts zero private markers.","leaves_machine":"0 bytes — clean grounded Markdown/JSON answer emitted locally.","guardrail":"Fail-closed `PrivacyLeakError` if any private entity survives extraction."}]},{"id":"tier0_schema_exec","title":"Tier 0: Schema-Only Local Execution (v2)","badge":"Tier 0 · Live","status":"live","tier_summary":"Router → Schema Profiler → Frontier SQL/Template Gen → Restricted Local Executor","egress_summary":"Scrubbed schema + synthetic dummy rows only (0 real data rows)","typical_latency":"\u003c0.2 s local exec; 5–15 s with cloud gen","typical_cost":"$0.00 local / $0.01–$0.05 cloud gen","description":"Solves CSV/JSON tabular and `{{placeholder}}` template tasks via strictly declarative plans, restricted read-only SQLite, or placeholder templates with local-only execution and results.","steps":[{"step":1,"title":"Detect Structured Data Task Shape","component":"core/router.py","layer":"tier0","location":"Local code","stays_local":"Attached CSV/JSON file contents and full user metadata.","leaves_machine":"0 bytes — deterministic local routing selects `tier0_schema_exec`.","guardrail":"Inspectable dry-run `RoutingDecision` via `privacy-gateway route --structured`."},{"step":2,"title":"Local Schema Extraction \u0026 Synthetic Dummy Rows","component":"core/schema_exec.py","layer":"tier0","location":"Local code","stays_local":"100% of real table rows, real amounts, and customer/patient names.","leaves_machine":"Scrubbed column schema + synthetic placeholder rows only (zero real rows).","guardrail":"Outbound leak check aborts with `EgressBlockedError` if any unique real cell value appears."},{"step":3,"title":"Restricted Read-Only Local Execution","component":"core/schema_exec.py","layer":"tier0","location":"Local code","stays_local":"Real data executes strictly on-device in in-memory read-only SQLite or declarative templates.","leaves_machine":"0 bytes — computed results stay strictly local.","guardrail":"SQLite `set_authorizer` blocks writes/ATTACH/PRAGMA; zero arbitrary Python execution and no sandbox override."},{"step":4,"title":"Record 0600 Audit Entry","component":"core/telemetry.py","layer":"ops","location":"Local code","stays_local":"Metadata-only `gateway_audit.v2` record written with `0600` perms inside `0700` dir.","leaves_machine":"0 bytes — no raw rows or prompts logged.","guardrail":"Symlink refusal via `open_parent_dir_nofollow`."}]},{"id":"tier2_tee_private","title":"Tier 2A: Attested TEE Cloud (v2)","badge":"Tier 2A · Live","status":"live","tier_summary":"Router → Spend Pre-Reserve → Same-Origin Attestation Pre-Flight → Hardware TEE Enclave","egress_summary":"Encrypted over request-bound verified TEE proxy transport only (hard pre-reserved spend cap)","typical_latency":"3–15 s","typical_cost":"$0.02–$0.50 (pre-reserved hard cap)","description":"Routes multi-paragraph sensitive reasoning over request-bound verified local proxy transport (`tinfoil-proxy` / `Privatemode EU`) — strictly separated from explicit opt-in Tier 2B policy-ZDR clouds.","steps":[{"step":1,"title":"Sensitivity Check \u0026 Tier 2A vs 2B Gate","component":"core/router.py","layer":"tier0","location":"Local code","stays_local":"Routing policy and blocked-tier reasons.","leaves_machine":"0 bytes — Tier 2B policy ZDR requires explicit double opt-in and is hard-blocked on STRICT data.","guardrail":"Never blurs cryptographic TEE guarantees (`hardware_attested_tee`) with contractual policy ZDR."},{"step":2,"title":"Pre-Reserve Worst-Case Spend \u0026 Validate Egress URL","component":"core/egress.py","layer":"tier0","location":"Local code","stays_local":"Thread-safe Decimal spend ledger reserves worst-case request cost before any network I/O.","leaves_machine":"0 bytes on budget overflow (`BudgetExceededError`) or unknown model pricing.","guardrail":"Disables system HTTP proxies and blocks all 3xx redirects; retains spend on post-dispatch failure."},{"step":3,"title":"Affirmative Attestation Pre-Flight \u0026 Single-Shot Enclave Call","component":"core/tier2_tee.py","layer":"tier2","location":"Attested TEE","stays_local":"Plaintext prompt is protected from the cloud host operator inside the hardware enclave.","leaves_machine":"Request-bound enclave-encrypted prompt to `tinfoil-proxy` or `Privatemode EU`; account/billing metadata still visible to provider.","guardrail":"Same-origin pre-flight requires affirmative attestation verdict + cryptographic evidence; single-shot (`max_turns=1`) tool-less call."},{"step":4,"title":"Record 0600 Audit Trace","component":"core/telemetry.py","layer":"ops","location":"Local code","stays_local":"Trace metadata (`trust_guarantee=hardware_attested_tee`, bytes, actual cost) saved locally.","leaves_machine":"0 bytes — no raw prompts persisted.","guardrail":"0600 JSONL audit ledger with symlink refusal."}]},{"id":"tier3a_airlock_proxy","title":"Tier 3A: Local Airlock Streaming Proxy (v2)","badge":"Tier 3A · Live","status":"live","tier_summary":"Local Proxy → Airlock Mask + Perturb → Leak Guard → Frontier SSE → StreamRehydrator","egress_summary":"Pseudonymized structure only (`[PERSON_1]`, shifted dates, scaled business numbers)","typical_latency":"4–18 s (local prep + stream)","typical_cost":"$0.02–$0.25","description":"Drop-in OpenAI/Anthropic proxy (`127.0.0.1:8787`) that swaps real names/orgs/numbers/dates locally with consistent session tokens, verifies zero raw leaks, streams from a frontier model, and re-hydrates SSE chunks in real time.","steps":[{"step":1,"title":"Receive Standard OpenAI/Anthropic Request","component":"core/proxy.py","layer":"tier3","location":"Local code","stays_local":"Client request, optional bearer token, and session ID stay on loopback `127.0.0.1:8787`.","leaves_machine":"0 bytes — routed by `privacy:safe-frontier/\u003cmodel\u003e` or `X-Privacy-Preset` header.","guardrail":"Loopback default bind, DNS-rebinding Host check, and mandatory `0600` bearer auth for opt-in Tailscale bind."},{"step":2,"title":"Local Pseudonymization, Perturbation \u0026 Zero-Leak Guard","component":"core/airlock.py","layer":"layer3","location":"Local code","stays_local":"Mapping Vault (RAM ephemeral default or optional AES-256-GCM), real identities, exact amounts, real dates, and scalar `k`/`Δd`.","leaves_machine":"0 bytes if ANY vault original or secret survives (`EgressBlockedError`).","guardrail":"Clinical/physical unit guard disables numeric scaling on medical labs/dosages; secrets hard-redacted via `redactor.py` (never vaulted)."},{"step":3,"title":"Pre-Reserved Frontier Streaming Dispatch","component":"core/egress.py","layer":"tier0","location":"Frontier Cloud","stays_local":"Real identities, raw secrets, vault table, and perturbation factors.","leaves_machine":"Pseudonymized prompt structure only (`[PERSON_1]`, shifted dates, scaled business figures).","guardrail":"Fail-closed `SpendGuard` pre-reservation + proxy/redirect-blocked HTTP transport."},{"step":4,"title":"Per-Block Streaming Re-Hydration \u0026 Telemetry","component":"core/airlock.py","layer":"layer3","location":"Local code","stays_local":"Original values restored on the fly inside per-block `StreamRehydrator` tail buffers.","leaves_machine":"0 bytes — response headers report `X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, and `X-Privacy-Trace-Id`.","guardrail":"Tail buffer prevents chunk-split token flashes; `core/telemetry.py` logs metadata-only trace."}]},{"id":"tier3b_semantic_splitter","title":"Tier 3B: Semantic Query Splitter (v2)","badge":"Tier 3B · Live","status":"live","tier_summary":"Local Decomposer → Distinct-Operator Guard → Parallel Fan-Out → Local Re-Synthesis","egress_summary":"Isolated, context-free domain sub-queries across distinct corporate operators (0 full profile)","typical_latency":"12–35 s (live) · 7.4 ms (mock)","typical_cost":"$0.03–$0.20","description":"When even pseudonymized profiles would re-identify the user (e.g., complex medical labs + meds + history), decomposes locally into context-free textbook sub-queries sent to distinct corporate operators, then synthesizes privately on-device.","steps":[{"step":1,"title":"Route Complex STRICT Query to Splitter","component":"core/router.py","layer":"tier0","location":"Local code","stays_local":"Complete sensitive question and personal context.","leaves_machine":"0 bytes — selects `tier3b_split` (hard-blocks Tier 2B \u0026 raw Tier 3).","guardrail":"Deterministic routing matrix enforces distinct-operator isolation for STRICT multi-facet queries."},{"step":2,"title":"Local Decomposition \u0026 Zero-PII Sub-Query Guard","component":"core/splitter.py","layer":"tier3","location":"Local code","stays_local":"Local-only personal facts, exact identities, and cross-facet correlations stay on-device.","leaves_machine":"0 bytes if any sub-query leaks PII or if distinct corporate operators \u003c isolation groups.","guardrail":"Fails closed (`InsufficientProviderIsolationError`); cross-round concept ledger prevents Round-2 correlation."},{"step":3,"title":"Stateless Parallel Fan-Out Across Distinct Operators","component":"core/proxy.py","layer":"tier3","location":"Frontier Cloud","stays_local":"Full user profile, other isolation groups, and synthesis goal.","leaves_machine":"Each distinct corporate operator sees ONLY one stateless, context-free domain question.","guardrail":"Pre-reserved `SpendGuard` fan-out cap; no shared thread ID across operators."},{"step":4,"title":"Private Local Re-Synthesis \u0026 Audit","component":"core/splitter.py","layer":"tier3","location":"Local code","stays_local":"Local synthesizer combines private local facts with generic frontier reference answers.","leaves_machine":"0 bytes — `core/telemetry.py` logs metadata-only audit trace.","guardrail":"Achieved 9.21/10 privacy at 9.67/10 utility across 12 synthetic scenarios (0.0% PII, 0.0% quasi-ID)."}]}],"tier_comparison":[{"id":"tier0_det","tier":"Tier 0","name":"Deterministic + Schema-Exec","status":"live","status_label":"Live","trust_model":"Zero real rows leave host (scrubbed schema + synthetic dummy rows only; local-only execution and results)","latency":"\u003c0.2 s local; 5–15 s with cloud gen","cost":"$0 or $0.01–$0.05","intelligence":"Declarative/SQL/template generation + exact local computation","best_fit":"Private chat drops, PII redaction, CSV/JSON analysis, tax/finance tables, `{{placeholder}}` templates","guardrails":"Fail-closed policy, schema PII scrub, strictly declarative transforms / read-only SQLite authorizer / placeholder templates (zero arbitrary Python execution or sandbox override)","caveats":"Watch identifying column names; unsupported imperative computations fail closed instead of running arbitrary code"},{"id":"tier1_local","tier":"Tier 1","name":"Local LLM (Loopback / Tailscale)","status":"live","status_label":"Live","trust_model":"100% on local hardware (loopback or private Tailscale link); forced fallback=\"none\" (fail closed)","latency":"13–21 s (fast MoE) · 60–110 s (30B reader)","cost":"$0.00","intelligence":"Strong 30B-class local extraction \u0026 synthesis","best_fit":"Mode A nightly digest, Mode B inbox lookup, local offline Q\u0026A, private re-synthesis","guardrails":"Loopback/Tailscale allowlist, tool-less inference, strict JSON schema, forced fallback=\"none\" (exit 75 on outage)","caveats":"Slower than frontier cloud; bounded by local RAM/GPU memory bandwidth"},{"id":"tier2a_tee","tier":"Tier 2A","name":"Attested TEE Cloud (Tinfoil / Privatemode EU)","status":"live","status_label":"Live","trust_model":"Request-bound hardware cryptographic attestation verified on active local proxy transport before send","latency":"3–15 s","cost":"$0.02–$0.50 (pre-reserved hard cap)","intelligence":"Strong open-weight cloud models in confidential enclaves","best_fit":"Sensitive multi-paragraph text when local hardware is asleep or 30B is too weak, without using frontier labs","guardrails":"Request-bound verified transport (`tinfoil-proxy` / `Privatemode EU`), same-origin affirmative pre-flight, atomic pre-reserved spend cap, `max_turns=1`","caveats":"Trusts hardware enclave root of trust; account/billing metadata remains visible; benchmark text auditor scores 0.00 on plaintext payload because protection is enclave transport encryption"},{"id":"tier2b_zdr","tier":"Tier 2B","name":"Policy-Private ZDR Cloud (Explicit Opt-In)","status":"planned","status_label":"Opt-In Policy Tier","trust_model":"Contractual/policy zero-data-retention promise only — NOT cryptographic","latency":"2–8 s","cost":"$0.005–$0.10","intelligence":"Fast semi-frontier open models","best_fit":"Fast reasoning on MEDIUM work-sensitive data when speed beats local 30B and user explicitly opts in","guardrails":"Disabled by default; requires explicit double opt-in consent (config + request); hard-blocked on STRICT sensitivity; tagged `policy_zdr_only`","caveats":"Operator can technically observe prompts in memory; never permitted on STRICT personal/medical/secret data"},{"id":"tier3a_airlock","tier":"Tier 3A","name":"Local Airlock + Frontier Stream","status":"live","status_label":"Live","trust_model":"Bidirectional local pseudonymization + perturbation; frontier sees structure, not identities/real numbers","latency":"4–18 s (local prep + stream)","cost":"$0.02–$0.25","intelligence":"Full frontier intelligence (5.49/10 privacy, 10.00/10 utility on synthetic benchmark)","best_fit":"Contract review, client drafting, project strategy, financial modeling needing frontier quality","guardrails":"Zero-leak outbound check on encoded text, clinical/physical unit guard, quasi-ID warnings, per-block `StreamRehydrator`","caveats":"Partially vulnerable to rare quasi-ID tuples and long verbatim stylometry; never share local vault maps externally"},{"id":"tier3b_splitter","tier":"Tier 3B","name":"Semantic Splitter + Frontier","status":"live","status_label":"Live","trust_model":"Full personal context stays local; distinct corporate operators see only context-free domain slices","latency":"12–35 s","cost":"$0.03–$0.20","intelligence":"Frontier domain knowledge + private local synthesis (9.21/10 privacy, 9.67/10 utility on synthetic benchmark)","best_fit":"Complex medical synthesis (labs + symptoms + meds), sensitive personal/HR/legal/finance decisions","guardrails":"Distinct corporate operator invariant, zero-PII check per sub-query, cross-round concept ledger, `max_rounds \u003c= 2`","caveats":"Vulnerable if distinct corporate operators collude or correlate IP/billing without an unlinkable relay"}],"threat_matrix":[{"id":"direct_pii","threat":"Direct PII \u0026 Secrets","example":"BSN/SSN, IBAN, payment cards, API keys, private phones","cells":{"tier0_det":{"level":"mitigated","label":"Mitigated","note":"0 real rows sent; schema scrubbed"},"tier1_local":{"level":"eliminated","label":"Eliminated","note":"0 bytes leave local hardware"},"tier2a_tee":{"level":"mitigated","label":"Enclave","note":"Request-bound TEE transport + secrets stripped"},"tier2b_zdr":{"level":"vulnerable","label":"Exposed","note":"Exposed to operator; explicit opt-in only, blocked on STRICT"},"tier3a_airlock":{"level":"mitigated","label":"Mitigated","note":"0.0% direct PII leak on 12-scenario bench"},"tier3b_splitter":{"level":"mitigated","label":"Mitigated","note":"Stripped per sub-query + zero-PII guard (0.0%)"}},"mitigation":"Layer-3 checksum redactor + fail-closed outbound Egress Guard aborts before send."},{"id":"quasi_id","threat":"Quasi-Identifier Re-ID","example":"Rare role + small city + exact age + uncommon diagnosis","cells":{"tier0_det":{"level":"mitigated","label":"Low risk","note":"Watch identifying column names"},"tier1_local":{"level":"eliminated","label":"Eliminated","note":"0 egress"},"tier2a_tee":{"level":"mitigated","label":"Protected","note":"Hidden from cloud host inside TEE"},"tier2b_zdr":{"level":"vulnerable","label":"Vulnerable","note":"Operator sees full profile"},"tier3a_airlock":{"level":"partial","label":"Partial","note":"Unique tuples can still re-identify (52.8% bench)"},"tier3b_splitter":{"level":"reduced","label":"Strongly reduced","note":"Split across distinct operators (0.0% bench)"}},"mitigation":"`QuasiIdentifierAnalyzer` warns/blocks on STRICT; prefer Tier 3B or Tier 1 for unique personal profiles."},{"id":"stylometry","threat":"Stylometry \u0026 Author Fingerprinting","example":"Distinctive writing cadence, idioms, or long first-person prose","cells":{"tier0_det":{"level":"mitigated","label":"Low risk","note":"Short task instruction only"},"tier1_local":{"level":"eliminated","label":"Eliminated","note":"0 egress"},"tier2a_tee":{"level":"mitigated","label":"Protected","note":"Hidden from cloud host inside TEE"},"tier2b_zdr":{"level":"vulnerable","label":"Vulnerable","note":"Full verbatim prose sent"},"tier3a_airlock":{"level":"vulnerable","label":"Vulnerable","note":"On \u003e150-word verbatim prose"},"tier3b_splitter":{"level":"reduced","label":"Low risk","note":"Local decomposer rewrites textbook sub-queries"}},"mitigation":"Warn on \u003e150-word verbatim prose; use Tier 3B or Tier 1 when authorship itself is sensitive."},{"id":"collusion","threat":"Provider Collusion \u0026 IP/Billing Correlation","example":"Correlating sub-queries via shared vendor, IP, or API billing key","cells":{"tier0_det":{"level":"reduced","label":"Schema only","note":"Single provider sees schema + task"},"tier1_local":{"level":"eliminated","label":"Eliminated","note":"0 egress"},"tier2a_tee":{"level":"partial","label":"Billing visible","note":"Enclave hides payload; billing sees account"},"tier2b_zdr":{"level":"vulnerable","label":"Full account","note":"Operator sees account + prompt"},"tier3a_airlock":{"level":"partial","label":"Account linked","note":"Frontier sees account + masked text"},"tier3b_splitter":{"level":"partial","label":"If colluding","note":"Vulnerable if operators collude or share IP"}},"mitigation":"Distinct corporate operator IDs + cross-round concept ledger + optional OHTTP unlinkable relay roadmap."},{"id":"injection","threat":"Prompt Injection from Untrusted Data","example":"Malicious mail/chat text attempting tool execution or exfiltration","cells":{"tier0_det":{"level":"mitigated","label":"Declarative/RO","note":"Restricted RO SQLite \u0026 placeholder templates only; no arbitrary Python"},"tier1_local":{"level":"mitigated","label":"Tool-less","note":"Text-only, zero tools, delimiters"},"tier2a_tee":{"level":"mitigated","label":"Tool-less","note":"Text-only, zero tools"},"tier2b_zdr":{"level":"mitigated","label":"Tool-less","note":"Text-only, zero tools"},"tier3a_airlock":{"level":"partial","label":"Fake tokens","note":"Refuses re-hydrating secrets into tool args"},"tier3b_splitter":{"level":"mitigated","label":"Delimited","note":"Untrusted cloud answers wrapped locally"}},"mitigation":"Gateway calls run tool-less; Tier 0 permits only declarative/restricted read-only SQLite/template execution locally."},{"id":"streaming","threat":"Streaming \u0026 Perturbation Edge Cases","example":"Chunk-split `[PER`+`SON_1]`, dropped brackets, wrong clinical lab scaling","cells":{"tier0_det":{"level":"na","label":"N/A","note":"Local execution"},"tier1_local":{"level":"na","label":"N/A","note":"Direct local output"},"tier2a_tee":{"level":"mitigated","label":"Standard SSE","note":"No token swapping needed"},"tier2b_zdr":{"level":"mitigated","label":"Standard SSE","note":"No token swapping needed"},"tier3a_airlock":{"level":"partial","label":"High rigor","note":"Per-block tail buffer + clinical guard"},"tier3b_splitter":{"level":"mitigated","label":"Local stream","note":"Local synthesizer streams cleanly"}},"mitigation":"Per-block `StreamRehydrator` tail buffer, clinical/physical unit guard, and unit-tested SSE chunk splits."},{"id":"cost_latency","threat":"Cost \u0026 Latency Blowup","example":"Unbounded agent loops or sleeping local hardware","cells":{"tier0_det":{"level":"mitigated","label":"Low cost","note":"Single schema-only generation call"},"tier1_local":{"level":"partial","label":"$0 · slower","note":"21–110 s; depends on local hardware"},"tier2a_tee":{"level":"partial","label":"Pre-reserved cap","note":"Hard pre-reserved spend cap + `max_turns=1`"},"tier2b_zdr":{"level":"mitigated","label":"Low-med","note":"Fast open models"},"tier3a_airlock":{"level":"mitigated","label":"Low","note":"Local masking + 1 frontier call"},"tier3b_splitter":{"level":"partial","label":"Medium","note":"N parallel calls + local synth"}},"mitigation":"Hard pre-reserved `SpendGuard` (`max_cost_usd`, `max_attempts`, `max_parallel_calls`) and `max_rounds \u003c= 2`."},{"id":"disk_bypass","threat":"Full-Disk Agent Bypass","example":"A coding agent with host shell access reading files directly off disk","cells":{"tier0_det":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"},"tier1_local":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"},"tier2a_tee":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"},"tier2b_zdr":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"},"tier3a_airlock":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"},"tier3b_splitter":{"level":"out_of_scope","label":"Out of scope","note":"Needs OS user / hook isolation"}},"mitigation":"Gateway enforces API/CLI discipline; true disk isolation requires a separate OS user or fail-closed PreToolUse hooks."}],"subpackages":{"sources":{"modules":3,"live":3,"loc":177},"core":{"modules":10,"live":10,"loc":17029},"privacy_bench":{"modules":10,"live":10,"loc":3812},"atlas":{"modules":6,"live":6,"loc":3602}},"uncovered_modules":[],"parse_errors":[],"stats":{"total_components":43,"live_modules":41,"planned_modules":2,"total_live_loc":29812,"total_live_classes":144,"total_live_functions":150,"live_edge_count":115,"total_edge_count":119,"parse_error_count":0,"flow_count":6,"coverage_ok":true}}</script>
+<script>
+/* ai-privacy-kit Architecture & Component Atlas — client.
+ * Security rule: every dynamic string goes into the DOM via textContent or
+ * safe element attributes. Zero innerHTML, outerHTML, insertAdjacentHTML,
+ * document.write, eval, or network fetches. */
+(function () {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const TABS = ["map", "flows", "catalog", "threats"];
+
+  const dataNode = document.getElementById("atlas-data");
+  const DATA = JSON.parse((dataNode && dataNode.textContent) || "{}");
+  const BY_ID = Object.fromEntries((DATA.components || []).map((c) => [c.id, c]));
+  const LAYER_BY_ID = Object.fromEntries((DATA.layers || []).map((l) => [l.id, l]));
+  const BOUNDARY_META = DATA.boundaries || {};
+
+  const state = {
+    tab: "map",
+    query: "",
+    statusFilter: "all",       // all | live | planned
+    boundaryFilter: "all",
+    showArrows: true,
+    expandSubpackages: false,
+    selectedId: "pipeline.py",
+    flowId: (DATA.flows && DATA.flows[0] && DATA.flows[0].id) || "",
+    flowStep: 0,               // 0 = all hops, 1..N = focused step
+    catalogSort: "layer",
+    catalogAsc: true,
+    edgeFilter: "live",        // live | all
+    threatFilter: "all",       // all | vulnerable | partial | out_of_scope
+    drawerId: null,
+  };
+
+  if (!BY_ID[state.selectedId] && DATA.components && DATA.components.length) {
+    state.selectedId = DATA.components[0].id;
+  }
+
+  // ---------------------------------------------------------------- DOM utils
+
+  function el(tag, opts, ...children) {
+    const node = document.createElement(tag);
+    if (opts) {
+      for (const [k, v] of Object.entries(opts)) {
+        if (v === undefined || v === null || v === false) continue;
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = String(v);
+        else if (k === "title") node.title = String(v);
+        else if (k === "checked") node.checked = Boolean(v);
+        else if (k === "disabled") node.disabled = Boolean(v);
+        else if (k === "on") {
+          for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
+        } else if (k === "dataset") {
+          for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    append(node, children);
+    return node;
+  }
+
+  function append(node, children) {
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function svg(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function matchesQuery(...fields) {
+    const q = state.query.trim().toLowerCase();
+    if (!q) return true;
+    return fields.some((f) => {
+      if (f === null || f === undefined) return false;
+      const text = Array.isArray(f) ? f.join(" ") : String(f);
+      return text.toLowerCase().includes(q);
+    });
+  }
+
+  function compSearchableText(c) {
+    return [
+      c.id, c.rel_path, c.name, c.layer, c.subpackage, c.status,
+      c.privacy_boundary, c.summary,
+      (c.classes || []).map((x) => x.name).join(" "),
+      (c.functions || []).map((x) => x.name).join(" "),
+      (c.planned_symbols || []).join(" "),
+    ];
+  }
+
+  function boundaryPill(boundary) {
+    const meta = BOUNDARY_META[boundary] || { short: boundary, tone: "muted" };
+    return el("span", {
+      class: "pill pill-" + (meta.tone || "muted"),
+      text: meta.short || boundary,
+      title: meta.detail || boundary,
+    });
+  }
+
+  function statusPill(status) {
+    const cls = status === "live" ? "pill-ok" : "pill-accent";
+    return el("span", { class: "pill " + cls, text: status });
+  }
+
+  function section(title, sub, ...body) {
+    return el("section", { class: "section" },
+      el("div", { class: "section-head" },
+        el("h2", { text: title }),
+        sub ? el("span", { class: "sub", text: sub }) : null),
+      body);
+  }
+
+  function chipGroup(options, current, onPick) {
+    return el("div", { class: "chips", role: "group" },
+      options.map(([val, label, count]) =>
+        el("button", {
+          class: "chip", type: "button",
+          "aria-pressed": val === current ? "true" : "false",
+          on: { click: () => onPick(val) },
+        }, label, count !== undefined ? el("span", { class: "count", text: count }) : null)));
+  }
+
+  function kpi(label, value, sub, tone) {
+    return el("div", { class: "panel kpi" + (tone ? " kpi-" + tone : "") },
+      el("div", { class: "kpi-label", text: label }),
+      el("div", { class: "kpi-value", text: value }),
+      sub ? el("div", { class: "kpi-sub", text: sub }) : null);
+  }
+
+  function flowsUsingComponent(compId) {
+    return (DATA.flows || []).filter((f) => (f.steps || []).some((s) => s.component === compId));
+  }
+
+  // ---------------------------------------------------------------- Inspector content
+
+  function buildInspectorContent(compId, inDrawer) {
+    const c = BY_ID[compId];
+    if (!c) {
+      return [
+        el("p", { class: "eyebrow", text: "Component Inspector" }),
+        el("h3", { text: "Select a module" }),
+        el("p", { class: "summary", text: "Click any live or planned module card to inspect its privacy boundary, AST-extracted symbols, incoming/outgoing dependencies, guarantees, and caveats." }),
+      ];
+    }
+
+    const layer = LAYER_BY_ID[c.layer] || { short: c.layer, title: c.layer };
+    const boundaryInfo = BOUNDARY_META[c.privacy_boundary] || {};
+    const imports = (c.imports || []).filter((id) => Boolean(BY_ID[id]));
+    const importedBy = (c.imported_by || []).filter((id) => Boolean(BY_ID[id]));
+    const relatedFlows = flowsUsingComponent(c.id);
+
+    const subpkgMembers = (c.rel_path && c.rel_path.endsWith("/__init__.py") && c.subpackage)
+      ? (DATA.components || []).filter((x) => x.subpackage === c.subpackage && x.id !== c.id)
+      : [];
+
+    const nodes = [
+      el("div", { class: "pill-row" },
+        statusPill(c.status),
+        boundaryPill(c.privacy_boundary),
+        el("span", { class: "tag", text: layer.short }),
+        c.loc > 0 ? el("span", { class: "tag", text: c.loc + " LOC" }) : null,
+      ),
+      el("h3", { text: c.name }),
+      el("p", { class: "mono muted", text: c.rel_path ? "gateway/" + c.rel_path : "Optional / conceptual tier" }),
+      el("p", { class: "summary", text: c.summary }),
+    ];
+
+    if (boundaryInfo.detail) {
+      nodes.push(el("div", { class: "doc-quote" },
+        el("strong", { text: "Privacy boundary: " }),
+        boundaryInfo.detail));
+    }
+
+    if (c.inputs && c.inputs.length) {
+      nodes.push(el("h4", { text: "Inputs" }), el("ul", null, c.inputs.map((x) => el("li", { text: x }))));
+    }
+    if (c.outputs && c.outputs.length) {
+      nodes.push(el("h4", { text: "Outputs" }), el("ul", null, c.outputs.map((x) => el("li", { text: x }))));
+    }
+    if (c.guarantees && c.guarantees.length) {
+      nodes.push(el("h4", { text: "Privacy & Reliability Guarantees" }),
+        el("ul", { class: "guarantees" }, c.guarantees.map((x) => el("li", { text: x }))));
+    }
+    if (c.caveats && c.caveats.length) {
+      nodes.push(el("h4", { text: "Honest Caveats" }),
+        el("ul", { class: "caveats" }, c.caveats.map((x) => el("li", { text: x }))));
+    }
+
+    // Live AST Classes & Functions or Planned Symbols
+    if (c.status === "live" && ((c.classes && c.classes.length) || (c.functions && c.functions.length))) {
+      const symItems = [];
+      for (const cls of (c.classes || [])) {
+        symItems.push(el("div", { class: "sym-item" },
+          el("div", null,
+            el("span", { class: "sym-kind", text: "class" }),
+            el("span", { class: "sym-name", text: cls.name + (cls.bases && cls.bases.length ? "(" + cls.bases.join(", ") + ")" : "") })),
+          cls.methods && cls.methods.length ? el("div", { class: "sym-doc mono", text: "methods: " + cls.methods.join(", ") }) : null));
+      }
+      for (const fn of (c.functions || [])) {
+        symItems.push(el("div", { class: "sym-item" },
+          el("div", null,
+            el("span", { class: "sym-kind", text: fn.is_async ? "async def" : "def" }),
+            el("span", { class: "sym-name", text: fn.name + "()" }))));
+      }
+      nodes.push(el("h4", { text: "Live Public Symbols (" + ((c.classes || []).length + (c.functions || []).length) + ")" }),
+        el("div", { class: "sym-list" }, symItems));
+    } else if (c.planned_symbols && c.planned_symbols.length) {
+      nodes.push(el("h4", { text: "Planned v2 Contracts / Symbols" }),
+        el("div", { class: "pill-row" }, c.planned_symbols.map((s) => el("span", { class: "tag", text: s }))));
+    }
+
+    const jumpTo = (targetId) => {
+      if (inDrawer) {
+        openDrawer(targetId);
+      } else {
+        selectComponent(targetId);
+      }
+    };
+
+    if (subpkgMembers.length) {
+      nodes.push(el("h4", { text: "Subpackage Modules (" + subpkgMembers.length + ")" }),
+        el("div", { class: "pill-row" }, subpkgMembers.map((m) =>
+          el("button", {
+            class: "btn btn-small mono", type: "button",
+            text: m.rel_path.split("/").pop() + " (" + m.loc + ")",
+            on: { click: () => jumpTo(m.id) },
+          }))));
+    }
+
+    if (imports.length) {
+      nodes.push(el("h4", { text: (c.status === "live" ? "Imports (" : "Depends on (") + imports.length + ")" }),
+        el("div", { class: "pill-row" }, imports.map((id) =>
+          el("button", {
+            class: "btn btn-small mono", type: "button",
+            text: "→ " + id,
+            on: { click: () => jumpTo(id) },
+          }))));
+    }
+
+    if (importedBy.length) {
+      nodes.push(el("h4", { text: "Imported By (" + importedBy.length + ")" }),
+        el("div", { class: "pill-row" }, importedBy.map((id) =>
+          el("button", {
+            class: "btn btn-small mono", type: "button",
+            text: "← " + id,
+            on: { click: () => jumpTo(id) },
+          }))));
+    }
+
+    if (relatedFlows.length) {
+      nodes.push(el("h4", { text: "Active In Data Flows" }),
+        el("div", { class: "pill-row" }, relatedFlows.map((f) => {
+          const hop = (f.steps || []).find((s) => s.component === c.id);
+          return el("button", {
+            class: "btn btn-small btn-accent", type: "button",
+            text: f.title + (hop ? " · Step " + hop.step : ""),
+            on: {
+              click: () => {
+                closeDrawer();
+                state.flowId = f.id;
+                state.flowStep = hop ? hop.step : 0;
+                state.tab = "flows";
+                render();
+              },
+            },
+          });
+        })));
+    }
+
+    if (inDrawer) {
+      nodes.push(el("div", { style: "margin-top:8px;" },
+        el("button", {
+          class: "btn btn-small btn-accent", type: "button", text: "Highlight on Layered Map",
+          on: {
+            click: () => {
+              closeDrawer();
+              if (!c.map_primary) state.expandSubpackages = true;
+              state.selectedId = c.id;
+              state.tab = "map";
+              render();
+            },
+          },
+        })));
+    }
+
+    return nodes;
+  }
+
+  function selectComponent(id) {
+    state.selectedId = state.selectedId === id ? null : id;
+    if (state.selectedId && BY_ID[state.selectedId] && !BY_ID[state.selectedId].map_primary) {
+      state.expandSubpackages = true;
+    }
+    render();
+  }
+
+  // ---------------------------------------------------------------- View 1: Layered Map
+
+  function visibleMapComponents() {
+    return (DATA.components || []).filter((c) => {
+      if (!state.expandSubpackages && !c.map_primary) return false;
+      if (state.statusFilter !== "all" && c.status !== state.statusFilter) return false;
+      if (state.boundaryFilter !== "all" && c.privacy_boundary !== state.boundaryFilter) return false;
+      return true;
+    });
+  }
+
+  function renderMapView() {
+    const s = DATA.stats || {};
+    const wrap = el("div");
+
+    // KPI strip
+    const kpiGrid = el("div", { class: "grid grid-kpi section" },
+      kpi("Live Modules", String(s.live_modules || 0), (s.total_live_loc || 0).toLocaleString() + " LOC via AST", "ok"),
+      kpi("Roadmap / Opt-In Tiers", String(s.planned_modules || 0), "Optional future / opt-in tiers", "accent"),
+      kpi("Public Symbols", String((s.total_live_classes || 0) + (s.total_live_functions || 0)),
+        (s.total_live_classes || 0) + " classes · " + (s.total_live_functions || 0) + " functions"),
+      kpi("Dependency Edges", String(s.live_edge_count || 0), s.total_edge_count + " incl. planned v2"),
+      kpi("Data-Flow Scenarios", String(s.flow_count || 0), "Live Mode A/B + v2 Tiers 0–3"),
+      kpi("Catalog Coverage",
+        s.coverage_ok ? "100%" : ((DATA.parse_errors || []).length ? "ERROR" : "DRIFT"),
+        s.coverage_ok
+          ? "All live modules cataloged"
+          : [(DATA.uncovered_modules || []).length ? (DATA.uncovered_modules || []).length + " uncovered" : "",
+             (DATA.parse_errors || []).length ? (DATA.parse_errors || []).length + " parse error(s)" : ""].filter(Boolean).join(" · "),
+        s.coverage_ok ? "ok" : "warn"));
+    wrap.appendChild(kpiGrid);
+
+    const allComps = DATA.components || [];
+    const liveCount = allComps.filter((c) => c.status === "live").length;
+    const plannedCount = allComps.filter((c) => c.status === "planned").length;
+
+    const statusChips = chipGroup([
+      ["all", "All", allComps.length],
+      ["live", "Live on disk", liveCount],
+      ["planned", "Optional / Roadmap", plannedCount],
+    ], state.statusFilter, (v) => { state.statusFilter = v; render(); });
+
+    const boundaryOptions = [["all", "All boundaries"]];
+    for (const [bKey, bMeta] of Object.entries(BOUNDARY_META)) {
+      boundaryOptions.push([bKey, bMeta.short || bKey]);
+    }
+    const boundaryChips = chipGroup(boundaryOptions, state.boundaryFilter, (v) => {
+      state.boundaryFilter = v;
+      render();
+    });
+
+    const toggles = el("div", { class: "chips" },
+      el("label", { class: "toggle-label" },
+        el("input", {
+          type: "checkbox", checked: state.showArrows,
+          on: { change: (e) => { state.showArrows = e.target.checked; render(); } },
+        }),
+        "Dependency arrows"),
+      el("label", { class: "toggle-label" },
+        el("input", {
+          type: "checkbox", checked: state.expandSubpackages,
+          on: { change: (e) => { state.expandSubpackages = e.target.checked; render(); } },
+        }),
+        "Expand subpackages"));
+
+    wrap.appendChild(el("div", { class: "toolbar" }, statusChips, toggles));
+    wrap.appendChild(el("div", { class: "toolbar" }, boundaryChips));
+
+    const visible = visibleMapComponents();
+    const sel = state.selectedId ? BY_ID[state.selectedId] : null;
+    const outSet = new Set(sel ? (sel.imports || []) : []);
+    const inSet = new Set(sel ? (sel.imported_by || []) : []);
+
+    const diagram = el("div", { class: "panel diagram", id: "atlas-diagram" });
+    if (state.showArrows) {
+      diagram.appendChild(svg("svg", { class: "edges", "aria-hidden": "true" }));
+    }
+
+    for (const layer of (DATA.layers || [])) {
+      const layerNodes = visible.filter((c) => c.layer === layer.id);
+      const band = el("div", { class: "layer-band tone-" + layer.tone },
+        el("div", { class: "layer-meta" },
+          el("span", { class: "layer-short", text: layer.short }),
+          el("h3", { text: layer.title.replace(/^[^:]+:\s*/, "") }),
+          el("span", { class: "layer-posture", text: layer.posture })),
+        el("div", { class: "layer-nodes" },
+          layerNodes.length
+            ? layerNodes.map((c) => buildNodeCard(c, layer.tone, sel, outSet, inSet))
+            : el("span", { class: "muted", style: "font-size:12px;padding:6px 0;", text: "No modules match active filter in this layer." })));
+      diagram.appendChild(band);
+    }
+
+    const legend = el("div", { class: "legend-bar" },
+      el("span", null, el("i", { class: "legend-line" }), "Selected imports (outgoing)"),
+      el("span", null, el("i", { class: "legend-line in" }), "Imported by (incoming)"),
+      el("span", null, el("i", { class: "legend-line planned" }), "Planned v2 dependency"),
+      el("span", null, el("i", { class: "legend-dot", style: "border:1px dashed var(--accent-2);" }), "Dashed border = planned v2 module"));
+
+    const inspector = el("aside", { class: "panel panel-pad inspector", id: "map-inspector", "aria-label": "Component Inspector" },
+      buildInspectorContent(state.selectedId, false));
+
+    wrap.appendChild(section(
+      "Layered Privacy & Component Map",
+      "Click any module to highlight live AST & planned dependency arrows and inspect boundaries.",
+      el("div", { class: "map-layout" },
+        el("div", null, diagram, legend),
+        inspector)));
+
+    return wrap;
+  }
+
+  function buildNodeCard(c, tone, sel, outSet, inSet) {
+    let cls = "node-card tone-" + tone + " status-" + c.status;
+    if (sel) {
+      if (sel.id === c.id) cls += " selected";
+      else if (outSet.has(c.id)) cls += " linked-out";
+      else if (inSet.has(c.id)) cls += " linked-in";
+      else cls += " dim";
+    }
+    if (!matchesQuery(...compSearchableText(c))) cls += " dim";
+
+    let locLabel = c.status === "live" ? c.loc + " LOC" : "roadmap";
+    if (!state.expandSubpackages && c.rel_path && c.rel_path.endsWith("/__init__.py") && c.subpackage && DATA.subpackages && DATA.subpackages[c.subpackage]) {
+      const sp = DATA.subpackages[c.subpackage];
+      locLabel = sp.modules + " files · " + sp.loc + " LOC";
+    }
+    const bShort = (BOUNDARY_META[c.privacy_boundary] && BOUNDARY_META[c.privacy_boundary].short) || c.privacy_boundary;
+
+    return el("button", {
+      class: cls, type: "button",
+      dataset: { nodeId: c.id },
+      on: { click: () => selectComponent(c.id) },
+    },
+      el("div", { class: "node-top" },
+        el("span", { class: "node-status " + c.status, text: c.status }),
+        el("span", { class: "node-loc", text: locLabel })),
+      el("span", { class: "node-title", text: c.name }),
+      el("span", { class: "node-path", text: c.rel_path || c.id }),
+      el("span", { class: "node-boundary", text: "Boundary: " + bShort }));
+  }
+
+  function drawMapEdges() {
+    const diagram = document.getElementById("atlas-diagram");
+    if (!diagram || !state.showArrows) return;
+    const svgEl = diagram.querySelector("svg.edges");
+    if (!svgEl) return;
+    clear(svgEl);
+
+    const box = diagram.getBoundingClientRect();
+    if (box.width < 10 || box.height < 10) return;
+
+    const defs = svg("defs");
+    for (const [id, cls] of [["arr-base", ""], ["arr-out", "hot-out"], ["arr-in", "hot-in"]]) {
+      const m = svg("marker", {
+        id, viewBox: "0 0 10 10", refX: 8.5, refY: 5,
+        markerWidth: 6.5, markerHeight: 6.5, orient: "auto-start-reverse", class: cls,
+      });
+      m.appendChild(svg("path", { d: "M0,1 L9,5 L0,9 z" }));
+      defs.appendChild(m);
+    }
+    svgEl.appendChild(defs);
+
+    const pos = {};
+    for (const card of diagram.querySelectorAll(".node-card")) {
+      const r = card.getBoundingClientRect();
+      pos[card.dataset.nodeId] = {
+        x: r.left - box.left, y: r.top - box.top, w: r.width, h: r.height,
+      };
+    }
+
+    const sel = state.selectedId;
+    const bgGroup = svg("g");
+    const fgGroup = svg("g");
+
+    for (const edge of (DATA.edges || [])) {
+      const a = pos[edge.from];
+      const b = pos[edge.to];
+      if (!a || !b) continue;
+
+      const isOut = sel && edge.from === sel;
+      const isIn = sel && edge.to === sel;
+      const isHot = isOut || isIn;
+
+      // When no selection is active, only draw edges cleanly without overwhelming clutter.
+      let d;
+      if (Math.abs((a.y + a.h / 2) - (b.y + b.h / 2)) < 20) {
+        const leftToRight = a.x < b.x;
+        const x1 = leftToRight ? a.x + a.w : a.x;
+        const x2 = leftToRight ? b.x : b.x + b.w;
+        const y1 = a.y + a.h / 2;
+        const y2 = b.y + b.h / 2;
+        const arc = isHot ? 26 : 18;
+        d = `M${x1},${y1} C${x1 + (leftToRight ? 24 : -24)},${y1 - arc} ${x2 + (leftToRight ? -24 : 24)},${y2 - arc} ${x2},${y2}`;
+      } else {
+        const down = a.y < b.y;
+        const x1 = a.x + a.w / 2;
+        const y1 = down ? a.y + a.h : a.y;
+        const x2 = b.x + b.w / 2;
+        const y2 = down ? b.y : b.y + b.h;
+        const k = Math.max(24, Math.abs(y2 - y1) * 0.42);
+        d = `M${x1},${y1} C${x1},${y1 + (down ? k : -k)} ${x2},${y2 + (down ? -k : k)} ${x2},${y2}`;
+      }
+
+      let cls = edge.kind === "planned" ? "planned-edge" : "";
+      let marker = "url(#arr-base)";
+      if (isOut) { cls = (cls ? cls + " " : "") + "hot-out"; marker = "url(#arr-out)"; }
+      else if (isIn) { cls = (cls ? cls + " " : "") + "hot-in"; marker = "url(#arr-in)"; }
+      else if (sel) { cls = (cls ? cls + " " : "") + "dim"; }
+
+      const path = svg("path", { d, class: cls, "marker-end": marker });
+      (isHot ? fgGroup : bgGroup).appendChild(path);
+    }
+
+    svgEl.appendChild(bgGroup);
+    svgEl.appendChild(fgGroup);
+  }
+
+  // ---------------------------------------------------------------- View 2: Data-Flow Tracer
+
+  function renderFlowsView() {
+    const flows = DATA.flows || [];
+    const active = flows.find((f) => f.id === state.flowId) || flows[0];
+    const wrap = el("div");
+
+    wrap.appendChild(section(
+      "Choose a Scenario Walkthrough",
+      "Inspect exact tier activation, what stays local, and what leaves the machine at every hop.",
+      el("div", { class: "grid grid-flows" }, flows.map((f) => {
+        const isSel = active && f.id === active.id;
+        return el("button", {
+          class: "panel flow-card" + (isSel ? " active" : ""),
+          type: "button",
+          on: { click: () => { state.flowId = f.id; state.flowStep = 0; render(); } },
+        },
+          el("div", { class: "pill-row" },
+            statusPill(f.status),
+            el("span", { class: "tag", text: f.badge })),
+          el("h3", { text: f.title }),
+          el("p", { class: "flow-egress", text: f.egress_summary }),
+          el("div", { class: "flow-meta" },
+            el("span", { class: "tag", text: f.typical_latency }),
+            el("span", { class: "tag", text: f.typical_cost })));
+      }))));
+
+    if (!active) return wrap;
+
+    const steps = active.steps || [];
+    const activeLayers = new Set(steps.map((s) => s.layer));
+    const currentStepObj = state.flowStep > 0 ? steps.find((s) => s.step === state.flowStep) : null;
+
+    // Tier Activation Strip
+    const strip = el("div", { class: "tier-strip" }, (DATA.layers || []).map((l) => {
+      let cls = "tier-pill-box tone-" + l.tone;
+      if (currentStepObj && currentStepObj.layer === l.id) cls += " current-layer";
+      else if (activeLayers.has(l.id)) cls += " active-layer";
+      const hopNums = steps.filter((s) => s.layer === l.id).map((s) => "#" + s.step).join(" ");
+      return el("div", { class: cls },
+        el("div", { class: "tp-short", text: l.short }),
+        el("div", { class: "tp-posture", text: hopNums ? "Active: " + hopNums : "Inactive" }));
+    }));
+
+    // Playback controls
+    const stepChips = chipGroup(
+      [[0, "All hops (" + steps.length + ")"]].concat(steps.map((s) => [s.step, "Step " + s.step])),
+      state.flowStep,
+      (v) => { state.flowStep = v; render(); });
+
+    const navBtns = el("div", { class: "chips" },
+      el("button", {
+        class: "btn btn-small", type: "button", text: "← Prev",
+        disabled: state.flowStep <= 1,
+        on: { click: () => { state.flowStep = Math.max(1, state.flowStep - 1); render(); } },
+      }),
+      el("button", {
+        class: "btn btn-small btn-accent", type: "button",
+        text: state.flowStep === 0 ? "Start Step-by-Step →" : (state.flowStep < steps.length ? "Next Step →" : "Show All Hops"),
+        on: {
+          click: () => {
+            if (state.flowStep === 0) state.flowStep = 1;
+            else if (state.flowStep < steps.length) state.flowStep += 1;
+            else state.flowStep = 0;
+            render();
+          },
+        },
+      }));
+
+    const summaryPanel = el("div", { class: "panel panel-pad", style: "margin-bottom:14px;" },
+      el("div", { class: "pill-row", style: "margin-bottom:6px;" },
+        statusPill(active.status),
+        el("span", { class: "tag", text: active.tier_summary }),
+        el("span", { class: "tag", text: "Latency: " + active.typical_latency }),
+        el("span", { class: "tag", text: "Cost: " + active.typical_cost })),
+      el("p", { class: "muted", style: "font-size:13px;", text: active.description }));
+
+    const hopList = el("div", { class: "grid" }, steps.map((hop) => {
+      const layer = LAYER_BY_ID[hop.layer] || { tone: "tier0", short: hop.layer };
+      const isCurrent = state.flowStep === hop.step;
+      const isDim = state.flowStep > 0 && !isCurrent;
+      const zeroEgress = hop.leaves_machine.toLowerCase().startsWith("0 bytes");
+      const comp = BY_ID[hop.component];
+
+      return el("div", {
+        class: "hop-card tone-" + layer.tone + (isCurrent ? " current-hop" : "") + (isDim ? " dim-hop" : ""),
+        on: { click: () => { state.flowStep = state.flowStep === hop.step ? 0 : hop.step; render(); } },
+      },
+        el("div", { class: "hop-head" },
+          el("div", { class: "hop-title" },
+            el("span", { class: "hop-num", text: hop.step }),
+            el("strong", { text: hop.title }),
+            el("span", { class: "tag", text: layer.short }),
+            el("span", { class: "tag", text: hop.location })),
+          comp ? el("button", {
+            class: "btn btn-small mono", type: "button",
+            text: "Inspect " + (comp.rel_path || comp.id),
+            on: { click: (e) => { e.stopPropagation(); openDrawer(comp.id); } },
+          }) : null),
+        el("div", { class: "hop-cols" },
+          el("div", { class: "hop-box local" },
+            el("h5", { text: "What Stays Local" }),
+            el("p", { text: hop.stays_local })),
+          el("div", { class: "hop-box egress" + (zeroEgress ? " zero" : "") },
+            el("h5", { text: zeroEgress ? "Leaves Machine: 0 Bytes" : "What Leaves This Machine" }),
+            el("p", { text: hop.leaves_machine })),
+          el("div", { class: "hop-box guard" },
+            el("h5", { text: "Fail-Closed Guardrail" }),
+            el("p", { text: hop.guardrail }))));
+    }));
+
+    wrap.appendChild(section(
+      active.title + " — Hop-by-Hop Privacy Trace",
+      "Click any step to focus its tier, or click Inspect to open module details.",
+      summaryPanel,
+      strip,
+      el("div", { class: "toolbar" }, stepChips, navBtns),
+      hopList));
+
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- View 3: Module Catalog & Dependency Matrix
+
+  function renderCatalogView() {
+    const wrap = el("div");
+    const layerOrder = Object.fromEntries((DATA.layers || []).map((l, idx) => [l.id, idx]));
+
+    let rows = (DATA.components || []).filter((c) => {
+      if (state.statusFilter !== "all" && c.status !== state.statusFilter) return false;
+      return matchesQuery(...compSearchableText(c));
+    });
+
+    const dir = state.catalogAsc ? 1 : -1;
+    rows = rows.slice().sort((a, b) => {
+      switch (state.catalogSort) {
+        case "name": return a.name.localeCompare(b.name) * dir;
+        case "status": return a.status.localeCompare(b.status) * dir;
+        case "loc": return ((a.loc || 0) - (b.loc || 0)) * dir;
+        case "symbols": {
+          const sa = (a.classes || []).length + (a.functions || []).length + (a.planned_symbols || []).length;
+          const sb = (b.classes || []).length + (b.functions || []).length + (b.planned_symbols || []).length;
+          return (sa - sb) * dir;
+        }
+        case "deps": return ((a.imports || []).length - (b.imports || []).length) * dir;
+        default: {
+          const la = layerOrder[a.layer] ?? 99;
+          const lb = layerOrder[b.layer] ?? 99;
+          return la !== lb ? (la - lb) * dir : a.id.localeCompare(b.id) * dir;
+        }
+      }
+    });
+
+    const sortHeader = (key, label) => {
+      const arrow = state.catalogSort === key ? (state.catalogAsc ? " ▲" : " ▼") : "";
+      return el("th", {
+        class: "sortable", text: label + arrow,
+        on: {
+          click: () => {
+            if (state.catalogSort === key) state.catalogAsc = !state.catalogAsc;
+            else { state.catalogSort = key; state.catalogAsc = true; }
+            render();
+          },
+        },
+      });
+    };
+
+    const statusChips = chipGroup([
+      ["all", "All", (DATA.components || []).length],
+      ["live", "Live", (DATA.components || []).filter((c) => c.status === "live").length],
+      ["planned", "Planned", (DATA.components || []).filter((c) => c.status === "planned").length],
+    ], state.statusFilter, (v) => { state.statusFilter = v; render(); });
+
+    const table = el("div", { class: "panel table-wrap" },
+      el("table", null,
+        el("thead", null, el("tr", null,
+          sortHeader("name", "Module / Path"),
+          sortHeader("layer", "Layer / Tier"),
+          sortHeader("status", "Status"),
+          el("th", { text: "Privacy Boundary" }),
+          sortHeader("loc", "LOC"),
+          sortHeader("symbols", "Key Public Symbols"),
+          sortHeader("deps", "Deps (Out / In)"))),
+        el("tbody", null, rows.map((c) => {
+          const layer = LAYER_BY_ID[c.layer] || { short: c.layer };
+          const symNames = c.status === "live"
+            ? (c.classes || []).map((x) => x.name).concat((c.functions || []).map((x) => x.name))
+            : (c.planned_symbols || []);
+          const shownSyms = symNames.slice(0, 4);
+          return el("tr", { class: "clickable", on: { click: () => openDrawer(c.id) } },
+            el("td", null,
+              el("strong", { text: c.name }),
+              el("div", { class: "mono muted", text: c.rel_path || c.id }),
+              el("div", { class: "muted", style: "font-size:12px;margin-top:2px;", text: c.summary })),
+            el("td", null, el("span", { class: "tag", text: layer.short })),
+            el("td", null, statusPill(c.status)),
+            el("td", null, boundaryPill(c.privacy_boundary)),
+            el("td", { class: "mono", text: c.loc > 0 ? String(c.loc) : "—" }),
+            el("td", null,
+              el("div", { class: "pill-row" },
+                shownSyms.map((s) => el("span", { class: "tag", text: s })),
+                symNames.length > 4 ? el("span", { class: "muted mono", text: "+" + (symNames.length - 4) }) : null)),
+            el("td", { class: "mono", text: (c.imports || []).length + " out · " + (c.imported_by || []).length + " in" }));
+        }))));
+
+    wrap.appendChild(section(
+      "Module Catalog (" + rows.length + " shown)",
+      "Live AST-extracted inventory merged with planned v2 modules. Click any row to open the Inspector.",
+      el("div", { class: "toolbar" }, statusChips),
+      table));
+
+    // Dependency Matrix / Edge Explorer
+    const allEdges = DATA.edges || [];
+    const edges = allEdges.filter((e) => {
+      if (state.edgeFilter === "live" && e.kind !== "live") return false;
+      return matchesQuery(e.from, e.to, e.kind);
+    });
+
+    const edgeChips = chipGroup([
+      ["live", "Live AST Imports", allEdges.filter((e) => e.kind === "live").length],
+      ["all", "All (Live + Planned)", allEdges.length],
+    ], state.edgeFilter, (v) => { state.edgeFilter = v; render(); });
+
+    const edgeTable = el("div", { class: "panel table-wrap" },
+      el("table", null,
+        el("thead", null, el("tr", null,
+          el("th", { text: "Source Module" }),
+          el("th", { text: "Imports / Depends On" }),
+          el("th", { text: "Layer Flow" }),
+          el("th", { text: "Kind" }))),
+        el("tbody", null, edges.map((e) => {
+          const src = BY_ID[e.from];
+          const dst = BY_ID[e.to];
+          const lSrc = src && LAYER_BY_ID[src.layer] ? LAYER_BY_ID[src.layer].short : "—";
+          const lDst = dst && LAYER_BY_ID[dst.layer] ? LAYER_BY_ID[dst.layer].short : "—";
+          return el("tr", { class: "clickable", on: { click: () => openDrawer(e.from) } },
+            el("td", { class: "mono", text: e.from }),
+            el("td", { class: "mono", text: "→ " + e.to }),
+            el("td", { text: lSrc + " → " + lDst }),
+            el("td", null, statusPill(e.kind)));
+        }))));
+
+    wrap.appendChild(section(
+      "Intra-Package Dependency Matrix (" + edges.length + " edges)",
+      "Extracted statically via Python ast.parse without executing code. Root v1 modules maintain a strict acyclic DAG.",
+      el("div", { class: "toolbar" }, edgeChips),
+      edgeTable));
+
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- View 4: Threat Model & Tier Comparison
+
+  function renderThreatsView() {
+    const wrap = el("div");
+    const tiers = DATA.tier_comparison || [];
+    const toneMap = {
+      tier0_det: "tier0", tier1_local: "tier1", tier2a_tee: "tier2",
+      tier2b_zdr: "layer3", tier3a_airlock: "tier3", tier3b_splitter: "ops",
+    };
+
+    wrap.appendChild(section(
+      "Tier 0 – Tier 3B Comparison",
+      "Match each task to the lowest-exposure tier that meets the quality bar. Never blur cryptographic TEE guarantees with contractual policy ZDR.",
+      el("div", { class: "grid grid-cards" }, tiers.map((t) => {
+        const tone = toneMap[t.id] || "tier0";
+        const pillCls = t.status === "live" ? "pill-ok" : (t.status === "partial" ? "pill-tier0" : "pill-accent");
+        return el("div", { class: "panel tier-card tone-" + tone },
+          el("div", { class: "tier-card-head" },
+            el("span", { class: "tag", text: t.tier }),
+            el("span", { class: "pill " + pillCls, text: t.status_label })),
+          el("h3", { text: t.name }),
+          el("dl", null,
+            el("dt", { text: "Trust Model" }), el("dd", { text: t.trust_model }),
+            el("dt", { text: "Latency" }), el("dd", { class: "mono", text: t.latency }),
+            el("dt", { text: "Cost / Call" }), el("dd", { class: "mono", text: t.cost }),
+            el("dt", { text: "Intelligence" }), el("dd", { text: t.intelligence }),
+            el("dt", { text: "Best Fit" }), el("dd", { text: t.best_fit }),
+            el("dt", { text: "Guardrails" }), el("dd", { text: t.guardrails }),
+            el("dt", { text: "Caveats" }), el("dd", { text: t.caveats })));
+      }))));
+
+    // Threat matrix
+    const matrix = (DATA.threat_matrix || []).filter((row) => {
+      if (!matchesQuery(row.threat, row.example, row.mitigation)) return false;
+      if (state.threatFilter === "all") return true;
+      return Object.values(row.cells || {}).some((cell) => cell.level === state.threatFilter);
+    });
+
+    const threatChips = chipGroup([
+      ["all", "All threats", (DATA.threat_matrix || []).length],
+      ["vulnerable", "Has Vulnerable Tier"],
+      ["partial", "Has Partial / Caveat"],
+      ["out_of_scope", "Out of Scope (Host OS)"],
+    ], state.threatFilter, (v) => { state.threatFilter = v; render(); });
+
+    const table = el("div", { class: "panel table-wrap" },
+      el("table", null,
+        el("thead", null, el("tr", null,
+          el("th", { text: "Threat / Failure Mode" }),
+          tiers.map((t) => el("th", { text: t.tier })),
+          el("th", { text: "v2 Mitigation" }))),
+        el("tbody", null, matrix.map((row) =>
+          el("tr", null,
+            el("td", null,
+              el("strong", { text: row.threat }),
+              el("div", { class: "cell-note", text: row.example })),
+            tiers.map((t) => {
+              const cell = (row.cells && row.cells[t.id]) || { level: "na", label: "—", note: "" };
+              return el("td", null,
+                el("span", { class: "risk-badge risk-" + cell.level, text: cell.label }),
+                cell.note ? el("div", { class: "cell-note", text: cell.note }) : null);
+            }),
+            el("td", { style: "font-size:12.2px;color:var(--text-2);min-width:210px;", text: row.mitigation }))))));
+
+    wrap.appendChild(section(
+      "Honest Threat Model Matrix",
+      "No privacy layer is magic. This table states what each tier stops and where it still fails.",
+      el("div", { class: "toolbar" }, threatChips),
+      table));
+
+    return wrap;
+  }
+
+  // ---------------------------------------------------------------- Drawer
+
+  function openDrawer(compId) {
+    state.drawerId = compId;
+    const comp = BY_ID[compId];
+    if (!comp) return;
+    document.getElementById("drawer-eyebrow").textContent = (LAYER_BY_ID[comp.layer] || {}).short || comp.layer;
+    document.getElementById("drawer-title").textContent = comp.name;
+    document.getElementById("drawer-path").textContent = comp.rel_path ? "gateway/" + comp.rel_path : comp.id;
+    const body = document.getElementById("drawer-body");
+    clear(body);
+    append(body, buildInspectorContent(compId, true));
+    document.getElementById("backdrop").hidden = false;
+    const drawer = document.getElementById("drawer");
+    drawer.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+  }
+
+  function closeDrawer() {
+    state.drawerId = null;
+    document.getElementById("backdrop").hidden = true;
+    const drawer = document.getElementById("drawer");
+    drawer.classList.remove("open");
+    drawer.setAttribute("aria-hidden", "true");
+  }
+
+  // ---------------------------------------------------------------- Root Render & Wiring
+
+  function render() {
+    const s = DATA.stats || {};
+    const pill = document.getElementById("status-pill");
+    if (pill) {
+      pill.className = "pill " + (s.coverage_ok ? "pill-ok" : "pill-warn");
+      pill.textContent = (s.live_modules || 0) + " live · " + (s.planned_modules || 0) + " planned · " + (s.total_live_loc || 0).toLocaleString() + " LOC";
+      pill.title = "Generated " + (DATA.generated_at || "");
+    }
+    for (const btn of document.querySelectorAll(".tab")) {
+      btn.setAttribute("aria-selected", btn.dataset.tab === state.tab ? "true" : "false");
+    }
+    const view = document.getElementById("view");
+    clear(view);
+    const fn = {
+      map: renderMapView,
+      flows: renderFlowsView,
+      catalog: renderCatalogView,
+      threats: renderThreatsView,
+    }[state.tab] || renderMapView;
+    view.appendChild(fn());
+
+    if (state.tab === "map" && state.showArrows) {
+      requestAnimationFrame(drawMapEdges);
+    }
+  }
+
+  // Tab clicks
+  for (const btn of document.querySelectorAll(".tab")) {
+    btn.addEventListener("click", () => {
+      if (TABS.includes(btn.dataset.tab)) {
+        state.tab = btn.dataset.tab;
+        render();
+      }
+    });
+  }
+
+  // Search box
+  const searchEl = document.getElementById("search");
+  if (searchEl) {
+    searchEl.addEventListener("input", (e) => {
+      state.query = e.target.value || "";
+      render();
+    });
+  }
+
+  // Theme toggle
+  const themeBtn = document.getElementById("theme");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+      root.setAttribute("data-theme", next);
+      if (state.tab === "map" && state.showArrows) requestAnimationFrame(drawMapEdges);
+    });
+  }
+
+  // Drawer close & keyboard shortcuts
+  document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+  document.getElementById("backdrop").addEventListener("click", closeDrawer);
+  window.addEventListener("resize", () => {
+    if (state.tab === "map" && state.showArrows) requestAnimationFrame(drawMapEdges);
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.drawerId) closeDrawer();
+      else if (state.selectedId && state.tab === "map") { state.selectedId = null; render(); }
+    } else if (e.key === "/" && document.activeElement !== searchEl && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      if (searchEl) searchEl.focus();
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

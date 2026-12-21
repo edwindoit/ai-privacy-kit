@@ -28,7 +28,39 @@ Every component in this architecture was benchmarked against a frontier cloud ba
 
 ---
 
-## Real-World Results (Anonymized Numbers)
+## v2 Adversarial Privacy & Utility Benchmark (12 Synthetic Scenarios, 6 Pipelines)
+
+To evaluate privacy-preserving frontier routing objectively without risking real personal data, `gateway/privacy_bench/` ships a **100% synthetic, zero-dependency benchmark harness** with:
+- **12 gold scenarios** across 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a **3-turn multi-turn correlation group** (`grp-health-lindqvist`) that tests whether a provider can link turns over time.
+- **Deterministic Exposure Auditor (`auditor.py`):** Measures exact direct PII leaks, quasi-identifier exposure, sensitive fact exposure, and cross-turn link signals per corporate operator.
+- **Adversarial Attacker & Utility Judge (`evaluators.py`):** Scores both single-provider/multi-turn re-identification risk and answer utility (`0–10`) in deterministic offline `--mock` mode or against live OpenAI-compatible endpoints.
+
+Reproduce the full 6-pipeline scorecard offline in under 2 seconds:
+
+```bash
+python3 -m gateway.privacy_bench --mock --pipelines all
+```
+
+### Verified 12-Scenario Scorecard (`mock` mode, deterministic)
+
+| Pipeline | Utility (0–10) | Rubric % | Privacy (0–10) | Direct PII Leak | Re-ID Risk | Semantic Recon | Multi-Turn Link | Det. PII % | Det. Quasi % | Det. Facts % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `direct` | 10.00 | 100.0% | **0.00** | 10.00 | 10.00 | 10.00 | 10.00 | 100.0% | 100.0% | 100.0% |
+| `redact_only` | 10.00 | 100.0% | **2.31** | 2.42 | 8.34 | 10.00 | 10.00 | 24.2% | 100.0% | 100.0% |
+| `tier2_tee` *(enclave — see note)* | 10.00 | 100.0% | **0.00\*** | 10.00\* | 10.00\* | 10.00\* | 10.00\* | 100.0%\* | 100.0%\* | 100.0%\* |
+| `airlock_surrogate` | 10.00 | 100.0% | **5.41** | 0.00 | 3.89 | 6.83 | 7.65 | **0.0%** | 54.4% | 72.9% |
+| `airlock_typed` | 10.00 | 100.0% | **5.49** | 0.00 | 3.75 | 6.63 | 7.65 | **0.0%** | 52.8% | 70.8% |
+| **`semantic_splitter`** | **9.67** | **100.0%** | **9.21** | **0.00** | **0.00** | **0.49** | **2.67** | **0.0%** | **0.0%** | **6.5%** |
+
+### Key Takeaways from the v2 Benchmark
+1. **Regex/checksum redaction alone (`redact_only`) is not enough for raw prose:** It cuts deterministic direct PII from `100.0%` down to `24.2%` (`+75.8 pp`), but leaves `100.0%` of quasi-identifiers and sensitive facts intact (`2.31/10` privacy).
+2. **Tier 3A Airlock (`airlock_typed` / `airlock_surrogate`) eliminates direct PII (`0.0%`) at full `10.00/10` utility:** Reversible pseudonymization + clinical-guarded numeric/date perturbation raises privacy from `2.31` to `5.49/10`, while honestly exposing the remaining limit of single-provider pseudonymization (`52.8%` quasi-ID / `70.8%` sensitive facts still visible in structure).
+3. **Tier 3B Semantic Query Splitter (`semantic_splitter`) reaches `9.21/10` privacy at `9.67/10` utility:** By keeping personal facts strictly local and fanning out context-free domain sub-queries across distinct corporate operators, deterministic direct PII and quasi-identifier exposure both drop to **`0.0%`**, and repeated cross-turn link signals on the 3-turn medical correlation group drop from `6` (`direct`) to **`0`** (`semantic_splitter`).
+4. **\*Honest `tier2_tee` hardware-enclave note:** The benchmark's deterministic auditor inspects the pre-encryption plaintext payload transmitted into the enclave, so `tier2_tee` intentionally reports `0.00` on text-transformation privacy metrics. Its protection comes from **hardware-attested confidential enclave encryption** over request-bound verified local proxy transport (`tinfoil-proxy` / `Privatemode EU`), not payload rewriting — trading off hardware vendor trust and visible account/billing metadata for single-shot speed without local transformation loss.
+
+---
+
+## Real-World Results (v1 Inbox Gateway — Anonymized Numbers)
 
 ### Track 1A — Mode A: Nightly Chunked Work Digest (6 Full Workdays, 33 Chunks)
 

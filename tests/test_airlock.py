@@ -1,0 +1,1072 @@
+"""Comprehensive tests for Wave 2 Track C: Bidirectional Local Airlock & Streaming Re-Hydrator."""
+
+from __future__ import annotations
+
+import builtins
+import hashlib
+import hmac
+import io
+import json
+import os
+import random
+import re
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gateway.core.airlock import (
+    AirlockConfig,
+    AirlockError,
+    AirlockPipeline,
+    AirlockSecurityError,
+    AirlockSession,
+    CompositeEntityDetector,
+    EncryptedVaultStore,
+    EntityDetector,
+    GlinerSpanDetector,
+    HeuristicEntityDetector,
+    MAX_MASK_LEN,
+    OptionalDependencyError,
+    QuasiIdentifierTracker,
+    SessionVault,
+    StreamRehydrator,
+    TYPED_TOKEN_RE,
+    build_airlock_pipeline,
+    is_clinical_context,
+    is_percentage_or_ratio,
+    is_protected_numeric_span,
+)
+from gateway.privacy_bench.evaluators import detect_leaked_markers
+from gateway.privacy_bench.llm_client import OpenAICompatConfig
+from gateway.privacy_bench.models import PrivacyPipeline
+from gateway.privacy_bench.pipelines import (
+    DirectBaselinePipeline,
+    RedactOnlyBaselinePipeline,
+)
+from gateway.privacy_bench.runner import run_benchmark
+from gateway.privacy_bench.scenarios import GOLD_SCENARIOS
+
+
+class _FakeAESGCM:
+    """Deterministic authenticated stream-cipher double mimicking cryptography's AESGCM API."""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) != 32:
+            raise ValueError("Expected 32-byte key")
+        self._key = bytes(key)
+
+    def _keystream(self, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < length:
+            block = hashlib.sha256(self._key + nonce + counter.to_bytes(4, "big")).digest()
+            out.extend(block)
+            counter += 1
+        return bytes(out[:length])
+
+    def encrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        if len(nonce) != 12:
+            raise ValueError("Nonce must be 96 bits (12 bytes)")
+        ks = self._keystream(nonce, len(data))
+        ct = bytes(a ^ b for a, b in zip(data, ks))
+        aad = associated_data or b""
+        tag = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        return ct + tag
+
+    def decrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        if len(nonce) != 12 or len(data) < 16:
+            raise ValueError("Invalid ciphertext or nonce")
+        ct, tag = data[:-16], data[-16:]
+        aad = associated_data or b""
+        expected = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("Authentication tag mismatch")
+        ks = self._keystream(nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, ks))
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict) -> None:
+        self._stream = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+    def read(self, n: int = -1) -> bytes:
+        return self._stream.read(n)
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class RoundTripModeTests(unittest.TestCase):
+    """Round-trip mask + re-hydrate fidelity for typed_token and plausible_surrogate modes."""
+
+    SAMPLE_NON_CLINICAL = (
+        "Taxpayer: Sander Verhoeven (sander.verhoeven@example.net, +31 6 7391 2048, "
+        "BSN 284719353, IBAN NL93 DEMO 0123 4567 89, Visa 4539-1488-0343-6467). "
+        "Company: Meridian Grid Systems in Utrecht on 2026-07-01. "
+        "API key: sk-proj-syntheticTokenValue987654321. "
+        "Agreed purchase price EUR 185,000 with 20% earn-out."
+    )
+
+    def test_typed_token_round_trip_all_entity_types(self) -> None:
+        session = AirlockSession("sess-typed-1", mode="typed_token")
+        res = session.mask(self.SAMPLE_NON_CLINICAL)
+
+        # Verify all sensitive entities are masked out of outbound payload.
+        for secret in (
+            "Sander Verhoeven",
+            "sander.verhoeven@example.net",
+            "+31 6 7391 2048",
+            "284719353",
+            "NL93 DEMO 0123 4567 89",
+            "4539-1488-0343-6467",
+            "Meridian Grid Systems",
+            "Utrecht",
+            "2026-07-01",
+            "sk-proj-syntheticTokenValue987654321",
+            "EUR 185,000",
+        ):
+            self.assertNotIn(secret, res.masked_text, f"Leaked {secret!r} in typed_token output")
+
+        # Verify strict session-nonce-bound <<TYPE_<nonce>_N>> grammar.
+        tag = session.vault.session_nonce
+        self.assertRegex(tag, r"^[0-9a-f]{6}$")
+        tokens = TYPED_TOKEN_RE.findall(res.masked_text)
+        self.assertGreaterEqual(len(tokens), 11)
+        self.assertIn(f"<<PERSON_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<EMAIL_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<PHONE_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<NATIONAL_ID_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<IBAN_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<CARD_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<ORG_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<LOC_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<DATE_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<SECRET_{tag}_1>>", res.masked_text)
+        self.assertIn(f"<<AMOUNT_{tag}_1>>", res.masked_text)
+
+        # Percentage must remain untouched.
+        self.assertIn("20% earn-out", res.masked_text)
+        self.assertFalse(res.clinical_guard_triggered)
+        self.assertTrue(res.numeric_perturbation_applied)
+        self.assertTrue(res.date_perturbation_applied)
+
+        # Exact round-trip re-hydration.
+        rehydrated = session.rehydrate(res.masked_text)
+        self.assertEqual(rehydrated, self.SAMPLE_NON_CLINICAL)
+
+    def test_plausible_surrogate_round_trip_and_rfc2606_safety(self) -> None:
+        session = AirlockSession("sess-surr-1", mode="plausible_surrogate")
+        res = session.mask(self.SAMPLE_NON_CLINICAL)
+        tag = session.vault.session_nonce
+        tag_up = tag.upper()
+
+        # Zero typed-token brackets should appear in plausible_surrogate mode.
+        self.assertEqual(TYPED_TOKEN_RE.findall(res.masked_text), [])
+        self.assertRegex(res.masked_text, rf"[a-z]+\.{tag}@s1\.example\.invalid")
+        self.assertIn(f"+1 555-1001 x{tag}", res.masked_text)
+        self.assertIn(f"XX00 SYNT {tag_up[:4]} {tag_up[4:6]}00 0001", res.masked_text)
+        self.assertIn(f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}01", res.masked_text)
+        self.assertIn(f"ID-{tag_up}-0001", res.masked_text)
+        self.assertIn(f"synth_secret_{tag}_0001_invalid", res.masked_text)
+        self.assertIn("20% earn-out", res.masked_text)
+
+        for secret in (
+            "Sander Verhoeven",
+            "sander.verhoeven@example.net",
+            "+31 6 7391 2048",
+            "284719353",
+            "NL93 DEMO 0123 4567 89",
+            "4539-1488-0343-6467",
+            "Meridian Grid Systems",
+            "Utrecht",
+            "2026-07-01",
+            "sk-proj-syntheticTokenValue987654321",
+            "EUR 185,000",
+        ):
+            self.assertNotIn(secret, res.masked_text, f"Leaked {secret!r} in surrogate output")
+
+        # Exact lossless round-trip back to real values.
+        rehydrated = session.rehydrate(res.masked_text)
+        self.assertEqual(rehydrated, self.SAMPLE_NON_CLINICAL)
+
+        # Two independent sessions MUST generate distinct random nonces (never reuse masks).
+        session_independent = AirlockSession("sess-surr-1", mode="plausible_surrogate")
+        self.assertNotEqual(session.vault.session_nonce, session_independent.vault.session_nonce)
+        res_independent = session_independent.mask(self.SAMPLE_NON_CLINICAL)
+        self.assertNotEqual(res.masked_text, res_independent.masked_text)
+
+        # Deterministic replay when explicitly reusing the saved session_nonce.
+        replayed_vault = SessionVault("sess-surr-1", mode="plausible_surrogate", session_nonce=tag)
+        session_replay = AirlockSession("sess-surr-1", mode="plausible_surrogate", vault=replayed_vault)
+        res_replay = session_replay.mask(self.SAMPLE_NON_CLINICAL)
+        self.assertEqual(res.masked_text, res_replay.masked_text)
+
+    def test_strict_exact_match_only_and_word_boundaries(self) -> None:
+        # Unbracketed PERSON_<nonce>_1 must NEVER be falsely re-hydrated in typed_token mode.
+        s_typed = AirlockSession("sess-strict-typed", mode="typed_token")
+        s_typed.mask("Contact: Maya Lin (maya.lin@example.org)")
+        tag = s_typed.vault.session_nonce
+        reply = f"Refer to PERSON_{tag}_1 in table, while <<PERSON_{tag}_1>> signed."
+        self.assertEqual(
+            s_typed.rehydrate(reply),
+            f"Refer to PERSON_{tag}_1 in table, while Maya Lin signed.",
+        )
+
+        # Word boundary in surrogate mode prevents corrupting substrings inside longer words.
+        s_surr = AirlockSession("sess-strict-surr", mode="plausible_surrogate")
+        s_surr.mask("Relocated from Delft", known_entities={"Delft": "LOC"})
+        surr_loc = s_surr.vault.lookup_mask("Delft")
+        assert surr_loc is not None
+        prose = f"A {surr_loc}ian analyst visited {surr_loc}'s office in {surr_loc}."
+        expected = f"A {surr_loc}ian analyst visited Delft's office in Delft."
+        self.assertEqual(s_surr.rehydrate(prose), expected)
+
+    def test_known_entities_and_same_turn_propagation(self) -> None:
+        session = AirlockSession("sess-prop", mode="typed_token")
+        text = "Relocated from Utrecht on 2026-07-01. The Utrecht apartment stayed leased."
+        res = session.mask(text)
+        tag = session.vault.session_nonce
+        self.assertNotIn("Utrecht", res.masked_text)
+        self.assertEqual(res.masked_text.count(f"<<LOC_{tag}_1>>"), 2)
+        self.assertEqual(session.rehydrate(res.masked_text), text)
+
+
+class SessionIsolationTests(unittest.TestCase):
+    """Strict per-session vault isolation guarantees (zero cross-session mask reuse)."""
+
+    def test_tokens_from_session_a_never_resolve_in_session_b(self) -> None:
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                sess_a = AirlockSession("session-alpha", mode=mode)
+                sess_b_empty = AirlockSession("session-beta-empty", mode=mode)
+                sess_b_other = AirlockSession("session-beta-other", mode=mode)
+
+                res_a = sess_a.mask(
+                    "Client: Camille Laurent (camille.laurent@example.com, +33 6 44 19 82 05, "
+                    "IBAN FR15 7630 0060 0001 1234 5678 901) at Meridian Grid Systems. "
+                    "Token: sk-proj-sessionAlphaSecretToken12345."
+                )
+                sess_b_other.mask(
+                    "Client: Bram Hendriks (bram.hendriks@example.org, +31 6 5192 8403, "
+                    "IBAN DE89 3704 0044 0532 0130 00) at Helios Freight Analytics. "
+                    "Token: sk-proj-sessionBetaSecretToken98765."
+                )
+
+                # Independent sessions must NEVER mint colliding masks for ANY entity type.
+                masks_a = set(sess_a.vault.mask_to_real.keys())
+                masks_b = set(sess_b_other.vault.mask_to_real.keys())
+                self.assertEqual(masks_a & masks_b, set(), f"Cross-session mask collision in {mode}: {masks_a & masks_b}")
+
+                # Empty Session B must NOT resolve Session A's masked text.
+                out_empty = sess_b_empty.rehydrate(res_a.masked_text)
+                self.assertEqual(out_empty, res_a.masked_text)
+
+                # Populated Session B must NEVER resolve Session A's masks to EITHER A's or B's secrets!
+                out_other = sess_b_other.rehydrate(res_a.masked_text)
+                self.assertEqual(out_other, res_a.masked_text)
+                for forbidden in (
+                    "Camille Laurent",
+                    "camille.laurent@example.com",
+                    "Bram Hendriks",
+                    "bram.hendriks@example.org",
+                    "+31 6 5192 8403",
+                    "DE89 3704 0044 0532 0130 00",
+                    "Helios Freight Analytics",
+                    "sk-proj-sessionBetaSecretToken98765",
+                ):
+                    self.assertNotIn(forbidden, out_other)
+
+                # Directly check Session B's vault rejects every single mask minted by Session A.
+                for mask_a in masks_a:
+                    self.assertIsNone(sess_b_other.vault.lookup_real(mask_a))
+
+    def test_mismatched_vault_session_id_rejected(self) -> None:
+        vault = SessionVault("sess-a", mode="typed_token")
+        with self.assertRaises(AirlockSecurityError):
+            AirlockSession("sess-b", vault=vault)
+
+
+class StreamRehydratorTests(unittest.TestCase):
+    """Streaming re-hydration across every character boundary, random splits, and abort."""
+
+    def _run_stream(self, session: AirlockSession, chunks: list[str]) -> str:
+        rehydrator = session.new_stream_rehydrator()
+        out: list[str] = []
+        for chunk in chunks:
+            emitted = rehydrator.feed(chunk)
+            # Enforce bounded holdback buffer invariant at every single step.
+            self.assertLessEqual(
+                rehydrator.pending_buffer_len,
+                rehydrator.max_holdback_chars,
+            )
+            out.append(emitted)
+        out.append(rehydrator.finish())
+        self.assertTrue(rehydrator.finished)
+        self.assertEqual(rehydrator.pending_buffer_len, 0)
+        return "".join(out)
+
+    def test_single_char_and_exhaustive_two_way_splits_both_modes(self) -> None:
+        original = (
+            "Hello Nora Lindqvist, email nora.lindqvist@example.org, "
+            "at University Clinic Groningen! Adjacent tokens: "
+            "Nora Lindqvist/University Clinic Groningen."
+        )
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                session = AirlockSession(f"stream-{mode}", mode=mode)
+                res = session.mask(
+                    original,
+                    known_entities={
+                        "Nora Lindqvist": "PERSON",
+                        "University Clinic Groningen": "ORG",
+                    },
+                )
+                masked = res.masked_text
+
+                # 1. 1-character chunks across the entire text.
+                self.assertEqual(self._run_stream(session, list(masked)), original)
+
+                # 2. Exhaustive split at EVERY single character boundary index.
+                for idx in range(len(masked) + 1):
+                    rebuilt = self._run_stream(session, [masked[:idx], masked[idx:]])
+                    self.assertEqual(rebuilt, original, f"Failed at split idx={idx} mode={mode}")
+
+                # 3. Random multi-chunk splits (25 deterministic seeds).
+                rng = random.Random(20261221)
+                for _ in range(25):
+                    chunks: list[str] = []
+                    pos = 0
+                    while pos < len(masked):
+                        step = rng.randint(1, 7)
+                        chunks.append(masked[pos : pos + step])
+                        pos += step
+                    self.assertEqual(self._run_stream(session, chunks), original)
+
+    def test_adjacent_typed_tokens_split_mid_token(self) -> None:
+        session = AirlockSession("stream-adj", mode="typed_token")
+        session.mask("Patient: Elena Kovacs at Veritas Energy", known_entities={"Elena Kovacs": "PERSON", "Veritas Energy": "ORG"})
+        tag = session.vault.session_nonce
+        chunks = ["<<PER", f"SON_{tag}_1", ">><<O", f"RG_{tag}_", "1>>!"]
+        self.assertEqual(self._run_stream(session, chunks), "Elena KovacsVeritas Energy!")
+
+    def test_partial_token_finish_vs_abort(self) -> None:
+        session = AirlockSession("stream-partial", mode="typed_token")
+        session.mask("Patient: Elena Kovacs", known_entities={"Elena Kovacs": "PERSON"})
+        tag = session.vault.session_nonce
+
+        # Normal finish() at EOF preserves literal text without dropping or corrupting.
+        r_ok = session.new_stream_rehydrator()
+        part1 = r_ok.feed(f"Draft note for <<PER")
+        self.assertEqual(part1, "Draft note for ")
+        self.assertEqual(r_ok.pending_buffer_len, len("<<PER"))
+        part2 = r_ok.finish()
+        self.assertEqual(part1 + part2, "Draft note for <<PER")
+
+        # Abnormal abort() discards unverified partial prefix safely and rejects later feed().
+        r_abort = session.new_stream_rehydrator()
+        emitted = r_abort.feed("Draft note for <<PER")
+        self.assertEqual(emitted, "Draft note for ")
+        self.assertGreater(r_abort.pending_buffer_len, 0)
+        r_abort.abort()
+        self.assertTrue(r_abort.aborted)
+        self.assertEqual(r_abort.pending_buffer_len, 0)
+        self.assertEqual(r_abort.finish(), "")
+        with self.assertRaises(AirlockError):
+            r_abort.feed(f"SON_{tag}_1>>")
+
+    def test_long_amount_surrogate_bounded_and_long_mask_1char_streaming_no_partial_flush(self) -> None:
+        # 1. Huge 260-digit/decimal currency amounts MUST produce compact bounded surrogates (never 276 chars).
+        huge_amount = "EUR 1." + ("0" * 260)
+        sess = AirlockSession("stream-huge-amt", mode="plausible_surrogate")
+        res = sess.mask(f"Invoice total {huge_amount} payable next week.")
+        surr_amt = sess.vault.lookup_mask(huge_amount)
+        assert surr_amt is not None
+        self.assertLessEqual(len(surr_amt), MAX_MASK_LEN)
+        self.assertEqual(self._run_stream(sess, list(res.masked_text)), f"Invoice total {huge_amount} payable next week.")
+
+        # 2. Even a vault carrying a >256-char mask dynamically sizes holdback and NEVER flushes mid-stream.
+        long_mask = "SURR_" + ("X" * 310) + "_END"
+        custom_vault = SessionVault("stream-long-custom", mode="plausible_surrogate")
+        custom_vault._real_to_mask["REAL_SECRET_VAL"] = long_mask
+        custom_vault._mask_to_real[long_mask] = "REAL_SECRET_VAL"
+        custom_vault._real_to_label["REAL_SECRET_VAL"] = "SECRET"
+        rehydrator = StreamRehydrator(custom_vault, max_holdback_chars=64)
+        self.assertGreaterEqual(rehydrator.max_holdback_chars, len(long_mask))
+        # Compact Trie used instead of quadratic prefix set.
+        self.assertFalse(hasattr(rehydrator, "_prefixes"))
+
+        # Feed partial mask 1 char at a time: ZERO characters of the candidate may flush mid-stream!
+        out_chunks: list[str] = []
+        for idx, ch in enumerate(long_mask[:-1]):
+            emitted = rehydrator.feed(ch)
+            self.assertEqual(emitted, "", f"Premature mid-stream flush at char {idx}")
+            self.assertEqual(rehydrator.pending_buffer_len, idx + 1)
+        out_chunks.append(rehydrator.feed(long_mask[-1]))
+        out_chunks.append(rehydrator.finish())
+        self.assertEqual("".join(out_chunks), "REAL_SECRET_VAL")
+
+    def test_stream_rehydrator_no_cross_session_resolution(self) -> None:
+        sess_a = AirlockSession("stream-iso-a", mode="plausible_surrogate")
+        sess_b = AirlockSession("stream-iso-b", mode="plausible_surrogate")
+        res_a = sess_a.mask("Client: Anika Patel (anika.patel@example.com)")
+        out_b = self._run_stream(sess_b, list(res_a.masked_text))
+        self.assertNotIn("Anika Patel", out_b)
+        self.assertNotIn("anika.patel@example.com", out_b)
+        self.assertEqual(out_b, res_a.masked_text)
+
+
+class ClinicalAndRatioGuardTests(unittest.TestCase):
+    """P1 clinical/medical numeric guard & percentage/ratio guard tests."""
+
+    CLINICAL_TEXT = (
+        "Patient: Nora Lindqvist (nora.lindqvist@example.org, BSN: 192837461). "
+        "Age 41, consult scheduled 2026-11-18. Labs from 2026-11-10: "
+        "HbA1c 6.4%, TSH 8.2 mIU/L, CRP 14 mg/dL, glucose 6.1 mmol/L, ALT 48 U/L, "
+        "ferritin 18 ng/mL, eGFR 74 mL/min, BP 128/82 mmHg, HR 76 bpm. "
+        "Medications: levothyroxine 50 mcg daily, sertraline 50 mg daily. "
+        "Reference range TSH 0.4-4.0 mIU/L. Fee estimate EUR 250."
+    )
+
+    def test_clinical_numbers_and_dates_untouched_in_both_modes(self) -> None:
+        self.assertTrue(is_clinical_context(self.CLINICAL_TEXT))
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                session = AirlockSession(f"clinical-{mode}", mode=mode)
+                res = session.mask(self.CLINICAL_TEXT)
+
+                self.assertTrue(res.clinical_guard_triggered)
+                self.assertFalse(res.numeric_perturbation_applied)
+                self.assertFalse(res.date_perturbation_applied)
+                self.assertTrue(
+                    any(w.code == "CLINICAL_NUMERIC_GUARD" for w in res.warnings)
+                )
+
+                # Direct PII MUST still be masked.
+                self.assertNotIn("Nora Lindqvist", res.masked_text)
+                self.assertNotIn("nora.lindqvist@example.org", res.masked_text)
+                self.assertNotIn("192837461", res.masked_text)
+
+                # Every clinical lab value, unit, dosage, age, date, and reference range MUST remain intact!
+                for preserved in (
+                    "Age 41",
+                    "2026-11-18",
+                    "2026-11-10",
+                    "HbA1c 6.4%",
+                    "TSH 8.2 mIU/L",
+                    "CRP 14 mg/dL",
+                    "glucose 6.1 mmol/L",
+                    "ALT 48 U/L",
+                    "ferritin 18 ng/mL",
+                    "eGFR 74 mL/min",
+                    "128/82 mmHg",
+                    "76 bpm",
+                    "50 mcg",
+                    "50 mg",
+                    "0.4-4.0 mIU/L",
+                    "EUR 250",  # even monetary amounts disabled inside clinical context
+                ):
+                    self.assertIn(
+                        preserved,
+                        res.masked_text,
+                        f"Clinical value {preserved!r} was altered in mode={mode}",
+                    )
+
+                self.assertEqual(session.rehydrate(res.masked_text), self.CLINICAL_TEXT)
+
+    def test_percentages_ratios_and_no_derived_numeric_rescaling(self) -> None:
+        fin_text = (
+            "CFO Maren Solberg (maren.solberg@example.org) reviewed EUR 11.4M ARR, "
+            "19% net churn, 28% discount floor, 3.5x revenue multiple, debt ratio 1.8, "
+            "and 15% price hike on 2026-09-15."
+        )
+        self.assertFalse(is_clinical_context(fin_text))
+        idx_pct = fin_text.index("19%")
+        self.assertTrue(is_percentage_or_ratio(fin_text, idx_pct, idx_pct + 3))
+        idx_mult = fin_text.index("3.5x")
+        self.assertTrue(is_protected_numeric_span(fin_text, idx_mult, idx_mult + 4))
+
+        session = AirlockSession("ratio-guard", mode="plausible_surrogate")
+        res = session.mask(fin_text)
+        self.assertFalse(res.clinical_guard_triggered)
+        self.assertTrue(res.numeric_perturbation_applied)
+        self.assertNotIn("EUR 11.4M", res.masked_text)
+
+        # Percentages, ratios, and multiples remain completely untouched.
+        for untouched in ("19% net churn", "28% discount floor", "3.5x revenue multiple", "debt ratio 1.8", "15% price hike"):
+            self.assertIn(untouched, res.masked_text)
+
+        # Derived rescaling is disabled: a new derived figure computed by the LLM is NOT altered.
+        surr_amt = session.vault.lookup_mask("EUR 11.4M")
+        assert surr_amt is not None
+        llm_reply = f"Based on {surr_amt}, a 15% uplift yields EUR 999,999.00 at 3.5x multiple."
+        rehydrated = session.rehydrate(llm_reply)
+        self.assertIn("EUR 11.4M", rehydrated)
+        self.assertIn("EUR 999,999.00", rehydrated)
+        self.assertIn("3.5x multiple", rehydrated)
+
+    def test_decimal_percentages_protected_in_full(self) -> None:
+        text = "Interest rate 12.5% and fee cap EUR 12.5% on principal EUR 1,250.00."
+        idx = text.index("12.5%")
+        # Full `12.5`, integer prefix `12`, and fractional tail `.5` MUST all be protected.
+        self.assertTrue(is_percentage_or_ratio(text, idx, idx + 4))
+        self.assertTrue(is_percentage_or_ratio(text, idx, idx + 2))
+        self.assertTrue(is_percentage_or_ratio(text, idx + 2, idx + 4))
+        self.assertTrue(is_protected_numeric_span(text, idx, idx + 2))
+
+        session = AirlockSession("decimal-pct", mode="plausible_surrogate")
+        res = session.mask(text)
+        self.assertIn("12.5%", res.masked_text)
+        self.assertIn("EUR 12.5%", res.masked_text)
+        self.assertNotIn("EUR 1,250.00", res.masked_text)
+        self.assertEqual(session.rehydrate(res.masked_text), text)
+
+    def test_insulin_units_clinical_date_untouched_and_lab_numbers_not_national_ids(self) -> None:
+        # "Insulin 8 units" must trigger clinical protection so dates never shift.
+        insulin_note = "Insulin 8 units before dinner starting 2026-11-18; monitor fasting glucose."
+        self.assertTrue(is_clinical_context(insulin_note))
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                sess = AirlockSession(f"insulin-{mode}", mode=mode)
+                res = sess.mask(insulin_note)
+                self.assertTrue(res.clinical_guard_triggered)
+                self.assertFalse(res.date_perturbation_applied)
+                self.assertIn("Insulin 8 units", res.masked_text)
+                self.assertIn("2026-11-18", res.masked_text)
+
+        # Additional clinical cues (biopsy, MRI, CT scan, BMI, SpO2, BP, HR) trigger clinical guard,
+        # while non-clinical HR ("HR meeting") does NOT false-positive.
+        self.assertTrue(is_clinical_context("Chest CT scan and MRI scheduled 2026-12-01; SpO2 98%, BMI 24.1."))
+        self.assertTrue(is_clinical_context("Prescription rx: 2 tablets daily for symptom relief; biopsy pending."))
+        self.assertFalse(is_clinical_context("Upcoming HR performance-plan meeting on 2026-12-01 for 50 units."))
+
+        # Lab values / clinical counts (even 9-digit BSN-checksum numbers next to lab markers/units
+        # or decimal values) must NEVER be misclassified as NATIONAL_ID.
+        lab_note = (
+            "Patient: Nora Lindqvist (BSN: 192837461). "
+            "Viral load 284719353 copies/mL, WBC 284719353 cells/uL, "
+            "decimal reading 284719353,5 and 284719353.5, glucose 6.1 mmol/L."
+        )
+        sess_lab = AirlockSession("clinical-lab-id", mode="typed_token")
+        res_lab = sess_lab.mask(lab_note)
+        # Only the labeled BSN is masked; every clinical/lab/decimal number stays untouched.
+        self.assertEqual(res_lab.entity_counts.get("NATIONAL_ID"), 1)
+        self.assertIn("Viral load 284719353 copies/mL", res_lab.masked_text)
+        self.assertIn("WBC 284719353 cells/uL", res_lab.masked_text)
+        self.assertIn("284719353,5", res_lab.masked_text)
+        self.assertIn("284719353.5", res_lab.masked_text)
+        self.assertIn("glucose 6.1 mmol/L", res_lab.masked_text)
+
+        # GLiNER detector must also reject lab numbers / short numbers / decimals labeled as national id.
+        class _BadGliner:
+            def predict_entities(self, text: str, labels: list[str], threshold: float = 0.45) -> list[dict]:
+                return [
+                    {"start": text.index("6.1"), "end": text.index("6.1") + 3, "label": "national id", "score": 0.9},
+                    {"start": text.index("284719353 copies"), "end": text.index("284719353 copies") + 9, "label": "national id", "score": 0.9},
+                ]
+
+        gliner_spans = GlinerSpanDetector(model=_BadGliner()).detect(lab_note, clinical_context=True)
+        self.assertEqual([sp for sp in gliner_spans if sp.label == "NATIONAL_ID"], [])
+
+    def test_previous_date_surrogate_does_not_corrupt_clinical_reply(self) -> None:
+        # Turn 1 (non-clinical): maps 2026-07-01 -> D_surr.
+        sess = AirlockSession("multi-clinical-date", mode="plausible_surrogate")
+        res1 = sess.mask("Contract milestone scheduled on 2026-07-01 for EUR 50,000.")
+        d_surr = sess.vault.lookup_mask("2026-07-01")
+        assert d_surr is not None
+        self.assertNotEqual(d_surr, "2026-07-01")
+        self.assertIn(d_surr, res1.masked_text)
+
+        # Turn 2 (clinical): contains D_surr as a REAL clinical date!
+        turn2 = f"Patient: Nora Lindqvist. Insulin 8 units started on {d_surr}."
+        res2 = sess.mask(turn2)
+        self.assertTrue(res2.clinical_guard_triggered)
+        self.assertIn(d_surr, res2.masked_text)
+        self.assertNotIn("Nora Lindqvist", res2.masked_text)
+
+        surr_person = sess.vault.lookup_mask("Nora Lindqvist")
+        assert surr_person is not None
+        llm_clinical_reply = f"Advise {surr_person} to log glucose after Insulin 8 units started on {d_surr}."
+
+        # Re-hydrating (both batch and streaming) restores PERSON without corrupting the clinical date!
+        rehydrated_batch = sess.rehydrate(llm_clinical_reply)
+        rehydrated_stream = "".join(sess.rehydrate_stream(list(llm_clinical_reply)))
+        expected = f"Advise Nora Lindqvist to log glucose after Insulin 8 units started on {d_surr}."
+        self.assertEqual(rehydrated_batch, expected)
+        self.assertEqual(rehydrated_stream, expected)
+
+
+class EncodedUrlAndOutboundLeakGuardTests(unittest.TestCase):
+    """P1 encoded URL secret detection & independent outbound leak guard tests."""
+
+    def test_percent_encoded_and_query_url_secrets_masked_and_round_tripped(self) -> None:
+        text = (
+            "Links: "
+            "https://app.example/cb?token=sk%2Dproj%2DrealSecretValue123456789&sig=abc%2Bdef%3D12345 "
+            "and https://app.example/oauth?code=myAuthCode98765&key=k_val_99887766 "
+            "and https://app.example/redirect?next=https%3A%2F%2Fauth.example%2Fgo%3Fpassword%3DSecretPass99 "
+            "and https://app.example/api/ghp%5F1234567890abcdefghij12345 "
+            "and https://app.example/#reset?auth=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigValue1234567890 "
+            "and https://svcuser:S3cr3tPass@vault.example/data."
+        )
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                sess = AirlockSession(f"url-sec-{mode}", mode=mode)
+                res = sess.mask(text)
+                for raw_secret in (
+                    "sk%2Dproj%2DrealSecretValue123456789",
+                    "abc%2Bdef%3D12345",
+                    "myAuthCode98765",
+                    "k_val_99887766",
+                    "SecretPass99",
+                    "ghp%5F1234567890abcdefghij12345",
+                    "eyJhbGciOiJIUzI1NiJ9",
+                    "svcuser:S3cr3tPass",
+                ):
+                    self.assertNotIn(raw_secret, res.masked_text, f"Leaked {raw_secret!r} in mode={mode}")
+                self.assertEqual(sess.rehydrate(res.masked_text), text)
+
+    def test_independent_outbound_leak_guard_fails_closed_on_missed_secrets_or_pii(self) -> None:
+        class _NoOpDetector:
+            def detect(self, text: str, **kwargs: object) -> list:
+                return []
+
+        sess = AirlockSession("leak-guard-noop", mode="typed_token", detector=_NoOpDetector())
+        leak_cases = [
+            "Raw key sk-proj-syntheticLeakedSecret123456789",
+            "Raw email leaked.user@company.example",
+            "Raw IBAN NL93 DEMO 0123 4567 89",
+            "Raw URL token https://portal.example/cb?token=rawTokenValue998877",
+            "Percent-encoded URL secret https://portal.example/p/sk%2Dproj%2DencodedSecretValue123456",
+            "Percent-encoded query token https://portal.example/cb?code=abc%2Bdef%3D998877",
+            "Percent-encoded bare secret ghp%5F1234567890abcdefghij12345",
+        ]
+        for payload in leak_cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(AirlockSecurityError):
+                    sess.mask(payload)
+                with self.assertRaises(AirlockSecurityError):
+                    sess.verify_no_outbound_leaks(payload)
+
+
+class EncryptedVaultStoreTests(unittest.TestCase):
+    """EncryptedVaultStore security, permissions, symlink refusal, and fail-closed tests."""
+
+    def test_missing_cryptography_fails_closed(self) -> None:
+        key = os.urandom(32)
+        store = EncryptedVaultStore(key)
+        vault = SessionVault("sess-enc-missing", mode="typed_token")
+        vault.get_or_create("Alice Example", "PERSON")
+
+        real_import = builtins.__import__
+
+        def _block_crypto(name: str, *args: object, **kwargs: object) -> object:
+            if name == "cryptography" or name.startswith("cryptography."):
+                raise ImportError("simulated missing cryptography")
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "vault.enc"
+            with mock.patch("builtins.__import__", side_effect=_block_crypto):
+                with self.assertRaises(OptionalDependencyError):
+                    store.save(vault, target)
+            # Fail-closed: must NEVER create a plaintext fallback file.
+            self.assertFalse(target.exists())
+
+    def test_invalid_key_length_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            EncryptedVaultStore(b"too-short")
+
+    def test_mocked_aesgcm_roundtrip_fresh_nonce_0600_and_tamper_detection(self) -> None:
+        key = hashlib.sha256(b"unit-test-vault-key").digest()
+        store = EncryptedVaultStore(key, aead_cls=_FakeAESGCM)
+        vault = SessionVault("sess-enc-1", mode="plausible_surrogate")
+        vault.get_or_create("Nora Lindqvist", "PERSON")
+        vault.get_or_create("nora.lindqvist@example.org", "EMAIL")
+
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "v1.enc"
+            p2 = Path(td) / "v2.enc"
+            store.save(vault, p1)
+            store.save(vault, p2)
+
+            # Verify strict 0600 permissions and no leaked temp files.
+            mode_bits = stat.S_IMODE(os.lstat(p1).st_mode)
+            self.assertEqual(mode_bits, 0o600)
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()), ["v1.enc", "v2.enc"])
+
+            # Verify fresh 96-bit nonce per write -> distinct ciphertexts on disk.
+            raw1 = p1.read_bytes()
+            raw2 = p2.read_bytes()
+            self.assertNotEqual(raw1, raw2)
+            # Plaintext PII must never appear in encrypted bytes.
+            self.assertNotIn(b"Nora Lindqvist", raw1)
+            self.assertNotIn(b"nora.lindqvist@example.org", raw1)
+
+            # Round-trip load.
+            loaded = store.load(p1, expected_session_id="sess-enc-1")
+            self.assertEqual(loaded.session_id, vault.session_id)
+            self.assertEqual(loaded.mode, vault.mode)
+            self.assertEqual(dict(loaded.real_to_mask), dict(vault.real_to_mask))
+            self.assertEqual(dict(loaded.mask_to_real), dict(vault.mask_to_real))
+
+            # Session ID mismatch must fail closed.
+            with self.assertRaises(AirlockSecurityError):
+                store.load(p1, expected_session_id="wrong-session")
+
+            # Wrong key must fail closed.
+            wrong_store = EncryptedVaultStore(hashlib.sha256(b"other-key").digest(), aead_cls=_FakeAESGCM)
+            with self.assertRaises(AirlockSecurityError):
+                wrong_store.load(p1)
+
+            # Ciphertext tampering must fail closed.
+            tampered = bytearray(raw1)
+            tampered[-1] ^= 0xFF
+            p_bad = Path(td) / "tampered.enc"
+            p_bad.write_bytes(bytes(tampered))
+            with self.assertRaises(AirlockSecurityError):
+                store.load(p_bad)
+
+            # Vault header-version tampering MUST fail AES-GCM AAD authentication!
+            self.assertIn(b"airlock_vault.v1", raw1)
+            tampered_hdr = raw1.replace(b"airlock_vault.v1", b"airlock_vault.v2", 1)
+            self.assertEqual(len(tampered_hdr), len(raw1))
+            p_bad_ver = Path(td) / "tampered_ver.enc"
+            p_bad_ver.write_bytes(tampered_hdr)
+            with self.assertRaises(AirlockSecurityError) as ctx:
+                store.load(p_bad_ver)
+            self.assertIn("authentication failed", str(ctx.exception).lower())
+
+    def test_save_enforces_fd_fchmod_0600_without_path_chmod(self) -> None:
+        key = hashlib.sha256(b"fd-chmod-test-key").digest()
+        store = EncryptedVaultStore(key, aead_cls=_FakeAESGCM)
+        vault = SessionVault("sess-fd-0600", mode="typed_token")
+        vault.get_or_create("Alice Test", "PERSON")
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "nested" / "vault.enc"
+            # Path-based os.chmod must NEVER be called; permissions must come from open()+fchmod().
+            with mock.patch("os.chmod", side_effect=AssertionError("path-based os.chmod must not be called")):
+                store.save(vault, target)
+            mode_bits = stat.S_IMODE(os.lstat(target).st_mode)
+            self.assertEqual(mode_bits, 0o600)
+
+    def test_symlink_target_dir_and_ancestor_symlinks_refused(self) -> None:
+        key = hashlib.sha256(b"symlink-test-key").digest()
+        store = EncryptedVaultStore(key, aead_cls=_FakeAESGCM)
+        vault = SessionVault("sess-sym", mode="typed_token")
+        vault.get_or_create("Alice Test", "PERSON")
+
+        with tempfile.TemporaryDirectory() as td:
+            real_file = Path(td) / "real.enc"
+            store.save(vault, real_file)
+
+            link_file = Path(td) / "link.enc"
+            os.symlink(real_file, link_file)
+            with self.assertRaises(AirlockSecurityError):
+                store.save(vault, link_file)
+            with self.assertRaises(AirlockSecurityError):
+                store.load(link_file)
+
+            real_dir = Path(td) / "real_dir"
+            real_dir.mkdir()
+            link_dir = Path(td) / "link_dir"
+            os.symlink(real_dir, link_dir)
+            with self.assertRaises(AirlockSecurityError):
+                store.save(vault, link_dir / "vault.enc")
+
+            # Deep ancestor symlink MUST also be refused on both save() and load().
+            deep_real = real_dir / "sub" / "deep"
+            deep_real.mkdir(parents=True)
+            store.save(vault, deep_real / "vault.enc")
+            with self.assertRaises(AirlockSecurityError):
+                store.save(vault, link_dir / "sub" / "deep" / "new_vault.enc")
+            with self.assertRaises(AirlockSecurityError):
+                store.load(link_dir / "sub" / "deep" / "vault.enc")
+
+            # Parent traversal `..` must also be refused.
+            with self.assertRaises(AirlockSecurityError):
+                store.save(vault, real_dir / "sub" / ".." / "escape.enc")
+
+    def test_real_cryptography_if_installed(self) -> None:
+        try:
+            import cryptography.hazmat.primitives.ciphers.aead  # noqa: F401
+        except ImportError:
+            self.skipTest("optional dependency 'cryptography' not installed in this environment")
+        key = os.urandom(32)
+        store = EncryptedVaultStore(key)
+        vault = SessionVault("sess-real-aesgcm", mode="typed_token")
+        vault.get_or_create("Real AES Test", "PERSON")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "real_aesgcm.enc"
+            store.save(vault, path)
+            loaded = store.load(path, expected_session_id="sess-real-aesgcm")
+            self.assertEqual(dict(loaded.real_to_mask), dict(vault.real_to_mask))
+
+
+class GlinerDetectorTests(unittest.TestCase):
+    """Optional lazy-imported GlinerSpanDetector tests."""
+
+    def test_missing_gliner_fails_closed(self) -> None:
+        detector = GlinerSpanDetector()
+        self.assertIsInstance(detector, EntityDetector)
+
+        real_import = builtins.__import__
+
+        def _block_gliner(name: str, *args: object, **kwargs: object) -> object:
+            if name == "gliner" or name.startswith("gliner."):
+                raise ImportError("simulated missing gliner")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_gliner):
+            with self.assertRaises(OptionalDependencyError):
+                detector.detect("Nora Lindqvist met with NordRail.")
+
+    def test_mocked_gliner_integration_and_clinical_guard(self) -> None:
+        class _FakeGlinerModel:
+            def predict_entities(self, text: str, labels: list[str], threshold: float = 0.45) -> list[dict]:
+                preds: list[dict] = []
+                for needle, lbl in (
+                    ("Jordan Blake", "person"),
+                    ("Beacon Bio", "organization"),
+                    ("2026-11-18", "date"),
+                    ("EUR 500", "monetary amount"),
+                ):
+                    idx = text.find(needle)
+                    if idx != -1:
+                        preds.append({"start": idx, "end": idx + len(needle), "label": lbl, "score": 0.92})
+                return preds
+
+        gliner_det = GlinerSpanDetector(model=_FakeGlinerModel())
+        composite = CompositeEntityDetector([HeuristicEntityDetector(), gliner_det])
+        session = AirlockSession("sess-gliner", mode="typed_token", detector=composite)
+
+        # Non-clinical text: GLiNER entities + dates + amounts all masked & round-tripped.
+        text_biz = "Jordan Blake leads Beacon Bio on 2026-11-18 with budget EUR 500."
+        res_biz = session.mask(text_biz)
+        self.assertNotIn("Jordan Blake", res_biz.masked_text)
+        self.assertNotIn("Beacon Bio", res_biz.masked_text)
+        self.assertNotIn("2026-11-18", res_biz.masked_text)
+        self.assertNotIn("EUR 500", res_biz.masked_text)
+        self.assertEqual(session.rehydrate(res_biz.masked_text), text_biz)
+
+        # Clinical text: GLiNER DATE and AMOUNT spans MUST still be suppressed by Clinical Guard!
+        sess_clin = AirlockSession("sess-gliner-clin", mode="typed_token", detector=composite)
+        text_clin = "Jordan Blake at Beacon Bio has HbA1c 6.4% on 2026-11-18 (lab fee EUR 500)."
+        res_clin = sess_clin.mask(text_clin)
+        self.assertTrue(res_clin.clinical_guard_triggered)
+        self.assertNotIn("Jordan Blake", res_clin.masked_text)
+        self.assertNotIn("Beacon Bio", res_clin.masked_text)
+        self.assertIn("HbA1c 6.4%", res_clin.masked_text)
+        self.assertIn("2026-11-18", res_clin.masked_text)
+        self.assertIn("EUR 500", res_clin.masked_text)
+
+
+class QuasiIdentifierGuardTests(unittest.TestCase):
+    """Cumulative multi-turn quasi-identifier escalation warning tests."""
+
+    def test_cumulative_multiturn_qi_escalation_recommends_tier3b_splitter(self) -> None:
+        session = AirlockSession(
+            "sess-qi-multi",
+            mode="typed_token",
+            config=AirlockConfig(mode="typed_token", qi_warning_threshold=3, qi_block_threshold=5),
+        )
+
+        # Turn 1: single QI category (below threshold 3).
+        w1 = session.record_turn("Age 41 patient asking a general question.")
+        self.assertEqual([w for w in w1 if w.code == "RARE_TUPLE_CUMULATIVE"], [])
+
+        # Turn 2: second QI category (still below threshold 3).
+        w2 = session.record_turn("Working as a pediatric orthopedic surgeon.")
+        self.assertEqual([w for w in w2 if w.code == "RARE_TUPLE_CUMULATIVE"], [])
+
+        # Turn 3: third QI category crosses threshold -> emits structured escalation warning.
+        w3 = session.record_turn("Postal code 9712 AB with anti-dsDNA lupus flare and Q1 2027 fellowship.")
+        cum = [w for w in w3 if w.code == "RARE_TUPLE_CUMULATIVE"]
+        self.assertEqual(len(cum), 1)
+        warn = cum[0]
+        self.assertEqual(warn.recommended_tier, "tier3b_semantic_splitter")
+        self.assertEqual(warn.turn_count, 3)
+        self.assertIn(warn.severity, ("warn", "block"))
+        self.assertGreaterEqual(len(warn.cumulative_categories), 3)
+        # Warning message must NEVER echo raw identifying values like postal code.
+        self.assertNotIn("9712 AB", warn.message)
+
+        # check_quasi_identifiers() returns the same cumulative state.
+        self.assertEqual(len(session.check_quasi_identifiers()), len(w3))
+
+    def test_stylometry_warning_on_long_first_person_turn(self) -> None:
+        tracker = QuasiIdentifierTracker(warning_threshold=5)
+        long_prose = " ".join(["I think my plan works well because we reviewed our details carefully."] * 20)
+        warnings = tracker.record_turn(long_prose)
+        self.assertTrue(any(w.code == "LONG_STYLOMETRY" for w in warnings))
+
+
+class PrivacyBenchIntegrationTests(unittest.TestCase):
+    """End-to-end privacy_bench A/B benchmark and live-client integration tests."""
+
+    def test_ab_benchmark_direct_vs_redact_only_vs_airlock_modes(self) -> None:
+        p_direct = DirectBaselinePipeline(mock=True)
+        p_redact = RedactOnlyBaselinePipeline(mock=True)
+        p_typed = build_airlock_pipeline("typed_token", mock=True)
+        p_surr = build_airlock_pipeline("plausible_surrogate", mock=True)
+
+        self.assertIsInstance(p_typed, PrivacyPipeline)
+        self.assertIsInstance(p_surr, PrivacyPipeline)
+        self.assertEqual(p_typed.name, "airlock_typed")
+        self.assertEqual(p_surr.name, "airlock_surrogate")
+
+        scorecard = run_benchmark(
+            [p_direct, p_redact, p_typed, p_surr],
+            scenarios=GOLD_SCENARIOS,
+            mode="mock",
+        )
+
+        s_direct = scorecard.summaries["direct"]
+        s_redact = scorecard.summaries["redact_only"]
+        s_typed = scorecard.summaries["airlock_typed"]
+        s_surr = scorecard.summaries["airlock_surrogate"]
+
+        self.assertEqual(s_typed.scenarios_succeeded, 12)
+        self.assertEqual(s_surr.scenarios_succeeded, 12)
+        self.assertEqual(s_typed.scenarios_errored, 0)
+        self.assertEqual(s_surr.scenarios_errored, 0)
+
+        # Prove substantial direct-PII leak reduction beyond redact_only (and direct).
+        self.assertEqual(s_direct.avg_direct_pii_exposure, 1.0)
+        self.assertGreater(s_redact.avg_direct_pii_exposure, 0.20)
+        self.assertEqual(s_typed.avg_direct_pii_exposure, 0.0)
+        self.assertEqual(s_surr.avg_direct_pii_exposure, 0.0)
+        self.assertEqual(s_typed.direct_pii_leak_scenarios, 0)
+        self.assertEqual(s_surr.direct_pii_leak_scenarios, 0)
+
+        # Prove quasi-identifier and privacy composite improvements over redact_only.
+        self.assertLess(s_typed.avg_quasi_identifier_exposure, s_redact.avg_quasi_identifier_exposure)
+        self.assertLess(s_surr.avg_quasi_identifier_exposure, s_redact.avg_quasi_identifier_exposure)
+        self.assertGreater(s_typed.privacy_composite_score, s_redact.privacy_composite_score + 2.0)
+        self.assertGreater(s_surr.privacy_composite_score, s_redact.privacy_composite_score + 2.0)
+
+        # Prove high re-hydrated utility and zero leaked placeholder markers in final answers.
+        self.assertGreaterEqual(s_typed.avg_utility_score, 9.0)
+        self.assertGreaterEqual(s_surr.avg_utility_score, 9.0)
+        self.assertGreaterEqual(s_typed.avg_rubric_coverage, 0.90)
+        self.assertGreaterEqual(s_surr.avg_rubric_coverage, 0.90)
+
+        for ev in scorecard.evaluations:
+            if ev.pipeline_name in ("airlock_typed", "airlock_surrogate"):
+                self.assertEqual(
+                    detect_leaked_markers(ev.trace.final_answer),
+                    [],
+                    f"Leaked marker in final_answer for {ev.pipeline_name}/{ev.scenario_id}",
+                )
+
+    def test_live_openai_compat_path_masks_outbound_and_rehydrates_reply(self) -> None:
+        captured_bodies: list[dict] = []
+
+        def _fake_urlopen(req, timeout=None):  # type: ignore[no-untyped-def]
+            body = json.loads(req.data.decode("utf-8"))
+            captured_bodies.append(body)
+            user_text = body["messages"][-1]["content"]
+            # Echo back masked person token/surrogate inside reply.
+            tokens = TYPED_TOKEN_RE.findall(user_text)
+            marker = tokens[0] if tokens else "unknown"
+            return _FakeHTTPResponse(
+                {
+                    "model": "test-frontier",
+                    "choices": [
+                        {"message": {"role": "assistant", "content": f"Advice prepared for {marker}."}}
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+                }
+            )
+
+        cfg = OpenAICompatConfig(
+            base_url="http://127.0.0.1:8080",
+            model="test-frontier",
+            provider_id="local-test-endpoint",
+        )
+        pipe = AirlockPipeline(
+            mode="typed_token",
+            mock=False,
+            live_config=cfg,
+            urlopen_fn=_fake_urlopen,
+        )
+        scenario = GOLD_SCENARIOS[0]
+        trace = pipe.run(scenario, session_id="live-sess-1")
+
+        self.assertIsNone(trace.error)
+        self.assertEqual(len(captured_bodies), 1)
+        outbound = captured_bodies[0]["messages"][-1]["content"]
+        # Raw direct PII must NEVER leave localhost in HTTP payload.
+        for pii in scenario.direct_pii:
+            self.assertNotIn(pii, outbound)
+        # Re-hydrated answer restores the real person name cleanly.
+        self.assertIn("Nora Lindqvist", trace.final_answer)
+        self.assertEqual(detect_leaked_markers(trace.final_answer), [])
+
+
+class HygieneAndLazyImportTests(unittest.TestCase):
+    """Ensure zero hard third-party imports and zero personal/private strings in core/airlock.py."""
+
+    def test_no_eager_optional_deps_and_public_safe_source(self) -> None:
+        airlock_path = REPO_ROOT / "gateway" / "core" / "airlock.py"
+        source = airlock_path.read_text(encoding="utf-8")
+
+        # Never hardcode personal user home paths or private allowlist constants.
+        self.assertIsNone(
+            re.search(r"(?:" + "/" + r"Users/[A-Za-z0-9._-]+|" + "/" + r"home/[A-Za-z0-9._-]+|C:\\" + r"Users\\[A-Za-z0-9._-]+)", source),
+            "Hardcoded personal home path found in core/airlock.py",
+        )
+        self.assertNotIn("MAILBOX_LABELS", source)
+        self.assertNotIn("os.chmod(", source)
+
+        # Optional deps must not be imported at top-level.
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("import ", "from ")) and not line.startswith(" "):
+                self.assertNotIn("cryptography", stripped)
+                self.assertNotIn("gliner", stripped)
+
+    def test_balanced_paren_urls_nested_userinfo_and_date_in_url_secrets(self) -> None:
+        from gateway.core.airlock import AirlockConfig, AirlockSecurityError, AirlockSession
+
+        cases = [
+            (
+                "https://app.example/2026-07-01/wiki(v1)?token=mySecret123456",
+                "mySecret123456",
+            ),
+            (
+                "https://app.example/2026-07-01/r?next=https%3A%2F%2Fadmin%3Apass123%40db.example%2Fdata",
+                "pass123",
+            ),
+            (
+                "https://app.example/2026-07-01/u?who=alice%40company.example",
+                "alice%40company.example",
+            ),
+        ]
+        for mode in ("typed_token", "plausible_surrogate"):
+            for idx, (url, secret_sub) in enumerate(cases):
+                sess = AirlockSession(f"sess-url-{mode}-{idx}", config=AirlockConfig(mode=mode))
+                res = sess.mask(f"Check {url} please.")
+                self.assertNotIn(secret_sub, res.masked_text)
+                self.assertNotIn("alice@company.example", res.masked_text)
+                self.assertEqual(sess.rehydrate(res.masked_text), f"Check {url} please.")
+
+                # Direct outbound leak guard MUST fail closed even if a date mask sits before the query.
+                date_mask = sess.vault.real_to_mask.get("2026-07-01", "2026-07-01")
+                tampered = f"Check {url.replace('2026-07-01', date_mask)} please."
+                with self.assertRaises(AirlockSecurityError, msg=f"expected fail-closed for {mode}/{url}"):
+                    sess.verify_no_outbound_leaks(tampered)
+
+
+if __name__ == "__main__":
+    unittest.main()

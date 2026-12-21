@@ -1,0 +1,851 @@
+"""Local metadata-only "What Left This Machine" audit telemetry ledger (`gateway_audit.v2`).
+
+Security & privacy invariants:
+- Python 3 standard library only; zero project-private imports or hardcoded paths.
+- Append-only JSONL ledger enforced to strict `0600` permissions via `O_NOFOLLOW`
+  + descriptor `os.fchmod(fd, 0o600)` and full ancestor symlink refusal.
+- NEVER writes raw prompts, raw responses, secrets, API keys, auth headers, or PII.
+- Applies a defense-in-depth redaction and key-stripping safety guard to
+  `leaves_machine_summary`, `error_code`, `warnings`, and `provider_calls_metadata`
+  before persisting a single byte.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import re
+import stat
+import sys
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .contracts import (
+    AUDIT_SCHEMA_VERSION,
+    ContractValidationError,
+    CoreGatewayError,
+    GatewayAuditRecord,
+    RoutingDecision,
+)
+
+
+DEFAULT_RECENT_LIMIT = 25
+MAX_RECENT_LIMIT = 500
+MAX_SUMMARY_CHARS = 320
+MAX_ERROR_CODE_CHARS = 64
+MAX_WARNING_CHARS = 240
+MAX_AUDIT_LINE_BYTES = 65_536
+
+_SAFE_ERROR_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+_WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+# Defense-in-depth redaction patterns for metadata strings (summary, warnings, error codes).
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PROVIDER_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|xapp-\d-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|ph[cx]_[A-Za-z0-9]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])",
+    re.IGNORECASE,
+)
+_LABELED_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9])(api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|bearer[_-]?token|secret[_-]?key|private[_-]?key|password|passphrase|token|secret)"
+    r"[\"']?[ \t]*[:=][ \t]*(?:([\"'])([^\"'\r\n]{4,})\2|[\"']?([^\s\"'`,;)}]{4,}))",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/?#\s@]+)@", re.IGNORECASE)
+_URL_SENSITIVE_PARAM_RE = re.compile(
+    r"([?&#;](?:token|api_?key|access_?token|secret|password|passwd|pwd|sig|signature|auth|code|key|jwt)=)"
+    r"([^&#;\s]+)",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
+_IBAN_RE = re.compile(
+    r"\b[A-Z]{2}\d{2}(?:[ \t-]?[A-Z0-9]{4}){2,7}(?:[ \t-]?[A-Z0-9]{1,4})?\b",
+    re.IGNORECASE,
+)
+_SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+_BSN_LABELED_RE = re.compile(
+    r"\b(bsn|burgerservicenummer)\b[ \t:#=-]{0,6}(\d{9}|\d{4}[ .-]\d{2}[ .-]\d{3})\b",
+    re.IGNORECASE,
+)
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_PHONE_RE = re.compile(r"(?<!\d)\+[1-9]\d{0,2}(?:[ .-]*\(?\d{1,4}\)?){2,5}(?!\d)")
+
+_FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset({
+    "messages",
+    "prompt",
+    "raw_prompt",
+    "raw_messages",
+    "content",
+    "response",
+    "raw_response",
+    "completion",
+    "text",
+    "body",
+    "authorization",
+    "api_key",
+    "apikey",
+    "access_token",
+    "bearer_token",
+    "token",
+    "secret",
+    "password",
+    "vault_secrets",
+    "private_context",
+})
+
+
+class TelemetryError(CoreGatewayError):
+    """Base error for audit ledger and telemetry failures."""
+
+
+class TelemetrySecurityError(TelemetryError):
+    """Raised when audit storage violates symlink, file-type, or payload-safety invariants."""
+
+
+def _is_luhn_number(candidate: str) -> bool:
+    digits = [int(ch) for ch in candidate if ch.isdigit()]
+    if len(digits) < 13 or len(digits) > 19:
+        return False
+    total = 0
+    parity = len(digits) % 2
+    for idx, d in enumerate(digits):
+        if idx % 2 == parity:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _redact_card_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if _is_luhn_number(raw):
+        return "[CARD_REDACTED]"
+    return raw
+
+
+def sanitize_audit_text(text: str, *, max_length: int = MAX_SUMMARY_CHARS) -> str:
+    """Redact secrets, credentials, and structured PII from an audit string.
+
+    Also flattens control characters/newlines to prevent log-injection and caps length.
+    """
+    if not isinstance(text, str):
+        return ""
+    cleaned = _PEM_BLOCK_RE.sub("[SECRET_REDACTED]", text)
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", cleaned).strip()
+    cleaned = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1 [AUTH_REDACTED]", cleaned)
+    cleaned = _LABELED_SECRET_RE.sub(r"\1=[SECRET_REDACTED]", cleaned)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[AUTH_REDACTED]@", cleaned)
+    cleaned = _URL_SENSITIVE_PARAM_RE.sub(r"\1[SECRET_REDACTED]", cleaned)
+    cleaned = _EMAIL_RE.sub("[EMAIL_REDACTED]", cleaned)
+    cleaned = _IBAN_RE.sub("[IBAN_REDACTED]", cleaned)
+    cleaned = _SSN_RE.sub("[ID_REDACTED]", cleaned)
+    cleaned = _BSN_LABELED_RE.sub(r"\1 [ID_REDACTED]", cleaned)
+    cleaned = _CARD_RE.sub(_redact_card_match, cleaned)
+    cleaned = _PHONE_RE.sub("[PHONE_REDACTED]", cleaned)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    if max_length > 0 and len(cleaned) > max_length:
+        cleaned = cleaned[: max(1, max_length - 3)].rstrip() + "..."
+    return cleaned
+
+
+def sanitize_error_code(error_code: str | None) -> str | None:
+    """Normalize and scrub an error code so it never carries raw prompts, secrets, or PII."""
+    if error_code is None:
+        return None
+    if not isinstance(error_code, str):
+        raise ContractValidationError("error_code must be a string or None.")
+    # Run full PII/secret redaction BEFORE truncating so redaction markers are never sliced in half.
+    scrubbed = sanitize_audit_text(error_code, max_length=0)
+    if not scrubbed:
+        return None
+    # If redaction fired, collapse to a generic safe token so partial remnants cannot leak.
+    if "_REDACTED]" in scrubbed:
+        return "redacted_error"
+    safe = _SAFE_ERROR_CODE_RE.sub("_", scrubbed).strip("._:-")
+    if not safe:
+        return "unknown_error"
+    return safe[:MAX_ERROR_CODE_CHARS]
+
+
+def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 4:
+        return "[TRUNCATED]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return sanitize_audit_text(value, max_length=MAX_WARNING_CHARS)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            key_norm = k.strip().lower()
+            if key_norm in _FORBIDDEN_METADATA_KEYS:
+                continue
+            out[k.strip()] = _sanitize_metadata_value(v, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_metadata_value(item, depth=depth + 1) for item in value[:64]]
+    return sanitize_audit_text(str(value), max_length=MAX_WARNING_CHARS)
+
+
+def is_macos_system_root_symlink(path: Path) -> bool:
+    """Allow only macOS root-owned OS compatibility symlinks (`/var`, `/tmp`, `/etc`)."""
+    if sys.platform != "darwin":
+        return False
+    raw = str(path)
+    if raw not in {"/var", "/tmp", "/etc"}:
+        return False
+    try:
+        st = os.lstat(raw)
+        if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+            return False
+        return os.readlink(raw) == f"private{raw}"
+    except OSError:
+        return False
+
+
+def reject_symlinks(
+    path: Path,
+    *,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "audit path",
+) -> None:
+    """Fail closed if `path` or any ancestor component up to root is a symlink."""
+    if not path.is_absolute():
+        cur = Path.cwd()
+        for anc in reversed((cur, *cur.parents)):
+            if anc.is_symlink() and not is_macos_system_root_symlink(anc):
+                raise error_cls(f"Refusing symlink ancestor in {label}: {anc}")
+        parts = path.parts
+    else:
+        cur = Path(path.anchor)
+        parts = path.parts[1:]
+
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise error_cls(f"Refusing parent-traversal '..' in {label}: {path}")
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise error_cls(f"Unable to inspect {label} component {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) and not is_macos_system_root_symlink(cur):
+            raise error_cls(f"Refusing symlink in {label}: {cur}")
+
+
+def open_parent_dir_nofollow(
+    target: Path,
+    *,
+    create_missing: bool,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "audit path",
+) -> tuple[int, str]:
+    """Open `target.parent` segment-by-segment using `O_DIRECTORY | O_NOFOLLOW`."""
+    reject_symlinks(target, error_cls=error_cls, label=label)
+    if not target.name or target.name in (".", ".."):
+        raise error_cls(f"Invalid {label}: {target}")
+
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    parent_parts = list(abs_target.parent.parts)
+    if not parent_parts:
+        raise error_cls(f"Invalid directory for {label}: {target.parent}")
+
+    anchor = parent_parts[0]
+    segs = parent_parts[1:]
+    if (
+        sys.platform == "darwin"
+        and anchor == "/"
+        and segs
+        and is_macos_system_root_symlink(Path("/") / segs[0])
+    ):
+        segs = ["private", *segs]
+
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+
+    cur_fd = os.open(anchor, dir_flags)
+    try:
+        for seg in segs:
+            if seg in ("", "."):
+                continue
+            if seg == "..":
+                raise error_cls(f"Refusing parent-traversal '..' in {label}: {target}")
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise error_cls(
+                        f"Refusing non-directory or symlink component {seg!r} in {label}: {exc}"
+                    ) from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise error_cls(
+                        f"Refusing symlink or non-directory component {seg!r} in {label}: {exc}"
+                    ) from exc
+                raise error_cls(
+                    f"Unable to traverse directory safely for {label}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+    return cur_fd, abs_target.name
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format (`Z` suffix)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def generate_trace_id(prefix: str = "tr") -> str:
+    """Generate a contract-compliant trace identifier."""
+    safe_prefix = re.sub(r"[^A-Za-z0-9]", "", prefix) or "tr"
+    return f"{safe_prefix}_{uuid.uuid4().hex[:16]}"
+
+
+def format_leaves_machine_summary(
+    routing: RoutingDecision,
+    *,
+    bytes_outbound: int = 0,
+    provider_ids: Sequence[str] = (),
+    entities_masked_counts: Mapping[str, int] | None = None,
+    status: str = "ok",
+) -> str:
+    """Build a concise, plain-English "What Left This Machine" summary with zero PII."""
+    clean_providers = [
+        sanitize_audit_text(p, max_length=48)
+        for p in provider_ids
+        if isinstance(p, str) and p.strip()
+    ]
+    masked_total = sum(int(v) for v in (entities_masked_counts or {}).values() if isinstance(v, int) and v > 0)
+    base = sanitize_audit_text(routing.leaves_machine_summary, max_length=200)
+
+    if bytes_outbound == 0:
+        detail = f"0 bytes left this machine (tier={routing.tier.value}, status={status})."
+    else:
+        prov_part = f" to {', '.join(clean_providers)}" if clean_providers else ""
+        mask_part = f"; {masked_total} entities masked locally" if masked_total else ""
+        detail = (
+            f"{bytes_outbound} bytes left this machine{prov_part} "
+            f"(tier={routing.tier.value}{mask_part}, status={status})."
+        )
+    if base:
+        return sanitize_audit_text(f"{base} {detail}", max_length=MAX_SUMMARY_CHARS)
+    return sanitize_audit_text(detail, max_length=MAX_SUMMARY_CHARS)
+
+
+def build_audit_record(
+    *,
+    request_id: str,
+    routing: RoutingDecision,
+    outcome: str = "ok",
+    trace_id: str | None = None,
+    timestamp_iso: str | None = None,
+    pipeline_name: str = "privacy_proxy_v2",
+    egress_bytes: int = 0,
+    reserved_max_cost_usd: float | None = None,
+    settled_cost_usd: float = 0.0,
+    latency_ms: float = 0.0,
+    entities_masked_counts: Mapping[str, int] | None = None,
+    provider_calls_metadata: Sequence[Mapping[str, Any]] = (),
+    warnings: Sequence[str] = (),
+    leak_guard_passed: bool = True,
+) -> GatewayAuditRecord:
+    """Construct a sanitized, schema-validated `GatewayAuditRecord` (`gateway_audit.v2`)."""
+    safe_summary = sanitize_audit_text(routing.leaves_machine_summary, max_length=MAX_SUMMARY_CHARS)
+    if not safe_summary:
+        safe_summary = "Metadata-only privacy routing decision."
+    safe_reason = sanitize_audit_text(routing.reason, max_length=MAX_SUMMARY_CHARS) or "Routed by policy."
+    safe_selected_model = (
+        sanitize_audit_text(routing.selected_model, max_length=96)
+        if routing.selected_model
+        else None
+    ) or None
+    safe_blocked_tiers = {
+        k_clean: sanitize_audit_text(str(v), max_length=160)
+        for k, v in routing.blocked_tiers.items()
+        if (k_clean := sanitize_audit_text(str(k), max_length=48))
+    }
+    safe_routing = RoutingDecision(
+        tier=routing.tier,
+        preset=routing.preset,
+        reason=safe_reason,
+        leaves_machine_summary=safe_summary,
+        fallback_policy=routing.fallback_policy,
+        estimated_max_cost_usd=routing.estimated_max_cost_usd,
+        detected_sensitivity=routing.detected_sensitivity,
+        trust_guarantee=routing.trust_guarantee,
+        selected_model=safe_selected_model,
+        blocked_tiers=safe_blocked_tiers,
+    )
+
+    clean_calls = tuple(
+        _sanitize_metadata_value(dict(entry))
+        for entry in provider_calls_metadata
+        if isinstance(entry, Mapping)
+    )
+    clean_warnings = tuple(
+        w
+        for w in (sanitize_audit_text(str(item), max_length=MAX_WARNING_CHARS) for item in warnings)
+        if w
+    )
+    clean_counts = {
+        sanitize_audit_text(str(k), max_length=32): int(v)
+        for k, v in (entities_masked_counts or {}).items()
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0 and str(k).strip()
+    }
+
+    return GatewayAuditRecord(
+        trace_id=trace_id or generate_trace_id(),
+        timestamp_iso=timestamp_iso or utc_now_iso(),
+        request_id=request_id,
+        routing=safe_routing,
+        outcome=outcome,
+        schema_version=AUDIT_SCHEMA_VERSION,
+        pipeline_name=pipeline_name,
+        egress_bytes=egress_bytes,
+        reserved_max_cost_usd=(
+            routing.estimated_max_cost_usd
+            if reserved_max_cost_usd is None
+            else reserved_max_cost_usd
+        ),
+        settled_cost_usd=settled_cost_usd,
+        latency_ms=latency_ms,
+        entities_masked_counts=clean_counts,
+        provider_calls_metadata=clean_calls,
+        warnings=clean_warnings,
+        leak_guard_passed=leak_guard_passed,
+    )
+
+
+def _extract_provider_ids(
+    audit_record: GatewayAuditRecord,
+    explicit_provider_ids: Sequence[str] = (),
+) -> list[str]:
+    seen: list[str] = []
+    for raw in explicit_provider_ids:
+        if isinstance(raw, str) and raw.strip():
+            clean = sanitize_audit_text(raw.strip(), max_length=64)
+            if clean and clean not in seen:
+                seen.append(clean)
+    for call_meta in audit_record.provider_calls_metadata:
+        pid = call_meta.get("provider_id")
+        if isinstance(pid, str) and pid.strip():
+            clean = sanitize_audit_text(pid.strip(), max_length=64)
+            if clean and clean not in seen:
+                seen.append(clean)
+    return seen
+
+
+def serialize_audit_entry(
+    audit_record: GatewayAuditRecord,
+    *,
+    provider_ids: Sequence[str] = (),
+    error_code: str | None = None,
+    leaves_machine_summary: str | None = None,
+) -> dict[str, Any]:
+    """Convert a `GatewayAuditRecord` into a strictly sanitized disk/API metadata dict."""
+    if not isinstance(audit_record, GatewayAuditRecord):
+        raise ContractValidationError("audit_record must be a GatewayAuditRecord instance.")
+
+    clean_providers = _extract_provider_ids(audit_record, provider_ids)
+    clean_error_code = sanitize_error_code(error_code)
+    raw_summary = (
+        leaves_machine_summary
+        if isinstance(leaves_machine_summary, str) and leaves_machine_summary.strip()
+        else audit_record.routing.leaves_machine_summary
+    )
+    clean_summary = sanitize_audit_text(raw_summary, max_length=MAX_SUMMARY_CHARS)
+    if not clean_summary:
+        clean_summary = format_leaves_machine_summary(
+            audit_record.routing,
+            bytes_outbound=audit_record.egress_bytes,
+            provider_ids=clean_providers,
+            entities_masked_counts=audit_record.entities_masked_counts,
+            status=audit_record.outcome,
+        )
+
+    clean_warnings = [
+        w
+        for w in (sanitize_audit_text(item, max_length=MAX_WARNING_CHARS) for item in audit_record.warnings)
+        if w
+    ]
+    clean_calls = [
+        _sanitize_metadata_value(dict(entry))
+        for entry in audit_record.provider_calls_metadata
+    ]
+
+    clean_selected_model = (
+        sanitize_audit_text(audit_record.routing.selected_model, max_length=96)
+        if audit_record.routing.selected_model
+        else None
+    ) or None
+    routing_dict = audit_record.routing.to_dict()
+    routing_dict["leaves_machine_summary"] = clean_summary
+    routing_dict["reason"] = sanitize_audit_text(
+        str(routing_dict.get("reason") or ""), max_length=MAX_SUMMARY_CHARS
+    )
+    routing_dict["selected_model"] = clean_selected_model
+    raw_blocked = routing_dict.get("blocked_tiers")
+    if isinstance(raw_blocked, Mapping):
+        routing_dict["blocked_tiers"] = {
+            k_clean: sanitize_audit_text(str(v), max_length=160)
+            for k, v in raw_blocked.items()
+            if (k_clean := sanitize_audit_text(str(k), max_length=48))
+        }
+    else:
+        routing_dict["blocked_tiers"] = {}
+    if "reservation_id" in routing_dict and routing_dict["reservation_id"] is not None:
+        routing_dict["reservation_id"] = sanitize_audit_text(
+            str(routing_dict["reservation_id"]), max_length=64
+        )
+
+    return {
+        "schema_version": AUDIT_SCHEMA_VERSION,
+        "trace_id": audit_record.trace_id,
+        "timestamp": audit_record.timestamp_iso,
+        "request_id": sanitize_audit_text(audit_record.request_id, max_length=96),
+        "pipeline_name": sanitize_audit_text(audit_record.pipeline_name, max_length=64),
+        "preset": audit_record.routing.preset.value,
+        "selected_tier": audit_record.routing.tier.value,
+        "sensitivity": audit_record.routing.detected_sensitivity.value,
+        "trust_guarantee": (
+            audit_record.routing.trust_guarantee.value
+            if audit_record.routing.trust_guarantee is not None
+            else None
+        ),
+        "selected_model": clean_selected_model,
+        "provider_ids": clean_providers,
+        "entities_masked_counts": dict(audit_record.entities_masked_counts),
+        "bytes_outbound": audit_record.egress_bytes,
+        "estimated_cost_usd": round(audit_record.reserved_max_cost_usd, 6),
+        "actual_cost_usd": round(audit_record.settled_cost_usd, 6),
+        "latency_ms": round(audit_record.latency_ms, 3),
+        "fallback_policy": audit_record.routing.fallback_policy,
+        "leaves_machine_summary": clean_summary,
+        "status": audit_record.outcome,
+        "error_code": clean_error_code,
+        "leak_guard_passed": audit_record.leak_guard_passed,
+        "warnings": clean_warnings,
+        "provider_calls_metadata": clean_calls,
+        "routing": routing_dict,
+    }
+
+
+class AuditLedger:
+    """Append-only `0600` JSONL ledger for metadata-only `gateway_audit.v2` telemetry."""
+
+    def __init__(self, path: Path | str) -> None:
+        if not isinstance(path, (Path, str)) or not str(path).strip():
+            raise ContractValidationError("AuditLedger path must be a non-empty Path or string.")
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        reject_symlinks(self._path, error_cls=TelemetrySecurityError, label="audit path")
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def record(
+        self,
+        audit_record: GatewayAuditRecord,
+        *,
+        provider_ids: Sequence[str] = (),
+        error_code: str | None = None,
+        leaves_machine_summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate, sanitize, and append one `GatewayAuditRecord` to the `0600` JSONL ledger."""
+        entry = serialize_audit_entry(
+            audit_record,
+            provider_ids=provider_ids,
+            error_code=error_code,
+            leaves_machine_summary=leaves_machine_summary,
+        )
+        line_bytes = (
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+        if len(line_bytes) > MAX_AUDIT_LINE_BYTES:
+            raise TelemetrySecurityError(
+                f"Serialized audit record exceeds maximum line size ({MAX_AUDIT_LINE_BYTES} bytes)."
+            )
+
+        with self._lock:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                self._path,
+                create_missing=True,
+                error_cls=TelemetrySecurityError,
+                label="audit path",
+            )
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                try:
+                    fd = os.open(leaf_name, flags, 0o600, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise TelemetrySecurityError(
+                        f"Refusing to open audit ledger {self._path}: {exc}"
+                    ) from exc
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise TelemetrySecurityError(
+                            f"Audit ledger path is not a regular file: {self._path}"
+                        )
+                    # Enforce strict 0600 permissions directly on the open file descriptor.
+                    os.fchmod(fd, 0o600)
+                    view = memoryview(line_bytes)
+                    written = 0
+                    while written < len(line_bytes):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            raise TelemetryError("Short write while appending to audit ledger.")
+                        written += n
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(parent_fd)
+        return entry
+
+    def append(
+        self,
+        audit_record: GatewayAuditRecord,
+        *,
+        provider_ids: Sequence[str] = (),
+        error_code: str | None = None,
+        leaves_machine_summary: str | None = None,
+    ) -> dict[str, Any]:
+        """Alias for `record()`."""
+        return self.record(
+            audit_record,
+            provider_ids=provider_ids,
+            error_code=error_code,
+            leaves_machine_summary=leaves_machine_summary,
+        )
+
+    def _read_all_entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            try:
+                parent_fd, leaf_name = open_parent_dir_nofollow(
+                    self._path,
+                    create_missing=False,
+                    error_cls=TelemetrySecurityError,
+                    label="audit path",
+                )
+            except FileNotFoundError:
+                return []
+            try:
+                flags = os.O_RDONLY
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                try:
+                    fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    return []
+                except OSError as exc:
+                    raise TelemetrySecurityError(
+                        f"Refusing to read audit ledger {self._path}: {exc}"
+                    ) from exc
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise TelemetrySecurityError(
+                            f"Audit ledger path is not a regular file: {self._path}"
+                        )
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = os.read(fd, 65_536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(parent_fd)
+
+        entries: list[dict[str, Any]] = []
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            if parsed.get("schema_version") != AUDIT_SCHEMA_VERSION:
+                continue
+            # Belt-and-suspenders strip on read so no forbidden payload key can ever surface.
+            sanitized = _sanitize_metadata_value(parsed)
+            if isinstance(sanitized, dict):
+                entries.append(sanitized)
+        return entries
+
+    @staticmethod
+    def _compute_summary_stats(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        by_tier: dict[str, int] = {}
+        by_preset: dict[str, int] = {}
+        by_sensitivity: dict[str, int] = {}
+        by_status: dict[str, int] = {}
+        by_provider: dict[str, int] = {}
+        entities_masked_by_type: dict[str, int] = {}
+
+        total_bytes_outbound = 0
+        zero_egress_requests = 0
+        total_entities_masked = 0
+        total_estimated_cost = 0.0
+        total_actual_cost = 0.0
+        blocked_requests = 0
+        error_requests = 0
+
+        for item in entries:
+            tier = str(item.get("selected_tier") or "unknown")
+            preset = str(item.get("preset") or "unknown")
+            sens = str(item.get("sensitivity") or "unknown")
+            status = str(item.get("status") or item.get("outcome") or "unknown")
+
+            by_tier[tier] = by_tier.get(tier, 0) + 1
+            by_preset[preset] = by_preset.get(preset, 0) + 1
+            by_sensitivity[sens] = by_sensitivity.get(sens, 0) + 1
+            by_status[status] = by_status.get(status, 0) + 1
+
+            if status.startswith("blocked_"):
+                blocked_requests += 1
+            elif status in ("error", "unavailable"):
+                error_requests += 1
+
+            bytes_out = item.get("bytes_outbound", item.get("egress_bytes", 0))
+            if isinstance(bytes_out, int) and not isinstance(bytes_out, bool) and bytes_out >= 0:
+                total_bytes_outbound += bytes_out
+                if bytes_out == 0:
+                    zero_egress_requests += 1
+
+            est = item.get("estimated_cost_usd", 0.0)
+            if isinstance(est, (int, float)) and not isinstance(est, bool):
+                total_estimated_cost += float(est)
+            act = item.get("actual_cost_usd", 0.0)
+            if isinstance(act, (int, float)) and not isinstance(act, bool):
+                total_actual_cost += float(act)
+
+            providers = item.get("provider_ids")
+            if isinstance(providers, list):
+                for pid in providers:
+                    if isinstance(pid, str) and pid:
+                        by_provider[pid] = by_provider.get(pid, 0) + 1
+
+            counts = item.get("entities_masked_counts")
+            if isinstance(counts, dict):
+                for etype, count in counts.items():
+                    if isinstance(etype, str) and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                        entities_masked_by_type[etype] = entities_masked_by_type.get(etype, 0) + count
+                        total_entities_masked += count
+
+        return {
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "total_requests": len(entries),
+            "zero_egress_requests": zero_egress_requests,
+            "blocked_requests": blocked_requests,
+            "error_requests": error_requests,
+            "total_bytes_outbound": total_bytes_outbound,
+            "total_entities_masked": total_entities_masked,
+            "entities_masked_by_type": entities_masked_by_type,
+            "total_estimated_cost_usd": round(total_estimated_cost, 6),
+            "total_actual_cost_usd": round(total_actual_cost, 6),
+            "by_tier": by_tier,
+            "by_preset": by_preset,
+            "by_sensitivity": by_sensitivity,
+            "by_status": by_status,
+            "by_provider": by_provider,
+        }
+
+    def recent_and_stats(
+        self, limit: int = DEFAULT_RECENT_LIMIT
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return `(recent_entries, summary_stats)` in a single ledger read pass."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ContractValidationError("limit must be a positive integer.")
+        capped = min(limit, MAX_RECENT_LIMIT)
+        entries = self._read_all_entries()
+        recent_items = list(reversed(entries[-capped:])) if entries else []
+        return recent_items, self._compute_summary_stats(entries)
+
+    def recent(self, limit: int = DEFAULT_RECENT_LIMIT) -> list[dict[str, Any]]:
+        """Return up to `limit` most recent sanitized audit records (newest first)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ContractValidationError("limit must be a positive integer.")
+        capped = min(limit, MAX_RECENT_LIMIT)
+        entries = self._read_all_entries()
+        if not entries:
+            return []
+        return list(reversed(entries[-capped:]))
+
+    def summary_stats(self) -> dict[str, Any]:
+        """Return aggregate metadata statistics across all recorded ledger entries."""
+        return self._compute_summary_stats(self._read_all_entries())
+
+
+__all__ = [
+    "AuditLedger",
+    "DEFAULT_RECENT_LIMIT",
+    "MAX_RECENT_LIMIT",
+    "TelemetryError",
+    "TelemetrySecurityError",
+    "build_audit_record",
+    "format_leaves_machine_summary",
+    "generate_trace_id",
+    "is_macos_system_root_symlink",
+    "open_parent_dir_nofollow",
+    "reject_symlinks",
+    "sanitize_audit_text",
+    "sanitize_error_code",
+    "serialize_audit_entry",
+    "utc_now_iso",
+]

@@ -1,0 +1,3403 @@
+"""Local OpenAI & Anthropic Compatible Streaming Privacy Proxy (Python 3 stdlib only).
+
+Security & privacy invariants:
+- Bind policy (fail closed):
+  - Defaults strictly to loopback (`127.0.0.1:8787`), no auth required by default
+    (optional high-entropy bearer token supported).
+  - Opt-in Tailscale CGNAT (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) requires
+    `allow_tailscale_bind=True` AND a high-entropy bearer token loaded from a
+    strict `0600` non-symlink file or explicit secret env var, enforcing
+    constant-time `hmac.compare_digest` Authorization checks on every non-`/health`
+    endpoint.
+  - Hard-refuses binding to `0.0.0.0`, `::`, RFC1918 LAN IPs, or public IPs.
+- DNS rebinding protection: strict `Host` header validation (`403` on mismatch).
+- Hard request body cap (`max_body_bytes`, default 2 MiB -> `413`), strict JSON
+  parsing (rejects duplicate keys, `NaN`, `Infinity`), and security response headers
+  (`X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
+  `Referrer-Policy: no-referrer`).
+- Routes requests through `PrivacyRouter`, masks outbound messages via per-session
+  `AirlockSession` on Tier 3A, dispatches via pluggable `UpstreamDispatcher` (default
+  safe HTTP transport using `build_safe_opener()`), re-hydrates non-streaming and
+  SSE streaming responses via `StreamRehydrator` (per-block for Anthropic), and
+  persists metadata-only `GatewayAuditRecord` entries to `AuditLedger`.
+"""
+
+from __future__ import annotations
+
+import hmac
+import http.server
+import ipaddress
+import json
+import math
+import os
+import re
+import socket
+import stat
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, runtime_checkable
+
+from .airlock import (
+    AirlockConfig,
+    AirlockError,
+    AirlockMode,
+    AirlockSecurityError,
+    AirlockSession,
+    EntitySpan,
+    StreamRehydrator,
+    is_clinical_context,
+)
+from .contracts import (
+    AUDIT_SCHEMA_VERSION,
+    BudgetExceededError,
+    ContractValidationError,
+    CoreGatewayError,
+    EgressBlockedError,
+    EgressPolicyError,
+    LocalUnavailableError,
+    Preset,
+    RequestEnvelope,
+    RoutingDecision,
+    SensitivityLevel,
+    SpendError,
+    Tier,
+    Tier2BConsentError,
+    UnknownPricingError,
+    VALID_PRESETS,
+    normalize_preset,
+    normalize_sensitivity,
+)
+from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
+from .router import PrivacyRouter, TierAvailability
+from .splitter import (
+    InsufficientProviderIsolationError,
+    IsolationValidationError,
+    SemanticSplitter,
+    SplitterError,
+)
+from .telemetry import (
+    AuditLedger,
+    DEFAULT_RECENT_LIMIT,
+    MAX_RECENT_LIMIT,
+    build_audit_record,
+    format_leaves_machine_summary,
+    generate_trace_id,
+    open_parent_dir_nofollow,
+    sanitize_audit_text,
+    sanitize_error_code,
+)
+from .tier2_tee import (
+    AttestationPreflightError,
+    AttestedTransportError,
+    SingleShotViolationError,
+    SpendCapExceededError,
+    TeeClientError,
+    TeeTransportError,
+    Tier2TeeClient,
+    ToolUseNotAllowedError,
+    UnknownModelPricingError,
+)
+
+
+DEFAULT_PROXY_HOST = "127.0.0.1"
+DEFAULT_PROXY_PORT = 8787
+DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+DEFAULT_MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
+DEFAULT_MAX_SSE_STREAM_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_REQUEST_TIMEOUT_S = 30.0
+DEFAULT_SESSION_TTL_S = 1800.0  # 30 minutes
+MIN_BEARER_TOKEN_LEN = 24
+MIN_BEARER_DISTINCT_CHARS = 10
+MIN_SESSION_ID_DISTINCT_CHARS = 6
+MAX_TOKEN_FILE_BYTES = 4096
+MAX_SESSIONS_IN_MEMORY = 256
+MAX_UINT_DIGITS = 16
+
+_TAILSCALE_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_ULA_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_TS_NET_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net$"
+)
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_MODEL_COLON_PREFIX_RE = re.compile(r"^privacy:([A-Za-z0-9-]+)(?:/(.+))?$")
+_MODEL_SLASH_PREFIX_RE = re.compile(r"^privacy/([A-Za-z0-9-]+)(?:/(.+))?$")
+_IDENTIFIER_HINT_RE = re.compile(
+    r"(?:\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b"
+    r"|(?<!\d)\+[1-9]\d{0,2}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}(?!\d))"
+)
+
+SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Cache-Control", "no-store"),
+    ("Referrer-Policy", "no-referrer"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class ProxyError(CoreGatewayError):
+    """Base error for Local Privacy Proxy failures."""
+
+
+class ProxyBindError(ProxyError):
+    """Raised when bind host or port violates the fail-closed bind policy."""
+
+
+class ProxyAuthError(ProxyError):
+    """Raised when bearer token configuration or file security fails closed."""
+
+
+class UpstreamUnavailableError(ProxyError):
+    """Raised when no upstream backend is available for the routed tier."""
+
+
+class UpstreamDispatchError(ProxyError):
+    """Raised when upstream inference dispatch fails."""
+
+
+class _HttpRequestError(Exception):
+    """Internal typed HTTP error mapped directly to a JSON response."""
+
+    def __init__(
+        self,
+        status: int,
+        error_type: str,
+        code: str,
+        message: str,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        close_connection: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_type = error_type
+        self.code = code
+        self.message = message
+        self.extra_headers = dict(extra_headers or {})
+        self.close_connection = close_connection
+
+
+# ---------------------------------------------------------------------------
+# Strict Bind, Token, Host-Header, and JSON Validation Helpers
+# ---------------------------------------------------------------------------
+
+
+def _parse_bounded_ascii_uint(raw: str, *, max_digits: int = MAX_UINT_DIGITS) -> int | None:
+    """Parse an ASCII unsigned integer after bounding digit count to prevent int() DoS."""
+    if not isinstance(raw, str) or not raw or len(raw) > max_digits:
+        return None
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    return int(raw)
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return 0
+    return val
+
+
+def validate_bearer_token_strength(token: str) -> str:
+    """Validate that a bearer token is high-entropy and free of whitespace/control chars."""
+    if not isinstance(token, str):
+        raise ProxyAuthError("Bearer token must be a string.")
+    cleaned = token.strip()
+    if len(cleaned) < MIN_BEARER_TOKEN_LEN:
+        raise ProxyAuthError(
+            f"Bearer token is too short (minimum {MIN_BEARER_TOKEN_LEN} characters required)."
+        )
+    if any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
+        raise ProxyAuthError("Bearer token must contain only printable ASCII non-whitespace characters.")
+    if len(set(cleaned)) < MIN_BEARER_DISTINCT_CHARS:
+        raise ProxyAuthError(
+            f"Bearer token has insufficient entropy (minimum {MIN_BEARER_DISTINCT_CHARS} distinct characters required)."
+        )
+    return cleaned
+
+
+def load_bearer_token(
+    *,
+    token_file: Path | str | None = None,
+    token_env_var: str | None = None,
+    bearer_token: str | None = None,
+) -> str | None:
+    """Load and validate a bearer token from a strict `0600` non-symlink file, env var, or string."""
+    if token_file is not None:
+        target = Path(token_file)
+        try:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                target,
+                create_missing=False,
+                error_cls=ProxyAuthError,
+                label="token file path",
+            )
+        except FileNotFoundError as exc:
+            raise ProxyAuthError(f"Bearer token file directory does not exist: {target}") from exc
+        try:
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            try:
+                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+            except FileNotFoundError as exc:
+                raise ProxyAuthError(f"Bearer token file does not exist: {target}") from exc
+            except OSError as exc:
+                raise ProxyAuthError(f"Refusing to open bearer token file {target}: {exc}") from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ProxyAuthError(f"Bearer token path is not a regular file: {target}")
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o077) != 0:
+                    raise ProxyAuthError(
+                        f"Refusing insecure bearer token file permissions ({oct(mode)}); "
+                        f"must be 0600 with zero group/world access."
+                    )
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    raise ProxyAuthError("Refusing bearer token file not owned by current user.")
+                raw = os.read(fd, MAX_TOKEN_FILE_BYTES + 1)
+                if len(raw) > MAX_TOKEN_FILE_BYTES:
+                    raise ProxyAuthError("Bearer token file exceeds maximum allowed size.")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProxyAuthError("Bearer token file must be valid UTF-8.") from exc
+        return validate_bearer_token_strength(decoded)
+
+    if token_env_var is not None:
+        if not isinstance(token_env_var, str) or not token_env_var.strip():
+            raise ProxyAuthError("token_env_var must be a non-empty environment variable name.")
+        env_val = os.environ.get(token_env_var.strip())
+        if env_val is None or not env_val.strip():
+            raise ProxyAuthError(f"Bearer token environment variable {token_env_var!r} is unset or empty.")
+        return validate_bearer_token_strength(env_val)
+
+    if bearer_token is not None:
+        return validate_bearer_token_strength(bearer_token)
+
+    return None
+
+
+def validate_bind_host(host: str, *, allow_tailscale_bind: bool = False) -> tuple[str, Literal["loopback", "tailscale"]]:
+    """Validate proxy bind address against the fail-closed loopback / opt-in Tailscale policy.
+
+    - Loopback (`localhost`, `127.0.0.0/8`, `::1`): always permitted.
+    - Tailscale CGNAT (`100.64.0.0/10`) / ULA (`fd7a:115c:a1e0::/48`): permitted ONLY
+      when `allow_tailscale_bind=True`.
+    - `0.0.0.0`, `::`, RFC1918 LAN IPs, link-local, multicast, public IPs, and
+      arbitrary hostnames: unconditionally refused.
+    """
+    if not isinstance(host, str) or not host.strip():
+        raise ProxyBindError("Bind host must be a non-empty string.")
+    if not isinstance(allow_tailscale_bind, bool):
+        raise ProxyBindError("allow_tailscale_bind must be a bool.")
+
+    raw = host.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise ProxyBindError("Bind host must not contain whitespace or control characters.")
+
+    if raw.lower() == "localhost":
+        return "127.0.0.1", "loopback"
+
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise ProxyBindError(
+            f"Refusing non-IP bind host {host!r}; only loopback or opt-in Tailscale CGNAT IPs are allowed."
+        ) from exc
+
+    check_ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+
+    if check_ip.is_unspecified:
+        raise ProxyBindError(f"Refusing wildcard bind host {host!r} (0.0.0.0 / :: is forbidden).")
+    if check_ip.is_loopback:
+        return str(ip), "loopback"
+
+    is_tailscale = (
+        (isinstance(check_ip, ipaddress.IPv4Address) and check_ip in _TAILSCALE_CGNAT_V4)
+        or (isinstance(check_ip, ipaddress.IPv6Address) and check_ip in _TAILSCALE_ULA_V6)
+    )
+    if is_tailscale:
+        if not allow_tailscale_bind:
+            raise ProxyBindError(
+                f"Refusing Tailscale CGNAT bind host {host!r} without explicit allow_tailscale_bind=True."
+            )
+        return str(ip), "tailscale"
+
+    raise ProxyBindError(
+        f"Refusing non-loopback/non-Tailscale bind host {host!r} "
+        f"(LAN/RFC1918 and public interfaces are forbidden)."
+    )
+
+
+def _parse_host_header(raw_value: str) -> tuple[str, int | None] | None:
+    if not isinstance(raw_value, str):
+        return None
+    val = raw_value.strip()
+    if not val or any(ch.isspace() or ord(ch) < 33 or ch in "@/\\?#" for ch in val):
+        return None
+
+    host_part: str
+    port_part: str | None = None
+
+    if val.startswith("["):
+        end_bracket = val.find("]")
+        if end_bracket <= 1:
+            return None
+        host_part = val[1:end_bracket]
+        rest = val[end_bracket + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port_part = rest[1:]
+        try:
+            ip = ipaddress.ip_address(host_part)
+        except ValueError:
+            return None
+        if not isinstance(ip, ipaddress.IPv6Address):
+            return None
+        norm_host = str(ip)
+    else:
+        if val.count(":") > 1:
+            return None
+        if ":" in val:
+            host_part, port_part = val.rsplit(":", 1)
+        else:
+            host_part = val
+        if not host_part:
+            return None
+        try:
+            ip = ipaddress.ip_address(host_part)
+            norm_host = str(ip)
+        except ValueError:
+            norm_host = host_part.lower()
+
+    port: int | None = None
+    if port_part is not None:
+        port = _parse_bounded_ascii_uint(port_part, max_digits=5)
+        if port is None or port < 1 or port > 65535:
+            return None
+
+    return norm_host, port
+
+
+def validate_host_header(
+    host_headers: Sequence[str],
+    *,
+    bind_host: str,
+    bind_port: int,
+    allow_tailscale_bind: bool,
+    extra_allowed_hosts: Sequence[str] = (),
+) -> bool:
+    """Strict DNS-rebinding guard validating the HTTP `Host` header."""
+    if len(host_headers) != 1:
+        return False
+    parsed = _parse_host_header(host_headers[0])
+    if parsed is None:
+        return False
+    host, port = parsed
+    if port is not None and bind_port > 0 and port != bind_port:
+        return False
+
+    allowed: set[str] = {"localhost", "127.0.0.1", "::1", bind_host.lower()}
+    for extra in extra_allowed_hosts:
+        if isinstance(extra, str) and extra.strip():
+            cleaned = extra.strip().lower()
+            if cleaned.startswith("[") and cleaned.endswith("]"):
+                cleaned = cleaned[1:-1]
+            allowed.add(cleaned)
+
+    if host in allowed:
+        return True
+    if allow_tailscale_bind and _TS_NET_HOST_RE.fullmatch(host):
+        return True
+    return False
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {constant!r} is not permitted.")
+
+
+def parse_strict_json(raw: bytes) -> dict[str, Any]:
+    """Strictly decode a UTF-8 JSON object, rejecting duplicate keys and NaN/Infinity."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Request body must be valid UTF-8.") from exc
+    if not text.strip():
+        raise ValueError("Request body must be a non-empty JSON object.")
+    parsed = json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+    )
+    if not isinstance(parsed, dict):
+        raise ValueError("Request body must be a JSON object.")
+    return parsed
+
+
+def resolve_preset_and_model(
+    raw_model: str,
+    header_preset: str | None,
+    *,
+    default_preset: Preset = Preset.AUTO,
+) -> tuple[Preset, str | None]:
+    """Resolve effective `Preset` and target upstream model from header and/or model prefix.
+
+    Supports both `X-Privacy-Preset` header and model-name prefixes:
+    - `privacy:<preset>/<model>` or `privacy:<preset>`
+    - `privacy/<preset>/<model>` or `privacy/<preset>`
+    Raises `ContractValidationError` on invalid preset or conflicting header vs prefix.
+    """
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        raise ContractValidationError("Field 'model' must be a non-empty string.")
+    cleaned_model = raw_model.strip()
+
+    prefix_preset: Preset | None = None
+    target_model: str | None = cleaned_model
+
+    for pattern in (_MODEL_COLON_PREFIX_RE, _MODEL_SLASH_PREFIX_RE):
+        m = pattern.fullmatch(cleaned_model)
+        if m:
+            prefix_preset = normalize_preset(m.group(1))
+            remainder = (m.group(2) or "").strip()
+            target_model = remainder if remainder else None
+            break
+
+    parsed_header: Preset | None = None
+    if header_preset is not None and header_preset.strip():
+        parsed_header = normalize_preset(header_preset)
+
+    if prefix_preset is not None and parsed_header is not None and prefix_preset != parsed_header:
+        raise ContractValidationError(
+            f"Conflicting privacy presets: header={parsed_header.value!r} vs model prefix={prefix_preset.value!r}."
+        )
+
+    effective_preset = parsed_header or prefix_preset or default_preset
+    return effective_preset, target_model
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Upstream Dispatcher Contract & Default Safe HTTP Dispatcher
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class UpstreamRequest:
+    """Sanitized/masked request passed from the privacy proxy to an upstream dispatcher."""
+
+    protocol: Literal["openai", "anthropic"]
+    request_id: str
+    model: str
+    messages: tuple[dict[str, str], ...]
+    system: str | None
+    stream: bool
+    max_tokens: int | None
+    decision: RoutingDecision
+    extra_params: dict[str, Any] = field(default_factory=dict)
+    session_id: str | None = None
+
+
+@dataclass
+class UpstreamResult:
+    """Result returned by an upstream dispatcher (non-streaming text or streaming deltas)."""
+
+    provider_id: str
+    model: str
+    content: str = ""
+    chunks: Iterable[str | tuple[int, str] | Mapping[str, Any]] | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    finish_reason: str | None = None
+    actual_cost_usd: float | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    bytes_outbound: int | None = None
+    cost_already_committed: bool = False
+    exact_cost_settled: bool = False
+
+
+@runtime_checkable
+class UpstreamDispatcher(Protocol):
+    """Pluggable backend dispatcher invoked by `PrivacyProxyServer` after routing & masking."""
+
+    def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+        """Dispatch one routed (and Airlock-masked when applicable) request upstream."""
+        ...
+
+
+@dataclass(frozen=True)
+class UpstreamEndpoint:
+    """Configuration for one remote or local HTTP upstream endpoint."""
+
+    url: str
+    provider_id: str
+    protocol: Literal["openai", "anthropic"] = "openai"
+    api_key: str | None = None
+    allowed_hosts: tuple[str, ...] = ()
+    default_model: str | None = None
+    timeout_s: float = 120.0
+    extra_headers: Mapping[str, str] = field(default_factory=dict)
+    max_sse_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES
+    max_sse_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.timeout_s, bool)
+            or not isinstance(self.timeout_s, (int, float))
+            or not math.isfinite(float(self.timeout_s))
+            or float(self.timeout_s) <= 0.0
+        ):
+            raise ContractValidationError(
+                f"UpstreamEndpoint.timeout_s must be a finite positive number, got {self.timeout_s!r}."
+            )
+        if (
+            isinstance(self.max_sse_line_bytes, bool)
+            or not isinstance(self.max_sse_line_bytes, int)
+            or self.max_sse_line_bytes < 256
+        ):
+            raise ContractValidationError("max_sse_line_bytes must be an integer >= 256.")
+        if (
+            isinstance(self.max_sse_stream_bytes, bool)
+            or not isinstance(self.max_sse_stream_bytes, int)
+            or self.max_sse_stream_bytes < self.max_sse_line_bytes
+        ):
+            raise ContractValidationError(
+                "max_sse_stream_bytes must be an integer >= max_sse_line_bytes."
+            )
+
+
+def _iter_bounded_sse_lines(
+    resp: Any,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
+    max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
+) -> Iterator[str]:
+    """Read SSE lines with strict per-line and total-stream byte caps."""
+    total_bytes = 0
+    while True:
+        raw_line = resp.readline(max_line_bytes + 1)
+        if not raw_line:
+            break
+        line_len = len(raw_line)
+        if line_len > max_line_bytes:
+            raise UpstreamDispatchError(
+                f"Upstream SSE line exceeded maximum allowed size ({max_line_bytes} bytes)."
+            )
+        total_bytes += line_len
+        if total_bytes > max_stream_bytes:
+            raise UpstreamDispatchError(
+                f"Upstream SSE stream exceeded maximum allowed size ({max_stream_bytes} bytes)."
+            )
+        yield raw_line.decode("utf-8", errors="replace")
+
+
+def _resolve_settled_cost(
+    *,
+    decision: RoutingDecision,
+    reservation: Reservation | None,
+    upstream_res: UpstreamResult | None,
+    pricing_map: Mapping[str, ModelPricing] | None,
+    failed_after_dispatch: bool = False,
+) -> float:
+    """Compute settled USD cost for SpendGuard and AuditLedger (never $0.0 on unknown paid calls)."""
+    worst = (
+        reservation.reserved_usd
+        if reservation is not None
+        else float(decision.estimated_max_cost_usd)
+    )
+    if failed_after_dispatch:
+        if reservation is not None:
+            return min(
+                reservation.reserved_usd,
+                reservation.per_attempt_worst_case_usd * max(1, reservation.dispatched_attempts),
+            )
+        return worst
+    if upstream_res is not None and upstream_res.actual_cost_usd is not None:
+        return float(upstream_res.actual_cost_usd)
+    if (
+        decision.tier == Tier.TIER_3B_SPLIT
+        and upstream_res is not None
+        and upstream_res.actual_cost_usd is None
+    ):
+        return worst
+    if (
+        upstream_res is not None
+        and (upstream_res.input_tokens > 0 or upstream_res.output_tokens > 0)
+        and pricing_map
+    ):
+        pricing = pricing_map.get(decision.selected_model or "") or pricing_map.get(
+            upstream_res.model or ""
+        )
+        if pricing is not None:
+            return pricing.estimate_cost_usd(
+                upstream_res.input_tokens, upstream_res.output_tokens
+            )
+    if reservation is not None:
+        return worst
+    return 0.0
+
+
+def _commit_reservation_safe(
+    reservation: Reservation | None,
+    actual_cost: float,
+    *,
+    include_failed_attempts: bool = True,
+) -> tuple[float, BudgetExceededError | None]:
+    """Commit `actual_cost` on `reservation`, never leaking `reserved_usd` on overflow."""
+    if reservation is None or reservation.status != "reserved":
+        return float(actual_cost), None
+    try:
+        settled = reservation.commit(
+            actual_cost, include_failed_attempts=include_failed_attempts
+        )
+        return settled, None
+    except BudgetExceededError as exc:
+        # Actual spend exceeded reserved headroom + remaining cap.
+        # Settle the full reserved amount so `reserved_usd` never leaks,
+        # and surface the BudgetExceededError for fail-closed handling & audit.
+        try:
+            settled = reservation.commit(
+                reservation.reserved_usd, include_failed_attempts=False
+            )
+        except SpendError:
+            settled = reservation.reserved_usd
+        return settled, exc
+
+
+def _compute_split_outbound_bytes(
+    audit_calls: Sequence[Any],
+    sub_results: Sequence[Any] = (),
+) -> int:
+    """Compute actual UTF-8 outbound bytes sent externally for Tier 3B cloud sub-queries."""
+    cloud_calls = [c for c in audit_calls if getattr(c, "model_tier", "local") != "local"]
+    if cloud_calls:
+        total = 0
+        for call in cloud_calls:
+            msgs = getattr(call, "messages", None) or ()
+            if msgs:
+                total += len(
+                    json.dumps(
+                        {"messages": list(msgs)},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+        return total
+    total = 0
+    for sr in sub_results:
+        call = getattr(sr, "provider_call", None)
+        msgs = getattr(call, "messages", None) if call is not None else None
+        if msgs:
+            total += len(
+                json.dumps(
+                    {"messages": list(msgs)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+        else:
+            q = getattr(getattr(sr, "sub_query", None), "query_text", "")
+            total += len(str(q).encode("utf-8"))
+    return total
+
+
+def _iter_openai_sse_text_chunks(
+    resp: Any,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
+    max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
+) -> Iterator[str]:
+    current_event: str | None = None
+    saw_done = False
+    try:
+        for raw_line in _iter_bounded_sse_lines(
+            resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
+        ):
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                current_event = None
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                current_event = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str:
+                continue
+            if current_event == "error":
+                raise UpstreamDispatchError("Upstream OpenAI SSE stream emitted an error event.")
+            if data_str == "[DONE]":
+                saw_done = True
+                break
+            try:
+                evt = json.loads(data_str)
+            except ValueError:
+                continue
+            if not isinstance(evt, dict):
+                continue
+            if evt.get("type") == "error" or ("error" in evt and evt["error"] is not None):
+                raise UpstreamDispatchError("Upstream OpenAI SSE stream emitted an error frame.")
+            choices = evt.get("choices")
+            if isinstance(choices, list) and choices:
+                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        yield content
+        if not saw_done:
+            raise UpstreamDispatchError(
+                "Upstream OpenAI SSE stream ended prematurely before terminal event."
+            )
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def _iter_anthropic_sse_text_chunks(
+    resp: Any,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
+    max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
+) -> Iterator[tuple[int, str]]:
+    current_event: str | None = None
+    saw_message_stop = False
+    try:
+        for raw_line in _iter_bounded_sse_lines(
+            resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
+        ):
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                current_event = None
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                current_event = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str:
+                continue
+            if current_event == "error":
+                raise UpstreamDispatchError("Upstream Anthropic SSE stream emitted an error event.")
+            try:
+                evt = json.loads(data_str)
+            except ValueError:
+                continue
+            if not isinstance(evt, dict):
+                continue
+            evt_type = evt.get("type")
+            if evt_type == "error" or ("error" in evt and evt["error"] is not None):
+                raise UpstreamDispatchError("Upstream Anthropic SSE stream emitted an error frame.")
+            if evt_type == "message_stop" or current_event == "message_stop":
+                saw_message_stop = True
+                break
+            if evt_type == "content_block_delta":
+                idx = evt.get("index", 0)
+                delta = evt.get("delta")
+                if (
+                    isinstance(idx, int)
+                    and not isinstance(idx, bool)
+                    and isinstance(delta, dict)
+                    and delta.get("type") == "text_delta"
+                ):
+                    text = delta.get("text")
+                    if isinstance(text, str) and text:
+                        yield (idx, text)
+        if not saw_message_stop:
+            raise UpstreamDispatchError(
+                "Upstream Anthropic SSE stream ended prematurely before terminal event."
+            )
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+class HttpUpstreamDispatcher:
+    """Default safe HTTP upstream dispatcher using `build_safe_opener()` (no proxy, no redirects)."""
+
+    def __init__(
+        self,
+        endpoints: Mapping[Tier, UpstreamEndpoint] | None = None,
+        *,
+        opener: urllib.request.OpenerDirector | None = None,
+    ) -> None:
+        self._endpoints: dict[Tier, UpstreamEndpoint] = dict(endpoints or {})
+        self._opener = opener or build_safe_opener()
+
+    def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+        if request.decision.tier == Tier.TIER_3B_SPLIT:
+            raise EgressBlockedError(
+                "Single-endpoint HttpUpstreamDispatcher refuses raw Tier 3B split dispatch; "
+                "configure a dedicated multi-operator splitter dispatcher."
+            )
+        endpoint = self._endpoints.get(request.decision.tier)
+        if endpoint is None:
+            raise UpstreamUnavailableError(
+                f"No upstream endpoint configured for tier {request.decision.tier.value!r}."
+            )
+
+        # Tier 1 local MUST stay strictly on loopback/Tailscale; never permit public allowed_hosts.
+        allow_public_hosts = request.decision.tier != Tier.TIER_1_LOCAL
+        effective_allowed_hosts: tuple[str, ...] = endpoint.allowed_hosts if allow_public_hosts else ()
+        safe_url = validate_egress_url(endpoint.url, allowed_hosts=effective_allowed_hosts)
+        target_model = request.model or endpoint.default_model or request.decision.selected_model or "default"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if request.stream else "application/json",
+        }
+        for k, v in endpoint.extra_headers.items():
+            headers[k] = v
+
+        if endpoint.protocol == "anthropic":
+            if endpoint.api_key:
+                headers["x-api-key"] = endpoint.api_key
+            headers.setdefault("anthropic-version", "2023-06-01")
+            payload: dict[str, Any] = {
+                "model": target_model,
+                "max_tokens": request.max_tokens or 1024,
+                "messages": [dict(m) for m in request.messages],
+                "stream": request.stream,
+            }
+            if request.system:
+                payload["system"] = request.system
+        else:
+            if endpoint.api_key:
+                headers["Authorization"] = f"Bearer {endpoint.api_key}"
+            msgs: list[dict[str, str]] = []
+            if request.system:
+                msgs.append({"role": "system", "content": request.system})
+            msgs.extend(dict(m) for m in request.messages)
+            payload = {
+                "model": target_model,
+                "messages": msgs,
+                "stream": request.stream,
+            }
+            if request.max_tokens is not None:
+                payload["max_tokens"] = request.max_tokens
+
+        for param_key in ("temperature", "top_p"):
+            if param_key in request.extra_params:
+                payload[param_key] = request.extra_params[param_key]
+
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        http_req = urllib.request.Request(safe_url, data=body, headers=headers, method="POST")
+
+        # Mark spend reservation dispatched strictly AFTER validate_egress_url() passes,
+        # right before transmitting bytes on the wire.
+        reservation = (
+            request.decision.reservation
+            if isinstance(request.decision.reservation, Reservation)
+            else None
+        )
+        if reservation is not None and reservation.status == "reserved" and reservation.dispatched_attempts == 0:
+            reservation.mark_dispatched(1)
+
+        try:
+            resp = self._opener.open(http_req, timeout=endpoint.timeout_s)
+        except EgressBlockedError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise UpstreamDispatchError(f"Upstream HTTP error {exc.code} from {endpoint.provider_id}.") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise UpstreamUnavailableError(f"Upstream {endpoint.provider_id} unreachable: {exc}") from exc
+
+        if request.stream:
+            chunk_iter = (
+                _iter_anthropic_sse_text_chunks(
+                    resp,
+                    max_line_bytes=endpoint.max_sse_line_bytes,
+                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+                )
+                if endpoint.protocol == "anthropic"
+                else _iter_openai_sse_text_chunks(
+                    resp,
+                    max_line_bytes=endpoint.max_sse_line_bytes,
+                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+                )
+            )
+            return UpstreamResult(
+                provider_id=endpoint.provider_id,
+                model=target_model,
+                chunks=chunk_iter,
+                finish_reason="end_turn" if request.protocol == "anthropic" else "stop",
+            )
+
+        try:
+            raw_resp = resp.read(DEFAULT_MAX_BODY_BYTES + 1)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if len(raw_resp) > DEFAULT_MAX_BODY_BYTES:
+            raise UpstreamDispatchError("Upstream response exceeded maximum permitted size.")
+        try:
+            parsed = json.loads(raw_resp.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise UpstreamDispatchError(f"Malformed JSON response from upstream {endpoint.provider_id}.") from exc
+        if not isinstance(parsed, dict):
+            raise UpstreamDispatchError("Upstream response must be a JSON object.")
+
+        if endpoint.protocol == "anthropic":
+            blocks = parsed.get("content") or []
+            text_parts = [
+                b.get("text", "")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            ]
+            usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+            return UpstreamResult(
+                provider_id=endpoint.provider_id,
+                model=str(parsed.get("model") or target_model),
+                content="".join(text_parts),
+                input_tokens=_safe_nonneg_int(usage.get("input_tokens")),
+                output_tokens=_safe_nonneg_int(usage.get("output_tokens")),
+                finish_reason=str(parsed.get("stop_reason") or "end_turn"),
+            )
+
+        choices = parsed.get("choices") or []
+        content = ""
+        finish_reason = "stop"
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                content = msg["content"]
+            if isinstance(choices[0].get("finish_reason"), str):
+                finish_reason = choices[0]["finish_reason"]
+        usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+        return UpstreamResult(
+            provider_id=endpoint.provider_id,
+            model=str(parsed.get("model") or target_model),
+            content=content,
+            input_tokens=_safe_nonneg_int(usage.get("prompt_tokens")),
+            output_tokens=_safe_nonneg_int(usage.get("completion_tokens")),
+            finish_reason=finish_reason,
+        )
+
+
+def _iter_synthesized_chunks(
+    text: str,
+    *,
+    protocol: Literal["openai", "anthropic"],
+    chunk_chars: int = 128,
+) -> Iterator[str | tuple[int, str]]:
+    """Yield bounded streaming delta chunks from a locally synthesized response."""
+    if not text:
+        return
+    step = max(1, int(chunk_chars))
+    for start in range(0, len(text), step):
+        piece = text[start : start + step]
+        if protocol == "anthropic":
+            yield (0, piece)
+        else:
+            yield piece
+
+
+def _extract_splitter_prompt_and_context(request: UpstreamRequest) -> tuple[str, str]:
+    """Split a chat request into `(prompt, private_context)` for `SemanticSplitter.execute()`."""
+    last_user_idx: int | None = None
+    for idx, msg in enumerate(request.messages):
+        if msg.get("role", "").strip().lower() == "user" and msg.get("content", "").strip():
+            last_user_idx = idx
+
+    context_parts: list[str] = []
+    if request.system and request.system.strip():
+        context_parts.append(request.system.strip())
+
+    if last_user_idx is None:
+        combined = "\n\n".join(
+            msg["content"].strip() for msg in request.messages if msg.get("content", "").strip()
+        )
+        return combined, "\n\n".join(context_parts)
+
+    prompt = request.messages[last_user_idx]["content"].strip()
+    for idx, msg in enumerate(request.messages):
+        if idx == last_user_idx:
+            continue
+        content = msg.get("content", "").strip()
+        if content:
+            context_parts.append(content)
+    return prompt, "\n\n".join(context_parts)
+
+
+def _resolve_result_provider_ids(upstream_res: UpstreamResult) -> tuple[str, ...]:
+    raw_ids = upstream_res.metadata.get("provider_ids") if isinstance(upstream_res.metadata, Mapping) else None
+    if isinstance(raw_ids, (list, tuple)):
+        cleaned = tuple(pid for pid in raw_ids if isinstance(pid, str) and pid.strip())
+        if cleaned:
+            return cleaned
+    return (upstream_res.provider_id,)
+
+
+class MultiTierDispatcher:
+    """Routes each `UpstreamRequest` to its tier-specific execution backend (fail closed).
+
+    - `Tier.TIER_1_LOCAL`: routes to `local_endpoint` (loopback/Tailscale-validated, never
+      cloud fallback), `local_dispatcher`, or `local_callback`.
+    - `Tier.TIER_2A_TEE`: routes through `Tier2TeeClient` when configured (honoring verified
+      same-origin pre-flight, single-shot enforcement, and spend accounting; fails closed
+      with `UpstreamUnavailableError` if unconfigured or pre-flight fails).
+    - `Tier.TIER_3A_AIRLOCK`: routes the already Airlock-masked `UpstreamRequest` through
+      `airlock_dispatcher` or `airlock_endpoint` (preserving streaming and non-streaming
+      `StreamRehydrator` behavior).
+    - `Tier.TIER_3B_SPLIT`: routes through `SemanticSplitter` when configured — local
+      decomposition, multi-operator dispatch, and local synthesis; returns an `UpstreamResult`
+      whose `chunks` stream cleanly into OpenAI (`[DONE]`) or Anthropic (`message_stop`) SSE
+      when `request.stream=True`.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_endpoint: UpstreamEndpoint | None = None,
+        local_dispatcher: UpstreamDispatcher | None = None,
+        local_callback: Callable[[UpstreamRequest], UpstreamResult] | None = None,
+        tee_client: Tier2TeeClient | None = None,
+        tee_urlopen_fn: Callable[..., Any] | None = None,
+        airlock_endpoint: UpstreamEndpoint | None = None,
+        airlock_dispatcher: UpstreamDispatcher | None = None,
+        splitter: SemanticSplitter | None = None,
+        proxy_spend_guard: SpendGuard | None = None,
+        tier2b_endpoint: UpstreamEndpoint | None = None,
+        tier2b_dispatcher: UpstreamDispatcher | None = None,
+        opener: urllib.request.OpenerDirector | None = None,
+        stream_chunk_chars: int = 128,
+    ) -> None:
+        if (
+            isinstance(stream_chunk_chars, bool)
+            or not isinstance(stream_chunk_chars, int)
+            or stream_chunk_chars < 1
+        ):
+            raise ContractValidationError("stream_chunk_chars must be an integer >= 1.")
+        self._opener = opener or build_safe_opener()
+        self._local_endpoint = local_endpoint
+        self._local_http = (
+            HttpUpstreamDispatcher({Tier.TIER_1_LOCAL: local_endpoint}, opener=self._opener)
+            if local_endpoint is not None
+            else None
+        )
+        self._local_dispatcher = local_dispatcher
+        self._local_callback = local_callback
+        self._tee_client = tee_client
+        self._tee_urlopen_fn = tee_urlopen_fn
+        self._airlock_http = (
+            HttpUpstreamDispatcher({Tier.TIER_3A_AIRLOCK: airlock_endpoint}, opener=self._opener)
+            if airlock_endpoint is not None
+            else None
+        )
+        self._airlock_dispatcher = airlock_dispatcher
+        self._splitter = splitter
+        self._proxy_spend_guard = proxy_spend_guard
+        self._tier2b_http = (
+            HttpUpstreamDispatcher({Tier.TIER_2B_POLICY_ZDR: tier2b_endpoint}, opener=self._opener)
+            if tier2b_endpoint is not None
+            else None
+        )
+        self._tier2b_dispatcher = tier2b_dispatcher
+        self._stream_chunk_chars = stream_chunk_chars
+
+    def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+        tier = request.decision.tier
+        if tier == Tier.TIER_1_LOCAL:
+            return self._dispatch_local(request)
+        if tier == Tier.TIER_2A_TEE:
+            return self._dispatch_tee(request)
+        if tier == Tier.TIER_3A_AIRLOCK:
+            return self._dispatch_airlock(request)
+        if tier == Tier.TIER_3B_SPLIT:
+            return self._dispatch_split(request)
+        if tier == Tier.TIER_2B_POLICY_ZDR:
+            return self._dispatch_tier2b(request)
+        raise UpstreamUnavailableError(
+            f"Tier {tier.value!r} cannot be dispatched through chat proxy MultiTierDispatcher."
+        )
+
+    def _dispatch_local(self, request: UpstreamRequest) -> UpstreamResult:
+        # Strict fail-closed local routing: never fall back to cloud endpoints.
+        if self._local_callback is not None:
+            return self._local_callback(request)
+        if self._local_dispatcher is not None:
+            return self._local_dispatcher.dispatch(request)
+        if self._local_endpoint is not None and self._local_http is not None:
+            # Re-verify loopback/Tailscale-only target before transmitting any bytes.
+            validate_egress_url(self._local_endpoint.url, allowed_hosts=())
+            return self._local_http.dispatch(request)
+        raise UpstreamUnavailableError(
+            "No local Tier 1 backend configured; refusing cloud fallback."
+        )
+
+    def _dispatch_tee(self, request: UpstreamRequest) -> UpstreamResult:
+        if self._tee_client is None:
+            raise UpstreamUnavailableError(
+                "No Tier 2A attested TEE client configured; failing closed."
+            )
+
+        requested_model = (request.model or "").strip()
+        configured_model = self._tee_client.config.resolved_model().strip()
+        if (
+            requested_model
+            and requested_model.lower() != "default"
+            and requested_model != configured_model
+        ):
+            raise EgressBlockedError(
+                f"Tier 2A TEE model mismatch: requested model {requested_model!r} differs from "
+                f"configured TEE model {configured_model!r}; refusing dispatch before egress."
+            )
+
+        reservation = (
+            request.decision.reservation
+            if isinstance(request.decision.reservation, Reservation)
+            else None
+        )
+        msgs: list[dict[str, str]] = []
+        if request.system:
+            msgs.append({"role": "system", "content": request.system})
+        msgs.extend(dict(m) for m in request.messages)
+
+        extra_body: dict[str, Any] = {}
+        if "top_p" in request.extra_params:
+            extra_body["top_p"] = request.extra_params["top_p"]
+
+        eff_max_out: int | None = None
+        if request.max_tokens is not None:
+            eff_max_out = min(request.max_tokens, self._tee_client.config.max_output_tokens)
+
+        try:
+            tee_res = self._tee_client.complete(
+                msgs,
+                extra_body=extra_body or None,
+                max_output_tokens=eff_max_out,
+                urlopen_fn=self._tee_urlopen_fn,
+            )
+        except AttestationPreflightError as exc:
+            raise UpstreamUnavailableError(
+                f"Tier 2A TEE attestation pre-flight failed: {exc}"
+            ) from exc
+        except (AttestedTransportError, SingleShotViolationError, ToolUseNotAllowedError) as exc:
+            raise EgressBlockedError(f"Tier 2A TEE policy blocked request: {exc}") from exc
+        except TeeTransportError as exc:
+            if (
+                reservation is not None
+                and reservation.status == "reserved"
+                and reservation.dispatched_attempts == 0
+                and (exc.bytes_dispatched or exc.dispatched_attempts > 0)
+            ):
+                reservation.mark_dispatched(
+                    min(reservation.attempts, max(1, exc.dispatched_attempts))
+                )
+            if exc.status_code is None:
+                raise UpstreamUnavailableError(str(exc)) from exc
+            raise UpstreamDispatchError(str(exc)) from exc
+        except SpendCapExceededError as exc:
+            raise BudgetExceededError(f"Tier 2A TEE spend cap exceeded: {exc}") from exc
+        except UnknownModelPricingError as exc:
+            raise UnknownPricingError(f"Tier 2A TEE model pricing unknown: {exc}") from exc
+        except TeeClientError as exc:
+            raise UpstreamDispatchError(f"Tier 2A TEE execution failed: {exc}") from exc
+
+        if (
+            reservation is not None
+            and reservation.status == "reserved"
+            and reservation.dispatched_attempts == 0
+        ):
+            reservation.mark_dispatched(
+                min(reservation.attempts, max(1, tee_res.attempts))
+            )
+
+        chunks = (
+            _iter_synthesized_chunks(
+                tee_res.content,
+                protocol=request.protocol,
+                chunk_chars=self._stream_chunk_chars,
+            )
+            if request.stream
+            else None
+        )
+        return UpstreamResult(
+            provider_id=tee_res.provider_id,
+            model=tee_res.model,
+            content=tee_res.content,
+            chunks=chunks,
+            input_tokens=tee_res.input_tokens,
+            output_tokens=tee_res.output_tokens,
+            finish_reason="end_turn" if request.protocol == "anthropic" else "stop",
+            actual_cost_usd=tee_res.actual_cost_usd,
+            metadata={
+                "tier": Tier.TIER_2A_TEE.value,
+                "provider_profile": tee_res.provider_profile,
+                "upstream_operator_id": tee_res.upstream_operator_id,
+                "attestation_mechanism": tee_res.attestation_mechanism,
+                "transport_verified": tee_res.transport_verified,
+                "verification_basis": tee_res.verification_basis,
+                "provider_ids": (tee_res.provider_id,),
+            },
+            exact_cost_settled=True,
+        )
+
+    def _dispatch_airlock(self, request: UpstreamRequest) -> UpstreamResult:
+        if self._airlock_dispatcher is not None:
+            return self._airlock_dispatcher.dispatch(request)
+        if self._airlock_http is not None:
+            return self._airlock_http.dispatch(request)
+        raise UpstreamUnavailableError(
+            "No Tier 3A Airlock frontier backend configured."
+        )
+
+    @staticmethod
+    def _mark_split_dispatched_if_needed(
+        reservation: Reservation | None,
+        audit_calls: Sequence[Any],
+        *,
+        attempts: int = 1,
+        force: bool = False,
+    ) -> bool:
+        has_cloud = force or any(
+            getattr(c, "model_tier", "local") != "local" for c in audit_calls
+        )
+        if not has_cloud:
+            return False
+        if (
+            reservation is not None
+            and reservation.status == "reserved"
+            and reservation.dispatched_attempts == 0
+        ):
+            reservation.mark_dispatched(min(reservation.attempts, max(1, attempts)))
+        return True
+
+    def _attach_split_error_telemetry(
+        self,
+        exc: Exception,
+        reservation: Reservation | None,
+        audit_calls: Sequence[Any],
+        *,
+        shared_guard: bool,
+        decision: RoutingDecision,
+    ) -> None:
+        cloud_calls = [c for c in audit_calls if getattr(c, "model_tier", "local") != "local"]
+        dispatched = bool(cloud_calls)
+        if dispatched and not shared_guard:
+            self._mark_split_dispatched_if_needed(reservation, audit_calls, attempts=1)
+        setattr(exc, "_proxy_dispatched", dispatched)
+        setattr(
+            exc,
+            "_proxy_bytes_outbound",
+            _compute_split_outbound_bytes(audit_calls) if dispatched else 0,
+        )
+        setattr(exc, "_proxy_cost_already_committed", shared_guard)
+        if dispatched and shared_guard:
+            committed_est = 0.0
+            for call in cloud_calls:
+                meta = getattr(call, "metadata", None)
+                if isinstance(meta, Mapping) and isinstance(meta.get("cost_usd"), (int, float)):
+                    committed_est += float(meta["cost_usd"])
+                elif self._splitter is not None:
+                    ep = self._splitter.endpoints_by_provider.get(
+                        getattr(call, "provider_id", "")
+                    )
+                    if ep is not None:
+                        pricing = ep.pricing
+                        if pricing is None and self._splitter.spend_guard is not None:
+                            try:
+                                pricing = self._splitter.spend_guard.get_pricing(ep.model)
+                            except SpendError:
+                                pricing = None
+                        if pricing is not None:
+                            committed_est += pricing.estimate_cost_usd(
+                                _safe_nonneg_int(getattr(call, "input_tokens", 0)),
+                                ep.max_output_tokens,
+                            )
+            if committed_est <= 0.0:
+                committed_est = (
+                    reservation.per_attempt_worst_case_usd
+                    if reservation is not None
+                    else float(decision.estimated_max_cost_usd)
+                )
+            setattr(exc, "_proxy_actual_cost_usd", committed_est)
+
+    def _dispatch_split(self, request: UpstreamRequest) -> UpstreamResult:
+        if self._splitter is None:
+            raise UpstreamUnavailableError(
+                "No Tier 3B SemanticSplitter configured; failing closed."
+            )
+
+        reservation = (
+            request.decision.reservation
+            if isinstance(request.decision.reservation, Reservation)
+            else None
+        )
+        splitter_guard = getattr(self._splitter, "spend_guard", None)
+        reservation_guard = getattr(reservation, "_guard", None) if reservation is not None else None
+        outer_guard = (
+            reservation_guard
+            if reservation_guard is not None
+            else self._proxy_spend_guard
+        )
+        shared_guard = (
+            splitter_guard is not None
+            and outer_guard is not None
+            and splitter_guard is outer_guard
+        )
+        if shared_guard and reservation is not None and reservation.status == "reserved":
+            reservation.release()
+
+        prompt, private_context = _extract_splitter_prompt_and_context(request)
+        if isinstance(request.session_id, str) and request.session_id.strip():
+            session_key = request.session_id.strip()
+        elif isinstance(request.extra_params.get("session_id"), str) and request.extra_params["session_id"].strip():
+            session_key = request.extra_params["session_id"].strip()
+        else:
+            session_key = request.request_id
+
+        audit_calls: list[Any] = []
+        try:
+            split_res = self._splitter.execute(
+                prompt,
+                private_context=private_context,
+                request_id=request.request_id,
+                session_key=session_key,
+                audit_calls_out=audit_calls,
+            )
+        except (InsufficientProviderIsolationError, IsolationValidationError, EgressBlockedError) as exc:
+            out_exc: Exception = (
+                exc
+                if isinstance(exc, EgressBlockedError)
+                else EgressBlockedError(f"Tier 3B splitter isolation check failed: {exc}")
+            )
+            self._attach_split_error_telemetry(
+                out_exc,
+                reservation,
+                audit_calls,
+                shared_guard=shared_guard,
+                decision=request.decision,
+            )
+            if out_exc is exc:
+                raise
+            raise out_exc from exc
+        except (BudgetExceededError, UnknownPricingError, SpendError) as exc:
+            self._attach_split_error_telemetry(
+                exc,
+                reservation,
+                audit_calls,
+                shared_guard=shared_guard,
+                decision=request.decision,
+            )
+            raise
+        except SplitterError as exc:
+            out_exc = UpstreamDispatchError(f"Tier 3B splitter execution failed: {exc}")
+            self._attach_split_error_telemetry(
+                out_exc,
+                reservation,
+                audit_calls,
+                shared_guard=shared_guard,
+                decision=request.decision,
+            )
+            raise out_exc from exc
+        except Exception as exc:
+            out_exc = UpstreamDispatchError(f"Tier 3B splitter dispatch failed: {exc}")
+            self._attach_split_error_telemetry(
+                out_exc,
+                reservation,
+                audit_calls,
+                shared_guard=shared_guard,
+                decision=request.decision,
+            )
+            raise out_exc from exc
+
+        if not shared_guard and split_res.sub_results:
+            self._mark_split_dispatched_if_needed(
+                reservation,
+                audit_calls,
+                attempts=split_res.rounds_executed,
+                force=True,
+            )
+
+        any_unpriced_cloud = False
+        if split_res.sub_results and self._splitter.spend_guard is None:
+            for sr in split_res.sub_results:
+                ep = self._splitter.endpoints_by_provider.get(sr.provider_call.provider_id)
+                if ep is None or ep.pricing is None:
+                    any_unpriced_cloud = True
+                    break
+            if not any_unpriced_cloud:
+                for call in audit_calls:
+                    if getattr(call, "model_tier", "local") != "local":
+                        ep = self._splitter.endpoints_by_provider.get(call.provider_id)
+                        if ep is None or ep.pricing is None:
+                            any_unpriced_cloud = True
+                            break
+
+        cloud_bytes_outbound = _compute_split_outbound_bytes(
+            audit_calls, split_res.sub_results
+        )
+
+        provider_ids = tuple(
+            dict.fromkeys(sr.provider_call.provider_id for sr in split_res.sub_results)
+        )
+        if len(provider_ids) == 1:
+            primary_provider = provider_ids[0]
+        elif provider_ids:
+            primary_provider = "semantic-splitter:" + "+".join(provider_ids)
+        else:
+            primary_provider = "local-orchestrator"
+
+        in_tokens = sum(sr.provider_call.input_tokens for sr in split_res.sub_results) + sum(
+            lc.input_tokens for lc in split_res.local_calls
+        )
+        out_tokens = sum(sr.provider_call.output_tokens for sr in split_res.sub_results) + sum(
+            lc.output_tokens for lc in split_res.local_calls
+        )
+        answer = split_res.final_answer
+        chunks = (
+            _iter_synthesized_chunks(
+                answer,
+                protocol=request.protocol,
+                chunk_chars=self._stream_chunk_chars,
+            )
+            if request.stream
+            else None
+        )
+        return UpstreamResult(
+            provider_id=primary_provider,
+            model=request.model or request.decision.selected_model or "semantic-splitter",
+            content=answer,
+            chunks=chunks,
+            input_tokens=in_tokens,
+            output_tokens=out_tokens,
+            finish_reason="end_turn" if request.protocol == "anthropic" else "stop",
+            actual_cost_usd=None if any_unpriced_cloud else split_res.total_cost_usd,
+            metadata={
+                "tier": Tier.TIER_3B_SPLIT.value,
+                "rounds_executed": split_res.rounds_executed,
+                "sub_queries": len(split_res.sub_results),
+                "provider_ids": provider_ids or ("local-orchestrator",),
+            },
+            bytes_outbound=cloud_bytes_outbound,
+            cost_already_committed=shared_guard,
+            exact_cost_settled=not any_unpriced_cloud,
+        )
+
+    def _dispatch_tier2b(self, request: UpstreamRequest) -> UpstreamResult:
+        if self._tier2b_dispatcher is not None:
+            return self._tier2b_dispatcher.dispatch(request)
+        if self._tier2b_http is not None:
+            return self._tier2b_http.dispatch(request)
+        raise UpstreamUnavailableError(
+            "No Tier 2B policy-ZDR backend configured; failing closed."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Thread-Safe Bounded Per-Session Airlock Store
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _SessionEntry:
+    session: AirlockSession
+    lock: threading.Lock
+    last_accessed: float
+
+
+class _SessionStore:
+    """Thread-safe bounded LRU+TTL store pairing each `AirlockSession` with its own lock."""
+
+    def __init__(
+        self,
+        *,
+        airlock_config: AirlockConfig,
+        max_sessions: int = MAX_SESSIONS_IN_MEMORY,
+        ttl_s: float = DEFAULT_SESSION_TTL_S,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._config = airlock_config
+        self._max_sessions = max(1, int(max_sessions))
+        self._ttl_s = float(ttl_s)
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, _SessionEntry] = OrderedDict()
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [
+            sid
+            for sid, entry in self._sessions.items()
+            if (now - entry.last_accessed) >= self._ttl_s
+        ]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+
+    def get_or_create(self, session_id: str | None) -> tuple[AirlockSession, threading.Lock]:
+        if session_id is None:
+            return (
+                AirlockSession(f"ephem_{uuid.uuid4().hex[:12]}", config=self._config),
+                threading.Lock(),
+            )
+        now = self._clock()
+        with self._lock:
+            self._evict_expired_locked(now)
+            existing = self._sessions.get(session_id)
+            if existing is not None:
+                existing.last_accessed = now
+                self._sessions.move_to_end(session_id)
+                return existing.session, existing.lock
+            entry = _SessionEntry(
+                session=AirlockSession(session_id, config=self._config),
+                lock=threading.Lock(),
+                last_accessed=now,
+            )
+            self._sessions[session_id] = entry
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+            return entry.session, entry.lock
+
+
+# ---------------------------------------------------------------------------
+# Proxy Configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Configuration for `PrivacyProxyServer`."""
+
+    host: str = DEFAULT_PROXY_HOST
+    port: int = DEFAULT_PROXY_PORT
+    allow_tailscale_bind: bool = False
+    token_file: Path | str | None = None
+    token_env_var: str | None = None
+    bearer_token: str | None = None
+    default_preset: Preset | str = Preset.AUTO
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S
+    session_ttl_s: float = DEFAULT_SESSION_TTL_S
+    max_sessions: int = MAX_SESSIONS_IN_MEMORY
+    audit_ledger_path: Path | str | None = None
+    airlock_mode: AirlockMode = "typed_token"
+    airlock_config: AirlockConfig | None = None
+    allowed_host_headers: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.port, bool) or not isinstance(self.port, int) or not (0 <= self.port <= 65535):
+            raise ProxyBindError(f"Proxy port must be an integer in 0..65535, got {self.port!r}.")
+        if isinstance(self.max_body_bytes, bool) or not isinstance(self.max_body_bytes, int) or self.max_body_bytes < 256:
+            raise ContractValidationError("max_body_bytes must be an integer >= 256.")
+        if (
+            isinstance(self.request_timeout_s, bool)
+            or not isinstance(self.request_timeout_s, (int, float))
+            or not math.isfinite(float(self.request_timeout_s))
+            or float(self.request_timeout_s) <= 0.0
+        ):
+            raise ContractValidationError("request_timeout_s must be a finite positive number.")
+        if (
+            isinstance(self.session_ttl_s, bool)
+            or not isinstance(self.session_ttl_s, (int, float))
+            or not math.isfinite(float(self.session_ttl_s))
+            or float(self.session_ttl_s) <= 0.0
+        ):
+            raise ContractValidationError("session_ttl_s must be a finite positive number.")
+        if isinstance(self.max_sessions, bool) or not isinstance(self.max_sessions, int) or self.max_sessions < 1:
+            raise ContractValidationError("max_sessions must be an integer >= 1.")
+        object.__setattr__(self, "default_preset", normalize_preset(self.default_preset))
+        if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
+            raise ContractValidationError(f"Unsupported airlock_mode: {self.airlock_mode!r}.")
+
+
+# ---------------------------------------------------------------------------
+# Message Normalization & Masking Helpers
+# ---------------------------------------------------------------------------
+
+
+def _extract_text_content(raw_content: Any, field_name: str) -> str:
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for idx, block in enumerate(raw_content):
+            if not isinstance(block, dict):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_content_block",
+                    f"{field_name}[{idx}] must be an object.",
+                )
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            else:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "unsupported_content_block",
+                    f"Only text content blocks are supported in {field_name}.",
+                )
+        return "\n".join(parts)
+    raise _HttpRequestError(
+        400, "invalid_request_error", "invalid_content",
+        f"{field_name} must be a string or list of text blocks.",
+    )
+
+
+def _normalize_messages(raw_messages: Any) -> tuple[dict[str, str], ...]:
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise _HttpRequestError(
+            400, "invalid_request_error", "invalid_messages",
+            "Field 'messages' must be a non-empty array.",
+        )
+    normalized: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_messages):
+        if not isinstance(item, dict):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_message",
+                f"messages[{idx}] must be an object.",
+            )
+        role = item.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_role",
+                f"messages[{idx}].role must be a non-empty string.",
+            )
+        content = _extract_text_content(item.get("content"), f"messages[{idx}].content")
+        normalized.append({"role": role.strip(), "content": content})
+    return tuple(normalized)
+
+
+def _extract_safe_extra_params(payload: Mapping[str, Any]) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    for key in ("temperature", "top_p"):
+        if key in payload and payload[key] is not None:
+            val = payload[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", f"invalid_{key}",
+                    f"Field {key!r} must be a number.",
+                )
+            extra[key] = float(val)
+    return extra
+
+
+def _parse_stream_flag(payload: Mapping[str, Any]) -> bool:
+    raw = payload.get("stream", False)
+    if not isinstance(raw, bool):
+        raise _HttpRequestError(
+            400, "invalid_request_error", "invalid_stream",
+            "Field 'stream' must be a boolean.",
+        )
+    return raw
+
+
+def _parse_max_tokens(payload: Mapping[str, Any], *, default: int | None = None) -> int | None:
+    raw = payload.get("max_tokens", payload.get("max_completion_tokens", default))
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise _HttpRequestError(
+            400, "invalid_request_error", "invalid_max_tokens",
+            "Field 'max_tokens' must be a positive integer.",
+        )
+    return raw
+
+
+def _normalize_chunk_item(item: str | tuple[int, str] | Mapping[str, Any]) -> tuple[int, str]:
+    if isinstance(item, str):
+        return 0, item
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], int) and isinstance(item[1], str):
+        return max(0, item[0]), item[1]
+    if isinstance(item, Mapping):
+        if item.get("type") == "error" or ("error" in item and item["error"] is not None):
+            raise UpstreamDispatchError("Upstream stream emitted an error event.")
+        idx = item.get("index", 0)
+        text = item.get("text", "")
+        if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(text, str):
+            return max(0, idx), text
+    return 0, ""
+
+
+def _estimate_outbound_bytes(
+    *,
+    decision: RoutingDecision,
+    model: str,
+    messages: Sequence[Mapping[str, str]],
+    system: str | None,
+) -> int:
+    if decision.tier in (Tier.TIER_0_SCHEMA_EXEC, Tier.TIER_1_LOCAL):
+        return 0
+    envelope = {"model": model, "messages": list(messages)}
+    if system:
+        envelope["system"] = system
+    return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Threaded HTTP Server & Request Handler
+# ---------------------------------------------------------------------------
+
+
+class _PrivacyThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[http.server.BaseHTTPRequestHandler],
+        *,
+        proxy_state: _ProxyRuntimeState,
+    ) -> None:
+        ip = ipaddress.ip_address(server_address[0])
+        self.address_family = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+        self.proxy_state = proxy_state
+        super().__init__(server_address, handler_cls)
+
+
+@dataclass
+class _ProxyRuntimeState:
+    config: ProxyConfig
+    bind_host: str
+    bind_mode: Literal["loopback", "tailscale"]
+    bearer_token: str | None
+    router: PrivacyRouter
+    availability: TierAvailability
+    dispatcher: UpstreamDispatcher
+    ledger: AuditLedger
+    sessions: _SessionStore
+
+
+class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _PrivacyThreadingHTTPServer  # type: ignore[assignment]
+
+    def setup(self) -> None:
+        self.timeout = float(self._state.config.request_timeout_s)
+        super().setup()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress default stderr logging to prevent leaking headers or request paths.
+        return
+
+    @property
+    def _state(self) -> _ProxyRuntimeState:
+        return self.server.proxy_state
+
+    def _bound_port(self) -> int:
+        addr = self.server.server_address
+        return int(addr[1]) if len(addr) >= 2 else self._state.config.port
+
+    def _write_security_headers(self) -> None:
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+
+    def _has_request_body_headers(self) -> bool:
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        if headers.get_all("Transfer-Encoding"):
+            return True
+        for val in headers.get_all("Content-Length") or ():
+            if val.strip() != "0":
+                return True
+        return False
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Mapping[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        close_connection: bool = False,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if close_connection:
+            self.close_connection = True
+        self.send_response(status)
+        self._write_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if close_connection:
+            self.send_header("Connection", "close")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        method = (getattr(self, "command", None) or "").upper()
+        if method == "HEAD" or status in (204, 304) or (100 <= status < 200):
+            return
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send_error_json(
+        self,
+        status: int,
+        error_type: str,
+        code: str,
+        message: str,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+        close_connection: bool = False,
+    ) -> None:
+        self._send_json(
+            status,
+            {
+                "error": {
+                    "type": error_type,
+                    "code": sanitize_error_code(code) or "error",
+                    "message": sanitize_audit_text(message, max_length=240),
+                }
+            },
+            extra_headers=extra_headers,
+            close_connection=close_connection,
+        )
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """Override stdlib HTML error handler so every HTTP error carries SECURITY_HEADERS + JSON."""
+        if getattr(self, "request_version", None) == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+        status = int(code)
+        default_msg = self.responses.get(status, ("Request error",))[0]
+        self._send_error_json(
+            status,
+            "http_error",
+            f"http_{status}",
+            message or default_msg,
+            close_connection=True,
+        )
+
+    def _enforce_host_header(self) -> None:
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            host_headers = get_all("Host") or []
+        elif isinstance(self.headers, Mapping) and "Host" in self.headers:
+            host_headers = [str(self.headers["Host"])]
+        else:
+            host_headers = []
+        ok = validate_host_header(
+            host_headers,
+            bind_host=self._state.bind_host,
+            bind_port=self._bound_port(),
+            allow_tailscale_bind=self._state.config.allow_tailscale_bind,
+            extra_allowed_hosts=self._state.config.allowed_host_headers,
+        )
+        if not ok:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_host",
+                "Host header rejected by DNS rebinding policy.",
+                close_connection=True,
+            )
+
+    def _enforce_bearer_auth(self, method: str, path: str) -> None:
+        if method == "GET" and path == "/health":
+            return
+        expected = self._state.bearer_token
+        if expected is None:
+            return
+        auth_headers = self.headers.get_all("Authorization") or []
+        if len(auth_headers) != 1:
+            raise _HttpRequestError(
+                401,
+                "authentication_error",
+                "missing_authorization",
+                "Valid Bearer token required.",
+                extra_headers={"WWW-Authenticate": 'Bearer realm="privacy-gateway"'},
+            )
+        raw_auth = auth_headers[0].strip()
+        parts = raw_auth.split(" ")
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+            raise _HttpRequestError(
+                401,
+                "authentication_error",
+                "invalid_authorization_scheme",
+                "Authorization header must use Bearer scheme.",
+                extra_headers={"WWW-Authenticate": 'Bearer realm="privacy-gateway"'},
+            )
+        if not hmac.compare_digest(parts[1].encode("utf-8"), expected.encode("utf-8")):
+            raise _HttpRequestError(
+                401,
+                "authentication_error",
+                "invalid_bearer_token",
+                "Bearer token authentication failed.",
+                extra_headers={"WWW-Authenticate": 'Bearer realm="privacy-gateway"'},
+            )
+
+    def _read_bounded_json_body(self) -> dict[str, Any]:
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        cl_headers = self.headers.get_all("Content-Length") or []
+
+        if len(te_headers) > 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "duplicate_transfer_encoding",
+                "Multiple Transfer-Encoding headers are not permitted.",
+                close_connection=True,
+            )
+        if te_headers and cl_headers:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "ambiguous_framing",
+                "Transfer-Encoding and Content-Length headers must not be sent together.",
+                close_connection=True,
+            )
+        if te_headers:
+            te_val = te_headers[0].strip().lower()
+            if te_val != "identity":
+                raise _HttpRequestError(
+                    411,
+                    "invalid_request_error",
+                    "unsupported_transfer_encoding",
+                    "Chunked or non-identity transfer encoding is not supported; supply Content-Length.",
+                    close_connection=True,
+                )
+
+        if not cl_headers:
+            raise _HttpRequestError(
+                411,
+                "invalid_request_error",
+                "missing_content_length",
+                "Content-Length header is required.",
+                close_connection=True,
+            )
+        if len(cl_headers) != 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "duplicate_content_length",
+                "Multiple Content-Length headers are not permitted.",
+                close_connection=True,
+            )
+        raw_cl = cl_headers[0].strip()
+        content_length = _parse_bounded_ascii_uint(raw_cl, max_digits=MAX_UINT_DIGITS)
+        if content_length is None:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_content_length",
+                f"Content-Length must be an ASCII non-negative integer (max {MAX_UINT_DIGITS} digits).",
+                close_connection=True,
+            )
+        max_bytes = self._state.config.max_body_bytes
+        if content_length > max_bytes:
+            raise _HttpRequestError(
+                413,
+                "invalid_request_error",
+                "payload_too_large",
+                f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
+                close_connection=True,
+            )
+        if content_length == 0:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "empty_body",
+                "Request body must not be empty.",
+            )
+
+        try:
+            raw_body = self.rfile.read(content_length)
+        except (TimeoutError, socket.timeout) as exc:
+            raise _HttpRequestError(
+                408,
+                "timeout_error",
+                "request_timeout",
+                "Timed out while reading request body.",
+                close_connection=True,
+            ) from exc
+        except OSError as exc:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "incomplete_body",
+                "Connection closed while reading request body.",
+                close_connection=True,
+            ) from exc
+        if len(raw_body) != content_length:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "incomplete_body",
+                "Request body ended before Content-Length bytes were received.",
+                close_connection=True,
+            )
+        if len(raw_body) > max_bytes:
+            raise _HttpRequestError(
+                413,
+                "invalid_request_error",
+                "payload_too_large",
+                f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
+                close_connection=True,
+            )
+        try:
+            return parse_strict_json(raw_body)
+        except ValueError as exc:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_json",
+                f"Strict JSON parsing failed: {exc}",
+            ) from exc
+
+    def _parse_optional_sensitivity(self) -> SensitivityLevel | None:
+        raw = self.headers.get("X-Privacy-Sensitivity")
+        if raw is None or not raw.strip():
+            return None
+        try:
+            return normalize_sensitivity(raw)
+        except ContractValidationError as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_sensitivity", str(exc)
+            ) from exc
+
+    def _parse_optional_session_id(self) -> str | None:
+        raw = self.headers.get("X-Privacy-Session")
+        if raw is None or not raw.strip():
+            return None
+        cleaned = raw.strip()
+        if not _SESSION_ID_RE.fullmatch(cleaned) or len(set(cleaned)) < MIN_SESSION_ID_DISTINCT_CHARS:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_session_id",
+                "X-Privacy-Session must be 16-128 URL-safe characters ([A-Za-z0-9_-]{16,128}) with high entropy.",
+            )
+        return cleaned
+
+    def _parse_tier2b_consent(self) -> bool:
+        raw = (self.headers.get("X-Privacy-Tier2b-Consent") or "").strip().lower()
+        return raw in ("1", "true", "yes")
+
+    @staticmethod
+    def _allowed_methods_for_path(route_path: str) -> str:
+        if route_path in ("/health", "/v1/audit/recent"):
+            return "GET"
+        if route_path in ("/v1/chat/completions", "/v1/messages"):
+            return "POST"
+        return "GET, POST"
+
+    def _dispatch_request(self) -> None:
+        """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
+        method = (self.command or "").upper()
+        body_consumed = False
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            route_path = parsed.path
+            self._enforce_host_header()
+            self._enforce_bearer_auth(method, route_path)
+
+            if method == "GET":
+                if route_path == "/health":
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "bind_mode": self._state.bind_mode,
+                            "presets": list(VALID_PRESETS),
+                            "default_preset": self._state.config.default_preset.value,
+                            "auth_required": self._state.bearer_token is not None,
+                        },
+                    )
+                    return
+
+                if route_path == "/v1/audit/recent":
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                    limit = DEFAULT_RECENT_LIMIT
+                    if "limit" in qs and qs["limit"]:
+                        if len(qs["limit"]) != 1:
+                            raise _HttpRequestError(
+                                400,
+                                "invalid_request_error",
+                                "invalid_limit",
+                                "Duplicate 'limit' query parameters are not permitted.",
+                            )
+                        raw_limit = qs["limit"][0].strip()
+                        parsed_limit = _parse_bounded_ascii_uint(raw_limit, max_digits=MAX_UINT_DIGITS)
+                        if parsed_limit is None or parsed_limit < 1 or parsed_limit > MAX_RECENT_LIMIT:
+                            raise _HttpRequestError(
+                                400,
+                                "invalid_request_error",
+                                "invalid_limit",
+                                f"Query parameter 'limit' must be an integer between 1 and {MAX_RECENT_LIMIT}.",
+                            )
+                        limit = parsed_limit
+                    entries, stats = self._state.ledger.recent_and_stats(limit=limit)
+                    self._send_json(
+                        200,
+                        {
+                            "schema_version": AUDIT_SCHEMA_VERSION,
+                            "entries": entries,
+                            "stats": stats,
+                        },
+                    )
+                    return
+
+                if route_path in ("/v1/chat/completions", "/v1/messages"):
+                    raise _HttpRequestError(
+                        405,
+                        "method_not_allowed",
+                        "method_not_allowed",
+                        f"Method {method} is not allowed on {route_path}.",
+                        extra_headers={"Allow": "POST"},
+                    )
+
+                raise _HttpRequestError(404, "not_found", "not_found", "Endpoint not found.")
+
+            if method == "POST":
+                if route_path == "/v1/chat/completions":
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_inference_request("openai", payload)
+                    return
+
+                if route_path == "/v1/messages":
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_inference_request("anthropic", payload)
+                    return
+
+                if route_path in ("/health", "/v1/audit/recent"):
+                    raise _HttpRequestError(
+                        405,
+                        "method_not_allowed",
+                        "method_not_allowed",
+                        f"Method {method} is not allowed on {route_path}.",
+                        extra_headers={"Allow": "GET"},
+                        close_connection=True,
+                    )
+
+                raise _HttpRequestError(
+                    404, "not_found", "not_found", "Endpoint not found.", close_connection=True
+                )
+
+            raise _HttpRequestError(
+                405,
+                "method_not_allowed",
+                "method_not_allowed",
+                f"HTTP method {method} is not allowed.",
+                extra_headers={"Allow": self._allowed_methods_for_path(route_path)},
+                close_connection=True,
+            )
+        except _HttpRequestError as exc:
+            should_close = exc.close_connection or (
+                not body_consumed
+                and (method in ("POST", "PUT", "PATCH") or self._has_request_body_headers())
+            )
+            self._send_error_json(
+                exc.status,
+                exc.error_type,
+                exc.code,
+                exc.message,
+                extra_headers=exc.extra_headers,
+                close_connection=should_close,
+            )
+
+    def do_GET(self) -> None:
+        self._dispatch_request()
+
+    def do_POST(self) -> None:
+        self._dispatch_request()
+
+    def do_HEAD(self) -> None:
+        self._dispatch_request()
+
+    def do_OPTIONS(self) -> None:
+        self._dispatch_request()
+
+    def do_PUT(self) -> None:
+        self._dispatch_request()
+
+    def do_DELETE(self) -> None:
+        self._dispatch_request()
+
+    def do_PATCH(self) -> None:
+        self._dispatch_request()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("do_"):
+            return self._dispatch_request
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _record_audit_safe(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        decision: RoutingDecision,
+        outcome: str,
+        bytes_outbound: int,
+        actual_cost_usd: float,
+        latency_ms: float,
+        entities_masked_counts: Mapping[str, int],
+        provider_ids: Sequence[str],
+        warnings: Sequence[str],
+        leak_guard_passed: bool,
+        error_code: str | None = None,
+    ) -> None:
+        summary = format_leaves_machine_summary(
+            decision,
+            bytes_outbound=bytes_outbound,
+            provider_ids=provider_ids,
+            entities_masked_counts=entities_masked_counts,
+            status=outcome,
+        )
+        call_meta = [
+            {
+                "provider_id": pid,
+                "model": decision.selected_model or "",
+                "tier": decision.tier.value,
+                "bytes_outbound": bytes_outbound,
+            }
+            for pid in provider_ids
+        ]
+        audit_rec = build_audit_record(
+            request_id=request_id,
+            trace_id=trace_id,
+            routing=decision,
+            outcome=outcome,
+            pipeline_name="privacy_proxy_v2",
+            egress_bytes=bytes_outbound,
+            reserved_max_cost_usd=decision.estimated_max_cost_usd,
+            settled_cost_usd=actual_cost_usd,
+            latency_ms=latency_ms,
+            entities_masked_counts=entities_masked_counts,
+            provider_calls_metadata=call_meta,
+            warnings=warnings,
+            leak_guard_passed=leak_guard_passed,
+        )
+        self._state.ledger.record(
+            audit_rec,
+            provider_ids=provider_ids,
+            error_code=error_code,
+            leaves_machine_summary=summary,
+        )
+
+    def _record_routing_failure(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        preset: Preset,
+        sensitivity: SensitivityLevel,
+        outcome: str,
+        error_code: str,
+        latency_ms: float,
+    ) -> None:
+        blocked_decision = RoutingDecision(
+            tier=Tier.TIER_1_LOCAL,
+            preset=preset,
+            reason=f"Request failed closed before egress ({error_code}).",
+            leaves_machine_summary="Zero bytes left this machine; request failed closed before dispatch.",
+            fallback_policy="none",
+            estimated_max_cost_usd=0.0,
+            detected_sensitivity=sensitivity,
+        )
+        self._record_audit_safe(
+            request_id=request_id,
+            trace_id=trace_id,
+            decision=blocked_decision,
+            outcome=outcome,
+            bytes_outbound=0,
+            actual_cost_usd=0.0,
+            latency_ms=latency_ms,
+            entities_masked_counts={},
+            provider_ids=(),
+            warnings=(),
+            leak_guard_passed=True,
+            error_code=error_code,
+        )
+
+    def _handle_inference_request(
+        self,
+        protocol: Literal["openai", "anthropic"],
+        payload: Mapping[str, Any],
+    ) -> None:
+        started = time.monotonic()
+        request_id = f"req_{uuid.uuid4().hex[:16]}"
+        trace_id = generate_trace_id("tr")
+
+        raw_model = payload.get("model")
+        try:
+            preset, preferred_model = resolve_preset_and_model(
+                raw_model if isinstance(raw_model, str) else "",
+                self.headers.get("X-Privacy-Preset"),
+                default_preset=self._state.config.default_preset,
+            )
+        except ContractValidationError as exc:
+            raise _HttpRequestError(400, "invalid_request_error", "invalid_preset_or_model", str(exc)) from exc
+
+        messages = _normalize_messages(payload.get("messages"))
+        system_text: str | None = None
+        if protocol == "anthropic" and payload.get("system") is not None:
+            system_text = _extract_text_content(payload.get("system"), "system")
+
+        stream = _parse_stream_flag(payload)
+        max_tokens = _parse_max_tokens(payload, default=1024 if protocol == "anthropic" else None)
+        extra_params = _extract_safe_extra_params(payload)
+        sensitivity_override = self._parse_optional_sensitivity()
+        session_id = self._parse_optional_session_id()
+        tier2b_consent = self._parse_tier2b_consent()
+
+        envelope_msgs: list[dict[str, str]] = []
+        if system_text:
+            envelope_msgs.append({"role": "system", "content": system_text})
+        envelope_msgs.extend(messages)
+        combined_text = "\n".join(m["content"] for m in envelope_msgs if m["content"])
+        has_identifier_hints = bool(_IDENTIFIER_HINT_RE.search(combined_text))
+
+        try:
+            envelope = RequestEnvelope(
+                request_id=request_id,
+                messages=tuple(envelope_msgs),
+                preset=preset,
+                sensitivity=sensitivity_override,
+                identifier_heavy=has_identifier_hints,
+                tier2b_request_consent=tier2b_consent,
+                session_id=session_id,
+                preferred_model=preferred_model,
+            )
+        except ContractValidationError as exc:
+            raise _HttpRequestError(400, "invalid_request_error", "invalid_request", str(exc)) from exc
+
+        use_reserve = self._state.availability.spend_guard is not None
+        try:
+            decision = self._state.router.route(
+                envelope,
+                self._state.availability,
+                reserve=use_reserve,
+            )
+        except LocalUnavailableError as exc:
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=preset,
+                sensitivity=sensitivity_override or SensitivityLevel.HIGH,
+                outcome="unavailable",
+                error_code="local_unavailable",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(503, "service_unavailable", "local_unavailable", str(exc)) from exc
+        except (BudgetExceededError, UnknownPricingError, SpendError) as exc:
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=preset,
+                sensitivity=sensitivity_override or SensitivityLevel.MEDIUM,
+                outcome="blocked_budget",
+                error_code="spend_blocked",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
+        except (Tier2BConsentError, EgressBlockedError, EgressPolicyError) as exc:
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=preset,
+                sensitivity=sensitivity_override or SensitivityLevel.HIGH,
+                outcome="blocked_policy",
+                error_code="egress_blocked",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(403, "privacy_policy_error", "egress_blocked", str(exc)) from exc
+        except ContractValidationError as exc:
+            raise _HttpRequestError(400, "invalid_request_error", "routing_validation_error", str(exc)) from exc
+
+        reservation: Reservation | None = (
+            decision.reservation if isinstance(decision.reservation, Reservation) else None
+        )
+        entities_masked_counts: dict[str, int] = {}
+        warnings: list[str] = []
+        airlock_session: AirlockSession | None = None
+        session_lock: threading.Lock | None = None
+        request_clinical = False
+        request_has_date_masks = False
+
+        outbound_system = system_text
+        outbound_messages: list[dict[str, str]] = [dict(m) for m in messages]
+
+        try:
+            if decision.tier == Tier.TIER_3A_AIRLOCK:
+                airlock_session, session_lock = self._state.sessions.get_or_create(session_id)
+                combined_clinical = is_clinical_context(combined_text)
+                clinical_domain = "clinical" if combined_clinical else None
+                request_clinical = combined_clinical
+
+                with session_lock:
+                    total_segments = (1 if system_text else 0) + len(outbound_messages)
+                    # Pass 1 (multi-message): detect and register all entities across system + messages
+                    # into the session vault before final masking so later anchored entities propagate
+                    # back to earlier unanchored mentions (e.g., an unanchored name in `system`).
+                    if total_segments > 1:
+                        if system_text:
+                            p1_sys = airlock_session.mask(
+                                system_text, domain=clinical_domain, record_qi_turn=False
+                            )
+                            request_clinical = request_clinical or p1_sys.clinical_guard_triggered
+                        for msg in outbound_messages:
+                            p1_res = airlock_session.mask(
+                                msg["content"], domain=clinical_domain, record_qi_turn=False
+                            )
+                            request_clinical = request_clinical or p1_res.clinical_guard_triggered
+                        if request_clinical:
+                            clinical_domain = "clinical"
+
+                    # Final pass (Pass 2 for multi-message, Pass 1 for single-message):
+                    # mask original texts with the populated vault and combined clinical guard.
+                    all_spans: list[EntitySpan] = []
+                    seen_warnings: set[str] = set()
+                    if system_text:
+                        sys_res = airlock_session.mask(
+                            system_text, domain=clinical_domain, record_qi_turn=False
+                        )
+                        outbound_system = sys_res.masked_text
+                        request_clinical = request_clinical or sys_res.clinical_guard_triggered
+                        request_has_date_masks = request_has_date_masks or sys_res.date_perturbation_applied
+                        all_spans.extend(sys_res.spans)
+                        for label, count in sys_res.entity_counts.items():
+                            entities_masked_counts[label] = entities_masked_counts.get(label, 0) + count
+                        for w in sys_res.warnings:
+                            w_str = f"{w.code}: {w.message}"
+                            if w_str not in seen_warnings:
+                                seen_warnings.add(w_str)
+                                warnings.append(w_str)
+
+                    masked_msgs: list[dict[str, str]] = []
+                    for msg in outbound_messages:
+                        res = airlock_session.mask(
+                            msg["content"],
+                            domain=clinical_domain,
+                            record_qi_turn=(msg["role"] == "user"),
+                        )
+                        masked_msgs.append({"role": msg["role"], "content": res.masked_text})
+                        request_clinical = request_clinical or res.clinical_guard_triggered
+                        request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
+                        all_spans.extend(res.spans)
+                        for label, count in res.entity_counts.items():
+                            entities_masked_counts[label] = entities_masked_counts.get(label, 0) + count
+                        for w in res.warnings:
+                            w_str = f"{w.code}: {w.message}"
+                            if w_str not in seen_warnings:
+                                seen_warnings.add(w_str)
+                                warnings.append(w_str)
+                    outbound_messages = masked_msgs
+
+                    if request_clinical:
+                        airlock_session._last_turn_clinical = True
+
+                    # Defense-in-depth outbound leak verification across the COMBINED outbound payload.
+                    combined_outbound_parts: list[str] = []
+                    if outbound_system:
+                        combined_outbound_parts.append(outbound_system)
+                    combined_outbound_parts.extend(
+                        m["content"] for m in outbound_messages if m["content"]
+                    )
+                    combined_outbound = "\n".join(combined_outbound_parts)
+                    if airlock_session.config.strict_outbound_leak_check:
+                        airlock_session.verify_no_outbound_leaks(combined_outbound, all_spans)
+        except AirlockSecurityError as exc:
+            if reservation is not None and reservation.status == "reserved":
+                reservation.release()
+            self._record_audit_safe(
+                request_id=request_id,
+                trace_id=trace_id,
+                decision=decision,
+                outcome="blocked_leak",
+                bytes_outbound=0,
+                actual_cost_usd=0.0,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                entities_masked_counts=entities_masked_counts,
+                provider_ids=(),
+                warnings=warnings,
+                leak_guard_passed=False,
+                error_code="airlock_leak_blocked",
+            )
+            raise _HttpRequestError(403, "privacy_leak_error", "airlock_leak_blocked", str(exc)) from exc
+        except AirlockError as exc:
+            if reservation is not None and reservation.status == "reserved":
+                reservation.release()
+            self._record_audit_safe(
+                request_id=request_id,
+                trace_id=trace_id,
+                decision=decision,
+                outcome="error",
+                bytes_outbound=0,
+                actual_cost_usd=0.0,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                entities_masked_counts=entities_masked_counts,
+                provider_ids=(),
+                warnings=warnings,
+                leak_guard_passed=False,
+                error_code="airlock_error",
+            )
+            raise _HttpRequestError(500, "internal_error", "airlock_error", str(exc)) from exc
+
+        effective_model = decision.selected_model or preferred_model or "default"
+        bytes_outbound = _estimate_outbound_bytes(
+            decision=decision,
+            model=effective_model,
+            messages=outbound_messages,
+            system=outbound_system,
+        )
+
+        upstream_req = UpstreamRequest(
+            protocol=protocol,
+            request_id=request_id,
+            model=effective_model,
+            messages=tuple(outbound_messages),
+            system=outbound_system,
+            stream=stream,
+            max_tokens=max_tokens,
+            decision=decision,
+            extra_params=extra_params,
+            session_id=session_id,
+        )
+
+        def _settle_and_audit_dispatch_error(
+            exc: Exception,
+            *,
+            outcome: str,
+            error_code: str,
+        ) -> None:
+            dispatched = (
+                (reservation is not None and reservation.dispatched_attempts > 0)
+                or bool(getattr(exc, "_proxy_dispatched", False))
+            )
+            settled_cost = 0.0
+            if reservation is not None and reservation.status == "reserved":
+                if not dispatched:
+                    reservation.release()
+                else:
+                    settled_cost = _resolve_settled_cost(
+                        decision=decision,
+                        reservation=reservation,
+                        upstream_res=None,
+                        pricing_map=self._state.availability.pricing,
+                        failed_after_dispatch=True,
+                    )
+                    settled_cost, _ = _commit_reservation_safe(
+                        reservation,
+                        settled_cost,
+                        include_failed_attempts=False,
+                    )
+            elif dispatched and getattr(exc, "_proxy_cost_already_committed", False):
+                settled_cost = float(getattr(exc, "_proxy_actual_cost_usd", 0.0))
+
+            override_bytes = getattr(exc, "_proxy_bytes_outbound", None)
+            audit_bytes = (
+                override_bytes
+                if (
+                    dispatched
+                    and not isinstance(override_bytes, bool)
+                    and isinstance(override_bytes, int)
+                    and override_bytes >= 0
+                )
+                else (bytes_outbound if dispatched else 0)
+            )
+            self._record_audit_safe(
+                request_id=request_id,
+                trace_id=trace_id,
+                decision=decision,
+                outcome=outcome,
+                bytes_outbound=audit_bytes,
+                actual_cost_usd=settled_cost,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                entities_masked_counts=entities_masked_counts,
+                provider_ids=(),
+                warnings=warnings,
+                leak_guard_passed=True,
+                error_code=error_code,
+            )
+
+        try:
+            upstream_res = self._state.dispatcher.dispatch(upstream_req)
+        except EgressBlockedError as exc:
+            _settle_and_audit_dispatch_error(
+                exc, outcome="blocked_policy", error_code="upstream_egress_blocked"
+            )
+            raise _HttpRequestError(403, "privacy_policy_error", "upstream_egress_blocked", str(exc)) from exc
+        except (
+            BudgetExceededError,
+            UnknownPricingError,
+            SpendError,
+            SpendCapExceededError,
+            UnknownModelPricingError,
+        ) as exc:
+            _settle_and_audit_dispatch_error(
+                exc, outcome="blocked_budget", error_code="spend_blocked"
+            )
+            raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
+        except ContractValidationError as exc:
+            _settle_and_audit_dispatch_error(
+                exc, outcome="error", error_code="invalid_upstream_request"
+            )
+            raise _HttpRequestError(400, "invalid_request_error", "invalid_upstream_request", str(exc)) from exc
+        except UpstreamUnavailableError as exc:
+            _settle_and_audit_dispatch_error(
+                exc, outcome="unavailable", error_code="upstream_unavailable"
+            )
+            raise _HttpRequestError(503, "service_unavailable", "upstream_unavailable", str(exc)) from exc
+        except Exception as exc:
+            _settle_and_audit_dispatch_error(
+                exc, outcome="error", error_code="upstream_dispatch_error"
+            )
+            raise _HttpRequestError(502, "upstream_error", "upstream_dispatch_error", str(exc)) from exc
+
+        if (
+            upstream_res.bytes_outbound is not None
+            and not isinstance(upstream_res.bytes_outbound, bool)
+            and isinstance(upstream_res.bytes_outbound, int)
+            and upstream_res.bytes_outbound >= 0
+        ):
+            bytes_outbound = upstream_res.bytes_outbound
+
+        privacy_headers = {
+            "X-Privacy-Tier": decision.tier.value,
+            "X-Privacy-Preset": decision.preset.value,
+            "X-Privacy-Sensitivity": decision.detected_sensitivity.value,
+            "X-Privacy-Request-Id": request_id,
+            "X-Privacy-Trace-Id": trace_id,
+            "X-Privacy-Egress-Bytes": str(bytes_outbound),
+            "X-Privacy-Entities-Masked": str(sum(entities_masked_counts.values())),
+        }
+
+        if stream:
+            if protocol == "openai":
+                self._stream_openai_response(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    started=started,
+                    decision=decision,
+                    upstream_res=upstream_res,
+                    airlock_session=airlock_session,
+                    session_lock=session_lock,
+                    request_clinical=request_clinical,
+                    bytes_outbound=bytes_outbound,
+                    entities_masked_counts=entities_masked_counts,
+                    warnings=warnings,
+                    privacy_headers=privacy_headers,
+                    reservation=reservation,
+                )
+            else:
+                self._stream_anthropic_response(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    started=started,
+                    decision=decision,
+                    upstream_res=upstream_res,
+                    airlock_session=airlock_session,
+                    session_lock=session_lock,
+                    request_clinical=request_clinical,
+                    bytes_outbound=bytes_outbound,
+                    entities_masked_counts=entities_masked_counts,
+                    warnings=warnings,
+                    privacy_headers=privacy_headers,
+                    reservation=reservation,
+                )
+            return
+
+        # Non-streaming response re-hydration (synchronized per-session).
+        final_text = upstream_res.content
+        if airlock_session is not None and final_text:
+            assert session_lock is not None
+            with session_lock:
+                skip_da = request_clinical or (
+                    is_clinical_context(final_text) and not request_has_date_masks
+                )
+                rehydrator = airlock_session.new_stream_rehydrator(exclude_date_amount=skip_da)
+                final_text = rehydrator.feed(final_text) + rehydrator.finish()
+
+        actual_cost = _resolve_settled_cost(
+            decision=decision,
+            reservation=reservation,
+            upstream_res=upstream_res,
+            pricing_map=self._state.availability.pricing,
+            failed_after_dispatch=False,
+        )
+        commit_err: BudgetExceededError | None = None
+        if upstream_res.cost_already_committed:
+            if (
+                reservation is not None
+                and reservation.status == "reserved"
+                and reservation.dispatched_attempts == 0
+            ):
+                reservation.release()
+            settled_cost = actual_cost
+        else:
+            use_include_failed = not (
+                upstream_res.exact_cost_settled
+                or (
+                    decision.tier == Tier.TIER_3B_SPLIT
+                    and upstream_res.actual_cost_usd is None
+                )
+            )
+            settled_cost, commit_err = _commit_reservation_safe(
+                reservation,
+                actual_cost,
+                include_failed_attempts=use_include_failed,
+            )
+
+        if commit_err is not None:
+            self._record_audit_safe(
+                request_id=request_id,
+                trace_id=trace_id,
+                decision=decision,
+                outcome="blocked_budget",
+                bytes_outbound=bytes_outbound,
+                actual_cost_usd=max(settled_cost, actual_cost),
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                entities_masked_counts=entities_masked_counts,
+                provider_ids=_resolve_result_provider_ids(upstream_res),
+                warnings=warnings,
+                leak_guard_passed=True,
+                error_code="spend_blocked",
+            )
+            raise _HttpRequestError(402, "budget_error", "spend_blocked", str(commit_err)) from commit_err
+
+        self._record_audit_safe(
+            request_id=request_id,
+            trace_id=trace_id,
+            decision=decision,
+            outcome="ok",
+            bytes_outbound=bytes_outbound,
+            actual_cost_usd=settled_cost,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            entities_masked_counts=entities_masked_counts,
+            provider_ids=_resolve_result_provider_ids(upstream_res),
+            warnings=warnings,
+            leak_guard_passed=True,
+        )
+
+        if protocol == "openai":
+            resp_body: dict[str, Any] = {
+                "id": f"chatcmpl-{request_id}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": upstream_res.model or effective_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": final_text},
+                        "finish_reason": upstream_res.finish_reason or "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": upstream_res.input_tokens,
+                    "completion_tokens": upstream_res.output_tokens,
+                    "total_tokens": upstream_res.input_tokens + upstream_res.output_tokens,
+                },
+            }
+        else:
+            resp_body = {
+                "id": f"msg_{request_id}",
+                "type": "message",
+                "role": "assistant",
+                "model": upstream_res.model or effective_model,
+                "content": [{"type": "text", "text": final_text}],
+                "stop_reason": upstream_res.finish_reason or "end_turn",
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": upstream_res.input_tokens,
+                    "output_tokens": upstream_res.output_tokens,
+                },
+            }
+        self._send_json(200, resp_body, extra_headers=privacy_headers)
+
+    def _begin_sse_response(self, privacy_headers: Mapping[str, str]) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self._write_security_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Connection", "close")
+        for k, v in privacy_headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _write_sse(self, data_obj: Mapping[str, Any] | str, *, event: str | None = None) -> None:
+        lines: list[str] = []
+        if event is not None:
+            lines.append(f"event: {event}")
+        if isinstance(data_obj, str):
+            lines.append(f"data: {data_obj}")
+        else:
+            lines.append(
+                "data: " + json.dumps(data_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            )
+        frame = ("\n".join(lines) + "\n\n").encode("utf-8")
+        self.wfile.write(frame)
+        self.wfile.flush()
+
+    def _emit_sse_error(
+        self,
+        protocol: Literal["openai", "anthropic"],
+        *,
+        error_code: str,
+        message: str,
+    ) -> None:
+        safe_msg = sanitize_audit_text(message, max_length=200) or "Upstream stream terminated unexpectedly."
+        try:
+            if protocol == "anthropic":
+                self._write_sse(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "code": error_code,
+                            "message": safe_msg,
+                        },
+                    },
+                    event="error",
+                )
+            else:
+                self._write_sse(
+                    {
+                        "error": {
+                            "type": "upstream_error",
+                            "code": error_code,
+                            "message": safe_msg,
+                        }
+                    },
+                    event="error",
+                )
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _finalize_stream_audit(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        started: float,
+        decision: RoutingDecision,
+        upstream_res: UpstreamResult,
+        bytes_outbound: int,
+        entities_masked_counts: Mapping[str, int],
+        warnings: Sequence[str],
+        reservation: Reservation | None,
+        outcome: str,
+        error_code: str | None,
+    ) -> None:
+        failed = outcome != "ok"
+        actual_cost = _resolve_settled_cost(
+            decision=decision,
+            reservation=reservation,
+            upstream_res=upstream_res,
+            pricing_map=self._state.availability.pricing,
+            failed_after_dispatch=failed,
+        )
+        commit_err: BudgetExceededError | None = None
+        if upstream_res.cost_already_committed:
+            if (
+                reservation is not None
+                and reservation.status == "reserved"
+                and reservation.dispatched_attempts == 0
+            ):
+                reservation.release()
+            settled_cost = actual_cost
+        else:
+            use_include_failed = not (
+                failed
+                or upstream_res.exact_cost_settled
+                or (
+                    decision.tier == Tier.TIER_3B_SPLIT
+                    and upstream_res.actual_cost_usd is None
+                )
+            )
+            settled_cost, commit_err = _commit_reservation_safe(
+                reservation,
+                actual_cost,
+                include_failed_attempts=use_include_failed,
+            )
+
+        final_outcome = outcome
+        final_error_code = error_code
+        final_cost = settled_cost
+        if commit_err is not None:
+            if final_outcome == "ok":
+                final_outcome = "blocked_budget"
+            final_error_code = final_error_code or "spend_blocked"
+            final_cost = max(settled_cost, actual_cost)
+
+        self._record_audit_safe(
+            request_id=request_id,
+            trace_id=trace_id,
+            decision=decision,
+            outcome=final_outcome,
+            bytes_outbound=bytes_outbound,
+            actual_cost_usd=final_cost,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            entities_masked_counts=entities_masked_counts,
+            provider_ids=_resolve_result_provider_ids(upstream_res),
+            warnings=warnings,
+            leak_guard_passed=True,
+            error_code=final_error_code,
+        )
+
+    def _stream_openai_response(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        started: float,
+        decision: RoutingDecision,
+        upstream_res: UpstreamResult,
+        airlock_session: AirlockSession | None,
+        session_lock: threading.Lock | None,
+        request_clinical: bool,
+        bytes_outbound: int,
+        entities_masked_counts: Mapping[str, int],
+        warnings: Sequence[str],
+        privacy_headers: Mapping[str, str],
+        reservation: Reservation | None,
+    ) -> None:
+        created = int(time.time())
+        cmpl_id = f"chatcmpl-{request_id}"
+        model_name = upstream_res.model or decision.selected_model or "default"
+        rehydrator: StreamRehydrator | None = None
+        if airlock_session is not None:
+            assert session_lock is not None
+            with session_lock:
+                rehydrator = airlock_session.new_stream_rehydrator(
+                    exclude_date_amount=request_clinical
+                )
+        outcome = "ok"
+        error_code: str | None = None
+        headers_sent = False
+
+        try:
+            self._begin_sse_response(privacy_headers)
+            headers_sent = True
+            # Emit initial role delta frame.
+            self._write_sse(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+            )
+
+            raw_iter: Iterable[Any] = (
+                upstream_res.chunks
+                if upstream_res.chunks is not None
+                else ([upstream_res.content] if upstream_res.content else [])
+            )
+            for raw_item in raw_iter:
+                _, chunk_text = _normalize_chunk_item(raw_item)
+                if not chunk_text:
+                    continue
+                emitted = rehydrator.feed(chunk_text) if rehydrator is not None else chunk_text
+                if emitted:
+                    self._write_sse(
+                        {
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {"index": 0, "delta": {"content": emitted}, "finish_reason": None}
+                            ],
+                        }
+                    )
+
+            if rehydrator is not None:
+                tail = rehydrator.finish()
+                if tail:
+                    self._write_sse(
+                        {
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {"index": 0, "delta": {"content": tail}, "finish_reason": None}
+                            ],
+                        }
+                    )
+
+            self._write_sse(
+                {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": upstream_res.finish_reason or "stop",
+                        }
+                    ],
+                }
+            )
+            self._write_sse("[DONE]")
+        except Exception as exc:
+            outcome = "error"
+            error_code = "stream_interrupted"
+            if rehydrator is not None:
+                rehydrator.abort()
+            if headers_sent:
+                self._emit_sse_error("openai", error_code=error_code, message=str(exc))
+        finally:
+            self._finalize_stream_audit(
+                request_id=request_id,
+                trace_id=trace_id,
+                started=started,
+                decision=decision,
+                upstream_res=upstream_res,
+                bytes_outbound=bytes_outbound,
+                entities_masked_counts=entities_masked_counts,
+                warnings=warnings,
+                reservation=reservation,
+                outcome=outcome,
+                error_code=error_code,
+            )
+
+    def _stream_anthropic_response(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        started: float,
+        decision: RoutingDecision,
+        upstream_res: UpstreamResult,
+        airlock_session: AirlockSession | None,
+        session_lock: threading.Lock | None,
+        request_clinical: bool,
+        bytes_outbound: int,
+        entities_masked_counts: Mapping[str, int],
+        warnings: Sequence[str],
+        privacy_headers: Mapping[str, str],
+        reservation: Reservation | None,
+    ) -> None:
+        msg_id = f"msg_{request_id}"
+        model_name = upstream_res.model or decision.selected_model or "default"
+        block_rehydrators: dict[int, StreamRehydrator] = {}
+        started_blocks: list[int] = []
+        outcome = "ok"
+        error_code: str | None = None
+        headers_sent = False
+
+        try:
+            self._begin_sse_response(privacy_headers)
+            headers_sent = True
+            self._write_sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": model_name,
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": upstream_res.input_tokens, "output_tokens": 0},
+                    },
+                },
+                event="message_start",
+            )
+
+            raw_iter: Iterable[Any] = (
+                upstream_res.chunks
+                if upstream_res.chunks is not None
+                else ([upstream_res.content] if upstream_res.content else [])
+            )
+            for raw_item in raw_iter:
+                block_idx, chunk_text = _normalize_chunk_item(raw_item)
+                if not chunk_text:
+                    continue
+                if block_idx not in started_blocks:
+                    started_blocks.append(block_idx)
+                    if airlock_session is not None:
+                        assert session_lock is not None
+                        with session_lock:
+                            block_rehydrators[block_idx] = airlock_session.new_stream_rehydrator(
+                                exclude_date_amount=request_clinical
+                            )
+                    self._write_sse(
+                        {
+                            "type": "content_block_start",
+                            "index": block_idx,
+                            "content_block": {"type": "text", "text": ""},
+                        },
+                        event="content_block_start",
+                    )
+
+                rehydrator = block_rehydrators.get(block_idx)
+                emitted = rehydrator.feed(chunk_text) if rehydrator is not None else chunk_text
+                if emitted:
+                    self._write_sse(
+                        {
+                            "type": "content_block_delta",
+                            "index": block_idx,
+                            "delta": {"type": "text_delta", "text": emitted},
+                        },
+                        event="content_block_delta",
+                    )
+
+            for block_idx in started_blocks:
+                rehydrator = block_rehydrators.get(block_idx)
+                if rehydrator is not None:
+                    tail = rehydrator.finish()
+                    if tail:
+                        self._write_sse(
+                            {
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {"type": "text_delta", "text": tail},
+                            },
+                            event="content_block_delta",
+                        )
+                self._write_sse(
+                    {"type": "content_block_stop", "index": block_idx},
+                    event="content_block_stop",
+                )
+
+            self._write_sse(
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": upstream_res.finish_reason or "end_turn",
+                        "stop_sequence": None,
+                    },
+                    "usage": {"output_tokens": upstream_res.output_tokens},
+                },
+                event="message_delta",
+            )
+            self._write_sse({"type": "message_stop"}, event="message_stop")
+        except Exception as exc:
+            outcome = "error"
+            error_code = "stream_interrupted"
+            for reh in block_rehydrators.values():
+                reh.abort()
+            if headers_sent:
+                self._emit_sse_error("anthropic", error_code=error_code, message=str(exc))
+        finally:
+            self._finalize_stream_audit(
+                request_id=request_id,
+                trace_id=trace_id,
+                started=started,
+                decision=decision,
+                upstream_res=upstream_res,
+                bytes_outbound=bytes_outbound,
+                entities_masked_counts=entities_masked_counts,
+                warnings=warnings,
+                reservation=reservation,
+                outcome=outcome,
+                error_code=error_code,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Public PrivacyProxyServer Wrapper
+# ---------------------------------------------------------------------------
+
+
+class PrivacyProxyServer:
+    """Threaded OpenAI & Anthropic compatible local streaming privacy proxy server."""
+
+    def __init__(
+        self,
+        config: ProxyConfig | None = None,
+        *,
+        router: PrivacyRouter | None = None,
+        availability: TierAvailability | None = None,
+        dispatcher: UpstreamDispatcher | None = None,
+        ledger: AuditLedger | None = None,
+    ) -> None:
+        cfg = config if config is not None else ProxyConfig()
+        if not isinstance(cfg, ProxyConfig):
+            raise ContractValidationError("config must be a ProxyConfig instance or None.")
+
+        bind_host, bind_mode = validate_bind_host(
+            cfg.host, allow_tailscale_bind=cfg.allow_tailscale_bind
+        )
+        token = load_bearer_token(
+            token_file=cfg.token_file,
+            token_env_var=cfg.token_env_var,
+            bearer_token=cfg.bearer_token,
+        )
+        if (bind_mode == "tailscale" or cfg.allow_tailscale_bind) and token is None:
+            raise ProxyAuthError(
+                "Tailscale CGNAT bind requires a high-entropy bearer token from a 0600 token file "
+                "or explicit secret environment variable."
+            )
+
+        self._temp_audit_dir: tempfile.TemporaryDirectory[str] | None = None
+        if ledger is not None:
+            resolved_ledger = ledger
+        elif cfg.audit_ledger_path is not None:
+            resolved_ledger = AuditLedger(cfg.audit_ledger_path)
+        else:
+            self._temp_audit_dir = tempfile.TemporaryDirectory(prefix="privacy_proxy_audit_")
+            resolved_ledger = AuditLedger(Path(self._temp_audit_dir.name) / "audit.jsonl")
+
+        airlock_cfg = cfg.airlock_config or AirlockConfig(mode=cfg.airlock_mode)
+        self._state = _ProxyRuntimeState(
+            config=cfg,
+            bind_host=bind_host,
+            bind_mode=bind_mode,
+            bearer_token=token,
+            router=router or PrivacyRouter(),
+            availability=availability or TierAvailability(),
+            dispatcher=dispatcher or HttpUpstreamDispatcher(),
+            ledger=resolved_ledger,
+            sessions=_SessionStore(
+                airlock_config=airlock_cfg,
+                max_sessions=cfg.max_sessions,
+                ttl_s=cfg.session_ttl_s,
+            ),
+        )
+        self._httpd: _PrivacyThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def host(self) -> str:
+        return self._state.bind_host
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self._state.config.port
+
+    @property
+    def bind_mode(self) -> Literal["loopback", "tailscale"]:
+        return self._state.bind_mode
+
+    @property
+    def auth_required(self) -> bool:
+        return self._state.bearer_token is not None
+
+    @property
+    def ledger(self) -> AuditLedger:
+        return self._state.ledger
+
+    @property
+    def base_url(self) -> str:
+        ip = ipaddress.ip_address(self.host)
+        if isinstance(ip, ipaddress.IPv6Address):
+            return f"http://[{self.host}]:{self.port}"
+        return f"http://{self.host}:{self.port}"
+
+    def _bind_httpd(self) -> _PrivacyThreadingHTTPServer:
+        if self._httpd is None:
+            self._httpd = _PrivacyThreadingHTTPServer(
+                (self._state.bind_host, self._state.config.port),
+                _PrivacyProxyRequestHandler,
+                proxy_state=self._state,
+            )
+        return self._httpd
+
+    def start(self) -> None:
+        """Bind the server socket and start serving requests in a background daemon thread."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            httpd = self._bind_httpd()
+            self._thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                name="privacy-proxy-server",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def serve_forever(self) -> None:
+        """Bind and serve requests synchronously until `shutdown()` or KeyboardInterrupt."""
+        httpd = self._bind_httpd()
+        try:
+            httpd.serve_forever(poll_interval=0.2)
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        """Stop the server thread, close the listening socket, and clean up temporary state."""
+        with self._lock:
+            httpd = self._httpd
+            thread = self._thread
+            self._httpd = None
+            self._thread = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+        if self._temp_audit_dir is not None:
+            self._temp_audit_dir.cleanup()
+            self._temp_audit_dir = None
+
+    def __enter__(self) -> PrivacyProxyServer:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.shutdown()
+
+
+__all__ = [
+    "DEFAULT_MAX_BODY_BYTES",
+    "DEFAULT_MAX_SSE_LINE_BYTES",
+    "DEFAULT_MAX_SSE_STREAM_BYTES",
+    "DEFAULT_PROXY_HOST",
+    "DEFAULT_PROXY_PORT",
+    "DEFAULT_REQUEST_TIMEOUT_S",
+    "DEFAULT_SESSION_TTL_S",
+    "HttpUpstreamDispatcher",
+    "MIN_BEARER_TOKEN_LEN",
+    "MultiTierDispatcher",
+    "PrivacyProxyServer",
+    "ProxyAuthError",
+    "ProxyBindError",
+    "ProxyConfig",
+    "ProxyError",
+    "SECURITY_HEADERS",
+    "UpstreamDispatchError",
+    "UpstreamDispatcher",
+    "UpstreamEndpoint",
+    "UpstreamRequest",
+    "UpstreamResult",
+    "UpstreamUnavailableError",
+    "load_bearer_token",
+    "parse_strict_json",
+    "resolve_preset_and_model",
+    "validate_bearer_token_strength",
+    "validate_bind_host",
+    "validate_host_header",
+]

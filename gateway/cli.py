@@ -22,6 +22,7 @@ from gateway.models import (
 from gateway.policy import filter_messages
 from gateway.redactor import redact_pii_and_secrets
 from gateway.sources.jsonl_source import JsonlMessageSource
+from gateway.v2_cli import dispatch_v2_command, register_v2_subparsers
 
 EX_TEMPFAIL = 75
 
@@ -297,12 +298,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--audit-stats", action="store_true", help="Print local Layer-1 filter counts to stderr only.")
     p_query.set_defaults(func=cmd_query)
 
+    register_v2_subparsers(sub)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    v2_rc = dispatch_v2_command(args)
+    if v2_rc is not None:
+        return v2_rc
     try:
         return int(args.func(args))
     except (GatewayConfigError, PrivacyLeakError, GatewayRefusalError, ValueError) as exc:

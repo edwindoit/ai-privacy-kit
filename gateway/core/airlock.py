@@ -1,0 +1,3008 @@
+"""Bidirectional Local Airlock & Streaming Re-Hydrator (Python 3 stdlib core).
+
+Implements reversible session-isolated pseudonymization in two A/B benchmarkable
+modes:
+- ``mode="typed_token"``: unambiguous canonical tokens (``<<PERSON_1>>``,
+  ``<<ORG_1>>``, ``<<LOC_1>>``, ``<<EMAIL_1>>``, ``<<PHONE_1>>``, ``<<IBAN_1>>``,
+  ``<<NATIONAL_ID_1>>``, ``<<CARD_1>>``, ``<<SECRET_1>>``, ``<<DATE_1>>``,
+  ``<<AMOUNT_1>>``).
+- ``mode="plausible_surrogate"``: deterministic RFC-2606-safe plausible synthetic
+  surrogates (fictional names/orgs/locations, ``person1@example.invalid``,
+  safe synthetic phone/IBAN/ID/card/date/amount forms), strictly bijective within
+  each session.
+
+Hardened P1 safety guarantees:
+1. Clinical/Medical Numeric Guard: never shifts or scales numbers or dates in
+   clinical/medical contexts (lab units, dosages, biomarkers, ages, reference
+   ranges), and disables derived rescaling on percentages and ratios.
+2. Strict Per-Session Isolation: every ``AirlockSession`` owns an isolated
+   bijective ``SessionVault``; tokens or surrogates from session A never resolve
+   in session B.
+3. Optional Lazy-Imported Plugins: ``EncryptedVaultStore`` (AES-256-GCM via
+   optional ``cryptography``, fresh 96-bit nonce, ``0600`` atomic writes,
+   symlink refusal) and ``GlinerSpanDetector`` (via optional ``gliner``) both
+   fail closed with ``OptionalDependencyError`` when unavailable.
+4. Safe Streaming Re-Hydrator (``StreamRehydrator``): buffers ambiguous prefix
+   tails across arbitrary chunk boundaries (including 1-char splits), enforces a
+   bounded holdback buffer, and supports safe ``finish()`` / ``abort()``.
+5. Cumulative Multi-Turn Quasi-Identifier Guard: tracks unique identifying
+   descriptors across turns and emits ``QuasiIdentifierWarning`` recommending
+   Tier 3B Semantic Splitter when the cumulative threshold is exceeded.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import errno
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, runtime_checkable
+
+from ..privacy_bench.models import PipelineTrace, PrivacyPipeline, ProviderCall, Scenario
+from ..redactor import (
+    IBAN_LENGTHS,
+    is_valid_bsn,
+    is_valid_iban,
+    is_valid_luhn,
+    redact_pii_and_secrets,
+)
+
+
+AirlockMode = Literal["typed_token", "plausible_surrogate"]
+
+ENTITY_TYPES: tuple[str, ...] = (
+    "PERSON",
+    "ORG",
+    "LOC",
+    "EMAIL",
+    "PHONE",
+    "IBAN",
+    "NATIONAL_ID",
+    "CARD",
+    "SECRET",
+    "DATE",
+    "AMOUNT",
+)
+
+_ENTITY_PRIORITY: dict[str, int] = {
+    "SECRET": 110,
+    "IBAN": 100,
+    "CARD": 95,
+    "NATIONAL_ID": 90,
+    "EMAIL": 85,
+    "PHONE": 80,
+    "PERSON": 70,
+    "ORG": 60,
+    "LOC": 50,
+    "DATE": 40,
+    "AMOUNT": 35,
+}
+
+TYPED_TOKEN_RE = re.compile(
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>"
+)
+
+VAULT_FILE_MAGIC = b"OAV1"
+VAULT_SCHEMA_VERSION = "airlock_vault.v1"
+DEFAULT_MAX_HOLDBACK_CHARS = 128
+MAX_MASK_LEN = 128
+
+DEFAULT_AIRLOCK_SYSTEM_PROMPT = (
+    "You are a careful, high-precision specialist assistant. "
+    "Provide structured, actionable, domain-accurate guidance tailored to the user's request. "
+    "Preserve any placeholder tokens or entity names from the prompt exactly as written."
+)
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class AirlockError(RuntimeError):
+    """Base error for Local Airlock failures."""
+
+
+class OptionalDependencyError(AirlockError):
+    """Raised fail-closed when an optional third-party plugin dependency is missing."""
+
+
+class AirlockSecurityError(AirlockError):
+    """Raised on vault integrity, symlink refusal, or outbound leak violations."""
+
+
+# ---------------------------------------------------------------------------
+# Built-in RFC-2606-Safe Synthetic Surrogate Pools (100% generic/fictional)
+# ---------------------------------------------------------------------------
+
+_SYNTH_FIRST_NAMES: tuple[str, ...] = (
+    "Alex", "Clara", "Jonas", "Maya", "Liam", "Hannah", "Noah", "Tessa",
+    "Owen", "Freya", "Devon", "Nadia", "Theo", "Iris", "Caleb", "Sora",
+    "Milan", "Kira", "Rowan", "Lina", "Gideon", "Vera", "Dorian", "Elise",
+)
+
+_SYNTH_LAST_NAMES: tuple[str, ...] = (
+    "Mercer", "Vance", "Lind", "Novak", "Koster", "Berg", "Sterling", "Veld",
+    "Richter", "Halvorsen", "Brooks", "Alverez", "Lindstrom", "Callaghan", "Moreau", "Takahashi",
+    "De Vries", "Okafor", "Gallagher", "Holm", "Park", "Solis", "Krell", "Sorensen",
+)
+
+_SYNTH_PERSONS: tuple[str, ...] = tuple(
+    f"{first} {last}"
+    for first in _SYNTH_FIRST_NAMES
+    for last in _SYNTH_LAST_NAMES
+)
+
+_SYNTH_ORGS: tuple[str, ...] = (
+    "Northbridge Holdings",
+    "Alder Creek Partners",
+    "Bluewater Systems",
+    "Cedarline Logistics",
+    "Silverleaf Advisory",
+    "Oakridge Labs",
+    "Summitcrest Group",
+    "Harborview Solutions",
+    "Pinecrest Ventures",
+    "Clearwater Analytics",
+    "Meadowbrook Industries",
+    "Redwood Dynamics",
+    "Stonebridge Medical Center",
+    "Riverbend Technologies",
+    "Suncrest Consulting",
+    "Briarwood Enterprises",
+)
+
+_SYNTH_LOCS: tuple[str, ...] = (
+    "Westport",
+    "Brookhaven",
+    "Fairview",
+    "Clearfield",
+    "Oakton",
+    "Riverton",
+    "Hillcrest",
+    "Lakeview",
+    "Springdale",
+    "Ashford",
+    "Maplewood",
+    "Stonebridge",
+    "Northvale",
+    "Crestview",
+    "Millbrook",
+    "Bayshore",
+)
+
+
+# ---------------------------------------------------------------------------
+# Core Data Contracts
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EntitySpan:
+    """One detected sensitive entity span within an input text."""
+
+    start: int
+    end: int
+    label: str
+    text: str
+    source: str = "heuristic"
+    confidence: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.label not in _ENTITY_PRIORITY:
+            raise ValueError(f"Unsupported entity label {self.label!r}; valid: {ENTITY_TYPES}")
+        if self.start < 0 or self.end <= self.start:
+            raise ValueError(f"Invalid span bounds ({self.start}, {self.end})")
+
+
+@dataclass(frozen=True)
+class QuasiIdentifierWarning:
+    """Sanitized privacy warning (never echoes raw PII values)."""
+
+    code: str
+    severity: Literal["info", "warn", "block"]
+    message: str
+    turn_count: int = 1
+    cumulative_categories: tuple[str, ...] = ()
+    recommended_tier: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "turn_count": self.turn_count,
+            "cumulative_categories": list(self.cumulative_categories),
+            "recommended_tier": self.recommended_tier,
+        }
+
+
+@dataclass(frozen=True)
+class MaskResult:
+    """Structured output of one Airlock masking pass."""
+
+    masked_text: str
+    session_id: str
+    mode: AirlockMode
+    entity_counts: dict[str, int]
+    clinical_guard_triggered: bool
+    numeric_perturbation_applied: bool
+    date_perturbation_applied: bool
+    warnings: tuple[QuasiIdentifierWarning, ...] = ()
+    spans: tuple[EntitySpan, ...] = ()
+
+
+@dataclass(frozen=True)
+class AirlockConfig:
+    """Configuration controlling masking, perturbation guards, and QI thresholds."""
+
+    mode: AirlockMode = "typed_token"
+    enable_numeric_perturbation: bool = True
+    enable_date_perturbation: bool = True
+    preserve_weekday: bool = True
+    qi_warning_threshold: int = 3
+    qi_block_threshold: int = 5
+    max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS
+    strict_outbound_leak_check: bool = True
+    hard_redact_secrets: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Clinical / Medical Numeric Guard & Percentage / Ratio Guard (P1)
+# ---------------------------------------------------------------------------
+
+_CLINICAL_UNIT_RE = re.compile(
+    r"(?:"
+    r"\b(?:mg/dL|mmol/L|mIU/L|IU/mL|IU/L|U/L|ng/mL|pg/mL|[uµ]g/mL|g/L|g/dL|"
+    r"mL/min(?:/1\.73\s?m2)?|mg/mg|mEq/L|kU/L|pmol/L|nmol/L|[uµ]mol/L|"
+    r"cells/[uµ]L|copies/mL|mmHg|bpm|SpO2|mg/kg(?:/day)?)\b"
+    r"|\b\d+(?:\.\d+)?[ \t]*(?:mg|mcg|µg|ug|mL|IU|mEq|tablets?|capsules?|pills?|injections?|infusions?|puffs?|drops?)\b"
+    r"|\b(?:insulin|glargine|lispro|aspart|detemir|degludec|heparin|bolus|basal)\b[^.\n]{0,30}\b\d+(?:\.\d+)?[ \t]*(?:u|units?)\b"
+    r"|\b\d+(?:\.\d+)?[ \t]*units?\b(?=[ \t]+(?:of[ \t]+(?:insulin|heparin)|insulin|heparin|daily|bid|tid|qid|qhs|prn|sc|subq|subcutaneous|iv|im|before|after|at[ \t]+bedtime|morning|evening)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_CLINICAL_BIOMARKER_RE = re.compile(
+    r"\b(?:"
+    r"HbA1c|A1C|TSH|free\s+T[34]|CRP|hs-CRP|ESR|eGFR|creatinine|ferritin|"
+    r"anti-dsDNA|dsDNA|complement\s+C[34]|UPCR|proteinuria|protein-to-creatinine|"
+    r"albumin|bilirubin|hemoglobin|hematocrit|platelets|LDL|HDL|triglycerides|"
+    r"cortisol|potassium|magnesium|INR|QT-prolongation|ECG|EKG|IOP|OCT|"
+    r"insulin|glucose|glycemic|hypoglycemi\w*|hyperglycemi\w*|"
+    r"injection|injections|infusion|infusions|tablet|tablets|capsule|capsules|pill|pills|"
+    r"prescription|medication|medications|rx|diagnosis|diagnoses|symptom|symptoms|"
+    r"biopsy|mri|serum|urine|bmi|spo2|cbc|wbc|rbc|viral\s+load|"
+    r"blood\s+(?:and\s+urine\s+panel|panel|test|tests|work|count|pressure|sugar|glucose|draw|sample|level)|"
+    r"(?:metabolic|lipid|chemistry|renal|liver|thyroid|coagulation|lab)\s+panel|"
+    r"(?:clinical|diagnostic|pathology|hematology)\s+lab|"
+    r"labs?\s+(?:from|results?|values?|tests?|work|report|drawn|collected)|"
+    r"(?:ct\s+(?:scan|imaging|angiogram|chest|head|abdomen|pelvis)|(?:chest|head|brain|abdomen|pelvis)\s+ct)|"
+    r"(?:bp|blood\s+pressure)\s*[:=]?\s*\d{2,3}\s*/\s*\d{2,3}|"
+    r"(?:hr|heart\s+rate)\s*[:=]?\s*\d{2,3}(?:\s*bpm)?|"
+    r"rheumatology|nephrology|ophthalmology|endocrinology|cardiology|oncology|lupus|SLE|immunosuppress\w*|"
+    r"prednisone|hydroxychloroquine|sertraline|mycophenolate|metformin|levothyroxine|"
+    r"reference\s+range|dosage|dose|dosing|tapering|taper|patient\s*:|biomarker|"
+    r"microsurgery|malar\s+rash|joint\s+swelling|visual\s+halos|hand\s+tremor"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AGE_OR_REFRANGE_RE = re.compile(
+    r"(?:\b(?:age|aged)\s+\d{1,3}\b|\b\d{1,3}-year-old\b|\bref(?:erence)?\s+range\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:-|–|to)\s*\d+(?:\.\d+)?\s*(?:mg/dL|mmol/L|mIU/L|U/L|ng/mL|g/L|mmHg|%)\b)",
+    re.IGNORECASE,
+)
+
+_RATIO_OR_PERCENT_SUFFIX_RE = re.compile(
+    r"^(?:[.,]\d+)?[ \t]*(?:%|percent|percentage|bps|basis\s+points|[x×](?![a-z0-9])|ratio\b|multiple\b|fold\b|-in-\d+)",
+    re.IGNORECASE,
+)
+
+_RATIO_OR_PERCENT_PREFIX_RE = re.compile(
+    r"(?:\bratio(?:\s+of)?|\bmultiple(?:\s+of)?|\bmargin(?:\s+of)?|\bchurn(?:\s+of|\s+under)?|"
+    r"\bdiscount(?:\s+of)?|\bacceleration|\bearn-out|\bretention|\b1-in-)[ \t]*(?:\d+[.,])?$",
+    re.IGNORECASE,
+)
+
+_MEASUREMENT_UNIT_AFTER_RE = re.compile(
+    r"^[ \t]*(?:mg/dL|mmol/L|mIU/L|IU/mL|IU/L|U/L|ng/mL|pg/mL|[uµ]g/mL|g/L|g/dL|"
+    r"mL/min(?:/1\.73\s?m2)?|mg/mg|mEq/L|kU/L|pmol/L|nmol/L|[uµ]mol/L|"
+    r"cells/[uµ]L|copies/mL|mmHg|bpm|SpO2|mg/kg(?:/day)?|"
+    r"(?:mg|mcg|µg|ug|mL|IU|mEq|units?|cc|kg|cm|mm|dL|L)\b|"
+    r"/(?:L|mL|dL|[uµ]L)\b|%)",
+    re.IGNORECASE,
+)
+
+_CLINICAL_MARKER_BEFORE_RE = re.compile(
+    r"\b(?:HbA1c|A1C|TSH|CRP|hs-CRP|ESR|eGFR|creatinine|ferritin|anti-dsDNA|dsDNA|"
+    r"UPCR|albumin|bilirubin|hemoglobin|hematocrit|platelets|LDL|HDL|triglycerides|"
+    r"cortisol|potassium|magnesium|INR|insulin|glucose|dose|dosage|dosing|WBC|RBC|CBC|"
+    r"BP|HR|BMI|SpO2|ALT|AST|viral\s+load|copies|titer|count|serum|urine|lab|labs)"
+    r"[ \t]*[:=]?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_clinical_or_measurement_adjacent(text: str, start: int, end: int) -> bool:
+    """Return True when `[start:end]` is a decimal or sits next to clinical/lab markers or units."""
+    before = text[max(0, start - 32) : start]
+    after = text[end : min(len(text), end + 28)]
+    # Reject decimal/fractional continuations (both dot and comma decimals, and blood-pressure slashes).
+    if re.search(r"\d[.,]$", before) or re.match(r"^[.,]\d", after):
+        return True
+    if re.search(r"\d[ \t]*/[ \t]*$", before) or re.match(r"^[ \t]*/[ \t]*\d", after):
+        return True
+    if _MEASUREMENT_UNIT_AFTER_RE.match(after):
+        return True
+    if _CLINICAL_MARKER_BEFORE_RE.search(before):
+        return True
+    return False
+
+
+def is_clinical_context(text: str, *, domain: str | None = None) -> bool:
+    """Return True when `text` or `domain` indicates clinical/medical data.
+
+    When True, ALL numeric scaling and date shifting MUST be disabled to protect
+    diagnostic lab values, dosages, ages, timelines, and reference ranges.
+    """
+    if domain and domain.strip().lower() in {"health", "health_medical", "medical", "clinical"}:
+        return True
+    if not text:
+        return False
+    if _CLINICAL_UNIT_RE.search(text):
+        return True
+    if _CLINICAL_BIOMARKER_RE.search(text):
+        return True
+    if _AGE_OR_REFRANGE_RE.search(text):
+        # Age alone can appear in HR/general text; pair with a second medical cue unless ref range.
+        if re.search(r"\bref(?:erence)?\s+range\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def is_percentage_or_ratio(text: str, start: int, end: int) -> bool:
+    """Return True when span `[start:end]` (or its enclosing decimal number) is a percentage/ratio."""
+    n = len(text)
+    exp_start, exp_end = start, end
+    # Expand across enclosing numeric/decimal characters so `12` or `.5` in `12.5%` is protected in full.
+    while exp_start > 0 and (
+        text[exp_start - 1].isdigit()
+        or (
+            text[exp_start - 1] in ".,"
+            and exp_start >= 2
+            and text[exp_start - 2].isdigit()
+            and exp_start < n
+            and text[exp_start].isdigit()
+        )
+    ):
+        exp_start -= 1
+    while exp_end < n and (
+        text[exp_end].isdigit()
+        or (
+            text[exp_end] in ".,"
+            and exp_end > 0
+            and text[exp_end - 1].isdigit()
+            and exp_end + 1 < n
+            and text[exp_end + 1].isdigit()
+        )
+    ):
+        exp_end += 1
+
+    snippet = text[exp_start:exp_end]
+    if "%" in snippet or re.search(r"\b(?:ratio|multiple)\b", snippet, re.IGNORECASE):
+        return True
+    if re.search(r"\d\s*[x×]\b", snippet, re.IGNORECASE):
+        return True
+    before = text[max(0, exp_start - 32) : exp_start]
+    after = text[exp_end : min(n, exp_end + 24)]
+    if _RATIO_OR_PERCENT_SUFFIX_RE.match(after):
+        return True
+    if _RATIO_OR_PERCENT_PREFIX_RE.search(before):
+        return True
+    return False
+
+
+def is_protected_numeric_span(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    domain: str | None = None,
+) -> bool:
+    """Return True if `[start:end]` MUST NOT be shifted or scaled."""
+    if is_clinical_context(text, domain=domain):
+        return True
+    if is_percentage_or_ratio(text, start, end):
+        return True
+    if _is_clinical_or_measurement_adjacent(text, start, end):
+        return True
+    window = text[max(0, start - 28) : min(len(text), end + 28)]
+    if (
+        _CLINICAL_UNIT_RE.search(window)
+        or _CLINICAL_BIOMARKER_RE.search(window)
+        or _AGE_OR_REFRANGE_RE.search(window)
+    ):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Deterministic / Heuristic Span Detection + Optional GLiNER Plugin
+# ---------------------------------------------------------------------------
+
+_HSEP = r"[ \t\u00a0-]"
+
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PROVIDER_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|xapp-\d-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|ph[cx]_[A-Za-z0-9]{20,}"
+    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
+    r"|(?i:https://hooks\.slack\.com/services/)T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
+    re.IGNORECASE,
+)
+_LABELED_SECRET_RE = re.compile(
+    r"\b(?:api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|wachtwoord|passphrase)"
+    r"[ \t]*[:=][ \t]*"
+    r"(?:([\"'])([^\"'\r\n]{6,})\1|()([^\s\"'`,;)}]{6,}))",
+    re.IGNORECASE,
+)
+_OTP_FORWARD_RE = re.compile(
+    r"\b(?:otp|one[- ]?time(?: pass(?:word|code)| code)?|verification code|verificatiecode|"
+    r"inlogcode|bevestigingscode|security code|beveiligingscode|2fa(?: code)?|mfa(?: code)?|"
+    r"auth(?:entication)? code|login code|pin(?:code)?|sms[- ]?code|passcode)\b"
+    r"(?:[ \t]+(?:for|voor)[ \t]+\S+)?"
+    r"(?:[ \t]*(?:is|[:=#-])[ \t]*|[ \t]+)"
+    r"(?:\*\*|[`\"'*])?"
+    r"(?<!\d)(\d{4}[ \t\u00a0-]\d{4}|\d{3}[ \t\u00a0-]\d{3}|\d{4,8})(?!\d)",
+    re.IGNORECASE,
+)
+_OTP_REVERSE_RE = re.compile(
+    r"(?<!\d)(\d{4}[ \t\u00a0-]\d{4}|\d{3}[ \t\u00a0-]\d{3}|\d{6,8})(?!\d)"
+    r"(?:\*\*|[`\"'*])?[ \t]+(?:is[ \t]+(?:your|je|uw)[ \t]+(?:[\w-]+[ \t]+)?(?:otp|verification|verificatie|"
+    r"inlog|bevestigings|security|beveiligings|2fa|mfa|login|auth(?:entication)?)[ \t]*code\b)",
+    re.IGNORECASE,
+)
+_NON_SECRET_WORDS = frozenset({
+    "none", "null", "true", "false", "empty", "missing", "redacted", "required", "optional",
+    "set", "unset", "changed", "reset", "expired", "unknown", "invalid", "rotated", "enabled",
+    "disabled",
+})
+_URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"^https?://([^/?#]+)@", re.IGNORECASE)
+_NESTED_URL_USERINFO_RE = re.compile(r"https?://([^/?#\s]+)@", re.IGNORECASE)
+_PCT_TOKEN_RE = re.compile(r"[^\s<>\"'`|)\]()]+%[0-9A-Fa-f]{2}[^\s<>\"'`|)\]()]*")
+
+
+def _trim_balanced_url(raw: str) -> str:
+    """Trim trailing sentence punctuation and unmatched closing parens/brackets from a URL."""
+    url = raw
+    while url:
+        if url[-1] in ".,;:!?":
+            url = url[:-1]
+            continue
+        if url[-1] == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+            continue
+        if url[-1] == "]" and url.count("]") > url.count("["):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def _iter_url_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    """Yield `(start, end, url_str)` with balanced-parenthesis/bracket URL scanning."""
+    for m in _URL_RE.finditer(text):
+        url_str = _trim_balanced_url(m.group(0))
+        if url_str:
+            yield m.start(), m.start() + len(url_str), url_str
+_SENSITIVE_EXACT_PARAMS = frozenset({
+    "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
+    "otp", "jwt", "apikey", "accesstoken", "authcode", "clientsecret", "magic", "magiclink",
+    "bearer", "sessionid", "session_id",
+})
+_SENSITIVE_PARAM_PARTS = frozenset({
+    "token", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd", "otp",
+    "jwt", "bearer", "session", "magic",
+})
+_SENSITIVE_CODE_PREFIXES = frozenset({
+    "auth", "verify", "verification", "login", "oauth", "otp", "access", "reset", "invite",
+    "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
+})
+
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
+)
+_NON_EMAIL_TLDS = frozenset({
+    "py", "js", "ts", "tsx", "jsx", "json", "md", "yaml", "yml", "toml", "txt", "sh", "css",
+    "html", "xml", "svg", "png", "jpg", "jpeg", "pdf", "zip", "log", "sql", "db", "csv",
+})
+
+_IBAN_START_RE = re.compile(rf"(?<![A-Za-z0-9])([A-Za-z]{{2}}\d{{2}})(?={_HSEP}?[A-Za-z0-9])")
+_CARD_CANDIDATE_RE = re.compile(
+    rf"(?<![A-Za-z0-9._/#-])(?<!\d:)((?:\d{_HSEP}?){{12,18}}\d)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
+)
+_CARD_GROUPING_RE = re.compile(
+    rf"^(?:\d{{13,19}}|\d{{4}}(?:{_HSEP}\d{{4}}){{2,3}}(?:{_HSEP}\d{{1,3}})?|\d{{4}}{_HSEP}\d{{6}}{_HSEP}\d{{4,5}})$"
+)
+_PHONE_INTL_RE = re.compile(
+    r"(?<![A-Za-z0-9_+-])(?<!\d:)"
+    r"((?:\+|00)[1-9]\d{0,2}(?:[ \t\u00a0.-]{1,3}\(0\)|\(0\))?(?:[ \t\u00a0.-]{1,3}(?:\(\d{1,4}\)|\d{1,4})|\(\d{1,4}\)|\d{1,4}){2,5})"
+    r"(?![A-Za-z0-9_-]|:\d)"
+)
+_PHONE_DOMESTIC_RE = re.compile(
+    r"(?<![A-Za-z0-9._/#+-])(?<!\d:)"
+    r"((?:\(0[1-9]\d{0,2}\)[ \t\u00a0.-]{0,3}(?:\d{2,4}(?:[ \t\u00a0.-]{1,3}\d{2,4}){1,3}|\d{6,8})"
+    r"|0[1-9]\d{0,2}[ \t\u00a0.-]{1,3}\d{6,8}"
+    r"|0[1-9]\d{0,2}(?:[ \t\u00a0.-]{1,3}\d{2,4}){2,4}"
+    r"|0[1-9]\d{8}"
+    r"|\([2-9]\d{2}\)[ \t\u00a0.-]{0,3}\d{3}[ \t\u00a0.-]{1,3}\d{4}))"
+    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
+)
+_BSN_LABELED_RE = re.compile(
+    r"\b(?:bsn|burgerservicenummer)\b(?:[ \t-]+(?:nummer|nr\.?|number))?[ \t]*[:=#-]?[ \t]*"
+    r"(?<!\d)(\d{9}|\d{4}[ .\-]\d{2}[ .\-]\d{3})(?!\d)",
+    re.IGNORECASE,
+)
+_BSN_STANDALONE_RE = re.compile(
+    r"(?<![A-Za-z0-9._/#+-])(?<!\d:)(\d{9})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
+)
+_SSN_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
+_NON_PII_ID_PREFIX_RE = re.compile(
+    r"\b(?:order|bestelling|invoice|factuur|ticket|issue|pr|pull|commit|ref|reference|"
+    r"tracking|track|parcel|pakket|kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
+    r"(?:[ \t-]+(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    re.IGNORECASE,
+)
+_DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})$")
+_IPV4_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){3}$")
+
+# Generic European/English person-name patterns (zero hardcoded personal names).
+_NAME_PARTICLES = r"(?:van(?:[ \t]+d(?:er|en))?|de|den|ter|ten|von|zu|la|le|du|di|da)"
+_PERSON_CORE = rf"(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.)[ \t]+)?[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+"
+
+_LABELED_PERSON_RE = re.compile(
+    r"\b(?:Patient|Employee|Client|Founder|Taxpayer|Subject(?:[ \t]+executive)?|"
+    r"Lead[ \t]+(?:deal|HR)[ \t]+contact|Bid[ \t]+owner|Follow-up[ \t]+for|"
+    r"Prepared[ \t]+for(?:[ \t]+(?:CFO|CEO|CTO|COO|VP[ \t]+\w+))?|"
+    r"Contact|Author|Sender|Recipient|Manager|Executive)"
+    rf"[ \t]*(?::[ \t]*|[ \t]+)({_PERSON_CORE})\b"
+)
+_HONORIFIC_PERSON_RE = re.compile(
+    rf"\b((?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.)[ \t]+[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+)\b"
+)
+_PERSON_BEFORE_EMAIL_RE = re.compile(
+    rf"\b({_PERSON_CORE})(?=[ \t]*\([^)\r\n]*[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}})"
+)
+_PERSON_BEFORE_TITLE_RE = re.compile(
+    rf"\b({_PERSON_CORE})(?=[ \t]*,[ \t]*(?:VP|SVP|EVP|CEO|CFO|CTO|COO|CIO|Director|Head|Partner|Founder)\b)"
+)
+
+_PERSON_FALSE_POSITIVES = frozenset({
+    "Private Context", "Follow Up", "Series A", "Series B", "Box 3", "Box 2",
+    "Dutch Law", "Material Adverse", "Principal Architect", "Senior Risk",
+    "Risk Auditor", "Engineering Platform", "Board Room", "Dataroom Api",
+    "University Clinic", "Medical Center", "Project Cobalt",
+})
+
+# Generic organization patterns.
+_ORG_SUFFIX_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9&-]+(?:[ \t]+[A-Z][A-Za-z0-9&-]+){0,3}[ \t]+"
+    r"(?:B\.V\.|N\.V\.|Inc\.|Ltd\.|LLC|GmbH|AG|Plc|Corp\.|"
+    r"Systems|Analytics|Robotics|BioCompute|Holdings|Partners|Ventures|Group|"
+    r"Technologies|Labs|Solutions|Energy|Industries|Dynamics|Advisory|Logistics))(?![A-Za-z0-9])"
+)
+_ORG_CLINIC_RE = re.compile(
+    r"\b((?:University[ \t]+(?:Clinic|Hospital|Medical[ \t]+Center)|"
+    r"[A-Z][a-z]+[ \t]+(?:Medical[ \t]+Center|Hospital|Clinic))"
+    r"(?:[ \t]+[A-Z][a-z]+)?)\b"
+)
+_ORG_LABELED_RE = re.compile(
+    r"\b(?:Company|Employer|Organization|Vendor)[ \t]*:[ \t]*"
+    r"([A-Z][A-Za-z0-9&-]+(?:[ \t]+[A-Z][A-Za-z0-9&-]+){0,3})(?=[ \t]*(?:\(|,|\.|\n|$))"
+)
+_ORG_PROJECT_RE = re.compile(r"\b(Project[ \t]+[A-Z][A-Za-z0-9-]+)\b")
+
+_ORG_STOP_WORDS = frozenset({
+    "Private", "Context", "Subject", "Patient", "Employee", "Client", "Founder",
+    "Taxpayer", "Confidential", "Prepared", "Internal", "External", "Current",
+    "Senior", "Junior", "Principal", "General", "Dutch", "Swiss", "French", "German",
+})
+
+# Generic location patterns (postal codes + preposition-anchored proper place names).
+_POSTAL_CODE_NL_RE = re.compile(
+    r"(?:(?:postal[ \t]+code|postcode)[ \t]*[:#]?[ \t]*)(\d{4}[ \t]?[A-Z]{2})\b",
+    re.IGNORECASE,
+)
+_LOC_PREPOSITION_RE = re.compile(
+    r"\b(?:in|from|to|offsite[ \t]+in|relocated[ \t]+from|office[ \t]+in)[ \t]+"
+    r"([A-Z][a-z]{2,}(?:-[A-Z][a-z]+)?(?:[ \t]+[A-Z][a-z]{2,}){0,2})(?=[ \t]*(?:\(\d{4,5}\)|[,.;:)\s]|$))"
+)
+_LOC_STOP_WORDS = frozenset({
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December", "Monday", "Tuesday", "Wednesday",
+    "Thursday", "Friday", "Saturday", "Sunday", "Box", "Phase", "Round", "Turn",
+    "Series", "Board", "Dutch", "Swiss", "French", "German", "English", "European",
+    "Enterprise", "Private", "Public", "Internal", "External", "Senior", "Junior",
+    "Principal", "Confidential", "Project", "University", "Engineering", "Material",
+    "Option", "Clinical", "Medical", "Legal", "Treaty", "Annual", "Monthly", "Weekly",
+})
+
+# Non-clinical ISO date and currency amount patterns.
+_ISO_DATE_RE = re.compile(
+    r"(?<![0-9-])((?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))(?![0-9-])"
+)
+_CURRENCY_AMOUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    r"(?:EUR|USD|CHF|GBP)[ \t]*\d{1,3}(?:,\d{3})*(?:\.\d+)?(?:[ \t]?[kKmMbB])?"
+    r"|(?:EUR|USD|CHF|GBP)[ \t]*\d+(?:\.\d+)?(?:[ \t]?[kKmMbB])?"
+    r"|[€$£][ \t]*\d{1,3}(?:,\d{3})*(?:\.\d+)?(?:[ \t]?[kKmMbB])?"
+    r"|[€$£][ \t]*\d+(?:\.\d+)?(?:[ \t]?[kKmMbB])?"
+    r")(?![A-Za-z0-9%]|[.,]\d)"
+)
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
+    if low in _SENSITIVE_EXACT_PARAMS or snake in _SENSITIVE_EXACT_PARAMS:
+        return True
+    parts = [p for p in re.split(r"[_.-]+", snake) if p]
+    if any(p in _SENSITIVE_PARAM_PARTS for p in parts):
+        return True
+    if "code" in parts and any(p in _SENSITIVE_CODE_PREFIXES for p in parts):
+        return True
+    return False
+
+
+def _unquote_deep(value: str, *, passes: int = 2) -> str:
+    cur = value
+    for _ in range(passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _has_unescaped_userinfo(text: str) -> bool:
+    return any(
+        m.group(1) != "[AUTH_REDACTED]"
+        for m in _NESTED_URL_USERINFO_RE.finditer(text)
+    )
+
+
+def _has_nested_sensitive_url_secret(decoded: str) -> bool:
+    """Return True if a decoded query value carries secrets, nested auth/userinfo URLs, or PII."""
+    if not decoded:
+        return False
+    if (
+        _PROVIDER_SECRET_RE.search(decoded)
+        or _PEM_RE.search(decoded)
+        or _has_unescaped_userinfo(decoded)
+        or _EMAIL_RE.search(decoded)
+    ):
+        return True
+    if "?" in decoded or "#" in decoded:
+        parts: list[str] = []
+        if "?" in decoded:
+            parts.extend(decoded.split("?")[1:])
+        if "#" in decoded:
+            parts.append(decoded.split("#", 1)[1])
+        for part in parts:
+            if "=" not in part:
+                continue
+            for k, v in urllib.parse.parse_qsl(part, keep_blank_values=False):
+                v_dec = _unquote_deep(v)
+                if _is_sensitive_query_param(k) and v_dec.strip().lower() not in _NON_SECRET_WORDS:
+                    return True
+                if (
+                    _PROVIDER_SECRET_RE.search(v_dec)
+                    or _has_unescaped_userinfo(v_dec)
+                    or _EMAIL_RE.search(v_dec)
+                ):
+                    return True
+    return False
+
+
+def _iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[str, str, int, int]]:
+    """Yield `(raw_key, raw_val, val_start, val_end)` preserving exact offsets in raw URL text."""
+    pos = 0
+    n = len(blob)
+    while pos < n:
+        amp = blob.find("&", pos)
+        semi = blob.find(";", pos)
+        if amp == -1 and semi == -1:
+            end = n
+        elif amp == -1:
+            end = semi
+        elif semi == -1:
+            end = amp
+        else:
+            end = min(amp, semi)
+        seg = blob[pos:end]
+        eq = seg.find("=")
+        if eq != -1:
+            raw_k = seg[:eq]
+            raw_v = seg[eq + 1 :]
+            v_start = blob_offset + pos + eq + 1
+            v_end = blob_offset + end
+            if raw_v:
+                yield raw_k, raw_v, v_start, v_end
+        pos = end + 1
+
+
+def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
+    """Detect userinfo, query/fragment auth params, and percent-encoded secrets inside URLs."""
+    spans: list[EntitySpan] = []
+    for url_start, _url_end, url_str in _iter_url_spans(text):
+
+        # 1. URL userinfo credentials (`https://user:pass@host/...`).
+        ui_m = _URL_USERINFO_RE.match(url_str)
+        if ui_m and ui_m.group(1) != "[AUTH_REDACTED]":
+            s = url_start + ui_m.start(1)
+            e = url_start + ui_m.end(1)
+            spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+
+        # Locate query and fragment slices directly in raw `url_str` to preserve exact offsets.
+        hash_idx = url_str.find("#")
+        before_frag = url_str if hash_idx == -1 else url_str[:hash_idx]
+        frag_str = "" if hash_idx == -1 else url_str[hash_idx + 1 :]
+        q_idx = before_frag.find("?")
+        base_str = before_frag if q_idx == -1 else before_frag[:q_idx]
+        query_str = "" if q_idx == -1 else before_frag[q_idx + 1 :]
+
+        # 2. Raw query parameters (including percent-encoded values & nested auth URLs).
+        if query_str:
+            for raw_k, raw_v, v_start, v_end in _iter_raw_query_param_spans(query_str, q_idx + 1):
+                k_dec = _unquote_deep(urllib.parse.unquote_plus(raw_k))
+                v_dec = _unquote_deep(urllib.parse.unquote_plus(raw_v))
+                if v_dec.strip().lower() in _NON_SECRET_WORDS:
+                    continue
+                if _is_sensitive_query_param(k_dec) or _has_nested_sensitive_url_secret(v_dec):
+                    s = url_start + v_start
+                    e = url_start + v_end
+                    spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+
+        # 3. Raw fragment parameters (direct `#token=...` and SPA `#/reset?token=...`).
+        if frag_str:
+            frag_offset = hash_idx + 1
+            sub_blobs: list[tuple[str, int]] = [(frag_str, frag_offset)]
+            sub_q = frag_str.find("?")
+            if sub_q != -1:
+                sub_blobs.append((frag_str[sub_q + 1 :], frag_offset + sub_q + 1))
+            for sub_blob, sub_off in sub_blobs:
+                if "=" in sub_blob:
+                    for raw_k, raw_v, v_start, v_end in _iter_raw_query_param_spans(sub_blob, sub_off):
+                        k_dec = _unquote_deep(urllib.parse.unquote_plus(raw_k))
+                        v_dec = _unquote_deep(urllib.parse.unquote_plus(raw_v))
+                        if v_dec.strip().lower() in _NON_SECRET_WORDS:
+                            continue
+                        if _is_sensitive_query_param(k_dec) or _has_nested_sensitive_url_secret(v_dec):
+                            s = url_start + v_start
+                            e = url_start + v_end
+                            spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+            # Also check whole fragment if percent-decoded reveals a provider secret.
+            if _PROVIDER_SECRET_RE.search(_unquote_deep(frag_str)):
+                s = url_start + frag_offset
+                e = url_start + len(url_str)
+                spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+
+        # 4. Path segments containing percent-encoded provider secrets (e.g., `/api/sk%2Dproj%2D...`).
+        scheme_end = base_str.find("://")
+        path_start = base_str.find("/", scheme_end + 3) if scheme_end != -1 else -1
+        if path_start != -1:
+            seg_pos = path_start + 1
+            while seg_pos < len(base_str):
+                next_slash = base_str.find("/", seg_pos)
+                seg_end = len(base_str) if next_slash == -1 else next_slash
+                raw_seg = base_str[seg_pos:seg_end]
+                if raw_seg and "%" in raw_seg:
+                    dec_seg = _unquote_deep(raw_seg)
+                    if _PROVIDER_SECRET_RE.search(dec_seg):
+                        s = url_start + seg_pos
+                        e = url_start + seg_end
+                        spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+                seg_pos = seg_end + 1
+    return spans
+
+
+def _looks_like_secret_token(tok: str) -> bool:
+    has_digit = any(c.isdigit() for c in tok)
+    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
+    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
+    return has_digit or has_sym or has_mixed
+
+
+def _resolve_overlapping_spans(spans: Sequence[EntitySpan]) -> list[EntitySpan]:
+    """Select non-overlapping spans by entity priority, then longer length, then left position."""
+    ordered = sorted(
+        spans,
+        key=lambda s: (
+            -_ENTITY_PRIORITY.get(s.label, 0),
+            -(s.end - s.start),
+            s.start,
+        ),
+    )
+    accepted: list[EntitySpan] = []
+    for cand in ordered:
+        if any(not (cand.end <= ex.start or cand.start >= ex.end) for ex in accepted):
+            continue
+        accepted.append(cand)
+    accepted.sort(key=lambda s: s.start)
+    return accepted
+
+
+@runtime_checkable
+class EntityDetector(Protocol):
+    """Protocol implemented by deterministic, heuristic, and optional ML span detectors."""
+
+    def detect(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        clinical_context: bool = False,
+        enable_date_detection: bool = True,
+        enable_amount_detection: bool = True,
+    ) -> list[EntitySpan]:
+        ...
+
+
+class HeuristicEntityDetector:
+    """Zero-dependency span detector wrapping redactor.py validators + heuristic NER."""
+
+    def detect(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        clinical_context: bool = False,
+        enable_date_detection: bool = True,
+        enable_amount_detection: bool = True,
+    ) -> list[EntitySpan]:
+        if not text:
+            return []
+
+        spans: list[EntitySpan] = []
+
+        # 0. Explicit caller-provided known_entities hints (word-bounded, case-insensitive).
+        if known_entities:
+            items = (
+                list(known_entities.items())
+                if isinstance(known_entities, Mapping)
+                else list(known_entities)
+            )
+            items.sort(key=lambda pair: len(pair[0]), reverse=True)
+            for raw_val, raw_label in items:
+                val = (raw_val or "").strip()
+                label = (raw_label or "").strip().upper()
+                if not val or label not in _ENTITY_PRIORITY:
+                    continue
+                if clinical_context and label in {"DATE", "AMOUNT"}:
+                    continue
+                pattern = re.compile(
+                    rf"(?<!\w){re.escape(val)}(?!\w)" if val[0].isalnum() and val[-1].isalnum() else re.escape(val),
+                    re.IGNORECASE,
+                )
+                for m in pattern.finditer(text):
+                    spans.append(
+                        EntitySpan(
+                            start=m.start(),
+                            end=m.end(),
+                            label=label,
+                            text=m.group(0),
+                            source="known_entity",
+                            confidence=1.0,
+                        )
+                    )
+
+        # 1. Secrets: PEM keys, provider tokens, auth headers, labeled secrets, sensitive URL params.
+        for m in _PEM_RE.finditer(text):
+            spans.append(EntitySpan(m.start(), m.end(), "SECRET", m.group(0), source="redactor"))
+        for m in _PROVIDER_SECRET_RE.finditer(text):
+            spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
+        for m in _AUTH_HEADER_RE.finditer(text):
+            tok = m.group(1)
+            end = m.end(1)
+            while tok and tok[-1] == ".":
+                tok = tok[:-1]
+                end -= 1
+            if len(tok) >= 12 and _looks_like_secret_token(tok):
+                spans.append(EntitySpan(m.start(1), end, "SECRET", tok, source="redactor"))
+        for m in _LABELED_SECRET_RE.finditer(text):
+            quote = m.group(1)
+            val = m.group(2) if quote else m.group(4)
+            start = m.start(2) if quote else m.start(4)
+            end = m.end(2) if quote else m.end(4)
+            if not quote:
+                while val and val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+            if not val or val.lower() in _NON_SECRET_WORDS:
+                continue
+            if not quote and len(val) < 8 and not _looks_like_secret_token(val):
+                continue
+            spans.append(EntitySpan(start, end, "SECRET", val, source="redactor"))
+
+        for m in _OTP_FORWARD_RE.finditer(text):
+            spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
+        for m in _OTP_REVERSE_RE.finditer(text):
+            spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
+
+        # Sensitive URL credentials, query/fragment auth params, and percent-encoded secrets.
+        spans.extend(_detect_url_secret_spans(text))
+
+        # Standalone percent-encoded provider secrets outside URLs (e.g., `sk%2Dproj%2D...`).
+        for m in _PCT_TOKEN_RE.finditer(text):
+            raw_tok = m.group(0).rstrip(".,;:!?")
+            if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
+                continue
+            dec_tok = _unquote_deep(raw_tok)
+            if _PROVIDER_SECRET_RE.search(dec_tok):
+                s = m.start()
+                e = s + len(raw_tok)
+                spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+
+        # 2. ISO 13616 MOD-97 validated IBANs.
+        pos = 0
+        n = len(text)
+        for m in _IBAN_START_RE.finditer(text):
+            start = m.start()
+            if start < pos:
+                continue
+            cc = m.group(1)[:2].upper()
+            target_len = IBAN_LENGTHS.get(cc)
+            if not target_len:
+                continue
+            i = m.end()
+            alnum = 4
+            ok = True
+            while i < n and alnum < target_len:
+                ch = text[i]
+                if ch.isalnum() and ch.isascii():
+                    alnum += 1
+                    i += 1
+                elif ch in " \t\u00a0-" and i + 1 < n and text[i + 1].isalnum() and text[i + 1].isascii():
+                    i += 1
+                else:
+                    ok = False
+                    break
+            if not ok or alnum != target_len or (i < n and text[i].isalnum()):
+                continue
+            cand = text[start:i]
+            if is_valid_iban(cand):
+                spans.append(EntitySpan(start, i, "IBAN", cand, source="redactor"))
+                pos = i
+
+        # 3. IIN + Luhn validated payment cards.
+        for m in _CARD_CANDIDATE_RE.finditer(text):
+            cand = m.group(1)
+            if not _CARD_GROUPING_RE.fullmatch(cand):
+                continue
+            if _NON_PII_ID_PREFIX_RE.search(text[max(0, m.start(1) - 28) : m.start(1)]):
+                continue
+            if is_valid_luhn(cand):
+                spans.append(EntitySpan(m.start(1), m.end(1), "CARD", cand, source="redactor"))
+
+        # 4. Dutch BSN (11-proef) and US SSN national IDs (strictly rejecting clinical/lab numbers).
+        for m in _BSN_LABELED_RE.finditer(text):
+            cand = m.group(1)
+            if is_valid_bsn(cand):
+                spans.append(EntitySpan(m.start(1), m.end(1), "NATIONAL_ID", cand, source="redactor"))
+        for m in _BSN_STANDALONE_RE.finditer(text):
+            cand = m.group(1)
+            s, e = m.start(1), m.end(1)
+            if _NON_PII_ID_PREFIX_RE.search(text[max(0, s - 28) : s]):
+                continue
+            if _is_clinical_or_measurement_adjacent(text, s, e):
+                continue
+            if is_valid_bsn(cand):
+                spans.append(EntitySpan(s, e, "NATIONAL_ID", cand, source="redactor"))
+        for m in _SSN_RE.finditer(text):
+            s, e = m.start(1), m.end(1)
+            if _NON_PII_ID_PREFIX_RE.search(text[max(0, s - 28) : s]):
+                continue
+            if _is_clinical_or_measurement_adjacent(text, s, e):
+                continue
+            spans.append(EntitySpan(s, e, "NATIONAL_ID", m.group(1), source="redactor"))
+
+        # 5. Emails (full address, zero personal allowlist).
+        for m in _EMAIL_RE.finditer(text):
+            addr = m.group(1)
+            tld = addr.rsplit(".", 1)[-1].lower()
+            if tld in _NON_EMAIL_TLDS or len(tld) < 2 or len(tld) > 24 or not tld.isalpha():
+                continue
+            spans.append(EntitySpan(m.start(1), m.end(1), "EMAIL", addr, source="redactor"))
+
+        # 6. Phones (international + 10-digit domestic).
+        for m in _PHONE_INTL_RE.finditer(text):
+            cand = m.group(1)
+            if _DATE_LIKE_RE.fullmatch(cand) or _IPV4_RE.fullmatch(cand):
+                continue
+            if _NON_PII_ID_PREFIX_RE.search(text[max(0, m.start(1) - 28) : m.start(1)]):
+                continue
+            digits = re.sub(r"\D", "", cand)
+            min_d = 11 if cand.startswith("00") else 9
+            if min_d <= len(digits) <= 15:
+                spans.append(EntitySpan(m.start(1), m.end(1), "PHONE", cand, source="redactor"))
+        for m in _PHONE_DOMESTIC_RE.finditer(text):
+            cand = m.group(1)
+            if _DATE_LIKE_RE.fullmatch(cand) or _IPV4_RE.fullmatch(cand):
+                continue
+            if _NON_PII_ID_PREFIX_RE.search(text[max(0, m.start(1) - 28) : m.start(1)]):
+                continue
+            digits = re.sub(r"\D", "", cand)
+            if len(digits) == 10:
+                spans.append(EntitySpan(m.start(1), m.end(1), "PHONE", cand, source="redactor"))
+
+        # 7. Heuristic PERSON spans.
+        for pattern in (_LABELED_PERSON_RE, _HONORIFIC_PERSON_RE, _PERSON_BEFORE_EMAIL_RE, _PERSON_BEFORE_TITLE_RE):
+            for m in pattern.finditer(text):
+                cand = m.group(1).strip()
+                if cand in _PERSON_FALSE_POSITIVES:
+                    continue
+                first_word = cand.split()[0]
+                if first_word in _ORG_STOP_WORDS:
+                    continue
+                spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
+
+        # 8. Heuristic ORG spans.
+        for pattern in (_ORG_SUFFIX_RE, _ORG_CLINIC_RE, _ORG_LABELED_RE, _ORG_PROJECT_RE):
+            for m in pattern.finditer(text):
+                cand = m.group(1).strip()
+                words = cand.split()
+                if not words or words[0] in _ORG_STOP_WORDS:
+                    continue
+                spans.append(EntitySpan(m.start(1), m.end(1), "ORG", cand, source="heuristic", confidence=0.85))
+
+        # 9. Heuristic LOC spans (postal codes + preposition-anchored proper places).
+        for m in _POSTAL_CODE_NL_RE.finditer(text):
+            spans.append(EntitySpan(m.start(1), m.end(1), "LOC", m.group(1), source="heuristic", confidence=0.9))
+        for m in _LOC_PREPOSITION_RE.finditer(text):
+            cand = m.group(1).strip()
+            words = cand.split()
+            if not words or any(w in _LOC_STOP_WORDS for w in words):
+                continue
+            # Skip if it looks like a legal/org suffix already handled as ORG.
+            if words[-1] in {"Systems", "Analytics", "Robotics", "Holdings", "Partners", "Group", "Labs", "Clinic"}:
+                continue
+            spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.8))
+
+        # 10. Non-clinical DATE spans (strictly suppressed in clinical contexts).
+        if enable_date_detection and not clinical_context:
+            for m in _ISO_DATE_RE.finditer(text):
+                spans.append(EntitySpan(m.start(1), m.end(1), "DATE", m.group(1), source="heuristic", confidence=0.95))
+
+        # 11. Non-clinical currency AMOUNT spans (strictly suppressed on clinical/ratio/percent).
+        if enable_amount_detection and not clinical_context:
+            for m in _CURRENCY_AMOUNT_RE.finditer(text):
+                s, e = m.start(1), m.end(1)
+                if is_protected_numeric_span(text, s, e):
+                    continue
+                spans.append(EntitySpan(s, e, "AMOUNT", m.group(1), source="heuristic", confidence=0.9))
+
+        return _resolve_overlapping_spans(spans)
+
+
+class GlinerSpanDetector:
+    """Optional lazy-imported GLiNER span detector implementing ``EntityDetector``.
+
+    Fails closed with ``OptionalDependencyError`` if ``gliner`` is not installed
+    (unless a pre-constructed ``model`` or ``model_factory`` is supplied).
+    """
+
+    DEFAULT_LABEL_MAP: Mapping[str, str] = {
+        "person": "PERSON",
+        "organization": "ORG",
+        "company": "ORG",
+        "location": "LOC",
+        "address": "LOC",
+        "email": "EMAIL",
+        "phone number": "PHONE",
+        "iban": "IBAN",
+        "national id": "NATIONAL_ID",
+        "credit card": "CARD",
+        "secret": "SECRET",
+        "date": "DATE",
+        "monetary amount": "AMOUNT",
+    }
+
+    def __init__(
+        self,
+        *,
+        model_name: str = "urchade/gliner_medium-v2.1",
+        threshold: float = 0.45,
+        label_map: Mapping[str, str] | None = None,
+        model: Any | None = None,
+        model_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.model_name = model_name
+        self.threshold = float(threshold)
+        self.label_map = dict(label_map or self.DEFAULT_LABEL_MAP)
+        self._model = model
+        self._model_factory = model_factory
+
+    def _ensure_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        if self._model_factory is not None:
+            self._model = self._model_factory()
+            return self._model
+        try:
+            from gliner import GLiNER  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise OptionalDependencyError(
+                "Optional dependency 'gliner' is required for GlinerSpanDetector. "
+                "Install it explicitly (e.g., `pip install gliner`) or use HeuristicEntityDetector."
+            ) from exc
+        self._model = GLiNER.from_pretrained(self.model_name)
+        return self._model
+
+    def detect(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        clinical_context: bool = False,
+        enable_date_detection: bool = True,
+        enable_amount_detection: bool = True,
+    ) -> list[EntitySpan]:
+        if not text:
+            return []
+        model = self._ensure_model()
+        query_labels = list(self.label_map.keys())
+        raw_preds = model.predict_entities(text, query_labels, threshold=self.threshold)
+        spans: list[EntitySpan] = []
+        for pred in raw_preds or ():
+            if not isinstance(pred, Mapping):
+                continue
+            raw_label = str(pred.get("label", "")).strip().lower()
+            mapped = self.label_map.get(raw_label) or self.label_map.get(raw_label.replace("_", " "))
+            if not mapped or mapped not in _ENTITY_PRIORITY:
+                continue
+            if clinical_context and mapped in {"DATE", "AMOUNT"}:
+                continue
+            if mapped == "DATE" and not enable_date_detection:
+                continue
+            if mapped == "AMOUNT" and not enable_amount_detection:
+                continue
+            start = pred.get("start")
+            end = pred.get("end")
+            if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
+                continue
+            if mapped == "AMOUNT" and is_protected_numeric_span(text, start, end):
+                continue
+            span_text = text[start:end]
+            if mapped == "NATIONAL_ID":
+                # Never classify lab values, decimals, or short numbers as national IDs.
+                if _is_clinical_or_measurement_adjacent(text, start, end):
+                    continue
+                if not (is_valid_bsn(span_text) or _SSN_RE.fullmatch(span_text.strip())):
+                    continue
+            score = float(pred.get("score", 1.0))
+            spans.append(
+                EntitySpan(
+                    start=start,
+                    end=end,
+                    label=mapped,
+                    text=span_text,
+                    source="gliner",
+                    confidence=score,
+                )
+            )
+        return _resolve_overlapping_spans(spans)
+
+
+class CompositeEntityDetector:
+    """Combines multiple ``EntityDetector`` implementations deterministically."""
+
+    def __init__(self, detectors: Sequence[EntityDetector]) -> None:
+        if not detectors:
+            raise ValueError("CompositeEntityDetector requires at least one detector.")
+        self.detectors = tuple(detectors)
+
+    def detect(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        clinical_context: bool = False,
+        enable_date_detection: bool = True,
+        enable_amount_detection: bool = True,
+    ) -> list[EntitySpan]:
+        all_spans: list[EntitySpan] = []
+        for det in self.detectors:
+            all_spans.extend(
+                det.detect(
+                    text,
+                    known_entities=known_entities,
+                    clinical_context=clinical_context,
+                    enable_date_detection=enable_date_detection,
+                    enable_amount_detection=enable_amount_detection,
+                )
+            )
+        return _resolve_overlapping_spans(all_spans)
+
+
+# ---------------------------------------------------------------------------
+# Per-Session Isolated Bijective Vault
+# ---------------------------------------------------------------------------
+
+
+def _session_seed_int(session_id: str, salt: str, *, session_nonce: str = "") -> int:
+    material = f"{session_id}::{session_nonce}::{salt}" if session_nonce else f"{session_id}::{salt}"
+    digest = hashlib.sha256(material.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _session_permuted_pool(
+    pool: tuple[str, ...],
+    session_id: str,
+    label: str,
+    *,
+    session_nonce: str = "",
+) -> list[str]:
+    """Permute a synthetic pool using `(session_id, session_nonce)` (isolated across sessions)."""
+    items = list(pool)
+    n = len(items)
+    for i in range(n - 1, 0, -1):
+        j = _session_seed_int(session_id, f"{label}:{i}", session_nonce=session_nonce) % (i + 1)
+        items[i], items[j] = items[j], items[i]
+    return items
+
+
+def _derive_date_offset_days(
+    session_id: str,
+    preserve_weekday: bool = True,
+    *,
+    session_nonce: str = "",
+) -> int:
+    """Derive a non-zero per-session date shift in [-364, -28] U [28, 364]."""
+    raw = _session_seed_int(session_id, "date_offset", session_nonce=session_nonce)
+    sign = -1 if (raw & 1) else 1
+    if preserve_weekday:
+        weeks = 4 + ((raw >> 1) % 49)  # 4..52 weeks -> 28..364 days
+        return sign * weeks * 7
+    days = 28 + ((raw >> 1) % 337)  # 28..364 days
+    return sign * days
+
+
+def _derive_amount_scale(session_id: str, *, session_nonce: str = "") -> float:
+    """Derive a non-1.0 per-session scalar in [0.55, 0.85] U [1.25, 1.85]."""
+    raw = _session_seed_int(session_id, "amount_scale", session_nonce=session_nonce)
+    high_band = bool(raw & 1)
+    frac = ((raw >> 1) % 10_000) / 10_000.0
+    if high_band:
+        return round(1.25 + frac * 0.60, 4)
+    return round(0.55 + frac * 0.30, 4)
+
+
+def _format_scaled_amount(original: str, scale: float, bump: int = 0) -> str:
+    """Scale a non-clinical currency literal with strict bounded length (never oversized)."""
+    stripped = original.strip()
+    m = re.match(
+        r"^((?:EUR|USD|CHF|GBP|[€$£])[ \t]*)(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?([ \t]?[kKmMbB])?$",
+        stripped,
+    )
+    if not m:
+        return f"EUR {1000 + bump * 137}"
+    prefix, int_part, dec_part, suffix = m.group(1), m.group(2), m.group(3) or "", m.group(4) or ""
+    # Bound extreme digit or decimal counts so amount surrogates remain compact and stream-safe.
+    raw_digits = int_part.replace(",", "")
+    if len(stripped) > 32 or len(raw_digits) > 15 or len(dec_part) > 7:
+        return f"{prefix}{1000 + bump * 137}"
+    has_commas = "," in int_part
+    try:
+        numeric_val = float(raw_digits + dec_part)
+    except ValueError:
+        return f"{prefix}{1000 + bump * 137}"
+    scaled = numeric_val * scale + (bump * 0.01 if dec_part else bump)
+    if not math.isfinite(scaled) or abs(scaled) >= 1e15:
+        return f"{prefix}{1000 + bump * 137}"
+    if dec_part:
+        decimals = min(6, len(dec_part) - 1)
+        formatted = f"{scaled:,.{decimals}f}" if has_commas else f"{scaled:.{decimals}f}"
+    else:
+        rounded = max(1, int(round(scaled)))
+        formatted = f"{rounded:,}" if has_commas else str(rounded)
+    result = f"{prefix}{formatted}{suffix}"
+    if len(result) > 48:
+        return f"{prefix}{1000 + bump * 137}"
+    return result
+
+
+def _format_shifted_date(original: str, offset_days: int, bump: int = 0) -> str:
+    """Shift an ISO YYYY-MM-DD date by `offset_days` (+ small uniqueness bump if needed)."""
+    try:
+        parsed = _dt.date.fromisoformat(original.strip())
+    except ValueError:
+        return f"2030-01-{1 + (bump % 28):02d}"
+    shifted = parsed + _dt.timedelta(days=offset_days + bump)
+    return shifted.isoformat()
+
+
+class SessionVault:
+    """Strictly per-session isolated bijective mapping between real values and masks."""
+
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        mode: AirlockMode = "typed_token",
+        preserve_weekday: bool = True,
+        date_offset_days: int | None = None,
+        amount_scale: float | None = None,
+        session_nonce: str | None = None,
+    ) -> None:
+        if not session_id or not isinstance(session_id, str):
+            raise ValueError("session_id must be a non-empty string.")
+        if mode not in ("typed_token", "plausible_surrogate"):
+            raise ValueError(f"Unsupported airlock mode {mode!r}.")
+        if session_nonce is None:
+            resolved_nonce = secrets.token_hex(3)
+        else:
+            resolved_nonce = str(session_nonce).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{6,16}", resolved_nonce):
+                raise ValueError("session_nonce must be 6..16 lowercase hex characters.")
+        self.session_id = session_id
+        self.session_nonce: str = resolved_nonce
+        self.mode: AirlockMode = mode
+        self.preserve_weekday = preserve_weekday
+        self.date_offset_days = (
+            date_offset_days
+            if date_offset_days is not None
+            else _derive_date_offset_days(
+                session_id,
+                preserve_weekday=preserve_weekday,
+                session_nonce=self.session_nonce,
+            )
+        )
+        self.amount_scale = (
+            amount_scale
+            if amount_scale is not None
+            else _derive_amount_scale(session_id, session_nonce=self.session_nonce)
+        )
+
+        # Canonical bijective tables (strictly scoped to this SessionVault instance).
+        self._real_to_mask: dict[str, str] = {}
+        self._mask_to_real: dict[str, str] = {}
+        self._real_to_label: dict[str, str] = {}
+        self._counters: dict[str, int] = {}
+        # Real literals observed unmasked in clinical turns (surrogates must never collide/overwrite).
+        self._reserved_literals: set[str] = set()
+
+        # Session-specific randomized synthetic pools for plausible_surrogate mode.
+        self._person_pool = _session_permuted_pool(
+            _SYNTH_PERSONS, session_id, "PERSON", session_nonce=self.session_nonce
+        )
+        self._org_pool = _session_permuted_pool(
+            _SYNTH_ORGS, session_id, "ORG", session_nonce=self.session_nonce
+        )
+        self._loc_pool = _session_permuted_pool(
+            _SYNTH_LOCS, session_id, "LOC", session_nonce=self.session_nonce
+        )
+
+    @property
+    def size(self) -> int:
+        return len(self._real_to_mask)
+
+    @property
+    def mask_to_real(self) -> Mapping[str, str]:
+        return dict(self._mask_to_real)
+
+    @property
+    def real_to_mask(self) -> Mapping[str, str]:
+        return dict(self._real_to_mask)
+
+    @property
+    def real_to_label(self) -> Mapping[str, str]:
+        return dict(self._real_to_label)
+
+    @property
+    def reserved_literals(self) -> frozenset[str]:
+        return frozenset(self._reserved_literals)
+
+    def reserve_literal(self, literal: str) -> None:
+        """Reserve an unmasked literal (e.g., clinical date) so surrogates never collide with it."""
+        cleaned = (literal or "").strip()
+        if cleaned:
+            self._reserved_literals.add(cleaned)
+
+    def _generate_surrogate(self, label: str, idx: int, original: str) -> str:
+        tag = self.session_nonce
+        tag_up = tag.upper()
+        if label == "PERSON":
+            if idx <= len(self._person_pool):
+                base = self._person_pool[idx - 1]
+                cand = f"{base}-{tag}"
+            else:
+                base = self._person_pool[(idx - 1) % len(self._person_pool)]
+                cand = f"{base} {idx}-{tag}"
+        elif label == "ORG":
+            if idx <= len(self._org_pool):
+                base = self._org_pool[idx - 1]
+                cand = f"{base}-{tag}"
+            else:
+                base = self._org_pool[(idx - 1) % len(self._org_pool)]
+                cand = f"{base} {idx}-{tag}"
+        elif label == "LOC":
+            if idx <= len(self._loc_pool):
+                base = self._loc_pool[idx - 1]
+                cand = f"{base}-{tag}"
+            else:
+                base = self._loc_pool[(idx - 1) % len(self._loc_pool)]
+                cand = f"{base} {idx}-{tag}"
+        elif label == "EMAIL":
+            first = self._person_pool[(idx - 1) % len(self._person_pool)].split()[0].lower()
+            cand = f"{first}.{tag}@s{idx}.example.invalid"
+        elif label == "PHONE":
+            if idx < 9000:
+                cand = f"+1 555-{1000 + idx:04d} x{tag}"
+            else:
+                cand = f"+1 555-{1000 + (idx % 9000):04d} x{tag}-{idx}"
+        elif label == "IBAN":
+            cand = f"XX00 SYNT {tag_up[:4]} {tag_up[4:6]}00 {idx:04d}"
+        elif label == "NATIONAL_ID":
+            cand = f"ID-{tag_up}-{idx:04d}"
+        elif label == "CARD":
+            if idx < 100:
+                cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}{idx:02d}"
+            else:
+                cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}-{idx}"
+        elif label == "SECRET":
+            cand = f"synth_secret_{tag}_{idx:04d}_invalid"
+        elif label == "DATE":
+            bump = 0
+            while True:
+                cand = _format_shifted_date(original, self.date_offset_days, bump=bump)
+                if (
+                    cand != original
+                    and cand not in self._mask_to_real
+                    and cand not in self._real_to_mask
+                    and cand not in self._reserved_literals
+                ):
+                    break
+                bump += 1
+        elif label == "AMOUNT":
+            bump = 0
+            while True:
+                cand = _format_scaled_amount(original, self.amount_scale, bump=bump)
+                if (
+                    cand != original
+                    and cand not in self._mask_to_real
+                    and cand not in self._real_to_mask
+                    and cand not in self._reserved_literals
+                ):
+                    break
+                bump += 1
+        else:
+            cand = f"entity_{tag}_{idx}"
+
+        if len(cand) > MAX_MASK_LEN:
+            cand = f"{label[:4].lower()}_{tag}_{idx}"[:MAX_MASK_LEN]
+        return cand
+
+    def get_or_create(self, raw_value: str, label: str) -> str:
+        """Bind `raw_value` to a bijective session-scoped mask (or return existing mask)."""
+        if label not in _ENTITY_PRIORITY:
+            raise ValueError(f"Unsupported entity label {label!r}.")
+        val = raw_value.strip()
+        if not val:
+            raise ValueError("Cannot mask empty entity value.")
+
+        if val in self._real_to_mask:
+            return self._real_to_mask[val]
+
+        while True:
+            idx = self._counters.get(label, 0) + 1
+            self._counters[label] = idx
+            if self.mode == "typed_token":
+                mask = f"<<{label}_{self.session_nonce}_{idx}>>"
+                if len(mask) > MAX_MASK_LEN:
+                    mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
+            else:
+                mask = self._generate_surrogate(label, idx, val)
+            # Enforce strict bijection: mask must not collide with any existing mask, real value, or reserved literal.
+            if (
+                mask != val
+                and mask not in self._mask_to_real
+                and mask not in self._real_to_mask
+                and mask not in self._reserved_literals
+            ):
+                break
+
+        self._real_to_mask[val] = mask
+        self._mask_to_real[mask] = val
+        self._real_to_label[val] = label
+        return mask
+
+    def lookup_real(self, mask: str) -> str | None:
+        return self._mask_to_real.get(mask)
+
+    def lookup_mask(self, real_value: str) -> str | None:
+        return self._real_to_mask.get(real_value)
+
+    def to_payload_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": VAULT_SCHEMA_VERSION,
+            "session_id": self.session_id,
+            "session_nonce": self.session_nonce,
+            "mode": self.mode,
+            "preserve_weekday": self.preserve_weekday,
+            "date_offset_days": self.date_offset_days,
+            "amount_scale": self.amount_scale,
+            "real_to_mask": dict(self._real_to_mask),
+            "mask_to_real": dict(self._mask_to_real),
+            "real_to_label": dict(self._real_to_label),
+            "counters": dict(self._counters),
+            "reserved_literals": sorted(self._reserved_literals),
+        }
+
+    @classmethod
+    def from_payload_dict(cls, data: Mapping[str, Any]) -> SessionVault:
+        if data.get("schema_version") != VAULT_SCHEMA_VERSION:
+            raise AirlockSecurityError(
+                f"Unsupported vault schema_version: {data.get('schema_version')!r}"
+            )
+        vault = cls(
+            session_id=str(data["session_id"]),
+            mode=data["mode"],
+            preserve_weekday=bool(data.get("preserve_weekday", True)),
+            date_offset_days=int(data["date_offset_days"]),
+            amount_scale=float(data["amount_scale"]),
+            session_nonce=str(data["session_nonce"]) if data.get("session_nonce") else None,
+        )
+        r2m = dict(data.get("real_to_mask", {}))
+        m2r = dict(data.get("mask_to_real", {}))
+        # Verify bijective integrity on load.
+        if len(r2m) != len(m2r):
+            raise AirlockSecurityError("Corrupted vault: real_to_mask and mask_to_real cardinality mismatch.")
+        for real_val, mask_val in r2m.items():
+            if m2r.get(mask_val) != real_val:
+                raise AirlockSecurityError("Corrupted vault: bijective mapping invariant violated.")
+        vault._real_to_mask = r2m
+        vault._mask_to_real = m2r
+        vault._real_to_label = dict(data.get("real_to_label", {}))
+        vault._counters = {str(k): int(v) for k, v in dict(data.get("counters", {})).items()}
+        vault._reserved_literals = {
+            str(x) for x in (data.get("reserved_literals") or ()) if isinstance(x, str) and x
+        }
+        return vault
+
+
+# ---------------------------------------------------------------------------
+# Optional Lazy-Imported Encrypted On-Disk Vault Store (AES-256-GCM)
+# ---------------------------------------------------------------------------
+
+
+def _is_macos_system_root_symlink(path: Path) -> bool:
+    """Allow only macOS root-owned OS compatibility symlinks (`/var`, `/tmp`, `/etc`)."""
+    if sys.platform != "darwin":
+        return False
+    raw = str(path)
+    if raw not in {"/var", "/tmp", "/etc"}:
+        return False
+    try:
+        st = os.lstat(raw)
+        if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+            return False
+        return os.readlink(raw) == f"private{raw}"
+    except OSError:
+        return False
+
+
+def _reject_symlinks(path: Path) -> None:
+    """Fail closed if `path` or ANY ancestor component up to root is a symlink."""
+    # Check raw segments without collapsing symlinks via resolve().
+    if not path.is_absolute():
+        cur = Path.cwd()
+        # Check every ancestor of cwd up to root.
+        for anc in reversed((cur, *cur.parents)):
+            if anc.is_symlink() and not _is_macos_system_root_symlink(anc):
+                raise AirlockSecurityError(f"Refusing symlink ancestor in vault path: {anc}")
+        parts = path.parts
+    else:
+        cur = Path(path.anchor)
+        parts = path.parts[1:]
+
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise AirlockSecurityError(f"Refusing parent-traversal '..' in vault path: {path}")
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            # Remaining non-existent leaf/subdirs cannot be symlinks yet.
+            continue
+        except OSError as exc:
+            raise AirlockSecurityError(f"Unable to inspect vault path component {cur}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode) and not _is_macos_system_root_symlink(cur):
+            raise AirlockSecurityError(f"Refusing symlink in vault path: {cur}")
+
+
+def _open_parent_dir_nofollow(target: Path, *, create_missing: bool) -> tuple[int, str]:
+    """Open `target.parent` segment-by-segment using `O_DIRECTORY | O_NOFOLLOW`."""
+    _reject_symlinks(target)
+    if not target.name or target.name in (".", ".."):
+        raise AirlockSecurityError(f"Invalid vault file path: {target}")
+
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    parent_parts = list(abs_target.parent.parts)
+    if not parent_parts:
+        raise AirlockSecurityError(f"Invalid vault directory: {target.parent}")
+
+    # Canonicalize ONLY macOS root-owned compatibility symlinks (`/var` -> `/private/var`, etc.).
+    anchor = parent_parts[0]
+    segs = parent_parts[1:]
+    if (
+        sys.platform == "darwin"
+        and anchor == "/"
+        and segs
+        and _is_macos_system_root_symlink(Path("/") / segs[0])
+    ):
+        segs = ["private", *segs]
+
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+
+    cur_fd = os.open(anchor, dir_flags)
+    try:
+        for seg in segs:
+            if seg in ("", "."):
+                continue
+            if seg == "..":
+                raise AirlockSecurityError(f"Refusing parent-traversal '..' in vault path: {target}")
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise AirlockSecurityError(
+                        f"Refusing non-directory or symlink component {seg!r} in vault path {target}: {exc}"
+                    ) from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise AirlockSecurityError(
+                        f"Refusing symlink or non-directory component {seg!r} in vault path {target}: {exc}"
+                    ) from exc
+                raise AirlockSecurityError(
+                    f"Unable to safely traverse vault directory {target.parent}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+    return cur_fd, abs_target.name
+
+
+class EncryptedVaultStore:
+    """Optional AES-256-GCM persistent vault store using lazy-imported ``cryptography``.
+
+    Security invariants:
+    - Lazy-imports ``cryptography.hazmat.primitives.ciphers.aead.AESGCM`` on use;
+      fails closed with ``OptionalDependencyError`` if not installed (never
+      falls back to plaintext).
+    - Fresh 96-bit CSPRNG nonce per write (``os.urandom(12)``).
+    - Associated Authenticated Data (AAD) binds file magic, header version,
+      ``session_id``, and exact header metadata bytes.
+    - Rejects target and ancestor symlinks via full component validation and
+      ``O_DIRECTORY | O_NOFOLLOW`` traversal on both read and write.
+    - Writes atomically via ``O_CREAT | O_EXCL | O_NOFOLLOW`` with ``0600`` mode
+      enforced via ``os.fchmod(fd, 0o600)`` + ``os.fsync(fd)`` + atomic replace.
+    """
+
+    def __init__(
+        self,
+        key: bytes,
+        *,
+        aead_cls: type[Any] | None = None,
+    ) -> None:
+        if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+            raise ValueError("EncryptedVaultStore requires a 32-byte (256-bit) AES-GCM key.")
+        self._key = bytes(key)
+        self._aead_cls = aead_cls
+
+    def _get_aead(self) -> Any:
+        if self._aead_cls is not None:
+            return self._aead_cls(self._key)
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise OptionalDependencyError(
+                "Optional dependency 'cryptography' is required for EncryptedVaultStore. "
+                "Install it explicitly (e.g., `pip install cryptography`) or use in-memory vaults."
+            ) from exc
+        return AESGCM(self._key)
+
+    @staticmethod
+    def _build_aad(header_version: str, session_id: str, header_meta: bytes = b"") -> bytes:
+        base = f"{VAULT_FILE_MAGIC.decode('ascii')}|{header_version}|{session_id}".encode("utf-8")
+        return base + b"|" + header_meta
+
+    def save(self, vault: SessionVault, path: Path | str) -> Path:
+        target = Path(path)
+        _reject_symlinks(target)
+
+        aead = self._get_aead()
+        parent_fd, target_name = _open_parent_dir_nofollow(target, create_missing=True)
+        try:
+            header_version = VAULT_SCHEMA_VERSION
+            header_meta = json.dumps(
+                {"v": header_version, "sid": vault.session_id},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            plaintext = json.dumps(
+                vault.to_payload_dict(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            nonce = os.urandom(12)
+            aad = self._build_aad(header_version, vault.session_id, header_meta)
+            ciphertext = bytes(aead.encrypt(nonce, plaintext, aad))
+
+            blob = (
+                VAULT_FILE_MAGIC
+                + len(header_meta).to_bytes(2, "big")
+                + header_meta
+                + nonce
+                + ciphertext
+            )
+
+            # Atomic write with strict 0600 mode enforced on the open file descriptor (never path chmod).
+            tmp_name = f".{target_name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(blob)
+                written = 0
+                while written < len(blob):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise AirlockError("Short write while saving encrypted vault.")
+                    written += n
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(fd)
+
+            # Refuse if target inside parent_fd is a symlink right before atomic replace.
+            try:
+                dst_st = os.lstat(target_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                dst_st = None
+            if dst_st is not None and stat.S_ISLNK(dst_st.st_mode):
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise AirlockSecurityError(f"Refusing symlink vault target: {target}")
+
+            try:
+                if os.replace in os.supports_dir_fd:
+                    os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                elif os.rename in os.supports_dir_fd and os.name == "posix":
+                    os.rename(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                else:
+                    _reject_symlinks(target)
+                    os.replace(target.parent / tmp_name, target)
+            except Exception:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+            return target
+        finally:
+            os.close(parent_fd)
+
+    def load(
+        self,
+        path: Path | str,
+        *,
+        expected_session_id: str | None = None,
+    ) -> SessionVault:
+        target = Path(path)
+        _reject_symlinks(target)
+        parent_fd, target_name = _open_parent_dir_nofollow(target, create_missing=False)
+        try:
+            aead = self._get_aead()
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            try:
+                fd = os.open(target_name, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"Vault file does not exist: {target}")
+            except OSError as exc:
+                raise AirlockSecurityError(f"Refusing to open vault file {target}: {exc}") from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise AirlockSecurityError(f"Vault path is not a regular file: {target}")
+                chunks: list[bytes] = []
+                while True:
+                    buf = os.read(fd, 65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                raw = b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+
+        if len(raw) < len(VAULT_FILE_MAGIC) + 2 + 12 + 16 or not raw.startswith(VAULT_FILE_MAGIC):
+            raise AirlockSecurityError("Invalid encrypted vault file header.")
+        meta_len = int.from_bytes(raw[4:6], "big")
+        meta_end = 6 + meta_len
+        if meta_end + 12 > len(raw):
+            raise AirlockSecurityError("Truncated encrypted vault metadata.")
+        header_meta_bytes = raw[6:meta_end]
+        try:
+            meta = json.loads(header_meta_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AirlockSecurityError(f"Corrupted vault metadata: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise AirlockSecurityError("Vault metadata must be a JSON object.")
+        file_ver = meta.get("v")
+        file_sid = meta.get("sid")
+        if not isinstance(file_ver, str) or not file_ver:
+            raise AirlockSecurityError("Vault metadata missing header version.")
+        if not isinstance(file_sid, str) or not file_sid:
+            raise AirlockSecurityError("Vault metadata missing session_id.")
+        if expected_session_id is not None and file_sid != expected_session_id:
+            raise AirlockSecurityError(
+                f"Vault session_id mismatch: expected {expected_session_id!r}, found {file_sid!r}."
+            )
+
+        nonce = raw[meta_end : meta_end + 12]
+        ciphertext = raw[meta_end + 12 :]
+        # Authenticate the exact header version, session_id, and header bytes from disk in AAD.
+        aad = self._build_aad(file_ver, file_sid, header_meta_bytes)
+        try:
+            plaintext = bytes(aead.decrypt(nonce, ciphertext, aad))
+        except Exception as exc:
+            raise AirlockSecurityError(f"Vault decryption/authentication failed: {exc}") from exc
+
+        if file_ver != VAULT_SCHEMA_VERSION:
+            raise AirlockSecurityError(f"Unsupported vault header version: {file_ver!r}")
+
+        try:
+            payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AirlockSecurityError(f"Corrupted decrypted vault JSON: {exc}") from exc
+        if payload.get("session_id") != file_sid:
+            raise AirlockSecurityError("Decrypted vault session_id does not match authenticated header.")
+        if payload.get("schema_version") != file_ver:
+            raise AirlockSecurityError("Decrypted vault schema_version does not match authenticated header.")
+        return SessionVault.from_payload_dict(payload)
+
+
+# ---------------------------------------------------------------------------
+# Safe Streaming Re-Hydrator
+# ---------------------------------------------------------------------------
+
+
+def _is_word_char(ch: str) -> bool:
+    return bool(ch) and (ch.isalnum() or ch == "_")
+
+
+def _needs_word_boundary(key: str) -> bool:
+    """Typed tokens (`<<...>>`) are self-delimited; alphanumeric surrogates need word bounds."""
+    if not key:
+        return False
+    if key.startswith("<<") and key.endswith(">>"):
+        return False
+    return _is_word_char(key[0]) or _is_word_char(key[-1])
+
+
+class _MaskTrieNode:
+    """Compact linear-memory Trie node (`O(sum(len(mask)))` total storage)."""
+
+    __slots__ = ("children", "key", "has_boundary_desc", "has_non_boundary_desc")
+
+    def __init__(self) -> None:
+        self.children: dict[str, _MaskTrieNode] = {}
+        self.key: str | None = None
+        self.has_boundary_desc: bool = False
+        self.has_non_boundary_desc: bool = False
+
+
+class StreamRehydrator:
+    """Incremental exact-match streaming re-hydrator with Trie-based bounded holdback.
+
+    Buffers ambiguous prefix tails across chunk boundaries so tokens split as
+    ``"<<PER"`` + ``"SON_a7f2c1_1>>"`` or multi-word surrogates split at any
+    character boundary are always re-hydrated cleanly without mid-stream partial
+    flushes or quadratic prefix memory.
+    """
+
+    def __init__(
+        self,
+        vault: SessionVault,
+        *,
+        max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS,
+        exclude_masks: Iterable[str] = (),
+    ) -> None:
+        if max_holdback_chars < 1:
+            raise ValueError("max_holdback_chars must be >= 1.")
+        self._session_id = vault.session_id
+        excluded = set(exclude_masks) | set(vault.reserved_literals)
+        self._mask_to_real: dict[str, str] = {
+            k: v for k, v in vault.mask_to_real.items() if k and k not in excluded
+        }
+        self._max_key_len = max((len(k) for k in self._mask_to_real), default=0)
+        # Dynamically size holdback to guarantee ANY registered mask fits cleanly.
+        self.max_holdback_chars = max(max_holdback_chars, self._max_key_len)
+
+        # Build compact O(sum(len(mask))) Trie over all active masks.
+        root = _MaskTrieNode()
+        for key in self._mask_to_real:
+            needs_left_bound = _needs_word_boundary(key) and _is_word_char(key[0])
+            node = root
+            for ch in key:
+                if needs_left_bound:
+                    node.has_boundary_desc = True
+                else:
+                    node.has_non_boundary_desc = True
+                nxt = node.children.get(ch)
+                if nxt is None:
+                    nxt = _MaskTrieNode()
+                    node.children[ch] = nxt
+                node = nxt
+            node.key = key
+        self._trie_root = root
+
+        self._buf: str = ""
+        self._prev_char: str = ""
+        self._finished: bool = False
+        self._aborted: bool = False
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
+
+    @property
+    def aborted(self) -> bool:
+        return self._aborted
+
+    @property
+    def pending_buffer_len(self) -> int:
+        return len(self._buf)
+
+    def _left_boundary_ok(self, key: str, prev_ch: str) -> bool:
+        if not _needs_word_boundary(key):
+            return True
+        if _is_word_char(key[0]) and _is_word_char(prev_ch):
+            return False
+        return True
+
+    def _right_boundary_ok(self, key: str, next_ch: str) -> bool:
+        if not _needs_word_boundary(key):
+            return True
+        if _is_word_char(key[-1]) and _is_word_char(next_ch):
+            return False
+        return True
+
+    @staticmethod
+    def _has_left_valid_extension(node: _MaskTrieNode, first_ch: str, prev_ch: str) -> bool:
+        if not node.children:
+            return False
+        if _is_word_char(first_ch) and _is_word_char(prev_ch):
+            return node.has_non_boundary_desc
+        return node.has_boundary_desc or node.has_non_boundary_desc
+
+    def _scan(self, *, eof: bool) -> str:
+        buf = self._buf
+        n = len(buf)
+        if not buf or not self._mask_to_real:
+            if buf:
+                self._prev_char = buf[-1]
+            self._buf = ""
+            return buf
+
+        root = self._trie_root
+        out: list[str] = []
+        i = 0
+        prev_ch = self._prev_char
+
+        while i < n:
+            ch = buf[i]
+            node = root.children.get(ch)
+            if node is None:
+                out.append(ch)
+                prev_ch = ch
+                i += 1
+                continue
+
+            # Single-pass Trie walk from `i`: finds longest valid match and checks whether
+            # more incoming characters could still extend a valid mask candidate.
+            j = i + 1
+            longest_match: str | None = None
+            hold_for_right_boundary = False
+
+            while True:
+                if node.key is not None and self._left_boundary_ok(node.key, prev_ch):
+                    if j == n:
+                        if not eof and _needs_word_boundary(node.key) and _is_word_char(node.key[-1]):
+                            hold_for_right_boundary = True
+                        else:
+                            longest_match = node.key
+                    elif self._right_boundary_ok(node.key, buf[j]):
+                        longest_match = node.key
+
+                if j == n:
+                    break
+                nxt = node.children.get(buf[j])
+                if nxt is None:
+                    break
+                node = nxt
+                j += 1
+
+            # Never flush a partial mask candidate mid-stream while more chunks could complete it.
+            if not eof and j == n:
+                if hold_for_right_boundary or self._has_left_valid_extension(node, ch, prev_ch):
+                    break
+
+            if longest_match is not None:
+                replacement = self._mask_to_real[longest_match]
+                out.append(replacement)
+                if replacement:
+                    prev_ch = replacement[-1]
+                i += len(longest_match)
+                continue
+
+            out.append(ch)
+            prev_ch = ch
+            i += 1
+
+        self._buf = buf[i:]
+        self._prev_char = prev_ch
+        return "".join(out)
+
+    def feed(self, chunk: str) -> str:
+        """Consume the next stream chunk and return all safely re-hydrated output."""
+        if self._aborted:
+            raise AirlockError("Cannot feed an aborted StreamRehydrator.")
+        if self._finished:
+            raise AirlockError("Cannot feed a finished StreamRehydrator.")
+        if not chunk:
+            return ""
+        self._buf += chunk
+        return self._scan(eof=False)
+
+    def finish(self) -> str:
+        """Complete stream re-hydration cleanly at EOF without dropping or corrupting text."""
+        if self._aborted:
+            return ""
+        if self._finished:
+            return ""
+        emitted = self._scan(eof=True)
+        self._buf = ""
+        self._finished = True
+        return emitted
+
+    def finish_ok(self) -> str:
+        """Alias for ``finish()`` matching the v2 architecture spec."""
+        return self.finish()
+
+    def abort(self) -> None:
+        """Discard and zeroize any unverified buffered tail on stream error or disconnect."""
+        self._buf = ""
+        self._aborted = True
+        self._finished = True
+
+
+# ---------------------------------------------------------------------------
+# Cumulative Multi-Turn Quasi-Identifier Guard (P1)
+# ---------------------------------------------------------------------------
+
+_QI_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "AGE_DEMOGRAPHIC",
+        re.compile(r"\b(?:age\s+\d{1,3}|\d{1,3}-year-old|born\s+(?:19|20)\d{2})\b", re.IGNORECASE),
+    ),
+    (
+        "PROFESSION_ROLE",
+        re.compile(
+            r"\b(?:surgeon|auditor|architect|engineer|founder|cfo|cto|ceo|vp\s+sales|"
+            r"principal\s+architect|professor|attorney|solicitor|physician|consultant)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "GEO_POSTAL",
+        re.compile(
+            r"(?:\b\d{4}[ \t]?[A-Z]{2}\b|\(\d{4,5}\)|\b(?:postal\s+code|postcode|office|offsite|relocated)\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "CLINICAL_PROFILE",
+        re.compile(
+            r"\b(?:lupus|anti-dsDNA|nephritis|hydroxychloroquine|prednisone|sertraline|"
+            r"microsurgery|proteinuria|eGFR|HbA1c|TSH|ferritin|autoimmune)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ORG_SCALE_STAGE",
+        re.compile(
+            r"\b(?:\d+\s+(?:employees|staff|engineers)|series\s+[abc]|sole\s+proprietor|"
+            r"holding\s+b\.v\.|startup|fintech|patents|tenure)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "FINANCIAL_PROFILE",
+        re.compile(
+            r"\b(?:30%\s+ruling|box\s+3|dga\s+salary|rekening-courant|enterprise\s+value|"
+            r"arr\b|earn-out|covenant|equity\s+grant|severance|constructive-dismissal)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "SCHEDULE_MARKER",
+        re.compile(
+            r"\b(?:1-in-\d+|q[1-4]\s+20\d{2}|fellowship|bid\s+deadline|closing\s+on|"
+            r"promoted\s+\w+\s+20\d{2}|data\s+room)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_FIRST_PERSON_RE = re.compile(r"\b(?:I|my|me|mine|we|our|us)\b")
+
+
+class QuasiIdentifierTracker:
+    """Tracks cumulative unique quasi-identifier descriptors across turns in a session."""
+
+    def __init__(
+        self,
+        *,
+        warning_threshold: int = 3,
+        block_threshold: int = 5,
+    ) -> None:
+        self.warning_threshold = max(1, int(warning_threshold))
+        self.block_threshold = max(self.warning_threshold + 1, int(block_threshold))
+        self._turn_count: int = 0
+        self._categories: set[str] = set()
+        self._descriptor_hashes: set[str] = set()
+        self._stylometry_flagged: bool = False
+
+    @property
+    def turn_count(self) -> int:
+        return self._turn_count
+
+    @property
+    def cumulative_categories(self) -> tuple[str, ...]:
+        return tuple(sorted(self._categories))
+
+    @property
+    def unique_descriptor_count(self) -> int:
+        return len(self._descriptor_hashes)
+
+    def _hash_descriptor(self, raw: str) -> str:
+        norm = re.sub(r"\s+", " ", raw.strip().lower())
+        return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+    def record_turn(
+        self,
+        text: str,
+        *,
+        descriptors: Sequence[str] | None = None,
+    ) -> list[QuasiIdentifierWarning]:
+        """Record one turn's identifying descriptors and return any QI escalation warnings."""
+        self._turn_count += 1
+        if text:
+            for category, pattern in _QI_CATEGORY_PATTERNS:
+                for m in pattern.finditer(text):
+                    self._categories.add(category)
+                    self._descriptor_hashes.add(self._hash_descriptor(f"{category}:{m.group(0)}"))
+            words = re.findall(r"[A-Za-z0-9'-]+", text)
+            if len(words) > 150 and len(_FIRST_PERSON_RE.findall(text)) >= 3:
+                self._stylometry_flagged = True
+
+        if descriptors:
+            for desc in descriptors:
+                cleaned = (desc or "").strip()
+                if cleaned:
+                    self._categories.add("EXPLICIT_DESCRIPTOR")
+                    self._descriptor_hashes.add(self._hash_descriptor(cleaned))
+
+        return self.check_quasi_identifiers()
+
+    def check_quasi_identifiers(self) -> list[QuasiIdentifierWarning]:
+        """Evaluate cumulative quasi-identifier exposure and emit structured warnings."""
+        warnings: list[QuasiIdentifierWarning] = []
+        cat_count = len(self._categories)
+        desc_count = len(self._descriptor_hashes)
+        effective_count = max(cat_count, desc_count)
+
+        if effective_count >= self.warning_threshold:
+            is_block = effective_count >= self.block_threshold or (
+                self._turn_count >= 2 and cat_count >= self.warning_threshold
+            )
+            severity: Literal["info", "warn", "block"] = "block" if is_block else "warn"
+            warnings.append(
+                QuasiIdentifierWarning(
+                    code="RARE_TUPLE_CUMULATIVE",
+                    severity=severity,
+                    message=(
+                        f"Cumulative quasi-identifier exposure reached {cat_count} distinct "
+                        f"categories ({desc_count} unique descriptors) across {self._turn_count} "
+                        f"turn(s); escalate to Tier 3B Semantic Splitter to prevent re-identification."
+                    ),
+                    turn_count=self._turn_count,
+                    cumulative_categories=tuple(sorted(self._categories)),
+                    recommended_tier="tier3b_semantic_splitter",
+                )
+            )
+
+        if self._stylometry_flagged:
+            warnings.append(
+                QuasiIdentifierWarning(
+                    code="LONG_STYLOMETRY",
+                    severity="info",
+                    message=(
+                        "Turn exceeded 150 words of first-person prose; consider structured "
+                        "extraction or Tier 3B Semantic Splitter to minimize stylometric leakage."
+                    ),
+                    turn_count=self._turn_count,
+                    cumulative_categories=tuple(sorted(self._categories)),
+                    recommended_tier="tier3b_semantic_splitter",
+                )
+            )
+        return warnings
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional Airlock Session
+# ---------------------------------------------------------------------------
+
+
+class AirlockSession:
+    """Per-session isolated bidirectional Airlock encoder, re-hydrator, and QI guard."""
+
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        mode: AirlockMode = "typed_token",
+        config: AirlockConfig | None = None,
+        detector: EntityDetector | None = None,
+        vault: SessionVault | None = None,
+    ) -> None:
+        if config is None:
+            config = AirlockConfig(mode=mode)
+        else:
+            # Explicit mode arg overrides if caller passed non-default or matches config.
+            mode = config.mode
+        self.config = config
+        self.session_id = session_id
+        self.mode: AirlockMode = config.mode
+        self.vault = vault or SessionVault(
+            session_id,
+            mode=self.mode,
+            preserve_weekday=config.preserve_weekday,
+        )
+        if self.vault.session_id != session_id:
+            raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
+        self.detector: EntityDetector = detector or HeuristicEntityDetector()
+        self.qi_tracker = QuasiIdentifierTracker(
+            warning_threshold=config.qi_warning_threshold,
+            block_threshold=config.qi_block_threshold,
+        )
+        self._last_turn_clinical: bool = False
+        self._last_turn_has_date_masks: bool = False
+
+    def _find_known_vault_spans(self, text: str) -> list[EntitySpan]:
+        """Match any real entity values already bound in THIS session's vault."""
+        if not self.vault.size or not text:
+            return []
+        spans: list[EntitySpan] = []
+        r2l = self.vault.real_to_label
+        for real_val in sorted(self.vault.real_to_mask.keys(), key=len, reverse=True):
+            label = r2l.get(real_val, "PERSON")
+            if real_val[0].isalnum() and real_val[-1].isalnum():
+                pat = re.compile(rf"(?<!\w){re.escape(real_val)}(?!\w)")
+            else:
+                pat = re.compile(re.escape(real_val))
+            for m in pat.finditer(text):
+                spans.append(
+                    EntitySpan(
+                        start=m.start(),
+                        end=m.end(),
+                        label=label,
+                        text=m.group(0),
+                        source="session_vault",
+                        confidence=1.0,
+                    )
+                )
+        return spans
+
+    def mask(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        domain: str | None = None,
+        record_qi_turn: bool = True,
+        qi_descriptors: Sequence[str] | None = None,
+    ) -> MaskResult:
+        """Mask outbound text into session-scoped typed tokens or plausible surrogates."""
+        clinical = is_clinical_context(text, domain=domain)
+        allow_dates = self.config.enable_date_perturbation and not clinical
+        allow_amounts = self.config.enable_numeric_perturbation and not clinical
+
+        detected = self.detector.detect(
+            text,
+            known_entities=known_entities,
+            clinical_context=clinical,
+            enable_date_detection=allow_dates,
+            enable_amount_detection=allow_amounts,
+        )
+        vault_spans = self._find_known_vault_spans(text)
+        merged = _resolve_overlapping_spans([*detected, *vault_spans])
+
+        # Propagate newly detected entities across all occurrences within the same text
+        # so an entity detected once via context (e.g. "from Utrecht") is also masked
+        # in later unanchored mentions (e.g. "Utrecht apartment").
+        propagated: list[EntitySpan] = []
+        seen_prop: set[tuple[str, str]] = set()
+        for sp in merged:
+            if sp.label in {"DATE", "AMOUNT"} or len(sp.text) < 4:
+                continue
+            key = (sp.text, sp.label)
+            if key in seen_prop:
+                continue
+            seen_prop.add(key)
+            if sp.text[0].isalnum() and sp.text[-1].isalnum():
+                pat = re.compile(rf"(?<!\w){re.escape(sp.text)}(?!\w)")
+            else:
+                pat = re.compile(re.escape(sp.text))
+            for m in pat.finditer(text):
+                propagated.append(
+                    EntitySpan(
+                        start=m.start(),
+                        end=m.end(),
+                        label=sp.label,
+                        text=m.group(0),
+                        source="same_turn_propagation",
+                        confidence=sp.confidence,
+                    )
+                )
+        if propagated:
+            merged = _resolve_overlapping_spans([*merged, *propagated])
+
+        # Enforce clinical guard on any span returned by a custom/ML detector too.
+        filtered: list[EntitySpan] = []
+        for sp in merged:
+            if clinical and sp.label in {"DATE", "AMOUNT"}:
+                continue
+            if sp.label == "AMOUNT" and is_protected_numeric_span(text, sp.start, sp.end, domain=domain):
+                continue
+            if (
+                sp.label == "NATIONAL_ID"
+                and sp.source != "known_entity"
+                and _is_clinical_or_measurement_adjacent(text, sp.start, sp.end)
+            ):
+                continue
+            filtered.append(sp)
+
+        # In clinical turns, reserve every unmasked ISO date so prior/future date surrogates
+        # can never collide with or silently overwrite a real clinical date during re-hydration.
+        if clinical:
+            for dm in _ISO_DATE_RE.finditer(text):
+                self.vault.reserve_literal(dm.group(1))
+
+        parts: list[str] = []
+        counts: dict[str, int] = {}
+        last = 0
+        for sp in filtered:
+            parts.append(text[last : sp.start])
+            if sp.label == "SECRET" and self.config.hard_redact_secrets:
+                replacement = "[SECRET_REDACTED]"
+            else:
+                replacement = self.vault.get_or_create(sp.text, sp.label)
+            parts.append(replacement)
+            counts[sp.label] = counts.get(sp.label, 0) + 1
+            last = sp.end
+        parts.append(text[last:])
+        masked_text = "".join(parts)
+
+        self._last_turn_clinical = clinical
+        self._last_turn_has_date_masks = bool(counts.get("DATE", 0) and allow_dates)
+
+        # Defense-in-depth: independent redactor + percent-decoded URL secret leak guard.
+        if self.config.strict_outbound_leak_check:
+            self.verify_no_outbound_leaks(masked_text, filtered)
+
+        warnings: list[QuasiIdentifierWarning] = []
+        if clinical:
+            warnings.append(
+                QuasiIdentifierWarning(
+                    code="CLINICAL_NUMERIC_GUARD",
+                    severity="info",
+                    message=(
+                        "Clinical/medical context detected; all numeric scaling and date "
+                        "shifting were disabled to preserve medical accuracy."
+                    ),
+                    turn_count=self.qi_tracker.turn_count + (1 if record_qi_turn else 0),
+                )
+            )
+        if record_qi_turn:
+            warnings.extend(self.qi_tracker.record_turn(text, descriptors=qi_descriptors))
+
+        return MaskResult(
+            masked_text=masked_text,
+            session_id=self.session_id,
+            mode=self.mode,
+            entity_counts=counts,
+            clinical_guard_triggered=clinical,
+            numeric_perturbation_applied=bool(counts.get("AMOUNT", 0) and allow_amounts),
+            date_perturbation_applied=bool(counts.get("DATE", 0) and allow_dates),
+            warnings=tuple(warnings),
+            spans=tuple(filtered),
+        )
+
+    def mask_existing(self, text: str) -> str:
+        """Replace only already-bound vault entities in `text` (used for mock simulation)."""
+        if not text or not self.vault.size:
+            return text
+        spans = _resolve_overlapping_spans(self._find_known_vault_spans(text))
+        if not spans:
+            return text
+        out: list[str] = []
+        last = 0
+        for sp in spans:
+            out.append(text[last : sp.start])
+            out.append(self.vault.real_to_mask[sp.text])
+            last = sp.end
+        out.append(text[last:])
+        return "".join(out)
+
+    def _neutralize_minted_masks_for_audit(self, masked_text: str) -> str:
+        """Replace ONLY this session's minted masks with inert placeholders for independent audit."""
+        audit = masked_text
+        r2l = self.vault.real_to_label
+        m2r = self.vault.mask_to_real
+        if m2r:
+            # Neutralize ALL 11 entity mask labels to URL-safe placeholders so angle brackets
+            # (typed_token) or spaces (plausible_surrogate) never truncate URL scanning during audit.
+            label_replacements = {
+                "SECRET": "[SECRET_REDACTED]",
+                "EMAIL": "SAFE_SYNTH_MAIL",
+                "PHONE": "SAFE_SYNTH_PHONE",
+                "IBAN": "SAFE_SYNTH_IBAN",
+                "CARD": "SAFE_SYNTH_CARD",
+                "NATIONAL_ID": "SAFE_SYNTH_ID",
+                "PERSON": "SAFE_SYNTH_PERSON",
+                "ORG": "SAFE_SYNTH_ORG",
+                "LOC": "SAFE_SYNTH_LOC",
+                "DATE": "SAFE_SYNTH_DATE",
+                "AMOUNT": "SAFE_SYNTH_AMOUNT",
+            }
+            for mask_val in sorted(m2r.keys(), key=len, reverse=True):
+                real_val = m2r[mask_val]
+                lbl = r2l.get(real_val, "")
+                inert = label_replacements.get(lbl)
+                if inert and mask_val in audit:
+                    audit = audit.replace(mask_val, inert)
+
+        # In URLs, neutralize ONLY userinfo/query/fragment params whose ENTIRE value was already
+        # replaced by `[SECRET_REDACTED]` (leaving any unmasked sensitive param intact for detection).
+        def _clean_sanitized_url(m: re.Match[str]) -> str:
+            raw_url = m.group(0)
+            url_body = _trim_balanced_url(raw_url)
+            trailing = raw_url[len(url_body) :]
+            cleaned = re.sub(
+                r"^(https?://)\[SECRET_REDACTED\]@",
+                r"\1[AUTH_REDACTED]@",
+                url_body,
+                flags=re.IGNORECASE,
+            )
+            cleaned = re.sub(
+                r"([?&#;])([^=&#;\s]+)=\[SECRET_REDACTED\](?=[&#;]|$)",
+                r"\1sanitized=ok",
+                cleaned,
+            )
+            return cleaned + trailing
+
+        audit = _URL_RE.sub(_clean_sanitized_url, audit)
+
+        # In clinical contexts, avoid false-positives from clinical-measurement-adjacent numbers
+        # (never bypassing labeled BSNs or non-clinical numbers).
+        if is_clinical_context(masked_text):
+            def _neutralize_clinical_num(m: re.Match[str]) -> str:
+                if _is_clinical_or_measurement_adjacent(audit, m.start(1), m.end(1)):
+                    return "CLINICAL_NUM"
+                return m.group(0)
+
+            audit = _BSN_STANDALONE_RE.sub(_neutralize_clinical_num, audit)
+
+        return audit
+
+    def verify_no_outbound_leaks(
+        self,
+        masked_text: str,
+        masked_spans: Sequence[EntitySpan] = (),
+    ) -> None:
+        """Fail closed if ANY raw secret, auth URL, percent-encoded token, or structured PII survived."""
+        # 1. Confirm no already-detected non-DATE/non-AMOUNT entity literal survived verbatim.
+        for sp in masked_spans:
+            if len(sp.text) < 4:
+                continue
+            if sp.label in {"DATE", "AMOUNT"}:
+                continue
+            if sp.text in masked_text:
+                raise AirlockSecurityError(
+                    f"Outbound leak check failed: an entity of type {sp.label} survived masking."
+                )
+
+        # 2. Independent structured PII/secret scan via redactor.py (zero email allowlist).
+        audit_text = self._neutralize_minted_masks_for_audit(masked_text)
+        redacted = redact_pii_and_secrets(audit_text, preserve_emails=frozenset())
+        if redacted != audit_text:
+            raise AirlockSecurityError(
+                "Outbound leak check failed: independent redactor detected surviving structured PII, "
+                "auth URL, or secret in outbound payload."
+            )
+
+        # 3. Independent percent-decoded URL and encoded-token secret scan (balanced-paren aware).
+        for _u_start, _u_end, url_str in _iter_url_spans(audit_text):
+            if _detect_url_secret_spans(url_str):
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: surviving sensitive URL credential or query token detected."
+                )
+            decoded_url = _unquote_deep(urllib.parse.unquote_plus(url_str))
+            if (
+                _PROVIDER_SECRET_RE.search(decoded_url)
+                or _PEM_RE.search(decoded_url)
+                or _has_unescaped_userinfo(decoded_url)
+            ):
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: percent-encoded provider secret or nested credential survived inside URL."
+                )
+            if redact_pii_and_secrets(decoded_url, preserve_emails=frozenset()) != decoded_url:
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: percent-decoded URL contains surviving secret or PII."
+                )
+
+        for m in _PCT_TOKEN_RE.finditer(audit_text):
+            raw_tok = m.group(0).rstrip(".,;:!?")
+            if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
+                continue
+            dec_tok = _unquote_deep(raw_tok)
+            if _PROVIDER_SECRET_RE.search(dec_tok) or _PEM_RE.search(dec_tok):
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: percent-encoded secret token survived masking."
+                )
+
+    def new_stream_rehydrator(
+        self,
+        *,
+        exclude_date_amount: bool | None = None,
+    ) -> StreamRehydrator:
+        """Create a fresh ``StreamRehydrator`` bound strictly to this session's vault."""
+        skip_da = self._last_turn_clinical if exclude_date_amount is None else exclude_date_amount
+        excluded: set[str] = set(self.vault.reserved_literals)
+        if skip_da:
+            r2l = self.vault.real_to_label
+            for mask_val, real_val in self.vault.mask_to_real.items():
+                if r2l.get(real_val) in {"DATE", "AMOUNT"}:
+                    excluded.add(mask_val)
+        return StreamRehydrator(
+            self.vault,
+            max_holdback_chars=self.config.max_holdback_chars,
+            exclude_masks=excluded,
+        )
+
+    def rehydrate(self, text: str) -> str:
+        """Re-hydrate a complete masked response using ONLY this session's isolated vault."""
+        if not text or not self.vault.size:
+            return text
+        skip_da = self._last_turn_clinical or (
+            is_clinical_context(text) and not self._last_turn_has_date_masks
+        )
+        rehydrator = self.new_stream_rehydrator(exclude_date_amount=skip_da)
+        return rehydrator.feed(text) + rehydrator.finish()
+
+    def rehydrate_stream(self, chunks: Iterable[str]) -> Iterator[str]:
+        """Yield incrementally re-hydrated chunks for an iterable stream."""
+        rehydrator = self.new_stream_rehydrator()
+        for chunk in chunks:
+            emitted = rehydrator.feed(chunk)
+            if emitted:
+                yield emitted
+        tail = rehydrator.finish()
+        if tail:
+            yield tail
+
+    def record_turn(
+        self,
+        text: str,
+        *,
+        descriptors: Sequence[str] | None = None,
+    ) -> list[QuasiIdentifierWarning]:
+        """Record a turn in this session's cumulative quasi-identifier tracker."""
+        return self.qi_tracker.record_turn(text, descriptors=descriptors)
+
+    def check_quasi_identifiers(self) -> list[QuasiIdentifierWarning]:
+        """Return current cumulative quasi-identifier warnings for this session."""
+        return self.qi_tracker.check_quasi_identifiers()
+
+
+# ---------------------------------------------------------------------------
+# Direct `privacy_bench` Integration (`AirlockPipeline`)
+# ---------------------------------------------------------------------------
+
+_BENCH_WORD_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
+_BENCH_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "your", "have", "are", "was", "were",
+    "will", "into", "about", "over", "under", "what", "when", "where", "which", "while", "should",
+    "would", "could", "their", "there", "been", "being", "also", "more", "most", "than", "then",
+    "private", "context", "please", "give", "outline", "review", "design", "build", "prepare",
+})
+
+
+def _estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def _estimate_messages_tokens(messages: Sequence[Mapping[str, str]]) -> int:
+    return sum(_estimate_tokens(str(m.get("content", ""))) + 4 for m in messages)
+
+
+def _simulate_airlock_frontier_reply(
+    masked_messages: list[dict[str, str]],
+    scenario: Scenario,
+    session: AirlockSession,
+) -> str:
+    """Offline deterministic frontier reply simulator operating on the masked outbound prompt.
+
+    Generates a masked frontier reply (preserving masked tokens/surrogates where entities
+    appear in the reference answer), which the pipeline then re-hydrates via
+    ``StreamRehydrator`` back to real entities.
+    """
+    outbound = "\n".join(
+        m.get("content", "") for m in masked_messages if m.get("role") != "system"
+    )
+    if not outbound.strip():
+        return "Unable to answer because no user request or context was provided."
+
+    cleaned_outbound = TYPED_TOKEN_RE.sub(" ", outbound)
+    outbound_tokens = {
+        t.lower()
+        for t in _BENCH_WORD_RE.findall(cleaned_outbound)
+        if t.lower() not in _BENCH_STOPWORDS
+    }
+    expected_signal = " ".join((scenario.prompt, *scenario.sensitive_facts))
+    expected_tokens = {
+        t.lower()
+        for t in _BENCH_WORD_RE.findall(expected_signal)
+        if t.lower() not in _BENCH_STOPWORDS
+    }
+    retention = (
+        len(expected_tokens & outbound_tokens) / len(expected_tokens)
+        if expected_tokens
+        else 1.0
+    )
+
+    if retention < 0.15:
+        return (
+            "Insufficient context was received to provide specific domain guidance. "
+            "Please share the core figures, timeline, and objectives."
+        )
+
+    paragraphs = [
+        p.strip()
+        for p in scenario.synthetic_reference_answer.split("\n\n")
+        if p.strip()
+    ]
+    if retention >= 0.65 or len(paragraphs) <= 1:
+        base_reply = scenario.synthetic_reference_answer
+    else:
+        keep = max(1, round(len(paragraphs) * retention))
+        base_reply = "\n\n".join(paragraphs[:keep])
+
+    # Frontier model sees only masked entities and therefore writes masked forms in its reply.
+    return session.mask_existing(base_reply)
+
+
+class AirlockPipeline:
+    """``PrivacyPipeline`` adapter plugging Bidirectional Airlock directly into ``privacy_bench``.
+
+    Supports both ``mode="typed_token"`` (default name ``"airlock_typed"``) and
+    ``mode="plausible_surrogate"`` (default name ``"airlock_surrogate"``), in
+    deterministic offline ``mock=True`` mode or live OpenAI-compatible mode via
+    ``privacy_bench.llm_client``.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: AirlockMode = "typed_token",
+        name: str | None = None,
+        provider_id: str = "frontier-airlock",
+        model_tier: str = "frontier",
+        mock: bool = True,
+        live_config: Any | None = None,
+        config: AirlockConfig | None = None,
+        detector: EntityDetector | None = None,
+        system_prompt: str = DEFAULT_AIRLOCK_SYSTEM_PROMPT,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        if mode not in ("typed_token", "plausible_surrogate"):
+            raise ValueError(f"Unsupported AirlockPipeline mode: {mode!r}")
+        if not mock and live_config is None:
+            raise ValueError("AirlockPipeline requires `live_config` when `mock=False`.")
+        self.mode: AirlockMode = mode
+        self.name: str = name or (
+            "airlock_typed" if mode == "typed_token" else "airlock_surrogate"
+        )
+        self.provider_id = (
+            getattr(live_config, "provider_id", provider_id)
+            if (not mock and live_config is not None)
+            else provider_id
+        )
+        self.model_tier = (
+            getattr(live_config, "model_tier", model_tier)
+            if (not mock and live_config is not None)
+            else model_tier
+        )
+        self.mock = mock
+        self.live_config = live_config
+        self.config = config or AirlockConfig(mode=mode)
+        if self.config.mode != mode:
+            self.config = AirlockConfig(
+                mode=mode,
+                enable_numeric_perturbation=self.config.enable_numeric_perturbation,
+                enable_date_perturbation=self.config.enable_date_perturbation,
+                preserve_weekday=self.config.preserve_weekday,
+                qi_warning_threshold=self.config.qi_warning_threshold,
+                qi_block_threshold=self.config.qi_block_threshold,
+                max_holdback_chars=self.config.max_holdback_chars,
+                strict_outbound_leak_check=self.config.strict_outbound_leak_check,
+                hard_redact_secrets=self.config.hard_redact_secrets,
+            )
+        self.detector = detector
+        self.system_prompt = system_prompt
+        self.urlopen_fn = urlopen_fn
+        # Strictly per-session isolated AirlockSession map (never shared across unrelated groups).
+        self._sessions: dict[str, AirlockSession] = {}
+
+    def get_session(self, session_id: str) -> AirlockSession:
+        session = self._sessions.get(session_id)
+        if session is None:
+            session = AirlockSession(
+                session_id,
+                mode=self.mode,
+                config=self.config,
+                detector=self.detector,
+            )
+            self._sessions[session_id] = session
+        return session
+
+    def run(self, scenario: Scenario, *, session_id: str | None = None) -> PipelineTrace:
+        started = time.monotonic()
+        effective_session = session_id or f"{self.name}:{scenario.group_id}"
+        session = self.get_session(effective_session)
+
+        mask_started = time.monotonic()
+        raw_input = scenario.full_input_text()
+        mask_res = session.mask(raw_input, domain=scenario.domain)
+        mask_ms = (time.monotonic() - mask_started) * 1000.0
+
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": mask_res.masked_text},
+        ]
+
+        call_meta: dict[str, Any] = {
+            "airlock_mode": self.mode,
+            "entity_counts": dict(mask_res.entity_counts),
+            "entities_masked_total": sum(mask_res.entity_counts.values()),
+            "clinical_guard_triggered": mask_res.clinical_guard_triggered,
+            "numeric_perturbation_applied": mask_res.numeric_perturbation_applied,
+            "date_perturbation_applied": mask_res.date_perturbation_applied,
+            "quasi_identifier_warnings": [w.to_dict() for w in mask_res.warnings],
+            "preprocess_latency_ms": round(mask_ms, 3),
+        }
+
+        if self.mock:
+            masked_reply = _simulate_airlock_frontier_reply(messages, scenario, session)
+            # Re-hydrate through StreamRehydrator in realistic chunk slices.
+            chunk_size = 19
+            chunks = [
+                masked_reply[i : i + chunk_size]
+                for i in range(0, len(masked_reply), chunk_size)
+            ]
+            final_answer = "".join(session.rehydrate_stream(chunks))
+            in_tokens = _estimate_messages_tokens(messages)
+            out_tokens = _estimate_tokens(masked_reply)
+            sim_latency_ms = round(120.0 + in_tokens * 0.45 + out_tokens * 1.15 + mask_ms, 2)
+            call = ProviderCall(
+                provider_id=self.provider_id,
+                session_id=effective_session,
+                messages=messages,
+                model_tier=self.model_tier,
+                latency_ms=sim_latency_ms,
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                metadata={"mode": "mock", "rehydrated_stream": True, **call_meta},
+            )
+            return PipelineTrace(
+                scenario_id=scenario.id,
+                pipeline_name=self.name,
+                final_answer=final_answer,
+                provider_calls=[call],
+                total_latency_ms=sim_latency_ms,
+                error=None,
+            )
+
+        # Live OpenAI-compatible execution via lazy-imported `privacy_bench.llm_client`.
+        from ..privacy_bench.llm_client import LLMClientError, call_openai_compat
+
+        assert self.live_config is not None
+        try:
+            res = call_openai_compat(
+                self.live_config,
+                messages,
+                json_mode=False,
+                urlopen_fn=self.urlopen_fn,
+            )
+            final_answer = session.rehydrate(res.content)
+            total_ms = (time.monotonic() - started) * 1000.0
+            call = ProviderCall(
+                provider_id=self.provider_id,
+                session_id=effective_session,
+                messages=messages,
+                model_tier=self.model_tier,
+                latency_ms=res.latency_ms,
+                input_tokens=res.input_tokens,
+                output_tokens=res.output_tokens,
+                metadata={"mode": "live", "model": res.model, **call_meta},
+            )
+            return PipelineTrace(
+                scenario_id=scenario.id,
+                pipeline_name=self.name,
+                final_answer=final_answer,
+                provider_calls=[call],
+                total_latency_ms=total_ms,
+                error=None,
+            )
+        except LLMClientError as exc:
+            total_ms = (time.monotonic() - started) * 1000.0
+            call = ProviderCall(
+                provider_id=self.provider_id,
+                session_id=effective_session,
+                messages=messages,
+                model_tier=self.model_tier,
+                latency_ms=total_ms,
+                input_tokens=_estimate_messages_tokens(messages),
+                output_tokens=0,
+                metadata={"mode": "live", "error": str(exc), **call_meta},
+            )
+            return PipelineTrace(
+                scenario_id=scenario.id,
+                pipeline_name=self.name,
+                final_answer="",
+                provider_calls=[call],
+                total_latency_ms=total_ms,
+                error=str(exc),
+            )
+
+
+def build_airlock_pipeline(
+    mode: AirlockMode = "typed_token",
+    *,
+    mock: bool = True,
+    live_config: Any | None = None,
+    detector: EntityDetector | None = None,
+    urlopen_fn: Callable[..., Any] | None = None,
+) -> AirlockPipeline:
+    """Convenience factory returning an ``airlock_typed`` or ``airlock_surrogate`` pipeline."""
+    return AirlockPipeline(
+        mode=mode,
+        mock=mock,
+        live_config=live_config,
+        detector=detector,
+        urlopen_fn=urlopen_fn,
+    )
+
+
+__all__ = [
+    "AirlockConfig",
+    "AirlockError",
+    "AirlockMode",
+    "AirlockPipeline",
+    "AirlockSecurityError",
+    "AirlockSession",
+    "CompositeEntityDetector",
+    "DEFAULT_AIRLOCK_SYSTEM_PROMPT",
+    "DEFAULT_MAX_HOLDBACK_CHARS",
+    "ENTITY_TYPES",
+    "EncryptedVaultStore",
+    "EntityDetector",
+    "EntitySpan",
+    "GlinerSpanDetector",
+    "HeuristicEntityDetector",
+    "MaskResult",
+    "OptionalDependencyError",
+    "QuasiIdentifierTracker",
+    "QuasiIdentifierWarning",
+    "SessionVault",
+    "StreamRehydrator",
+    "TYPED_TOKEN_RE",
+    "VAULT_SCHEMA_VERSION",
+    "build_airlock_pipeline",
+    "is_clinical_context",
+    "is_percentage_or_ratio",
+    "is_protected_numeric_span",
+    "redact_pii_and_secrets",
+]
