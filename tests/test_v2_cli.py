@@ -228,7 +228,7 @@ class TestMultiTierDispatcher(unittest.TestCase):
 
         def ok_urlopen(http_req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
             calls.append(http_req.full_url)
-            if http_req.full_url.endswith("/health"):
+            if http_req.full_url.endswith("/verification-document"):
                 return _FakeHTTPResponse(
                     {
                         "status": "verified",
@@ -281,7 +281,7 @@ class TestMultiTierDispatcher(unittest.TestCase):
         with self.assertRaises(UpstreamUnavailableError):
             bad_dispatcher.dispatch(req)
         self.assertEqual(len(preflight_only_calls), 1)
-        self.assertTrue(preflight_only_calls[0].endswith("/health"))
+        self.assertTrue(preflight_only_calls[0].endswith("/verification-document"))
 
     def test_tier3a_airlock_streaming_rehydration_through_proxy(self) -> None:
         observed_outbound: list[str] = []

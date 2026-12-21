@@ -203,7 +203,7 @@ class TestAttestedTransportPolicy(unittest.TestCase):
 
         class _TeeStubHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/tinfoil/health":
+                if self.path in ("/tinfoil/health", "/tinfoil/verification-document"):
                     body = json.dumps({
                         "status": "ok",
                         "attested": True,
@@ -1305,16 +1305,34 @@ class TestTier2TeePipelineAndBenchIntegration(unittest.TestCase):
             {"status": "ok", "attested": True, "quote": "q1", "enclave": {"verified": False}},
             {"status": "ok", "attested": True, "quote": "q1", "checks": [{"verified": False}]},
             {"status": "ok", "attested": True, "quote": "q1", "deep": deep_nested},
+            {
+                "Verifier": {"name": "tinfoil-go", "version": "0.16.2"},
+                "VerifiedAt": "2025-01-01T00:00:00Z",
+                "FreshnessExpiresAt": "2025-01-02T00:00:00Z",
+                "EnclaveMeasurement": {"registers": ["abc123"]},
+            },
+            {"VerifiedAt": "2026-12-21T15:00:00Z", "EnclaveMeasurement": {"registers": ["abc123"]}},
+            {"Verifier": {"name": "tinfoil-go"}, "VerifiedAt": "2026-12-21T15:00:00", "EnclaveMeasurement": {"registers": ["abc123"]}},
         ]
         for payload in bad_payloads:
             with self.assertRaises(AttestationPreflightError, msg=f"expected rejection for {payload!r}"):
                 check_proxy_preflight(cfg, urlopen_fn=lambda req, timeout=10.0, p=payload: _FakeHTTPResponse(p))
 
-        # Affirmative attestation payloads pass cleanly.
+        # Affirmative attestation payloads (including real tinfoil-proxy 0.2.9 /verification-document) pass cleanly.
         good_payloads = [
             {"status": "ok", "attested": True, "measurement": "sha384:abcd"},
             {"status": "ok", "enclave": {"verified": True, "measurement": "sha384:abcd"}},
             {"status": "attested", "quote": "sev-snp-quote-v1"},
+            {
+                "ConfigRepo": "tinfoilsh/confidential-model-router",
+                "EnclaveHost": "inference.tinfoil.sh",
+                "Verifier": {"name": "tinfoil-go", "version": "0.16.2"},
+                "VerifiedAt": "2026-12-21T15:53:23Z",
+                "CodeDigest": "6b25ed9c",
+                "EnclaveMeasurement": {"type": "sev-snp", "registers": ["3f06cc93"]},
+                "CryptoMaterial": [{"id": "tls", "data": "16ed4361"}],
+                "FreshnessExpiresAt": "2099-12-31T23:59:59+00:00",
+            },
         ]
         for payload in good_payloads:
             res = check_proxy_preflight(cfg, urlopen_fn=lambda req, timeout=10.0, p=payload: _FakeHTTPResponse(p))

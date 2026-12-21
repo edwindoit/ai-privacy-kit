@@ -35,6 +35,7 @@ Security invariants enforced fail-closed before any network I/O:
 
 from __future__ import annotations
 
+import datetime
 import ipaddress
 import json
 import math
@@ -120,6 +121,14 @@ _CRYPTO_EVIDENCE_KEYS = frozenset({
     "report",
     "certificate",
     "public_key",
+    "codemeasurement",
+    "code_measurement",
+    "enclavemeasurement",
+    "enclave_measurement",
+    "cryptomaterial",
+    "crypto_material",
+    "codedigest",
+    "code_digest",
 })
 
 _DEFAULT_ATTESTATION_STRUCTURE_KEYS = frozenset({
@@ -127,9 +136,18 @@ _DEFAULT_ATTESTATION_STRUCTURE_KEYS = frozenset({
     "attestation",
     "attestation_valid",
     "verified",
+    "verifiedat",
+    "verified_at",
+    "freshnessexpiresat",
+    "freshness_expires_at",
     "enclave",
+    "enclavehost",
     "tee",
     "measurement",
+    "codemeasurement",
+    "enclavemeasurement",
+    "cryptomaterial",
+    "codedigest",
     "quote",
     "report",
     "certificate",
@@ -499,7 +517,7 @@ BUILTIN_TEE_PROFILES: dict[str, TeeProviderProfile] = {
         api_key_env="TINFOIL_API_KEY",
         attestation_mechanism="tinfoil_local_proxy_nvidia_cc_tunnel",
         jurisdiction="US/Global",
-        default_preflight_path="/health",
+        default_preflight_path="/verification-document",
     ),
     "privatemode_eu_proxy": TeeProviderProfile(
         profile_name="privatemode_eu_proxy",
@@ -1408,10 +1426,33 @@ def check_proxy_preflight(
         )
 
     # Recursively inspect dicts AND lists (failing closed past max depth), reject any
-    # negative verification/health flag or non-allowlisted status, and require BOTH an
-    # affirmative attestation verdict AND non-empty cryptographic attestation evidence.
+    # negative verification/health flag or non-allowlisted status, reject expired freshness
+    # windows, and require BOTH an affirmative attestation verdict AND non-empty
+    # cryptographic attestation evidence.
     affirmative_found = False
     crypto_evidence_found = False
+    verifier_present = False
+    verified_at_valid = False
+
+    def _parse_iso_utc(raw_ts: Any, field_name: str) -> datetime.datetime:
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            raise AttestationPreflightError(
+                f"Attested proxy pre-flight reported invalid timestamp {field_name}={raw_ts!r} at {preflight_url}."
+            )
+        norm = raw_ts.strip()
+        if norm.endswith("Z"):
+            norm = norm[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(norm)
+        except ValueError as exc:
+            raise AttestationPreflightError(
+                f"Attested proxy pre-flight reported unparseable timestamp {field_name}={raw_ts!r} at {preflight_url}."
+            ) from exc
+        if dt.tzinfo is None:
+            raise AttestationPreflightError(
+                f"Attested proxy pre-flight timestamp {field_name}={raw_ts!r} lacked timezone offset at {preflight_url}."
+            )
+        return dt.astimezone(datetime.timezone.utc)
 
     def _inspect_value(val: Any, *, depth: int, in_att_scope: bool) -> None:
         if depth > 6:
@@ -1425,7 +1466,7 @@ def check_proxy_preflight(
                 _inspect_value(elem, depth=depth + 1, in_att_scope=in_att_scope)
 
     def _inspect_preflight_obj(obj: dict[str, Any], *, depth: int, in_att_scope: bool) -> None:
-        nonlocal affirmative_found, crypto_evidence_found
+        nonlocal affirmative_found, crypto_evidence_found, verifier_present, verified_at_valid
         if depth > 6:
             raise AttestationPreflightError(
                 f"Attested proxy pre-flight JSON exceeded max nesting depth at {preflight_url}."
@@ -1447,6 +1488,22 @@ def check_proxy_preflight(
                     )
                 if status_str in _AFFIRMATIVE_STATUSES and (depth == 0 or in_att_scope):
                     affirmative_found = True
+            elif k in ("verifiedat", "verified_at") and (depth == 0 or in_att_scope):
+                _parse_iso_utc(val, str(raw_k))
+                verified_at_valid = True
+            elif k in ("freshnessexpiresat", "freshness_expires_at") and (depth == 0 or in_att_scope):
+                exp_utc = _parse_iso_utc(val, str(raw_k))
+                if exp_utc <= datetime.datetime.now(datetime.timezone.utc):
+                    raise AttestationPreflightError(
+                        f"Attested proxy pre-flight verification document expired at {val!r} ({preflight_url})."
+                    )
+            elif k == "verifier" and (depth == 0 or in_att_scope):
+                if isinstance(val, dict) and any(
+                    isinstance(v, str) and v.strip() for v in val.values()
+                ):
+                    verifier_present = True
+                elif isinstance(val, str) and val.strip():
+                    verifier_present = True
             if k in _CRYPTO_EVIDENCE_KEYS and val not in (None, "", False, [], {}):
                 if isinstance(val, str):
                     if val.strip():
@@ -1462,6 +1519,8 @@ def check_proxy_preflight(
                 _inspect_value(val, depth=depth + 1, in_att_scope=child_att_scope)
 
     _inspect_preflight_obj(parsed, depth=0, in_att_scope=False)
+    if verified_at_valid and verifier_present:
+        affirmative_found = True
 
     if not (affirmative_found and crypto_evidence_found):
         raise AttestationPreflightError(
