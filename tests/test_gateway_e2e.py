@@ -793,6 +793,414 @@ class GatewayEndToEndTests(unittest.TestCase):
             run_daily(config=dual_cfg, source=src, day_str="2026-10-15", client=c_bad_eff, effort="bogus", save_archive=False)  # type: ignore[arg-type]
         self.assertEqual(c_bad_eff.events, [])
 
+    def test_mode_b_or_grep_matching_dedup_and_term_cap(self) -> None:
+        from gateway.mode_b import MAX_QUERY_GREP_TERMS, parse_grep_filter
+
+        cfg = load_config(EXAMPLE_CONFIG)
+        src = JsonlMessageSource(cfg.source_path)
+
+        # Single pipe-separated OR-grep matches messages across distinct topics without duplicating overlap.
+        res_pipe = run_query(
+            config=cfg,
+            source=src,
+            question="Status on OAuth callback and warehouse sync",
+            grep="OAuth callback|warehouse sync",
+            mock=True,
+        )
+        self.assertTrue(res_pipe.canonical["answered"])
+        excerpts = " ".join(f["excerpt"] for f in res_pipe.canonical["findings"])
+        self.assertIn("OAuth callback", excerpts)
+        self.assertIn("Warehouse sync", excerpts)
+        msg_ids = [f["msg_id"] for f in res_pipe.canonical["findings"]]
+        self.assertEqual(len(msg_ids), len(set(msg_ids)))
+
+        # Repeatable --grep deduplicates overlapping matches locally (sl-001 matches both "Atlas" and "PR #482").
+        res_rep = run_query(
+            config=cfg,
+            source=src,
+            question="Atlas PR #482",
+            chat="C01STANDUP",
+            grep=["Atlas", "PR #482|Atlas"],
+            mock=True,
+        )
+        self.assertTrue(res_rep.canonical["answered"])
+        rep_ids = [f["msg_id"] for f in res_rep.canonical["findings"]]
+        self.assertEqual(len(rep_ids), len(set(rep_ids)))
+        self.assertEqual(len(rep_ids), 2)  # sl-001 + sl-002 (deduplicated)
+
+        # CLI repeatable --grep with | OR-terms works end-to-end.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main([
+                "query",
+                "--config",
+                str(EXAMPLE_CONFIG),
+                "--q",
+                "Check OAuth callback and warehouse sync",
+                "--grep",
+                "OAuth callback|nonexistent-term",
+                "--grep",
+                "warehouse sync",
+                "--mock",
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(buf.getvalue())["canonical"]
+        self.assertTrue(cli_data["answered"])
+        self.assertGreaterEqual(len(cli_data["findings"]), 2)
+
+        # Term cap (12 passes, 13 fails closed) and empty OR segments fail closed.
+        twelve = "|".join(f"term{i}" for i in range(MAX_QUERY_GREP_TERMS))
+        self.assertEqual(len(parse_grep_filter(twelve)), MAX_QUERY_GREP_TERMS)
+        thirteen = "|".join(f"term{i}" for i in range(MAX_QUERY_GREP_TERMS + 1))
+        with self.assertRaises(GatewayConfigError):
+            parse_grep_filter(thirteen)
+        with self.assertRaises(GatewayConfigError):
+            run_query(config=cfg, source=src, question="Atlas", grep=thirteen, mock=True)
+        for bad_grep in ("", "   ", "Atlas|", "|Beacon", "Atlas||Beacon"):
+            with self.subTest(bad_grep=bad_grep):
+                with self.assertRaises(GatewayConfigError):
+                    parse_grep_filter(bad_grep)
+
+    def test_mode_b_repeatable_net_chat_from_contact_and_private_refusal(self) -> None:
+        from gateway.mode_b import MAX_QUERY_CHATS, parse_chat_filter, parse_net_filter
+
+        cfg = load_config(EXAMPLE_CONFIG)
+        src = JsonlMessageSource(cfg.source_path)
+
+        # Repeatable and comma-separated --net / --network.
+        self.assertEqual(parse_net_filter(["slack,mail", "whatsapp", "mail"]), ["slack", "mail", "whatsapp"])
+        res_nets = run_query(
+            config=cfg,
+            source=src,
+            question="Beacon onboarding status",
+            network=["slack,mail"],
+            mock=True,
+        )
+        self.assertTrue(res_nets.canonical["answered"])
+        found_nets = {f["network"] for f in res_nets.canonical["findings"]}
+        self.assertTrue(found_nets.issubset({"slack", "mail"}))
+        self.assertIn("slack", found_nets)
+        self.assertIn("mail", found_nets)
+
+        # Unknown --net and --workspace across multiple --net fail closed.
+        with self.assertRaises(GatewayConfigError):
+            run_query(config=cfg, source=src, question="Atlas", network="unknown_net", mock=True)
+        with self.assertRaises(GatewayConfigError):
+            run_query(config=cfg, source=src, question="Atlas", network=["slack,mail"], workspace="Northstar", mock=True)
+
+        # Repeatable --chat returns union across specified work chats.
+        res_chats = run_query(
+            config=cfg,
+            source=src,
+            question="Atlas and Beacon status",
+            chat=["C01STANDUP", "wa:work-beacon-ops"],
+            mock=True,
+        )
+        self.assertTrue(res_chats.canonical["answered"])
+        found_chats = {f["chat"] for f in res_chats.canonical["findings"]}
+        self.assertIn("#standup", found_chats)
+        self.assertIn("Beacon Rollout Group", found_chats)
+
+        # --chat cap enforced fail-closed.
+        with self.assertRaises(GatewayConfigError):
+            parse_chat_filter([f"C{i:02d}" for i in range(MAX_QUERY_CHATS + 1)])
+
+        # Fail-closed refusal on private --chat (by ID, by name, or mixed with allowed chat) and private --contact.
+        for bad_kwargs in (
+            {"chat": "wa:priv-family-01"},
+            {"chat": "Mercer Family"},
+            {"chat": ["C01STANDUP", "wa:priv-family-01"]},
+            {"chat": ["C01STANDUP", "Sam (Home)"]},
+            {"contact": "Mercer Family"},
+            {"contact": "wa:priv-family-01"},
+            {"contact": "Aunt Clara"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(PrivacyLeakError) as ctx:
+                    run_query(config=cfg, source=src, question="updates", mock=True, **bad_kwargs)
+                self.assertNotIn("Mercer Family", str(ctx.exception))
+                self.assertNotIn("wa:priv-family-01", str(ctx.exception))
+                self.assertNotIn("Aunt Clara", str(ctx.exception))
+
+        # CLI refuses private --chat with exit 2 and never echoes private identifiers.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc_priv = cli_main([
+                "query",
+                "--config",
+                str(EXAMPLE_CONFIG),
+                "--q",
+                "status",
+                "--chat",
+                "C01STANDUP",
+                "--chat",
+                "wa:priv-family-01",
+                "--mock",
+            ])
+        self.assertEqual(rc_priv, 2)
+        self.assertNotIn("wa:priv-family-01", err.getvalue())
+
+        # --from / --sender (name, address, 'me') and --contact.
+        res_from = run_query(
+            config=cfg,
+            source=src,
+            question="Beacon",
+            from_sender="Priya Nair",
+            mock=True,
+        )
+        self.assertTrue(res_from.canonical["answered"])
+        self.assertTrue(all("Priya Nair" in f["sender"] for f in res_from.canonical["findings"]))
+
+        res_me = run_query(
+            config=cfg,
+            source=src,
+            question="Atlas",
+            from_sender="me",
+            mock=True,
+        )
+        self.assertTrue(res_me.canonical["answered"])
+        self.assertTrue(all(f["mine"] for f in res_me.canonical["findings"]))
+
+        res_contact = run_query(
+            config=cfg,
+            source=src,
+            question="Beacon",
+            contact="Priya Nair",
+            mock=True,
+        )
+        self.assertTrue(res_contact.canonical["answered"])
+        contact_nets = {f["network"] for f in res_contact.canonical["findings"]}
+        self.assertIn("slack", contact_nets)
+        self.assertIn("mail", contact_nets)
+
+        res_contact_addr = run_query(
+            config=cfg,
+            source=src,
+            question="Beacon Invoice",
+            contact="ap@beacon-logistics.example",
+            mock=True,
+        )
+        self.assertTrue(res_contact_addr.canonical["answered"])
+        self.assertTrue(all(f["network"] == "mail" for f in res_contact_addr.canonical["findings"]))
+
+        with self.assertRaises(GatewayConfigError):
+            run_query(config=cfg, source=src, question="Atlas", from_sender="   ", mock=True)
+        with self.assertRaises(GatewayConfigError):
+            run_query(config=cfg, source=src, question="Atlas", contact="", mock=True)
+
+        # CLI --network / --sender / --contact flags parse and run cleanly.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_cli = cli_main([
+                "query",
+                "--config",
+                str(EXAMPLE_CONFIG),
+                "--q",
+                "Beacon status",
+                "--network",
+                "slack",
+                "--network",
+                "mail",
+                "--sender",
+                "Priya Nair",
+                "--mock",
+                "--json",
+            ])
+        self.assertEqual(rc_cli, 0)
+        cli_findings = json.loads(buf.getvalue())["canonical"]["findings"]
+        self.assertGreaterEqual(len(cli_findings), 2)
+        self.assertTrue(all("Priya Nair" in f["sender"] for f in cli_findings))
+
+    def test_mode_b_include_flags_and_hard_excluded_private_chats_stay_dropped(self) -> None:
+        cfg = load_config(EXAMPLE_CONFIG)
+
+        rows = [
+            {
+                "id": "ign-work-1",
+                "ts": "2026-10-15T10:00:00+02:00",
+                "network": "slack",
+                "workspace": "Northstar",
+                "chat_id": "C09ARCHIVED",
+                "chat": "#atlas-archive",
+                "sender": "Maya Lin",
+                "text": "Atlas legacy endpoint deprecation checklist finalized.",
+                "ignored": True,
+            },
+            {
+                "id": "ign-priv-1",
+                "ts": "2026-10-15T10:05:00+02:00",
+                "network": "whatsapp",
+                "workspace": "",
+                "chat_id": "wa:priv-family-01",
+                "chat": "Mercer Family",
+                "sender": "Mom",
+                "text": "Atlas mention inside Aunt Clara private dinner chat.",
+                "ignored": True,
+            },
+            {
+                "id": "scr-mail-1",
+                "ts": "2026-10-15T10:10:00+02:00",
+                "network": "mail",
+                "workspace": "alex@northstar-labs.example",
+                "chat_id": "mail:scr-1",
+                "chat": "New Vendor",
+                "sender": "Elena Ruiz",
+                "from_addr": "elena@partner.example.org",
+                "subject": "Atlas compliance questionnaire",
+                "text": "Please review the Atlas security questionnaire attached.",
+                "screened": True,
+            },
+            {
+                "id": "bulk-work-1",
+                "ts": "2026-10-15T10:15:00+02:00",
+                "network": "mail",
+                "workspace": "alex@northstar-labs.example",
+                "chat_id": "mail:bulk-1",
+                "chat": "Partner Digest",
+                "sender": "Account Team",
+                "from_addr": "accounts@beacon-logistics.example",
+                "subject": "Beacon rollout digest",
+                "text": "Monthly Beacon warehouse sync SLA metrics summary.",
+                "bulk": True,
+            },
+            {
+                "id": "bulk-noreply-1",
+                "ts": "2026-10-15T10:20:00+02:00",
+                "network": "mail",
+                "workspace": "alex@northstar-labs.example",
+                "chat_id": "mail:bulk-2",
+                "chat": "Promo Digest",
+                "sender": "Newsletter <noreply@promo.example.com>",
+                "from_addr": "noreply@promo.example.com",
+                "subject": "Beacon promo newsletter",
+                "text": "Automated bulk newsletter mentioning Beacon.",
+                "bulk": True,
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            jsonl_path = Path(td) / "flags_inbox.jsonl"
+            jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            src = JsonlMessageSource(jsonl_path)
+
+            # By default, ignored/screened/bulk rows are omitted by the source.
+            res_default = run_query(
+                config=cfg,
+                source=src,
+                question="Atlas and Beacon updates",
+                mock=True,
+            )
+            self.assertFalse(res_default.canonical["answered"])
+            self.assertEqual(res_default.canonical["findings"], [])
+
+            # With --include-ignored / --include-screened / --include-bulk, qualifying work rows appear,
+            # while hard-excluded private chats and Layer-1 robot mail STILL stay dropped fail-closed!
+            res_inc = run_query(
+                config=cfg,
+                source=src,
+                question="Atlas and Beacon updates",
+                include_ignored=True,
+                include_screened=True,
+                include_bulk=True,
+                mock=True,
+            )
+            self.assertTrue(res_inc.canonical["answered"])
+            combined = res_inc.markdown + "\n" + json.dumps(res_inc.canonical)
+            self.assertIn("deprecation checklist", combined)
+            self.assertIn("security questionnaire", combined)
+            self.assertIn("SLA metrics summary", combined)
+            # Hard-excluded private chat & automated noreply bulk mail MUST stay dropped.
+            self.assertNotIn("Aunt Clara", combined)
+            self.assertNotIn("Mercer Family", combined)
+            self.assertNotIn("wa:priv-family-01", combined)
+            self.assertNotIn("Promo Digest", combined)
+            self.assertEqual(res_inc.stats.dropped_private_chat, 1)
+            self.assertEqual(res_inc.stats.dropped_auto_mail, 1)
+
+            # Also verify CLI flags parse and pass through.
+            cfg_path = Path(td) / "cfg.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'jsonl_path = "synthetic_inbox.jsonl"',
+                    f'jsonl_path = "{jsonl_path.resolve()}"',
+                ),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([
+                    "query",
+                    "--config",
+                    str(cfg_path),
+                    "--q",
+                    "Atlas and Beacon updates",
+                    "--include-ignored",
+                    "--include-screened",
+                    "--include-bulk",
+                    "--mock",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            out_text = buf.getvalue()
+            self.assertIn("deprecation checklist", out_text)
+            self.assertNotIn("Aunt Clara", out_text)
+
+    def test_mode_b_backwards_compatible_with_legacy_message_source_signature(self) -> None:
+        from datetime import datetime, timezone
+
+        cfg = load_config(EXAMPLE_CONFIG)
+        m1 = Message(
+            id="leg-1",
+            ts=datetime(2026, 10, 15, 9, 0, tzinfo=timezone.utc),
+            network="slack",
+            workspace="Northstar",
+            chat_id="C01STANDUP",
+            chat="#standup",
+            sender="Maya Lin",
+            mine=False,
+            text="Atlas v2 cutover ready.",
+        )
+        m2 = Message(
+            id="leg-2",
+            ts=datetime(2026, 10, 15, 9, 5, tzinfo=timezone.utc),
+            network="slack",
+            workspace="Northstar",
+            chat_id="C01STANDUP",
+            chat="#standup",
+            sender="Alex Mercer",
+            mine=True,
+            text="Atlas v2 confirmed by me.",
+        )
+
+        class LegacyAdapter:
+            """Implements only the original 7-kwarg MessageSource signature."""
+
+            def fetch_messages(
+                self,
+                *,
+                since=None,
+                until=None,
+                network=None,
+                workspace=None,
+                chat=None,
+                person=None,
+                grep=None,
+            ):
+                return [m1, m2]
+
+        res = run_query(
+            config=cfg,
+            source=LegacyAdapter(),
+            question="Atlas v2",
+            from_sender="me",
+            include_ignored=True,
+            mock=True,
+        )
+        self.assertTrue(res.canonical["answered"])
+        self.assertEqual(len(res.canonical["findings"]), 1)
+        self.assertTrue(res.canonical["findings"][0]["mine"])
+
 
 if __name__ == "__main__":
     unittest.main()

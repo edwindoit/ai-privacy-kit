@@ -6,7 +6,9 @@ import unittest
 
 from gateway.models import PrivacyLeakError
 from gateway.redactor import (
+    IBAN_LENGTHS,
     assert_no_leaks,
+    is_valid_bsn,
     is_valid_iban,
     is_valid_luhn,
     is_valid_nl_bsn,
@@ -46,8 +48,12 @@ class RedactorTests(unittest.TestCase):
         self.assertIn("192.168.10.25", out)
 
     def test_national_id_plugins(self) -> None:
+        self.assertIs(is_valid_bsn, is_valid_nl_bsn)
+        self.assertTrue(is_valid_bsn("111222333"))
+        self.assertFalse(is_valid_bsn("111222334"))
         self.assertTrue(is_valid_nl_bsn("111222333"))
         self.assertFalse(is_valid_nl_bsn("111222334"))
+        self.assertIn("NL", IBAN_LENGTHS)
         self.assertTrue(is_valid_us_ssn("123-45-6789"))
         self.assertFalse(is_valid_us_ssn("666-45-6789"))
         self.assertFalse(is_valid_us_ssn("900-12-3456"))
@@ -55,6 +61,12 @@ class RedactorTests(unittest.TestCase):
         sample = "NL BSN 111222333, US 123-45-6789, Order 111222333."
         out_both = redact_pii_and_secrets(sample, national_id_validators=("nl_bsn", "us_ssn"))
         self.assertEqual(out_both, "NL BSN [BSN_REDACTED], US [SSN_REDACTED], Order 111222333.")
+
+        out_default = redact_pii_and_secrets(
+            "BSN 111222333 and alice@example.com",
+            preserve_emails=frozenset(),
+        )
+        self.assertEqual(out_default, "BSN [BSN_REDACTED] and [EMAIL_REDACTED]@example.com")
 
         out_none = redact_pii_and_secrets(sample, national_id_validators=())
         self.assertIn("111222333", out_none)

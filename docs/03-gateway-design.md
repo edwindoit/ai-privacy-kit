@@ -47,8 +47,10 @@ Not all chats carry equal privacy risk. The gateway tags every message explicitl
 ### Compact Project Cheat Sheet
 Rather than dumping an entire wiki into the prompt, `build_project_cheat_sheet()` injects a compact 1-line-per-project reference (exact ID, aliases, channels, key people, and disambiguation rules). This drove project-attribution accuracy to **~98%** locally.
 
-### Mode B: Context Budget, Per-Chat Caps, & Compact Ref Hydration
-Mode B groups post-filtered messages by chat, scores terms with per-chat inverse document frequency (stripping prompt-instruction filler words like `include`, `exact`, `dates`, `channels`, `senders`, `key`, `points`, `blockers`, and `steps` while retaining short version tags like `v2` / `v6` and hyphenated subterms), and packs under `query_char_budget` (default **28,000 chars**).
+### Mode B: Context Budget, Per-Chat Caps, Rich Filters, & Compact Ref Hydration
+Mode B supports scoped CLI filters (`--net`/`--network` comma-separated or repeatable, repeatable `--chat`, `--contact`, `--from`/`--sender`, repeatable `--grep` with `|` OR-terms capped at `12` unique terms and locally deduplicated, plus opt-in `--include-ignored` / `--include-screened` / `--include-bulk`). Explicit `--chat` and `--contact` targets are checked fail-closed against `policy.private_chats` and `extra_private_markers` *before* touching the message source, and opt-in `--include-*` flags never bypass Layer-1 hard exclusions (private chats, bots, social channels, and automated robot mail stay dropped).
+
+After deterministic filtering, Mode B groups surviving messages by chat, scores terms with per-chat inverse document frequency (stripping prompt-instruction filler words like `include`, `exact`, `dates`, `channels`, `senders`, `key`, `points`, `blockers`, and `steps` while retaining short version tags like `v2` / `v6` and hyphenated subterms), and packs under `query_char_budget` (default **28,000 chars**). Multi-word `--grep` and `--person` phrases are evaluated per message field (so phrases never match across sender/subject/body boundaries) and kept separate from tokenized question terms so unlisted chats cannot be admitted by partial word splits.
 
 Four key benchmark findings shaped these defaults:
 1. **Do not shrink total context, but cap each chat:** Cutting the total Mode B budget from `28k` to `12k` dropped recall from **78% -> 55–61%**, yet letting two verbose channels consume 12k each inside `28k` evicted smaller high-signal DMs. Setting `query_multi_chat_char_cap` to **4,500 chars** (with tail-budget trimming) lets 6–8 top chats fit cleanly inside `28k`. Unlisted DMs require a strong exact non-version/person/grep match and are always excluded on zero-signal queries.
@@ -85,3 +87,23 @@ After Layer-3 PII redaction and Markdown rendering, `assert_no_leaks()` scans bo
 3. **Collision-safe inferred markers** derived from excluded private chat display names (`compute_private_markers()`). Inferred tokens that legitimately appear inside explicitly trusted work channels or listed work chats (never personal mail or unlisted DMs) are skipped so a shared first name between a private contact and a work colleague does not cause false-positive blocks.
 
 If any marker or ID matches, the gateway raises `PrivacyLeakError` (exit `2`), blocks output and archive writes, and reports only the **counts** — never echoing private strings into error logs.
+
+---
+
+## Agent Shell Guardrail Pattern: Block Broad Raw Inbox Sweeps
+
+Even with a strong local privacy gateway in place, cloud coding agents that hold shell access to a raw local inbox CLI (for example `inbox-cli messages --since 7d` or `inbox-cli messages --grep "invoice"`) will often fall back to broad raw sweeps when they need multi-network or multi-term lookups. A single unfiltered sweep pulls personal chats, consumer emails, IBANs, and auth links straight into the cloud model's context — completely bypassing Layer-1 exclusions and Layer-3 redaction.
+
+Pair **Mode B CLI filter parity** with a lightweight **pre-tool shell guardrail** (for example a `PreToolUse` command hook or CLI prefix rule in your agent runtime):
+
+1. **Deny broad raw sweeps:** Reject raw inbox message commands that omit an explicit single-chat target (such as `inbox-cli messages --since 7d`, `inbox-cli messages --net slack`, `inbox-cli messages --from me`, or `inbox-cli messages --grep "Atlas"`).
+2. **Redirect to scoped gateway queries in the denial reason:** Tell the agent the exact replacement command so it succeeds on the next turn without trying workarounds:
+   ```text
+   Blocked: broad raw inbox sweeps bypass privacy filtering and PII redaction.
+   Use `privacy-gateway query --config config.local.toml --q "Atlas rollout status" \
+     --net slack,mail --grep "Atlas|warehouse sync" --days 14` instead,
+   or pass `--chat <verified-work-chat-id>` for one known work chat.
+   ```
+3. **Keep narrow, safe operations unblocked:** Allow read-only metadata/help commands (`inbox-cli chats`, `inbox-cli count`, `inbox-cli messages --help`) and, where your workflow permits, explicitly scoped single-chat lookups (`inbox-cli messages --chat <verified-work-chat-id> --last 5`).
+4. **Match wrapper and inline forms:** Parse shell arguments properly so hooks also catch script-runner invocations (for example `node /path/to/inbox-cli.mjs messages ...`), option reordering, and inline `--flag=value` syntax rather than checking only a literal command prefix.
+5. **Treat shell hooks as defense in depth, not the sole boundary:** Shell guardrails steer well-behaved agents away from raw inbox dumps; hard privacy enforcement must always remain inside the gateway's Layer-1 policy filter (`gateway/policy.py`), fail-closed `--chat`/`--contact` refusal, and Layer-3 leak guard (`gateway/redactor.py`).

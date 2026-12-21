@@ -221,6 +221,10 @@ def is_valid_nl_bsn(raw: str) -> bool:
     return total > 0 and total % 11 == 0
 
 
+# Compatibility alias for downstream core and benchmark modules.
+is_valid_bsn = is_valid_nl_bsn
+
+
 def is_valid_us_ssn(raw: str) -> bool:
     """Validate dashed US SSN format (AAA-GG-SSSS) excluding invalid SSA prefixes/groups."""
     m = re.fullmatch(r"(\d{3})-(\d{2})-(\d{4})", (raw or "").strip())

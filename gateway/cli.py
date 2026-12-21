@@ -156,7 +156,12 @@ def cmd_query(args: argparse.Namespace) -> int:
         workspace=args.workspace,
         chat=args.chat,
         person=args.person,
+        from_sender=args.from_sender,
+        contact=args.contact,
         grep=args.grep,
+        include_ignored=args.include_ignored,
+        include_screened=args.include_screened,
+        include_bulk=args.include_bulk,
         effort=args.effort,
         client=client,
         mock=args.mock,
@@ -235,11 +240,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--days", type=int, help="Lookback window in days (optional).")
     p_query.add_argument("--since", help="ISO start timestamp.")
     p_query.add_argument("--until", help="ISO end timestamp.")
-    p_query.add_argument("--net", help="Filter by network (slack, mail, whatsapp, telegram).")
+    p_query.add_argument(
+        "--net",
+        "--network",
+        dest="net",
+        action="append",
+        default=None,
+        help="Filter by network (comma-separated or repeatable, e.g. --net slack,mail).",
+    )
     p_query.add_argument("--workspace", help="Filter by workspace or mail account.")
-    p_query.add_argument("--chat", help="Filter by chat_id or chat name substring.")
-    p_query.add_argument("--person", help="Filter by sender/recipient substring.")
-    p_query.add_argument("--grep", help="Filter by text/subject substring.")
+    p_query.add_argument(
+        "--chat",
+        action="append",
+        default=None,
+        help="Filter by chat_id or chat name substring (repeatable; checked fail-closed against private_chats).",
+    )
+    p_query.add_argument(
+        "--contact",
+        default=None,
+        help="Filter by contact ID or name across networks (checked fail-closed against private_chats).",
+    )
+    p_query.add_argument(
+        "--from",
+        "--sender",
+        dest="from_sender",
+        default=None,
+        help="Filter by sender name, address substring, or 'me'.",
+    )
+    p_query.add_argument("--person", help="Filter by sender/recipient substring and boost lexical ranking.")
+    p_query.add_argument(
+        "--grep",
+        action="append",
+        default=None,
+        help="Plain-text search filter (repeatable and supports '|' OR-terms, e.g. --grep 'Atlas|Beacon').",
+    )
+    p_query.add_argument(
+        "--include-ignored",
+        action="store_true",
+        help="Also fetch ignored/hidden chats in adapters that support it (hard-excluded private chats stay dropped).",
+    )
+    p_query.add_argument(
+        "--include-screened",
+        action="store_true",
+        help="Also fetch mail from screened-out senders in adapters that support it (Layer-1 filters still apply).",
+    )
+    p_query.add_argument(
+        "--include-bulk",
+        action="store_true",
+        help="Also fetch bulk/newsletter mail in adapters that support it (Layer-1 filters still apply).",
+    )
     p_query.add_argument("--effort", choices=("none", "low", "medium", "high"))
     p_query.add_argument("--base-url", help="Override local_llm.base_url.")
     p_query.add_argument("--model", help="Override local_llm.model.")

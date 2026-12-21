@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+import inspect
 import json
 import re
 from typing import Any
@@ -11,7 +12,14 @@ from zoneinfo import ZoneInfo
 
 from gateway.config import build_project_cheat_sheet
 from gateway.llm_client import LocalOpenAIClient, VALID_EFFORTS
-from gateway.models import GatewayConfig, GatewayConfigError, Message, PolicyStats, ValidationError
+from gateway.models import (
+    GatewayConfig,
+    GatewayConfigError,
+    Message,
+    PolicyStats,
+    PrivacyLeakError,
+    ValidationError,
+)
 from gateway.pipeline import (
     finalize_output,
     infer_project_id,
@@ -20,12 +28,15 @@ from gateway.pipeline import (
     opaque_chat_id,
     opaque_msg_id,
 )
-from gateway.policy import compute_private_markers, filter_messages
+from gateway.policy import compute_private_markers, filter_messages, is_private_target
 from gateway.prompts import QUERY_SCHEMA, build_query_prompt
 from gateway.redactor import assert_no_leaks, redact_pii_and_secrets
 from gateway.sources.base import MessageSource
 
 MAX_QUERY_FINDINGS = 8
+MAX_QUERY_GREP_TERMS = 12
+MAX_QUERY_CHATS = 20
+VALID_NETS = ("slack", "mail", "whatsapp", "telegram")
 DEFAULT_SUMMARY_CLIP = 1_200
 DEFAULT_EXCERPT_CLIP = 240
 DEFAULT_HIT_TEXT_CLIP = 1_200
@@ -49,6 +60,7 @@ STOPWORDS = frozenset({
 })
 
 _SHORT_VERSION_TERM_RE = re.compile(r"^v\d+$")
+_VERSION_DOTTED_RE = re.compile(r"^v?\d+(?:[._-]\d+)+$")
 _INLINE_REF_CODE_RE = re.compile(
     r"(?:(?<=^)|(?<=\s))(?:\(\s*r\d+(?:\s*[,;–-]\s*r\d+)*\s*\)|\[\s*r\d+(?:\s*[,;–-]\s*r\d+)*\s*\])(?=$|[\s,.;:!?])"
 )
@@ -138,9 +150,109 @@ def _accept_query_term(tok: str) -> bool:
     return len(tok) >= 3
 
 
-def extract_query_terms(question: str, person: str | None = None, grep: str | None = None) -> list[str]:
+def _parse_grep_terms(
+    value: str | list[str] | tuple[str, ...] | None,
+    *,
+    strict: bool,
+) -> list[str]:
+    """Shared parser for string, pipe-separated (`a|b`), or repeated `--grep` values."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else list(value)
+    terms: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        parts = [p.strip() for p in str(item).split("|")]
+        if strict and (not parts or any(not p for p in parts)):
+            raise GatewayConfigError(f"invalid --grep: {item!r} (empty search term)")
+        for tok in parts:
+            if not tok:
+                continue
+            key = tok.lower()
+            if key not in seen:
+                seen.add(key)
+                terms.append(tok)
+    if strict and len(terms) > MAX_QUERY_GREP_TERMS:
+        raise GatewayConfigError(
+            f"too many --grep terms ({len(terms)} > {MAX_QUERY_GREP_TERMS}); "
+            f"narrow to at most {MAX_QUERY_GREP_TERMS} terms"
+        )
+    return terms
+
+
+def parse_net_filter(
+    value: str | list[str] | tuple[str, ...] | None,
+    *,
+    allowed_nets: frozenset[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Parse comma-separated or repeatable `--net` / `--network` values into unique lowercased names."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else list(value)
+    valid = frozenset(n.strip().lower() for n in (VALID_NETS if allowed_nets is None else allowed_nets) if n.strip())
+    nets: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        parts = [p.strip().lower() for p in str(item).split(",")]
+        if not parts or any(not p for p in parts):
+            raise GatewayConfigError(f"invalid --net: {item!r} (empty network name)")
+        for tok in parts:
+            if valid and tok not in valid:
+                raise GatewayConfigError(
+                    f"unsupported --net {tok!r}; expected one of {', '.join(sorted(valid))}"
+                )
+            if tok not in seen:
+                seen.add(tok)
+                nets.append(tok)
+    return nets
+
+
+def parse_chat_filter(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Parse single or repeatable `--chat` values into validated unique chat targets."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else list(value)
+    chats: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        tok = str(item).strip()
+        if not tok:
+            raise GatewayConfigError(f"invalid --chat: {item!r} (empty chat target)")
+        if tok not in seen:
+            seen.add(tok)
+            chats.append(tok)
+    if len(chats) > MAX_QUERY_CHATS:
+        raise GatewayConfigError(f"too many --chat targets ({len(chats)} > {MAX_QUERY_CHATS})")
+    return chats
+
+
+def parse_grep_filter(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Parse single, pipe-separated (`a|b`), or repeated `--grep` values into validated unique terms."""
+    return _parse_grep_terms(value, strict=True)
+
+
+def _is_strong_exact_term(term: str) -> bool:
+    """True when a normalized term contains at least one discriminative alphabetic non-version word."""
+    t = " ".join(term.strip().lower().split())
+    if not t or _SHORT_VERSION_TERM_RE.fullmatch(t) or _VERSION_DOTTED_RE.fullmatch(t) or t in STOPWORDS:
+        return False
+    parts = re.findall(r"[a-z0-9]+", t)
+    return any(
+        any(ch.isalpha() for ch in p)
+        and _accept_query_term(p)
+        and not _SHORT_VERSION_TERM_RE.fullmatch(p)
+        for p in parts
+    )
+
+
+def extract_query_terms(
+    question: str,
+    person: str | None = None,
+    grep: str | list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
     """Extract discriminative domain terms, stripping prompt-instruction filler and keeping short version tags."""
-    raw = " ".join(x for x in (question, person or "", grep or "") if x)
+    grep_text = " ".join(_parse_grep_terms(grep, strict=False))
+    raw = " ".join(x for x in (question, person or "", grep_text) if x)
     tokens = re.findall(r"[A-Za-z0-9_-]{2,}", raw.lower())
     out: list[str] = []
     seen: set[str] = set()
@@ -156,20 +268,28 @@ def extract_query_terms(question: str, person: str | None = None, grep: str | No
         if "-" in tok or "_" in tok:
             for part in re.split(r"[-_]+", tok):
                 _push(part)
-    return out[:20]
+    return out[:32]
 
 
 def _term_hit_strength(hay: str, term: str) -> int:
-    """2 for exact whole-word match, 1 for 6-char word-start stem on terms >= 7 chars, 0 otherwise."""
-    if re.search(rf"(?<!\w){re.escape(term)}(?!\w)", hay):
+    """2 for exact whole-word/phrase match, 1 for 6-char word-start stem on single terms >= 7 chars, 0 otherwise."""
+    t = " ".join(term.strip().lower().split())
+    if not t:
+        return 0
+    if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", hay):
         return 2
-    if len(term) >= 7 and re.search(rf"(?<!\w){re.escape(term[:6])}", hay):
+    if " " not in t and len(t) >= 7 and re.search(rf"(?<!\w){re.escape(t[:6])}", hay):
         return 1
     return 0
 
 
-def _message_hay(msg: Message) -> str:
-    return f"{msg.chat} {msg.sender} {msg.from_addr} {msg.subject} {msg.text}".lower()
+def _message_fields(msg: Message) -> list[str]:
+    fields: list[str] = []
+    for raw_val in (msg.chat, msg.sender, msg.from_addr, msg.subject, msg.text):
+        val = " ".join(str(raw_val or "").split()).lower()
+        if val:
+            fields.append(val)
+    return fields
 
 
 def _score_message_weighted(
@@ -177,37 +297,37 @@ def _score_message_weighted(
     terms: list[str],
     term_weights: dict[str, int],
     person: str | None,
-    grep: str | None,
+    grep: str | list[str] | tuple[str, ...] | None,
 ) -> tuple[int, set[str], bool]:
-    """Return `(score, matched_term_keys, has_strong_exact)` where short version tags alone are not strong."""
-    hay = _message_hay(msg)
+    """Return `(score, matched_term_keys, has_strong_exact)` evaluated per field so phrases never span fields."""
+    fields = _message_fields(msg)
     score = 0
     matched: set[str] = set()
     has_strong_exact = False
     if person:
-        p = person.strip().lower()
-        strength = _term_hit_strength(hay, p) if p else 0
+        p = " ".join(person.strip().lower().split())
+        strength = max((_term_hit_strength(f, p) for f in fields), default=0) if p else 0
         if strength > 0:
             score += 8
             matched.add(f"person:{p}")
-            if strength == 2 and not _SHORT_VERSION_TERM_RE.fullmatch(p):
+            if strength == 2 and _is_strong_exact_term(p):
                 has_strong_exact = True
-    if grep:
-        g = grep.strip().lower()
-        if g and g in hay:
+    for raw_g in _parse_grep_terms(grep, strict=False):
+        g = " ".join(raw_g.strip().lower().split())
+        if g and any(g in f for f in fields):
             score += 6
             matched.add(f"grep:{g}")
-            if _term_hit_strength(hay, g) == 2 and not _SHORT_VERSION_TERM_RE.fullmatch(g):
+            if any(_term_hit_strength(f, g) == 2 for f in fields) and _is_strong_exact_term(g):
                 has_strong_exact = True
     for term in terms:
         w = term_weights.get(term, 0)
         if w <= 0:
             continue
-        strength = _term_hit_strength(hay, term)
+        strength = max((_term_hit_strength(f, term) for f in fields), default=0)
         if strength > 0:
             score += w * strength
             matched.add(term)
-            if strength == 2 and not _SHORT_VERSION_TERM_RE.fullmatch(term):
+            if strength == 2 and _is_strong_exact_term(term):
                 has_strong_exact = True
     return score, matched, has_strong_exact
 
@@ -257,19 +377,22 @@ def select_query_messages(
     question: str,
     config: GatewayConfig,
     person: str | None = None,
-    grep: str | None = None,
+    grep: str | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[list[SelectedMessage], str]:
     """Rank chats with IDF + per-chat caps under `query_char_budget`, emit contiguous short refs chronologically."""
-    terms = extract_query_terms(question, person=person, grep=grep)
+    # Keep grep and person phrases separate from question tokens so multi-word phrases
+    # cannot split into standalone words that admit unrelated unlisted chats.
+    grep_terms = _parse_grep_terms(grep, strict=False)
+    terms = extract_query_terms(question)
     by_chat: dict[tuple[str, str, str], list[Message]] = {}
     for msg in kept:
         by_chat.setdefault((msg.network, msg.workspace, msg.chat_id), []).append(msg)
 
     chat_df: dict[str, int] = {t: 0 for t in terms}
     for c_msgs in by_chat.values():
-        chat_hay = "\n".join(_message_hay(m) for m in c_msgs)
+        chat_fields = [f for m in c_msgs for f in _message_fields(m)]
         for t in terms:
-            if _term_hit_strength(chat_hay, t) > 0:
+            if any(_term_hit_strength(f, t) > 0 for f in chat_fields):
                 chat_df[t] += 1
     term_weights: dict[str, int] = {}
     for t, df in chat_df.items():
@@ -282,7 +405,7 @@ def select_query_messages(
         else:
             term_weights[t] = 1
 
-    has_query_signal = bool(terms or person or grep)
+    has_query_signal = bool(terms or (person and person.strip()) or grep_terms)
     scored_chats: list[tuple[tuple[int, int, int, datetime], list[Message], list[int], list[bool], bool]] = []
 
     for (net, _ws, _cid), c_msgs in by_chat.items():
@@ -292,7 +415,7 @@ def select_query_messages(
         matched_terms: set[str] = set()
         chat_has_strong_exact = False
         for msg in c_msgs:
-            sc, mt, strong = _score_message_weighted(msg, terms, term_weights, person, grep)
+            sc, mt, strong = _score_message_weighted(msg, terms, term_weights, person, grep_terms)
             row_scores.append(sc)
             row_strong.append(strong)
             matched_terms.update(mt)
@@ -421,11 +544,13 @@ def _mock_answer_query(
     config: GatewayConfig,
     *,
     person: str | None = None,
-    grep: str | None = None,
+    grep: str | list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Deterministic offline Mode B solver for `--mock` demos and tests."""
-    terms = extract_query_terms(question, person=person, grep=grep)
+    grep_terms = _parse_grep_terms(grep, strict=False)
+    terms = extract_query_terms(question)
     weights = {t: 2 for t in terms}
+    has_signal = bool(terms or (person and person.strip()) or grep_terms)
     findings: list[dict[str, Any]] = []
 
     for item in selected:
@@ -434,8 +559,8 @@ def _mock_answer_query(
         if msg.network not in config.work_networks and not is_listed_work_chat(msg, config):
             if not proj:
                 continue
-        score, _mt, _strong = _score_message_weighted(msg, terms, weights, person, grep)
-        if terms and score == 0:
+        score, _mt, _strong = _score_message_weighted(msg, terms, weights, person, grep_terms)
+        if has_signal and score == 0:
             continue
         redacted_body = redact_pii_and_secrets(
             msg.text,
@@ -568,6 +693,104 @@ def render_query_markdown(
     return "\n".join(lines)
 
 
+def _message_dedup_key(msg: Message) -> tuple[str, ...]:
+    net = msg.network.strip().lower()
+    ws = msg.workspace.strip().lower()
+    cid = msg.chat_id.strip()
+    mid = msg.id.strip()
+    if mid:
+        if cid:
+            return ("id", net, ws, cid, mid)
+        return ("id_nocid", net, ws, " ".join(msg.chat.split()), mid)
+    return ("noid", net, ws, cid, msg.ts.isoformat(), msg.sender, msg.subject, msg.text)
+
+
+def _merge_duplicate_message(existing: Message, incoming: Message) -> Message:
+    """Merge duplicate messages from multi-grep/chat fan-out without clobbering non-empty text/subject."""
+    new_text = existing.text if existing.text.strip() else incoming.text
+    new_subject = existing.subject if existing.subject.strip() else incoming.subject
+    if new_text == existing.text and new_subject == existing.subject:
+        return existing
+    return replace(existing, text=new_text, subject=new_subject)
+
+
+def _fetch_scoped_messages(
+    source: MessageSource,
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    effective_nets: list[str],
+    workspace: str | None,
+    effective_chats: list[str],
+    person: str | None,
+    from_sender: str | None,
+    contact: str | None,
+    effective_greps: list[str],
+    include_ignored: bool,
+    include_screened: bool,
+    include_bulk: bool,
+) -> list[Message]:
+    """Fan out multi-value filters across `MessageSource.fetch_messages` and return a deduplicated union."""
+    sig = inspect.signature(source.fetch_messages)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    supports_from = accepts_var_kw or "from_sender" in params
+    supports_contact = accepts_var_kw or "contact" in params
+    supports_ignored = accepts_var_kw or "include_ignored" in params
+    supports_screened = accepts_var_kw or "include_screened" in params
+    supports_bulk = accepts_var_kw or "include_bulk" in params
+
+    net_slots: list[str | None] = list(effective_nets) if effective_nets else [None]
+    chat_slots: list[str | None] = list(effective_chats) if effective_chats else [None]
+    grep_slots: list[str | None] = list(effective_greps) if effective_greps else [None]
+
+    deduped: dict[tuple[str, ...], Message] = {}
+    for net_opt in net_slots:
+        for chat_opt in chat_slots:
+            for grep_opt in grep_slots:
+                kwargs: dict[str, Any] = {
+                    "since": since,
+                    "until": until,
+                    "network": net_opt,
+                    "workspace": workspace,
+                    "chat": chat_opt,
+                    "person": person,
+                    "grep": grep_opt,
+                }
+                if supports_from:
+                    kwargs["from_sender"] = from_sender
+                if supports_contact:
+                    kwargs["contact"] = contact
+                if supports_ignored:
+                    kwargs["include_ignored"] = include_ignored
+                if supports_screened:
+                    kwargs["include_screened"] = include_screened
+                if supports_bulk:
+                    kwargs["include_bulk"] = include_bulk
+                for msg in source.fetch_messages(**kwargs):
+                    key = _message_dedup_key(msg)
+                    prev = deduped.get(key)
+                    deduped[key] = msg if prev is None else _merge_duplicate_message(prev, msg)
+
+    rows = list(deduped.values())
+    if from_sender and not supports_from:
+        from_f = from_sender.lower()
+        if from_f == "me":
+            rows = [m for m in rows if m.mine]
+        else:
+            rows = [m for m in rows if from_f in f"{m.sender} {m.from_addr}".lower()]
+    if contact and not supports_contact:
+        contact_f = contact.lower()
+        rows = [
+            m
+            for m in rows
+            if contact_f
+            in " ".join([m.sender, m.from_addr, m.chat, m.chat_id, " ".join(m.to_addrs), " ".join(m.cc_addrs)]).lower()
+        ]
+    rows.sort(key=lambda m: (m.ts, m.network, m.workspace, m.chat_id, m.id))
+    return rows
+
+
 def run_query(
     *,
     config: GatewayConfig,
@@ -576,38 +799,89 @@ def run_query(
     since: datetime | None = None,
     until: datetime | None = None,
     days: int | None = None,
-    network: str | None = None,
+    network: str | list[str] | tuple[str, ...] | None = None,
     workspace: str | None = None,
-    chat: str | None = None,
+    chat: str | list[str] | tuple[str, ...] | None = None,
     person: str | None = None,
-    grep: str | None = None,
+    from_sender: str | None = None,
+    contact: str | None = None,
+    grep: str | list[str] | tuple[str, ...] | None = None,
+    include_ignored: bool = False,
+    include_screened: bool = False,
+    include_bulk: bool = False,
     effort: str | None = None,
     client: LocalOpenAIClient | None = None,
     mock: bool = False,
 ) -> QueryResult:
     """Execute Mode B: scoped fetch -> deterministic filter -> local query -> parsed leak check -> grounding -> PII redact -> leak guard."""
+    chosen_effort = (effort or config.query_default_effort).strip().lower()
+    if chosen_effort not in VALID_EFFORTS:
+        raise GatewayConfigError(f"unsupported effort {chosen_effort!r}; expected one of {sorted(VALID_EFFORTS)}")
+
+    allowed_nets = (
+        frozenset(VALID_NETS)
+        | frozenset(config.work_networks)
+        | frozenset(r.network for r in config.work_chats.values())
+        | frozenset(r.network for r in config.private_chats.values())
+    )
+    effective_nets = parse_net_filter(network, allowed_nets=allowed_nets)
+    if workspace and len(effective_nets) > 1:
+        raise GatewayConfigError("--workspace requires a single --net")
+
+    effective_chats = parse_chat_filter(chat)
+    effective_greps = parse_grep_filter(grep)
+
+    from_clean: str | None = None
+    if from_sender is not None:
+        from_clean = str(from_sender).strip()
+        if not from_clean:
+            raise GatewayConfigError(f"invalid --from: {from_sender!r} (empty sender filter)")
+
+    contact_clean: str | None = None
+    if contact is not None:
+        contact_clean = str(contact).strip()
+        if not contact_clean:
+            raise GatewayConfigError(f"invalid --contact: {contact!r} (empty contact filter)")
+
+    # Fail-closed check on explicit --chat and --contact targets BEFORE touching the message source.
+    check_nets = effective_nets or [""]
+    for chat_target in effective_chats:
+        if any(is_private_target(chat_target, config, network=n) for n in check_nets):
+            raise PrivacyLeakError("refused query on hard-excluded private chat")
+    if contact_clean and is_private_target(contact_clean, config, network=""):
+        raise PrivacyLeakError("refused query on hard-excluded private contact")
+
     if since is None and days is not None:
         tz = ZoneInfo(config.timezone)
         since = datetime.now(tz) - timedelta(days=days)
 
-    raw_messages = source.fetch_messages(
+    raw_messages = _fetch_scoped_messages(
+        source,
         since=since,
         until=until,
-        network=network,
+        effective_nets=effective_nets,
         workspace=workspace,
-        chat=chat,
+        effective_chats=effective_chats,
         person=person,
-        grep=grep,
+        from_sender=from_clean,
+        contact=contact_clean,
+        effective_greps=effective_greps,
+        include_ignored=include_ignored,
+        include_screened=include_screened,
+        include_bulk=include_bulk,
     )
     kept, stats = filter_messages(raw_messages, config)
     private_markers = compute_private_markers(config, kept)
     private_ids = list(config.private_chats)
-    selected, payload = select_query_messages(kept, question=question, config=config, person=person, grep=grep)
+    selected, payload = select_query_messages(
+        kept,
+        question=question,
+        config=config,
+        person=person,
+        grep=effective_greps,
+    )
     selected_by_ref = {item.ref: item for item in selected}
 
-    chosen_effort = (effort or config.query_default_effort).strip().lower()
-    if chosen_effort not in VALID_EFFORTS:
-        raise GatewayConfigError(f"unsupported effort {chosen_effort!r}; expected one of {sorted(VALID_EFFORTS)}")
     query_model = client.model if client else config.effective_query_model
     backend = "mock-local" if mock else query_model
 
@@ -619,7 +893,7 @@ def run_query(
             "uncertain_or_missing": "No work messages matched the filters.",
         }
     elif mock:
-        raw_out = _mock_answer_query(question, selected, config, person=person, grep=grep)
+        raw_out = _mock_answer_query(question, selected, config, person=person, grep=effective_greps)
     else:
         active_client = client or LocalOpenAIClient(
             config.local_base_url,

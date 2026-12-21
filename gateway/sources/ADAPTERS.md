@@ -18,7 +18,12 @@ class MyInboxSource:
         workspace: str | None = None,
         chat: str | None = None,
         person: str | None = None,
+        from_sender: str | None = None,
+        contact: str | None = None,
         grep: str | None = None,
+        include_ignored: bool = False,
+        include_screened: bool = False,
+        include_bulk: bool = False,
     ) -> list[Message]:
         # Query your local store read-only and map each row to `Message`.
         ...

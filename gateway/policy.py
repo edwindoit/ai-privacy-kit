@@ -92,6 +92,37 @@ def is_automated_mail_row(msg: Message) -> bool:
     return False
 
 
+def is_private_target(target: str, config: GatewayConfig, *, network: str = "") -> bool:
+    """Fail-closed check for an explicit `--chat` or `--contact` filter target.
+
+    Matches hard-excluded `private_chats` by chat_id (any network) or normalized
+    display name (matching network, or any network when `network` is omitted),
+    as well as explicitly configured `extra_private_markers`.
+    """
+    raw = str(target or "").strip()
+    norm = " ".join(raw.split()).lower()
+    if not norm:
+        return False
+    net_l = str(network or "").strip().lower()
+
+    for rule in config.private_chats.values():
+        if raw == rule.chat_id or raw.lower() == rule.chat_id.strip().lower():
+            return True
+        rule_name = " ".join(rule.name.split()).lower()
+        if rule_name and norm == rule_name and (not net_l or rule.network == net_l):
+            return True
+
+    for marker in config.extra_private_markers:
+        m_clean = marker.strip()
+        if not m_clean:
+            continue
+        m_norm = " ".join(m_clean.split()).lower()
+        if norm == m_norm or has_word(norm, m_norm):
+            return True
+
+    return False
+
+
 def filter_messages(messages: list[Message], config: GatewayConfig) -> tuple[list[Message], PolicyStats]:
     """Apply deterministic hard exclusions before any local or cloud model sees a token."""
     stats = PolicyStats(raw_total=len(messages))
