@@ -1464,6 +1464,77 @@ class Tier0SchemaExecTests(unittest.TestCase):
             with self.assertRaises(SchemaExecutionError):
                 execute_restricted_sqlite({"t": [{"x": 1}]}, "SELECT x FROM t")
 
+    def test_short_names_li_eva_generic_and_max_entity_column_are_scrubbed_and_guarded(self) -> None:
+        tables = {
+            "records": [
+                {"note": "LI", "tag": "eva", "patient_name": "max", "amount": 250},
+            ]
+        }
+        schema = extract_sanitized_schema(
+            tables,
+            "Summarize records for LI and eva and patient max in patient_name.",
+        )
+        serialized = str(schema.outbound_payload())
+        for leaked in ("LI", "eva", "max"):
+            self.assertNotRegex(
+                serialized,
+                rf"(?<![A-Za-z0-9_]){leaked}(?![A-Za-z0-9_])",
+                f"Short name {leaked!r} survived Tier 0 scrubbing: {serialized}",
+            )
+
+    def test_paid_tier0_model_enforces_zero_dollar_budget_and_reserves_spend(self) -> None:
+        paid_pricing = {
+            "paid-sql-model": ModelPricing(
+                model="paid-sql-model",
+                input_usd_per_1m=1.0,
+                output_usd_per_1m=2.0,
+            )
+        }
+        guard = SpendGuard(SpendBudget(max_cost_usd=1.00), pricing=paid_pricing)
+        avail_guard_only = TierAvailability(
+            schema_exec_available=True,
+            schema_exec_model="paid-sql-model",
+            pricing={},  # pricing registered only on SpendGuard, not avail.pricing
+            spend_guard=guard,
+        )
+        router = PrivacyRouter()
+
+        for preset in (Preset.AUTO, Preset.SAFE_FRONTIER, Preset.FAST_PRIVATE):
+            zero_env = RequestEnvelope(
+                request_id=f"tier0-zero-{preset.value}",
+                prompt="Compute totals by category.",
+                preset=preset,
+                has_structured_data=True,
+                is_declarative_task=True,
+                task_shape="structured_data",
+                budget=SpendBudget(max_cost_usd=0.0),
+            )
+            with self.assertRaises(BudgetExceededError, msg=f"preset={preset.value}"):
+                router.route(zero_env, avail_guard_only, reserve=True)
+
+            ok_env = RequestEnvelope(
+                request_id=f"tier0-ok-{preset.value}",
+                prompt="Compute totals by category.",
+                preset=preset,
+                has_structured_data=True,
+                is_declarative_task=True,
+                task_shape="structured_data",
+            )
+            decision = router.route(ok_env, avail_guard_only, reserve=True)
+            self.assertEqual(decision.tier, Tier.TIER_0_SCHEMA_EXEC)
+            self.assertGreater(decision.estimated_max_cost_usd, 0.0)
+            self.assertIsNotNone(decision.reservation)
+            decision.reservation.release()
+            self.assertEqual(guard.reserved_usd, 0.0)
+
+    def test_restricted_sqlite_counts_escaped_json_bytes_accurately(self) -> None:
+        # 45 quotes serialize as [{"v":"\"...\""}] = 100 exact JSON bytes (allowed),
+        # while 46 quotes serialize to 102 bytes (> 100 -> must raise SchemaExecutionError).
+        ok = execute_restricted_sqlite({"t": [{"v": '"' * 45}]}, "SELECT v FROM t", max_result_bytes=100)
+        self.assertEqual(ok.row_count, 1)
+        with self.assertRaises(SchemaExecutionError):
+            execute_restricted_sqlite({"t": [{"v": '"' * 46}]}, "SELECT v FROM t", max_result_bytes=100)
+
 
 if __name__ == "__main__":
     unittest.main()

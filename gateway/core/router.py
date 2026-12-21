@@ -207,6 +207,37 @@ class PrivacyRouter:
             return guard.budget
         return envelope.budget
 
+    def _is_paid_schema_model(self, availability: TierAvailability) -> bool:
+        schema_model = availability.schema_exec_model
+        if schema_model in availability.pricing:
+            return True
+        shared_guard = self._shared_spend_guard(availability)
+        if shared_guard is not None:
+            try:
+                shared_guard.get_pricing(schema_model)
+                return True
+            except UnknownPricingError:
+                pass
+        return schema_model not in ("schema-local", availability.local_model)
+
+    def _check_schema_exec_cost(
+        self,
+        *,
+        envelope: RequestEnvelope,
+        availability: TierAvailability,
+        reserve: bool = False,
+    ) -> tuple[float, Reservation | None]:
+        if not self._is_paid_schema_model(availability):
+            return 0.0, None
+        return self._check_remote_cost(
+            envelope=envelope,
+            availability=availability,
+            model=availability.schema_exec_model,
+            attempts=1,
+            parallel_calls=1,
+            reserve=reserve,
+        )
+
     def _check_remote_cost(
         self,
         *,
@@ -353,6 +384,9 @@ class PrivacyRouter:
         blocked: dict[str, str] = {}
 
         if _fits_schema_exec(envelope) and avail.schema_exec_available:
+            local_schema_model = (
+                "schema-local" if self._is_paid_schema_model(avail) else avail.schema_exec_model
+            )
             return RoutingDecision(
                 tier=Tier.TIER_0_SCHEMA_EXEC,
                 preset=Preset.LOCAL,
@@ -362,7 +396,7 @@ class PrivacyRouter:
                 estimated_max_cost_usd=0.0,
                 detected_sensitivity=sensitivity,
                 trust_guarantee=TrustGuarantee.LOCAL_ZERO_EGRESS,
-                selected_model=avail.schema_exec_model,
+                selected_model=local_schema_model,
                 blocked_tiers=blocked,
             )
 
@@ -397,18 +431,45 @@ class PrivacyRouter:
         local_fallback = enforce_local_fallback_policy("none", is_local_only=True)
 
         if _fits_schema_exec(envelope) and avail.schema_exec_available:
-            return RoutingDecision(
-                tier=Tier.TIER_0_SCHEMA_EXEC,
-                preset=Preset.FAST_PRIVATE,
-                reason="Structured data and declarative task solved locally via Tier 0 before remote TEE.",
-                leaves_machine_summary="Zero bytes leave this machine; declarative execution runs strictly locally.",
-                fallback_policy=local_fallback,
-                estimated_max_cost_usd=0.0,
-                detected_sensitivity=sensitivity,
-                trust_guarantee=TrustGuarantee.LOCAL_ZERO_EGRESS,
-                selected_model=avail.schema_exec_model,
-                blocked_tiers=blocked,
+            if not self._is_paid_schema_model(avail):
+                return RoutingDecision(
+                    tier=Tier.TIER_0_SCHEMA_EXEC,
+                    preset=Preset.FAST_PRIVATE,
+                    reason="Structured data and declarative task solved locally via Tier 0 before remote TEE.",
+                    leaves_machine_summary="Zero bytes leave this machine; declarative execution runs strictly locally.",
+                    fallback_policy=local_fallback,
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=sensitivity,
+                    trust_guarantee=TrustGuarantee.LOCAL_ZERO_EGRESS,
+                    selected_model=avail.schema_exec_model,
+                    blocked_tiers=blocked,
+                )
+            est_cost, res = self._check_schema_exec_cost(
+                envelope=envelope,
+                availability=avail,
+                reserve=reserve,
             )
+            try:
+                return RoutingDecision(
+                    tier=Tier.TIER_0_SCHEMA_EXEC,
+                    preset=Preset.FAST_PRIVATE,
+                    reason="Structured data and declarative task solved via Tier 0 schema execution.",
+                    leaves_machine_summary=(
+                        "Only scrubbed schema, scrubbed task, and synthetic dummy rows may leave this machine; "
+                        "zero real rows leave and execution results stay strictly local."
+                    ),
+                    fallback_policy=local_fallback,
+                    estimated_max_cost_usd=est_cost,
+                    detected_sensitivity=sensitivity,
+                    trust_guarantee=TrustGuarantee.SCHEMA_ONLY_EGRESS,
+                    selected_model=avail.schema_exec_model,
+                    blocked_tiers=blocked,
+                    reservation=res,
+                )
+            except Exception:
+                if res is not None and res.status == "reserved":
+                    res.release()
+                raise
 
         if avail.local_available and avail.local_fast:
             return RoutingDecision(
@@ -530,17 +591,11 @@ class PrivacyRouter:
 
         if _fits_safe_frontier_schema_exec(envelope) and avail.schema_exec_available:
             schema_model = avail.schema_exec_model
-            est_cost = 0.0
-            res: Reservation | None = None
-            if schema_model in avail.pricing:
-                est_cost, res = self._check_remote_cost(
-                    envelope=envelope,
-                    availability=avail,
-                    model=schema_model,
-                    attempts=1,
-                    parallel_calls=1,
-                    reserve=reserve,
-                )
+            est_cost, res = self._check_schema_exec_cost(
+                envelope=envelope,
+                availability=avail,
+                reserve=reserve,
+            )
             try:
                 return RoutingDecision(
                     tier=Tier.TIER_0_SCHEMA_EXEC,
@@ -675,21 +730,32 @@ class PrivacyRouter:
 
         # 1. Safest and cheapest: Tier 0 schema_exec for structured/declarative tasks.
         if _fits_schema_exec(envelope) and avail.schema_exec_available:
-            return RoutingDecision(
-                tier=Tier.TIER_0_SCHEMA_EXEC,
-                preset=Preset.AUTO,
-                reason="Auto router selected Tier 0 schema execution for structured declarative task.",
-                leaves_machine_summary=(
-                    "Zero real rows leave this machine; only scrubbed schema/task may leave if needed "
-                    "and execution results remain strictly local."
-                ),
-                fallback_policy=local_fallback,
-                estimated_max_cost_usd=0.0,
-                detected_sensitivity=sensitivity,
-                trust_guarantee=TrustGuarantee.SCHEMA_ONLY_EGRESS,
-                selected_model=avail.schema_exec_model,
-                blocked_tiers=blocked,
+            est_cost, res = self._check_schema_exec_cost(
+                envelope=envelope,
+                availability=avail,
+                reserve=reserve,
             )
+            try:
+                return RoutingDecision(
+                    tier=Tier.TIER_0_SCHEMA_EXEC,
+                    preset=Preset.AUTO,
+                    reason="Auto router selected Tier 0 schema execution for structured declarative task.",
+                    leaves_machine_summary=(
+                        "Zero real rows leave this machine; only scrubbed schema/task may leave if needed "
+                        "and execution results remain strictly local."
+                    ),
+                    fallback_policy=local_fallback,
+                    estimated_max_cost_usd=est_cost,
+                    detected_sensitivity=sensitivity,
+                    trust_guarantee=TrustGuarantee.SCHEMA_ONLY_EGRESS,
+                    selected_model=avail.schema_exec_model,
+                    blocked_tiers=blocked,
+                    reservation=res,
+                )
+            except Exception:
+                if res is not None and res.status == "reserved":
+                    res.release()
+                raise
 
         # 2. If frontier intelligence is explicitly needed, route through safe-frontier protections.
         if envelope.needs_frontier_intelligence:

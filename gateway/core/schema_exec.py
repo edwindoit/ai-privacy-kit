@@ -9,6 +9,7 @@ Strictly declarative and local-only:
 from __future__ import annotations
 
 import datetime
+import json
 import math
 import re
 import sqlite3
@@ -386,12 +387,20 @@ def _collect_cell_literals(
             if 2 <= len(s) <= 3:
                 if _is_non_trivial_numeric_str(s):
                     ci_cells.add(s)
-                elif is_entity_col or _is_proper_case_short(s):
-                    if s.lower() in _SHORT_AMBIGUOUS_WORDS:
-                        if s[0].isupper():
-                            cs_cells.add(s)
-                    else:
-                        ci_cells.add(s)
+                elif s.lower() not in _SHORT_AMBIGUOUS_WORDS:
+                    # Any non-ambiguous 2-3 char real cell (e.g., "LI", "eva", "Wu")
+                    # is scrubbed & blocked case-insensitively regardless of column name or case.
+                    ci_cells.add(s)
+                elif is_entity_col:
+                    # Even short ambiguous words (e.g., "max" or "Max") in an entity/name column
+                    # are real personal identifiers. Match exact cell casing so lowercase "max"
+                    # in patient_name is scrubbed & guarded while capitalized "Max" preserves
+                    # lowercase SQL keywords like "find max ...".
+                    cs_cells.add(s)
+                    if s.islower():
+                        cs_cells.add(s.capitalize())
+                elif _is_proper_case_short(s) and s[0].isupper():
+                    cs_cells.add(s)
     return ci_cells, cs_cells
 
 
@@ -949,19 +958,14 @@ def _normalize_sqlite_value(value: Any) -> Any:
 
 
 def _estimate_row_bytes(col_names: Sequence[str], row: Sequence[Any]) -> int:
-    """Compute a conservative UTF-8 serialized byte estimate for one SQLite result row."""
-    total = 2  # {}
-    for col, val in zip(col_names, row):
-        total += len(col.encode("utf-8")) + 4  # "col":,
-        if val is None:
-            total += 4
-        elif isinstance(val, bytes):
-            total += len(val)
-        elif isinstance(val, str):
-            total += len(val.encode("utf-8")) + 2
-        else:
-            total += len(str(val).encode("utf-8"))
-    return total
+    """Compute exact serialized UTF-8 JSON bytes for one SQLite result row (including JSON escapes)."""
+    row_obj = {
+        col: (val.hex() if isinstance(val, bytes) else val)
+        for col, val in zip(col_names, row)
+    }
+    return len(
+        json.dumps(row_obj, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    )
 
 
 def _apply_sqlite_limits(conn: sqlite3.Connection) -> None:
@@ -1117,7 +1121,7 @@ def execute_restricted_sqlite(
         kept_rows: list[tuple[Any, ...]] = []
         col_names: tuple[str, ...] = ()
         truncated = False
-        result_bytes = 0
+        result_bytes = 2  # outer JSON array framing: []
 
         try:
             cursor = conn.execute(cleaned_sql)
@@ -1129,7 +1133,7 @@ def execute_restricted_sqlite(
                 if len(kept_rows) >= max_rows:
                     truncated = True
                     break
-                row_bytes = _estimate_row_bytes(col_names, row)
+                row_bytes = _estimate_row_bytes(col_names, row) + (1 if kept_rows else 0)
                 if result_bytes + row_bytes > max_result_bytes:
                     raise SchemaExecutionError(
                         f"Restricted SQLite query result exceeded max_result_bytes ceiling ({max_result_bytes} bytes)."
