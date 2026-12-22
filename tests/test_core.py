@@ -66,7 +66,19 @@ from gateway.core import (  # noqa: E402
 )
 
 CORE_DIR = Path(core.__file__).resolve().parent
-TRACK_A_MODULES = ("__init__", "contracts", "egress", "router", "schema_exec", "vault_index", "vault_gate")
+TRACK_A_MODULES = (
+    "__init__",
+    "contracts",
+    "egress",
+    "router",
+    "schema_exec",
+    "vault_index",
+    "vault_gate",
+    "masked_mirror",
+    "vision_reader",
+    "web_search",
+    "browser_agent",
+)
 
 
 class CoreDagAndPurityTests(unittest.TestCase):
@@ -80,7 +92,24 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
-            "__init__": {"contracts", "control_center", "dashboard", "egress", "router", "schema_exec", "vault_index", "vault_gate"},
+            "masked_mirror": {"airlock", "contracts", "telemetry", "vault_index"},
+            "vision_reader": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
+            "web_search": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
+            "browser_agent": {"contracts", "egress", "telemetry", "vault_index"},
+            "__init__": {
+                "browser_agent",
+                "contracts",
+                "control_center",
+                "dashboard",
+                "egress",
+                "masked_mirror",
+                "router",
+                "schema_exec",
+                "vault_gate",
+                "vault_index",
+                "vision_reader",
+                "web_search",
+            },
         }
         for mod_name in TRACK_A_MODULES:
             path = CORE_DIR / f"{mod_name}.py"

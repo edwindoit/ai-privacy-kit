@@ -620,6 +620,96 @@ COMPONENTS: list[dict[str, Any]] = [
         ],
         "caveats": ["Write endpoints in `core/proxy.py` require same-origin checks and per-session CSRF token"],
     },
+    {
+        "id": "core/masked_mirror.py",
+        "rel_path": "core/masked_mirror.py",
+        "name": "Persistent Masked Mirror, Onboarding & OS Sandbox",
+        "layer": "vault_airlock",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Maintains a persistent, git-backed masked mirror of any local Obsidian vault (`vault` profile) "
+            "or source repository (`code` profile) with a rotatable per-project `0600` pseudonym store, "
+            "auto-detecting `onboard_project_mirror` routine, surgical hunk-level `Mirror -> Real` Apply, "
+            "and default-deny macOS Seatbelt (`sandbox-exec`) isolation."
+        ),
+        "inputs": ["Local vault or code repository", "`ProjectMirrorConfig` & custom never-send terms", "Optional `_live/` snapshots"],
+        "outputs": ["Sanitized mirror git worktree", "Rotatable `0600` `pseudonym_map.json` & `projects.json` registry", "3-way reconciled diffs & Seatbelt sandbox runner"],
+        "guarantees": [
+            "Hard Safety Floor permanently strips secrets, IBANs, BSNs/SSNs, payment cards, and local paths before disk write",
+            "Policy-fingerprint rebuild purges old git history whenever stricter masking or STRICT exclusion is enabled",
+            "Surgical hunk-level Apply preserves untouched real redacted secrets and blocks edits touching redacted markers or unresolved placeholders",
+            "Default-deny macOS Seatbelt profile blocks reads/writes everywhere outside explicit system runtimes and `mirror_root`",
+        ],
+        "caveats": ["OS Seatbelt enforcement requires macOS `sandbox-exec`; non-macOS callers fail closed on sandbox runs"],
+    },
+    {
+        "id": "core/vision_reader.py",
+        "rel_path": "core/vision_reader.py",
+        "name": "Local Vision & Offline OCR Privacy Reader",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Reads local screenshots, receipts, and documents via a swappable local OpenAI-compatible "
+            "vision model (loopback/Tailscale-only) with automatic offline `tesseract` OCR fallback, "
+            "then masks extracted text through Airlock using neutral attachment names."
+        ),
+        "inputs": ["Local image bytes/path (`.png`/`.jpg`/`.webp`/`.gif`/`.heic`)", "`VisionReaderConfig` policy (`strict` | `balanced` | `permissive`)"],
+        "outputs": ["Airlock-masked `ImageReadResult` & neutral-name Markdown context", "Metadata-only audit dictionary"],
+        "guarantees": [
+            "Strict & Balanced policies never forward raw image pixels to cloud providers without explicit confirmation",
+            "Enforces magic-byte MIME validation, bounded byte caps, `O_NOFOLLOW` symlink refusal, and SSRF-proof local endpoints",
+            "Never embeds raw filenames or unmasked OCR text into outbound Markdown context",
+        ],
+        "caveats": ["Offline OCR fallback requires `tesseract` installed locally"],
+    },
+    {
+        "id": "core/web_search.py",
+        "rel_path": "core/web_search.py",
+        "name": "Privacy-Stripped Web Search & Minimizer",
+        "layer": "private_connector",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Strips names, emails, secrets, IBANs, local paths, street addresses, postal codes, and "
+            "personal cues from search prompts into minimal public queries, enforces a fail-closed "
+            "outbound leak guard, and wraps results in `<untrusted_web_results>` prompt-injection delimiters."
+        ),
+        "inputs": ["Raw user question", "`WebSearchConfig` (`off` | `confirm_first` | `auto_minimize`)", "DuckDuckGo / Brave / self-hosted SearXNG backend"],
+        "outputs": ["`MinimizedSearchQuery` & `WebSearchResult`", "Prompt-injection-isolated Markdown context"],
+        "guarantees": [
+            "Zero HTTP requests under `off`, `blocked_leak`, or unapproved `confirm_first` turns",
+            "Case-insensitive Dutch & English street address and postal code stripping in both minimizer and leak guard",
+            "Validates HTTP(S)-only result URLs and escapes delimiter breakout tags",
+        ],
+        "caveats": ["Even minimal public queries reveal general topic interest to the search backend; use self-hosted SearXNG or `off` under Lockdown"],
+    },
+    {
+        "id": "core/browser_agent.py",
+        "rel_path": "core/browser_agent.py",
+        "name": "Local Private Browser Agent & Safety Harness",
+        "layer": "private_connector",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "3-stage local-first browser automation harness (Stage 1 deterministic rules -> Stage 2 "
+            "local Fast Driver over sanitized accessibility snapshots -> Stage 3 local Backup Eyes "
+            "visual coordinate grounding) with strict outside-the-LLM safety gates."
+        ),
+        "inputs": ["User browser goal", "Pluggable `BrowserTransport`", "`BrowserSafetyPolicy`"],
+        "outputs": ["`BrowserRunResult` with 0 cloud bytes and metadata-only step audit log"],
+        "guarantees": [
+            "Enforces domain allow/block lists, HTTP(S)-only schemes, viewport bounds, upload detection, and EN/NL irreversible-action confirmation",
+            "Approval signatures bind strictly to `(tab_id, page_url, resolved element)` and are consumed after one execution",
+            "Shuffled-element consistency checks catch positional bias; canvas apps (Docs/Miro/Figma) enforce configurable local-only or confirm-before-handoff policy",
+        ],
+        "caveats": ["Browser automation backends (CDP/Playwright/MCP) are injected via `BrowserTransport` outside `core/`"],
+    },
 
     # ── 5 · Benchmark & CLI ──────────────────────────────────────────────────
     {

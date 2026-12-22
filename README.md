@@ -117,7 +117,15 @@ python3 -m gateway.v2_cli dashboard --demo --out /tmp/privacy-dashboard.html
 # 7. Run the 12-scenario synthetic privacy benchmark across all 5 pipelines
 python3 -m gateway.v2_cli bench --mock --pipelines all
 
-# 8. Verify 100% live module coverage and regenerate the offline Architecture Atlas
+# 8. Onboard any local repo or Obsidian vault into an OS-sandboxed Masked Mirror (1 command!)
+python3 -m gateway.v2_cli mirror onboard /path/to/your-repo-or-vault
+python3 -m gateway.v2_cli mirror list
+python3 -m gateway.v2_cli mirror sync --all
+
+# 9. Preview privacy-stripped web search minimization (0 network calls) or read an image locally
+python3 -m gateway.v2_cli search "Check my gift list for Clara Vance at Marketstraat 42 — running shop opening hours Rotterdam" --minimize-only
+
+# 10. Verify 100% live module coverage and regenerate the offline Architecture Atlas
 python3 -m gateway.atlas --check && python3 -m gateway.atlas --out docs/atlas.html
 ```
 
@@ -181,7 +189,7 @@ Read the full trade-off guide in [docs/01-is-this-for-you.md](docs/01-is-this-fo
 ### Documentation, Privacy Control Center & Interactive Atlas
 
 - **[docs/dashboard.html](docs/dashboard.html)** — Built-in 5-Tab Privacy Control Center & Blocked-Egress Dashboard (synthetic demo export; runs live at `GET /dashboard` on the local proxy with Shield & Log, Privacy Rules & Never-Send Words, Local Engine & Models prober, 0-byte Sandbox & 12-scenario A/B Lab, and Setup Recommendations)
-- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (43 live modules via AST, 3-product + Local Engine map, 5 data-flow walkthroughs, active tier comparison, and honest threat matrix)
+- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (47 live modules via AST, 3-product + Local Engine map, 5 data-flow walkthroughs, active tier comparison, and honest threat matrix)
 - [AGENT-GUIDE.md](AGENT-GUIDE.md) — Assessment rubric and adoption guide for AI agents evaluating this repo
 - [docs/01-is-this-for-you.md](docs/01-is-this-for-you.md) — Full decision tree (local-only, confidential enclaves, policy ZDR, anonymous proxies, data minimization)
 - [docs/02-architecture.md](docs/02-architecture.md) — 3-product + swappable Local Engine architecture, active tiers (Tier 0, Tier 1, Tier 3A), and honest threat model
@@ -192,7 +200,7 @@ Read the full trade-off guide in [docs/01-is-this-for-you.md](docs/01-is-this-fo
 
 ### Code & Fixtures
 
-- `gateway/core/` — Portable zero-dependency stdlib core (12 modules): `contracts.py`, `egress.py` (fail-closed `SpendGuard` + URL validation), `router.py` (Tier 0 / Tier 1 / Tier 3A router), `schema_exec.py` (hardened `.csv`/`.json`/`.xlsx` Tier 0 local SQLite runner), `airlock.py` (bidirectional Airlock + `StreamRehydrator`), `vault_index.py` (SQLite FTS5 + `[[wikilink]]` graph + dense embeddings + cross-encoder reranker), `vault_gate.py` (local distiller + RAM-only Departure Manifest confirmation gate + built-in schema table mode), `telemetry.py` (`0600` `gateway_audit.v2` ledger), `control_center.py` (`0600` settings store with locked safety floor, SSRF-proof model prober, 0-byte sandbox, 12-scenario A/B lab & recommendations), `dashboard.py` (5-tab Privacy Control Center HTML UI served live on `/dashboard` or exported via CLI), and `proxy.py` (OpenAI + Anthropic streaming HTTP proxy + CSRF-guarded Control Center API)
+- `gateway/core/` — Portable zero-dependency stdlib core (16 modules): `contracts.py`, `egress.py` (fail-closed `SpendGuard` + URL validation), `router.py` (Tier 0 / Tier 1 / Tier 3A router), `schema_exec.py` (hardened `.csv`/`.json`/`.xlsx` Tier 0 local SQLite runner), `airlock.py` (bidirectional Airlock + `StreamRehydrator`), `vault_index.py` (SQLite FTS5 + `[[wikilink]]` graph + dense embeddings + cross-encoder reranker), `vault_gate.py` (local distiller + RAM-only Departure Manifest confirmation gate + built-in schema table mode), `masked_mirror.py` (persistent git-backed Masked Sandbox Mirror + one-command `onboard_project_mirror` routine + default-deny macOS Seatbelt sandbox), `vision_reader.py` (local Vision LLM + offline `tesseract` OCR privacy reader), `web_search.py` (privacy-stripped public web search minimizer + leak guard), `browser_agent.py` (3-stage local-first browser harness with single-use context-bound confirmation gates), `telemetry.py` (`0600` `gateway_audit.v2` ledger), `control_center.py` (`0600` settings store with locked safety floor, SSRF-proof model prober, 0-byte sandbox, 12-scenario A/B lab & recommendations), `dashboard.py` (5-tab Privacy Control Center HTML UI served live on `/dashboard` or exported via CLI), and `proxy.py` (OpenAI + Anthropic streaming HTTP proxy + CSRF-guarded Control Center API)
 - `gateway/privacy_bench/` — 100% synthetic 12-scenario adversarial privacy & utility benchmark harness (5 pipelines including `local_llm`, deterministic exposure auditor, mock & live attacker/judge)
 - `gateway/atlas/` — Drift-checked AST introspector and static HTML renderer (`python3 -m gateway.atlas --check --out docs/atlas.html`)
 - `gateway/` — Private Connector & Private Ops inbox gateway (`config.py`, `policy.py`, `redactor.py`, `llm_client.py`, `mode_a.py`, `mode_b.py`, `pipeline.py`, `prompts.py`, `sources/`) and unified CLI (`cli.py`, `v2_cli.py`)

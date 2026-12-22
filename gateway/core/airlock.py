@@ -527,7 +527,10 @@ _NON_SECRET_WORDS = frozenset({
 _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
 _URL_USERINFO_RE = re.compile(r"^https?://([^/?#]+)@", re.IGNORECASE)
 _NESTED_URL_USERINFO_RE = re.compile(r"https?://([^/?#\s]+)@", re.IGNORECASE)
-_PCT_TOKEN_RE = re.compile(r"[^\s<>\"'`|)\]()]+%[0-9A-Fa-f]{2}[^\s<>\"'`|)\]()]*")
+# Strictly linear O(N) non-backtracking match for tokens containing `%XX` (avoids quadratic ReDoS on minified files).
+_PCT_TOKEN_RE = re.compile(
+    r"(?<![^\s<>\"'`|)\]()])(?:[^\s<>\"'`|)\]()%]|%(?![0-9A-Fa-f]{2}))*%[0-9A-Fa-f]{2}[^\s<>\"'`|)\]()]*",
+)
 
 
 def _trim_balanced_url(raw: str) -> str:
@@ -700,7 +703,8 @@ _POSTAL_CITY_NON_CITIES = frozenset({
     "This", "That", "These", "Those", "Before", "After", "During", "Until", "Since",
 })
 _LOC_PREPOSITION_RE = re.compile(
-    r"\b(?:in|from|to|offsite[ \t]+in|relocated[ \t]+from|office[ \t]+in)[ \t]+"
+    r"\b(?:in|from|offsite[ \t]+in|relocated[ \t]+(?:from|to)|moving[ \t]+to|moved[ \t]+to|"
+    r"travel(?:l)?ing[ \t]+to|flight[ \t]+to|office[ \t]+in|based[ \t]+in|located[ \t]+in)[ \t]+"
     r"([A-Z][a-z]{2,}(?:-[A-Z][a-z]+)?(?:[ \t]+[A-Z][a-z]{2,}){0,2})(?=[ \t]*(?:\(\d{4,5}\)|[,.;:)\s]|$))"
 )
 _LOC_STOP_WORDS = frozenset({
@@ -718,6 +722,30 @@ _LOC_STOP_WORDS = frozenset({
     "Excel", "Word", "PowerPoint", "Outlook", "Python", "JavaScript", "TypeScript",
     "Docker", "Linux", "Windows", "Android", "Apple", "OpenAI", "Anthropic", "Claude",
     "Gemini", "ChatGPT", "WhatsApp", "Telegram", "Signal", "Markdown", "Airlock",
+    # Common English/Dutch non-place heading, prose, and software-engineering words.
+    "Agent", "Build", "Daily", "Done", "File", "Files", "Final", "Find", "Last",
+    "More", "Less", "Part", "Start", "Stop", "Sync", "Task", "Tasks", "Time",
+    "True", "False", "None", "Null", "Vault", "Work", "Home", "Note", "Notes",
+    "Code", "Data", "Plan", "Team", "Chat", "Mail", "Call", "Inbox", "Draft",
+    "Local", "Cloud", "Backup", "Archive", "Summary", "Overview", "Review", "Update",
+    "Status", "Action", "Items", "Queue", "Mirror", "Proxy", "Server", "Client",
+    "Admin", "Owner", "Strict", "Balanced", "Lockdown", "Progress", "Production",
+    "Staging", "Default", "Custom", "System", "Config", "Settings", "Dashboard",
+    "Control", "Center", "Gateway", "Router", "Browser", "Vision", "Tailscale",
+    "Homebrew", "Codex", "Second", "Brain", "Today", "Tomorrow", "Yesterday",
+    "Week", "Year", "Month", "Quarter", "Morning", "Evening", "Night", "Next",
+    "Prev", "Back", "View", "Edit", "Save", "Send", "List", "Show", "Hide",
+    "Copy", "Move", "Sort", "Type", "Mode", "Auto", "Full", "Half", "Zero",
+    "Fast", "Slow", "High", "Low", "Step", "Item", "Line", "Page", "Text",
+    "Name", "Date", "User", "Host", "Port", "Path", "Link", "Links", "Rule",
+    "Rules", "Diff", "Push", "Pull", "Logs", "Form", "Card", "Icon", "Menu",
+    "Tabs", "Body", "Head", "Foot", "Left", "Right", "Tools", "Model", "Models",
+    "Test", "Tests", "Check", "Error", "Help", "Info", "Open", "Close", "Short",
+    "Long", "Best", "Good", "Main", "Core", "Base", "Here", "This", "That",
+    "Section", "Chapter", "Table", "Graph", "Chart", "Report", "Audit", "Track",
+    "Wave", "Stage", "Tier", "Layer", "Mode", "Prompt", "Response", "Output",
+    "Input", "Memory", "Cache", "Index", "Query", "Thread", "Threads", "Session",
+    "Sandbox", "Seatbelt", "Workspace", "Folder", "Repo", "Branch", "Commit",
 })
 
 # Non-clinical ISO date and currency amount patterns.
@@ -969,12 +997,15 @@ class HeuristicEntityDetector:
                 else list(known_entities)
             )
             items.sort(key=lambda pair: len(pair[0]), reverse=True)
+            text_cf = text.casefold()
             for raw_val, raw_label in items:
                 val = (raw_val or "").strip()
                 label = (raw_label or "").strip().upper()
                 if not val or label not in _ENTITY_PRIORITY:
                     continue
                 if clinical_context and label in {"DATE", "AMOUNT"}:
+                    continue
+                if val.casefold() not in text_cf:
                     continue
                 pattern = re.compile(
                     rf"(?<!\w){re.escape(val)}(?!\w)" if val[0].isalnum() and val[-1].isalnum() else re.escape(val),
@@ -1623,9 +1654,10 @@ class SessionVault:
                     mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
             else:
                 mask = self._generate_surrogate(label, idx, val)
-            # Enforce strict bijection: mask must not collide with any existing mask, real value, or reserved literal.
+            # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
             if (
                 mask != val
+                and (len(val) < 4 or val.casefold() not in mask.casefold())
                 and mask not in self._mask_to_real
                 and mask not in self._real_to_mask
                 and mask not in self._reserved_literals
@@ -2443,19 +2475,64 @@ class AirlockSession:
         )
         self._last_turn_clinical: bool = False
         self._last_turn_has_date_masks: bool = False
+        # Incremental exact-token index over `self.vault.real_to_mask` so multi-thousand-entry
+        # persistent project vaults stay O(|text|) instead of O(|vault| * |text|).
+        self._vault_indexed_keys: set[str] = set()
+        self._vault_word_index: dict[str, list[str]] = {}
+        self._vault_fallback_entries: list[str] = []
+        self._vault_pat_cache: dict[str, re.Pattern[str]] = {}
+
+    def _sync_vault_token_index(self) -> None:
+        r2m = self.vault._real_to_mask
+        if len(self._vault_indexed_keys) == len(r2m):
+            return
+        if len(r2m) < len(self._vault_indexed_keys):
+            self._vault_indexed_keys.clear()
+            self._vault_word_index.clear()
+            self._vault_fallback_entries.clear()
+            self._vault_pat_cache.clear()
+        for real_val in r2m:
+            if real_val in self._vault_indexed_keys:
+                continue
+            self._vault_indexed_keys.add(real_val)
+            words = re.findall(r"\w{2,}", real_val)
+            if words:
+                # Index by longest word token (most selective anchor); exact match still checked.
+                anchor = max(words, key=len)
+                self._vault_word_index.setdefault(anchor, []).append(real_val)
+            else:
+                self._vault_fallback_entries.append(real_val)
 
     def _find_known_vault_spans(self, text: str) -> list[EntitySpan]:
         """Match any real entity values already bound in THIS session's vault."""
         if not self.vault.size or not text:
             return []
+        self._sync_vault_token_index()
+        candidates: list[str] = []
+        if self._vault_word_index:
+            text_words = set(re.findall(r"\w{2,}", text))
+            for w in text_words:
+                bucket = self._vault_word_index.get(w)
+                if bucket:
+                    for rv in bucket:
+                        if rv in text:
+                            candidates.append(rv)
+        for rv in self._vault_fallback_entries:
+            if rv in text:
+                candidates.append(rv)
+        if not candidates:
+            return []
         spans: list[EntitySpan] = []
-        r2l = self.vault.real_to_label
-        for real_val in sorted(self.vault.real_to_mask.keys(), key=len, reverse=True):
+        r2l = self.vault._real_to_label
+        for real_val in sorted(set(candidates), key=len, reverse=True):
             label = r2l.get(real_val, "PERSON")
-            if real_val[0].isalnum() and real_val[-1].isalnum():
-                pat = re.compile(rf"(?<!\w){re.escape(real_val)}(?!\w)")
-            else:
-                pat = re.compile(re.escape(real_val))
+            pat = self._vault_pat_cache.get(real_val)
+            if pat is None:
+                if real_val[0].isalnum() and real_val[-1].isalnum():
+                    pat = re.compile(rf"(?<!\w){re.escape(real_val)}(?!\w)")
+                else:
+                    pat = re.compile(re.escape(real_val))
+                self._vault_pat_cache[real_val] = pat
             for m in pat.finditer(text):
                 spans.append(
                     EntitySpan(
@@ -2613,9 +2690,10 @@ class AirlockSession:
             return text
         out: list[str] = []
         last = 0
+        r2m = self.vault._real_to_mask
         for sp in spans:
             out.append(text[last : sp.start])
-            out.append(self.vault.real_to_mask[sp.text])
+            out.append(r2m[sp.text])
             last = sp.end
         out.append(text[last:])
         return "".join(out)
@@ -2623,8 +2701,8 @@ class AirlockSession:
     def _neutralize_minted_masks_for_audit(self, masked_text: str) -> str:
         """Replace ONLY this session's minted masks with inert placeholders for independent audit."""
         audit = masked_text
-        r2l = self.vault.real_to_label
-        m2r = self.vault.mask_to_real
+        r2l = self.vault._real_to_label
+        m2r = self.vault._mask_to_real
         if m2r:
             # Neutralize ALL 11 entity mask labels to URL-safe placeholders so angle brackets
             # (typed_token) or spaces (plausible_surrogate) never truncate URL scanning during audit.
@@ -2641,12 +2719,23 @@ class AirlockSession:
                 "DATE": "SAFE_SYNTH_DATE",
                 "AMOUNT": "SAFE_SYNTH_AMOUNT",
             }
-            for mask_val in sorted(m2r.keys(), key=len, reverse=True):
-                real_val = m2r[mask_val]
-                lbl = r2l.get(real_val, "")
-                inert = label_replacements.get(lbl)
-                if inert and mask_val in audit:
-                    audit = audit.replace(mask_val, inert)
+            if self.vault.mode == "typed_token":
+                def _sub_typed_mask(m: re.Match[str]) -> str:
+                    tok = m.group(0)
+                    real_val = m2r.get(tok)
+                    if real_val is None:
+                        return tok
+                    lbl = r2l.get(real_val, "")
+                    return label_replacements.get(lbl, tok)
+
+                audit = TYPED_TOKEN_RE.sub(_sub_typed_mask, audit)
+            else:
+                for mask_val in sorted(m2r.keys(), key=len, reverse=True):
+                    real_val = m2r[mask_val]
+                    lbl = r2l.get(real_val, "")
+                    inert = label_replacements.get(lbl)
+                    if inert and mask_val in audit:
+                        audit = audit.replace(mask_val, inert)
 
         # In URLs, neutralize ONLY userinfo/query/fragment params whose ENTIRE value was already
         # replaced by `[SECRET_REDACTED]` (leaving any unmasked sensitive param intact for detection).
@@ -2689,6 +2778,10 @@ class AirlockSession:
         """Fail closed if ANY raw secret, auth URL, percent-encoded token, or structured PII survived."""
         disabled_labels = set(self.config.disabled_mask_labels)
         # 1. Confirm no already-detected non-DATE/non-AMOUNT entity literal survived verbatim.
+        #    Hard-floor secrets/IDs/emails use strict raw substring checks; natural-language
+        #    word-bounded entities (PERSON/ORG/LOC and bare digit-only PHONE) use word boundaries
+        #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
+        #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
         for sp in masked_spans:
             if len(sp.text) < 4:
                 continue
@@ -2696,10 +2789,18 @@ class AirlockSession:
                 continue
             if sp.label in disabled_labels and sp.label not in _HARD_LOCKED_MASK_LABELS:
                 continue
-            if sp.text in masked_text:
-                raise AirlockSecurityError(
-                    f"Outbound leak check failed: an entity of type {sp.label} survived masking."
-                )
+            if sp.text not in masked_text:
+                continue
+            if (
+                sp.label in {"PERSON", "ORG", "LOC", "PHONE"}
+                and sp.text[0].isalnum()
+                and sp.text[-1].isalnum()
+            ):
+                if not re.search(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text):
+                    continue
+            raise AirlockSecurityError(
+                f"Outbound leak check failed: an entity of type {sp.label} survived masking."
+            )
 
         # 2. Independent structured PII/secret scan via redactor.py.
         #    Locked categories (SECRET, IBAN, NATIONAL_ID, CARD, auth URLs) are ALWAYS enforced.

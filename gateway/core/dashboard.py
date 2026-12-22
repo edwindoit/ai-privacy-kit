@@ -2085,6 +2085,98 @@ _DASHBOARD_JS = r"""
       ])
     ]));
 
+    var mirrorSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.mirror_mode = e.target.value; }
+    }, [
+      el("option", { value: "persistent", text: "Persistent Mirror per Project (Fast, Recommended)" }),
+      el("option", { value: "ephemeral", text: "Ephemeral One-Shot Sandbox (Fresh IDs per run)" })
+    ]);
+    mirrorSel.value = draftSettings.mirror_mode || "persistent";
+
+    var imgSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.image_policy_mode = e.target.value; }
+    }, [
+      el("option", { value: "balanced", text: "Balanced — Local Vision -> OCR -> Ask before raw pixels" }),
+      el("option", { value: "strict", text: "Strict — Local Vision -> OCR -> Block (0 raw pixels)" }),
+      el("option", { value: "permissive", text: "Permissive — Local Vision -> OCR -> Auto-fallback (badged)" })
+    ]);
+    imgSel.value = draftSettings.image_policy_mode || "balanced";
+
+    var wsModeSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.web_search_policy_mode = e.target.value; }
+    }, [
+      el("option", { value: "auto_minimize", text: "Auto-Minimize & Search (Transparent preview)" }),
+      el("option", { value: "confirm_first", text: "Confirm First before private-derived searches" }),
+      el("option", { value: "off", text: "Off (Strictly local — no web search)" })
+    ]);
+    wsModeSel.value = draftSettings.web_search_policy_mode || "auto_minimize";
+
+    var wsBeSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.web_search_backend = e.target.value; }
+    }, [
+      el("option", { value: "duckduckgo", text: "DuckDuckGo (Zero-key)" }),
+      el("option", { value: "searxng", text: "Local SearXNG (Loopback / Tailscale)" }),
+      el("option", { value: "brave", text: "Brave Search (0600 API key)" })
+    ]);
+    wsBeSel.value = draftSettings.web_search_backend || "duckduckgo";
+
+    var canvasSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.browser_canvas_handoff_mode = e.target.value; }
+    }, [
+      el("option", { value: "ask_cloud_handoff", text: "Ask Before Cloud Handoff (Google Docs / Miro)" }),
+      el("option", { value: "local_only", text: "Local Only (Fast Driver + Backup Eyes)" }),
+      el("option", { value: "allow_frontier", text: "Allow Frontier on Docs / Miro (Fast opt-in)" })
+    ]);
+    canvasSel.value = draftSettings.browser_canvas_handoff_mode || "ask_cloud_handoff";
+
+    var domainsInput = el("input", {
+      class: "text-input",
+      type: "text",
+      placeholder: "Optional domain allowlist (comma-separated, e.g. portal.example, docs.example)",
+      value: (draftSettings.browser_allowed_domains || []).join(", "),
+      oninput: function (e) {
+        draftSettings.browser_allowed_domains = e.target.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      }
+    });
+
+    root.appendChild(el("div", { class: "card" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "6. Workspace Mirror, Vision, Web Search & Private Browser Dials" }),
+        el("span", { class: "card-hint", text: "Usability first, strictness adjustable" })
+      ]),
+      el("div", { class: "grid-2" }, [
+        el("div", {}, [
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Masked Sandbox Mirror Mode" })]), mirrorSel]),
+          el("label", { class: "check-row" }, [
+            el("input", {
+              type: "checkbox", checked: draftSettings.mirror_exclude_strict !== false,
+              onchange: function (e) { draftSettings.mirror_exclude_strict = e.target.checked; }
+            }),
+            el("span", { text: "Exclude STRICT notes from persistent masked mirrors by default" })
+          ]),
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Screenshots & Photos Policy" })]), imgSel]),
+          el("label", { class: "check-row" }, [
+            el("input", {
+              type: "checkbox", checked: draftSettings.enable_ocr_fallback !== false,
+              onchange: function (e) { draftSettings.enable_ocr_fallback = e.target.checked; }
+            }),
+            el("span", { text: "Enable offline OCR fallback (tesseract) if local vision is unavailable" })
+          ])
+        ]),
+        el("div", {}, [
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Live Web Search Policy" })]), wsModeSel]),
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Web Search Backend" })]), wsBeSel]),
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Google Docs & Miro Browser Policy" })]), canvasSel]),
+          el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Private Browser Domain Allowlist" })]), domainsInput])
+        ])
+      ])
+    ]));
+
     root.appendChild(el("div", { class: "card" }, [actionBar]));
   }
 
@@ -2197,6 +2289,7 @@ _DASHBOARD_JS = r"""
       serviceCard("Local Chat & Distiller Engine", "local_chat", "local_chat_url", "local_chat_model", catalog.local_chat_models || ["qwen4-q4", "glimmer-15-q4", "local-reader"], "local_digest_model", "Nightly Digest Model ID", catalog.local_chat_models || ["glimmer-15-q4", "qwen4-q4", "local-digest"]),
       serviceCard("Local Embedding Server", "local_embed", "local_embed_url", "local_embed_model", catalog.local_embed_models || ["qwen3-embed-0.6b", "local-embedding"]),
       serviceCard("Local Cross-Encoder Reranker", "local_rerank", "local_rerank_url", "local_rerank_model", catalog.local_rerank_models || ["bge-reranker-v2-m3", "local-reranker"]),
+      serviceCard("Always-On Local Vision Server", "local_vision", "local_vision_url", "local_vision_model", catalog.local_vision_models || ["gemma-4-12b-vision", "local-vision"]),
       cloudCard
     ]));
 
@@ -2225,6 +2318,8 @@ _DASHBOARD_JS = r"""
                 local_embed_model: draftSettings.local_embed_model,
                 local_rerank_url: draftSettings.local_rerank_url,
                 local_rerank_model: draftSettings.local_rerank_model,
+                local_vision_url: draftSettings.local_vision_url,
+                local_vision_model: draftSettings.local_vision_model,
                 default_cloud_target: draftSettings.default_cloud_target
               }).then(function (data) {
                 applyServerControlState(data);
@@ -2717,7 +2812,18 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "local_embed_model": "local-embedding",
             "local_rerank_url": "http://127.0.0.1:8082",
             "local_rerank_model": "local-reranker",
+            "local_vision_url": "http://127.0.0.1:8788",
+            "local_vision_model": "local-vision",
             "default_cloud_target": "frontier-airlock",
+            "mirror_mode": "persistent",
+            "mirror_exclude_strict": True,
+            "image_policy_mode": "balanced",
+            "enable_ocr_fallback": True,
+            "web_search_policy_mode": "auto_minimize",
+            "web_search_backend": "duckduckgo",
+            "searxng_url": "",
+            "browser_canvas_handoff_mode": "ask_cloud_handoff",
+            "browser_allowed_domains": [],
         },
         "posture_presets": {
             "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},

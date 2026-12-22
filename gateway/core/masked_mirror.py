@@ -1,0 +1,4294 @@
+"""Portable Masked Mirror Workspace & macOS Seatbelt Sandbox Core (Python 3 stdlib only).
+
+Implements a zero-dependency, fail-closed bidirectional masked mirror for vaults
+and codebases so cloud-connected coding/writing agents operate ONLY inside an
+OS-sandboxed masked git mirror (`mirror-base`) and never touch raw private files:
+
+1. **Contracts & Profiles**: `ProjectMirrorConfig`, `MirrorSyncResult`,
+   `MirrorFileDiff`, `MirrorDiffReport`, `MirrorApplyResult`, `SandboxRunResult`,
+   `MirrorSecurityError`, `MirrorConflictError`.
+2. **Persistent Rotatable Per-Project Pseudonym Store (`ProjectPseudonymStore`)**:
+   Persists bijective entity/path/stem mappings and file manifest in
+   `state_dir / "pseudonym_map.json"` with strict `0700` dir and `0600` atomic
+   `O_NOFOLLOW` writes (zero symlinks, zero `os.chmod` calls).
+3. **Incremental `Real -> Mirror` Sync (`sync_project_mirror`)**:
+   Stat-fast incremental sync with local git repo initialization (`mirror-base`),
+   `vault` profile (sensitivity classification, STRICT exclusion/stubs, filename
+   and `[[wikilink]]` stem masking) and `code` profile (preserves runnable syntax
+   and identifiers while permanently stripping Hard Safety Floor secrets/IDs/paths
+   and masking personal emails/phones), optional read-only `_live/` snapshots,
+   and fail-closed `verify_no_outbound_leaks` before any write.
+4. **`Mirror -> Real` Diff, Deterministic Un-Mask, Reconciliation & Apply**:
+   `inspect_mirror_diff` and `apply_mirror_diff` with `_live/` isolation,
+   unresolved-placeholder detection, SHA-256 3-way conflict detection,
+   STRICT-excluded edit blocking, unified diffs, and atomic `O_NOFOLLOW` writes.
+5. **macOS OS-Level Seatbelt Sandbox (`build_seatbelt_sandbox_profile`,
+   `run_in_masked_sandbox`)**:
+   Generates macOS Seatbelt `(version 1)` profiles with correct last-rule-wins
+   precedence (denying sensitive home dirs, `source_root`, `state_dir`, and
+   `deny_paths` BEFORE allowing `mirror_root`) and executes commands with a
+   scrubbed environment and `shell=False`.
+"""
+
+from __future__ import annotations
+
+import difflib
+import fnmatch
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Mapping, Sequence
+
+from .airlock import (
+    AirlockConfig,
+    AirlockMode,
+    AirlockSecurityError,
+    AirlockSession,
+    ENTITY_TYPES,
+    SessionVault,
+    TYPED_TOKEN_RE,
+)
+from .contracts import (
+    ContractValidationError,
+    CoreGatewayError,
+    SensitivityLevel,
+    normalize_sensitivity,
+)
+from .telemetry import (
+    open_parent_dir_nofollow,
+    reject_symlinks,
+    sanitize_audit_text,
+    utc_now_iso,
+)
+from .vault_index import (
+    classify_text_sensitivity,
+    parse_frontmatter,
+)
+
+
+# ---------------------------------------------------------------------------
+# Constants & Types
+# ---------------------------------------------------------------------------
+
+MirrorProfile = Literal["vault", "code"]
+MirrorMode = Literal["persistent", "ephemeral"]
+
+MIRROR_STORE_SCHEMA_VERSION = "masked_mirror_store.v1"
+MIRROR_REGISTRY_SCHEMA_VERSION = "masked_mirror_registry.v1"
+MIRROR_BRANCH_NAME = "mirror-base"
+MIRROR_GIT_USER_NAME = "Airlock Mirror"
+MIRROR_GIT_USER_EMAIL = "airlock-mirror@localhost.invalid"
+LIVE_DIR_PREFIX = "_live"
+DEFAULT_STRICT_STUB_TEXT = "[STRICT_EXCLUDED — not synced to cloud mirror]\n"
+DEFAULT_MAX_FILE_BYTES = 2_000_000
+
+HARD_SAFETY_FLOOR_LABELS: tuple[str, ...] = (
+    "SECRET",
+    "IBAN",
+    "NATIONAL_ID",
+    "CARD",
+    "LOCAL_PATH",
+)
+_HARD_FLOOR_SET: frozenset[str] = frozenset(HARD_SAFETY_FLOOR_LABELS)
+_AIRLOCK_HARD_FLOOR_LABELS: frozenset[str] = frozenset({"SECRET", "IBAN", "NATIONAL_ID", "CARD"})
+_CODE_DISABLED_LABELS: frozenset[str] = frozenset({"PERSON", "ORG", "LOC", "DATE", "AMOUNT"})
+
+_ALWAYS_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".obsidian",
+    ".trash",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".turbo",
+    ".tox",
+    ".nox",
+    "htmlcov",
+})
+_ALWAYS_SKIP_BASENAMES: frozenset[str] = frozenset({
+    ".DS_Store",
+    ".env",
+})
+_ALWAYS_SKIP_EXTENSIONS: frozenset[str] = frozenset({
+    ".pem",
+    ".key",
+    ".p12",
+    ".p8",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
+    ".bin",
+    ".gguf",
+    ".onnx",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".mp3",
+    ".mp4",
+    ".wav",
+    ".m4a",
+    ".mov",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".xlsx",
+    ".xls",
+    ".docx",
+    ".pptx",
+    ".parquet",
+})
+_ALWAYS_SKIP_GLOBS: tuple[str, ...] = (
+    ".env.*",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.sqlite-*",
+)
+
+_PERSON_FOLDER_NAMES: frozenset[str] = frozenset({
+    "people",
+    "person",
+    "contacts",
+    "contact",
+    "employees",
+    "employee",
+    "patients",
+    "patient",
+    "team",
+})
+_ORG_FOLDER_NAMES: frozenset[str] = frozenset({
+    "clients",
+    "client",
+    "customers",
+    "customer",
+    "companies",
+    "company",
+    "orgs",
+    "org",
+    "organizations",
+    "vendors",
+    "vendor",
+    "partners",
+})
+_GENERIC_ENTITY_STEMS: frozenset[str] = frozenset({
+    "index",
+    "_index",
+    "readme",
+    "overview",
+    "template",
+    "templates",
+    "notes",
+    "meetings",
+    "meeting",
+    "summary",
+    "archive",
+    "inbox",
+    "general",
+    "home",
+    "todo",
+    "tasks",
+})
+
+_STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
+    "health",
+    "medical",
+    "clinical",
+    "therapy",
+    "diary",
+    "journal",
+    "private",
+    "hr",
+    "payroll",
+    "tax",
+    "taxes",
+    "secrets",
+    "secret",
+    "credentials",
+})
+_STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
+    "diary",
+    "journal",
+    "private",
+    "payroll",
+    "tax",
+    "taxes",
+    "secrets",
+    "secret",
+    "credentials",
+})
+_PATH_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+_SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+# Sensitive user home subdirectories denied inside the macOS Seatbelt sandbox.
+STANDARD_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config",
+    ".local/state",
+    ".local/share",
+    ".t3",
+    ".claude",
+    ".codex",
+    ".airlock-agent",
+    ".private-agent",
+)
+
+# Minimal safe inherited environment allowlist for sandboxed commands.
+_SANDBOX_SAFE_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+)
+
+# Wikilink and markdown fence patterns.
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_WIKILINK_RE = re.compile(r"(!?)\[\[([^\]\r\n]+)\]\]")
+_GENERIC_UNRESOLVED_PLACEHOLDER_RE = re.compile(
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[A-Za-z0-9_-]+>>"
+)
+_PROTECTED_MARKER_RE = re.compile(
+    r"<<[A-Z_]+_[0-9a-f]+_\d+>>|\[[A-Z0-9_]*REDACTED[A-Z0-9_]*\]"
+)
+
+# Hard Safety Floor patterns (portable, public-safe, zero hardcoded paths).
+_PEM_COMPLETE_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PEM_TRUNCATED_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
+    re.IGNORECASE,
+)
+_PROVIDER_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|xapp-\d-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|ph[cx]_[A-Za-z0-9]{20,}"
+    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
+    r"|(?i:https://hooks\.slack\.com/services/)T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
+    re.IGNORECASE,
+)
+_LABELED_SECRET_RE = re.compile(
+    r"(\b(?:api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|wachtwoord|passphrase)"
+    r"[ \t]*[:=][ \t]*)"
+    r"(?:([\"'])([^\"'\r\n]{6,})\2|()([^\s\"'`,;)}]{6,}))",
+    re.IGNORECASE,
+)
+_NON_SECRET_WORDS: frozenset[str] = frozenset({
+    "none",
+    "null",
+    "true",
+    "false",
+    "empty",
+    "missing",
+    "redacted",
+    "required",
+    "optional",
+    "set",
+    "unset",
+    "changed",
+    "reset",
+    "expired",
+    "unknown",
+    "invalid",
+    "rotated",
+    "enabled",
+    "disabled",
+})
+_CODE_EXPR_PREFIXES: tuple[str, ...] = (
+    "os.environ",
+    "os.getenv",
+    "process.env",
+    "env.",
+    "config.",
+    "settings.",
+    "self.",
+    "cls.",
+    "kwargs.",
+    "args.",
+)
+_REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
+_URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
+_NESTED_URL_USERINFO_RE = re.compile(r"https?://([^/?#\s]+)@", re.IGNORECASE)
+# Strictly linear O(N) non-backtracking match for tokens containing `%XX` (avoids quadratic ReDoS on minified files).
+_PCT_TOKEN_RE = re.compile(
+    r"(?<![^\s<>\"'`|)\]()])(?:[^\s<>\"'`|)\]()%]|%(?![0-9A-Fa-f]{2}))*%[0-9A-Fa-f]{2}[^\s<>\"'`|)\]()]*",
+)
+_SENSITIVE_EXACT_PARAMS: frozenset[str] = frozenset({
+    "token",
+    "code",
+    "key",
+    "sig",
+    "signature",
+    "auth",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "otp",
+    "jwt",
+    "apikey",
+    "accesstoken",
+    "authcode",
+    "clientsecret",
+    "magic",
+    "magiclink",
+    "bearer",
+    "sessionid",
+    "session_id",
+})
+_SENSITIVE_PARAM_PARTS: frozenset[str] = frozenset({
+    "token",
+    "key",
+    "sig",
+    "signature",
+    "auth",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "otp",
+    "jwt",
+    "bearer",
+    "session",
+    "magic",
+})
+_SENSITIVE_CODE_PREFIXES: frozenset[str] = frozenset({
+    "auth",
+    "verify",
+    "verification",
+    "login",
+    "oauth",
+    "otp",
+    "access",
+    "reset",
+    "invite",
+    "confirm",
+    "confirmation",
+    "session",
+    "magic",
+    "security",
+    "2fa",
+    "mfa",
+})
+
+# ISO 13616 IBAN lengths for MOD-97 verification.
+_IBAN_LENGTHS: Mapping[str, int] = {
+    "AL": 28, "AD": 24, "AT": 20, "AZ": 28, "BH": 22, "BY": 28, "BE": 16, "BA": 20,
+    "BR": 29, "BG": 22, "CR": 22, "HR": 21, "CY": 28, "CZ": 24, "DK": 18, "DO": 28,
+    "TL": 23, "EE": 20, "FO": 18, "FI": 18, "FR": 27, "GE": 22, "DE": 22, "GI": 23,
+    "GR": 27, "GL": 18, "GT": 28, "HU": 28, "IS": 26, "IQ": 23, "IE": 22, "IL": 23,
+    "IT": 27, "JO": 30, "KZ": 20, "XK": 20, "KW": 30, "LV": 21, "LB": 28, "LI": 21,
+    "LT": 20, "LU": 20, "MK": 19, "MT": 31, "MR": 27, "MU": 30, "MC": 27, "MD": 24,
+    "ME": 22, "NL": 18, "NO": 15, "PK": 24, "PS": 29, "PL": 28, "PT": 25, "QA": 29,
+    "RO": 24, "LC": 32, "SM": 27, "ST": 25, "SA": 24, "RS": 22, "SC": 31, "SK": 24,
+    "SI": 19, "ES": 24, "SE": 24, "CH": 21, "TN": 24, "TR": 26, "UA": 29, "AE": 23,
+    "GB": 22, "VA": 22, "VG": 24,
+}
+_HSEP = r"[ \t\u00a0-]"
+_IBAN_START_RE = re.compile(rf"(?<![A-Za-z0-9])([A-Za-z]{{2}}\d{{2}})(?={_HSEP}?[A-Za-z0-9])")
+_CARD_CANDIDATE_RE = re.compile(
+    rf"(?<![A-Za-z0-9._/#-])(?<!\d:)((?:\d{_HSEP}?){{12,18}}\d)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
+)
+_CARD_GROUPING_RE = re.compile(
+    rf"^(?:\d{{13,19}}|\d{{4}}(?:{_HSEP}\d{{4}}){{2,3}}(?:{_HSEP}\d{{1,3}})?|\d{{4}}{_HSEP}\d{{6}}{_HSEP}\d{{4,5}})$"
+)
+_BSN_LABELED_RE = re.compile(
+    r"(\b(?:bsn|burgerservicenummer)\b(?:[ \t-]+(?:nummer|nr\.?|number))?[ \t]*[:=#-]?[ \t]*)"
+    r"(?<!\d)(\d{9}|\d{4}[ .\-]\d{2}[ .\-]\d{3})(?!\d)",
+    re.IGNORECASE,
+)
+_BSN_STANDALONE_RE = re.compile(
+    r"(?<![A-Za-z0-9._/#+-])(?<!\d:)(\d{9})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
+)
+_SSN_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
+_NON_PII_ID_PREFIX_RE = re.compile(
+    r"\b(?:order|bestelling|invoice|factuur|ticket|issue|pr|pull|commit|ref|reference|"
+    r"tracking|track|parcel|pakket|kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
+    r"(?:[ \t-]+(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    re.IGNORECASE,
+)
+_CLINICAL_ADJACENT_BEFORE_RE = re.compile(r"\d[.,]$|\d[ \t]*/[ \t]*$")
+_CLINICAL_ADJACENT_AFTER_RE = re.compile(r"^[.,]\d|^[ \t]*/[ \t]*\d")
+
+# Local path patterns (built via alternation so source never embeds literal host paths).
+_POSIX_ROOTS = r"(?:Users|home|Volumes|private|var|tmp|etc|opt|Library|Applications|System)"
+_PATH_STOP_WORDS = (
+    r"and|or|with|for|from|to|in|at|on|is|are|was|were|by|of|as|via|into|onto|then|not|but|than"
+)
+_PATH_POSIX_SEG = r"(?:\\ |[^\s\"'`<>()\[\]{},;/])+"
+_PATH_POSIX_SPACED_DIR_TAIL = (
+    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)(?:\\ |[^\s\"'`<>()\[\]{{}},;/])+){{1,4}}"
+    r"(?=/(?:[^\s\"'`<>()\[\]{},;]|$))"
+)
+_PATH_WIN_SEG = r"[^\s\"'`<>()\[\]{},;/\\]+"
+_PATH_WIN_SPACED_DIR_TAIL = (
+    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)[^\s\"'`<>()\[\]{{}},;/\\]+){{1,4}}"
+    r"(?=[/\\](?:[^\s\"'`<>()\[\]{},;]|$))"
+)
+_PATH_SPACED_FILE_TAIL_RE = re.compile(
+    rf"(?:[ ](?!({_PATH_STOP_WORDS})\b)[A-Za-z0-9_-]+){{1,4}}\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9/\\])",
+    re.IGNORECASE,
+)
+_FILE_URI_QUOTED_RE = re.compile(
+    r"(?P<q>[\"'`])(file://(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_FILE_URI_RE = re.compile(
+    rf"\b(file://(?:"
+    rf"(?:{_PATH_POSIX_SEG})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)+/?"
+    rf"|[A-Za-z]:[/\\](?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?"
+    rf"|[^\s\"'`<>|)\],;]+"
+    rf"))",
+    re.IGNORECASE,
+)
+_POSIX_QUOTED_PATH_RE = re.compile(
+    rf"(?P<q>[\"'`])(/{_POSIX_ROOTS}/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_POSIX_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-])"
+    rf"(/{_POSIX_ROOTS}/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
+    re.IGNORECASE,
+)
+_TILDE_QUOTED_PATH_RE = re.compile(
+    r"(?P<q>[\"'`])(~/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_TILDE_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-])"
+    rf"(~/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
+    re.IGNORECASE,
+)
+_WINDOWS_QUOTED_PATH_RE = re.compile(
+    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
+    re.IGNORECASE,
+)
+_WINDOWS_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/\\])"
+    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class MirrorSecurityError(CoreGatewayError):
+    """Raised fail-closed on symlink traversal, path escape, or safety-floor violations."""
+
+
+class MirrorConflictError(CoreGatewayError):
+    """Raised when mirror state is missing, corrupted, or has an unresolvable conflict."""
+
+
+# ---------------------------------------------------------------------------
+# Contracts & Result Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProjectMirrorConfig:
+    """Configuration for one project's masked mirror workspace."""
+
+    project_id: str
+    source_root: Path
+    mirror_root: Path
+    state_dir: Path
+    profile: MirrorProfile = "vault"
+    mode: MirrorMode = "persistent"
+    airlock_mode: AirlockMode = "typed_token"
+    exclude_strict: bool = True
+    strict_stub_text: str = DEFAULT_STRICT_STUB_TEXT
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    custom_strip_terms: tuple[str, ...] = ()
+    extra_exclude_globs: tuple[str, ...] = ()
+    disabled_mask_labels: tuple[str, ...] = ()
+    permanent_strip_labels: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project_id, str) or not _SAFE_PROJECT_ID_RE.fullmatch(
+            self.project_id.strip()
+        ):
+            raise ContractValidationError(
+                "project_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
+            )
+        pid = self.project_id.strip()
+        object.__setattr__(self, "project_id", pid)
+
+        for field_name in ("source_root", "mirror_root", "state_dir"):
+            raw = getattr(self, field_name)
+            if not isinstance(raw, (Path, str)) or not str(raw).strip():
+                raise ContractValidationError(f"{field_name} must be a non-empty Path or str.")
+            object.__setattr__(self, field_name, Path(raw))
+
+        if self.profile not in ("vault", "code"):
+            raise ContractValidationError(f"Invalid profile {self.profile!r}; expected 'vault' or 'code'.")
+        if self.mode not in ("persistent", "ephemeral"):
+            raise ContractValidationError(f"Invalid mode {self.mode!r}; expected 'persistent' or 'ephemeral'.")
+        if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
+            raise ContractValidationError(
+                f"Invalid airlock_mode {self.airlock_mode!r}; expected 'typed_token' or 'plausible_surrogate'."
+            )
+        if not isinstance(self.exclude_strict, bool):
+            raise ContractValidationError("exclude_strict must be a bool.")
+        if not isinstance(self.strict_stub_text, str):
+            raise ContractValidationError("strict_stub_text must be a string.")
+        if isinstance(self.max_file_bytes, bool) or not isinstance(self.max_file_bytes, int) or self.max_file_bytes < 1:
+            raise ContractValidationError("max_file_bytes must be a positive integer.")
+
+        norm_terms = tuple(
+            dict.fromkeys(str(t).strip() for t in self.custom_strip_terms if str(t).strip())
+        )
+        norm_globs = tuple(
+            dict.fromkeys(str(g).strip() for g in self.extra_exclude_globs if str(g).strip())
+        )
+        norm_disabled = tuple(
+            sorted({str(x).strip().upper() for x in self.disabled_mask_labels if str(x).strip()})
+        )
+        norm_perm = tuple(
+            sorted({str(x).strip().upper() for x in self.permanent_strip_labels if str(x).strip()})
+        )
+
+        forbidden_disabled = _HARD_FLOOR_SET.intersection(norm_disabled)
+        if forbidden_disabled:
+            raise MirrorSecurityError(
+                f"Cannot disable Hard Safety Floor categories: {sorted(forbidden_disabled)}."
+            )
+
+        object.__setattr__(self, "custom_strip_terms", norm_terms)
+        object.__setattr__(self, "extra_exclude_globs", norm_globs)
+        object.__setattr__(self, "disabled_mask_labels", norm_disabled)
+        object.__setattr__(self, "permanent_strip_labels", norm_perm)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only config summary (never exposes raw local paths or custom strip literals)."""
+        return {
+            "project_id": self.project_id,
+            "profile": self.profile,
+            "mode": self.mode,
+            "airlock_mode": self.airlock_mode,
+            "exclude_strict": self.exclude_strict,
+            "max_file_bytes": self.max_file_bytes,
+            "custom_strip_terms_count": len(self.custom_strip_terms),
+            "extra_exclude_globs": list(self.extra_exclude_globs),
+            "disabled_mask_labels": list(self.disabled_mask_labels),
+            "permanent_strip_labels": list(self.permanent_strip_labels),
+        }
+
+
+@dataclass(frozen=True)
+class MirrorSyncResult:
+    """Metadata-only summary of one `Real -> Mirror` sync pass."""
+
+    project_id: str
+    profile: MirrorProfile
+    mode: MirrorMode
+    generation: int
+    scanned_files: int
+    synced_files: int
+    unchanged_files: int
+    deleted_files: int
+    skipped_files: int
+    strict_excluded_count: int
+    live_files_synced: int = 0
+    blocked_files: tuple[str, ...] = ()
+    commit_sha: str | None = None
+    committed: bool = False
+    elapsed_ms: float = 0.0
+    entities_masked_counts: dict[str, int] = field(default_factory=dict)
+    permanent_strip_counts: dict[str, int] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only dictionary safe for audit/status logs (never leaks raw PII)."""
+        return {
+            "project_id": self.project_id,
+            "profile": self.profile,
+            "mode": self.mode,
+            "generation": self.generation,
+            "scanned_files": self.scanned_files,
+            "synced_files": self.synced_files,
+            "unchanged_files": self.unchanged_files,
+            "deleted_files": self.deleted_files,
+            "skipped_files": self.skipped_files,
+            "strict_excluded_count": self.strict_excluded_count,
+            "live_files_synced": self.live_files_synced,
+            "blocked_files_count": len(self.blocked_files),
+            "commit_sha": self.commit_sha,
+            "committed": self.committed,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "entities_masked_counts": dict(self.entities_masked_counts),
+            "permanent_strip_counts": dict(self.permanent_strip_counts),
+            "warnings": [sanitize_audit_text(w) for w in self.warnings],
+        }
+
+
+@dataclass(frozen=True)
+class MirrorFileDiff:
+    """Reconciled diff for one file changed inside the masked mirror."""
+
+    status: Literal["modified", "added", "deleted"]
+    mirror_relpath: str
+    real_relpath: str
+    unified_diff: str = ""
+    restored_content: str | None = None
+    conflict: bool = False
+    conflict_reason: str | None = None
+    blocked_strict_edit: bool = False
+    has_unresolved_placeholders: bool = False
+    unresolved_placeholders: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    applicable: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only dictionary (omits raw restored content, diffs, and real paths)."""
+        return {
+            "status": self.status,
+            "mirror_relpath": sanitize_audit_text(self.mirror_relpath, max_length=200),
+            "conflict": self.conflict,
+            "conflict_reason": self.conflict_reason,
+            "blocked_strict_edit": self.blocked_strict_edit,
+            "has_unresolved_placeholders": self.has_unresolved_placeholders,
+            "unresolved_placeholders_count": len(self.unresolved_placeholders),
+            "warnings": [sanitize_audit_text(w) for w in self.warnings],
+            "applicable": self.applicable,
+            "diff_lines": len(self.unified_diff.splitlines()) if self.unified_diff else 0,
+            "restored_bytes": len(self.restored_content.encode("utf-8")) if self.restored_content is not None else 0,
+        }
+
+
+@dataclass(frozen=True)
+class MirrorDiffReport:
+    """Full `Mirror -> Real` inspection report across all changed mirror files."""
+
+    project_id: str
+    base_commit_sha: str | None
+    head_commit_sha: str | None
+    files: tuple[MirrorFileDiff, ...] = ()
+    ignored_live_files: tuple[str, ...] = ()
+    conflict_count: int = 0
+    strict_blocked_count: int = 0
+    unresolved_placeholder_count: int = 0
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only summary safe for audit/status logs (zero raw PII)."""
+        return {
+            "project_id": self.project_id,
+            "base_commit_sha": self.base_commit_sha,
+            "head_commit_sha": self.head_commit_sha,
+            "files_count": len(self.files),
+            "files": [f.to_dict() for f in self.files],
+            "ignored_live_files_count": len(self.ignored_live_files),
+            "conflict_count": self.conflict_count,
+            "strict_blocked_count": self.strict_blocked_count,
+            "unresolved_placeholder_count": self.unresolved_placeholder_count,
+            "warnings": [sanitize_audit_text(w) for w in self.warnings],
+        }
+
+
+@dataclass(frozen=True)
+class MirrorApplyResult:
+    """Result of applying approved `Mirror -> Real` changes back to `source_root`."""
+
+    project_id: str
+    dry_run: bool
+    applied_files: tuple[str, ...] = ()
+    deleted_files: tuple[str, ...] = ()
+    skipped_files: tuple[str, ...] = ()
+    conflict_files: tuple[str, ...] = ()
+    strict_blocked_files: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    resync_result: MirrorSyncResult | None = None
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only summary safe for audit/status logs (zero raw paths or PII)."""
+        return {
+            "project_id": self.project_id,
+            "dry_run": self.dry_run,
+            "applied_count": len(self.applied_files),
+            "deleted_count": len(self.deleted_files),
+            "skipped_count": len(self.skipped_files),
+            "conflict_count": len(self.conflict_files),
+            "strict_blocked_count": len(self.strict_blocked_files),
+            "warnings": [sanitize_audit_text(w) for w in self.warnings],
+            "resync_result": self.resync_result.to_dict() if self.resync_result is not None else None,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+        }
+
+
+@dataclass(frozen=True)
+class SandboxRunResult:
+    """Result of executing a command inside a macOS Seatbelt masked mirror sandbox."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    elapsed_ms: float = 0.0
+    sandbox_profile: str = ""
+    command: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Metadata-only summary safe for audit/status logs (never leaks stdout/stderr/paths)."""
+        return {
+            "returncode": self.returncode,
+            "timed_out": self.timed_out,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "stdout_bytes": len(self.stdout.encode("utf-8", errors="replace")),
+            "stderr_bytes": len(self.stderr.encode("utf-8", errors="replace")),
+            "command_argc": len(self.command),
+            "profile_bytes": len(self.sandbox_profile.encode("utf-8", errors="replace")),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Safe Filesystem & Path Validation Helpers (Zero `os.chmod`, Strict `O_NOFOLLOW`)
+# ---------------------------------------------------------------------------
+
+
+def _validate_safe_relpath(relpath: str, *, label: str = "relative path") -> str:
+    """Validate and normalize a POSIX relative path; reject traversal, absolute, and control chars."""
+    if not isinstance(relpath, str) or not relpath.strip():
+        raise MirrorSecurityError(f"Empty {label} is not permitted.")
+    if "\x00" in relpath:
+        raise MirrorSecurityError(f"NUL byte in {label} is not permitted.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in relpath):
+        raise MirrorSecurityError(f"Control characters in {label} are not permitted.")
+    norm = relpath.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise MirrorSecurityError(f"Absolute {label} is not permitted: {relpath!r}")
+    parts: list[str] = []
+    for part in norm.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise MirrorSecurityError(f"Parent traversal '..' in {label} is not permitted: {relpath!r}")
+        parts.append(part)
+    if not parts:
+        raise MirrorSecurityError(f"Invalid {label}: {relpath!r}")
+    if parts[0] == ".git":
+        raise MirrorSecurityError(f"Refusing path targeting .git internals in {label}: {relpath!r}")
+    return "/".join(parts)
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_config_roots(config: ProjectMirrorConfig, *, require_source_exists: bool = True) -> None:
+    """Verify symlink hygiene and disjoint containment invariants across roots."""
+    reject_symlinks(config.source_root, error_cls=MirrorSecurityError, label="source_root")
+    reject_symlinks(config.mirror_root, error_cls=MirrorSecurityError, label="mirror_root")
+    reject_symlinks(config.state_dir, error_cls=MirrorSecurityError, label="state_dir")
+
+    if require_source_exists:
+        if not config.source_root.exists() or not config.source_root.is_dir():
+            raise MirrorSecurityError(f"source_root does not exist or is not a directory: {config.source_root}")
+
+    src_real = Path(os.path.realpath(str(config.source_root)))
+    mir_real = Path(os.path.realpath(str(config.mirror_root)))
+    st_real = Path(os.path.realpath(str(config.state_dir)))
+
+    if src_real == mir_real or _is_subpath(mir_real, src_real) or _is_subpath(src_real, mir_real):
+        raise MirrorSecurityError(
+            "source_root and mirror_root must be strictly disjoint (neither may contain the other)."
+        )
+    if st_real == mir_real or _is_subpath(st_real, mir_real):
+        raise MirrorSecurityError(
+            "state_dir must not equal or reside inside mirror_root (pseudonym store cannot live in sandbox)."
+        )
+
+
+def _ensure_dir_nofollow(path: Path, *, mode: int | None = None, label: str = "directory") -> None:
+    """Create `path` and parents safely via `O_DIRECTORY | O_NOFOLLOW` without calling `os.chmod`."""
+    reject_symlinks(path, error_cls=MirrorSecurityError, label=label)
+    sentinel = path / ".dir_anchor"
+    parent_fd, _ = open_parent_dir_nofollow(
+        sentinel,
+        create_missing=True,
+        error_cls=MirrorSecurityError,
+        label=label,
+    )
+    try:
+        if mode is not None:
+            os.fchmod(parent_fd, mode)
+    finally:
+        os.close(parent_fd)
+
+
+def _read_regular_file_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    label: str = "file",
+) -> bytes:
+    """Read a regular file safely via `O_NOFOLLOW`, refusing symlinks and non-regular files."""
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        path,
+        create_missing=False,
+        error_cls=MirrorSecurityError,
+        label=label,
+    )
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise MirrorSecurityError(f"Refusing to open {label} {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MirrorSecurityError(f"{label} is not a regular file: {path}")
+            if max_bytes is not None and st.st_size > max_bytes:
+                raise MirrorSecurityError(f"{label} exceeds max_bytes ({max_bytes}): {path}")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(fd, 65_536)
+                if not buf:
+                    break
+                total += len(buf)
+                if max_bytes is not None and total > max_bytes:
+                    raise MirrorSecurityError(f"{label} exceeded max_bytes ({max_bytes}) during read.")
+                chunks.append(buf)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _atomic_write_nofollow(
+    target: Path,
+    data: bytes,
+    *,
+    file_mode: int = 0o600,
+    dir_mode: int | None = None,
+    label: str = "file",
+) -> None:
+    """Atomically write `data` to `target` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod` + `fsync`."""
+    parent_fd, target_name = open_parent_dir_nofollow(
+        target,
+        create_missing=True,
+        error_cls=MirrorSecurityError,
+        label=label,
+    )
+    try:
+        if dir_mode is not None:
+            os.fchmod(parent_fd, dir_mode)
+
+        # Refuse if existing target is a symlink or non-regular file.
+        existing_mode: int | None = None
+        try:
+            dst_st = os.lstat(target_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise MirrorSecurityError(f"Refusing symlink target for {label}: {target}")
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise MirrorSecurityError(f"Refusing non-regular target for {label}: {target}")
+            existing_mode = stat.S_IMODE(dst_st.st_mode)
+
+        tmp_name = f".{target_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        effective_mode = file_mode if existing_mode is None or file_mode == 0o600 else existing_mode
+        fd = os.open(tmp_name, flags, effective_mode, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, effective_mode)
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise MirrorSecurityError(f"Short write while saving {label}.")
+                written += n
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(fd)
+
+        # Re-check target immediately before replace.
+        try:
+            dst_st2 = os.lstat(target_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            dst_st2 = None
+        if dst_st2 is not None and stat.S_ISLNK(dst_st2.st_mode):
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise MirrorSecurityError(f"Refusing symlink target for {label}: {target}")
+
+        try:
+            if os.replace in os.supports_dir_fd:
+                os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            elif os.rename in os.supports_dir_fd and os.name == "posix":
+                os.rename(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            else:
+                reject_symlinks(target, error_cls=MirrorSecurityError, label=label)
+                os.replace(target.parent / tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(parent_fd)
+
+
+def _unlink_regular_file_nofollow(target: Path, *, stop_prune_at: Path | None = None, label: str = "file") -> bool:
+    """Unlink a regular file safely via `O_NOFOLLOW`, refusing symlinks, and prune empty dirs."""
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            target,
+            create_missing=False,
+            error_cls=MirrorSecurityError,
+            label=label,
+        )
+    except FileNotFoundError:
+        return False
+
+    removed = False
+    try:
+        try:
+            st = os.lstat(leaf_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            raise MirrorSecurityError(f"Refusing to unlink symlink {label}: {target}")
+        if not stat.S_ISREG(st.st_mode):
+            raise MirrorSecurityError(f"Refusing to unlink non-regular {label}: {target}")
+        os.unlink(leaf_name, dir_fd=parent_fd)
+        removed = True
+    finally:
+        os.close(parent_fd)
+
+    if removed and stop_prune_at is not None:
+        stop_real = Path(os.path.realpath(str(stop_prune_at)))
+        cur = target.parent
+        while True:
+            cur_real = Path(os.path.realpath(str(cur)))
+            if cur_real == stop_real or not _is_subpath(cur_real, stop_real):
+                break
+            try:
+                os.rmdir(cur)
+            except OSError:
+                break
+            cur = cur.parent
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Hard Safety Floor Validators & Irreversible Redaction Helpers
+# ---------------------------------------------------------------------------
+
+
+def _is_valid_iban(candidate: str) -> bool:
+    cleaned = re.sub(r"[ \t\u00a0-]+", "", candidate).upper()
+    if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isalnum():
+        return False
+    cc = cleaned[:2]
+    expected_len = _IBAN_LENGTHS.get(cc)
+    if expected_len is None or len(cleaned) != expected_len:
+        return False
+    if not (cc.isalpha() and cleaned[2:4].isdigit()):
+        return False
+    rearranged = cleaned[4:] + cleaned[:4]
+    remainder = 0
+    for ch in rearranged:
+        if ch.isdigit():
+            remainder = (remainder * 10 + int(ch)) % 97
+        else:
+            val = ord(ch) - 55
+            remainder = (remainder * 100 + val) % 97
+    return remainder == 1
+
+
+def _is_valid_luhn(candidate: str) -> bool:
+    digits = [int(ch) for ch in candidate if ch.isdigit()]
+    if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
+        return False
+    if digits[0] not in (3, 4, 5, 6):
+        return False
+    total = 0
+    for idx, d in enumerate(reversed(digits)):
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _is_valid_bsn(candidate: str) -> bool:
+    digits = [int(ch) for ch in candidate if ch.isdigit()]
+    if len(digits) != 9 or len(set(digits)) == 1:
+        return False
+    total = sum(d * w for d, w in zip(digits, (9, 8, 7, 6, 5, 4, 3, 2, -1)))
+    return total > 0 and (total % 11) == 0
+
+
+def _unquote_deep(value: str, *, passes: int = 2) -> str:
+    cur = value
+    for _ in range(passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _trim_balanced_url(raw: str) -> str:
+    url = raw
+    while url:
+        if url[-1] in ".,;:!?":
+            url = url[:-1]
+            continue
+        if url[-1] == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+            continue
+        if url[-1] == "]" and url.count("]") > url.count("["):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
+    if low in _SENSITIVE_EXACT_PARAMS or snake in _SENSITIVE_EXACT_PARAMS:
+        return True
+    parts = [p for p in re.split(r"[_.-]+", snake) if p]
+    if any(p in _SENSITIVE_PARAM_PARTS for p in parts):
+        return True
+    if "code" in parts and any(p in _SENSITIVE_CODE_PREFIXES for p in parts):
+        return True
+    return False
+
+
+def _has_unescaped_userinfo(text: str) -> bool:
+    return any(m.group(1) != "[AUTH_REDACTED]" for m in _NESTED_URL_USERINFO_RE.finditer(text))
+
+
+def _matches_secret_when_unquoted(raw_segment: str) -> bool:
+    if not raw_segment:
+        return False
+    decoded = _unquote_deep(raw_segment, passes=2)
+    return bool(
+        _PROVIDER_SECRET_RE.search(decoded)
+        or _PEM_COMPLETE_RE.search(decoded)
+        or _PEM_TRUNCATED_RE.search(decoded)
+        or _has_unescaped_userinfo(decoded)
+    )
+
+
+def _sanitize_query_or_fragment_kv(blob: str) -> tuple[str, bool]:
+    if not blob:
+        return blob, False
+    changed = False
+    tokens = re.split(r"([&;])", blob)
+    rebuilt: list[str] = []
+    for idx, part in enumerate(tokens):
+        if idx % 2 == 1:
+            rebuilt.append(part)
+            continue
+        if "=" in part:
+            raw_k, raw_v = part.split("=", 1)
+            k_dec = _unquote_deep(urllib.parse.unquote_plus(raw_k), passes=2)
+            v_dec = _unquote_deep(urllib.parse.unquote_plus(raw_v), passes=2)
+            if (
+                raw_v
+                and not _REDACTED_PLACEHOLDER_RE.fullmatch(raw_v)
+                and v_dec.strip().lower() not in _NON_SECRET_WORDS
+            ):
+                if _is_sensitive_query_param(k_dec):
+                    rebuilt.append("[AUTH_REDACTED]")
+                    changed = True
+                    continue
+                if _matches_secret_when_unquoted(raw_v):
+                    rebuilt.append(f"{raw_k}=[SECRET_REDACTED]")
+                    changed = True
+                    continue
+        elif part and not _REDACTED_PLACEHOLDER_RE.fullmatch(part) and _matches_secret_when_unquoted(part):
+            rebuilt.append("[SECRET_REDACTED]")
+            changed = True
+            continue
+        rebuilt.append(part)
+    return "".join(rebuilt), changed
+
+
+def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
+    def _repl_url(m: re.Match[str]) -> str:
+        raw_full = m.group(0)
+        url_body = _trim_balanced_url(raw_full)
+        trailing = raw_full[len(url_body) :]
+        changed = False
+
+        ui = _URL_USERINFO_RE.match(url_body)
+        had_userinfo = bool(ui and ui.group(2) != "[AUTH_REDACTED]")
+        parse_target = f"{ui.group(1)}{url_body[ui.end():]}" if had_userinfo and ui else url_body
+
+        try:
+            parsed = urllib.parse.urlsplit(parse_target)
+        except ValueError:
+            updated = url_body
+            if had_userinfo and ui:
+                updated = f"{ui.group(1)}[AUTH_REDACTED]@{url_body[ui.end():]}"
+                changed = True
+            if _PROVIDER_SECRET_RE.search(_unquote_deep(updated, passes=2)):
+                updated = "[SECRET_REDACTED]"
+                changed = True
+            if changed:
+                counts["SECRET"] = counts.get("SECRET", 0) + 1
+            return updated + trailing
+
+        netloc = f"[AUTH_REDACTED]@{parsed.netloc}" if had_userinfo else parsed.netloc
+        if had_userinfo:
+            changed = True
+
+        new_path = parsed.path
+        if new_path:
+            segs = []
+            for seg in new_path.split("/"):
+                if seg and not _REDACTED_PLACEHOLDER_RE.fullmatch(seg) and _matches_secret_when_unquoted(seg):
+                    segs.append("[SECRET_REDACTED]")
+                    changed = True
+                else:
+                    segs.append(seg)
+            new_path = "/".join(segs)
+
+        base_url = f"{parsed.scheme}://{netloc}{new_path}"
+        if _PROVIDER_SECRET_RE.search(_unquote_deep(base_url, passes=2)):
+            base_url = "[SECRET_REDACTED]"
+            changed = True
+
+        new_query = parsed.query
+        if new_query:
+            new_query, q_changed = _sanitize_query_or_fragment_kv(new_query)
+            if q_changed:
+                changed = True
+
+        new_frag = parsed.fragment
+        if new_frag:
+            new_frag, f_changed = _sanitize_query_or_fragment_kv(new_frag)
+            if f_changed:
+                changed = True
+            if _matches_secret_when_unquoted(new_frag):
+                new_frag = "[SECRET_REDACTED]"
+                changed = True
+
+        q_part = f"?{new_query}" if new_query else ""
+        f_part = f"#{new_frag}" if new_frag else ""
+        updated = f"{base_url}{q_part}{f_part}"
+        if changed:
+            counts["SECRET"] = counts.get("SECRET", 0) + 1
+        return updated + trailing
+
+    return _URL_RE.sub(_repl_url, text)
+
+
+def _strip_trailing_path_punct(raw: str) -> tuple[str, str]:
+    core = raw
+    tail = ""
+    while core and core[-1] in ".,;:!?)":
+        if core[-1] == ")" and core.count("(") >= core.count(")"):
+            break
+        tail = core[-1] + tail
+        core = core[:-1]
+    return core, tail
+
+
+def _redact_unquoted_local_paths(
+    text: str,
+    pattern: re.Pattern[str],
+    counts: dict[str, int],
+) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in pattern.finditer(text):
+        start, end = m.start(1), m.end(1)
+        if start < pos:
+            continue
+        matched = m.group(1)
+        last_sep = max(matched.rfind("/"), matched.rfind("\\"))
+        last_seg = matched[last_sep + 1 :] if last_sep != -1 else matched
+        if last_seg and "." not in last_seg and end < n:
+            ext_m = _PATH_SPACED_FILE_TAIL_RE.match(text, end)
+            if ext_m:
+                end = ext_m.end()
+                matched = text[start:end]
+        core, tail = _strip_trailing_path_punct(matched)
+        if not core:
+            continue
+        out.append(text[pos:start])
+        out.append("[LOCAL_PATH_REDACTED]")
+        if tail:
+            out.append(tail)
+        counts["LOCAL_PATH"] = counts.get("LOCAL_PATH", 0) + 1
+        pos = end
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _has_surviving_local_path(text: str) -> bool:
+    for pat in (
+        _FILE_URI_QUOTED_RE,
+        _POSIX_QUOTED_PATH_RE,
+        _TILDE_QUOTED_PATH_RE,
+        _WINDOWS_QUOTED_PATH_RE,
+        _FILE_URI_RE,
+        _POSIX_PATH_RE,
+        _TILDE_PATH_RE,
+        _WINDOWS_PATH_RE,
+    ):
+        if pat.search(text):
+            return True
+    return False
+
+
+def _compile_custom_term_pattern(term: str) -> re.Pattern[str]:
+    parts = term.split()
+    core = r"\s+".join(re.escape(p) for p in parts) if len(parts) > 1 else re.escape(term)
+    if len(term) < 3:
+        left = r"(?<![A-Za-z0-9])" if term[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9])" if term[-1].isalnum() else ""
+        return re.compile(f"{left}{core}{right}", re.IGNORECASE)
+    return re.compile(core, re.IGNORECASE)
+
+
+def _apply_custom_strip_terms(text: str, terms: Sequence[str]) -> tuple[str, int]:
+    """Strip user-specified custom terms outside protected placeholders."""
+    if not text or not terms:
+        return text, 0
+    ordered = sorted(
+        {t.strip() for t in terms if isinstance(t, str) and t.strip()},
+        key=len,
+        reverse=True,
+    )
+    if not ordered:
+        return text, 0
+    patterns = [_compile_custom_term_pattern(t) for t in ordered]
+    total_hits = 0
+
+    # Split into protected placeholder segments and unprotected prose segments.
+    chunks: list[tuple[bool, str]] = []
+    pos = 0
+    for m in _PROTECTED_MARKER_RE.finditer(text):
+        if m.start() > pos:
+            chunks.append((False, text[pos : m.start()]))
+        chunks.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        chunks.append((False, text[pos:]))
+
+    out_parts: list[str] = []
+    for is_protected, seg in chunks:
+        if is_protected:
+            out_parts.append(seg)
+            continue
+        updated = seg
+        for pat in patterns:
+            updated, n = pat.subn("[CUSTOM_REDACTED]", updated)
+            total_hits += n
+        out_parts.append(updated)
+    return "".join(out_parts), total_hits
+
+
+def _has_surviving_custom_term(text: str, terms: Sequence[str]) -> bool:
+    if not text or not terms:
+        return False
+    # Inspect only non-protected segments.
+    scrubbed = _PROTECTED_MARKER_RE.sub(" ", text)
+    for term in terms:
+        cleaned = term.strip()
+        if not cleaned:
+            continue
+        if _compile_custom_term_pattern(cleaned).search(scrubbed):
+            return True
+    return False
+
+
+def hard_redact_mirror_text(
+    text: str,
+    *,
+    preserve_code_syntax: bool = False,
+) -> tuple[str, dict[str, int]]:
+    """Enforce Hard Safety Floor irreversible stripping for secrets, IBANs, BSN/SSN, cards, and local paths.
+
+    Preserves assignment syntax (`key = "[SECRET_REDACTED]"`) when quoting is present
+    so Python/JS/JSON/TOML code files remain syntactically valid and runnable.
+    """
+    if not text:
+        return text, {}
+
+    counts: dict[str, int] = {}
+
+    def _bump(cat: str, n: int = 1) -> None:
+        if n > 0:
+            counts[cat] = counts.get(cat, 0) + n
+
+    out = text
+
+    # 1. PEM private keys (complete blocks then truncated tails).
+    out, n = _PEM_COMPLETE_RE.subn("[SECRET_REDACTED]", out)
+    _bump("SECRET", n)
+    out, n = _PEM_TRUNCATED_RE.subn("[SECRET_REDACTED]", out)
+    _bump("SECRET", n)
+
+    # 2. Sensitive URL userinfo/query/fragment/path secrets.
+    out = _sanitize_url_secrets(out, counts)
+
+    # 3. Standalone percent-encoded secrets outside URLs.
+    def _repl_pct(m: re.Match[str]) -> str:
+        raw_full = m.group(0)
+        raw_tok = raw_full.rstrip(".,;:!?")
+        trailing = raw_full[len(raw_tok) :]
+        if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
+            return raw_full
+        if _matches_secret_when_unquoted(raw_tok):
+            _bump("SECRET")
+            return f"[SECRET_REDACTED]{trailing}"
+        return raw_full
+
+    out = _PCT_TOKEN_RE.sub(_repl_pct, out)
+
+    # 4. Provider secret tokens (API keys, PATs, Slack/GitHub/AWS/JWT).
+    out, n = _PROVIDER_SECRET_RE.subn("[SECRET_REDACTED]", out)
+    _bump("SECRET", n)
+
+    # 5. Bearer / Basic auth headers.
+    def _repl_auth(m: re.Match[str]) -> str:
+        scheme, tok = m.group(1), m.group(2).rstrip(".")
+        if len(tok) < 12 or _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+            return m.group(0)
+        if not (
+            any(c.isdigit() for c in tok)
+            or any(c in "._~+/=-" for c in tok)
+            or (any(c.isupper() for c in tok) and any(c.islower() for c in tok))
+        ):
+            return m.group(0)
+        _bump("SECRET")
+        return f"{scheme} [AUTH_REDACTED]"
+
+    out = _AUTH_HEADER_RE.sub(_repl_auth, out)
+
+    # 6. Labeled secrets (`api_key = "..."`, `password: ...`).
+    def _repl_labeled(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        quote = m.group(2) or ""
+        val = m.group(3) if quote else m.group(5)
+        trailing = ""
+        if not quote:
+            stripped = val.rstrip(".,;:")
+            trailing = val[len(stripped) :]
+            val = stripped
+        if not val or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
+            return m.group(0)
+        if preserve_code_syntax and not quote:
+            low_val = val.lower()
+            if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or "(" in val or "[" in val:
+                return m.group(0)
+        if not quote and len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
+            return m.group(0)
+        _bump("SECRET")
+        if quote:
+            return f"{prefix}{quote}[SECRET_REDACTED]{quote}"
+        return f"{prefix}[SECRET_REDACTED]{trailing}"
+
+    out = _LABELED_SECRET_RE.sub(_repl_labeled, out)
+
+    # 7. ISO 13616 MOD-97 validated IBANs.
+    iban_parts: list[str] = []
+    pos = 0
+    length = len(out)
+    for m in _IBAN_START_RE.finditer(out):
+        start = m.start()
+        if start < pos:
+            continue
+        cc = m.group(1)[:2].upper()
+        target_len = _IBAN_LENGTHS.get(cc)
+        if not target_len:
+            continue
+        i = m.end()
+        alnum = 4
+        ok = True
+        while i < length and alnum < target_len:
+            ch = out[i]
+            if ch.isalnum() and ch.isascii():
+                alnum += 1
+                i += 1
+            elif ch in " \t\u00a0-" and i + 1 < length and out[i + 1].isalnum() and out[i + 1].isascii():
+                i += 1
+            else:
+                ok = False
+                break
+        if not ok or alnum != target_len or (i < length and out[i].isalnum()):
+            continue
+        cand = out[start:i]
+        if _is_valid_iban(cand):
+            iban_parts.append(out[pos:start])
+            iban_parts.append("[IBAN_REDACTED]")
+            _bump("IBAN")
+            pos = i
+    if iban_parts:
+        iban_parts.append(out[pos:])
+        out = "".join(iban_parts)
+
+    # 8. Luhn-validated payment cards.
+    def _repl_card(m: re.Match[str]) -> str:
+        cand = m.group(1)
+        if not _CARD_GROUPING_RE.fullmatch(cand):
+            return m.group(0)
+        if _NON_PII_ID_PREFIX_RE.search(out[max(0, m.start(1) - 28) : m.start(1)]):
+            return m.group(0)
+        if _is_valid_luhn(cand):
+            _bump("CARD")
+            return "[CARD_REDACTED]"
+        return m.group(0)
+
+    out = _CARD_CANDIDATE_RE.sub(_repl_card, out)
+
+    # 9. Dutch BSN (11-proef) and US SSN.
+    def _repl_bsn_labeled(m: re.Match[str]) -> str:
+        if _is_valid_bsn(m.group(2)):
+            _bump("NATIONAL_ID")
+            return f"{m.group(1)}[NATIONAL_ID_REDACTED]"
+        return m.group(0)
+
+    out = _BSN_LABELED_RE.sub(_repl_bsn_labeled, out)
+
+    def _repl_bsn_standalone(m: re.Match[str]) -> str:
+        s, e = m.start(1), m.end(1)
+        before = out[max(0, s - 28) : s]
+        after = out[e : min(len(out), e + 16)]
+        if _NON_PII_ID_PREFIX_RE.search(before):
+            return m.group(0)
+        if _CLINICAL_ADJACENT_BEFORE_RE.search(before) or _CLINICAL_ADJACENT_AFTER_RE.match(after):
+            return m.group(0)
+        if _is_valid_bsn(m.group(1)):
+            _bump("NATIONAL_ID")
+            return "[NATIONAL_ID_REDACTED]"
+        return m.group(0)
+
+    out = _BSN_STANDALONE_RE.sub(_repl_bsn_standalone, out)
+
+    def _repl_ssn(m: re.Match[str]) -> str:
+        s, e = m.start(1), m.end(1)
+        before = out[max(0, s - 28) : s]
+        after = out[e : min(len(out), e + 16)]
+        if _NON_PII_ID_PREFIX_RE.search(before):
+            return m.group(0)
+        if _CLINICAL_ADJACENT_BEFORE_RE.search(before) or _CLINICAL_ADJACENT_AFTER_RE.match(after):
+            return m.group(0)
+        _bump("NATIONAL_ID")
+        return "[NATIONAL_ID_REDACTED]"
+
+    out = _SSN_RE.sub(_repl_ssn, out)
+
+    # 10. Local POSIX, tilde, file://, and Windows paths.
+    def _repl_quoted_path(m: re.Match[str]) -> str:
+        _bump("LOCAL_PATH")
+        q = m.group("q")
+        return f"{q}[LOCAL_PATH_REDACTED]{q}"
+
+    out = _FILE_URI_QUOTED_RE.sub(_repl_quoted_path, out)
+    out = _POSIX_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+    out = _TILDE_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+    out = _WINDOWS_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+
+    out = _redact_unquoted_local_paths(out, _FILE_URI_RE, counts)
+    out = _redact_unquoted_local_paths(out, _POSIX_PATH_RE, counts)
+    out = _redact_unquoted_local_paths(out, _TILDE_PATH_RE, counts)
+    out = _redact_unquoted_local_paths(out, _WINDOWS_PATH_RE, counts)
+
+    return out, counts
+
+
+# ---------------------------------------------------------------------------
+# Vault Note Sensitivity Classification (Reusing `core.vault_index`)
+# ---------------------------------------------------------------------------
+
+
+def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
+    """Classify a vault note's sensitivity combining frontmatter, folder/tags, and text content."""
+    fm, body = parse_frontmatter(text)
+    best = SensitivityLevel.LOW
+
+    fm_sens = str(fm.get("sensitivity") or "").strip()
+    if fm_sens:
+        try:
+            best = normalize_sensitivity(fm_sens)
+        except ContractValidationError:
+            pass
+
+    path_obj = Path(rel_path) if rel_path else Path("")
+    dir_tokens: set[str] = set()
+    for part in path_obj.parts[:-1]:
+        low = part.lower()
+        dir_tokens.add(low)
+        for tok in _PATH_TOKEN_SPLIT_RE.split(low):
+            if tok:
+                dir_tokens.add(tok)
+
+    stem_tokens: set[str] = set()
+    if path_obj.stem:
+        low_stem = path_obj.stem.lower()
+        stem_tokens.add(low_stem)
+        for tok in _PATH_TOKEN_SPLIT_RE.split(low_stem):
+            if tok:
+                stem_tokens.add(tok)
+
+    tag_tokens: set[str] = set()
+    for tag in fm.get("tags") or ():
+        low = str(tag).strip().lower().lstrip("#")
+        if low:
+            tag_tokens.add(low)
+            for tok in _PATH_TOKEN_SPLIT_RE.split(low):
+                if tok:
+                    tag_tokens.add(tok)
+
+    is_strict_folder = bool(dir_tokens & _STRICT_FOLDER_TOKENS)
+    if is_strict_folder or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_TOKENS):
+        return SensitivityLevel.STRICT
+
+    text_sens = classify_text_sensitivity(
+        body or text,
+        rel_path=rel_path,
+        is_strict_folder=is_strict_folder,
+    )
+    return text_sens if text_sens.rank > best.rank else best
+
+
+# ---------------------------------------------------------------------------
+# Persistent Rotatable Per-Project Pseudonym Store
+# ---------------------------------------------------------------------------
+
+
+class ProjectPseudonymStore:
+    """Persistent, rotatable bijective pseudonym and path-mapping store per project.
+
+    Persists to `state_dir / "pseudonym_map.json"` with strict `0700` directory
+    permissions and `0600` atomic `O_NOFOLLOW` writes (zero symlinks anywhere).
+    """
+
+    FILENAME = "pseudonym_map.json"
+
+    def __init__(
+        self,
+        state_dir: Path | str,
+        project_id: str,
+        *,
+        airlock_mode: AirlockMode = "typed_token",
+    ) -> None:
+        if not isinstance(project_id, str) or not _SAFE_PROJECT_ID_RE.fullmatch(project_id.strip()):
+            raise ContractValidationError(
+                "project_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
+            )
+        if airlock_mode not in ("typed_token", "plausible_surrogate"):
+            raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
+
+        self.state_dir = Path(state_dir)
+        self.project_id = project_id.strip()
+        self.airlock_mode: AirlockMode = airlock_mode
+        reject_symlinks(self.state_dir, error_cls=MirrorSecurityError, label="state_dir")
+
+        now = utc_now_iso()
+        self.generation: int = 1
+        self.session_nonce: str = secrets.token_hex(6)
+        self.created_at: str = now
+        self.updated_at: str = now
+        self.needs_full_rebuild: bool = False
+        self.base_commit_sha: str | None = None
+        self.policy_fingerprint: str | None = None
+
+        self._vault: SessionVault = self._new_empty_vault()
+        self.real_relpath_to_mirror_relpath: dict[str, str] = {}
+        self.mirror_relpath_to_real_relpath: dict[str, str] = {}
+        self.real_stem_to_mirror_stem: dict[str, str] = {}
+        self.mirror_stem_to_real_stem: dict[str, str] = {}
+        self.file_manifest: dict[str, dict[str, Any]] = {}
+
+    @property
+    def store_path(self) -> Path:
+        return self.state_dir / self.FILENAME
+
+    @property
+    def session_id(self) -> str:
+        return f"mirror:{self.project_id}:g{self.generation}"
+
+    @property
+    def real_to_mask(self) -> dict[str, str]:
+        return dict(self._vault.real_to_mask)
+
+    @property
+    def mask_to_real(self) -> dict[str, str]:
+        return dict(self._vault.mask_to_real)
+
+    def _new_empty_vault(self) -> SessionVault:
+        return SessionVault(
+            self.session_id,
+            mode=self.airlock_mode,
+            preserve_weekday=True,
+            session_nonce=self.session_nonce,
+        )
+
+    def sync_from_vault(self, vault: SessionVault) -> None:
+        """Update internal vault state from an active `AirlockSession.vault`."""
+        if vault.session_id != self.session_id:
+            raise MirrorSecurityError(
+                f"Vault session_id mismatch: expected {self.session_id!r}, got {vault.session_id!r}."
+            )
+        self._vault = SessionVault.from_payload_dict(vault.to_payload_dict())
+        self.updated_at = utc_now_iso()
+
+    def build_airlock_session(
+        self,
+        config: ProjectMirrorConfig | None = None,
+    ) -> AirlockSession:
+        """Return an `AirlockSession` pre-seeded with this project's persistent `SessionVault`."""
+        eff_mode: AirlockMode = config.airlock_mode if config is not None else self.airlock_mode
+        if eff_mode != self.airlock_mode:
+            raise MirrorConflictError(
+                f"ProjectPseudonymStore airlock_mode ({self.airlock_mode!r}) does not match "
+                f"config.airlock_mode ({eff_mode!r}); rotate the store to change modes."
+            )
+
+        disabled: set[str] = set(config.disabled_mask_labels) if config is not None else set()
+        perm: set[str] = set(config.permanent_strip_labels) if config is not None else set()
+        perm |= _AIRLOCK_HARD_FLOOR_LABELS
+
+        is_code = config is not None and config.profile == "code"
+        if is_code:
+            disabled |= _CODE_DISABLED_LABELS
+
+        # Never allow disabled to override locked Hard Safety Floor labels.
+        disabled -= _HARD_FLOOR_SET
+        # AirlockConfig only accepts Airlock ENTITY_TYPES (LOCAL_PATH is stripped before Airlock).
+        valid_airlock_labels = set(ENTITY_TYPES)
+        airlock_disabled = tuple(sorted(disabled & valid_airlock_labels))
+        airlock_perm = tuple(sorted(perm & valid_airlock_labels))
+
+        airlock_cfg = AirlockConfig(
+            mode=eff_mode,
+            enable_numeric_perturbation=not is_code,
+            enable_date_perturbation=not is_code,
+            preserve_weekday=True,
+            strict_outbound_leak_check=True,
+            hard_redact_secrets=True,
+            disabled_mask_labels=airlock_disabled,
+            permanent_strip_labels=airlock_perm,
+        )
+        # Seed a live SessionVault copy bound to this store's persisted bijective tables.
+        seeded_vault = SessionVault.from_payload_dict(self._vault.to_payload_dict())
+        return AirlockSession(
+            self.session_id,
+            mode=eff_mode,
+            config=airlock_cfg,
+            vault=seeded_vault,
+        )
+
+    def rotate(
+        self,
+        *,
+        airlock_mode: AirlockMode | None = None,
+        save: bool = True,
+    ) -> int:
+        """Increment generation, mint a fresh session_nonce, clear mappings, and require full rebuild."""
+        if airlock_mode is not None:
+            if airlock_mode not in ("typed_token", "plausible_surrogate"):
+                raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
+            self.airlock_mode = airlock_mode
+
+        old_nonce = self.session_nonce
+        new_nonce = secrets.token_hex(6)
+        while new_nonce == old_nonce:
+            new_nonce = secrets.token_hex(6)
+
+        self.generation += 1
+        self.session_nonce = new_nonce
+        self.updated_at = utc_now_iso()
+        self.needs_full_rebuild = True
+        self.policy_fingerprint = None
+        self._vault = self._new_empty_vault()
+        self.real_relpath_to_mirror_relpath.clear()
+        self.mirror_relpath_to_real_relpath.clear()
+        self.real_stem_to_mirror_stem.clear()
+        self.mirror_stem_to_real_stem.clear()
+        self.file_manifest.clear()
+
+        if save:
+            self.save()
+        return self.generation
+
+    def to_payload_dict(self) -> dict[str, Any]:
+        vault_payload = self._vault.to_payload_dict()
+        return {
+            "schema_version": MIRROR_STORE_SCHEMA_VERSION,
+            "project_id": self.project_id,
+            "airlock_mode": self.airlock_mode,
+            "session_nonce": self.session_nonce,
+            "generation": self.generation,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "needs_full_rebuild": self.needs_full_rebuild,
+            "base_commit_sha": self.base_commit_sha,
+            "policy_fingerprint": self.policy_fingerprint,
+            "real_to_mask": dict(vault_payload["real_to_mask"]),
+            "mask_to_real": dict(vault_payload["mask_to_real"]),
+            "real_relpath_to_mirror_relpath": dict(self.real_relpath_to_mirror_relpath),
+            "mirror_relpath_to_real_relpath": dict(self.mirror_relpath_to_real_relpath),
+            "real_stem_to_mirror_stem": dict(self.real_stem_to_mirror_stem),
+            "mirror_stem_to_real_stem": dict(self.mirror_stem_to_real_stem),
+            "file_manifest": {k: dict(v) for k, v in self.file_manifest.items()},
+            "vault": vault_payload,
+        }
+
+    def save(self) -> Path:
+        """Persist pseudonym store atomically (`0700` dir, `0600` `O_NOFOLLOW` file)."""
+        self.updated_at = utc_now_iso()
+        payload_bytes = (
+            json.dumps(self.to_payload_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        _atomic_write_nofollow(
+            self.store_path,
+            payload_bytes,
+            file_mode=0o600,
+            dir_mode=0o700,
+            label="pseudonym_map.json",
+        )
+        return self.store_path
+
+    @classmethod
+    def load(cls, state_dir: Path | str, project_id: str | None = None) -> ProjectPseudonymStore:
+        """Load an existing pseudonym store from `state_dir / 'pseudonym_map.json'`."""
+        sdir = Path(state_dir)
+        target = sdir / cls.FILENAME
+        raw = _read_regular_file_nofollow(target, label="pseudonym_map.json")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MirrorConflictError(f"Corrupted pseudonym_map.json: {exc}") from exc
+        if not isinstance(data, dict):
+            raise MirrorConflictError("pseudonym_map.json must contain a JSON object.")
+        if data.get("schema_version") != MIRROR_STORE_SCHEMA_VERSION:
+            raise MirrorConflictError(
+                f"Unsupported pseudonym store schema_version: {data.get('schema_version')!r}"
+            )
+        file_pid = str(data.get("project_id") or "").strip()
+        if project_id is not None and file_pid != project_id.strip():
+            raise MirrorConflictError(
+                f"Pseudonym store project_id mismatch: expected {project_id!r}, found {file_pid!r}."
+            )
+        mode_raw = data.get("airlock_mode")
+        if mode_raw not in ("typed_token", "plausible_surrogate"):
+            raise MirrorConflictError(f"Invalid airlock_mode in pseudonym store: {mode_raw!r}")
+
+        store = cls(sdir, file_pid, airlock_mode=mode_raw)
+        store.generation = int(data.get("generation", 1))
+        if store.generation < 1:
+            raise MirrorConflictError("Invalid generation in pseudonym store.")
+        nonce = str(data.get("session_nonce") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{6,16}", nonce):
+            raise MirrorConflictError("Invalid session_nonce in pseudonym store.")
+        store.session_nonce = nonce
+        store.created_at = str(data.get("created_at") or utc_now_iso())
+        store.updated_at = str(data.get("updated_at") or store.created_at)
+        store.needs_full_rebuild = bool(data.get("needs_full_rebuild", False))
+        base_sha = data.get("base_commit_sha")
+        store.base_commit_sha = str(base_sha).strip() if isinstance(base_sha, str) and base_sha.strip() else None
+        pol_fp = data.get("policy_fingerprint")
+        store.policy_fingerprint = str(pol_fp).strip() if isinstance(pol_fp, str) and pol_fp.strip() else None
+
+        vault_dict = data.get("vault")
+        if not isinstance(vault_dict, Mapping):
+            raise MirrorConflictError("Missing vault section in pseudonym_map.json.")
+        try:
+            store._vault = SessionVault.from_payload_dict(vault_dict)
+        except AirlockSecurityError as exc:
+            raise MirrorConflictError(f"Corrupted pseudonym vault: {exc}") from exc
+
+        r2m_path = dict(data.get("real_relpath_to_mirror_relpath") or {})
+        m2r_path = dict(data.get("mirror_relpath_to_real_relpath") or {})
+        if len(r2m_path) != len(m2r_path):
+            raise MirrorConflictError("Corrupted path bijection in pseudonym_map.json.")
+        for real_p, mir_p in r2m_path.items():
+            if m2r_path.get(mir_p) != real_p:
+                raise MirrorConflictError("Bijective path invariant violated in pseudonym_map.json.")
+        store.real_relpath_to_mirror_relpath = {str(k): str(v) for k, v in r2m_path.items()}
+        store.mirror_relpath_to_real_relpath = {str(k): str(v) for k, v in m2r_path.items()}
+
+        store.real_stem_to_mirror_stem = {
+            str(k): str(v) for k, v in dict(data.get("real_stem_to_mirror_stem") or {}).items()
+        }
+        store.mirror_stem_to_real_stem = {
+            str(k): str(v) for k, v in dict(data.get("mirror_stem_to_real_stem") or {}).items()
+        }
+        raw_manifest = data.get("file_manifest") or {}
+        if not isinstance(raw_manifest, Mapping):
+            raise MirrorConflictError("Invalid file_manifest in pseudonym_map.json.")
+        store.file_manifest = {
+            str(k): dict(v) for k, v in raw_manifest.items() if isinstance(v, Mapping)
+        }
+        return store
+
+    @classmethod
+    def load_or_create(
+        cls,
+        state_dir: Path | str,
+        project_id: str,
+        *,
+        airlock_mode: AirlockMode = "typed_token",
+    ) -> ProjectPseudonymStore:
+        """Load existing pseudonym store if present, otherwise initialize a new one."""
+        sdir = Path(state_dir)
+        reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
+        target = sdir / cls.FILENAME
+        try:
+            os.lstat(target)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        if exists:
+            return cls.load(sdir, project_id=project_id)
+        return cls(sdir, project_id, airlock_mode=airlock_mode)
+
+
+# ---------------------------------------------------------------------------
+# Local Mirror Git Repo Helpers (`shell=False`, Isolated Env)
+# ---------------------------------------------------------------------------
+
+
+def _git_env() -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
+        "LC_ALL": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    if "HOME" in os.environ:
+        env["HOME"] = os.environ["HOME"]
+    return env
+
+
+def _run_git(
+    mirror_root: Path,
+    args: Sequence[str],
+    *,
+    check: bool = True,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(mirror_root),
+        env=_git_env(),
+        shell=False,
+        capture_output=True,
+        text=text,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        err_msg = proc.stderr if isinstance(proc.stderr, str) else proc.stderr.decode("utf-8", errors="replace")
+        raise MirrorConflictError(f"git {' '.join(args)} failed (rc={proc.returncode}): {err_msg.strip()}")
+    return proc
+
+
+def _ensure_mirror_git_repo(mirror_root: Path) -> None:
+    """Initialize `mirror_root` as a local git repo on branch `mirror-base` if not already initialized."""
+    _ensure_dir_nofollow(mirror_root, mode=0o700, label="mirror_root")
+    git_dir = mirror_root / ".git"
+    try:
+        st = os.lstat(git_dir)
+        if stat.S_ISLNK(st.st_mode):
+            raise MirrorSecurityError(f"Refusing symlink .git inside mirror_root: {git_dir}")
+        is_repo = stat.S_ISDIR(st.st_mode)
+    except FileNotFoundError:
+        is_repo = False
+
+    if not is_repo:
+        init_res = _run_git(mirror_root, ["init", "-b", MIRROR_BRANCH_NAME], check=False)
+        if init_res.returncode != 0:
+            _run_git(mirror_root, ["init"])
+            _run_git(mirror_root, ["symbolic-ref", "HEAD", f"refs/heads/{MIRROR_BRANCH_NAME}"])
+        _run_git(mirror_root, ["config", "user.name", MIRROR_GIT_USER_NAME])
+        _run_git(mirror_root, ["config", "user.email", MIRROR_GIT_USER_EMAIL])
+        _run_git(mirror_root, ["config", "commit.gpgsign", "false"])
+        _run_git(mirror_root, ["config", "core.quotepath", "false"])
+    else:
+        # Ensure local identity and branch configuration are intact.
+        _run_git(mirror_root, ["config", "user.name", MIRROR_GIT_USER_NAME])
+        _run_git(mirror_root, ["config", "user.email", MIRROR_GIT_USER_EMAIL])
+        _run_git(mirror_root, ["config", "commit.gpgsign", "false"])
+        _run_git(mirror_root, ["config", "core.quotepath", "false"])
+
+
+def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
+    """Compute a deterministic SHA-256 fingerprint of all masking and exclusion policy settings."""
+    payload = {
+        "profile": config.profile,
+        "airlock_mode": config.airlock_mode,
+        "exclude_strict": bool(config.exclude_strict),
+        "strict_stub_text": config.strict_stub_text,
+        "custom_strip_terms": sorted(config.custom_strip_terms),
+        "disabled_mask_labels": sorted(config.disabled_mask_labels),
+        "permanent_strip_labels": sorted(config.permanent_strip_labels),
+        "extra_exclude_globs": sorted(config.extra_exclude_globs),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _reset_mirror_git_history(mirror_root: Path) -> None:
+    """Purge prior `.git` history cleanly so older commits cannot expose retired STRICT/unstripped data."""
+    git_dir = mirror_root / ".git"
+    try:
+        st = os.lstat(git_dir)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise MirrorSecurityError(f"Refusing symlink .git inside mirror_root: {git_dir}")
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(git_dir)
+        else:
+            os.unlink(git_dir)
+    _ensure_mirror_git_repo(mirror_root)
+
+
+def _git_show_file(mirror_root: Path, ref: str, relpath: str) -> str | None:
+    """Return UTF-8 text of `relpath` at git commit `ref`, or None if absent."""
+    res = _run_git(mirror_root, ["show", f"{ref}:{relpath}"], check=False, text=False)
+    if res.returncode != 0:
+        return None
+    raw = res.stdout if isinstance(res.stdout, bytes) else b""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _git_head_sha(mirror_root: Path) -> str | None:
+    res = _run_git(mirror_root, ["rev-parse", "--verify", "HEAD"], check=False)
+    if res.returncode != 0:
+        return None
+    sha = str(res.stdout).strip()
+    return sha or None
+
+
+def _git_ref_exists(mirror_root: Path, ref: str) -> bool:
+    res = _run_git(mirror_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], check=False)
+    return res.returncode == 0
+
+
+def _git_dirty_mirror_paths(mirror_root: Path, base_ref: str | None) -> set[str]:
+    """Return mirror relative paths that differ from `base_ref` or are untracked."""
+    dirty: set[str] = set()
+    if base_ref and _git_ref_exists(mirror_root, base_ref):
+        diff_res = _run_git(
+            mirror_root,
+            ["diff", "--name-only", "-z", "--no-renames", base_ref],
+            check=False,
+            text=False,
+        )
+        if diff_res.returncode == 0 and diff_res.stdout:
+            for item in diff_res.stdout.split(b"\x00"):
+                if item:
+                    dirty.add(item.decode("utf-8", errors="replace").replace("\\", "/"))
+    untracked_res = _run_git(
+        mirror_root,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        check=False,
+        text=False,
+    )
+    if untracked_res.returncode == 0 and untracked_res.stdout:
+        for item in untracked_res.stdout.split(b"\x00"):
+            if item:
+                dirty.add(item.decode("utf-8", errors="replace").replace("\\", "/"))
+    return dirty
+
+
+# ---------------------------------------------------------------------------
+# File Discovery, Filename Masking & Wikilink Rewriting
+# ---------------------------------------------------------------------------
+
+
+def _matches_exclude_glob(relpath: str, name: str, globs: Sequence[str]) -> bool:
+    for pattern in globs:
+        if fnmatch.fnmatch(relpath, pattern) or fnmatch.fnmatch(name, pattern):
+            return True
+        # Match directory prefix globs like "secret_dir/**" or "secret_dir/*"
+        if pattern.endswith("/**"):
+            prefix = pattern[:-3].rstrip("/")
+            if relpath == prefix or relpath.startswith(prefix + "/"):
+                return True
+    return False
+
+
+def _should_skip_file(
+    relpath: str,
+    name: str,
+    extra_globs: Sequence[str],
+) -> bool:
+    if name in _ALWAYS_SKIP_BASENAMES:
+        return True
+    ext = Path(name).suffix.lower()
+    if ext in _ALWAYS_SKIP_EXTENSIONS:
+        return True
+    if _matches_exclude_glob(relpath, name, _ALWAYS_SKIP_GLOBS):
+        return True
+    if extra_globs and _matches_exclude_glob(relpath, name, extra_globs):
+        return True
+    return False
+
+
+def _discover_source_files(
+    source_root: Path,
+    *,
+    extra_exclude_globs: Sequence[str] = (),
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> tuple[list[tuple[str, Path, os.stat_result]], int]:
+    """Safely discover eligible text files under `source_root` without following symlinks."""
+    discovered: list[tuple[str, Path, os.stat_result]] = []
+    skipped = 0
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        nonlocal skipped
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise MirrorSecurityError(f"Failed to scan directory {cur_dir}: {exc}") from exc
+
+        for entry in entries:
+            name = entry.name
+            if name in (".", ".."):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                skipped += 1
+                continue
+
+            if stat.S_ISLNK(st.st_mode):
+                # Never traverse or read symlinks inside source_root.
+                skipped += 1
+                continue
+
+            relpath = f"{rel_prefix}/{name}" if rel_prefix else name
+
+            if stat.S_ISDIR(st.st_mode):
+                if name in _ALWAYS_SKIP_DIRS:
+                    continue
+                if extra_exclude_globs and _matches_exclude_glob(relpath, name, extra_exclude_globs):
+                    continue
+                _walk(cur_dir / name, relpath)
+                continue
+
+            if not stat.S_ISREG(st.st_mode):
+                skipped += 1
+                continue
+
+            if _should_skip_file(relpath, name, extra_exclude_globs):
+                skipped += 1
+                continue
+
+            if st.st_size > max_file_bytes:
+                skipped += 1
+                continue
+
+            discovered.append((relpath, cur_dir / name, st))
+
+    _walk(source_root, "")
+    return discovered, skipped
+
+
+def _extract_folder_entity_hints(relpaths: Sequence[str]) -> list[tuple[str, str]]:
+    """Derive known PERSON / ORG entity hints from entity-named vault directories."""
+    hints: dict[tuple[str, str], None] = {}
+    for rel in relpaths:
+        parts = rel.split("/")
+        if len(parts) < 2:
+            continue
+        for idx, part in enumerate(parts[:-1]):
+            low = part.strip().lower()
+            next_seg = parts[idx + 1]
+            is_leaf = idx + 1 == len(parts) - 1
+            candidate = Path(next_seg).stem if is_leaf else next_seg
+            cleaned = candidate.strip()
+            if len(cleaned) < 2 or cleaned.lower() in _GENERIC_ENTITY_STEMS:
+                continue
+            if low in _PERSON_FOLDER_NAMES:
+                hints[(cleaned, "PERSON")] = None
+            elif low in _ORG_FOLDER_NAMES:
+                hints[(cleaned, "ORG")] = None
+    return list(hints.keys())
+
+
+def _mask_to_filename_safe(text: str) -> str:
+    """Convert masked tokens/text into a filesystem-safe, shell-safe path segment."""
+    # Convert `<<LABEL_nonce_idx>>` into `LABEL_nonce_idx` for clean filenames and wikilinks.
+    safe = re.sub(
+        r"<<((?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4})>>",
+        r"\1",
+        text,
+    )
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", safe)
+    safe = re.sub(r"\s{2,}", " ", safe).strip(" .")
+    return safe or "masked_item"
+
+
+def _mask_vault_relpath(
+    real_relpath: str,
+    session: AirlockSession,
+    *,
+    known_entities: Sequence[tuple[str, str]],
+    custom_strip_terms: Sequence[str],
+    used_mirror_relpaths: set[str],
+) -> str:
+    """Compute a consistent, collision-free, filesystem-safe masked mirror relpath for `vault` profile."""
+    parts = real_relpath.split("/")
+    masked_parts: list[str] = []
+
+    for idx, part in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        if is_leaf:
+            p = Path(part)
+            stem = p.stem
+            suffix = p.suffix
+        else:
+            stem = part
+            suffix = ""
+
+        # Apply Hard Safety Floor + custom strip terms + Airlock entity masking on segment stem.
+        seg_text, _ = hard_redact_mirror_text(stem, preserve_code_syntax=False)
+        seg_text, _ = _apply_custom_strip_terms(seg_text, custom_strip_terms)
+
+        # Mask entities in segment without perturbing date prefixes or amounts in filenames.
+        seg_cfg = AirlockConfig(
+            mode=session.mode,
+            enable_numeric_perturbation=False,
+            enable_date_perturbation=False,
+            preserve_weekday=session.config.preserve_weekday,
+            strict_outbound_leak_check=False,
+            hard_redact_secrets=True,
+            disabled_mask_labels=session.config.disabled_mask_labels,
+            permanent_strip_labels=session.config.permanent_strip_labels,
+        )
+        seg_session = AirlockSession(
+            session.session_id,
+            mode=session.mode,
+            config=seg_cfg,
+            vault=session.vault,
+        )
+        res = seg_session.mask(seg_text, known_entities=known_entities, record_qi_turn=False)
+        masked_stem = res.masked_text
+
+        # If masking changed the stem, make it filename-safe. Otherwise keep exact original segment.
+        if masked_stem != stem:
+            safe_stem = _mask_to_filename_safe(masked_stem)
+            masked_parts.append(f"{safe_stem}{suffix}")
+        else:
+            masked_parts.append(part)
+
+    candidate = "/".join(masked_parts)
+    if candidate not in used_mirror_relpaths:
+        used_mirror_relpaths.add(candidate)
+        return candidate
+
+    # Deterministic collision disambiguation if two distinct real paths mapped to the same mirror path.
+    cand_path = Path(candidate)
+    parent_str = cand_path.parent.as_posix()
+    counter = 2
+    while True:
+        alt_name = f"{cand_path.stem}_{counter}{cand_path.suffix}"
+        alt = f"{parent_str}/{alt_name}" if parent_str not in ("", ".") else alt_name
+        if alt not in used_mirror_relpaths:
+            used_mirror_relpaths.add(alt)
+            return alt
+        counter += 1
+
+
+def _rewrite_wikilinks_for_mirror(
+    text: str,
+    *,
+    session: AirlockSession,
+    real_relpath_to_mirror_relpath: Mapping[str, str],
+    real_stem_to_mirror_stem: Mapping[str, str],
+    known_entities: Sequence[tuple[str, str]],
+    custom_strip_terms: Sequence[str],
+) -> tuple[str, list[tuple[str, str]]]:
+    """Extract `[[wikilinks]]` outside code fences into inert sentinels and compute masked replacements."""
+    # Case-insensitive lookup tables for Obsidian link resolution.
+    rel_ci: dict[str, str] = {k.lower(): v for k, v in real_relpath_to_mirror_relpath.items()}
+    rel_noext_ci: dict[str, str] = {}
+    for rk, mv in real_relpath_to_mirror_relpath.items():
+        r_noext = rk[:-3] if rk.lower().endswith(".md") else rk
+        m_noext = mv[:-3] if mv.lower().endswith(".md") else mv
+        rel_noext_ci[r_noext.lower()] = m_noext
+    stem_ci: dict[str, str] = {k.lower(): v for k, v in real_stem_to_mirror_stem.items()}
+
+    replacements: list[tuple[str, str]] = []
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _mask_inline_fragment(frag: str) -> str:
+        if not frag:
+            return frag
+        cleaned, _ = hard_redact_mirror_text(frag, preserve_code_syntax=False)
+        cleaned, _ = _apply_custom_strip_terms(cleaned, custom_strip_terms)
+        res = session.mask(cleaned, known_entities=known_entities, record_qi_turn=False)
+        return res.masked_text
+
+    def _mask_link_target(target_part: str) -> str:
+        t = target_part.strip()
+        if not t:
+            return target_part
+        # Separate optional `#heading`
+        if "#" in t:
+            path_part, heading_part = t.split("#", 1)
+            heading_masked = _mask_inline_fragment(heading_part)
+            heading_suffix = f"#{heading_masked}"
+        else:
+            path_part = t
+            heading_suffix = ""
+
+        p_norm = path_part.replace("\\", "/").strip()
+        p_low = p_norm.lower()
+        mapped_path: str | None = None
+
+        if p_norm in real_relpath_to_mirror_relpath:
+            mapped_path = real_relpath_to_mirror_relpath[p_norm]
+        elif p_low in rel_ci:
+            mapped_path = rel_ci[p_low]
+        elif p_low in rel_noext_ci:
+            mapped_path = rel_noext_ci[p_low]
+        elif p_norm in real_stem_to_mirror_stem:
+            mapped_path = real_stem_to_mirror_stem[p_norm]
+        elif p_low in stem_ci:
+            mapped_path = stem_ci[p_low]
+        else:
+            # Unmapped target: mask any embedded sensitive entities safely so broken links never leak PII.
+            masked_raw = _mask_inline_fragment(p_norm)
+            mapped_path = _mask_to_filename_safe(masked_raw) if masked_raw != p_norm else p_norm
+
+        return f"{mapped_path}{heading_suffix}"
+
+    for line in text.splitlines(keepends=True):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+            out_lines.append(line)
+            continue
+
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        def _repl(m: re.Match[str]) -> str:
+            bang = m.group(1)
+            inner = m.group(2)
+            if "|" in inner:
+                target_raw, alias_raw = inner.split("|", 1)
+                masked_target = _mask_link_target(target_raw)
+                masked_alias = _mask_inline_fragment(alias_raw)
+                rebuilt = f"{bang}[[{masked_target}|{masked_alias}]]"
+            else:
+                masked_target = _mask_link_target(inner)
+                rebuilt = f"{bang}[[{masked_target}]]"
+            sentinel = f"\x00WL_{len(replacements)}\x00"
+            replacements.append((sentinel, rebuilt))
+            return sentinel
+
+        out_lines.append(_WIKILINK_RE.sub(_repl, line))
+
+    return "".join(out_lines), replacements
+
+
+def _restore_wikilinks_from_mirror(
+    text: str,
+    *,
+    session: AirlockSession,
+    store: ProjectPseudonymStore,
+) -> str:
+    """Restore masked `[[wikilinks]]` back to real stems/relpaths and rehydrate aliases."""
+    m2r_rel = store.mirror_relpath_to_real_relpath
+    m2r_rel_ci = {k.lower(): v for k, v in m2r_rel.items()}
+    m2r_noext_ci: dict[str, str] = {}
+    for mk, rv in m2r_rel.items():
+        m_noext = mk[:-3] if mk.lower().endswith(".md") else mk
+        r_noext = rv[:-3] if rv.lower().endswith(".md") else rv
+        m2r_noext_ci[m_noext.lower()] = r_noext
+    m2r_stem = store.mirror_stem_to_real_stem
+    m2r_stem_ci = {k.lower(): v for k, v in m2r_stem.items()}
+
+    def _restore_target(target_part: str) -> str:
+        t = target_part.strip()
+        if not t:
+            return target_part
+        if "#" in t:
+            path_part, heading_part = t.split("#", 1)
+            heading_restored = session.rehydrate(heading_part)
+            heading_suffix = f"#{heading_restored}"
+        else:
+            path_part = t
+            heading_suffix = ""
+
+        p_norm = path_part.replace("\\", "/").strip()
+        p_low = p_norm.lower()
+        restored: str | None = None
+        if p_norm in m2r_rel:
+            restored = m2r_rel[p_norm]
+        elif p_low in m2r_rel_ci:
+            restored = m2r_rel_ci[p_low]
+        elif p_low in m2r_noext_ci:
+            restored = m2r_noext_ci[p_low]
+        elif p_norm in m2r_stem:
+            restored = m2r_stem[p_norm]
+        elif p_low in m2r_stem_ci:
+            restored = m2r_stem_ci[p_low]
+        else:
+            # Also handle newly authored wikilinks using raw typed tokens or filename-safe tokens.
+            restored = _unmask_filename_segment(p_norm, session, store)
+        return f"{restored}{heading_suffix}"
+
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+            out_lines.append(line)
+            continue
+        if in_fence:
+            out_lines.append(line)
+            continue
+
+        def _repl(m: re.Match[str]) -> str:
+            bang = m.group(1)
+            inner = m.group(2)
+            if "|" in inner:
+                target_raw, alias_raw = inner.split("|", 1)
+                return f"{bang}[[{_restore_target(target_raw)}|{session.rehydrate(alias_raw)}]]"
+            return f"{bang}[[{_restore_target(inner)}]]"
+
+        out_lines.append(_WIKILINK_RE.sub(_repl, line))
+
+    return "".join(out_lines)
+
+
+def _unmask_filename_segment(
+    segment: str,
+    session: AirlockSession,
+    store: ProjectPseudonymStore,
+) -> str:
+    """Deterministically un-mask a newly created filename or path segment."""
+    if not segment:
+        return segment
+    out = segment
+    # 1. Replace filesystem-safe `LABEL_<nonce>_<idx>` tokens belonging to this project's vault.
+    safe_token_re = re.compile(
+        rf"(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_{re.escape(store.session_nonce)}_[1-9]\d{{0,4}}"
+    )
+
+    def _repl_safe_tok(m: re.Match[str]) -> str:
+        canonical = f"<<{m.group(0)}>>"
+        real = session.vault.lookup_real(canonical)
+        return real if real is not None else m.group(0)
+
+    out = safe_token_re.sub(_repl_safe_tok, out)
+    # 2. Replace exact masked stems (longest first).
+    if store.mirror_stem_to_real_stem:
+        for m_stem in sorted(store.mirror_stem_to_real_stem.keys(), key=len, reverse=True):
+            if m_stem in out:
+                out = out.replace(m_stem, store.mirror_stem_to_real_stem[m_stem])
+    # 3. Run full Airlock rehydration (handles `<<...>>` and plausible surrogates).
+    out = session.rehydrate(out)
+    return out
+
+
+def _unmask_mirror_relpath(
+    mirror_relpath: str,
+    session: AirlockSession,
+    store: ProjectPseudonymStore,
+) -> str:
+    """Map `mirror_relpath -> real_relpath` safely, rejecting traversal, absolute paths, and control chars."""
+    clean_mir = _validate_safe_relpath(mirror_relpath, label="mirror_relpath")
+    mapped = store.mirror_relpath_to_real_relpath.get(clean_mir)
+    if mapped is not None:
+        return _validate_safe_relpath(mapped, label="real_relpath")
+
+    parts = clean_mir.split("/")
+    restored_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        is_leaf = idx == len(parts) - 1
+        if is_leaf:
+            p = Path(part)
+            restored_stem = _unmask_filename_segment(p.stem, session, store)
+            restored_seg = f"{restored_stem}{p.suffix}"
+        else:
+            restored_seg = _unmask_filename_segment(part, session, store)
+        if "/" in restored_seg or "\\" in restored_seg or restored_seg in ("", ".", ".."):
+            raise MirrorSecurityError(
+                f"Un-masked filename segment is unsafe or escapes directory: {restored_seg!r}"
+            )
+        restored_parts.append(restored_seg)
+    return _validate_safe_relpath("/".join(restored_parts), label="restored real_relpath")
+
+
+# ---------------------------------------------------------------------------
+# Content Masking Helper (Shared by Real Files & `_live/` Files)
+# ---------------------------------------------------------------------------
+
+
+_HARD_REDACT_MARKER_RE = re.compile(
+    r"\[(?:SECRET|IBAN|NATIONAL_ID|CARD|LOCAL_PATH|AUTH|CUSTOM)_REDACTED\]"
+)
+_B62_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _encode_b62_3(index: int) -> str:
+    """Encode an integer in [0, 238327] as a fixed 3-char base62 string."""
+    base = 62
+    c2 = _B62_ALPHABET[index % base]
+    index //= base
+    c1 = _B62_ALPHABET[index % base]
+    index //= base
+    c0 = _B62_ALPHABET[index % base]
+    return f"{c0}{c1}{c2}"
+
+
+def _isolate_redaction_markers(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Temporarily replace `[..._REDACTED]` markers with 5-char NUL-framed sentinels.
+
+    Prevents `AirlockSession.mask()`'s labeled-secret heuristic from re-detecting our
+    own `[SECRET_REDACTED]` placeholder inside quoted code assignments (`API_KEY = "..."`),
+    while leaving final `verify_no_outbound_leaks` auditing the full restored text.
+    """
+    repls: list[tuple[str, str]] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        sentinel = f"\x00{_encode_b62_3(len(repls))}\x00"
+        repls.append((sentinel, m.group(0)))
+        return sentinel
+
+    return _HARD_REDACT_MARKER_RE.sub(_repl, text), repls
+
+
+def _mask_content_for_mirror(
+    raw_text: str,
+    *,
+    config: ProjectMirrorConfig,
+    session: AirlockSession,
+    store: ProjectPseudonymStore,
+    known_entities: Sequence[tuple[str, str]],
+) -> tuple[str, dict[str, int], dict[str, int]]:
+    """Mask one file's text and enforce fail-closed outbound leak verification before write."""
+    is_code = config.profile == "code"
+
+    # 1. Hard Safety Floor irreversible redaction (secrets, IBAN, BSN/SSN, cards, local paths).
+    stage1, perm_counts = hard_redact_mirror_text(raw_text, preserve_code_syntax=is_code)
+
+    # 2. Custom user strip terms.
+    stage2, custom_hits = _apply_custom_strip_terms(stage1, config.custom_strip_terms)
+    if custom_hits:
+        perm_counts["CUSTOM_STRIP"] = perm_counts.get("CUSTOM_STRIP", 0) + custom_hits
+
+    # 3. Isolate wikilinks (`vault` profile only) before Airlock masking.
+    wikilink_repls: list[tuple[str, str]] = []
+    if not is_code:
+        stage3, wikilink_repls = _rewrite_wikilinks_for_mirror(
+            stage2,
+            session=session,
+            real_relpath_to_mirror_relpath=store.real_relpath_to_mirror_relpath,
+            real_stem_to_mirror_stem=store.real_stem_to_mirror_stem,
+            known_entities=known_entities,
+            custom_strip_terms=config.custom_strip_terms,
+        )
+    else:
+        stage3 = stage2
+
+    # 3b. Isolate already-minted `[..._REDACTED]` markers so Airlock never re-triggers on them.
+    stage3_safe, marker_repls = _isolate_redaction_markers(stage3)
+
+    # 4. Mask through persistent AirlockSession (raises AirlockSecurityError on leak).
+    mask_res = session.mask(
+        stage3_safe,
+        known_entities=known_entities if not is_code else None,
+        record_qi_turn=False,
+    )
+    masked_text = mask_res.masked_text
+
+    for lbl, cnt in mask_res.permanent_counts.items():
+        perm_counts[lbl] = perm_counts.get(lbl, 0) + cnt
+
+    # 5. Re-inject isolated redaction markers and masked wikilinks.
+    #    Pass wikilink aliases/headings through `session.mask_known_only` so any entity
+    #    newly discovered in the current file cannot leak back inside a wikilink alias.
+    if marker_repls:
+        for sentinel, marker in marker_repls:
+            masked_text = masked_text.replace(sentinel, marker, 1)
+    if wikilink_repls:
+        for sentinel, rebuilt in wikilink_repls:
+            safe_rebuilt = rebuilt
+            if rebuilt.endswith("]]"):
+                prefix = "![[" if rebuilt.startswith("![[") else "[["
+                inner = rebuilt[len(prefix) : -2]
+                if "|" in inner:
+                    tgt, alias = inner.split("|", 1)
+                    safe_alias = session.mask_existing(alias)
+                    if "#" in tgt:
+                        t_base, t_head = tgt.split("#", 1)
+                        tgt = f"{t_base}#{session.mask_existing(t_head)}"
+                    safe_rebuilt = f"{prefix}{tgt}|{safe_alias}]]"
+                elif "#" in inner:
+                    t_base, t_head = inner.split("#", 1)
+                    safe_rebuilt = f"{prefix}{t_base}#{session.mask_existing(t_head)}]]"
+            masked_text = masked_text.replace(sentinel, safe_rebuilt, 1)
+
+    # 6. Final fail-closed outbound leak verification on the EXACT bytes about to hit mirror_root.
+    session.verify_no_outbound_leaks(masked_text, mask_res.spans)
+
+    if _has_surviving_local_path(masked_text):
+        raise AirlockSecurityError("Outbound leak check failed: surviving local filesystem path detected.")
+    if _has_surviving_custom_term(masked_text, config.custom_strip_terms):
+        raise AirlockSecurityError("Outbound leak check failed: surviving custom strip term detected.")
+
+    return masked_text, dict(mask_res.entity_counts), perm_counts
+
+
+# ---------------------------------------------------------------------------
+# Incremental `Real -> Mirror` Sync
+# ---------------------------------------------------------------------------
+
+
+def _prune_stale_mirror_files(mirror_root: Path, keep_relpaths: set[str]) -> int:
+    """Remove any non-`.git` files in `mirror_root` not in `keep_relpaths`."""
+    removed = 0
+
+    def _walk(cur_dir: Path, prefix: str) -> None:
+        nonlocal removed
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name == ".git" and not prefix:
+                continue
+            rel = f"{prefix}/{name}" if prefix else name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise MirrorSecurityError(f"Refusing unexpected symlink inside mirror_root: {cur_dir / name}")
+            if stat.S_ISDIR(st.st_mode):
+                _walk(cur_dir / name, rel)
+                try:
+                    os.rmdir(cur_dir / name)
+                except OSError:
+                    pass
+            elif stat.S_ISREG(st.st_mode):
+                if rel not in keep_relpaths:
+                    if _unlink_regular_file_nofollow(cur_dir / name, stop_prune_at=mirror_root, label="mirror file"):
+                        removed += 1
+
+    _walk(mirror_root, "")
+    return removed
+
+
+def sync_project_mirror(
+    config: ProjectMirrorConfig,
+    *,
+    force_full: bool = False,
+    live_files: Mapping[str, str] | None = None,
+) -> MirrorSyncResult:
+    """Synchronize `source_root -> mirror_root` incrementally with persistent pseudonymization."""
+    started = time.monotonic()
+    _validate_config_roots(config, require_source_exists=True)
+    _ensure_dir_nofollow(config.state_dir, mode=0o700, label="state_dir")
+    _ensure_mirror_git_repo(config.mirror_root)
+
+    warnings: list[str] = []
+    store = ProjectPseudonymStore.load_or_create(
+        config.state_dir,
+        config.project_id,
+        airlock_mode=config.airlock_mode,
+    )
+
+    cur_policy_fp = _compute_policy_fingerprint(config)
+    has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
+    policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
+
+    effective_force = bool(force_full or store.needs_full_rebuild)
+    purge_git_history = bool(store.needs_full_rebuild)
+
+    if config.mode == "ephemeral":
+        if has_prior_state:
+            store.rotate(airlock_mode=config.airlock_mode, save=False)
+        effective_force = True
+        purge_git_history = True
+    elif store.airlock_mode != config.airlock_mode:
+        store.rotate(airlock_mode=config.airlock_mode, save=False)
+        effective_force = True
+        purge_git_history = True
+        warnings.append("Airlock mode changed; rotated pseudonym store and purged prior mirror git history.")
+    elif policy_changed:
+        effective_force = True
+        purge_git_history = True
+        warnings.append("Mirror masking/exclusion policy changed; rebuilding mirror and purging prior git history.")
+
+    if effective_force:
+        store.real_relpath_to_mirror_relpath.clear()
+        store.mirror_relpath_to_real_relpath.clear()
+        store.real_stem_to_mirror_stem.clear()
+        store.mirror_stem_to_real_stem.clear()
+        store.file_manifest.clear()
+
+    if purge_git_history:
+        _reset_mirror_git_history(config.mirror_root)
+        store.base_commit_sha = None
+
+    session = store.build_airlock_session(config)
+
+    dirty_mirror_paths = _git_dirty_mirror_paths(
+        config.mirror_root,
+        store.base_commit_sha or MIRROR_BRANCH_NAME,
+    )
+
+    # Ensure we are on `mirror-base` branch if the repo already has commits.
+    if _git_ref_exists(config.mirror_root, MIRROR_BRANCH_NAME):
+        cur_branch_res = _run_git(config.mirror_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+        if cur_branch_res.returncode == 0 and str(cur_branch_res.stdout).strip() != MIRROR_BRANCH_NAME:
+            _run_git(config.mirror_root, ["checkout", MIRROR_BRANCH_NAME])
+
+    # 1. Discover eligible source files (no symlinks, skipping binary/ignored/oversized).
+    discovered, skipped_files = _discover_source_files(
+        config.source_root,
+        extra_exclude_globs=config.extra_exclude_globs,
+        max_file_bytes=config.max_file_bytes,
+    )
+    scanned_files = len(discovered)
+    discovered_relpaths = [rel for rel, _, _ in discovered]
+    discovered_set = set(discovered_relpaths)
+
+    # 2. Pre-build folder entity hints and consistent mirror filename/stem maps (`vault` profile).
+    known_entities: list[tuple[str, str]] = (
+        _extract_folder_entity_hints(discovered_relpaths) if config.profile == "vault" else []
+    )
+    used_mirror_relpaths: set[str] = set()
+    if not effective_force:
+        for rel in discovered_relpaths:
+            existing_mir = store.real_relpath_to_mirror_relpath.get(rel)
+            if existing_mir is not None:
+                used_mirror_relpaths.add(existing_mir)
+
+    planned_mirror_relpath: dict[str, str] = {}
+    for rel in discovered_relpaths:
+        if config.profile == "code":
+            mir_rel = rel
+            used_mirror_relpaths.add(mir_rel)
+        else:
+            existing_mir = None if effective_force else store.real_relpath_to_mirror_relpath.get(rel)
+            if existing_mir is not None:
+                mir_rel = existing_mir
+            else:
+                mir_rel = _mask_vault_relpath(
+                    rel,
+                    session,
+                    known_entities=known_entities,
+                    custom_strip_terms=config.custom_strip_terms,
+                    used_mirror_relpaths=used_mirror_relpaths,
+                )
+        planned_mirror_relpath[rel] = mir_rel
+        store.real_relpath_to_mirror_relpath[rel] = mir_rel
+        store.mirror_relpath_to_real_relpath[mir_rel] = rel
+
+        real_stem = Path(rel).stem
+        mir_stem = Path(mir_rel).stem
+        if config.profile == "vault" and real_stem and mir_stem and real_stem != mir_stem:
+            store.real_stem_to_mirror_stem[real_stem] = mir_stem
+            store.mirror_stem_to_real_stem[mir_stem] = real_stem
+
+    # 3. Incremental sync of each discovered file.
+    synced_files = 0
+    unchanged_files = 0
+    strict_excluded_count = 0
+    blocked_files: list[str] = []
+    entities_masked_counts: dict[str, int] = {}
+    permanent_strip_counts: dict[str, int] = {}
+    active_mirror_paths: set[str] = set()
+
+    for rel, src_path, st in discovered:
+        mir_rel = planned_mirror_relpath[rel]
+        mir_path = config.mirror_root / mir_rel
+        prev = store.file_manifest.get(rel)
+
+        # Stat-fast unchanged check when not forcing a full rebuild.
+        if (
+            not effective_force
+            and prev is not None
+            and prev.get("mtime_ns") == st.st_mtime_ns
+            and prev.get("size") == st.st_size
+            and prev.get("mirror_relpath") == mir_rel
+            and mir_rel not in dirty_mirror_paths
+        ):
+            was_strict = bool(prev.get("excluded_strict", False))
+            if was_strict and not config.strict_stub_text:
+                unchanged_files += 1
+                strict_excluded_count += 1
+                continue
+            if mir_path.is_file() and not mir_path.is_symlink():
+                unchanged_files += 1
+                if was_strict:
+                    strict_excluded_count += 1
+                active_mirror_paths.add(mir_rel)
+                continue
+
+        # Read source file safely (`O_NOFOLLOW`), skip binary files.
+        try:
+            raw_bytes = _read_regular_file_nofollow(
+                src_path,
+                max_bytes=config.max_file_bytes,
+                label=f"source file {rel}",
+            )
+        except MirrorSecurityError:
+            skipped_files += 1
+            continue
+
+        if b"\x00" in raw_bytes:
+            skipped_files += 1
+            continue
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            skipped_files += 1
+            continue
+
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        # Vault profile sensitivity classification & STRICT exclusion handling.
+        if config.profile == "vault":
+            sensitivity = classify_note_sensitivity(rel, raw_text)
+        else:
+            sensitivity = SensitivityLevel.MEDIUM
+
+        if config.profile == "vault" and sensitivity == SensitivityLevel.STRICT and config.exclude_strict:
+            strict_excluded_count += 1
+            if config.strict_stub_text:
+                _atomic_write_nofollow(
+                    mir_path,
+                    config.strict_stub_text.encode("utf-8"),
+                    file_mode=0o600,
+                    label=f"mirror stub {mir_rel}",
+                )
+                active_mirror_paths.add(mir_rel)
+            else:
+                _unlink_regular_file_nofollow(mir_path, stop_prune_at=config.mirror_root, label="strict mirror file")
+            store.file_manifest[rel] = {
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+                "sha256": raw_sha256,
+                "mirror_relpath": mir_rel,
+                "sensitivity": sensitivity.value,
+                "excluded_strict": True,
+            }
+            synced_files += 1
+            continue
+
+        # Mask and run fail-closed outbound leak check BEFORE writing to mirror_root.
+        try:
+            masked_text, ent_counts, perm_counts = _mask_content_for_mirror(
+                raw_text,
+                config=config,
+                session=session,
+                store=store,
+                known_entities=known_entities,
+            )
+        except AirlockSecurityError as exc:
+            blocked_files.append(rel)
+            warnings.append(f"Blocked file due to outbound leak guard: {sanitize_audit_text(str(exc), max_length=160)}")
+            continue
+
+        _atomic_write_nofollow(
+            mir_path,
+            masked_text.encode("utf-8"),
+            file_mode=0o600,
+            label=f"mirror file {mir_rel}",
+        )
+        active_mirror_paths.add(mir_rel)
+        synced_files += 1
+        for k, v in ent_counts.items():
+            entities_masked_counts[k] = entities_masked_counts.get(k, 0) + v
+        for k, v in perm_counts.items():
+            permanent_strip_counts[k] = permanent_strip_counts.get(k, 0) + v
+
+        store.file_manifest[rel] = {
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "sha256": raw_sha256,
+            "mirror_relpath": mir_rel,
+            "sensitivity": sensitivity.value,
+            "excluded_strict": False,
+        }
+
+    # 4. Delete mirror files whose source files were removed.
+    deleted_files = 0
+    removed_real_paths = [rel for rel in list(store.file_manifest.keys()) if rel not in discovered_set]
+    for removed_rel in removed_real_paths:
+        old_entry = store.file_manifest.pop(removed_rel, {})
+        old_mir = store.real_relpath_to_mirror_relpath.pop(removed_rel, None) or old_entry.get("mirror_relpath")
+        if isinstance(old_mir, str) and old_mir:
+            store.mirror_relpath_to_real_relpath.pop(old_mir, None)
+            if _unlink_regular_file_nofollow(
+                config.mirror_root / old_mir,
+                stop_prune_at=config.mirror_root,
+                label="deleted mirror file",
+            ):
+                deleted_files += 1
+
+    # Also clean up any orphan entries in path maps not in discovered_set.
+    for orphan_rel in [r for r in list(store.real_relpath_to_mirror_relpath.keys()) if r not in discovered_set]:
+        old_mir = store.real_relpath_to_mirror_relpath.pop(orphan_rel, None)
+        if old_mir:
+            store.mirror_relpath_to_real_relpath.pop(old_mir, None)
+
+    # 5. Sync optional `_live/` context files through the exact same persistent AirlockSession.
+    live_files_synced = 0
+    active_live_paths: set[str] = set()
+    if live_files is not None:
+        for raw_live_path, raw_live_content in sorted(live_files.items()):
+            norm_live = _validate_safe_relpath(raw_live_path, label="live_file path")
+            if not (norm_live == LIVE_DIR_PREFIX or norm_live.startswith(f"{LIVE_DIR_PREFIX}/")):
+                norm_live = f"{LIVE_DIR_PREFIX}/{norm_live}"
+            if norm_live == LIVE_DIR_PREFIX:
+                raise MirrorSecurityError("live_file path must name a file under _live/.")
+            try:
+                masked_live, ent_counts, perm_counts = _mask_content_for_mirror(
+                    str(raw_live_content),
+                    config=config,
+                    session=session,
+                    store=store,
+                    known_entities=known_entities,
+                )
+            except AirlockSecurityError as exc:
+                blocked_files.append(norm_live)
+                warnings.append(
+                    f"Blocked live file due to outbound leak guard: {sanitize_audit_text(str(exc), max_length=160)}"
+                )
+                continue
+            _atomic_write_nofollow(
+                config.mirror_root / norm_live,
+                masked_live.encode("utf-8"),
+                file_mode=0o600,
+                label=f"live mirror file {norm_live}",
+            )
+            active_live_paths.add(norm_live)
+            live_files_synced += 1
+            for k, v in ent_counts.items():
+                entities_masked_counts[k] = entities_masked_counts.get(k, 0) + v
+            for k, v in perm_counts.items():
+                permanent_strip_counts[k] = permanent_strip_counts.get(k, 0) + v
+
+    # Preserve existing `_live/` files when `live_files is None` and not `effective_force`.
+    keep_paths = set(active_mirror_paths) | active_live_paths
+    if live_files is None and not effective_force:
+        live_root = config.mirror_root / LIVE_DIR_PREFIX
+        if live_root.is_dir() and not live_root.is_symlink():
+            for root_p, _dirs, files in os.walk(live_root, followlinks=False):
+                for fname in files:
+                    rel_live = Path(root_p, fname).relative_to(config.mirror_root).as_posix()
+                    keep_paths.add(rel_live)
+
+    # Prune stale mirror files when rebuilding or cleaning removed `_live/` files.
+    if effective_force or live_files is not None:
+        pruned = _prune_stale_mirror_files(config.mirror_root, keep_paths)
+        if not effective_force:
+            # Pruned files outside removed_real_paths were stale `_live/` files.
+            pass
+        elif pruned and deleted_files == 0:
+            deleted_files += 0  # Rebuild cleanup already accounted for.
+
+    # 6. Commit cleanly onto `mirror-base` if dirty (or create initial base commit).
+    committed = False
+    has_head = _git_head_sha(config.mirror_root) is not None
+    status_res = _run_git(config.mirror_root, ["status", "--porcelain"])
+    is_dirty = bool(str(status_res.stdout).strip())
+
+    if is_dirty or not has_head:
+        _run_git(config.mirror_root, ["add", "-A"])
+        staged_res = _run_git(config.mirror_root, ["diff", "--cached", "--quiet"], check=False)
+        if staged_res.returncode != 0:
+            _run_git(
+                config.mirror_root,
+                ["commit", "-m", f"mirror-sync: {config.project_id} gen {store.generation}", "--no-verify"],
+            )
+            committed = True
+        elif not has_head:
+            _run_git(
+                config.mirror_root,
+                [
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    f"mirror-init: {config.project_id} gen {store.generation}",
+                    "--no-verify",
+                ],
+            )
+            committed = True
+
+    commit_sha = _git_head_sha(config.mirror_root)
+
+    # 7. Persist updated vault mappings, manifest, policy_fingerprint, and base_commit_sha atomically.
+    store.sync_from_vault(session.vault)
+    store.needs_full_rebuild = False
+    store.base_commit_sha = commit_sha
+    store.policy_fingerprint = cur_policy_fp
+    store.save()
+
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    return MirrorSyncResult(
+        project_id=config.project_id,
+        profile=config.profile,
+        mode=config.mode,
+        generation=store.generation,
+        scanned_files=scanned_files,
+        synced_files=synced_files,
+        unchanged_files=unchanged_files,
+        deleted_files=deleted_files,
+        skipped_files=skipped_files,
+        strict_excluded_count=strict_excluded_count,
+        live_files_synced=live_files_synced,
+        blocked_files=tuple(blocked_files),
+        commit_sha=commit_sha,
+        committed=committed,
+        elapsed_ms=elapsed_ms,
+        entities_masked_counts=entities_masked_counts,
+        permanent_strip_counts=permanent_strip_counts,
+        warnings=tuple(warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# `Mirror -> Real` Diff, Deterministic Un-Mask, Reconciliation & Apply
+# ---------------------------------------------------------------------------
+
+
+def _find_unresolved_placeholders(text: str, session_nonce: str) -> tuple[str, ...]:
+    """Detect any unresolved `<<ENTITY_...>>` or nonce-tagged filename placeholders after un-masking."""
+    if not text:
+        return ()
+    found: dict[str, None] = {}
+    for m in TYPED_TOKEN_RE.finditer(text):
+        found[m.group(0)] = None
+    for m in _GENERIC_UNRESOLVED_PLACEHOLDER_RE.finditer(text):
+        found[m.group(0)] = None
+    nonce_tok_re = re.compile(
+        rf"\b(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_{re.escape(session_nonce)}_[1-9]\d{{0,4}}\b"
+    )
+    for m in nonce_tok_re.finditer(text):
+        found[m.group(0)] = None
+    return tuple(found.keys())
+
+
+def _collect_mirror_changes(
+    mirror_root: Path,
+    base_ref: str,
+) -> list[tuple[Literal["modified", "added", "deleted"], str]]:
+    """Collect tracked changes vs `base_ref` plus untracked files in `mirror_root`."""
+    changes: dict[str, Literal["modified", "added", "deleted"]] = {}
+
+    if _git_ref_exists(mirror_root, base_ref):
+        diff_res = _run_git(
+            mirror_root,
+            ["diff", "--name-status", "-z", "--no-renames", base_ref],
+            check=True,
+            text=False,
+        )
+        raw_out: bytes = diff_res.stdout or b""
+        tokens = [t for t in raw_out.split(b"\x00") if t]
+        idx = 0
+        while idx + 1 < len(tokens):
+            code = tokens[idx].decode("utf-8", errors="replace").strip()
+            path_str = tokens[idx + 1].decode("utf-8", errors="replace").replace("\\", "/")
+            idx += 2
+            if not path_str:
+                continue
+            if code.startswith("A"):
+                changes[path_str] = "added"
+            elif code.startswith("D"):
+                changes[path_str] = "deleted"
+            else:
+                changes[path_str] = "modified"
+
+    untracked_res = _run_git(
+        mirror_root,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        check=True,
+        text=False,
+    )
+    raw_untracked: bytes = untracked_res.stdout or b""
+    for item in raw_untracked.split(b"\x00"):
+        if not item:
+            continue
+        path_str = item.decode("utf-8", errors="replace").replace("\\", "/")
+        changes.setdefault(path_str, "added")
+
+    return [(changes[p], p) for p in sorted(changes.keys())]
+
+
+def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
+    """Inspect changes in `mirror_root`, deterministically un-mask, and run 3-way reconciliation."""
+    _validate_config_roots(config, require_source_exists=True)
+    if not (config.mirror_root / ".git").is_dir():
+        raise MirrorConflictError(f"mirror_root is not an initialized git mirror: {config.mirror_root}")
+
+    try:
+        store = ProjectPseudonymStore.load(config.state_dir, project_id=config.project_id)
+    except FileNotFoundError as exc:
+        raise MirrorConflictError(
+            f"Missing pseudonym store for project {config.project_id!r}; run sync_project_mirror first."
+        ) from exc
+
+    session = store.build_airlock_session(config)
+    base_ref = (
+        store.base_commit_sha
+        if (store.base_commit_sha and _git_ref_exists(config.mirror_root, store.base_commit_sha))
+        else MIRROR_BRANCH_NAME
+    )
+    head_sha = _git_head_sha(config.mirror_root)
+    raw_changes = _collect_mirror_changes(config.mirror_root, base_ref)
+
+    file_diffs: list[MirrorFileDiff] = []
+    ignored_live: list[str] = []
+    report_warnings: list[str] = []
+    conflict_count = 0
+    strict_blocked_count = 0
+    unresolved_count = 0
+
+    for status, mir_rel in raw_changes:
+        if mir_rel == LIVE_DIR_PREFIX or mir_rel.startswith(f"{LIVE_DIR_PREFIX}/"):
+            ignored_live.append(mir_rel)
+            continue
+        if mir_rel == ".git" or mir_rel.startswith(".git/"):
+            continue
+
+        clean_mir = _validate_safe_relpath(mir_rel, label="mirror_relpath")
+        real_rel = _unmask_mirror_relpath(clean_mir, session, store)
+        manifest_entry = store.file_manifest.get(real_rel)
+
+        # Reject any edit targeting a STRICT-excluded file.
+        if manifest_entry is not None and bool(manifest_entry.get("excluded_strict", False)):
+            strict_blocked_count += 1
+            conflict_count += 1
+            file_diffs.append(
+                MirrorFileDiff(
+                    status=status,
+                    mirror_relpath=clean_mir,
+                    real_relpath=real_rel,
+                    unified_diff="",
+                    restored_content=None,
+                    conflict=True,
+                    conflict_reason="strict_excluded_file",
+                    blocked_strict_edit=True,
+                    has_unresolved_placeholders=False,
+                    unresolved_placeholders=(),
+                    warnings=("Refusing edit targeting STRICT-excluded file.",),
+                    applicable=False,
+                )
+            )
+            continue
+
+        # 3-way conflict check against current real file on disk first so hunk-level
+        # reconciliation can preserve original untouched secrets/redacted regions verbatim.
+        real_path = config.source_root / real_rel
+        reject_symlinks(real_path, error_cls=MirrorSecurityError, label=f"real file {real_rel}")
+
+        real_exists = False
+        real_before_text = ""
+        current_sha256: str | None = None
+        try:
+            real_bytes = _read_regular_file_nofollow(real_path, label=f"real file {real_rel}")
+            real_exists = True
+            current_sha256 = hashlib.sha256(real_bytes).hexdigest()
+            real_before_text = real_bytes.decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            real_exists = False
+
+        conflict = False
+        conflict_reason: str | None = None
+        file_warnings: list[str] = []
+
+        if manifest_entry is not None:
+            base_sha = str(manifest_entry.get("sha256") or "")
+            if real_exists:
+                if current_sha256 != base_sha:
+                    conflict = True
+                    conflict_reason = "real_file_modified_since_sync"
+                    file_warnings.append(
+                        "3-way conflict: real file changed on disk since last mirror-base sync."
+                    )
+            else:
+                if status != "deleted":
+                    conflict = True
+                    conflict_reason = "real_file_deleted_since_sync"
+                    file_warnings.append(
+                        "3-way conflict: real file was deleted locally since last mirror-base sync."
+                    )
+        else:
+            if real_exists and status == "added":
+                conflict = True
+                conflict_reason = "real_file_already_exists"
+                file_warnings.append(
+                    "3-way conflict: newly added mirror file already exists in source_root."
+                )
+
+        # Un-mask content for added/modified files (reading mirror file strictly via O_NOFOLLOW).
+        restored_content: str | None = None
+        unresolved: tuple[str, ...] = ()
+
+        def _unmask_fragment(fragment: str) -> str:
+            if config.profile == "vault":
+                after_links = _restore_wikilinks_from_mirror(fragment, session=session, store=store)
+            else:
+                after_links = fragment
+            return session.rehydrate(after_links)
+
+        if status != "deleted":
+            mir_bytes = _read_regular_file_nofollow(
+                config.mirror_root / clean_mir,
+                max_bytes=config.max_file_bytes,
+                label=f"mirror file {clean_mir}",
+            )
+            try:
+                mir_text = mir_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise MirrorConflictError(f"Mirror file {clean_mir!r} is not valid UTF-8.") from exc
+
+            base_mir_text = (
+                _git_show_file(config.mirror_root, base_ref, clean_mir)
+                if (status == "modified" and real_exists)
+                else None
+            )
+
+            if base_mir_text is not None:
+                base_lines = base_mir_text.splitlines(keepends=True)
+                edit_lines = mir_text.splitlines(keepends=True)
+                real_lines = real_before_text.splitlines(keepends=True)
+
+                # Build optional line-span map from base mirror lines -> real source lines
+                # (1:1 for ordinary files; collapses multi-line PEM blocks cleanly).
+                line_map: list[tuple[int, int]] | None = None
+                if len(base_lines) == len(real_lines):
+                    line_map = [(i, i + 1) for i in range(len(base_lines))]
+                elif not conflict:
+                    # Handle multi-line PEM blocks collapsed to a single [SECRET_REDACTED] line.
+                    collapsed_text, _ = _PEM_COMPLETE_RE.subn("[SECRET_REDACTED]", real_before_text)
+                    if len(collapsed_text.splitlines(keepends=True)) == len(base_lines):
+                        pem_line_ranges: list[tuple[int, int]] = []
+                        for pm in _PEM_COMPLETE_RE.finditer(real_before_text):
+                            s_line = real_before_text[: pm.start()].count("\n")
+                            e_line = real_before_text[: pm.end()].count("\n") + 1
+                            pem_line_ranges.append((s_line, e_line))
+                        built_map: list[tuple[int, int]] = []
+                        r_idx = 0
+                        p_idx = 0
+                        while r_idx < len(real_lines):
+                            if p_idx < len(pem_line_ranges) and r_idx == pem_line_ranges[p_idx][0]:
+                                s_l, e_l = pem_line_ranges[p_idx]
+                                built_map.append((s_l, e_l))
+                                r_idx = e_l
+                                p_idx += 1
+                            else:
+                                built_map.append((r_idx, r_idx + 1))
+                                r_idx += 1
+                        if len(built_map) == len(base_lines):
+                            line_map = built_map
+
+                if line_map is not None:
+                    matcher = difflib.SequenceMatcher(None, base_lines, edit_lines, autojunk=False)
+                    out_lines: list[str] = []
+                    changed_unmasked_parts: list[str] = []
+                    touched_redacted = False
+                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                        if tag == "equal":
+                            for b_idx in range(i1, i2):
+                                rs, re_ = line_map[b_idx]
+                                out_lines.extend(real_lines[rs:re_])
+                        elif tag == "insert":
+                            ins_unmasked = _unmask_fragment("".join(edit_lines[j1:j2]))
+                            changed_unmasked_parts.append(ins_unmasked)
+                            out_lines.extend(ins_unmasked.splitlines(keepends=True))
+                        elif tag in ("replace", "delete"):
+                            base_slice_text = "".join(base_lines[i1:i2])
+                            if _HARD_REDACT_MARKER_RE.search(base_slice_text):
+                                touched_redacted = True
+                            if tag == "replace":
+                                rep_unmasked = _unmask_fragment("".join(edit_lines[j1:j2]))
+                                changed_unmasked_parts.append(rep_unmasked)
+                                out_lines.extend(rep_unmasked.splitlines(keepends=True))
+                    restored_content = "".join(out_lines)
+                    unresolved = _find_unresolved_placeholders(
+                        "".join(changed_unmasked_parts), store.session_nonce
+                    )
+                    if touched_redacted and not conflict:
+                        conflict = True
+                        conflict_reason = "ambiguous_redacted_region_edited"
+                        file_warnings.append(
+                            "Blocked edit touching a permanently redacted region; review manually to avoid losing original secrets/values."
+                        )
+                else:
+                    # Line count diverged and could not be aligned safely; never overwrite redacted data.
+                    restored_content = _unmask_fragment(mir_text)
+                    unresolved = _find_unresolved_placeholders(restored_content, store.session_nonce)
+                    if _HARD_REDACT_MARKER_RE.search(base_mir_text) and not conflict:
+                        conflict = True
+                        conflict_reason = "ambiguous_redacted_region_edited"
+                        file_warnings.append(
+                            "Blocked apply because permanently redacted regions could not be aligned cleanly with the original file."
+                        )
+            else:
+                restored_content = _unmask_fragment(mir_text)
+                unresolved = _find_unresolved_placeholders(restored_content, store.session_nonce)
+
+            if unresolved:
+                unresolved_count += 1
+                file_warnings.append(
+                    f"Found {len(unresolved)} unresolved placeholder(s) remaining after un-masking; refusing automatic apply."
+                )
+
+        if conflict:
+            conflict_count += 1
+
+        after_text = "" if status == "deleted" else (restored_content or "")
+        diff_text = "".join(
+            difflib.unified_diff(
+                real_before_text.splitlines(keepends=True),
+                after_text.splitlines(keepends=True),
+                fromfile=f"a/{real_rel}",
+                tofile=f"b/{real_rel}",
+            )
+        )
+
+        file_diffs.append(
+            MirrorFileDiff(
+                status=status,
+                mirror_relpath=clean_mir,
+                real_relpath=real_rel,
+                unified_diff=diff_text,
+                restored_content=restored_content,
+                conflict=conflict,
+                conflict_reason=conflict_reason,
+                blocked_strict_edit=False,
+                has_unresolved_placeholders=bool(unresolved),
+                unresolved_placeholders=unresolved,
+                warnings=tuple(file_warnings),
+                applicable=not conflict and not unresolved,
+            )
+        )
+
+    if ignored_live:
+        report_warnings.append(
+            f"Ignored {len(ignored_live)} read-only _live/ file edit(s); _live/ never writes back to source."
+        )
+
+    return MirrorDiffReport(
+        project_id=config.project_id,
+        base_commit_sha=store.base_commit_sha,
+        head_commit_sha=head_sha,
+        files=tuple(file_diffs),
+        ignored_live_files=tuple(ignored_live),
+        conflict_count=conflict_count,
+        strict_blocked_count=strict_blocked_count,
+        unresolved_placeholder_count=unresolved_count,
+        warnings=tuple(report_warnings),
+    )
+
+
+def apply_mirror_diff(
+    config: ProjectMirrorConfig,
+    *,
+    dry_run: bool = False,
+    selected_paths: Sequence[str] | None = None,
+    force_overwrite_conflicts: bool = False,
+) -> MirrorApplyResult:
+    """Apply approved un-masked mirror diffs back to `source_root` and re-sync `mirror-base`."""
+    started = time.monotonic()
+    report = inspect_mirror_diff(config)
+
+    selected_set: set[str] | None = None
+    if selected_paths is not None:
+        selected_set = {
+            p.replace("\\", "/").strip().lstrip("./")
+            for p in selected_paths
+            if isinstance(p, str) and p.strip()
+        }
+
+    applied_files: list[str] = []
+    deleted_files: list[str] = []
+    skipped_files: list[str] = []
+    conflict_files: list[str] = []
+    strict_blocked_files: list[str] = []
+    warnings: list[str] = list(report.warnings)
+    applied_pairs: list[tuple[str, str, str]] = []  # (status, real_rel, mirror_rel)
+
+    for fdiff in report.files:
+        if selected_set is not None:
+            if fdiff.real_relpath not in selected_set and fdiff.mirror_relpath not in selected_set:
+                skipped_files.append(fdiff.real_relpath)
+                continue
+
+        if fdiff.blocked_strict_edit:
+            strict_blocked_files.append(fdiff.real_relpath)
+            warnings.append("Blocked write targeting STRICT-excluded file.")
+            continue
+
+        if fdiff.conflict and not force_overwrite_conflicts:
+            conflict_files.append(fdiff.real_relpath)
+            warnings.append(
+                f"Skipped conflicted file ({fdiff.conflict_reason or 'conflict'}); pass force_overwrite_conflicts=True to override."
+            )
+            continue
+
+        if fdiff.has_unresolved_placeholders and not force_overwrite_conflicts:
+            conflict_files.append(fdiff.real_relpath)
+            warnings.append(
+                "Blocked file with unresolved placeholder token(s); fix placeholders or pass force_overwrite_conflicts=True."
+            )
+            continue
+
+        if fdiff.has_unresolved_placeholders:
+            warnings.append("Applied file contained unresolved placeholder token(s) via explicit override.")
+
+        safe_real = _validate_safe_relpath(fdiff.real_relpath, label="apply target")
+        target_path = config.source_root / safe_real
+        reject_symlinks(target_path, error_cls=MirrorSecurityError, label="apply target")
+        # Confirm target stays strictly inside source_root.
+        src_real = Path(os.path.realpath(str(config.source_root)))
+        tgt_parent_real = Path(os.path.realpath(str(target_path.parent)))
+        if tgt_parent_real != src_real and not _is_subpath(tgt_parent_real, src_real):
+            raise MirrorSecurityError(f"Apply target escapes source_root: {safe_real!r}")
+
+        if dry_run:
+            if fdiff.status == "deleted":
+                deleted_files.append(safe_real)
+            else:
+                applied_files.append(safe_real)
+            continue
+
+        if fdiff.status == "deleted":
+            _unlink_regular_file_nofollow(
+                target_path,
+                stop_prune_at=config.source_root,
+                label=f"apply delete {safe_real}",
+            )
+            deleted_files.append(safe_real)
+            applied_pairs.append(("deleted", safe_real, fdiff.mirror_relpath))
+        else:
+            content_bytes = (fdiff.restored_content or "").encode("utf-8")
+            _atomic_write_nofollow(
+                target_path,
+                content_bytes,
+                file_mode=0o644,
+                label=f"apply write {safe_real}",
+            )
+            applied_files.append(safe_real)
+            applied_pairs.append((fdiff.status, safe_real, fdiff.mirror_relpath))
+
+    resync_result: MirrorSyncResult | None = None
+    if not dry_run and (applied_files or deleted_files):
+        has_remaining_edits = bool(skipped_files or conflict_files or strict_blocked_files)
+        if not has_remaining_edits:
+            resync_result = sync_project_mirror(config, force_full=False)
+        else:
+            # Partial apply: advance ONLY the approved files in the pseudonym store and git base
+            # commit so skipped/conflicting/strict-blocked edits remain intact in mirror_root!
+            resync_started = time.monotonic()
+            store = ProjectPseudonymStore.load(config.state_dir, project_id=config.project_id)
+            session = store.build_airlock_session(config)
+            mir_paths_to_commit: list[str] = []
+            ent_totals: dict[str, int] = {}
+            perm_totals: dict[str, int] = {}
+
+            for st_kind, real_rel, mir_rel in applied_pairs:
+                if st_kind == "deleted":
+                    store.file_manifest.pop(real_rel, None)
+                    old_mir = store.real_relpath_to_mirror_relpath.pop(real_rel, None)
+                    if old_mir:
+                        store.mirror_relpath_to_real_relpath.pop(old_mir, None)
+                    mir_paths_to_commit.append(mir_rel)
+                else:
+                    real_p = config.source_root / real_rel
+                    raw_b = _read_regular_file_nofollow(
+                        real_p,
+                        max_bytes=config.max_file_bytes,
+                        label=f"applied real file {real_rel}",
+                    )
+                    st_stat = os.lstat(real_p)
+                    raw_t = raw_b.decode("utf-8", errors="replace")
+                    sens = classify_note_sensitivity(real_rel, raw_t) if config.profile == "vault" else SensitivityLevel.MEDIUM
+                    masked_t, e_cnt, p_cnt = _mask_content_for_mirror(
+                        raw_t,
+                        config=config,
+                        session=session,
+                        store=store,
+                        known_entities=(),
+                    )
+                    _atomic_write_nofollow(
+                        config.mirror_root / mir_rel,
+                        masked_t.encode("utf-8"),
+                        file_mode=0o600,
+                        label=f"applied mirror file {mir_rel}",
+                    )
+                    for k, v in e_cnt.items():
+                        ent_totals[k] = ent_totals.get(k, 0) + v
+                    for k, v in p_cnt.items():
+                        perm_totals[k] = perm_totals.get(k, 0) + v
+                    store.real_relpath_to_mirror_relpath[real_rel] = mir_rel
+                    store.mirror_relpath_to_real_relpath[mir_rel] = real_rel
+                    store.file_manifest[real_rel] = {
+                        "mtime_ns": st_stat.st_mtime_ns,
+                        "size": st_stat.st_size,
+                        "sha256": hashlib.sha256(raw_b).hexdigest(),
+                        "mirror_relpath": mir_rel,
+                        "sensitivity": sens.value,
+                        "excluded_strict": False,
+                    }
+                    mir_paths_to_commit.append(mir_rel)
+
+            # If the agent committed changes in mirror_root on top of base_commit_sha, reset HEAD
+            # back to base_commit_sha with --mixed (preserving all working-tree edits/deletions)
+            # so we commit ONLY the approved files and keep remaining edits visible in git diff!
+            base_ref = (
+                store.base_commit_sha
+                if (store.base_commit_sha and _git_ref_exists(config.mirror_root, store.base_commit_sha))
+                else None
+            )
+            cur_head = _git_head_sha(config.mirror_root)
+            if base_ref and cur_head and cur_head != base_ref:
+                _run_git(config.mirror_root, ["reset", "--mixed", base_ref])
+
+            committed = False
+            if mir_paths_to_commit:
+                _run_git(config.mirror_root, ["add", "-A", "--", *mir_paths_to_commit])
+                staged_check = _run_git(
+                    config.mirror_root,
+                    ["diff", "--cached", "--quiet", "--", *mir_paths_to_commit],
+                    check=False,
+                )
+                if staged_check.returncode != 0:
+                    _run_git(
+                        config.mirror_root,
+                        [
+                            "commit",
+                            "--only",
+                            "-m",
+                            f"mirror-apply-partial: {config.project_id} ({len(mir_paths_to_commit)} file(s))",
+                            "--no-verify",
+                            "--",
+                            *mir_paths_to_commit,
+                        ],
+                    )
+                    committed = True
+
+            commit_sha = _git_head_sha(config.mirror_root)
+            store.sync_from_vault(session.vault)
+            store.base_commit_sha = commit_sha
+            store.save()
+            resync_result = MirrorSyncResult(
+                project_id=config.project_id,
+                profile=config.profile,
+                mode=config.mode,
+                generation=store.generation,
+                scanned_files=len(applied_pairs),
+                synced_files=len(applied_files),
+                unchanged_files=0,
+                deleted_files=len(deleted_files),
+                skipped_files=len(skipped_files),
+                strict_excluded_count=len(strict_blocked_files),
+                live_files_synced=0,
+                blocked_files=(),
+                commit_sha=commit_sha,
+                committed=committed,
+                elapsed_ms=(time.monotonic() - resync_started) * 1000.0,
+                entities_masked_counts=ent_totals,
+                permanent_strip_counts=perm_totals,
+                warnings=("Partial apply preserved remaining skipped/conflicting mirror edits.",),
+            )
+
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    return MirrorApplyResult(
+        project_id=config.project_id,
+        dry_run=dry_run,
+        applied_files=tuple(applied_files),
+        deleted_files=tuple(deleted_files),
+        skipped_files=tuple(skipped_files),
+        conflict_files=tuple(conflict_files),
+        strict_blocked_files=tuple(strict_blocked_files),
+        warnings=tuple(warnings),
+        resync_result=resync_result,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+# ---------------------------------------------------------------------------
+# macOS OS-Level Seatbelt Sandbox Builder & Runner
+# ---------------------------------------------------------------------------
+
+
+def _escape_seatbelt_str(value: str) -> str:
+    if "\x00" in value or "\n" in value or "\r" in value:
+        raise MirrorSecurityError("Seatbelt path must not contain NUL or newline characters.")
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _resolve_seatbelt_subpath(path: Path | str) -> str:
+    p = Path(path)
+    if not str(p).strip():
+        raise MirrorSecurityError("Seatbelt path must not be empty.")
+    return os.path.realpath(str(p.expanduser()))
+
+
+def build_seatbelt_sandbox_profile(
+    mirror_root: Path | str,
+    *,
+    source_root: Path | str | None = None,
+    deny_paths: Sequence[Path | str] = (),
+    allow_network: bool = True,
+) -> str:
+    """Build a macOS Seatbelt `(version 1)` profile isolating a command to `mirror_root`.
+
+    In macOS Seatbelt, the **last matching rule wins**:
+    1. `(allow default)` permits non-filesystem process/mach/sysctl primitives,
+       immediately followed by `(deny file-read* file-write*)` so ALL filesystem
+       reads and writes outside the explicit allowlist are DENIED by default.
+    2. Optional `(deny network*)` blocks network access when `allow_network=False`.
+    3. Explicit read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
+       `/Library/Frameworks`, `/Library/Apple`, `/Library/Developer/CommandLineTools`,
+       `/Library/Preferences`, `/opt/homebrew`, `/private/etc`, `/private/var/db`,
+       `/private/var/run`, `/private/var/select`, `/dev`) and pseudo-device writes
+       (`/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd`) allow
+       macOS binaries, Python, and git to run without exposing any user files.
+    4. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
+       of all standard sensitive user directories, `source_root`, and `deny_paths`.
+    5. Minimal `file-read-metadata` on literal ancestor directories of `mirror_root`
+       permits `getcwd()`/`realpath()` traversal without allowing directory listing
+       (`file-read-data`) or file reads in denied parents.
+    6. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))`
+       is placed LAST so only `mirror_root` is readable and writable.
+    """
+    mir_path = Path(mirror_root)
+    reject_symlinks(mir_path, error_cls=MirrorSecurityError, label="mirror_root")
+    resolved_mirror = _resolve_seatbelt_subpath(mir_path)
+    resolved_mirror_path = Path(resolved_mirror)
+
+    home_dir = Path.home()
+    deny_candidates: list[str] = []
+
+    def _add_deny(raw: Path | str) -> None:
+        resolved = _resolve_seatbelt_subpath(raw)
+        if resolved == resolved_mirror or _is_subpath(Path(resolved), resolved_mirror_path):
+            if resolved != resolved_mirror:
+                return
+            raise MirrorSecurityError("Cannot deny mirror_root itself inside its own Seatbelt profile.")
+        if resolved not in deny_candidates:
+            deny_candidates.append(resolved)
+
+    # 1. Standard sensitive user directories (computed dynamically from Path.home()).
+    for rel_dir in STANDARD_SENSITIVE_HOME_RELDIRS:
+        _add_deny(home_dir / rel_dir)
+
+    # 2. Explicit source_root if supplied.
+    if source_root is not None:
+        src_p = Path(source_root)
+        reject_symlinks(src_p, error_cls=MirrorSecurityError, label="source_root")
+        src_resolved = _resolve_seatbelt_subpath(src_p)
+        if _is_subpath(Path(src_resolved), resolved_mirror_path):
+            raise MirrorSecurityError("source_root must not reside inside mirror_root.")
+        _add_deny(src_resolved)
+
+    # 3. Caller-provided deny_paths.
+    for dp in deny_paths:
+        dp_resolved = _resolve_seatbelt_subpath(dp)
+        if _is_subpath(Path(dp_resolved), resolved_mirror_path):
+            raise MirrorSecurityError(f"deny_path must not reside inside mirror_root: {dp}")
+        _add_deny(dp_resolved)
+
+    lines: list[str] = [
+        "(version 1)",
+        "(allow default)",
+    ]
+    if not allow_network:
+        lines.append("(deny network*)")
+
+    # Default-deny ALL filesystem reads and writes everywhere on the host.
+    lines.append("(deny file-read* file-write*)")
+
+    # Minimal read-only OS runtime resources required for shells, git, and Python.
+    readonly_runtime_subpaths: list[str] = [
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library/Frameworks",
+        "/Library/Apple",
+        "/Library/Developer/CommandLineTools",
+        "/Library/Preferences",
+        "/opt/homebrew",
+        "/private/etc",
+        "/private/var/db",
+        "/private/var/run",
+        "/private/var/select",
+        "/dev",
+    ]
+    # Also allow the active Python interpreter prefix read-only if installed outside standard system roots
+    # (never if inside source_root or deny_candidates).
+    home_resolved = Path(os.path.realpath(str(home_dir)))
+    for py_prefix in (sys.base_prefix, sys.prefix):
+        if py_prefix:
+            py_real = os.path.realpath(py_prefix)
+            if (
+                py_real not in readonly_runtime_subpaths
+                and not _is_subpath(Path(py_real), home_resolved)
+                and not any(py_real == d or _is_subpath(Path(py_real), Path(d)) for d in deny_candidates)
+            ):
+                readonly_runtime_subpaths.append(py_real)
+
+    lines.append("(allow file-read*")
+    for rt_path in readonly_runtime_subpaths:
+        lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
+    for lit_path in ("/", "/etc", "/var", "/tmp", "/private", "/private/var", "/Library", "/opt"):
+        lines.append(f'    (literal "{lit_path}")')
+    lines.append(")")
+
+    # Allow writes strictly to standard Unix pseudo-devices (no host filesystem writes).
+    lines.append(
+        "(allow file-write*\n"
+        '    (literal "/dev/null")\n'
+        '    (literal "/dev/zero")\n'
+        '    (literal "/dev/tty")\n'
+        '    (literal "/dev/dtracehelper")\n'
+        '    (subpath "/dev/fd")\n'
+        ")"
+    )
+
+    # Explicit defense-in-depth denies for sensitive home directories, source_root, and deny_paths.
+    for dpath in deny_candidates:
+        escaped = _escape_seatbelt_str(dpath)
+        lines.append(f'(deny file-read* file-write* (subpath "{escaped}"))')
+
+    # Allow metadata-only stat traversal on exact literal parent prefixes of mirror_root so
+    # `getcwd()`/`realpath()` succeed when mirror_root lives under a denied parent like `~/.local/state`.
+    ancestors: list[str] = []
+    for anc in reversed(resolved_mirror_path.parents):
+        anc_s = str(anc)
+        if anc_s and anc_s not in ancestors:
+            ancestors.append(anc_s)
+    if ancestors:
+        lines.append("(allow file-read-metadata")
+        for anc_s in ancestors:
+            lines.append(f'    (literal "{_escape_seatbelt_str(anc_s)}")')
+        lines.append(")")
+
+    # LAST RULE: full read+write strictly scoped to mirror_root only.
+    escaped_mirror = _escape_seatbelt_str(resolved_mirror)
+    lines.append(f'(allow file-read* file-write* (subpath "{escaped_mirror}"))')
+    return "\n".join(lines) + "\n"
+
+
+def _build_scrubbed_sandbox_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Construct a minimal scrubbed environment without inherited tokens or credentials."""
+    scrubbed: dict[str, str] = {}
+    for key in _SANDBOX_SAFE_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            scrubbed[key] = val
+    if "PATH" not in scrubbed:
+        scrubbed["PATH"] = "/usr/bin:/bin:/usr/local/bin"
+
+    if extra_env:
+        for k, v in extra_env.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise ContractValidationError("Sandbox env keys and values must be strings.")
+            if "\x00" in k or "\x00" in v or "=" in k or not k:
+                raise MirrorSecurityError(f"Invalid sandbox environment variable key/value: {k!r}")
+            scrubbed[k] = v
+    return scrubbed
+
+
+def run_in_masked_sandbox(
+    cmd: Sequence[str],
+    *,
+    config: ProjectMirrorConfig,
+    deny_paths: Sequence[Path | str] = (),
+    timeout_s: float = 60.0,
+    env: Mapping[str, str] | None = None,
+    allow_network: bool = True,
+) -> SandboxRunResult:
+    """Execute `cmd` inside macOS `sandbox-exec` restricted to `config.mirror_root`."""
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
+        raise ContractValidationError("cmd must be a non-empty sequence of string arguments.")
+    argv = tuple(str(arg) for arg in cmd)
+    if any(not arg or "\x00" in arg for arg in argv):
+        raise ContractValidationError("cmd arguments must be non-empty strings without NUL bytes.")
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        raise ContractValidationError("timeout_s must be a finite positive number.")
+
+    _validate_config_roots(config, require_source_exists=False)
+    if not config.mirror_root.exists() or not config.mirror_root.is_dir():
+        raise MirrorSecurityError(f"mirror_root does not exist or is not a directory: {config.mirror_root}")
+
+    sandbox_bin = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if os.path.isfile("/usr/bin/sandbox-exec") else None)
+    if sys.platform != "darwin" or not sandbox_bin:
+        raise MirrorSecurityError(
+            "macOS Seatbelt `sandbox-exec` is unavailable on this platform; refusing to run unsandboxed."
+        )
+
+    profile = build_seatbelt_sandbox_profile(
+        config.mirror_root,
+        source_root=config.source_root,
+        deny_paths=(config.state_dir, *deny_paths),
+        allow_network=allow_network,
+    )
+    sandbox_env = _build_scrubbed_sandbox_env(env)
+    resolved_cwd = _resolve_seatbelt_subpath(config.mirror_root)
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [sandbox_bin, "-p", profile, "--", *argv],
+            cwd=resolved_cwd,
+            env=sandbox_env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+            check=False,
+        )
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return SandboxRunResult(
+            returncode=proc.returncode,
+            stdout=proc.stdout or "",
+            stderr=proc.stderr or "",
+            timed_out=False,
+            elapsed_ms=elapsed_ms,
+            sandbox_profile=profile,
+            command=argv,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        out_str = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_str = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return SandboxRunResult(
+            returncode=-1,
+            stdout=out_str,
+            stderr=err_str,
+            timed_out=True,
+            elapsed_ms=elapsed_ms,
+            sandbox_profile=profile,
+            command=argv,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Standard Portable Repo / Vault Onboarding Routine & Project Registry
+# ---------------------------------------------------------------------------
+
+_CODE_REPO_MARKERS: frozenset[str] = frozenset({
+    "pyproject.toml",
+    "setup.py",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "CMakeLists.txt",
+    "Makefile",
+})
+_MARKDOWN_EXTS: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".org", ".rst"})
+
+
+def derive_safe_project_id(source_root: Path | str) -> str:
+    """Derive a clean safe mirror `project_id` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`) from a path."""
+    name = Path(source_root).expanduser().resolve().name or "project"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip().lower()).strip("._-")
+    if not slug or not slug[0].isalnum():
+        slug = f"proj-{slug}" if slug else "project"
+    return slug[:64]
+
+
+def detect_mirror_profile(source_root: Path | str) -> MirrorProfile:
+    """Auto-detect whether `source_root` is an Obsidian/notes `'vault'` or a `'code'` repository."""
+    root = Path(source_root).expanduser()
+    reject_symlinks(root, error_cls=MirrorSecurityError, label="source_root")
+    if not root.is_dir():
+        raise ContractValidationError(f"source_root is not an existing directory: {root}")
+
+    if (root / ".obsidian").is_dir():
+        return "vault"
+
+    has_code_marker = any((root / marker).is_file() for marker in _CODE_REPO_MARKERS)
+    discovered, _ = _discover_source_files(root)
+    if not discovered:
+        return "code" if has_code_marker else "vault"
+
+    md_count = sum(1 for rel, _, _ in discovered if Path(rel).suffix.lower() in _MARKDOWN_EXTS)
+    md_ratio = md_count / max(1, len(discovered))
+    if md_ratio >= 0.65 and not has_code_marker:
+        return "vault"
+    return "code"
+
+
+@dataclass(frozen=True)
+class MirrorProjectEntry:
+    """Metadata-only registry record for one onboarded masked mirror project."""
+
+    project_id: str
+    source_root: str
+    mirror_root: str
+    state_dir: str
+    profile: MirrorProfile
+    mode: MirrorMode = "persistent"
+    exclude_strict: bool = True
+    custom_strip_terms: tuple[str, ...] = ()
+    onboarded_at: str = ""
+    last_sync_at: str = ""
+    last_commit_sha: str | None = None
+    files_synced: int = 0
+    strict_excluded_count: int = 0
+    blocked_files_count: int = 0
+
+    def to_config(self) -> ProjectMirrorConfig:
+        return ProjectMirrorConfig(
+            project_id=self.project_id,
+            source_root=Path(self.source_root),
+            mirror_root=Path(self.mirror_root),
+            state_dir=Path(self.state_dir),
+            profile=self.profile,
+            mode=self.mode,
+            exclude_strict=self.exclude_strict,
+            custom_strip_terms=self.custom_strip_terms,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "source_root": self.source_root,
+            "mirror_root": self.mirror_root,
+            "state_dir": self.state_dir,
+            "profile": self.profile,
+            "mode": self.mode,
+            "exclude_strict": self.exclude_strict,
+            "custom_strip_terms_count": len(self.custom_strip_terms),
+            "onboarded_at": self.onboarded_at,
+            "last_sync_at": self.last_sync_at,
+            "last_commit_sha": self.last_commit_sha,
+            "files_synced": self.files_synced,
+            "strict_excluded_count": self.strict_excluded_count,
+            "blocked_files_count": self.blocked_files_count,
+        }
+
+
+class MirrorProjectRegistry:
+    """Persistent `0600` registry of onboarded customer repos/vaults under `<mirrors_root>/projects.json`."""
+
+    FILENAME = "projects.json"
+
+    def __init__(self, mirrors_root: Path | str) -> None:
+        self.mirrors_root = Path(mirrors_root).expanduser()
+        reject_symlinks(self.mirrors_root, error_cls=MirrorSecurityError, label="mirrors_root")
+        self._entries: dict[str, MirrorProjectEntry] = {}
+
+    @property
+    def registry_path(self) -> Path:
+        return self.mirrors_root / self.FILENAME
+
+    def get(self, project_id: str) -> MirrorProjectEntry | None:
+        return self._entries.get(str(project_id or "").strip())
+
+    def list_entries(self) -> tuple[MirrorProjectEntry, ...]:
+        return tuple(self._entries[k] for k in sorted(self._entries.keys()))
+
+    def remove(self, project_id: str) -> bool:
+        return self._entries.pop(str(project_id or "").strip(), None) is not None
+
+    def upsert(
+        self,
+        config: ProjectMirrorConfig,
+        sync_result: MirrorSyncResult | None = None,
+    ) -> MirrorProjectEntry:
+        now = utc_now_iso()
+        prev = self._entries.get(config.project_id)
+        entry = MirrorProjectEntry(
+            project_id=config.project_id,
+            source_root=str(config.source_root),
+            mirror_root=str(config.mirror_root),
+            state_dir=str(config.state_dir),
+            profile=config.profile,
+            mode=config.mode,
+            exclude_strict=config.exclude_strict,
+            custom_strip_terms=tuple(config.custom_strip_terms),
+            onboarded_at=(prev.onboarded_at if prev and prev.onboarded_at else now),
+            last_sync_at=(now if sync_result is not None else (prev.last_sync_at if prev else "")),
+            last_commit_sha=(
+                sync_result.commit_sha
+                if sync_result is not None
+                else (prev.last_commit_sha if prev else None)
+            ),
+            files_synced=(
+                (sync_result.synced_files + sync_result.unchanged_files)
+                if sync_result is not None
+                else (prev.files_synced if prev else 0)
+            ),
+            strict_excluded_count=(
+                sync_result.strict_excluded_count
+                if sync_result is not None
+                else (prev.strict_excluded_count if prev else 0)
+            ),
+            blocked_files_count=(
+                len(sync_result.blocked_files)
+                if sync_result is not None
+                else (prev.blocked_files_count if prev else 0)
+            ),
+        )
+        self._entries[config.project_id] = entry
+        return entry
+
+    def save(self) -> Path:
+        payload = {
+            "schema_version": MIRROR_REGISTRY_SCHEMA_VERSION,
+            "updated_at": utc_now_iso(),
+            "projects": {
+                pid: {
+                    "project_id": e.project_id,
+                    "source_root": e.source_root,
+                    "mirror_root": e.mirror_root,
+                    "state_dir": e.state_dir,
+                    "profile": e.profile,
+                    "mode": e.mode,
+                    "exclude_strict": e.exclude_strict,
+                    "custom_strip_terms": list(e.custom_strip_terms),
+                    "onboarded_at": e.onboarded_at,
+                    "last_sync_at": e.last_sync_at,
+                    "last_commit_sha": e.last_commit_sha,
+                    "files_synced": e.files_synced,
+                    "strict_excluded_count": e.strict_excluded_count,
+                    "blocked_files_count": e.blocked_files_count,
+                }
+                for pid, e in sorted(self._entries.items())
+            },
+        }
+        raw = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_write_nofollow(
+            self.registry_path,
+            raw,
+            file_mode=0o600,
+            dir_mode=0o700,
+            label="projects.json",
+        )
+        return self.registry_path
+
+    @classmethod
+    def load_or_create(cls, mirrors_root: Path | str) -> MirrorProjectRegistry:
+        reg = cls(mirrors_root)
+        target = reg.registry_path
+        try:
+            os.lstat(target)
+            exists = True
+        except FileNotFoundError:
+            exists = False
+        if not exists:
+            return reg
+        raw = _read_regular_file_nofollow(target, label="projects.json")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise MirrorConflictError(f"Corrupted mirror projects.json: {exc}") from exc
+        if not isinstance(data, dict) or data.get("schema_version") != MIRROR_REGISTRY_SCHEMA_VERSION:
+            raise MirrorConflictError("Unsupported mirror registry schema_version.")
+        projects = data.get("projects") or {}
+        if not isinstance(projects, Mapping):
+            raise MirrorConflictError("Invalid projects map in mirror registry.")
+        for pid, item in projects.items():
+            if not isinstance(item, Mapping):
+                continue
+            prof = str(item.get("profile") or "code")
+            if prof not in ("vault", "code"):
+                prof = "code"
+            mode_v = str(item.get("mode") or "persistent")
+            if mode_v not in ("persistent", "ephemeral"):
+                mode_v = "persistent"
+            reg._entries[str(pid)] = MirrorProjectEntry(
+                project_id=str(item.get("project_id") or pid),
+                source_root=str(item.get("source_root") or ""),
+                mirror_root=str(item.get("mirror_root") or ""),
+                state_dir=str(item.get("state_dir") or ""),
+                profile=prof,  # type: ignore[arg-type]
+                mode=mode_v,  # type: ignore[arg-type]
+                exclude_strict=bool(item.get("exclude_strict", True)),
+                custom_strip_terms=tuple(str(t) for t in (item.get("custom_strip_terms") or ()) if str(t).strip()),
+                onboarded_at=str(item.get("onboarded_at") or ""),
+                last_sync_at=str(item.get("last_sync_at") or ""),
+                last_commit_sha=str(item["last_commit_sha"]) if item.get("last_commit_sha") else None,
+                files_synced=int(item.get("files_synced", 0) or 0),
+                strict_excluded_count=int(item.get("strict_excluded_count", 0) or 0),
+                blocked_files_count=int(item.get("blocked_files_count", 0) or 0),
+            )
+        return reg
+
+
+@dataclass(frozen=True)
+class MirrorOnboardReport:
+    """Result of running the standard portable repo/vault onboarding routine."""
+
+    entry: MirrorProjectEntry
+    sync_result: MirrorSyncResult
+    profile_auto_detected: bool
+    sandbox_verified: bool
+    sandbox_note: str
+    registry_path: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project": self.entry.to_dict(),
+            "sync": self.sync_result.to_dict(),
+            "profile_auto_detected": self.profile_auto_detected,
+            "sandbox_verified": self.sandbox_verified,
+            "sandbox_note": self.sandbox_note,
+            "registry_path": self.registry_path,
+        }
+
+    def format_markdown(self) -> str:
+        s = self.sync_result
+        ent_summary = ", ".join(f"{k}={v}" for k, v in sorted(s.entities_masked_counts.items())) or "none"
+        perm_summary = ", ".join(f"{k}={v}" for k, v in sorted(s.permanent_strip_counts.items())) or "none"
+        lines = [
+            f"### Masked Mirror Onboarded: `{self.entry.project_id}`",
+            f"- Profile: `{self.entry.profile}` ({'auto-detected' if self.profile_auto_detected else 'explicit'}) | Mode: `{self.entry.mode}`",
+            f"- Mirror worktree: `{self.entry.mirror_root}`",
+            f"- Private key store (`0600`): `{self.entry.state_dir}`",
+            f"- Files: scanned={s.scanned_files}, synced={s.synced_files}, unchanged={s.unchanged_files}, strict_excluded={s.strict_excluded_count}, blocked={len(s.blocked_files)} ({s.elapsed_ms:.0f} ms)",
+            f"- Reversibly masked: {ent_summary}",
+            f"- Permanently stripped (Hard Safety Floor): {perm_summary}",
+            f"- OS Seatbelt sandbox probe: {'VERIFIED' if self.sandbox_verified else 'SKIPPED/UNAVAILABLE'} ({self.sandbox_note})",
+        ]
+        return "\n".join(lines)
+
+
+def onboard_project_mirror(
+    source_root: Path | str,
+    *,
+    mirrors_root: Path | str,
+    project_id: str | None = None,
+    profile: MirrorProfile | Literal["auto"] = "auto",
+    mode: MirrorMode = "persistent",
+    exclude_strict: bool = True,
+    custom_strip_terms: Sequence[str] = (),
+    disabled_mask_labels: Sequence[str] = (),
+    permanent_strip_labels: Sequence[str] = (),
+    extra_exclude_globs: Sequence[str] = (),
+    live_files: Mapping[str, str] | None = None,
+    verify_sandbox: bool = True,
+) -> MirrorOnboardReport:
+    """Standard one-step onboarding routine to wrap any local repo or Obsidian vault in a masked mirror."""
+    src_path = Path(source_root).expanduser()
+    reject_symlinks(src_path, error_cls=MirrorSecurityError, label="source_root")
+    if not src_path.is_dir():
+        raise ContractValidationError(f"source_root is not an existing directory: {src_path}")
+
+    base = Path(mirrors_root).expanduser()
+    reject_symlinks(base, error_cls=MirrorSecurityError, label="mirrors_root")
+
+    pid = (project_id.strip() if isinstance(project_id, str) and project_id.strip() else derive_safe_project_id(src_path))
+    auto_detected = profile == "auto"
+    resolved_profile: MirrorProfile = detect_mirror_profile(src_path) if auto_detected else profile
+
+    cfg = ProjectMirrorConfig(
+        project_id=pid,
+        source_root=src_path.resolve(),
+        mirror_root=base / "worktrees" / pid,
+        state_dir=base / "state" / pid,
+        profile=resolved_profile,
+        mode=mode,
+        exclude_strict=bool(exclude_strict),
+        custom_strip_terms=tuple(custom_strip_terms),
+        disabled_mask_labels=tuple(disabled_mask_labels),
+        permanent_strip_labels=tuple(permanent_strip_labels),
+        extra_exclude_globs=tuple(extra_exclude_globs),
+    )
+
+    sync_res = sync_project_mirror(cfg, force_full=False, live_files=live_files)
+
+    sandbox_verified = False
+    sandbox_note = "disabled by caller"
+    if verify_sandbox:
+        if sys.platform == "darwin" and (shutil.which("sandbox-exec") or os.path.isfile("/usr/bin/sandbox-exec")):
+            probe = run_in_masked_sandbox(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'ls -1 >/dev/null 2>&1 && ! ls "$1" >/dev/null 2>&1 && ! ls "$2" >/dev/null 2>&1',
+                    "_",
+                    str(cfg.source_root),
+                    str(cfg.state_dir),
+                ],
+                config=cfg,
+                timeout_s=15.0,
+                allow_network=False,
+            )
+            sandbox_verified = probe.returncode == 0 and not probe.timed_out
+            sandbox_note = (
+                "mirror readable; source_root and state_dir denied by OS Seatbelt"
+                if sandbox_verified
+                else f"seatbelt probe returned rc={probe.returncode}"
+            )
+        else:
+            sandbox_note = "macOS sandbox-exec unavailable on this platform"
+
+    reg = MirrorProjectRegistry.load_or_create(base)
+    entry = reg.upsert(cfg, sync_res)
+    reg_path = reg.save()
+
+    return MirrorOnboardReport(
+        entry=entry,
+        sync_result=sync_res,
+        profile_auto_detected=auto_detected,
+        sandbox_verified=sandbox_verified,
+        sandbox_note=sandbox_note,
+        registry_path=str(reg_path),
+    )
+
+
+__all__ = [
+    "DEFAULT_MAX_FILE_BYTES",
+    "DEFAULT_STRICT_STUB_TEXT",
+    "HARD_SAFETY_FLOOR_LABELS",
+    "LIVE_DIR_PREFIX",
+    "MIRROR_BRANCH_NAME",
+    "MIRROR_REGISTRY_SCHEMA_VERSION",
+    "MIRROR_STORE_SCHEMA_VERSION",
+    "MirrorApplyResult",
+    "MirrorConflictError",
+    "MirrorDiffReport",
+    "MirrorFileDiff",
+    "MirrorMode",
+    "MirrorOnboardReport",
+    "MirrorProfile",
+    "MirrorProjectEntry",
+    "MirrorProjectRegistry",
+    "MirrorSecurityError",
+    "MirrorSyncResult",
+    "ProjectMirrorConfig",
+    "ProjectPseudonymStore",
+    "STANDARD_SENSITIVE_HOME_RELDIRS",
+    "SandboxRunResult",
+    "apply_mirror_diff",
+    "build_seatbelt_sandbox_profile",
+    "classify_note_sensitivity",
+    "derive_safe_project_id",
+    "detect_mirror_profile",
+    "hard_redact_mirror_text",
+    "inspect_mirror_diff",
+    "onboard_project_mirror",
+    "run_in_masked_sandbox",
+    "sync_project_mirror",
+]

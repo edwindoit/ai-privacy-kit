@@ -93,6 +93,12 @@ TUNABLE_ENTITY_LABELS: tuple[str, ...] = (
 ALL_ENTITY_LABELS: tuple[str, ...] = HARD_LOCKED_STRIP_ENTITIES + TUNABLE_ENTITY_LABELS
 VALID_ENTITY_ACTIONS: frozenset[str] = frozenset({"strip", "mask", "allow"})
 VALID_POSTURES: tuple[str, ...] = ("lockdown", "strict", "balanced", "fast")
+VALID_MIRROR_MODES: tuple[str, ...] = ("persistent", "ephemeral")
+VALID_IMAGE_POLICY_MODES: tuple[str, ...] = ("strict", "balanced", "permissive")
+VALID_WEB_SEARCH_POLICY_MODES: tuple[str, ...] = ("auto_minimize", "confirm_first", "off")
+VALID_WEB_SEARCH_BACKENDS: tuple[str, ...] = ("duckduckgo", "searxng", "brave")
+VALID_BROWSER_CANVAS_MODES: tuple[str, ...] = ("local_only", "ask_cloud_handoff", "allow_frontier")
+_SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
@@ -340,6 +346,34 @@ def _validate_extra_system_prompt(raw: Any) -> str:
     return cleaned
 
 
+def _validate_domain_allowlist(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [seg.strip().lower() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ControlCenterValidationError("browser_allowed_domains entries must be strings.")
+            cleaned = item.strip().lower()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ControlCenterValidationError("browser_allowed_domains must be a list of domain strings.")
+    if len(items) > 100:
+        raise ControlCenterValidationError("browser_allowed_domains exceeds maximum of 100 entries.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for dom in items:
+        if not _SAFE_DOMAIN_RE.fullmatch(dom):
+            raise ControlCenterValidationError(f"Invalid domain in browser_allowed_domains: {dom!r}.")
+        if dom not in seen:
+            seen.add(dom)
+            out.append(dom)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class ControlCenterSettings:
     """Validated unified settings snapshot for the local Privacy Control Center."""
@@ -364,7 +398,18 @@ class ControlCenterSettings:
     local_embed_model: str = "local-embedding"
     local_rerank_url: str = "http://127.0.0.1:8082"
     local_rerank_model: str = "local-reranker"
+    local_vision_url: str = "http://127.0.0.1:8788"
+    local_vision_model: str = "local-vision"
     default_cloud_target: str = "frontier-airlock"
+    mirror_mode: str = "persistent"
+    mirror_exclude_strict: bool = True
+    image_policy_mode: str = "balanced"
+    enable_ocr_fallback: bool = True
+    web_search_policy_mode: str = "auto_minimize"
+    web_search_backend: str = "duckduckgo"
+    searxng_url: str = ""
+    browser_canvas_handoff_mode: str = "ask_cloud_handoff"
+    browser_allowed_domains: tuple[str, ...] = ()
     updated_at: str = field(default_factory=_utc_now_iso)
 
     def __post_init__(self) -> None:
@@ -415,6 +460,8 @@ class ControlCenterSettings:
             "enable_date_perturbation",
             "enable_numeric_perturbation",
             "require_confirmation_gate",
+            "mirror_exclude_strict",
+            "enable_ocr_fallback",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -434,6 +481,16 @@ class ControlCenterSettings:
             self,
             "local_rerank_url",
             _validate_local_url_or_empty(self.local_rerank_url, "local_rerank_url"),
+        )
+        object.__setattr__(
+            self,
+            "local_vision_url",
+            _validate_local_url_or_empty(self.local_vision_url, "local_vision_url"),
+        )
+        object.__setattr__(
+            self,
+            "searxng_url",
+            _validate_local_url_or_empty(self.searxng_url, "searxng_url"),
         )
         object.__setattr__(
             self,
@@ -457,9 +514,65 @@ class ControlCenterSettings:
         )
         object.__setattr__(
             self,
+            "local_vision_model",
+            _validate_model_id(self.local_vision_model, "local_vision_model", allow_empty=True),
+        )
+        object.__setattr__(
+            self,
             "default_cloud_target",
             _validate_model_id(self.default_cloud_target, "default_cloud_target", allow_empty=True),
         )
+
+        m_mode = str(self.mirror_mode or "persistent").strip().lower()
+        if m_mode not in VALID_MIRROR_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid mirror_mode {m_mode!r}; expected one of: {', '.join(VALID_MIRROR_MODES)}."
+            )
+        object.__setattr__(self, "mirror_mode", m_mode)
+
+        img_mode = str(self.image_policy_mode or "balanced").strip().lower()
+        if img_mode not in VALID_IMAGE_POLICY_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid image_policy_mode {img_mode!r}; expected one of: {', '.join(VALID_IMAGE_POLICY_MODES)}."
+            )
+        object.__setattr__(self, "image_policy_mode", img_mode)
+
+        ws_mode = str(self.web_search_policy_mode or "auto_minimize").strip().lower()
+        if ws_mode not in VALID_WEB_SEARCH_POLICY_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid web_search_policy_mode {ws_mode!r}; expected one of: {', '.join(VALID_WEB_SEARCH_POLICY_MODES)}."
+            )
+        object.__setattr__(self, "web_search_policy_mode", ws_mode)
+
+        ws_be = str(self.web_search_backend or "duckduckgo").strip().lower()
+        if ws_be not in VALID_WEB_SEARCH_BACKENDS:
+            raise ControlCenterValidationError(
+                f"Invalid web_search_backend {ws_be!r}; expected one of: {', '.join(VALID_WEB_SEARCH_BACKENDS)}."
+            )
+        object.__setattr__(self, "web_search_backend", ws_be)
+
+        br_mode = str(self.browser_canvas_handoff_mode or "ask_cloud_handoff").strip().lower()
+        if br_mode not in VALID_BROWSER_CANVAS_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid browser_canvas_handoff_mode {br_mode!r}; expected one of: {', '.join(VALID_BROWSER_CANVAS_MODES)}."
+            )
+        object.__setattr__(self, "browser_canvas_handoff_mode", br_mode)
+
+        object.__setattr__(
+            self,
+            "browser_allowed_domains",
+            _validate_domain_allowlist(self.browser_allowed_domains),
+        )
+
+        # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
+        # full settings form under Lockdown can never retain cloud search, raw images,
+        # frontier canvas handoff, or non-local presets.
+        if self.posture == "lockdown":
+            object.__setattr__(self, "default_preset", Preset.LOCAL.value)
+            object.__setattr__(self, "require_confirmation_gate", True)
+            object.__setattr__(self, "image_policy_mode", "strict")
+            object.__setattr__(self, "web_search_policy_mode", "off")
+            object.__setattr__(self, "browser_canvas_handoff_mode", "local_only")
 
     @classmethod
     def default_for_posture(
@@ -499,7 +612,18 @@ class ControlCenterSettings:
             local_embed_model=src.local_embed_model,
             local_rerank_url=src.local_rerank_url,
             local_rerank_model=src.local_rerank_model,
+            local_vision_url=src.local_vision_url,
+            local_vision_model=src.local_vision_model,
             default_cloud_target=src.default_cloud_target,
+            mirror_mode=src.mirror_mode,
+            mirror_exclude_strict=src.mirror_exclude_strict,
+            image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
+            enable_ocr_fallback=src.enable_ocr_fallback,
+            web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
+            web_search_backend=src.web_search_backend,
+            searxng_url=src.searxng_url,
+            browser_canvas_handoff_mode="local_only" if key == "lockdown" else src.browser_canvas_handoff_mode,
+            browser_allowed_domains=src.browser_allowed_domains,
             updated_at=_utc_now_iso(),
         )
 
@@ -526,7 +650,18 @@ class ControlCenterSettings:
             "local_embed_model": self.local_embed_model,
             "local_rerank_url": self.local_rerank_url,
             "local_rerank_model": self.local_rerank_model,
+            "local_vision_url": self.local_vision_url,
+            "local_vision_model": self.local_vision_model,
             "default_cloud_target": self.default_cloud_target,
+            "mirror_mode": self.mirror_mode,
+            "mirror_exclude_strict": self.mirror_exclude_strict,
+            "image_policy_mode": self.image_policy_mode,
+            "enable_ocr_fallback": self.enable_ocr_fallback,
+            "web_search_policy_mode": self.web_search_policy_mode,
+            "web_search_backend": self.web_search_backend,
+            "searxng_url": self.searxng_url,
+            "browser_canvas_handoff_mode": self.browser_canvas_handoff_mode,
+            "browser_allowed_domains": list(self.browser_allowed_domains),
             "updated_at": self.updated_at,
         }
 
@@ -569,7 +704,18 @@ class ControlCenterSettings:
             "local_embed_model",
             "local_rerank_url",
             "local_rerank_model",
+            "local_vision_url",
+            "local_vision_model",
             "default_cloud_target",
+            "mirror_mode",
+            "mirror_exclude_strict",
+            "image_policy_mode",
+            "enable_ocr_fallback",
+            "web_search_policy_mode",
+            "web_search_backend",
+            "searxng_url",
+            "browser_canvas_handoff_mode",
+            "browser_allowed_domains",
         }
         for k, v in data.items():
             if k in ("schema_version", "updated_at"):
@@ -917,6 +1063,12 @@ def probe_local_endpoints(
         "local_rerank": _probe_single_local_service(
             settings.local_rerank_url,
             expected_model=settings.local_rerank_model,
+            timeout_s=eff_timeout,
+            opener=safe_opener,
+        ),
+        "local_vision": _probe_single_local_service(
+            settings.local_vision_url,
+            expected_model=settings.local_vision_model,
             timeout_s=eff_timeout,
             opener=safe_opener,
         ),

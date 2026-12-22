@@ -94,6 +94,7 @@ DEFAULT_RERANK_MODEL = "local-reranker"
 DEFAULT_AIRLOCK_MODEL = "frontier-airlock"
 DEFAULT_AUDIT_LEDGER_RELPATH = Path(".local/state/ai-privacy-kit/audit.v2.jsonl")
 DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
+DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
 
 DEFAULT_MAX_COST_USD = 0.50
 DEFAULT_MAX_ATTEMPTS = 2
@@ -113,6 +114,9 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "atlas",
     "vault-index",
     "vault-search",
+    "mirror",
+    "vision",
+    "search",
 })
 
 VAULT_SHARING_WARNING = (
@@ -1116,6 +1120,74 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     vs.add_argument("--rerank-model", default=None, help="Optional local cross-encoder reranker model ID.")
     vs.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
 
+    mir = sub.add_parser(
+        "mirror",
+        help="Persistent per-project Masked Sandbox Mirror (onboard, list, sync, status, diff, apply, rotate, sandbox).",
+    )
+    mir_sub = mir.add_subparsers(dest="mirror_action", required=True)
+    for act_name, act_help in (
+        ("onboard", "Standard one-step onboarding for any local repo or Obsidian vault (auto-profile + sync + Seatbelt check)."),
+        ("list", "List all onboarded masked mirrors in the local project registry."),
+        ("sync", "Incrementally sync real workspace into its masked mirror."),
+        ("status", "Show metadata-only masked mirror health and pending diffs."),
+        ("diff", "Inspect un-masked Mirror -> Real diffs and conflict checks."),
+        ("apply", "Un-mask, reconcile, and apply approved mirror edits back to real files."),
+        ("rotate", "Rotate project pseudonym IDs and rebuild the masked mirror cleanly."),
+        ("sandbox", "Run a command inside macOS Seatbelt locked strictly to the masked mirror."),
+    ):
+        mp = mir_sub.add_parser(act_name, help=act_help)
+        mp.add_argument(
+            "--mirrors-root",
+            default=None,
+            help="Base directory for masked mirrors (default: ~/.local/state/ai-privacy-kit/mirrors).",
+        )
+        if act_name == "onboard":
+            mp.add_argument("target_path", help="Path to local repo or Obsidian vault to onboard.")
+            mp.add_argument("--project-id", "--project", dest="project_id", default=None, help="Optional project ID.")
+            mp.add_argument("--profile", choices=("auto", "vault", "code"), default="auto", help="Mirror profile (default: auto-detect).")
+            mp.add_argument("--strip", action="append", default=[], help="Custom never-send term to permanently strip (repeatable).")
+            mp.add_argument("--include-strict", action="store_true", help="Include strict notes (default: excluded).")
+            mp.add_argument("--no-verify-sandbox", action="store_true", help="Skip live OS Seatbelt verification probe.")
+        elif act_name != "list":
+            mp.add_argument("--project-id", "--project", dest="project_id", default=None, help="Registered project ID.")
+            mp.add_argument("--source-root", "--source", dest="source_root", default=None, help="Source workspace folder (optional if already onboarded).")
+            mp.add_argument("--profile", choices=("vault", "code"), default="code", help="Mirror profile (default: code).")
+            mp.add_argument("--include-strict", action="store_true", help="Include strict notes (default: excluded).")
+            if act_name == "sync":
+                mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
+                mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
+            if act_name == "apply":
+                mp.add_argument("--dry-run", action="store_true", help="Preview changes without modifying real files.")
+                mp.add_argument("--force-conflicts", action="store_true", help="Overwrite 3-way conflicting files.")
+            if act_name == "sandbox":
+                mp.add_argument("--no-network", action="store_true", help="Deny network inside Seatbelt sandbox.")
+                mp.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute inside masked sandbox.")
+        mp.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vis = sub.add_parser(
+        "vision",
+        help="Read a local image via local Vision LLM or offline OCR and Airlock-mask extracted text.",
+    )
+    vis.add_argument("image_path", help="Local image path (.png/.jpg/.webp/.gif/.heic).")
+    vis.add_argument("--policy", choices=("strict", "balanced", "permissive"), default="balanced")
+    vis.add_argument("--vision-url", default=None, help="Optional local OpenAI-compatible vision base URL.")
+    vis.add_argument("--vision-model", default="local-vision", help="Local vision model ID.")
+    vis.add_argument("--no-ocr", action="store_true", help="Disable offline tesseract OCR fallback.")
+    vis.add_argument("--prompt", default=None, help="Optional extraction prompt.")
+    vis.add_argument("--json", action="store_true", help="Output metadata-only JSON.")
+
+    srch = sub.add_parser(
+        "search",
+        help="Strip private context from a prompt into a minimal public web search query and optionally execute.",
+    )
+    srch.add_argument("query", help="Raw question or search prompt.")
+    srch.add_argument("--policy", choices=("off", "confirm_first", "auto_minimize"), default="auto_minimize")
+    srch.add_argument("--backend", choices=("duckduckgo", "brave", "searxng"), default="duckduckgo")
+    srch.add_argument("--searxng-url", default=None, help="Optional self-hosted SearXNG base URL.")
+    srch.add_argument("--minimize-only", action="store_true", help="Only preview minimized query (0 network calls).")
+    srch.add_argument("--approved", action="store_true", help="Approve execution under confirm_first.")
+    srch.add_argument("--json", action="store_true", help="Output JSON.")
+
 
 def _run_route(args: argparse.Namespace) -> int:
     text = _read_text_input(args.q, args.stdin, flag_name="--q")
@@ -1647,6 +1719,230 @@ def _run_vault_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_mirror(args: argparse.Namespace) -> int:
+    from .core.masked_mirror import (  # noqa: PLC0415
+        MirrorProjectRegistry,
+        ProjectMirrorConfig,
+        ProjectPseudonymStore,
+        apply_mirror_diff,
+        inspect_mirror_diff,
+        onboard_project_mirror,
+        run_in_masked_sandbox,
+        sync_project_mirror,
+    )
+
+    mirrors_root = (
+        Path(args.mirrors_root).expanduser()
+        if getattr(args, "mirrors_root", None)
+        else (Path.home() / DEFAULT_MIRRORS_RELPATH)
+    )
+    action = args.mirror_action
+    if action == "onboard":
+        rep = onboard_project_mirror(
+            args.target_path,
+            mirrors_root=mirrors_root,
+            project_id=args.project_id,
+            profile=args.profile,
+            exclude_strict=not bool(args.include_strict),
+            custom_strip_terms=tuple(args.strip or ()),
+            verify_sandbox=not bool(args.no_verify_sandbox),
+        )
+        print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
+        return 0
+
+    reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+    if action == "list":
+        entries = [e.to_dict() for e in reg.list_entries()]
+        if args.json:
+            print(json.dumps({"projects": entries}, ensure_ascii=False, indent=2))
+        elif not entries:
+            print("No onboarded mirrors yet. Run `mirror onboard <path>` to add a repo or vault.")
+        else:
+            for e in entries:
+                print(
+                    f"- {e['project_id']} ({e['profile']}) | files={e['files_synced']} "
+                    f"strict_excluded={e['strict_excluded_count']} blocked={e['blocked_files_count']} "
+                    f"| mirror={e['mirror_root']}"
+                )
+        return 0
+
+    if action == "sync" and getattr(args, "all", False):
+        results: list[dict[str, Any]] = []
+        for entry in reg.list_entries():
+            cfg = entry.to_config()
+            res = sync_project_mirror(cfg, force_full=bool(args.force))
+            reg.upsert(cfg, res)
+            results.append(res.to_dict())
+        if results:
+            reg.save()
+        if args.json:
+            print(json.dumps({"synced": results}, ensure_ascii=False, indent=2))
+        else:
+            for r in results:
+                print(
+                    f"- {r['project_id']}: synced={r['synced_files']} unchanged={r['unchanged_files']} "
+                    f"strict_excluded={r['strict_excluded_count']} blocked={r['blocked_files_count']} ({r['elapsed_ms']:.0f} ms)"
+                )
+        return 0
+
+    pid = getattr(args, "project_id", None)
+    if not pid:
+        entries = reg.list_entries()
+        if len(entries) == 1:
+            pid = entries[0].project_id
+        else:
+            raise ContractValidationError("Specify --project-id (or run `mirror onboard <path>` first).")
+
+    if getattr(args, "source_root", None):
+        cfg = ProjectMirrorConfig(
+            project_id=pid,
+            source_root=Path(args.source_root).expanduser().resolve(),
+            mirror_root=mirrors_root / "worktrees" / pid,
+            state_dir=mirrors_root / "state" / pid,
+            profile=args.profile,
+            exclude_strict=not bool(args.include_strict),
+        )
+    else:
+        entry = reg.get(pid)
+        if entry is None:
+            raise ContractValidationError(
+                f"Project {pid!r} is not in {reg.registry_path}; pass --source-root or run `mirror onboard <path>`."
+            )
+        cfg = entry.to_config()
+
+    if action == "sync":
+        res = sync_project_mirror(cfg, force_full=bool(args.force))
+        reg.upsert(cfg, res)
+        reg.save()
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror synced ({res.project_id}): synced={res.synced_files} unchanged={res.unchanged_files} strict_excluded={res.strict_excluded_count} ({res.elapsed_ms:.0f} ms)")
+        return 0
+    if action == "status":
+        map_path = cfg.state_dir / "pseudonym_map.json"
+        if not map_path.is_file():
+            data: dict[str, Any] = {"project_id": cfg.project_id, "initialized": False}
+        else:
+            store = ProjectPseudonymStore.load(cfg.state_dir, cfg.project_id)
+            diff_rep = inspect_mirror_diff(cfg) if (cfg.mirror_root / ".git").is_dir() else None
+            data = {
+                "project_id": cfg.project_id,
+                "initialized": True,
+                "profile": cfg.profile,
+                "generation": store.generation,
+                "tracked_files": len(store.file_manifest),
+                "strict_excluded_files": sum(1 for m in store.file_manifest.values() if m.get("excluded_strict")),
+                "pending_diff_files": len(diff_rep.files) if diff_rep else 0,
+                "mirror_root": str(cfg.mirror_root),
+            }
+        print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 0)}")
+        return 0
+    if action == "diff":
+        rep = inspect_mirror_diff(cfg)
+        if args.json:
+            print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"Mirror diff ({rep.project_id}): {len(rep.files)} file(s), conflicts={rep.conflict_count}")
+            for fd in rep.files:
+                print(f"\n--- {fd.status.upper()} {fd.real_relpath} (conflict={fd.conflict}) ---")
+                if fd.unified_diff:
+                    print(fd.unified_diff)
+        return 0
+    if action == "apply":
+        res = apply_mirror_diff(
+            cfg,
+            dry_run=bool(args.dry_run),
+            force_overwrite_conflicts=bool(args.force_conflicts),
+        )
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
+        return 0
+    if action == "rotate":
+        store = ProjectPseudonymStore.load_or_create(cfg.state_dir, cfg.project_id, airlock_mode=cfg.airlock_mode)
+        store.rotate()
+        res = sync_project_mirror(cfg, force_full=True)
+        reg.upsert(cfg, res)
+        reg.save()
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror rotated to generation {res.generation}: synced={res.synced_files}")
+        return 0
+    if action == "sandbox":
+        cmd = [c for c in (args.cmd or []) if c != "--"]
+        if not cmd:
+            raise ContractValidationError("Provide a command after `mirror sandbox -- <cmd...>`.")
+        res = run_in_masked_sandbox(cmd, config=cfg, allow_network=not bool(args.no_network))
+        if args.json:
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            if res.stdout:
+                print(res.stdout, end="")
+            if res.stderr:
+                print(res.stderr, end="", file=sys.stderr)
+        return int(res.returncode)
+    raise ContractValidationError(f"Unsupported mirror action: {action!r}.")
+
+
+def _run_vision(args: argparse.Namespace) -> int:
+    from .core.vision_reader import (  # noqa: PLC0415
+        LocalVisionReader,
+        VisionEndpointConfig,
+        VisionReaderConfig,
+        parse_image_policy_mode,
+    )
+
+    endpoints = ()
+    if args.vision_url:
+        url = str(args.vision_url).strip()
+        allow_ts = not (url.startswith("http://127.0.0.1") or url.startswith("http://localhost"))
+        endpoints = (
+            VisionEndpointConfig(
+                name="local-vision",
+                base_url=url,
+                model=str(args.vision_model or "local-vision").strip(),
+                allow_tailscale=allow_ts,
+            ),
+        )
+    reader = LocalVisionReader(
+        VisionReaderConfig(
+            policy_mode=parse_image_policy_mode(args.policy),
+            endpoints=endpoints,
+            enable_ocr_fallback=not bool(args.no_ocr),
+        )
+    )
+    res = reader.read_image_file(Path(args.image_path), prompt=args.prompt)
+    if args.json:
+        print(json.dumps(res.to_audit_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"Vision status={res.status} backend={res.backend_used} ({res.elapsed_ms:.0f} ms)")
+        if res.masked_text:
+            print(res.masked_text)
+    return 0 if res.status in ("local_vision", "local_ocr") else 1
+
+
+def _run_search(args: argparse.Namespace) -> int:
+    from .core.web_search import (  # noqa: PLC0415
+        PrivacyWebSearchClient,
+        WebSearchConfig,
+        minimize_search_query,
+    )
+
+    if args.minimize_only:
+        mq = minimize_search_query(args.query)
+        print(json.dumps(mq.to_audit_dict(), ensure_ascii=False, indent=2) if args.json else f"Minimized query: {mq.minimized_query} (leak_guard_passed={mq.leak_guard_passed})")
+        return 0 if mq.leak_guard_passed else 2
+    client = PrivacyWebSearchClient(
+        WebSearchConfig(
+            policy_mode=args.policy,
+            backend=args.backend,
+            searxng_base_url=args.searxng_url,
+        )
+    )
+    res = client.search(args.query, approved=bool(args.approved))
+    if args.json:
+        print(json.dumps(res.to_audit_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(f"Search status={res.status} backend={res.backend} query={res.minimized_query!r} hits={len(res.hits)}")
+        if res.hits:
+            print(res.format_markdown_context())
+    return 0 if res.status in ("ok", "empty", "needs_confirmation") else 2
+
+
 def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     """Dispatch a v2 subcommand; returns `None` if `args.command` is a v1 command."""
     cmd = getattr(args, "command", None)
@@ -1671,6 +1967,12 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_bench(args)
         if cmd == "atlas":
             return _run_atlas(args)
+        if cmd == "mirror":
+            return _run_mirror(args)
+        if cmd == "vision":
+            return _run_vision(args)
+        if cmd == "search":
+            return _run_search(args)
         if cmd in ("vault-index", "vault-search"):
             try:
                 return _run_vault_index(args) if cmd == "vault-index" else _run_vault_search(args)
