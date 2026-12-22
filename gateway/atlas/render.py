@@ -359,7 +359,7 @@ button, input, select { font: inherit; color: inherit; }
 .flow-card .flow-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }
 
 .tier-strip {
-  display: grid; grid-template-columns: repeat(6, minmax(120px, 1fr));
+  display: grid; grid-template-columns: repeat(5, minmax(140px, 1fr));
   gap: 8px; margin-bottom: 14px; overflow-x: auto;
 }
 .tier-pill-box {
@@ -502,6 +502,7 @@ ATLAS_JS = r"""
     tab: "map",
     query: "",
     statusFilter: "all",       // all | live | planned
+    layerFilter: "all",        // all | layer.id
     boundaryFilter: "all",
     showArrows: true,
     expandSubpackages: false,
@@ -511,7 +512,7 @@ ATLAS_JS = r"""
     catalogSort: "layer",
     catalogAsc: true,
     edgeFilter: "live",        // live | all
-    threatFilter: "all",       // all | vulnerable | partial | out_of_scope
+    threatFilter: "all",       // all | partial | out_of_scope
     drawerId: null,
   };
 
@@ -633,7 +634,7 @@ ATLAS_JS = r"""
       return [
         el("p", { class: "eyebrow", text: "Component Inspector" }),
         el("h3", { text: "Select a module" }),
-        el("p", { class: "summary", text: "Click any live or planned module card to inspect its privacy boundary, AST-extracted symbols, incoming/outgoing dependencies, guarantees, and caveats." }),
+        el("p", { class: "summary", text: "Click any live module card to inspect its privacy boundary, AST-extracted symbols, incoming/outgoing dependencies, guarantees, and caveats." }),
       ];
     }
 
@@ -655,7 +656,7 @@ ATLAS_JS = r"""
         c.loc > 0 ? el("span", { class: "tag", text: c.loc + " LOC" }) : null,
       ),
       el("h3", { text: c.name }),
-      el("p", { class: "mono muted", text: c.rel_path ? "gateway/" + c.rel_path : "Optional / conceptual tier" }),
+      el("p", { class: "mono muted", text: c.rel_path ? "gateway/" + c.rel_path : "Conceptual module" }),
       el("p", { class: "summary", text: c.summary }),
     ];
 
@@ -699,7 +700,7 @@ ATLAS_JS = r"""
       nodes.push(el("h4", { text: "Live Public Symbols (" + ((c.classes || []).length + (c.functions || []).length) + ")" }),
         el("div", { class: "sym-list" }, symItems));
     } else if (c.planned_symbols && c.planned_symbols.length) {
-      nodes.push(el("h4", { text: "Planned v2 Contracts / Symbols" }),
+      nodes.push(el("h4", { text: "Planned Contracts / Symbols" }),
         el("div", { class: "pill-row" }, c.planned_symbols.map((s) => el("span", { class: "tag", text: s }))));
     }
 
@@ -794,6 +795,7 @@ ATLAS_JS = r"""
     return (DATA.components || []).filter((c) => {
       if (!state.expandSubpackages && !c.map_primary) return false;
       if (state.statusFilter !== "all" && c.status !== state.statusFilter) return false;
+      if (state.layerFilter !== "all" && c.layer !== state.layerFilter) return false;
       if (state.boundaryFilter !== "all" && c.privacy_boundary !== state.boundaryFilter) return false;
       return true;
     });
@@ -806,11 +808,11 @@ ATLAS_JS = r"""
     // KPI strip
     const kpiGrid = el("div", { class: "grid grid-kpi section" },
       kpi("Live Modules", String(s.live_modules || 0), (s.total_live_loc || 0).toLocaleString() + " LOC via AST", "ok"),
-      kpi("Roadmap / Opt-In Tiers", String(s.planned_modules || 0), "Optional future / opt-in tiers", "accent"),
+      kpi("Active Products", "3", "Connector · Ops · Vault Airlock + Local Engine", "accent"),
       kpi("Public Symbols", String((s.total_live_classes || 0) + (s.total_live_functions || 0)),
         (s.total_live_classes || 0) + " classes · " + (s.total_live_functions || 0) + " functions"),
-      kpi("Dependency Edges", String(s.live_edge_count || 0), s.total_edge_count + " incl. planned v2"),
-      kpi("Data-Flow Scenarios", String(s.flow_count || 0), "Live Mode A/B + v2 Tiers 0–3"),
+      kpi("Dependency Edges", String(s.live_edge_count || 0), "Live static AST imports"),
+      kpi("Data-Flow Walkthroughs", String(s.flow_count || 0), "3 Products + Schema SQL + Proxy"),
       kpi("Catalog Coverage",
         s.coverage_ok ? "100%" : ((DATA.parse_errors || []).length ? "ERROR" : "DRIFT"),
         s.coverage_ok
@@ -824,11 +826,23 @@ ATLAS_JS = r"""
     const liveCount = allComps.filter((c) => c.status === "live").length;
     const plannedCount = allComps.filter((c) => c.status === "planned").length;
 
-    const statusChips = chipGroup([
-      ["all", "All", allComps.length],
-      ["live", "Live on disk", liveCount],
-      ["planned", "Optional / Roadmap", plannedCount],
-    ], state.statusFilter, (v) => { state.statusFilter = v; render(); });
+    const primaryFilterChips = plannedCount > 0
+      ? chipGroup([
+          ["all", "All", allComps.length],
+          ["live", "Live on disk", liveCount],
+          ["planned", "Planned", plannedCount],
+        ], state.statusFilter, (v) => { state.statusFilter = v; render(); })
+      : chipGroup(
+          [["all", "All groups", allComps.length]].concat(
+            (DATA.layers || []).map((l) => [
+              l.id,
+              l.short,
+              allComps.filter((c) => c.layer === l.id).length,
+            ])
+          ),
+          state.layerFilter,
+          (v) => { state.layerFilter = v; render(); }
+        );
 
     const boundaryOptions = [["all", "All boundaries"]];
     for (const [bKey, bMeta] of Object.entries(BOUNDARY_META)) {
@@ -853,7 +867,7 @@ ATLAS_JS = r"""
         }),
         "Expand subpackages"));
 
-    wrap.appendChild(el("div", { class: "toolbar" }, statusChips, toggles));
+    wrap.appendChild(el("div", { class: "toolbar" }, primaryFilterChips, toggles));
     wrap.appendChild(el("div", { class: "toolbar" }, boundaryChips));
 
     const visible = visibleMapComponents();
@@ -866,7 +880,11 @@ ATLAS_JS = r"""
       diagram.appendChild(svg("svg", { class: "edges", "aria-hidden": "true" }));
     }
 
-    for (const layer of (DATA.layers || [])) {
+    const visibleLayers = state.layerFilter === "all"
+      ? (DATA.layers || [])
+      : (DATA.layers || []).filter((l) => l.id === state.layerFilter);
+
+    for (const layer of visibleLayers) {
       const layerNodes = visible.filter((c) => c.layer === layer.id);
       const band = el("div", { class: "layer-band tone-" + layer.tone },
         el("div", { class: "layer-meta" },
@@ -876,22 +894,28 @@ ATLAS_JS = r"""
         el("div", { class: "layer-nodes" },
           layerNodes.length
             ? layerNodes.map((c) => buildNodeCard(c, layer.tone, sel, outSet, inSet))
-            : el("span", { class: "muted", style: "font-size:12px;padding:6px 0;", text: "No modules match active filter in this layer." })));
+            : el("span", { class: "muted", style: "font-size:12px;padding:6px 0;", text: "No modules match active filter in this group." })));
       diagram.appendChild(band);
     }
 
-    const legend = el("div", { class: "legend-bar" },
+    const legendItems = [
       el("span", null, el("i", { class: "legend-line" }), "Selected imports (outgoing)"),
       el("span", null, el("i", { class: "legend-line in" }), "Imported by (incoming)"),
-      el("span", null, el("i", { class: "legend-line planned" }), "Planned v2 dependency"),
-      el("span", null, el("i", { class: "legend-dot", style: "border:1px dashed var(--accent-2);" }), "Dashed border = planned v2 module"));
+    ];
+    if (plannedCount > 0) {
+      legendItems.push(
+        el("span", null, el("i", { class: "legend-line planned" }), "Planned dependency"),
+        el("span", null, el("i", { class: "legend-dot", style: "border:1px dashed var(--accent-2);" }), "Dashed border = planned module")
+      );
+    }
+    const legend = el("div", { class: "legend-bar" }, legendItems);
 
     const inspector = el("aside", { class: "panel panel-pad inspector", id: "map-inspector", "aria-label": "Component Inspector" },
       buildInspectorContent(state.selectedId, false));
 
     wrap.appendChild(section(
-      "Layered Privacy & Component Map",
-      "Click any module to highlight live AST & planned dependency arrows and inspect boundaries.",
+      "3 Products + Shared Local Engine Architecture Map",
+      "Click any module to highlight live AST dependency arrows and inspect privacy boundaries.",
       el("div", { class: "map-layout" },
         el("div", null, diagram, legend),
         inspector)));
@@ -909,7 +933,7 @@ ATLAS_JS = r"""
     }
     if (!matchesQuery(...compSearchableText(c))) cls += " dim";
 
-    let locLabel = c.status === "live" ? c.loc + " LOC" : "roadmap";
+    let locLabel = c.status === "live" ? c.loc + " LOC" : "plan";
     if (!state.expandSubpackages && c.rel_path && c.rel_path.endsWith("/__init__.py") && c.subpackage && DATA.subpackages && DATA.subpackages[c.subpackage]) {
       const sp = DATA.subpackages[c.subpackage];
       locLabel = sp.modules + " files · " + sp.loc + " LOC";
@@ -971,7 +995,6 @@ ATLAS_JS = r"""
       const isIn = sel && edge.to === sel;
       const isHot = isOut || isIn;
 
-      // When no selection is active, only draw edges cleanly without overwhelming clutter.
       let d;
       if (Math.abs((a.y + a.h / 2) - (b.y + b.h / 2)) < 20) {
         const leftToRight = a.x < b.x;
@@ -1182,7 +1205,7 @@ ATLAS_JS = r"""
       el("table", null,
         el("thead", null, el("tr", null,
           sortHeader("name", "Module / Path"),
-          sortHeader("layer", "Layer / Tier"),
+          sortHeader("layer", "Product / Group"),
           sortHeader("status", "Status"),
           el("th", { text: "Privacy Boundary" }),
           sortHeader("loc", "LOC"),
@@ -1212,7 +1235,7 @@ ATLAS_JS = r"""
 
     wrap.appendChild(section(
       "Module Catalog (" + rows.length + " shown)",
-      "Live AST-extracted inventory merged with planned v2 modules. Click any row to open the Inspector.",
+      "Live AST-extracted inventory of every module under gateway/. Click any row to open the Inspector.",
       el("div", { class: "toolbar" }, statusChips),
       table));
 
@@ -1225,7 +1248,7 @@ ATLAS_JS = r"""
 
     const edgeChips = chipGroup([
       ["live", "Live AST Imports", allEdges.filter((e) => e.kind === "live").length],
-      ["all", "All (Live + Planned)", allEdges.length],
+      ["all", "All Edges", allEdges.length],
     ], state.edgeFilter, (v) => { state.edgeFilter = v; render(); });
 
     const edgeTable = el("div", { class: "panel table-wrap" },
@@ -1233,7 +1256,7 @@ ATLAS_JS = r"""
         el("thead", null, el("tr", null,
           el("th", { text: "Source Module" }),
           el("th", { text: "Imports / Depends On" }),
-          el("th", { text: "Layer Flow" }),
+          el("th", { text: "Group Flow" }),
           el("th", { text: "Kind" }))),
         el("tbody", null, edges.map((e) => {
           const src = BY_ID[e.from];
@@ -1249,7 +1272,7 @@ ATLAS_JS = r"""
 
     wrap.appendChild(section(
       "Intra-Package Dependency Matrix (" + edges.length + " edges)",
-      "Extracted statically via Python ast.parse without executing code. Root v1 modules maintain a strict acyclic DAG.",
+      "Extracted statically via Python ast.parse without executing code. Package imports maintain a strict acyclic DAG.",
       el("div", { class: "toolbar" }, edgeChips),
       edgeTable));
 
@@ -1262,13 +1285,12 @@ ATLAS_JS = r"""
     const wrap = el("div");
     const tiers = DATA.tier_comparison || [];
     const toneMap = {
-      tier0_det: "tier0", tier1_local: "tier1", tier2a_tee: "tier2",
-      tier2b_zdr: "layer3", tier3a_airlock: "tier3", tier3b_splitter: "ops",
+      tier0_schema_exec: "tier0", tier1_local: "tier1", tier3a_airlock: "tier3",
     };
 
     wrap.appendChild(section(
-      "Tier 0 – Tier 3B Comparison",
-      "Match each task to the lowest-exposure tier that meets the quality bar. Never blur cryptographic TEE guarantees with contractual policy ZDR.",
+      "Active Privacy Tiers (Tier 0 Schema SQL · Tier 1 Local Engine · Tier 3A Airlock)",
+      "Match each workflow to the lowest-exposure active tier that meets the quality bar.",
       el("div", { class: "grid grid-cards" }, tiers.map((t) => {
         const tone = toneMap[t.id] || "tier0";
         const pillCls = t.status === "live" ? "pill-ok" : (t.status === "partial" ? "pill-tier0" : "pill-accent");
@@ -1296,7 +1318,6 @@ ATLAS_JS = r"""
 
     const threatChips = chipGroup([
       ["all", "All threats", (DATA.threat_matrix || []).length],
-      ["vulnerable", "Has Vulnerable Tier"],
       ["partial", "Has Partial / Caveat"],
       ["out_of_scope", "Out of Scope (Host OS)"],
     ], state.threatFilter, (v) => { state.threatFilter = v; render(); });
@@ -1306,7 +1327,7 @@ ATLAS_JS = r"""
         el("thead", null, el("tr", null,
           el("th", { text: "Threat / Failure Mode" }),
           tiers.map((t) => el("th", { text: t.tier })),
-          el("th", { text: "v2 Mitigation" }))),
+          el("th", { text: "Mitigation" }))),
         el("tbody", null, matrix.map((row) =>
           el("tr", null,
             el("td", null,
@@ -1362,7 +1383,8 @@ ATLAS_JS = r"""
     const pill = document.getElementById("status-pill");
     if (pill) {
       pill.className = "pill " + (s.coverage_ok ? "pill-ok" : "pill-warn");
-      pill.textContent = (s.live_modules || 0) + " live · " + (s.planned_modules || 0) + " planned · " + (s.total_live_loc || 0).toLocaleString() + " LOC";
+      const plannedPart = (s.planned_modules || 0) > 0 ? (" · " + s.planned_modules + " planned") : "";
+      pill.textContent = (s.live_modules || 0) + " live" + plannedPart + " · " + (s.total_live_loc || 0).toLocaleString() + " LOC";
       pill.title = "Generated " + (DATA.generated_at || "");
     }
     for (const btn of document.querySelectorAll(".tab")) {

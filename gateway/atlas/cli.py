@@ -2,6 +2,7 @@
 
 Usage:
     python3 -m gateway.atlas --check
+    python3 -m gateway.atlas --out docs/atlas.html
     python3 -m gateway.atlas --export docs/atlas.html
     python3 -m gateway.atlas --json /tmp/atlas.json
 """
@@ -54,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--export",
+        "--out",
+        dest="export",
         metavar="PATH.html",
         type=Path,
         default=None,
@@ -117,14 +120,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"atlas: exported HTML ({len(html):,} bytes, "
                 f"{snapshot['stats']['live_modules']} live / "
-                f"{snapshot['stats']['planned_modules']} optional-roadmap) -> {args.export}"
+                f"{snapshot['stats']['planned_modules']} planned) -> {args.export}"
             )
         if not args.check and not args.export and not args.json_out:
             s = snapshot["stats"]
             print(
                 f"ai-privacy-kit Atlas: {s['live_modules']} live modules ({s['total_live_loc']} LOC), "
-                f"{s['planned_modules']} optional roadmap items, {s['live_edge_count']} live AST edges, "
-                f"coverage_ok={s['coverage_ok']}. Use --check, --export, or --json."
+                f"{s['planned_modules']} planned modules, {s['live_edge_count']} live AST edges, "
+                f"coverage_ok={s['coverage_ok']}. Use --check, --out/--export, or --json."
             )
 
     return exit_code

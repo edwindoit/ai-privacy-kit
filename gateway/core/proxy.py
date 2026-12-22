@@ -69,7 +69,6 @@ from .contracts import (
     SensitivityLevel,
     SpendError,
     Tier,
-    Tier2BConsentError,
     UnknownPricingError,
     VALID_PRESETS,
     normalize_preset,
@@ -77,12 +76,6 @@ from .contracts import (
 )
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
 from .router import PrivacyRouter, TierAvailability
-from .splitter import (
-    InsufficientProviderIsolationError,
-    IsolationValidationError,
-    SemanticSplitter,
-    SplitterError,
-)
 from .telemetry import (
     AuditLedger,
     DEFAULT_RECENT_LIMIT,
@@ -93,17 +86,6 @@ from .telemetry import (
     open_parent_dir_nofollow,
     sanitize_audit_text,
     sanitize_error_code,
-)
-from .tier2_tee import (
-    AttestationPreflightError,
-    AttestedTransportError,
-    SingleShotViolationError,
-    SpendCapExceededError,
-    TeeClientError,
-    TeeTransportError,
-    Tier2TeeClient,
-    ToolUseNotAllowedError,
-    UnknownModelPricingError,
 )
 
 
@@ -642,12 +624,6 @@ def _resolve_settled_cost(
     if upstream_res is not None and upstream_res.actual_cost_usd is not None:
         return float(upstream_res.actual_cost_usd)
     if (
-        decision.tier == Tier.TIER_3B_SPLIT
-        and upstream_res is not None
-        and upstream_res.actual_cost_usd is None
-    ):
-        return worst
-    if (
         upstream_res is not None
         and (upstream_res.input_tokens > 0 or upstream_res.output_tokens > 0)
         and pricing_map
@@ -689,43 +665,6 @@ def _commit_reservation_safe(
         except SpendError:
             settled = reservation.reserved_usd
         return settled, exc
-
-
-def _compute_split_outbound_bytes(
-    audit_calls: Sequence[Any],
-    sub_results: Sequence[Any] = (),
-) -> int:
-    """Compute actual UTF-8 outbound bytes sent externally for Tier 3B cloud sub-queries."""
-    cloud_calls = [c for c in audit_calls if getattr(c, "model_tier", "local") != "local"]
-    if cloud_calls:
-        total = 0
-        for call in cloud_calls:
-            msgs = getattr(call, "messages", None) or ()
-            if msgs:
-                total += len(
-                    json.dumps(
-                        {"messages": list(msgs)},
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                )
-        return total
-    total = 0
-    for sr in sub_results:
-        call = getattr(sr, "provider_call", None)
-        msgs = getattr(call, "messages", None) if call is not None else None
-        if msgs:
-            total += len(
-                json.dumps(
-                    {"messages": list(msgs)},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            )
-        else:
-            q = getattr(getattr(sr, "sub_query", None), "query_text", "")
-            total += len(str(q).encode("utf-8"))
-    return total
 
 
 def _iter_openai_sse_text_chunks(
@@ -861,11 +800,6 @@ class HttpUpstreamDispatcher:
         self._opener = opener or build_safe_opener()
 
     def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
-        if request.decision.tier == Tier.TIER_3B_SPLIT:
-            raise EgressBlockedError(
-                "Single-endpoint HttpUpstreamDispatcher refuses raw Tier 3B split dispatch; "
-                "configure a dedicated multi-operator splitter dispatcher."
-            )
         endpoint = self._endpoints.get(request.decision.tier)
         if endpoint is None:
             raise UpstreamUnavailableError(
@@ -1012,51 +946,6 @@ class HttpUpstreamDispatcher:
         )
 
 
-def _iter_synthesized_chunks(
-    text: str,
-    *,
-    protocol: Literal["openai", "anthropic"],
-    chunk_chars: int = 128,
-) -> Iterator[str | tuple[int, str]]:
-    """Yield bounded streaming delta chunks from a locally synthesized response."""
-    if not text:
-        return
-    step = max(1, int(chunk_chars))
-    for start in range(0, len(text), step):
-        piece = text[start : start + step]
-        if protocol == "anthropic":
-            yield (0, piece)
-        else:
-            yield piece
-
-
-def _extract_splitter_prompt_and_context(request: UpstreamRequest) -> tuple[str, str]:
-    """Split a chat request into `(prompt, private_context)` for `SemanticSplitter.execute()`."""
-    last_user_idx: int | None = None
-    for idx, msg in enumerate(request.messages):
-        if msg.get("role", "").strip().lower() == "user" and msg.get("content", "").strip():
-            last_user_idx = idx
-
-    context_parts: list[str] = []
-    if request.system and request.system.strip():
-        context_parts.append(request.system.strip())
-
-    if last_user_idx is None:
-        combined = "\n\n".join(
-            msg["content"].strip() for msg in request.messages if msg.get("content", "").strip()
-        )
-        return combined, "\n\n".join(context_parts)
-
-    prompt = request.messages[last_user_idx]["content"].strip()
-    for idx, msg in enumerate(request.messages):
-        if idx == last_user_idx:
-            continue
-        content = msg.get("content", "").strip()
-        if content:
-            context_parts.append(content)
-    return prompt, "\n\n".join(context_parts)
-
-
 def _resolve_result_provider_ids(upstream_res: UpstreamResult) -> tuple[str, ...]:
     raw_ids = upstream_res.metadata.get("provider_ids") if isinstance(upstream_res.metadata, Mapping) else None
     if isinstance(raw_ids, (list, tuple)):
@@ -1071,16 +960,9 @@ class MultiTierDispatcher:
 
     - `Tier.TIER_1_LOCAL`: routes to `local_endpoint` (loopback/Tailscale-validated, never
       cloud fallback), `local_dispatcher`, or `local_callback`.
-    - `Tier.TIER_2A_TEE`: routes through `Tier2TeeClient` when configured (honoring verified
-      same-origin pre-flight, single-shot enforcement, and spend accounting; fails closed
-      with `UpstreamUnavailableError` if unconfigured or pre-flight fails).
     - `Tier.TIER_3A_AIRLOCK`: routes the already Airlock-masked `UpstreamRequest` through
       `airlock_dispatcher` or `airlock_endpoint` (preserving streaming and non-streaming
       `StreamRehydrator` behavior).
-    - `Tier.TIER_3B_SPLIT`: routes through `SemanticSplitter` when configured — local
-      decomposition, multi-operator dispatch, and local synthesis; returns an `UpstreamResult`
-      whose `chunks` stream cleanly into OpenAI (`[DONE]`) or Anthropic (`message_stop`) SSE
-      when `request.stream=True`.
     """
 
     def __init__(
@@ -1089,23 +971,10 @@ class MultiTierDispatcher:
         local_endpoint: UpstreamEndpoint | None = None,
         local_dispatcher: UpstreamDispatcher | None = None,
         local_callback: Callable[[UpstreamRequest], UpstreamResult] | None = None,
-        tee_client: Tier2TeeClient | None = None,
-        tee_urlopen_fn: Callable[..., Any] | None = None,
         airlock_endpoint: UpstreamEndpoint | None = None,
         airlock_dispatcher: UpstreamDispatcher | None = None,
-        splitter: SemanticSplitter | None = None,
-        proxy_spend_guard: SpendGuard | None = None,
-        tier2b_endpoint: UpstreamEndpoint | None = None,
-        tier2b_dispatcher: UpstreamDispatcher | None = None,
         opener: urllib.request.OpenerDirector | None = None,
-        stream_chunk_chars: int = 128,
     ) -> None:
-        if (
-            isinstance(stream_chunk_chars, bool)
-            or not isinstance(stream_chunk_chars, int)
-            or stream_chunk_chars < 1
-        ):
-            raise ContractValidationError("stream_chunk_chars must be an integer >= 1.")
         self._opener = opener or build_safe_opener()
         self._local_endpoint = local_endpoint
         self._local_http = (
@@ -1115,36 +984,19 @@ class MultiTierDispatcher:
         )
         self._local_dispatcher = local_dispatcher
         self._local_callback = local_callback
-        self._tee_client = tee_client
-        self._tee_urlopen_fn = tee_urlopen_fn
         self._airlock_http = (
             HttpUpstreamDispatcher({Tier.TIER_3A_AIRLOCK: airlock_endpoint}, opener=self._opener)
             if airlock_endpoint is not None
             else None
         )
         self._airlock_dispatcher = airlock_dispatcher
-        self._splitter = splitter
-        self._proxy_spend_guard = proxy_spend_guard
-        self._tier2b_http = (
-            HttpUpstreamDispatcher({Tier.TIER_2B_POLICY_ZDR: tier2b_endpoint}, opener=self._opener)
-            if tier2b_endpoint is not None
-            else None
-        )
-        self._tier2b_dispatcher = tier2b_dispatcher
-        self._stream_chunk_chars = stream_chunk_chars
 
     def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
         tier = request.decision.tier
         if tier == Tier.TIER_1_LOCAL:
             return self._dispatch_local(request)
-        if tier == Tier.TIER_2A_TEE:
-            return self._dispatch_tee(request)
         if tier == Tier.TIER_3A_AIRLOCK:
             return self._dispatch_airlock(request)
-        if tier == Tier.TIER_3B_SPLIT:
-            return self._dispatch_split(request)
-        if tier == Tier.TIER_2B_POLICY_ZDR:
-            return self._dispatch_tier2b(request)
         raise UpstreamUnavailableError(
             f"Tier {tier.value!r} cannot be dispatched through chat proxy MultiTierDispatcher."
         )
@@ -1163,114 +1015,6 @@ class MultiTierDispatcher:
             "No local Tier 1 backend configured; refusing cloud fallback."
         )
 
-    def _dispatch_tee(self, request: UpstreamRequest) -> UpstreamResult:
-        if self._tee_client is None:
-            raise UpstreamUnavailableError(
-                "No Tier 2A attested TEE client configured; failing closed."
-            )
-
-        requested_model = (request.model or "").strip()
-        configured_model = self._tee_client.config.resolved_model().strip()
-        if (
-            requested_model
-            and requested_model.lower() != "default"
-            and requested_model != configured_model
-        ):
-            raise EgressBlockedError(
-                f"Tier 2A TEE model mismatch: requested model {requested_model!r} differs from "
-                f"configured TEE model {configured_model!r}; refusing dispatch before egress."
-            )
-
-        reservation = (
-            request.decision.reservation
-            if isinstance(request.decision.reservation, Reservation)
-            else None
-        )
-        msgs: list[dict[str, str]] = []
-        if request.system:
-            msgs.append({"role": "system", "content": request.system})
-        msgs.extend(dict(m) for m in request.messages)
-
-        extra_body: dict[str, Any] = {}
-        if "top_p" in request.extra_params:
-            extra_body["top_p"] = request.extra_params["top_p"]
-
-        eff_max_out: int | None = None
-        if request.max_tokens is not None:
-            eff_max_out = min(request.max_tokens, self._tee_client.config.max_output_tokens)
-
-        try:
-            tee_res = self._tee_client.complete(
-                msgs,
-                extra_body=extra_body or None,
-                max_output_tokens=eff_max_out,
-                urlopen_fn=self._tee_urlopen_fn,
-            )
-        except AttestationPreflightError as exc:
-            raise UpstreamUnavailableError(
-                f"Tier 2A TEE attestation pre-flight failed: {exc}"
-            ) from exc
-        except (AttestedTransportError, SingleShotViolationError, ToolUseNotAllowedError) as exc:
-            raise EgressBlockedError(f"Tier 2A TEE policy blocked request: {exc}") from exc
-        except TeeTransportError as exc:
-            if (
-                reservation is not None
-                and reservation.status == "reserved"
-                and reservation.dispatched_attempts == 0
-                and (exc.bytes_dispatched or exc.dispatched_attempts > 0)
-            ):
-                reservation.mark_dispatched(
-                    min(reservation.attempts, max(1, exc.dispatched_attempts))
-                )
-            if exc.status_code is None:
-                raise UpstreamUnavailableError(str(exc)) from exc
-            raise UpstreamDispatchError(str(exc)) from exc
-        except SpendCapExceededError as exc:
-            raise BudgetExceededError(f"Tier 2A TEE spend cap exceeded: {exc}") from exc
-        except UnknownModelPricingError as exc:
-            raise UnknownPricingError(f"Tier 2A TEE model pricing unknown: {exc}") from exc
-        except TeeClientError as exc:
-            raise UpstreamDispatchError(f"Tier 2A TEE execution failed: {exc}") from exc
-
-        if (
-            reservation is not None
-            and reservation.status == "reserved"
-            and reservation.dispatched_attempts == 0
-        ):
-            reservation.mark_dispatched(
-                min(reservation.attempts, max(1, tee_res.attempts))
-            )
-
-        chunks = (
-            _iter_synthesized_chunks(
-                tee_res.content,
-                protocol=request.protocol,
-                chunk_chars=self._stream_chunk_chars,
-            )
-            if request.stream
-            else None
-        )
-        return UpstreamResult(
-            provider_id=tee_res.provider_id,
-            model=tee_res.model,
-            content=tee_res.content,
-            chunks=chunks,
-            input_tokens=tee_res.input_tokens,
-            output_tokens=tee_res.output_tokens,
-            finish_reason="end_turn" if request.protocol == "anthropic" else "stop",
-            actual_cost_usd=tee_res.actual_cost_usd,
-            metadata={
-                "tier": Tier.TIER_2A_TEE.value,
-                "provider_profile": tee_res.provider_profile,
-                "upstream_operator_id": tee_res.upstream_operator_id,
-                "attestation_mechanism": tee_res.attestation_mechanism,
-                "transport_verified": tee_res.transport_verified,
-                "verification_basis": tee_res.verification_basis,
-                "provider_ids": (tee_res.provider_id,),
-            },
-            exact_cost_settled=True,
-        )
-
     def _dispatch_airlock(self, request: UpstreamRequest) -> UpstreamResult:
         if self._airlock_dispatcher is not None:
             return self._airlock_dispatcher.dispatch(request)
@@ -1278,248 +1022,6 @@ class MultiTierDispatcher:
             return self._airlock_http.dispatch(request)
         raise UpstreamUnavailableError(
             "No Tier 3A Airlock frontier backend configured."
-        )
-
-    @staticmethod
-    def _mark_split_dispatched_if_needed(
-        reservation: Reservation | None,
-        audit_calls: Sequence[Any],
-        *,
-        attempts: int = 1,
-        force: bool = False,
-    ) -> bool:
-        has_cloud = force or any(
-            getattr(c, "model_tier", "local") != "local" for c in audit_calls
-        )
-        if not has_cloud:
-            return False
-        if (
-            reservation is not None
-            and reservation.status == "reserved"
-            and reservation.dispatched_attempts == 0
-        ):
-            reservation.mark_dispatched(min(reservation.attempts, max(1, attempts)))
-        return True
-
-    def _attach_split_error_telemetry(
-        self,
-        exc: Exception,
-        reservation: Reservation | None,
-        audit_calls: Sequence[Any],
-        *,
-        shared_guard: bool,
-        decision: RoutingDecision,
-    ) -> None:
-        cloud_calls = [c for c in audit_calls if getattr(c, "model_tier", "local") != "local"]
-        dispatched = bool(cloud_calls)
-        if dispatched and not shared_guard:
-            self._mark_split_dispatched_if_needed(reservation, audit_calls, attempts=1)
-        setattr(exc, "_proxy_dispatched", dispatched)
-        setattr(
-            exc,
-            "_proxy_bytes_outbound",
-            _compute_split_outbound_bytes(audit_calls) if dispatched else 0,
-        )
-        setattr(exc, "_proxy_cost_already_committed", shared_guard)
-        if dispatched and shared_guard:
-            committed_est = 0.0
-            for call in cloud_calls:
-                meta = getattr(call, "metadata", None)
-                if isinstance(meta, Mapping) and isinstance(meta.get("cost_usd"), (int, float)):
-                    committed_est += float(meta["cost_usd"])
-                elif self._splitter is not None:
-                    ep = self._splitter.endpoints_by_provider.get(
-                        getattr(call, "provider_id", "")
-                    )
-                    if ep is not None:
-                        pricing = ep.pricing
-                        if pricing is None and self._splitter.spend_guard is not None:
-                            try:
-                                pricing = self._splitter.spend_guard.get_pricing(ep.model)
-                            except SpendError:
-                                pricing = None
-                        if pricing is not None:
-                            committed_est += pricing.estimate_cost_usd(
-                                _safe_nonneg_int(getattr(call, "input_tokens", 0)),
-                                ep.max_output_tokens,
-                            )
-            if committed_est <= 0.0:
-                committed_est = (
-                    reservation.per_attempt_worst_case_usd
-                    if reservation is not None
-                    else float(decision.estimated_max_cost_usd)
-                )
-            setattr(exc, "_proxy_actual_cost_usd", committed_est)
-
-    def _dispatch_split(self, request: UpstreamRequest) -> UpstreamResult:
-        if self._splitter is None:
-            raise UpstreamUnavailableError(
-                "No Tier 3B SemanticSplitter configured; failing closed."
-            )
-
-        reservation = (
-            request.decision.reservation
-            if isinstance(request.decision.reservation, Reservation)
-            else None
-        )
-        splitter_guard = getattr(self._splitter, "spend_guard", None)
-        reservation_guard = getattr(reservation, "_guard", None) if reservation is not None else None
-        outer_guard = (
-            reservation_guard
-            if reservation_guard is not None
-            else self._proxy_spend_guard
-        )
-        shared_guard = (
-            splitter_guard is not None
-            and outer_guard is not None
-            and splitter_guard is outer_guard
-        )
-        if shared_guard and reservation is not None and reservation.status == "reserved":
-            reservation.release()
-
-        prompt, private_context = _extract_splitter_prompt_and_context(request)
-        if isinstance(request.session_id, str) and request.session_id.strip():
-            session_key = request.session_id.strip()
-        elif isinstance(request.extra_params.get("session_id"), str) and request.extra_params["session_id"].strip():
-            session_key = request.extra_params["session_id"].strip()
-        else:
-            session_key = request.request_id
-
-        audit_calls: list[Any] = []
-        try:
-            split_res = self._splitter.execute(
-                prompt,
-                private_context=private_context,
-                request_id=request.request_id,
-                session_key=session_key,
-                audit_calls_out=audit_calls,
-            )
-        except (InsufficientProviderIsolationError, IsolationValidationError, EgressBlockedError) as exc:
-            out_exc: Exception = (
-                exc
-                if isinstance(exc, EgressBlockedError)
-                else EgressBlockedError(f"Tier 3B splitter isolation check failed: {exc}")
-            )
-            self._attach_split_error_telemetry(
-                out_exc,
-                reservation,
-                audit_calls,
-                shared_guard=shared_guard,
-                decision=request.decision,
-            )
-            if out_exc is exc:
-                raise
-            raise out_exc from exc
-        except (BudgetExceededError, UnknownPricingError, SpendError) as exc:
-            self._attach_split_error_telemetry(
-                exc,
-                reservation,
-                audit_calls,
-                shared_guard=shared_guard,
-                decision=request.decision,
-            )
-            raise
-        except SplitterError as exc:
-            out_exc = UpstreamDispatchError(f"Tier 3B splitter execution failed: {exc}")
-            self._attach_split_error_telemetry(
-                out_exc,
-                reservation,
-                audit_calls,
-                shared_guard=shared_guard,
-                decision=request.decision,
-            )
-            raise out_exc from exc
-        except Exception as exc:
-            out_exc = UpstreamDispatchError(f"Tier 3B splitter dispatch failed: {exc}")
-            self._attach_split_error_telemetry(
-                out_exc,
-                reservation,
-                audit_calls,
-                shared_guard=shared_guard,
-                decision=request.decision,
-            )
-            raise out_exc from exc
-
-        if not shared_guard and split_res.sub_results:
-            self._mark_split_dispatched_if_needed(
-                reservation,
-                audit_calls,
-                attempts=split_res.rounds_executed,
-                force=True,
-            )
-
-        any_unpriced_cloud = False
-        if split_res.sub_results and self._splitter.spend_guard is None:
-            for sr in split_res.sub_results:
-                ep = self._splitter.endpoints_by_provider.get(sr.provider_call.provider_id)
-                if ep is None or ep.pricing is None:
-                    any_unpriced_cloud = True
-                    break
-            if not any_unpriced_cloud:
-                for call in audit_calls:
-                    if getattr(call, "model_tier", "local") != "local":
-                        ep = self._splitter.endpoints_by_provider.get(call.provider_id)
-                        if ep is None or ep.pricing is None:
-                            any_unpriced_cloud = True
-                            break
-
-        cloud_bytes_outbound = _compute_split_outbound_bytes(
-            audit_calls, split_res.sub_results
-        )
-
-        provider_ids = tuple(
-            dict.fromkeys(sr.provider_call.provider_id for sr in split_res.sub_results)
-        )
-        if len(provider_ids) == 1:
-            primary_provider = provider_ids[0]
-        elif provider_ids:
-            primary_provider = "semantic-splitter:" + "+".join(provider_ids)
-        else:
-            primary_provider = "local-orchestrator"
-
-        in_tokens = sum(sr.provider_call.input_tokens for sr in split_res.sub_results) + sum(
-            lc.input_tokens for lc in split_res.local_calls
-        )
-        out_tokens = sum(sr.provider_call.output_tokens for sr in split_res.sub_results) + sum(
-            lc.output_tokens for lc in split_res.local_calls
-        )
-        answer = split_res.final_answer
-        chunks = (
-            _iter_synthesized_chunks(
-                answer,
-                protocol=request.protocol,
-                chunk_chars=self._stream_chunk_chars,
-            )
-            if request.stream
-            else None
-        )
-        return UpstreamResult(
-            provider_id=primary_provider,
-            model=request.model or request.decision.selected_model or "semantic-splitter",
-            content=answer,
-            chunks=chunks,
-            input_tokens=in_tokens,
-            output_tokens=out_tokens,
-            finish_reason="end_turn" if request.protocol == "anthropic" else "stop",
-            actual_cost_usd=None if any_unpriced_cloud else split_res.total_cost_usd,
-            metadata={
-                "tier": Tier.TIER_3B_SPLIT.value,
-                "rounds_executed": split_res.rounds_executed,
-                "sub_queries": len(split_res.sub_results),
-                "provider_ids": provider_ids or ("local-orchestrator",),
-            },
-            bytes_outbound=cloud_bytes_outbound,
-            cost_already_committed=shared_guard,
-            exact_cost_settled=not any_unpriced_cloud,
-        )
-
-    def _dispatch_tier2b(self, request: UpstreamRequest) -> UpstreamResult:
-        if self._tier2b_dispatcher is not None:
-            return self._tier2b_dispatcher.dispatch(request)
-        if self._tier2b_http is not None:
-            return self._tier2b_http.dispatch(request)
-        raise UpstreamUnavailableError(
-            "No Tier 2B policy-ZDR backend configured; failing closed."
         )
 
 
@@ -2096,10 +1598,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
         return cleaned
 
-    def _parse_tier2b_consent(self) -> bool:
-        raw = (self.headers.get("X-Privacy-Tier2b-Consent") or "").strip().lower()
-        return raw in ("1", "true", "yes")
-
     @staticmethod
     def _allowed_methods_for_path(route_path: str) -> str:
         if route_path in ("/health", "/v1/audit/recent"):
@@ -2368,7 +1866,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         extra_params = _extract_safe_extra_params(payload)
         sensitivity_override = self._parse_optional_sensitivity()
         session_id = self._parse_optional_session_id()
-        tier2b_consent = self._parse_tier2b_consent()
 
         envelope_msgs: list[dict[str, str]] = []
         if system_text:
@@ -2384,7 +1881,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 preset=preset,
                 sensitivity=sensitivity_override,
                 identifier_heavy=has_identifier_hints,
-                tier2b_request_consent=tier2b_consent,
                 session_id=session_id,
                 preferred_model=preferred_model,
             )
@@ -2420,7 +1916,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 latency_ms=(time.monotonic() - started) * 1000.0,
             )
             raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
-        except (Tier2BConsentError, EgressBlockedError, EgressPolicyError) as exc:
+        except (EgressBlockedError, EgressPolicyError) as exc:
             self._record_routing_failure(
                 request_id=request_id,
                 trace_id=trace_id,
@@ -2651,8 +2147,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             BudgetExceededError,
             UnknownPricingError,
             SpendError,
-            SpendCapExceededError,
-            UnknownModelPricingError,
         ) as exc:
             _settle_and_audit_dispatch_error(
                 exc, outcome="blocked_budget", error_code="spend_blocked"
@@ -2755,13 +2249,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 reservation.release()
             settled_cost = actual_cost
         else:
-            use_include_failed = not (
-                upstream_res.exact_cost_settled
-                or (
-                    decision.tier == Tier.TIER_3B_SPLIT
-                    and upstream_res.actual_cost_usd is None
-                )
-            )
+            use_include_failed = not upstream_res.exact_cost_settled
             settled_cost, commit_err = _commit_reservation_safe(
                 reservation,
                 actual_cost,
@@ -2929,10 +2417,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             use_include_failed = not (
                 failed
                 or upstream_res.exact_cost_settled
-                or (
-                    decision.tier == Tier.TIER_3B_SPLIT
-                    and upstream_res.actual_cost_usd is None
-                )
             )
             settled_cost, commit_err = _commit_reservation_safe(
                 reservation,

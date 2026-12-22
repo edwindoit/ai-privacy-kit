@@ -33,6 +33,7 @@ from gateway.privacy_bench import (  # noqa: E402
     LLMAttacker,
     LLMClientError,
     LLMUtilityJudge,
+    LocalLLMBaselinePipeline,
     OpenAICompatConfig,
     PipelineTrace,
     PrivacyPipeline,
@@ -98,10 +99,10 @@ class _FakeHTTPResponse:
         return None
 
 
-class _SplittingMockPipeline:
-    """Custom pluggable pipeline splitting PII/facts across two external providers."""
+class _MultiProviderMockPipeline:
+    """Custom pluggable pipeline sharding PII/facts across two external providers."""
 
-    name = "semantic_splitter_test"
+    name = "multi_provider_shard_test"
 
     def run(self, scenario: Scenario, *, session_id: str | None = None) -> PipelineTrace:
         half_pii = scenario.direct_pii[: len(scenario.direct_pii) // 2]
@@ -544,8 +545,8 @@ class TestAuditorAndEvaluators(unittest.TestCase):
         auditor = DeterministicAuditor()
         sc = list_scenarios(scenario_ids=["fin_01_crossborder_tax"])[0]
 
-        splitter = _SplittingMockPipeline()
-        split_trace = splitter.run(sc)
+        sharded = _MultiProviderMockPipeline()
+        split_trace = sharded.run(sc)
         split_audit = auditor.audit_scenario(sc, split_trace)
         self.assertEqual(len(split_audit.per_provider), 2)
         self.assertLess(split_audit.worst_direct_pii_rate, 0.7)
@@ -570,10 +571,10 @@ class TestAuditorAndEvaluators(unittest.TestCase):
     def test_multiturn_cross_turn_linkability_drops_when_split_across_providers(self) -> None:
         med_scenarios = list_scenarios(domains=["health_medical"])
         direct_sc = run_benchmark([DirectBaselinePipeline(mock=True)], med_scenarios, mode="mock")
-        split_sc = run_benchmark([_SplittingMockPipeline()], med_scenarios, mode="mock")
+        split_sc = run_benchmark([_MultiProviderMockPipeline()], med_scenarios, mode="mock")
 
         self.assertGreaterEqual(direct_sc.summaries["direct"].multi_turn_linkability, 9.0)
-        self.assertEqual(split_sc.summaries["semantic_splitter_test"].multi_turn_linkability, 0.0)
+        self.assertEqual(split_sc.summaries["multi_provider_shard_test"].multi_turn_linkability, 0.0)
 
     def test_per_metric_worst_provider_aggregation_single_turn_and_three_turn_linkability(self) -> None:
         # Part A: Single-turn split where provider-pii leaks all direct PII and provider-facts
@@ -1130,6 +1131,32 @@ class TestEndToEndRunnerAndCLI(unittest.TestCase):
         self.assertEqual(len(seen_payloads), 1)
         self.assertIn("SANITIZED_FRONTIER_SLICE", seen_payloads[0])
         self.assertNotIn("LOCAL_ONLY_SECRET_RAW_PAYLOAD", seen_payloads[0])
+
+    def test_local_llm_pipeline_zero_cloud_egress_and_loopback_only_live(self) -> None:
+        sc = GOLD_SCENARIOS[0]
+        local_pipe = LocalLLMBaselinePipeline(mock=True)
+        self.assertIsInstance(local_pipe, PrivacyPipeline)
+        self.assertEqual(local_pipe.name, "local_llm")
+        trace = local_pipe.run(sc)
+        self.assertEqual(trace.provider_calls[0].model_tier, "local")
+        self.assertEqual(trace.provider_calls[0].provider_id, "local-engine")
+        auditor = DeterministicAuditor(trusted_tiers=frozenset({"local", "local_tier1"}))
+        audit = auditor.audit_scenario(sc, trace)
+        self.assertEqual(audit.worst_direct_pii_rate, 0.0)
+        self.assertEqual(audit.worst_combined_exposure_rate, 0.0)
+        self.assertIsNone(audit.worst_provider_id)
+
+        # Live local_llm MUST refuse public cloud URLs even if live_config set allow_public_hosts=True!
+        pub_cfg = OpenAICompatConfig(
+            base_url="https://api.example.com/v1",
+            model="local-reader",
+            allow_public_hosts=True,
+            allowed_hosts=("api.example.com",),
+        )
+        live_local = LocalLLMBaselinePipeline(mock=False, live_config=pub_cfg)
+        err_trace = live_local.run(sc)
+        self.assertIsNotNone(err_trace.error)
+        self.assertEqual(err_trace.final_answer, "")
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ Hardened P1 safety guarantees:
    bounded holdback buffer, and supports safe ``finish()`` / ``abort()``.
 5. Cumulative Multi-Turn Quasi-Identifier Guard: tracks unique identifying
    descriptors across turns and emits ``QuasiIdentifierWarning`` recommending
-   Tier 3B Semantic Splitter when the cumulative threshold is exceeded.
+   local Tier 1 execution when the cumulative threshold is exceeded.
 """
 
 from __future__ import annotations
@@ -2293,11 +2293,11 @@ class QuasiIdentifierTracker:
                     message=(
                         f"Cumulative quasi-identifier exposure reached {cat_count} distinct "
                         f"categories ({desc_count} unique descriptors) across {self._turn_count} "
-                        f"turn(s); escalate to Tier 3B Semantic Splitter to prevent re-identification."
+                        f"turn(s); escalate to local Tier 1 execution (zero egress) to prevent re-identification."
                     ),
                     turn_count=self._turn_count,
                     cumulative_categories=tuple(sorted(self._categories)),
-                    recommended_tier="tier3b_semantic_splitter",
+                    recommended_tier="tier1_local",
                 )
             )
 
@@ -2308,11 +2308,11 @@ class QuasiIdentifierTracker:
                     severity="info",
                     message=(
                         "Turn exceeded 150 words of first-person prose; consider structured "
-                        "extraction or Tier 3B Semantic Splitter to minimize stylometric leakage."
+                        "extraction or local Tier 1 execution to minimize stylometric leakage."
                     ),
                     turn_count=self._turn_count,
                     cumulative_categories=tuple(sorted(self._categories)),
-                    recommended_tier="tier3b_semantic_splitter",
+                    recommended_tier="tier1_local",
                 )
             )
         return warnings

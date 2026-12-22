@@ -6,13 +6,17 @@ from __future__ import annotations
 import ast
 import dataclasses
 import http.server
+import io
+import json
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import unittest
 import urllib.request
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -46,24 +50,23 @@ from gateway.core import (  # noqa: E402
     SpendReservation,
     SqlPolicyViolationError,
     Tier,
-    Tier2BConsentError,
     TierAvailability,
     USER_PRESETS,
     UnknownPricingError,
     VALID_PRESETS,
     build_safe_opener,
-    check_tier2b_consent,
     classify_sensitivity,
     enforce_local_fallback_policy,
     evaluate_declarative_rubric,
     execute_restricted_sqlite,
     extract_sanitized_schema,
+    load_tabular_bytes,
     render_placeholder_template,
     validate_egress_url,
 )
 
 CORE_DIR = Path(core.__file__).resolve().parent
-TRACK_A_MODULES = ("__init__", "contracts", "egress", "router", "schema_exec")
+TRACK_A_MODULES = ("__init__", "contracts", "egress", "router", "schema_exec", "vault_index", "vault_gate")
 
 
 class CoreDagAndPurityTests(unittest.TestCase):
@@ -75,7 +78,9 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "egress": {"contracts"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
-            "__init__": {"contracts", "egress", "router", "schema_exec"},
+            "vault_index": {"contracts", "egress", "router", "telemetry"},
+            "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
+            "__init__": {"contracts", "egress", "router", "schema_exec", "vault_index", "vault_gate"},
         }
         for mod_name in TRACK_A_MODULES:
             path = CORE_DIR / f"{mod_name}.py"
@@ -140,15 +145,12 @@ class ContractsTests(unittest.TestCase):
             {
                 "TIER_0_SCHEMA_EXEC",
                 "TIER_1_LOCAL",
-                "TIER_2A_TEE",
-                "TIER_2B_POLICY_ZDR",
                 "TIER_3A_AIRLOCK",
-                "TIER_3B_SPLIT",
             },
         )
-        self.assertEqual(USER_PRESETS, ("local", "fast-private", "safe-frontier"))
-        self.assertEqual(VALID_PRESETS, ("auto", "local", "fast-private", "safe-frontier"))
-        self.assertEqual([p.value for p in Preset], ["auto", "local", "fast-private", "safe-frontier"])
+        self.assertEqual(USER_PRESETS, ("local", "safe-frontier"))
+        self.assertEqual(VALID_PRESETS, ("auto", "local", "safe-frontier"))
+        self.assertEqual([p.value for p in Preset], ["auto", "local", "safe-frontier"])
         self.assertEqual(
             [s.value for s in SensitivityLevel],
             ["low", "medium", "high", "strict"],
@@ -198,18 +200,6 @@ class ContractsTests(unittest.TestCase):
                 leaves_machine_summary="zero egress",
                 fallback_policy="frontier",
                 estimated_max_cost_usd=0.0,
-            )
-
-        # Tier 2B cannot be assigned to STRICT.
-        with self.assertRaises(ContractValidationError):
-            RoutingDecision(
-                tier=Tier.TIER_2B_POLICY_ZDR,
-                preset=Preset.FAST_PRIVATE,
-                reason="tier2b",
-                leaves_machine_summary="policy zdr",
-                fallback_policy="none",
-                estimated_max_cost_usd=0.01,
-                detected_sensitivity=SensitivityLevel.STRICT,
             )
 
         decision = RoutingDecision(
@@ -284,26 +274,6 @@ class EgressPolicyAndSpendGuardTests(unittest.TestCase):
         )
         with self.assertRaises(EgressPolicyError):
             enforce_local_fallback_policy("frontier", is_local_only=True, strict_reject=True)
-
-    def test_tier2b_consent_double_opt_in_and_strict_hard_block(self) -> None:
-        # Disabled by default.
-        with self.assertRaises(Tier2BConsentError):
-            check_tier2b_consent()
-        # Config-only is insufficient.
-        with self.assertRaises(Tier2BConsentError):
-            check_tier2b_consent(config_opt_in=True, request_consent=False, sensitivity=SensitivityLevel.LOW)
-        # Request-only is insufficient.
-        with self.assertRaises(Tier2BConsentError):
-            check_tier2b_consent(config_opt_in=False, request_consent=True, sensitivity=SensitivityLevel.LOW)
-        # Truthy non-booleans rejected.
-        with self.assertRaises(Tier2BConsentError):
-            check_tier2b_consent(config_opt_in=1, request_consent=True, sensitivity=SensitivityLevel.LOW)  # type: ignore[arg-type]
-        # STRICT is hard-blocked even with both opt-ins.
-        with self.assertRaises(Tier2BConsentError):
-            check_tier2b_consent(config_opt_in=True, request_consent=True, sensitivity=SensitivityLevel.STRICT)
-        # Non-STRICT with explicit double opt-in passes.
-        for level in (SensitivityLevel.LOW, SensitivityLevel.MEDIUM, SensitivityLevel.HIGH):
-            self.assertTrue(check_tier2b_consent(config_opt_in=True, request_consent=True, sensitivity=level))
 
     def test_spend_guard_unknown_pricing_and_retry_parallel_reservation(self) -> None:
         pricing = {
@@ -554,20 +524,13 @@ class EgressPolicyAndSpendGuardTests(unittest.TestCase):
 
 
 class PrivacyRouterTests(unittest.TestCase):
-    """Verify all 4 router presets (`local`, `fast-private`, `safe-frontier`, `auto`)."""
+    """Verify all 3 router presets (`local`, `safe-frontier`, `auto`)."""
 
     def setUp(self) -> None:
         self.router = PrivacyRouter()
         self.pricing = {
-            "tee-flash": ModelPricing(model="tee-flash", input_usd_per_1m=0.50, output_usd_per_1m=1.50),
-            "policy-zdr-default": ModelPricing(
-                model="policy-zdr-default", input_usd_per_1m=0.40, output_usd_per_1m=1.20
-            ),
             "frontier-airlock": ModelPricing(
                 model="frontier-airlock", input_usd_per_1m=2.00, output_usd_per_1m=6.00
-            ),
-            "frontier-split": ModelPricing(
-                model="frontier-split", input_usd_per_1m=2.00, output_usd_per_1m=6.00
             ),
         }
 
@@ -592,145 +555,23 @@ class PrivacyRouterTests(unittest.TestCase):
         self.assertEqual(d1.fallback_policy, "none")
         self.assertEqual(d1.estimated_max_cost_usd, 0.0)
 
-        # Local unavailable -> MUST fail closed (never silently escalate to TEE or frontier!).
+        # Local unavailable -> MUST fail closed (never silently escalate to frontier!).
         with self.assertRaises(LocalUnavailableError):
             self.router.route(
                 env_t1,
                 TierAvailability(
                     local_available=False,
-                    tee_available=True,
-                    tee_attested=True,
                     frontier_available=True,
                 ),
             )
 
-    def test_fast_private_preset_order_spend_guard_and_tier2b_consent(self) -> None:
-        # 1. Prefers Tier 0 for structured + declarative
-        d0 = self.router.route(
-            RequestEnvelope(
-                request_id="fp-0",
-                prompt="Filter invoices over 500",
-                preset=Preset.FAST_PRIVATE,
-                has_structured_data=True,
-                is_declarative_task=True,
-            ),
-            TierAvailability(local_available=True, local_fast=True, tee_available=True, tee_attested=True),
-        )
-        self.assertEqual(d0.tier, Tier.TIER_0_SCHEMA_EXEC)
-
-        # 2. Prefers fast Tier 1 over remote TEE
-        d1 = self.router.route(
-            RequestEnvelope(request_id="fp-1", prompt="Draft meeting bullets", preset=Preset.FAST_PRIVATE),
-            TierAvailability(local_available=True, local_fast=True, tee_available=True, tee_attested=True),
-        )
-        self.assertEqual(d1.tier, Tier.TIER_1_LOCAL)
-
-        # 3. Local slow/offline -> attested Tier 2A TEE subject to SpendGuard
+    def test_safe_frontier_preset_routes_tier0_and_tier3a_with_spend_guard(self) -> None:
         guard = SpendGuard(SpendBudget(max_cost_usd=0.50), pricing=self.pricing)
-        d2a = self.router.route(
-            RequestEnvelope(request_id="fp-2a", prompt="Summarize sensitive notes", preset=Preset.FAST_PRIVATE),
-            TierAvailability(
-                local_available=True,
-                local_fast=False,
-                tee_available=True,
-                tee_attested=True,
-                spend_guard=guard,
-            ),
-        )
-        self.assertEqual(d2a.tier, Tier.TIER_2A_TEE)
-        self.assertGreater(d2a.estimated_max_cost_usd, 0.0)
-
-        # 3b. Unpriced TEE model fails closed with UnknownPricingError
-        empty_guard = SpendGuard(SpendBudget(max_cost_usd=0.50), pricing={})
-        with self.assertRaises(UnknownPricingError):
-            self.router.route(
-                RequestEnvelope(request_id="fp-unpriced", prompt="Summarize notes", preset=Preset.FAST_PRIVATE),
-                TierAvailability(
-                    local_available=False,
-                    tee_available=True,
-                    tee_attested=True,
-                    spend_guard=empty_guard,
-                ),
-            )
-
-        # 3c. Over-budget TEE fails closed with BudgetExceededError
-        tiny_guard = SpendGuard(SpendBudget(max_cost_usd=0.00001), pricing=self.pricing)
-        with self.assertRaises(BudgetExceededError):
-            self.router.route(
-                RequestEnvelope(request_id="fp-over", prompt="Summarize notes", preset=Preset.FAST_PRIVATE),
-                TierAvailability(
-                    local_available=False,
-                    tee_available=True,
-                    tee_attested=True,
-                    spend_guard=tiny_guard,
-                ),
-            )
-
-        # 3d. Unattested TEE cannot be used
-        with self.assertRaises(EgressBlockedError):
-            self.router.route(
-                RequestEnvelope(request_id="fp-unattested", prompt="Summarize notes", preset=Preset.FAST_PRIVATE),
-                TierAvailability(local_available=False, tee_available=True, tee_attested=False),
-            )
-
-        # 4. Tier 2B requires BOTH config opt-in AND per-request consent AND sensitivity != STRICT
-        with self.assertRaises(Tier2BConsentError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="fp-2b-no-cfg",
-                    prompt="Summarize work memo",
-                    preset=Preset.FAST_PRIVATE,
-                    sensitivity=SensitivityLevel.MEDIUM,
-                    tier2b_request_consent=True,
-                ),
-                TierAvailability(
-                    local_available=False,
-                    tee_available=False,
-                    tier2b_available=True,
-                    tier2b_config_opt_in=False,
-                ),
-            )
-        with self.assertRaises(Tier2BConsentError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="fp-2b-strict",
-                    prompt="Interpret ferritin 18 and TSH 3.4 lab results",
-                    preset=Preset.FAST_PRIVATE,
-                    sensitivity=SensitivityLevel.STRICT,
-                    tier2b_request_consent=True,
-                ),
-                TierAvailability(
-                    local_available=False,
-                    tee_available=False,
-                    tier2b_available=True,
-                    tier2b_config_opt_in=True,
-                ),
-            )
-        d2b = self.router.route(
-            RequestEnvelope(
-                request_id="fp-2b-ok",
-                prompt="Summarize work memo",
-                preset=Preset.FAST_PRIVATE,
-                sensitivity=SensitivityLevel.MEDIUM,
-                tier2b_request_consent=True,
-            ),
-            TierAvailability(
-                local_available=False,
-                tee_available=False,
-                tier2b_available=True,
-                tier2b_config_opt_in=True,
-                spend_guard=guard,
-            ),
-        )
-        self.assertEqual(d2b.tier, Tier.TIER_2B_POLICY_ZDR)
-
-    def test_safe_frontier_preset_routes_tier0_tier3b_and_tier3a(self) -> None:
         avail = TierAvailability(
             local_available=True,
             frontier_available=True,
-            split_available=True,
-            split_distinct_operators=3,
             pricing=self.pricing,
+            spend_guard=guard,
         )
 
         # Structured table/rubric -> Tier 0
@@ -745,43 +586,19 @@ class PrivacyRouterTests(unittest.TestCase):
         )
         self.assertEqual(d0.tier, Tier.TIER_0_SCHEMA_EXEC)
 
-        # STRICT / HIGH semantic or multi-domain health/business -> Tier 3B Splitter
-        d3b_strict = self.router.route(
+        # STRICT/HIGH/MEDIUM/identifier-heavy -> Tier 3A Local Airlock
+        d3a_strict = self.router.route(
             RequestEnvelope(
-                request_id="sf-3b-strict",
+                request_id="sf-3a-strict",
                 prompt="Given ferritin 18, blood panel results, and new medication dosage, what follow-up tests?",
                 preset=Preset.SAFE_FRONTIER,
             ),
             avail,
         )
-        self.assertEqual(d3b_strict.tier, Tier.TIER_3B_SPLIT)
-        self.assertEqual(d3b_strict.detected_sensitivity, SensitivityLevel.STRICT)
+        self.assertEqual(d3a_strict.tier, Tier.TIER_3A_AIRLOCK)
+        self.assertEqual(d3a_strict.detected_sensitivity, SensitivityLevel.STRICT)
+        self.assertGreater(d3a_strict.estimated_max_cost_usd, 0.0)
 
-        d3b_multi = self.router.route(
-            RequestEnvelope(
-                request_id="sf-3b-multi",
-                prompt="Plan transition strategy combining health constraints and business contract renewal",
-                preset=Preset.SAFE_FRONTIER,
-                sensitivity=SensitivityLevel.MEDIUM,
-                multi_domain_context=True,
-            ),
-            avail,
-        )
-        self.assertEqual(d3b_multi.tier, Tier.TIER_3B_SPLIT)
-
-        # Insufficient distinct split operators -> fails closed (never silently downgrades STRICT to Airlock)
-        with self.assertRaises(EgressBlockedError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="sf-3b-blocked",
-                    prompt="Medical diagnosis and prescription review",
-                    preset=Preset.SAFE_FRONTIER,
-                    sensitivity=SensitivityLevel.STRICT,
-                ),
-                TierAvailability(frontier_available=True, split_available=True, split_distinct_operators=1),
-            )
-
-        # LOW/MEDIUM or identifier-heavy -> Tier 3A Airlock
         d3a_med = self.router.route(
             RequestEnvelope(
                 request_id="sf-3a-med",
@@ -793,17 +610,25 @@ class PrivacyRouterTests(unittest.TestCase):
         )
         self.assertEqual(d3a_med.tier, Tier.TIER_3A_AIRLOCK)
 
-        d3a_id = self.router.route(
-            RequestEnvelope(
-                request_id="sf-3a-id",
-                prompt="Rewrite executive email referencing contacts",
-                preset=Preset.SAFE_FRONTIER,
-                sensitivity=SensitivityLevel.HIGH,
-                identifier_heavy=True,
-            ),
-            avail,
-        )
-        self.assertEqual(d3a_id.tier, Tier.TIER_3A_AIRLOCK)
+        # Over-budget Airlock fails closed with BudgetExceededError
+        tiny_guard = SpendGuard(SpendBudget(max_cost_usd=0.00001), pricing=self.pricing)
+        with self.assertRaises(BudgetExceededError):
+            self.router.route(
+                RequestEnvelope(request_id="sf-over", prompt="Review contract", preset=Preset.SAFE_FRONTIER),
+                TierAvailability(local_available=False, frontier_available=True, spend_guard=tiny_guard),
+            )
+
+        # Frontier unavailable fails closed with EgressBlockedError
+        with self.assertRaises(EgressBlockedError):
+            self.router.route(
+                RequestEnvelope(
+                    request_id="sf-unavail",
+                    prompt="Review vendor DPA",
+                    preset=Preset.SAFE_FRONTIER,
+                    sensitivity=SensitivityLevel.MEDIUM,
+                ),
+                TierAvailability(local_available=True, frontier_available=False),
+            )
 
     def test_auto_preset_deterministic_classification_and_summary(self) -> None:
         # Hard secrets cannot be downgraded by explicit sensitivity=LOW.
@@ -836,10 +661,10 @@ class PrivacyRouterTests(unittest.TestCase):
         self.assertEqual(d1.tier, Tier.TIER_1_LOCAL)
         self.assertEqual(d1.fallback_policy, "none")
 
-        # Tight latency budget + slow local + attested TEE -> Tier 2A TEE
-        d2a = self.router.route(
+        # Tight latency budget + slow local + frontier -> Tier 3A Airlock
+        d3a_fast = self.router.route(
             RequestEnvelope(
-                request_id="auto-2a",
+                request_id="auto-3a-fast",
                 prompt="Summarize meeting notes",
                 preset=Preset.AUTO,
                 max_latency_ms=5_000,
@@ -847,59 +672,31 @@ class PrivacyRouterTests(unittest.TestCase):
             TierAvailability(
                 local_available=True,
                 local_fast=False,
-                tee_available=True,
-                tee_attested=True,
+                frontier_available=True,
                 pricing=self.pricing,
             ),
         )
-        self.assertEqual(d2a.tier, Tier.TIER_2A_TEE)
-        self.assertIn("TEE", d2a.leaves_machine_summary)
+        self.assertEqual(d3a_fast.tier, Tier.TIER_3A_AIRLOCK)
+        self.assertIn("pseudonymized", d3a_fast.leaves_machine_summary.lower())
 
-        # Complex frontier STRICT -> Tier 3B Splitter
-        d3b = self.router.route(
+        # Complex frontier request -> Tier 3A Airlock
+        d3a_frontier = self.router.route(
             RequestEnvelope(
-                request_id="auto-3b",
+                request_id="auto-3a-frontier",
                 prompt="Analyze blood panel ferritin and prescription interaction",
                 preset=Preset.AUTO,
                 needs_frontier_intelligence=True,
             ),
             TierAvailability(
                 local_available=True,
-                split_available=True,
-                split_distinct_operators=3,
+                frontier_available=True,
                 pricing=self.pricing,
             ),
         )
-        self.assertEqual(d3b.tier, Tier.TIER_3B_SPLIT)
-        self.assertIn("sub-queries", d3b.leaves_machine_summary)
+        self.assertEqual(d3a_frontier.tier, Tier.TIER_3A_AIRLOCK)
+        self.assertIn("pseudonymized", d3a_frontier.leaves_machine_summary.lower())
 
     def test_router_unknown_pricing_never_defaults_to_zero_for_paid_tiers(self) -> None:
-        # Tier 2A TEE without pricing or SpendGuard -> UnknownPricingError (never $0).
-        with self.assertRaises(UnknownPricingError):
-            self.router.route(
-                RequestEnvelope(request_id="np-2a", prompt="Summarize memo", preset=Preset.FAST_PRIVATE),
-                TierAvailability(local_available=False, tee_available=True, tee_attested=True, pricing={}),
-            )
-
-        # Tier 2B Policy ZDR without pricing -> UnknownPricingError (never $0).
-        with self.assertRaises(UnknownPricingError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="np-2b",
-                    prompt="Summarize memo",
-                    preset=Preset.FAST_PRIVATE,
-                    sensitivity=SensitivityLevel.MEDIUM,
-                    tier2b_request_consent=True,
-                ),
-                TierAvailability(
-                    local_available=False,
-                    tee_available=False,
-                    tier2b_available=True,
-                    tier2b_config_opt_in=True,
-                    pricing={},
-                ),
-            )
-
         # Tier 3A Airlock without pricing -> UnknownPricingError (never $0).
         with self.assertRaises(UnknownPricingError):
             self.router.route(
@@ -912,19 +709,7 @@ class PrivacyRouterTests(unittest.TestCase):
                 TierAvailability(frontier_available=True, pricing={}),
             )
 
-        # Tier 3B Split without pricing -> UnknownPricingError (never $0).
-        with self.assertRaises(UnknownPricingError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="np-3b",
-                    prompt="Medical diagnosis review",
-                    preset=Preset.SAFE_FRONTIER,
-                    sensitivity=SensitivityLevel.STRICT,
-                ),
-                TierAvailability(split_available=True, split_distinct_operators=2, pricing={}),
-            )
-
-        # AUTO with slow local + unpriced remote tiers never routes to unpriced paid tier as $0;
+        # AUTO with slow local + unpriced remote frontier never routes to unpriced paid tier as $0;
         # it blocks remote tiers with UnknownPricingError reason and safely falls back to Tier 1 local.
         auto_decision = self.router.route(
             RequestEnvelope(
@@ -936,14 +721,12 @@ class PrivacyRouterTests(unittest.TestCase):
             TierAvailability(
                 local_available=True,
                 local_fast=False,
-                tee_available=True,
-                tee_attested=True,
                 frontier_available=True,
                 pricing={},
             ),
         )
         self.assertEqual(auto_decision.tier, Tier.TIER_1_LOCAL)
-        self.assertIn(Tier.TIER_2A_TEE.value, auto_decision.blocked_tiers)
+        self.assertIn("safe_frontier", auto_decision.blocked_tiers)
 
     def test_router_enforces_stricter_per_request_budget_over_shared_guard(self) -> None:
         shared_guard = SpendGuard(
@@ -952,11 +735,7 @@ class PrivacyRouterTests(unittest.TestCase):
         )
         avail = TierAvailability(
             local_available=False,
-            tee_available=True,
-            tee_attested=True,
             frontier_available=True,
-            split_available=True,
-            split_distinct_operators=3,
             spend_guard=shared_guard,
             estimated_input_tokens=10_000,
             estimated_output_tokens=5_000,
@@ -968,53 +747,40 @@ class PrivacyRouterTests(unittest.TestCase):
                 RequestEnvelope(
                     request_id="sb-cost",
                     prompt="Summarize notes",
-                    preset=Preset.FAST_PRIVATE,
+                    preset=Preset.SAFE_FRONTIER,
                     budget=SpendBudget(max_cost_usd=0.001),
                 ),
                 avail,
             )
 
-        # 2. Request max_parallel_calls=1 blocks Tier 3B Split (needs >= 2 operators) despite shared guard allowing 5.
-        with self.assertRaises(BudgetExceededError):
-            self.router.route(
-                RequestEnvelope(
-                    request_id="sb-par",
-                    prompt="Analyze blood panel ferritin and prescription interaction",
-                    preset=Preset.SAFE_FRONTIER,
-                    sensitivity=SensitivityLevel.STRICT,
-                    budget=SpendBudget(max_cost_usd=5.00, max_parallel_calls=1),
-                ),
-                avail,
-            )
-
-        # 3. Request max_attempts=1 & max_parallel_calls=2 enforces min(...) over shared guard (4, 5).
+        # 2. Request max_attempts=1 enforces min(...) over shared guard (4).
         decision = self.router.route_and_reserve(
             RequestEnvelope(
                 request_id="sb-min",
                 prompt="Analyze blood panel ferritin and prescription interaction",
                 preset=Preset.SAFE_FRONTIER,
                 sensitivity=SensitivityLevel.STRICT,
-                budget=SpendBudget(max_cost_usd=1.00, max_attempts=1, max_parallel_calls=2),
+                budget=SpendBudget(max_cost_usd=1.00, max_attempts=1),
             ),
             avail,
         )
-        self.assertEqual(decision.tier, Tier.TIER_3B_SPLIT)
+        self.assertEqual(decision.tier, Tier.TIER_3A_AIRLOCK)
         self.assertIsNotNone(decision.reservation)
         self.assertEqual(decision.reservation.attempts, 1)
-        self.assertEqual(decision.reservation.parallel_calls, 2)
+        self.assertEqual(decision.reservation.parallel_calls, 1)
         decision.reservation.release()
 
     def test_router_route_and_reserve_is_atomic_under_concurrency(self) -> None:
-        # Each TEE call: (10k * $0.50 + 10k * $1.50) / 1e6 = $0.02.
+        # Each Airlock call (attempts=1): (5k * $2.00 + 5k * $6.00) / 1e6 = $0.04; wait let's use exact $0.02:
+        # (2_500 * $2.00 + 2_500 * $6.00) / 1e6 = ($5_000 + $15_000) / 1e6 = $0.02.
         # Cap $0.10 => strictly 5 concurrent route_and_reserve calls may succeed (no TOCTOU race).
-        shared_guard = SpendGuard(SpendBudget(max_cost_usd=0.10), pricing=self.pricing)
+        shared_guard = SpendGuard(SpendBudget(max_cost_usd=0.10, max_attempts=1), pricing=self.pricing)
         avail = TierAvailability(
             local_available=False,
-            tee_available=True,
-            tee_attested=True,
+            frontier_available=True,
             spend_guard=shared_guard,
-            estimated_input_tokens=10_000,
-            estimated_output_tokens=10_000,
+            estimated_input_tokens=2_500,
+            estimated_output_tokens=2_500,
         )
         barrier = threading.Barrier(20)
         decisions: list[RoutingDecision] = []
@@ -1025,7 +791,7 @@ class PrivacyRouterTests(unittest.TestCase):
             env = RequestEnvelope(
                 request_id=f"race-{idx}",
                 prompt="Summarize confidential notes",
-                preset=Preset.FAST_PRIVATE,
+                preset=Preset.SAFE_FRONTIER,
             )
             barrier.wait()
             try:
@@ -1046,7 +812,7 @@ class PrivacyRouterTests(unittest.TestCase):
         self.assertEqual(len(rejected), 15)
         self.assertAlmostEqual(shared_guard.reserved_usd, 0.10, places=6)
         for dec in decisions:
-            self.assertEqual(dec.tier, Tier.TIER_2A_TEE)
+            self.assertEqual(dec.tier, Tier.TIER_3A_AIRLOCK)
             self.assertIsInstance(dec.reservation, SpendReservation)
             self.assertEqual(dec.reservation.status, "reserved")
             dec.reservation.release()
@@ -1417,14 +1183,13 @@ class Tier0SchemaExecTests(unittest.TestCase):
         router = PrivacyRouter()
         avail = TierAvailability(
             local_available=False,
-            tee_available=True,
-            tee_attested=True,
-            tee_model="tee-decimal-test",
+            frontier_available=True,
+            airlock_model="airlock-decimal-test",
             estimated_input_tokens=333,
             estimated_output_tokens=777,
             pricing={
-                "tee-decimal-test": ModelPricing(
-                    model="tee-decimal-test",
+                "airlock-decimal-test": ModelPricing(
+                    model="airlock-decimal-test",
                     input_usd_per_1m=0.10,
                     output_usd_per_1m=0.30,
                 )
@@ -1433,10 +1198,10 @@ class Tier0SchemaExecTests(unittest.TestCase):
         env = RequestEnvelope(
             request_id="dec-exact-1",
             prompt="Summarize these notes",
-            preset=Preset.FAST_PRIVATE,
+            preset=Preset.SAFE_FRONTIER,
         )
         decision = router.route_and_reserve(env, avail)
-        self.assertEqual(decision.tier, Tier.TIER_2A_TEE)
+        self.assertEqual(decision.tier, Tier.TIER_3A_AIRLOCK)
         self.assertIsNotNone(decision.reservation)
         decision.reservation.release()
 
@@ -1499,7 +1264,7 @@ class Tier0SchemaExecTests(unittest.TestCase):
         )
         router = PrivacyRouter()
 
-        for preset in (Preset.AUTO, Preset.SAFE_FRONTIER, Preset.FAST_PRIVATE):
+        for preset in (Preset.AUTO, Preset.SAFE_FRONTIER):
             zero_env = RequestEnvelope(
                 request_id=f"tier0-zero-{preset.value}",
                 prompt="Compute totals by category.",
@@ -1534,6 +1299,413 @@ class Tier0SchemaExecTests(unittest.TestCase):
         self.assertEqual(ok.row_count, 1)
         with self.assertRaises(SchemaExecutionError):
             execute_restricted_sqlite({"t": [{"v": '"' * 46}]}, "SELECT v FROM t", max_result_bytes=100)
+
+
+def _build_zip_bytes(entries: dict[str, bytes], *, compress: int = zipfile.ZIP_DEFLATED) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compress) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _build_synthetic_xlsx(
+    sheets: list[tuple[str, str]],
+    *,
+    shared_strings_xml: str | None = None,
+    include_rels: bool = True,
+    extra_entries: dict[str, bytes] | None = None,
+) -> bytes:
+    entries: dict[str, bytes] = {}
+    if shared_strings_xml is not None:
+        entries["xl/sharedStrings.xml"] = shared_strings_xml.encode("utf-8")
+
+    wb_sheets_xml: list[str] = []
+    rel_xml_items: list[str] = []
+    for idx, (sheet_name, ws_xml) in enumerate(sheets, start=1):
+        rid = f"rId{idx}"
+        ws_rel_target = f"worksheets/sheet{idx}.xml"
+        entries[f"xl/{ws_rel_target}"] = ws_xml.encode("utf-8")
+        wb_sheets_xml.append(
+            f'<sheet name="{sheet_name}" sheetId="{idx}" r:id="{rid}"/>'
+        )
+        rel_xml_items.append(
+            f'<Relationship Id="{rid}" '
+            f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="{ws_rel_target}"/>'
+        )
+
+    entries["xl/workbook.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"<sheets>{''.join(wb_sheets_xml)}</sheets>"
+        "</workbook>"
+    ).encode("utf-8")
+
+    if include_rels:
+        entries["xl/_rels/workbook.xml.rels"] = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f"{''.join(rel_xml_items)}"
+            "</Relationships>"
+        ).encode("utf-8")
+
+    if extra_entries:
+        entries.update(extra_entries)
+    return _build_zip_bytes(entries)
+
+
+class HardenedTabularLoaderTests(unittest.TestCase):
+    """Test stdlib load_tabular_bytes for .csv, .json, and .xlsx + zip-bomb/traversal/XXE defenses."""
+
+    def test_csv_bom_nul_delimiters_coercion_and_caps(self) -> None:
+        # UTF-8-SIG BOM + semicolon delimiter + NUL bytes + duplicate/empty headers + types
+        raw_semi = (
+            "\ufeffcategory;amount;notes;;amount\n"
+            "Travel;120.50;Flight\x00ticket;extra;10\n"
+            "Meals;;Lunch;;25\n"
+        ).encode("utf-8")
+        tables = load_tabular_bytes(raw_semi, "q4-expenses.csv")
+        self.assertEqual(list(tables.keys()), ["q4_expenses"])
+        rows = tables["q4_expenses"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["category"], "Travel")
+        self.assertEqual(rows[0]["amount"], 120.5)
+        self.assertEqual(rows[0]["notes"], "Flightticket")
+        self.assertEqual(rows[0]["col_4"], "extra")
+        self.assertEqual(rows[0]["amount_2"], 10)
+        self.assertIsNone(rows[1]["amount"])
+        self.assertIsNone(rows[1]["col_4"])
+
+        # Tab-delimited CSV
+        raw_tsv = b"region\tunits\nNorth\t42\nSouth\t18\n"
+        tsv_tables = load_tabular_bytes(raw_tsv, "2026_sales.csv")
+        self.assertEqual(list(tsv_tables.keys()), ["t_2026_sales"])
+        self.assertEqual(tsv_tables["t_2026_sales"][0], {"region": "North", "units": 42})
+
+        # Single-column CSV falls back cleanly to comma
+        single_col = b"item\nalpha\nbeta\n"
+        self.assertEqual(load_tabular_bytes(single_col, "items.csv")["items"], [{"item": "alpha"}, {"item": "beta"}])
+
+        # Row and column caps fail closed
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(raw_semi, "q4.csv", max_rows=1)
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(raw_semi, "q4.csv", max_cols=3)
+
+    def test_json_tabular_and_non_tabular_rejection(self) -> None:
+        # List of dicts
+        arr_bytes = json.dumps([
+            {"category": "Cloud", "spend": 250.25},
+            {"category": "Travel", "spend": 99.75},
+        ]).encode("utf-8")
+        t1 = load_tabular_bytes(arr_bytes, "spend_list.json")
+        self.assertEqual(list(t1.keys()), ["spend_list"])
+        self.assertEqual(t1["spend_list"][0]["spend"], 250.25)
+
+        # Dict of table_name -> list of dicts
+        multi_bytes = json.dumps({
+            "invoices": [{"id": 1, "amount": 100}],
+            "clients": [{"id": 1, "tier": "gold"}],
+        }).encode("utf-8")
+        t2 = load_tabular_bytes(multi_bytes, "ledger.json")
+        self.assertEqual(set(t2.keys()), {"invoices", "clients"})
+
+        # Non-tabular config JSON files MUST fail cleanly so they never trigger table mode
+        for bad_json in (
+            b'{"theme": "dark", "port": 8080, "enabled": true}',
+            b'{"items": ["a", "b", "c"]}',
+            b'{"empty_table": []}',
+            b"[]",
+            b'[{"a": 1, "a": 2}]',
+            b'[{"a": NaN}]',
+            b'[{"a": Infinity}]',
+        ):
+            with self.assertRaises(ContractValidationError):
+                load_tabular_bytes(bad_json, "settings.json")
+
+    def test_xlsx_shared_rich_inline_sparse_booleans_and_multi_sheet(self) -> None:
+        shared_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5" uniqueCount="5">'
+            "<si><t>category</t></si>"
+            "<si><r><t>am</t></r><r><t>ount</t></r><rPh sb=\"0\" eb=\"2\"><t>ignored</t></rPh></si>"
+            "<si><t>paid</t></si>"
+            "<si><t>Travel</t></si>"
+            "<si><r><t>Office </t></r><r><t>Supplies</t></r></si>"
+            "</sst>"
+        )
+        # Sheet 1: sparse cells (A1, B1, D1, E1 — C1 omitted -> col_3), shared strings, rich text, inlineStr, booleans, ints/floats
+        ws1_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+            '<row r="1">'
+            '<c r="A1" t="s"><v>0</v></c>'
+            '<c r="B1" t="s"><v>1</v></c>'
+            '<c r="D1" t="s"><v>2</v></c>'
+            '<c r="E1" t="inlineStr"><is><t>note</t></is></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" t="s"><v>3</v></c>'
+            '<c r="B2"><v>145.5</v></c>'
+            '<c r="D2" t="b"><v>1</v></c>'
+            '<c r="E2" t="inlineStr"><is><r><t>Rail </t></r><r><t>pass</t></r></is></c>'
+            "</row>"
+            '<row r="3">'
+            '<c r="A3" t="s"><v>4</v></c>'
+            '<c r="B3"><v>80</v></c>'
+            '<c r="C3" t="str"><v>SKU-9</v></c>'
+            '<c r="D3" t="b"><v>0</v></c>'
+            "</row>"
+            "</sheetData>"
+            "</worksheet>"
+        )
+        # Sheet 2: simple numeric table
+        ws2_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>quarter</t></is></c><c r="B1" t="inlineStr"><is><t>budget</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>Q4</t></is></c><c r="B2"><v>5000</v></c></row>'
+            "</sheetData>"
+            "</worksheet>"
+        )
+
+        # Single-sheet uses sanitized file stem
+        single_xlsx = _build_synthetic_xlsx([("Sheet1", ws1_xml)], shared_strings_xml=shared_xml)
+        t_single = load_tabular_bytes(single_xlsx, "q4_expenses.xlsx")
+        self.assertEqual(list(t_single.keys()), ["q4_expenses"])
+        rows = t_single["q4_expenses"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0],
+            {
+                "category": "Travel",
+                "amount": 145.5,
+                "col_3": None,
+                "paid": True,
+                "note": "Rail pass",
+            },
+        )
+        self.assertEqual(
+            rows[1],
+            {
+                "category": "Office Supplies",
+                "amount": 80,
+                "col_3": "SKU-9",
+                "paid": False,
+                "note": None,
+            },
+        )
+
+        # Fallback when workbook.xml.rels is absent
+        no_rels_xlsx = _build_synthetic_xlsx(
+            [("Sheet1", ws1_xml)],
+            shared_strings_xml=shared_xml,
+            include_rels=False,
+        )
+        self.assertEqual(len(load_tabular_bytes(no_rels_xlsx, "fallback.xlsx")["fallback"]), 2)
+
+        # Multi-sheet creates unique <stem>__<sheet> names with zero collisions
+        multi_xlsx = _build_synthetic_xlsx(
+            [("Expenses", ws1_xml), ("Budget", ws2_xml)],
+            shared_strings_xml=shared_xml,
+        )
+        t_multi = load_tabular_bytes(multi_xlsx, "annual.xlsx")
+        self.assertEqual(set(t_multi.keys()), {"annual__Expenses", "annual__Budget"})
+        self.assertEqual(t_multi["annual__Budget"][0], {"quarter": "Q4", "budget": 5000})
+
+        # AA1 sparse cell parsing (col index 26)
+        wide_ws = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>first</t></is></c><c r="AA1" t="inlineStr"><is><t>col27</t></is></c></row>'
+            '<row r="2"><c r="A2"><v>1</v></c><c r="AA2"><v>27</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        wide_xlsx = _build_synthetic_xlsx([("Wide", wide_ws)])
+        t_wide = load_tabular_bytes(wide_xlsx, "wide.xlsx")
+        self.assertEqual(t_wide["wide"][0]["first"], 1)
+        self.assertEqual(t_wide["wide"][0]["col27"], 27)
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(wide_xlsx, "wide.xlsx", max_cols=10)
+
+    def test_xlsx_security_zip_bomb_forged_header_traversal_and_xxe_rejected(self) -> None:
+        # 1. Path traversal & absolute entry paths rejected
+        for bad_entry in ("../outside.xml", "xl/../../evil.xml", "/etc/passwd", "C:\\evil.xml"):
+            bad_zip = _build_zip_bytes({bad_entry: b"<root/>"})
+            with self.assertRaises(ContractValidationError, msg=bad_entry):
+                load_tabular_bytes(bad_zip, "bad.xlsx")
+
+        # 2. Declared zip bomb rejected before reading
+        huge_ws = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+            + (" " * 120_000)
+            + '<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>'
+            '<row r="2"><c r="A2"><v>1</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        bomb_xlsx = _build_synthetic_xlsx([("Sheet1", huge_ws)])
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(bomb_xlsx, "bomb.xlsx", max_uncompressed_bytes=40_000)
+
+        # 3. Forged ZIP header file_size (claims tiny size, decompresses huge) caught by stream counter!
+        forged = bytearray(bomb_xlsx)
+        # Patch every Local File Header & Central Directory uncompressed_size field to 10 bytes.
+        # Local header signature PK\x03\x04 -> uncompressed size at offset +22 (4 bytes LE)
+        # Central dir signature PK\x01\x02 -> uncompressed size at offset +24 (4 bytes LE)
+        idx = 0
+        while True:
+            pos = forged.find(b"PK\x03\x04", idx)
+            if pos == -1:
+                break
+            forged[pos + 22 : pos + 26] = struct.pack("<I", 10)
+            idx = pos + 4
+        idx = 0
+        while True:
+            pos = forged.find(b"PK\x01\x02", idx)
+            if pos == -1:
+                break
+            forged[pos + 24 : pos + 28] = struct.pack("<I", 10)
+            idx = pos + 4
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(bytes(forged), "forged_bomb.xlsx", max_uncompressed_bytes=40_000)
+
+        # 4. XXE / DOCTYPE / ENTITY rejected (case-insensitive & UTF-16 BOM) BEFORE ET.fromstring
+        xxe_ws = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<!doctype foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&xxe;</t></is></c></row></sheetData>'
+            "</worksheet>"
+        )
+        xxe_xlsx = _build_synthetic_xlsx([("Sheet1", xxe_ws)])
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(xxe_xlsx, "xxe.xlsx")
+
+        utf16_xxe = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            "<!ENTITY bomb 'AAAA'>"
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'
+        ).encode("utf-16")
+        utf16_xlsx = _build_synthetic_xlsx(
+            [("Sheet1", "<worksheet><sheetData/></worksheet>")],
+            extra_entries={"xl/worksheets/sheet1.xml": utf16_xxe},
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(utf16_xlsx, "utf16_xxe.xlsx")
+
+        # 5. Out-of-bounds shared string index rejected
+        oob_ws = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData><row r="1"><c r="A1" t="s"><v>99</v></c></row>'
+            '<row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>'
+        )
+        oob_xlsx = _build_synthetic_xlsx(
+            [("Sheet1", oob_ws)],
+            shared_strings_xml='<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>only</t></si></sst>',
+        )
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(oob_xlsx, "oob.xlsx")
+
+    def test_round2_nested_json_cell_literals_collected_scrubbed_and_leak_guarded(self) -> None:
+        from gateway.core import schema_exec as se_mod
+
+        # 1. Direct Python nested dict/list cells (including entity-name heuristic on nested dict keys).
+        raw_tables = {
+            "projects": [
+                {
+                    "id": 1,
+                    "meta": {
+                        "codename": "ProjectHelios",
+                        "owner": "clara_secret",
+                        "clinician": "Max",
+                        "tags": ["SecretTag", 48250],
+                    },
+                }
+            ]
+        }
+        task = (
+            "Find projects where codename is ProjectHelios, owner is clara_secret, "
+            "clinician is Max, and tag is SecretTag with budget 48250 (find max id)."
+        )
+        sanitized = extract_sanitized_schema(raw_tables, task, dummy_row_count=3)
+        serialized = str(sanitized.outbound_payload())
+        for secret in ("ProjectHelios", "clara_secret", "Max", "SecretTag", "48250"):
+            self.assertNotIn(secret, sanitized.sanitized_task)
+            self.assertNotIn(secret, serialized)
+        # Lowercase SQL keyword 'max' stays intact while capitalized entity 'Max' was scrubbed.
+        self.assertIn("find max", sanitized.sanitized_task)
+
+        # Direct leak guard fails closed if nested literals bypass scrubbing.
+        ci_cells, cs_cells = se_mod._collect_cell_literals(
+            "meta",
+            [raw_tables["projects"][0]["meta"]],
+        )
+        self.assertIn("ProjectHelios", ci_cells)
+        self.assertIn("clara_secret", ci_cells)
+        self.assertIn("SecretTag", ci_cells)
+        self.assertIn("48250", ci_cells)
+        self.assertIn("Max", cs_cells)
+        for bad_task in (
+            "Select rows for ProjectHelios",
+            "Select rows for clara_secret",
+            "Select rows for Max",
+        ):
+            with self.assertRaises(SchemaLeakError):
+                se_mod._verify_no_outbound_leaks(
+                    sanitized_task=bad_task,
+                    sanitized_tables=sanitized.tables,
+                    raw_table_names=["projects"],
+                    raw_identifying_columns=[],
+                    real_cell_values=sorted(ci_cells),
+                    case_sensitive_cell_values=sorted(cs_cells),
+                    sensitive_terms=(),
+                )
+
+        # 2. Round-trip via load_tabular_bytes(.json): deterministic compact JSON + SQLite json_extract + scrubbing.
+        json_bytes = json.dumps([
+            {"id": 1, "meta": {"owner": "clara_secret", "codename": "ProjectHelios"}}
+        ]).encode("utf-8")
+        loaded = load_tabular_bytes(json_bytes, "nested_projects.json")
+        meta_val = loaded["nested_projects"][0]["meta"]
+        self.assertIsInstance(meta_val, str)
+        self.assertEqual(meta_val, '{"codename":"ProjectHelios","owner":"clara_secret"}')
+
+        sanitized_from_json = extract_sanitized_schema(
+            loaded,
+            "Lookup ProjectHelios owned by clara_secret",
+            dummy_row_count=3,
+        )
+        self.assertNotIn("ProjectHelios", sanitized_from_json.sanitized_task)
+        self.assertNotIn("clara_secret", sanitized_from_json.sanitized_task)
+
+        sql_res = execute_restricted_sqlite(
+            loaded,
+            "SELECT json_extract(meta, '$.codename') AS cn, json_extract(meta, '$.owner') AS ow FROM nested_projects",
+        )
+        self.assertEqual(sql_res.rows, ({"cn": "ProjectHelios", "ow": "clara_secret"},))
+
+        # 3. Strict depth (>8) rejected by _validate_json_table_rows and bounded in _collect_cell_literals.
+        deep_obj: Any = "leaf_secret"
+        for i in range(10):
+            deep_obj = {f"lvl_{i}": deep_obj}
+        with self.assertRaises(ContractValidationError):
+            load_tabular_bytes(json.dumps([{"id": 1, "deep": deep_obj}]).encode("utf-8"), "deep.json")
+        ci_deep, _ = se_mod._collect_cell_literals("deep", [deep_obj])
+        self.assertNotIn("leaf_secret", ci_deep)
+
+        # 4. S2 shared helper strip_sql_quoted_literals exported cleanly.
+        self.assertEqual(
+            se_mod.strip_sql_quoted_literals("SELECT 'a;''b', col_1 FROM table_1"),
+            "SELECT '', col_1 FROM table_1",
+        )
 
 
 if __name__ == "__main__":

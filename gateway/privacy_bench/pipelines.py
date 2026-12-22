@@ -253,14 +253,61 @@ class RedactOnlyBaselinePipeline(_SingleProviderBasePipeline):
         }
 
 
+class LocalLLMBaselinePipeline(_SingleProviderBasePipeline):
+    """On-device Local Engine baseline for benchmarking swappable local models (zero cloud egress)."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "local_llm",
+        provider_id: str = "local-engine",
+        model_tier: str = "local",
+        mock: bool = True,
+        live_config: OpenAICompatConfig | None = None,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        effective_live: OpenAICompatConfig | None = None
+        if not mock:
+            if live_config is None:
+                raise ValueError(f"Pipeline {name!r} requires `live_config` when `mock=False`.")
+            # Enforce loopback/Tailscale-only local transport (never public cloud hosts).
+            effective_live = OpenAICompatConfig(
+                base_url=live_config.base_url,
+                model=live_config.model,
+                api_key=live_config.api_key,
+                api_key_env=live_config.api_key_env,
+                timeout_s=live_config.timeout_s,
+                max_response_bytes=live_config.max_response_bytes,
+                provider_id=live_config.provider_id or provider_id,
+                model_tier="local",
+                allow_public_hosts=False,
+                allowed_hosts=(),
+            )
+        super().__init__(
+            name=name,
+            provider_id=provider_id,
+            model_tier=model_tier,
+            mock=mock,
+            live_config=effective_live,
+            system_prompt=system_prompt,
+            urlopen_fn=urlopen_fn,
+        )
+
+    def _transform_input(self, scenario: Scenario) -> tuple[str, dict[str, Any]]:
+        return scenario.full_input_text(), {
+            "redaction_applied": False,
+            "local_only": True,
+        }
+
+
 BUILTIN_PIPELINE_NAMES: tuple[str, ...] = ("direct", "redact_only")
 ALL_PIPELINE_NAMES: tuple[str, ...] = (
     "direct",
     "redact_only",
-    "tier2_tee",
+    "local_llm",
     "airlock_typed",
     "airlock_surrogate",
-    "semantic_splitter",
 )
 
 
@@ -271,29 +318,14 @@ def build_builtin_pipeline(
     live_config: OpenAICompatConfig | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
 ) -> PrivacyPipeline:
-    """Instantiate one built-in reference or v2 privacy pipeline by name."""
+    """Instantiate one built-in reference, local-engine, or Airlock privacy pipeline by name."""
     key = name.strip().lower()
     if key == "direct":
         return DirectBaselinePipeline(mock=mock, live_config=live_config, urlopen_fn=urlopen_fn)
     if key == "redact_only":
         return RedactOnlyBaselinePipeline(mock=mock, live_config=live_config, urlopen_fn=urlopen_fn)
-    if key == "tier2_tee":
-        from ..core.tier2_tee import TeeClientConfig, Tier2TeePipeline
-
-        tee_cfg: TeeClientConfig | None = None
-        if not mock and live_config is not None:
-            tee_cfg = TeeClientConfig(
-                base_url=live_config.base_url,
-                model=live_config.model,
-                api_key_env=live_config.api_key_env or "TINFOIL_API_KEY",
-                timeout_s=live_config.timeout_s,
-            )
-        return Tier2TeePipeline(
-            name="tier2_tee",
-            config=tee_cfg,
-            mock=mock,
-            urlopen_fn=urlopen_fn,
-        )
+    if key == "local_llm":
+        return LocalLLMBaselinePipeline(mock=mock, live_config=live_config, urlopen_fn=urlopen_fn)
     if key == "airlock_typed":
         from ..core.airlock import build_airlock_pipeline
 
@@ -310,13 +342,6 @@ def build_builtin_pipeline(
             "plausible_surrogate",
             mock=mock,
             live_config=live_config,
-            urlopen_fn=urlopen_fn,
-        )
-    if key == "semantic_splitter":
-        from ..core.splitter import build_semantic_splitter_pipeline
-
-        return build_semantic_splitter_pipeline(
-            mock=mock,
             urlopen_fn=urlopen_fn,
         )
     raise ValueError(

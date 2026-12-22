@@ -217,21 +217,13 @@ def _default_availability() -> TierAvailability:
         "claude-sonnet": ModelPricing(
             model="claude-sonnet", input_usd_per_1m=3.0, output_usd_per_1m=15.0, provider="anthropic"
         ),
-        "tee-flash": ModelPricing(
-            model="tee-flash", input_usd_per_1m=0.5, output_usd_per_1m=1.5, provider="tee"
-        ),
     }
     return TierAvailability(
         local_available=True,
         local_fast=True,
         local_model="local-default",
-        tee_available=True,
-        tee_attested=True,
-        tee_model="tee-flash",
         frontier_available=True,
         airlock_model="frontier-airlock",
-        split_available=False,
-        split_distinct_operators=0,
         pricing=pricing,
     )
 
@@ -247,7 +239,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
     def test_stdlib_only_and_acyclic_core_dag(self) -> None:
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts"},
-            "proxy": {"contracts", "egress", "router", "airlock", "telemetry", "tier2_tee", "splitter"},
+            "proxy": {"contracts", "egress", "router", "airlock", "telemetry"},
         }
         for mod_name, allowed_deps in allowed_internal.items():
             path = CORE_DIR / f"{mod_name}.py"
@@ -1208,7 +1200,6 @@ class AuditEndpointAndHttpDispatcherTests(unittest.TestCase):
             local_available=False,
             frontier_available=True,
             airlock_model="frontier-airlock",
-            split_available=False,
             spend_guard=tiny_guard,
         )
         dispatcher = _RecordingDispatcher()
@@ -1878,7 +1869,6 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             local_available=False,
             frontier_available=True,
             airlock_model="frontier-airlock",
-            split_available=False,
             spend_guard=guard,
         )
         disp_blocked_frontier = HttpUpstreamDispatcher(
@@ -1943,7 +1933,7 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             estimated_max_cost_usd=0.01,
             detected_sensitivity=SensitivityLevel.MEDIUM,
             selected_model="model-sk-proj-LeakedKeyValue1234567890",
-            blocked_tiers={"tier2a": "Blocked for alice@example.org nl93demo0123456789"},
+            blocked_tiers={"tier3a": "Blocked for alice@example.org nl93demo0123456789"},
         )
         direct_rec = GatewayAuditRecord(
             trace_id="tr_abcdef1234567890",

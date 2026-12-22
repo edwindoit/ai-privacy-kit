@@ -1,9 +1,15 @@
 """Conceptual architecture model, privacy boundaries, data flows, and threat matrix.
 
-Maps every live Python module under ``gateway/`` and optional roadmap tiers to
-its Privacy Layer / Tier, privacy boundary, guarantees, caveats, and interactive
-data-flow hops. Contains zero personal contacts, chat IDs, private IPs, or raw
-message contents.
+Organizes every live module under ``gateway/`` around the 3 focused privacy
+products powered by one shared, swappable Local Engine plus Benchmark & CLI
+tooling:
+1. Private Connector (scoped comms/mail bridge, redactor & reversible Airlock)
+2. Private Ops (local-first scheduled digests, finalizer & 0600 archives)
+3. Vault Airlock (tiered local vault search, review gate & Schema-Only SQL)
+4. Shared Local Engine & Privacy Core (swappable local models, router, Airlock, audit)
+5. Benchmark & CLI (100% synthetic adversarial privacy evals, CLI & Atlas)
+
+Contains zero personal names, chat IDs, private IPs, or absolute paths.
 """
 
 from __future__ import annotations
@@ -18,51 +24,67 @@ ATLAS_SCHEMA_VERSION = "ai_privacy_kit_atlas.v1"
 
 LAYERS: list[dict[str, str]] = [
     {
-        "id": "tier0",
-        "short": "Layer 1 / Tier 0",
-        "title": "Layer 1 / Tier 0: Deterministic Filter, Policy & Schema-Only Execution",
-        "detail": "Fail-closed chat policy, noise drops, tiered request routing, spend/egress guards, and local declarative/restricted-SQLite/placeholder-template execution where zero real rows leave the host.",
-        "posture": "0 real rows leave host",
+        "id": "private_connector",
+        "short": "1 · Private Connector",
+        "title": "1 · Private Connector: Policy Filter, Read-Only Sources & Reversible Airlock",
+        "detail": (
+            "Safe minimized and pseudonymized bridge from personal chats, mail, and connectors "
+            "to cloud agents: fail-closed Layer-1 chat allow/deny policy, checksum-validated "
+            "PII/secret redaction, Mode B scoped query, reversible Airlock pseudonymization, "
+            "and local `restore`."
+        ),
+        "posture": "Filtered + Airlocked bridge",
         "tone": "tier0",
     },
     {
-        "id": "tier1",
-        "short": "Layer 2 / Tier 1",
-        "title": "Layer 2 / Tier 1: Local Reader & Inbox Pipelines",
-        "detail": "100% on-device local LLM inference over loopback or private Tailscale link with forced fallback=\"none\" (fail-closed) so raw messages never silently fall back to cloud APIs.",
-        "posture": "100% local (fallback=none)",
+        "id": "private_ops",
+        "short": "2 · Private Ops",
+        "title": "2 · Private Ops: Local-First Scheduled Digests & 0600 Archives",
+        "detail": (
+            "Local-first scheduled automation (`daily` digests, inbox triage, and recurring "
+            "reports): priority-budgeted Mode A chunking, untrusted-data prompt delimiters, "
+            "fail-closed leak verification, and 0600 local archives."
+        ),
+        "posture": "Local-first scheduled ops",
         "tone": "tier1",
     },
     {
-        "id": "tier2",
-        "short": "Tier 2",
-        "title": "Tier 2: Attested TEE Cloud vs Explicit Opt-In Policy-ZDR Cloud",
-        "detail": "Distinct tiers that never blur cryptography with policy: Tier 2A hardware-attested TEEs (Tinfoil local proxy / Privatemode EU with request-bound verified transport and hard pre-reserved spend caps) vs Tier 2B policy-ZDR clouds (explicit opt-in consent required and hard-blocked on STRICT).",
-        "posture": "Attested TEE vs Opt-in ZDR",
-        "tone": "tier2",
-    },
-    {
-        "id": "layer3",
-        "short": "Layer 3",
-        "title": "Layer 3: Deterministic Redactor, Leak Guard & Local Airlock",
-        "detail": "Checksum-validated PII/secret redaction, fail-closed outbound leak checks, bidirectional pseudonymization (typed tokens or plausible surrogates), clinical-guarded numeric/date perturbation, and streaming SSE re-hydration.",
-        "posture": "Sanitized / pseudonymized only",
-        "tone": "layer3",
-    },
-    {
-        "id": "tier3",
-        "short": "Layer 4 / Tier 3",
-        "title": "Layer 4 / Tier 3: Safest-Path Frontier Routing (Airlock Proxy + Semantic Splitter)",
-        "detail": "Drop-in local OpenAI/Anthropic streaming proxy (`127.0.0.1:8787` default), multi-provider context-free semantic query splitting with strict vendor isolation, and optional unlinkable relay roadmap.",
-        "posture": "Context-free slice / airlocked only",
+        "id": "vault_airlock",
+        "short": "3 · Vault Airlock",
+        "title": "3 · Vault Airlock: Tiered Vault Search, Review Gate & Schema-Only SQL",
+        "detail": (
+            "Interactive review-before-send Airlock workflow: tiered local vault search "
+            "(FTS5 + `[[wikilink]]` graph -> local dense embeddings -> local cross-encoder "
+            "reranker -> local distiller), RAM-only Departure Manifest confirmation gate "
+            "(`send` / `strip` / `local` / `cancel`), built-in `.csv`/`.json`/`.xlsx` "
+            "Schema-Only Table SQL runner, and drop-in local streaming proxy."
+        ),
+        "posture": "Review gate + 0-row SQL",
         "tone": "tier3",
     },
     {
-        "id": "ops",
-        "short": "Verification & Ops",
-        "title": "Verification & Ops: Adversarial Privacy Benchmark, CLI, Audit Ledger & Atlas",
-        "detail": "100% synthetic 12-scenario adversarial privacy-vs-utility benchmark across 6 pipelines, unified v1+v2 CLI, metadata-only 0600 `gateway_audit.v2` ledger, and this self-contained Atlas.",
-        "posture": "Synthetic evals & 0600 audit",
+        "id": "local_engine",
+        "short": "4 · Local Engine & Core",
+        "title": "4 · Shared Local Engine & Privacy Core: Swappable Models, Router, Airlock & Audit",
+        "detail": (
+            "One shared, swappable on-device engine (OpenAI-compatible local LLM, local "
+            "embedding model, and local cross-encoder reranker) plus portable stdlib-only core "
+            "contracts, fail-closed egress & SpendGuard, tiered privacy router, bidirectional "
+            "Airlock masker/re-hydrator, and metadata-only 0600 audit telemetry."
+        ),
+        "posture": "Swappable local + core",
+        "tone": "layer3",
+    },
+    {
+        "id": "bench_cli",
+        "short": "5 · Benchmark & CLI",
+        "title": "5 · Benchmark & CLI: Synthetic Privacy Evals, Unified CLI & Architecture Atlas",
+        "detail": (
+            "100% synthetic adversarial privacy-vs-utility benchmark (`direct`, `redact_only`, "
+            "`local_llm`, `airlock_typed`, `airlock_surrogate`) for verifying newer local model "
+            "upgrades, unified v1/v2 CLI (`gateway.cli` / `gateway.v2_cli`), and this offline Atlas."
+        ),
+        "posture": "Synthetic evals & CLI",
         "tone": "ops",
     },
 ]
@@ -76,60 +98,58 @@ BOUNDARY_META: dict[str, dict[str, str]] = {
     "schema + synthetic dummy rows only": {
         "short": "Schema + dummy rows",
         "tone": "tier0",
-        "detail": "Only PII-scrubbed column schemas and synthetic placeholder rows leave the host; real data executes locally via restricted SQLite or declarative placeholder templates and results stay local.",
-    },
-    "attested TEE": {
-        "short": "Attested TEE",
-        "tone": "tier2",
-        "detail": "Encrypted over request-bound verified transport (tinfoil-proxy / Privatemode EU) to a hardware-attested confidential enclave with hard pre-reserved spend caps.",
-    },
-    "policy-private ZDR (opt-in)": {
-        "short": "Policy ZDR (opt-in)",
-        "tone": "warn",
-        "detail": "Contractual zero-data-retention promise only (not cryptographic); requires explicit opt-in consent and is hard-blocked on STRICT sensitivity.",
+        "detail": (
+            "Only PII-scrubbed column schemas and 3 synthetic dummy rows leave the host; real data "
+            "executes locally via restricted read-only SQLite or declarative placeholder templates "
+            "and computed results stay local."
+        ),
     },
     "sanitized/pseudonymized only": {
         "short": "Sanitized / Airlocked",
         "tone": "layer3",
-        "detail": "Secrets hard-redacted; entities pseudonymized and numbers/dates perturbed locally; fail-closed outbound leak check before send.",
-    },
-    "context-free split slice only": {
-        "short": "Context-free split slice",
-        "tone": "tier3",
-        "detail": "Full personal context remains local; distinct non-colluding corporate operators each see only one stateless, context-free domain sub-query.",
+        "detail": (
+            "Secrets, IBANs, BSNs/SSNs, and payment cards are hard-redacted permanently; "
+            "identifiers are reversibly pseudonymized locally with clinical numeric guards and "
+            "fail-closed outbound leak checks."
+        ),
     },
 }
 
-# Declarative component catalog covering 100% of live modules under gateway/
-# plus optional roadmap items.
+# Declarative component catalog covering 100% of live modules under gateway/.
 COMPONENTS: list[dict[str, Any]] = [
-    # ── Layer 1 / Tier 0: Deterministic Filter, Policy & Schema-Only Execution ──
+    # ── 1 · Private Connector ────────────────────────────────────────────────
     {
         "id": "models.py",
         "rel_path": "models.py",
-        "name": "v1 Gateway Data Models & Exceptions",
-        "layer": "tier0",
+        "name": "Connector Data Models & Exceptions",
+        "layer": "private_connector",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Typed stdlib dataclasses (`Message`, `ChatRule`, `ProjectInfo`, `GatewayConfig`, `PolicyStats`) and fail-closed v1 exception hierarchy.",
+        "summary": (
+            "Typed stdlib dataclasses (`Message`, `ChatRule`, `ProjectInfo`, `GatewayConfig`, "
+            "`PolicyStats`) and fail-closed v1 gateway exception hierarchy."
+        ),
         "inputs": ["Parsed TOML configuration", "Normalized inbox records"],
         "outputs": ["Frozen domain dataclasses", "Typed fail-closed exceptions"],
         "guarantees": [
             "Zero network or disk side effects at import time",
             "Explicit typed exceptions (`PrivacyLeakError`, `GatewayUnavailableError`, `GatewayRefusalError`)",
         ],
-        "caveats": ["v2 tiered proxy/router/splitter contracts live in portable `core/contracts.py`"],
+        "caveats": ["Portable v2 tiered proxy/router/vault contracts live in `core/contracts.py`"],
     },
     {
         "id": "config.py",
         "rel_path": "config.py",
         "name": "Fail-Closed TOML Config Loader",
-        "layer": "tier0",
+        "layer": "private_connector",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Loads and strictly validates gateway TOML configs, rejecting missing policy sections, duplicate or overlapping work/private chat IDs, and unknown national-ID validators.",
+        "summary": (
+            "Loads and strictly validates gateway TOML configs, rejecting missing policy sections, "
+            "duplicate or overlapping work/private chat IDs, and unknown national-ID validators."
+        ),
         "inputs": ["Local gateway TOML file"],
         "outputs": ["Validated `GatewayConfig`", "Compact project cheat sheet"],
         "guarantees": [
@@ -142,38 +162,44 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "policy.py",
         "rel_path": "policy.py",
         "name": "Layer-1 Chat Policy & Noise Filter",
-        "layer": "tier0",
+        "layer": "private_connector",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Deterministically drops private chats, bots, service accounts, social channels, and automated notifications before any LLM sees a byte, and builds collision-safe private markers.",
+        "summary": (
+            "Deterministically drops private chats, bots, service accounts, social channels, and "
+            "automated notifications before any LLM sees a byte, and builds collision-safe markers."
+        ),
         "inputs": ["Raw local `Message` list", "`GatewayConfig`"],
         "outputs": ["Filtered work-candidate messages", "`PolicyStats` drop counts", "Private-marker sets"],
         "guarantees": [
             "Private chats are dropped deterministically in Python before prompt construction",
             "Filters inferred private markers against kept work text to prevent false-positive collisions",
         ],
-        "caveats": ["Gray-area personal human emails and unlisted DMs are screened in Layer 2"],
+        "caveats": ["Gray-area personal human emails and unlisted DMs are screened locally in Layer 2"],
     },
     {
         "id": "sources/__init__.py",
         "rel_path": "sources/__init__.py",
-        "name": "Read-Only Sources Hub",
-        "layer": "tier0",
+        "name": "Read-Only Connector Sources Hub",
+        "layer": "private_connector",
         "subpackage": "sources",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Pluggable read-only `MessageSource` protocol and JSONL adapter for local demos, tests, and custom inbox integrations.",
+        "summary": (
+            "Pluggable read-only `MessageSource` protocol and JSONL adapter for local demos, "
+            "tests, and custom chat/mail connector integrations."
+        ),
         "inputs": ["Time window & filter parameters"],
         "outputs": ["Chronologically ordered `Message` objects"],
-        "guarantees": ["Strictly read-only; never mutates message stores or sends messages"],
-        "caveats": ["Production IMAP/Slack/Matrix adapters follow the single-method `MessageSource` protocol"],
+        "guarantees": ["Strictly read-only; never mutates message stores or sends external messages"],
+        "caveats": ["Custom IMAP/Slack/Matrix adapters implement the single-method `MessageSource` protocol"],
     },
     {
         "id": "sources/base.py",
         "rel_path": "sources/base.py",
         "name": "MessageSource Protocol",
-        "layer": "tier0",
+        "layer": "private_connector",
         "subpackage": "sources",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -187,7 +213,7 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "sources/jsonl_source.py",
         "rel_path": "sources/jsonl_source.py",
         "name": "JSONL Message Source",
-        "layer": "tier0",
+        "layer": "private_connector",
         "subpackage": "sources",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -198,136 +224,62 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Designed for local exports and bounded fixture datasets"],
     },
     {
-        "id": "core/__init__.py",
-        "rel_path": "core/__init__.py",
-        "name": "v2 Core Package Hub",
-        "layer": "tier0",
-        "subpackage": "core",
-        "map_primary": False,
-        "privacy_boundary": "never leaves host",
-        "summary": "Zero-dependency public entrypoint exporting v2 core contracts, fail-closed egress/spend guard, tiered router, and Tier 0 schema-only executor.",
-        "inputs": ["Direct Python imports"],
-        "outputs": ["Unified v2 core API symbols"],
-        "guarantees": ["Zero third-party imports; strictly acyclic module dependency DAG"],
-        "caveats": ["Tier 2A TEE, Tier 3A Airlock, Tier 3B Splitter, and Proxy live in dedicated `core/` modules"],
-    },
-    {
-        "id": "core/contracts.py",
-        "rel_path": "core/contracts.py",
-        "name": "v2 Core Contracts & Schemas",
-        "layer": "tier0",
-        "subpackage": "core",
+        "id": "mode_b.py",
+        "rel_path": "mode_b.py",
+        "name": "Mode B: Scoped Connector Query Retriever",
+        "layer": "private_connector",
+        "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Stdlib enums (`Tier`, `Preset`, `SensitivityLevel`, `TrustGuarantee`), `RequestEnvelope`, `RoutingDecision`, `GatewayAuditRecord`, `SpendBudget`, and fail-closed exceptions.",
-        "inputs": ["Normalized request envelopes", "SpendBudget", "ModelPricing"],
-        "outputs": ["RequestEnvelope", "RoutingDecision", "GatewayAuditRecord", "SchemaExecutionResult"],
+        "summary": (
+            "Performs deterministic keyword/IDF retrieval, fail-closed private-chat refusal, "
+            "compact `ref` packing, local extraction (or `--mock`), and citation grounding."
+        ),
+        "inputs": ["Focused work question", "Optional `--net`/`--chat`/`--grep` filters", "`GatewayConfig`"],
+        "outputs": ["Grounded, leak-checked Markdown/JSON answer"],
         "guarantees": [
-            "100% portable Python stdlib; zero external dependencies",
-            "No raw STRICT bypass flag or metadata override exists anywhere in the contract",
+            "Refuses queries targeting private chats before inference (`GatewayRefusalError`)",
+            "Drops ungrounded citations and redacts structured PII/secrets before packing",
         ],
-        "caveats": ["Schema evolution keeps `gateway_audit.v2` additive and versioned"],
+        "caveats": ["Lexical/IDF ranking can miss synonyms unless `--grep` or broader terms are passed"],
     },
     {
-        "id": "core/egress.py",
-        "rel_path": "core/egress.py",
-        "name": "Fail-Closed Egress & SpendGuard",
-        "layer": "tier0",
-        "subpackage": "core",
+        "id": "redactor.py",
+        "rel_path": "redactor.py",
+        "name": "Deterministic PII & Secret Redactor",
+        "layer": "private_connector",
+        "subpackage": "",
         "map_primary": True,
-        "privacy_boundary": "never leaves host",
-        "summary": "Enforces forced `fallback=\"none\"` for local-only calls, double-opt-in Tier 2B consent, thread-safe atomic worst-case Decimal spend pre-reservation, and proxy/redirect-blocked URL validation.",
-        "inputs": ["ModelPricing", "SpendBudget", "Target endpoint URLs", "Consent flags"],
-        "outputs": ["Atomic spend `Reservation` handles", "Validated URLs and safe `urllib` openers"],
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Applies checksum-validated deterministic redaction for ISO 13616 IBANs, Dutch BSN "
+            "(11-proef), US SSN, IIN+Luhn payment cards, phones, emails, API secrets, PEM keys, "
+            "OTPs, and auth URLs, plus fail-closed `assert_no_leaks` checks."
+        ),
+        "inputs": ["Untrusted text or canonical JSON", "Optional preserved mailbox labels & national-ID validators"],
+        "outputs": ["Idempotently redacted text/JSON", "`find_privacy_leaks` / `assert_no_leaks` check"],
         "guarantees": [
-            "Fails closed on unknown model pricing and budget/retry/fan-out overflow before dispatch",
-            "Retains worst-case spend for post-dispatch failures so potentially billed attempts never vanish",
-            "Disables system HTTP proxies (`ProxyHandler({})`) and blocks all 3xx redirects",
+            "Checksum validation minimizes false positives on benign order IDs, PR numbers, CVEs, and dates",
+            "Idempotent and fast (<5 ms); hard-strips secrets permanently before any cloud handoff",
         ],
-        "caveats": ["Callers must call `mark_dispatched()` immediately before network I/O"],
-    },
-    {
-        "id": "core/router.py",
-        "rel_path": "core/router.py",
-        "name": "Tiered Privacy-Intelligence Router",
-        "layer": "tier0",
-        "subpackage": "core",
-        "map_primary": True,
-        "privacy_boundary": "never leaves host",
-        "summary": "Deterministically classifies sensitivity (LOW/MEDIUM/HIGH/STRICT) and task shape across 3 user presets (`local`, `fast-private`, `safe-frontier`) plus `auto`, selecting the lowest-exposure tier.",
-        "inputs": ["`RequestEnvelope`", "`TierAvailability`", "Detector hits & spend budget"],
-        "outputs": ["`RoutingDecision` (selected tier, rationale, blocked tiers, cost estimate, egress summary)"],
-        "guarantees": [
-            "Inspectable dry-run routing (`route`) with zero external bytes sent",
-            "Hard-blocks Tier 2B (policy ZDR) and raw Tier 3 on STRICT sensitivity data",
-            "Never silently downgrades privacy tier when a local model is unreachable",
-        ],
-        "caveats": ["Preset selection requires configuring upstream endpoints for non-local tiers"],
-    },
-    {
-        "id": "core/schema_exec.py",
-        "rel_path": "core/schema_exec.py",
-        "name": "Tier 0 Schema-Only Local Executor",
-        "layer": "tier0",
-        "subpackage": "core",
-        "map_primary": True,
-        "privacy_boundary": "schema + synthetic dummy rows only",
-        "summary": "Profiles CSV/JSON tables locally, extracts PII-scrubbed column schemas + synthetic dummy rows, and executes restricted read-only SQLite queries or declarative placeholder templates strictly on-device.",
-        "inputs": ["Local tabular files (CSV/JSON)", "Natural-language task", "Read-only SQL or template"],
-        "outputs": ["Sanitized schema payload (0 real rows)", "Local-only `SchemaExecutionResult`"],
-        "guarantees": [
-            "Zero real table rows leave the machine; outbound guard verifies no unique real cell leaks",
-            "Strictly declarative transforms, read-only SQLite authorizer (blocks writes/ATTACH/PRAGMA), and placeholder templates only — zero arbitrary Python execution and no sandbox override",
-            "Execution and computed results remain strictly local",
-        ],
-        "caveats": ["Watch identifying column names; unsupported imperative computations fail closed instead of executing arbitrary code"],
+        "caveats": ["Pairs with `core/airlock.py` when free-text names and orgs need reversible pseudonymization"],
     },
 
-    # ── Layer 2 / Tier 1: Local Reader & Inbox Pipelines ──
-    {
-        "id": "llm_client.py",
-        "rel_path": "llm_client.py",
-        "name": "Local OpenAI-Compatible Client",
-        "layer": "tier1",
-        "subpackage": "",
-        "map_primary": True,
-        "privacy_boundary": "never leaves host",
-        "summary": "Bounded tool-less HTTP client for local `llama-server`, Ollama, or LM Studio with loopback/Tailscale CGNAT (`100.64.0.0/10`) host allowlisting, model preloading, and strict JSON parsing.",
-        "inputs": ["Prepared Mode A/B prompt + strict JSON schema", "Model and effort selection"],
-        "outputs": ["Validated JSON response", "Server health status"],
-        "guarantees": [
-            "Enforces loopback/Tailscale host allowlist by default — refuses public hosts",
-            "Tool-less text inference only with forced `fallback=\"none\"` (fails closed with `GatewayUnavailableError`)",
-        ],
-        "caveats": ["Local inference latency depends on hardware memory bandwidth (~21–110 s on 30B Q4)"],
-    },
-    {
-        "id": "prompts.py",
-        "rel_path": "prompts.py",
-        "name": "Untrusted-Data Prompt & Schema Builders",
-        "layer": "tier1",
-        "subpackage": "",
-        "map_primary": True,
-        "privacy_boundary": "never leaves host",
-        "summary": "Defines Mode A and Mode B system prompts, strict JSON schemas, explicit untrusted-data delimiters, and privacy-first `[UNLISTED]` exclusion rules.",
-        "inputs": ["Project cheat sheet", "Target date or scoped question"],
-        "outputs": ["System/user prompts", "Strict JSON schema dicts"],
-        "guarantees": [
-            "Separates untrusted inbox text from instructions with explicit delimiters and zero tools",
-            "Rule-1 `[UNLISTED]` privacy gate prevents personal unlisted chats from slipping into answers",
-        ],
-        "caveats": ["Prompt tuning must preserve privacy negative controls as hard pass/fail gates"],
-    },
+    # ── 2 · Private Ops ──────────────────────────────────────────────────────
     {
         "id": "mode_a.py",
         "rel_path": "mode_a.py",
-        "name": "Mode A: Nightly Work Digest",
-        "layer": "tier1",
+        "name": "Mode A: Scheduled Daily Digest Builder",
+        "layer": "private_ops",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Builds budget-capped daily inbox chunks, runs local extraction (or offline `--mock`), validates and redacts output, and writes `0600` rolling archives with automatic query-model restore.",
-        "inputs": ["24h filtered messages", "`GatewayConfig`", "Local LLM client or `--mock`"],
+        "summary": (
+            "Builds budget-capped daily inbox chunks, runs local extraction (or offline `--mock`), "
+            "validates and redacts output, writes `0600` rolling archives, and restores the fast "
+            "query model cleanly."
+        ),
+        "inputs": ["24h filtered messages", "`GatewayConfig`", "Local Engine client or `--mock`"],
         "outputs": ["Leak-checked canonical JSON & Markdown digest", "`0600` daily archive file"],
         "guarantees": [
             "Re-runs Layer-3 redaction and fail-closed leak guard before archiving or returning",
@@ -336,183 +288,300 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Very high-volume days split into ordered chunks merged deterministically"],
     },
     {
-        "id": "mode_b.py",
-        "rel_path": "mode_b.py",
-        "name": "Mode B: Scoped Work Query",
-        "layer": "tier1",
+        "id": "prompts.py",
+        "rel_path": "prompts.py",
+        "name": "Untrusted-Data Prompt & Schema Builders",
+        "layer": "private_ops",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Performs deterministic IDF retrieval, fail-closed private-chat refusal, compact `ref` hydration, local extraction (or `--mock`), citation grounding, and double-pass summary cleanup.",
-        "inputs": ["Focused work question", "Optional `--net`/`--chat`/`--grep` filters", "`GatewayConfig`"],
-        "outputs": ["Grounded, leak-checked Markdown/JSON answer"],
+        "summary": (
+            "Defines Mode A and Mode B system prompts, strict JSON schemas, explicit untrusted-data "
+            "delimiters, and Rule-1 `[UNLISTED]` privacy exclusion rules."
+        ),
+        "inputs": ["Project cheat sheet", "Target date or scoped question"],
+        "outputs": ["System/user prompts", "Strict JSON schema dicts"],
         "guarantees": [
-            "Refuses queries targeting private chats before inference (`GatewayRefusalError`)",
-            "Drops any ungrounded or hallucinated citations deterministically",
+            "Separates untrusted inbox text from instructions with explicit delimiters and zero tools",
+            "Rule-1 `[UNLISTED]` privacy gate prevents personal unlisted chats from slipping into answers",
         ],
-        "caveats": ["Lexical/IDF ranking can miss synonyms unless `--grep` or broader terms are passed"],
+        "caveats": ["Prompt updates must keep privacy negative controls as hard pass/fail gates"],
     },
     {
         "id": "pipeline.py",
         "rel_path": "pipeline.py",
-        "name": "Shared Post-Inference Finalizer",
-        "layer": "tier1",
+        "name": "Post-Inference Finalizer & Leak Guard",
+        "layer": "private_ops",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Shared post-inference helpers: opaque source-scoped IDs, exact configured project ID normalization, recursive canonical redaction, and fail-closed `assert_no_leaks` enforcement.",
+        "summary": (
+            "Shared post-inference finalizer for Private Ops & Connector outputs: opaque source IDs, "
+            "configured project ID normalization, recursive canonical redaction, and fail-closed "
+            "`assert_no_leaks` enforcement."
+        ),
         "inputs": ["Canonical model output", "Configured projects & private markers"],
         "outputs": ["Redacted canonical JSON", "Leak-checked Markdown"],
         "guarantees": [
             "Fail-closed `finalize_output` blocks emission if any private chat ID or marker survives",
-            "Replaces raw source IDs with opaque hashes before cloud-facing output",
+            "Replaces raw source IDs with opaque hashes before downstream handoff",
         ],
         "caveats": ["Relies on accurate private-chat policy configuration for deterministic marker checks"],
     },
 
-    # ── Tier 2: Attested TEE Cloud vs Policy-ZDR Cloud ──
+    # ── 3 · Vault Airlock ────────────────────────────────────────────────────
     {
-        "id": "core/tier2_tee.py",
-        "rel_path": "core/tier2_tee.py",
-        "name": "Tier 2A: Attested TEE Cloud (Tinfoil / Privatemode EU)",
-        "layer": "tier2",
+        "id": "core/vault_index.py",
+        "rel_path": "core/vault_index.py",
+        "name": "Tiered Local Vault Indexer & Hybrid Retriever",
+        "layer": "vault_airlock",
         "subpackage": "core",
         "map_primary": True,
-        "privacy_boundary": "attested TEE",
-        "summary": "Hardware-attested single-shot open-model client & `PrivacyPipeline` adapter for `tinfoil-proxy` and `Privatemode EU`, using request-bound verified local proxy transport, same-origin affirmative attestation pre-flight, and pre-reserved spend caps.",
-        "inputs": ["Sanitized single-shot prompt", "Same-origin attested local proxy profile", "`TeeSpendLedger` & `TeePricingTable`"],
-        "outputs": ["Confidential enclave completion + `PipelineTrace` (`tee_attested` / `tee_unverified_transport`)"],
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency local vault indexer and 3-tier hybrid retriever (SQLite FTS5 BM25 + "
+            "1-hop `[[wikilink]]` graph -> local dense embeddings & RRF -> local cross-encoder "
+            "reranker) with strict 0700/0600 SQLite storage and symlink refusal."
+        ),
+        "inputs": ["Local Markdown/text/CSV/JSON/PDF vault directories", "User queries and folder filters"],
+        "outputs": ["Incremental SQLite + FTS5 + float32 vector index", "Ranked `RetrievedChunk` list & timings"],
         "guarantees": [
-            "Enforces loopback-only default, disables system proxies & 3xx redirects, and requires affirmative attestation + cryptographic evidence before marking `tee_attested`",
-            "Pre-reserves worst-case UTF-8 byte-bounded spend BEFORE pre-flight or inference dispatch and retains spend on post-dispatch failures",
+            "Zero external cloud egress; local embedding/reranker HTTP clients enforce loopback-only defaults",
+            "Refuses symlink DB/sidecar paths, enforces 0600 permissions, sanitizes FTS5 queries, and degrades cleanly offline",
         ],
-        "caveats": [
-            "Trusts hardware vendor enclave root of trust; account/billing metadata remains visible to provider",
-            "Single-shot (`max_turns=1`, tool-less) by default to prevent runaway agent-loop costs",
-        ],
+        "caveats": ["Dense vector recall and cross-encoder reranking require local embedder/reranker endpoints"],
     },
     {
-        "id": "tier2_zdr",
-        "rel_path": None,
-        "name": "Tier 2B: Policy-Private ZDR Cloud (Explicit Opt-In)",
-        "layer": "tier2",
-        "subpackage": "cloud",
-        "map_primary": True,
-        "privacy_boundary": "policy-private ZDR (opt-in)",
-        "summary": "Optional fast open-model cloud relying on contractual zero-data-retention policy (no hardware attestation) for MEDIUM work-sensitive tasks; disabled by default and requires double opt-in.",
-        "inputs": ["MEDIUM/LOW sanitized prompt", "Explicit config + per-request opt-in consent & spend cap"],
-        "outputs": ["Fast open-model response tagged `policy_zdr_only`"],
-        "guarantees": [
-            "Explicitly separated from Tier 2A TEE in `core/contracts.py` and `core/router.py`",
-            "Disabled by default; requires explicit opt-in consent and is hard-blocked on STRICT sensitivity data",
-        ],
-        "caveats": [
-            "Contractual policy promise only — cloud operator can technically observe prompts in memory",
-        ],
-        "planned_depends_on": ["core/router.py", "core/egress.py"],
-        "planned_symbols": ["TrustGuarantee.POLICY_ZDR_ONLY"],
-    },
-
-    # ── Layer 3: Deterministic Redactor, Leak Guard & Local Airlock ──
-    {
-        "id": "redactor.py",
-        "rel_path": "redactor.py",
-        "name": "Layer-3 Deterministic PII & Secret Redactor",
-        "layer": "layer3",
-        "subpackage": "",
-        "map_primary": True,
-        "privacy_boundary": "sanitized/pseudonymized only",
-        "summary": "Checksum-validated deterministic redactor for ISO 13616 IBANs, Dutch BSN (11-proef), US SSN, IIN+Luhn payment cards, phone numbers, emails, API secrets, PEM keys, OTPs, and auth URLs, plus fail-closed leak guard.",
-        "inputs": ["Untrusted text or canonical JSON", "Optional preserved mailbox labels & national-ID validators"],
-        "outputs": ["Idempotently redacted text/JSON", "`find_privacy_leaks` / `assert_no_leaks` check"],
-        "guarantees": [
-            "Checksum validation minimizes false positives on benign order IDs, PR numbers, CVEs, and dates",
-            "Idempotent across repeated calls; hard-strips secrets before any cloud handoff",
-        ],
-        "caveats": ["Deterministic regexes do not pseudonymize free-text person/org names — use Tier 3A Airlock for that"],
-    },
-    {
-        "id": "core/airlock.py",
-        "rel_path": "core/airlock.py",
-        "name": "Tier 3A Local Airlock & StreamRehydrator",
-        "layer": "layer3",
+        "id": "core/vault_gate.py",
+        "rel_path": "core/vault_gate.py",
+        "name": "Local Distiller & Airlock Confirm Gate",
+        "layer": "vault_airlock",
         "subpackage": "core",
         "map_primary": True,
         "privacy_boundary": "sanitized/pseudonymized only",
-        "summary": "Reversible local pseudonymizer (`typed_token` `[PERSON_1]` or `plausible_surrogate`), optional GLiNER NER hook, CSPRNG numeric/date perturbation with clinical/physical unit guard, RAM or optional AES-256-GCM vault, quasi-ID analyzer, and streaming SSE re-hydrator.",
-        "inputs": ["Sensitive prompt/chat turn", "`AirlockConfig`", "Frontier SSE response deltas"],
-        "outputs": ["Pseudonymized outbound prompt", "`QuasiIdentifierWarning` list", "Re-hydrated streaming answer"],
+        "summary": (
+            "Local context distillation with randomized Spotlighting tags, irreversible secret/IBAN/"
+            "BSN/card/path redaction plus custom strip terms and Airlock masking, built-in Schema-Only "
+            "Table Mode (`.csv`/`.json`/`.xlsx`), RAM-only one-time `ApprovalGateStore`, and "
+            "Departure Manifest rendering."
+        ),
+        "inputs": [
+            "Retrieved local vault chunks, attachment excerpts, and tabular files",
+            "Interactive review actions (`send`, `strip`, `local`, `cancel`)",
+        ],
+        "outputs": [
+            "RAM-only `StagedAirlockPackage` with SHA-256 integrity digest",
+            "Departure Manifest, isolated `StreamRehydrator`, and local SQL Markdown tables",
+        ],
         "guarantees": [
-            "Clinical/physical unit guard disables numeric scaling on medical labs & dosages",
-            "Per-block `StreamRehydrator` tail buffer prevents chunk-split placeholder flashes",
-            "RAM-ephemeral vault by default; opt-in AES-256-GCM persistence fails closed if `cryptography` is absent",
+            "Zero cloud bytes leave the machine until explicit user confirmation matching `[Airlock-ID]`",
+            "Tabular files switch automatically into Schema-Only Table Mode (0 real rows outbound, 3 fake sample rows, local read-only SQLite)",
+            "RAM-only bounded LRU+TTL store with atomic one-time `approve_and_pop` and outbound leak checks",
         ],
-        "caveats": [
-            "Partially vulnerable to rare quasi-identifier tuples and long verbatim stylometry (warns/blocks on STRICT)",
-        ],
+        "caveats": ["Staged packages live strictly in process RAM and expire after TTL or process restart"],
     },
-
-    # ── Layer 4 / Tier 3: Safest-Path Frontier Routing ──
     {
-        "id": "core/splitter.py",
-        "rel_path": "core/splitter.py",
-        "name": "Tier 3B Semantic Query Splitter",
-        "layer": "tier3",
+        "id": "core/schema_exec.py",
+        "rel_path": "core/schema_exec.py",
+        "name": "Tier 0 Schema-Only Table SQL Runner",
+        "layer": "vault_airlock",
         "subpackage": "core",
         "map_primary": True,
-        "privacy_boundary": "context-free split slice only",
-        "summary": "Decomposes complex sensitive problems locally into atomic context-free sub-queries, fans them out across distinct non-colluding corporate operators, and re-synthesizes privately on-device (max 2 rounds).",
-        "inputs": ["Sensitive multi-facet question + private local facts", "Distinct `OperatorEndpoint` pool"],
-        "outputs": ["Personalized local synthesis", "Operator-isolated `SplitTrace` / `PipelineTrace`"],
+        "privacy_boundary": "schema + synthetic dummy rows only",
+        "summary": (
+            "Loads local `.csv`, `.json`, and `.xlsx` spreadsheets via hardened stdlib parsers "
+            "(zip-bomb, forged-size, traversal, and XXE defenses), emits only PII-scrubbed column "
+            "headers + 3 synthetic dummy rows to generate read-only SQLite queries or declarative "
+            "placeholder templates, then executes strictly locally."
+        ),
+        "inputs": ["Local tabular files (.csv / .json / .xlsx)", "Natural-language task", "Read-only SQL or template"],
+        "outputs": ["Scrubbed schema + 3 fake sample rows", "Local-only computed SQLite/template/rubric result"],
         "guarantees": [
-            "Strict distinct-operator isolation invariant: no two linkable isolation groups share a corporate operator",
-            "Cross-round concept ledger prevents one operator from reconstructing the full profile on Round 2",
-            "Fails closed (`InsufficientProviderIsolationError`) if distinct operators < isolation groups",
+            "Zero real table rows leave the machine; outbound guard fails closed (`SchemaLeakError`) on any leaked cell value",
+            "Hardened stdlib `.xlsx`/`.csv`/`.json` loader blocks zip bombs, path traversal, forged ZIP sizes, and XML DOCTYPE/ENTITY",
+            "Strictly declarative transforms, read-only SQLite `set_authorizer` (blocks writes/ATTACH/PRAGMA), and placeholder templates only — zero arbitrary Python execution",
+            "Execution and computed results remain strictly local",
         ],
-        "caveats": [
-            "Vulnerable if distinct corporate operators collude or correlate IP/billing metadata without an unlinkable relay",
-        ],
+        "caveats": ["Watch identifying column names; unsupported imperative computations fail closed instead of executing arbitrary code"],
     },
     {
         "id": "core/proxy.py",
         "rel_path": "core/proxy.py",
-        "name": "Local OpenAI & Anthropic Privacy Proxy",
-        "layer": "tier3",
+        "name": "Local OpenAI & Anthropic Streaming Proxy",
+        "layer": "vault_airlock",
         "subpackage": "core",
         "map_primary": True,
         "privacy_boundary": "sanitized/pseudonymized only",
-        "summary": "Drop-in local HTTP/SSE proxy exposing `/v1/chat/completions`, `/v1/messages`, `/health`, and `/v1/audit/recent` with `MultiTierDispatcher` (Tier 1 local, Tier 2A attested TEE, Tier 3A Airlock streaming, Tier 3B Splitter), bearer auth, DNS-rebinding guard, and privacy headers.",
+        "summary": (
+            "Drop-in stdlib HTTP/SSE privacy proxy exposing `/v1/chat/completions`, `/v1/messages`, "
+            "`/health`, and `/v1/audit/recent` with `MultiTierDispatcher` (Tier 1 Local Engine and "
+            "Tier 3A Airlock streaming), 0600 bearer auth, DNS-rebinding guard, and privacy headers."
+        ),
         "inputs": ["Standard OpenAI/Anthropic client requests", "Virtual model (`privacy:<preset>/...`) or `X-Privacy-*` headers"],
         "outputs": ["Streaming/JSON completions with `X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, `X-Privacy-Trace-Id` headers"],
         "guarantees": [
-            "Binds `127.0.0.1:8787` by default; opt-in Tailscale bind requires a strict `0600` bearer token file or secret env var",
-            "Per-block `StreamRehydrator` for Tier 3A SSE and clean OpenAI `[DONE]` / Anthropic `message_stop` framing for Tier 2A/3B",
+            "Binds `127.0.0.1:8787` by default; opt-in Tailscale bind requires a strict 0600 bearer token file or secret env var",
+            "Enforces strict JSON parsing, body/SSE size caps, DNS-rebinding Host checks, and per-block `StreamRehydrator`",
         ],
-        "caveats": ["Never bind to `0.0.0.0` or public interfaces; strict JSON and request-size caps fail closed"],
-    },
-    {
-        "id": "ohttp_relay",
-        "rel_path": None,
-        "name": "Optional Unlinkable Relay (OHTTP / Blind Tokens)",
-        "layer": "tier3",
-        "subpackage": "transport",
-        "map_primary": True,
-        "privacy_boundary": "context-free split slice only",
-        "summary": "Optional future network-layer unlinkable relay wrapper to decouple IP and account/billing correlation across Tier 3B Semantic Splitter sub-queries.",
-        "inputs": ["Stateless, zero-PII sub-queries from Tier 3B Splitter"],
-        "outputs": ["IP- and billing-decoupled provider responses"],
-        "guarantees": ["Designed strictly as a complement to content sanitization, never a replacement"],
-        "caveats": ["Roadmap item — not yet shipped in stdlib core; content scrubbing remains mandatory"],
-        "planned_depends_on": ["core/splitter.py", "core/egress.py"],
-        "planned_symbols": ["UnlinkableRelayTransport"],
+        "caveats": ["Refuses binding to `0.0.0.0`, RFC1918 LAN, or public interfaces fail-closed"],
     },
 
-    # ── Verification & Ops: CLI, Audit Ledger, Adversarial Benchmark & Atlas ──
+    # ── 4 · Shared Local Engine & Privacy Core ───────────────────────────────
+    {
+        "id": "llm_client.py",
+        "rel_path": "llm_client.py",
+        "name": "Shared Local Engine Client (Swappable Models)",
+        "layer": "local_engine",
+        "subpackage": "",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Bounded tool-less OpenAI-compatible HTTP client for swappable local models "
+            "(`llama-server`, Ollama, MLX, LM Studio) with loopback/Tailscale CGNAT allowlisting, "
+            "model preloading/swapping, effort validation, and fail-closed `fallback=\"none\"`."
+        ),
+        "inputs": ["Prepared prompt + strict JSON schema", "Swappable local model and effort selection"],
+        "outputs": ["Validated local JSON response", "Server health status"],
+        "guarantees": [
+            "Enforces loopback/Tailscale CGNAT allowlist by default — refuses public cloud hosts",
+            "Tool-less text inference only with forced `fallback=\"none\"` (exits 75 on local outage; zero cloud egress)",
+        ],
+        "caveats": ["Latency and recall depend on local hardware; swap in newer local models and verify with `privacy_bench`"],
+    },
+    {
+        "id": "core/__init__.py",
+        "rel_path": "core/__init__.py",
+        "name": "Portable Core Package Hub",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": False,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency entrypoint exporting portable core contracts, fail-closed egress/"
+            "SpendGuard, tiered router, Tier 0 schema runner, vault indexer, and vault Airlock gate."
+        ),
+        "inputs": ["Direct Python imports"],
+        "outputs": ["Unified portable core API symbols"],
+        "guarantees": ["Zero third-party imports; strictly acyclic dependency graph"],
+        "caveats": ["`core/airlock.py`, `core/proxy.py`, and `core/telemetry.py` are imported directly to keep hub imports light"],
+    },
+    {
+        "id": "core/contracts.py",
+        "rel_path": "core/contracts.py",
+        "name": "Core Contracts & Schemas",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Stdlib-only dataclasses, enums (`Tier`, `Preset`, `SensitivityLevel`, `TrustGuarantee`), "
+            "`RequestEnvelope`, `RoutingDecision`, `GatewayAuditRecord`, `SpendBudget`, and "
+            "fail-closed exceptions."
+        ),
+        "inputs": ["Normalized request envelopes", "SpendBudget", "ModelPricing"],
+        "outputs": ["`RequestEnvelope`", "`RoutingDecision`", "`GatewayAuditRecord`", "`SchemaExecutionResult`"],
+        "guarantees": [
+            "100% portable Python 3 stdlib; zero third-party dependencies",
+            "No raw STRICT bypass flag or metadata override exists anywhere in the contract",
+        ],
+        "caveats": ["Audit schema evolution keeps `gateway_audit.v2` additive and strictly versioned"],
+    },
+    {
+        "id": "core/egress.py",
+        "rel_path": "core/egress.py",
+        "name": "Fail-Closed Egress & SpendGuard",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Enforces forced `fallback=\"none\"` for local-only calls, thread-safe atomic worst-case "
+            "Decimal spend pre-reservation across retries/fan-out, and proxy/redirect-blocked HTTP "
+            "transport validation."
+        ),
+        "inputs": ["ModelPricing", "SpendBudget", "Target endpoint URLs"],
+        "outputs": ["Atomic `SpendReservation` handles", "Validated URLs and safe `urllib` openers"],
+        "guarantees": [
+            "Fails closed on unknown model pricing and budget/retry overflow before dispatch",
+            "Retains worst-case spend for post-dispatch failures so potentially billed attempts never vanish",
+            "Disables system HTTP proxies (`ProxyHandler({})`) and blocks all 3xx redirects",
+        ],
+        "caveats": ["Callers must call `mark_dispatched()` immediately before wire transmission"],
+    },
+    {
+        "id": "core/router.py",
+        "rel_path": "core/router.py",
+        "name": "Tiered Privacy Router",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Deterministically classifies sensitivity (LOW/MEDIUM/HIGH/STRICT) and task shape, "
+            "routing cleanly across Tier 0 Schema-Exec, Tier 1 Local Engine, and Tier 3A Local "
+            "Airlock under `local`, `safe-frontier`, and `auto` presets."
+        ),
+        "inputs": ["`RequestEnvelope`", "`TierAvailability`", "`SpendGuard`"],
+        "outputs": ["`RoutingDecision` (selected tier, trust guarantee, rationale, blocked tiers, cost estimate)"],
+        "guarantees": [
+            "Inspectable dry-run routing (`route`) with zero external bytes sent",
+            "Hard secrets (PEM keys, API tokens, IBANs, SSNs/BSNs) force STRICT and cannot be downgraded",
+            "Local preset never silently escalates to cloud when local inference is unavailable",
+        ],
+        "caveats": ["Heuristic domain cues complement explicit caller sensitivity tags"],
+    },
+    {
+        "id": "core/airlock.py",
+        "rel_path": "core/airlock.py",
+        "name": "Bidirectional Airlock & StreamRehydrator",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Session-isolated bidirectional pseudonymizer (`typed_token` and RFC-2606-safe "
+            "`plausible_surrogate`), clinical/medical numeric guard, cumulative multi-turn "
+            "quasi-identifier escalation tracker, optional AES-256-GCM vault store, and bounded "
+            "`StreamRehydrator` for chunk-split SSE responses."
+        ),
+        "inputs": ["Sensitive prompt/document turn", "Session vault & `AirlockConfig`", "Frontier SSE response deltas"],
+        "outputs": ["Pseudonymized outbound text", "`QuasiIdentifierWarning` list", "Re-hydrated streaming answer"],
+        "guarantees": [
+            "Clinical/medical unit guard disables numeric scaling and date shifting on medical labs & dosages",
+            "Per-block `StreamRehydrator` tail buffer prevents partial placeholder token flashes across arbitrary splits",
+            "Fail-closed outbound leak verification asserts zero detected raw secrets or PII survive",
+        ],
+        "caveats": [
+            "Rare quasi-identifier tuples or long verbatim prose still carry semantic re-ID risk (emits warning recommending Tier 1 local)",
+        ],
+    },
+    {
+        "id": "core/telemetry.py",
+        "rel_path": "core/telemetry.py",
+        "name": "0600 Audit Ledger & Egress Summary",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Builds metadata-only `gateway_audit.v2` records, formats plain-English 'What Left "
+            "This Machine' summaries, and appends scrubbed entries to a strict 0600 JSONL ledger."
+        ),
+        "inputs": ["`RoutingDecision`", "Masked entity counts", "Outbound byte counts & settled cost"],
+        "outputs": ["Sanitized `gateway_audit.v2` entries", "0600 append-only JSONL ledger & summary stats"],
+        "guarantees": [
+            "Never persists raw prompts, raw responses, secrets, or PII; applies defense-in-depth scrubbing",
+            "Enforces 0600 file permissions via descriptor `fchmod` and `O_NOFOLLOW` ancestor symlink refusal",
+        ],
+        "caveats": ["Local audit files still rely on OS user isolation and full-disk encryption"],
+    },
+
+    # ── 5 · Benchmark & CLI ──────────────────────────────────────────────────
     {
         "id": "__init__.py",
         "rel_path": "__init__.py",
         "name": "Package Facade",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -520,21 +589,25 @@ COMPONENTS: list[dict[str, Any]] = [
         "inputs": ["Internal submodule exports"],
         "outputs": ["Clean `gateway` public namespace"],
         "guarantees": ["Thin facade; strictly acyclic import graph"],
-        "caveats": ["v2 modules are imported directly via `gateway.core.*`, `gateway.privacy_bench`, and `gateway.atlas`"],
+        "caveats": ["Core modules are imported directly via `gateway.core.*`, `gateway.privacy_bench`, and `gateway.atlas`"],
     },
     {
         "id": "cli.py",
         "rel_path": "cli.py",
         "name": "Unified Gateway CLI (`privacy-gateway`)",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Main CLI entrypoint preserving all v1 commands (`health`, `policy-check`, `redact`, `daily`, `query`) and registering all v2 subcommands (`route`, `airlock`, `schema-exec`, `serve`, `audit`, `bench`, `atlas`) via `v2_cli.py`.",
+        "summary": (
+            "Unified CLI entrypoint preserving v1 connector/ops commands (`health`, `policy-check`, "
+            "`redact`, `daily`, `query`) and delegating v2 commands (`route`, `airlock`, `restore`, "
+            "`schema-exec`, `serve`, `audit`, `bench`, `atlas`, `vault-index`, `vault-search`) to `v2_cli.py`."
+        ),
         "inputs": ["CLI arguments & flags"],
         "outputs": ["Stdout Markdown/JSON", "Typed exit codes (`0`, `1`, `2`, `75`)"],
         "guarantees": [
-            "Preserves 100% backwards compatibility for all v1 inbox gateway commands",
+            "Preserves 100% compatibility across scheduled ops scripts and interactive callers",
             "Returns `EX_TEMPFAIL` (75) on local server unavailability instead of falling back to cloud",
         ],
         "caveats": ["CLI flags remain non-interactive for scripts and CI"],
@@ -542,61 +615,53 @@ COMPONENTS: list[dict[str, Any]] = [
     {
         "id": "v2_cli.py",
         "rel_path": "v2_cli.py",
-        "name": "v2 Privacy CLI Subcommands",
-        "layer": "ops",
+        "name": "v2 Privacy, Vault & Proxy CLI",
+        "layer": "bench_cli",
         "subpackage": "",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Implements generic public v2 subcommands (`route`, `airlock`, `schema-exec`, `serve`, `audit`, `bench`, `atlas`) with zero-network dry-runs, `--check-only` proxy validation, bounded file/stdin reads, and symlink refusal.",
-        "inputs": ["CLI subcommand arguments (`--q`, `--text`, `--data`, `--sql`, `--check-only`, `--pipelines`)"],
-        "outputs": ["Plain-text or JSON routing/masking/schema-exec/audit results", "Forwarded benchmark & Atlas CLI results"],
+        "summary": (
+            "Standalone & unified v2 subcommands (`route`, `airlock`, `restore`, `schema-exec`, "
+            "`serve`, `audit`, `bench`, `atlas`, `vault-index`, `vault-search`) supporting "
+            "`.csv`/`.json`/`.xlsx`, 0600 vault restoration, local vault indexing/search, and `--check-only` proxy validation."
+        ),
+        "inputs": ["CLI subcommand arguments (`--q`, `--text`, `--vault`, `--data`, `--sql`, `--root`, `--db`, `--check-only`, `--pipelines`)"],
+        "outputs": ["Plain-text or JSON routing/masking/restore/schema-exec/audit/vault output", "Forwarded benchmark & Atlas results"],
         "guarantees": [
-            "`route`, `airlock`, and `schema-exec` run strictly locally with zero network calls",
-            "Defaults audit ledger to `~/.local/state/ai-privacy-kit/audit.v2.jsonl` with `0600` permissions",
+            "`route`, `airlock`, `restore`, and `schema-exec` run strictly locally with zero network calls",
+            "`restore` enforces 0600 owner-only permissions, `O_NOFOLLOW` symlink refusal, schema checks, and single-pass restoration",
+            "Runnable via both `python3 -m gateway.cli <cmd>` and `python3 -m gateway.v2_cli <cmd>`",
         ],
         "caveats": ["Always warns users never to share local Airlock vault maps externally"],
     },
-    {
-        "id": "core/telemetry.py",
-        "rel_path": "core/telemetry.py",
-        "name": "v2 0600 Audit Ledger & Egress Summary",
-        "layer": "ops",
-        "subpackage": "core",
-        "map_primary": True,
-        "privacy_boundary": "never leaves host",
-        "summary": "Builds metadata-only `gateway_audit.v2` records, formats 'What Left This Machine' summaries, and appends entries safely via `O_NOFOLLOW` to a `0600` JSONL audit ledger inside a `0700` directory.",
-        "inputs": ["`RoutingDecision`", "Egress byte/entity counts", "Status & actual cost"],
-        "outputs": ["`0600` JSONL audit ledger", "Recent entries & aggregate stats"],
-        "guarantees": [
-            "Never writes raw prompts, PII, vault originals, or perturbation keys to disk",
-            "Enforces `0700` parent directories, `0600` files, and symlink refusal via `open_parent_dir_nofollow`",
-        ],
-        "caveats": ["Local audit files still rely on host full-disk encryption and OS user isolation"],
-    },
 
-    # ── Subpackage: privacy_bench (Adversarial Privacy & Utility Benchmark) ──
+    # ── Subpackage: privacy_bench ────────────────────────────────────────────
     {
         "id": "privacy_bench/__init__.py",
         "rel_path": "privacy_bench/__init__.py",
         "name": "Adversarial Privacy Benchmark Hub",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "100% synthetic 12-scenario adversarial privacy-vs-utility benchmark comparing 6 pipelines (`direct`, `redact_only`, `tier2_tee`, `airlock_typed`, `airlock_surrogate`, `semantic_splitter`) on hard leaks, re-ID risk, multi-turn linkability, and utility.",
+        "summary": (
+            "100% synthetic 12-scenario adversarial privacy-vs-utility benchmark evaluating `direct`, "
+            "`redact_only`, `local_llm` (for swappable Local Engine upgrades), `airlock_typed`, "
+            "and `airlock_surrogate` on hard leaks, re-ID risk, and answer utility."
+        ),
         "inputs": ["12 synthetic gold scenarios", "Built-in or custom `PrivacyPipeline` implementations"],
         "outputs": ["`BenchmarkScorecard` JSON & Markdown reports"],
         "guarantees": [
-            "100% synthetic fixtures (RFC 2606 domains, mathematically valid fake BSN/IBAN/Luhn)",
-            "Zero third-party dependencies; supports fully offline deterministic `--mock` runs",
+            "100% synthetic fixtures (RFC-2606 domains, mathematically valid fake BSN/IBAN/Luhn)",
+            "Zero third-party dependencies; supports offline deterministic `--mock` and live local runs",
         ],
-        "caveats": ["`tier2_tee` scores 0.00 on payload-level text metrics because TEE security is hardware-enclave transport encryption rather than text transformation"],
+        "caveats": ["Live evaluation scores depend on the configured local or frontier judge endpoint"],
     },
     {
         "id": "privacy_bench/__main__.py",
         "rel_path": "privacy_bench/__main__.py",
         "name": "Benchmark Module Runner",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -610,7 +675,7 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "privacy_bench/models.py",
         "rel_path": "privacy_bench/models.py",
         "name": "Benchmark Data Models",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -618,32 +683,32 @@ COMPONENTS: list[dict[str, Any]] = [
         "inputs": ["Synthetic scenario specs", "Pipeline traces"],
         "outputs": ["Typed immutable evaluation records"],
         "guarantees": ["Pure stdlib dataclasses with strict schema versioning"],
-        "caveats": ["Shared protocol implemented by baseline and v2 pipelines"],
+        "caveats": ["Schema changes stay backwards-compatible for historical scorecard comparisons"],
     },
     {
         "id": "privacy_bench/scenarios.py",
         "rel_path": "privacy_bench/scenarios.py",
         "name": "12 Synthetic Gold Scenarios",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Provides 12 realistic, 100% synthetic scenarios across 4 domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a 3-turn correlation group.",
+        "summary": "Provides 12 realistic, 100% synthetic scenarios across 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a 3-turn correlation group.",
         "inputs": ["Optional domain or scenario ID filters"],
         "outputs": ["Frozen `Scenario` fixtures with ground-truth secrets and required utility rubrics"],
-        "guarantees": ["Zero real user or client data; safe for public repo distribution"],
-        "caveats": ["Expand scenarios over time to prevent benchmark overfitting"],
+        "guarantees": ["Zero real user or client data; RFC-2606 domains only; safe for public repo distribution"],
+        "caveats": ["Expand synthetic fixtures over time as newer local models are benchmarked"],
     },
     {
         "id": "privacy_bench/auditor.py",
         "rel_path": "privacy_bench/auditor.py",
         "name": "Deterministic Exposure Auditor",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Deterministically inspects every `ProviderCall` payload to measure exact hard-leak hits, quasi-identifier exposure, worst-case single-provider exposure, and multi-turn linkability.",
-        "inputs": ["Scenario ground-truth PII/quasi-IDs/facts", "`PipelineTrace` egress calls"],
+        "summary": "Deterministically inspects every untrusted `ProviderCall` payload to measure exact hard-leak hits, worst-case single-provider exposure, and cross-turn linkability while treating trusted local tiers as zero external egress.",
+        "inputs": ["Scenario ground-truth secrets/entities", "`PipelineTrace` egress calls"],
         "outputs": ["`DeterministicAuditResult` & `GroupAuditResult`"],
         "guarantees": ["Zero tolerance for exact or normalized secret leaks; 100% reproducible"],
         "caveats": ["Complemented by `LLMAttacker` for semantic/quasi-identifier inference"],
@@ -652,96 +717,107 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "privacy_bench/evaluators.py",
         "rel_path": "privacy_bench/evaluators.py",
         "name": "LLM Attacker & Utility Judge",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Implements adversarial LLM-as-Attacker (single-provider & multi-turn re-ID) and LLM-as-Utility-Judge with both live OpenAI-compatible and deterministic `--mock` modes.",
-        "inputs": ["Provider-scoped outbound payloads", "Final pipeline answer & reference facts"],
+        "summary": "Implements adversarial LLM-as-Attacker (single-provider & cross-turn re-ID) and LLM-as-Utility-Judge with both live OpenAI-compatible and deterministic `--mock` modes.",
+        "inputs": ["Provider-scoped outbound payloads", "Final pipeline answer & reference rubric"],
         "outputs": ["`AttackerScore` (0–10 exposure)", "`UtilityScore` (0–10 utility)"],
-        "guarantees": ["Strict JSON response parsing with bounded 0–10 score validation"],
-        "caveats": ["Live LLM judge variance requires paired runs and deterministic auditor gating"],
+        "guarantees": ["Strict JSON parsing with bounded 0–10 score validation and leaked-marker penalties"],
+        "caveats": ["Live LLM judge variance requires paired runs alongside deterministic auditor gating"],
     },
     {
         "id": "privacy_bench/llm_client.py",
         "rel_path": "privacy_bench/llm_client.py",
         "name": "Benchmark HTTP Client",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Zero-dependency OpenAI-compatible HTTP client, token estimator, and strict JSON object parser for live benchmark evaluators.",
+        "summary": "Zero-dependency OpenAI-compatible HTTP client with loopback/Tailscale-by-default egress policy, proxy/redirect blocking, bounded reads, and strict JSON parsing.",
         "inputs": ["`OpenAICompatConfig`", "Chat messages"],
         "outputs": ["`ChatCompletionResult`", "Validated JSON object"],
-        "guarantees": ["Stdlib `urllib` only; fails closed on malformed JSON or disallowed public hosts"],
+        "guarantees": ["Stdlib `urllib` only; fails closed on redirects, plaintext public HTTP, or malformed JSON"],
         "caveats": ["Designed for synthetic benchmark evaluation, not production proxy streaming"],
     },
     {
         "id": "privacy_bench/pipelines.py",
         "rel_path": "privacy_bench/pipelines.py",
-        "name": "6-Pipeline Benchmark Registry",
-        "layer": "ops",
+        "name": "5-Pipeline Benchmark Registry",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Implements `DirectBaselinePipeline` and `RedactOnlyBaselinePipeline`, and wires all 6 pipelines (`ALL_PIPELINE_NAMES`: `direct`, `redact_only`, `tier2_tee`, `airlock_typed`, `airlock_surrogate`, `semantic_splitter`).",
+        "summary": (
+            "Pluggable benchmark pipelines (`direct`, `redact_only`, `local_llm`, `airlock_typed`, "
+            "`airlock_surrogate`) for comparing zero-egress swappable local models against "
+            "Airlock-protected frontier baselines."
+        ),
         "inputs": ["`Scenario`", "Selected pipeline name"],
         "outputs": ["`PipelineTrace` with captured outbound calls and answer"],
-        "guarantees": ["Exercises real `redactor.py`, `core/tier2_tee.py`, `core/airlock.py`, and `core/splitter.py`"],
-        "caveats": ["Supports `--mock` deterministic runs or live endpoints"],
+        "guarantees": [
+            "`local_llm` enforces loopback/Tailscale-only live endpoints (`allow_public_hosts=False`) and zero cloud egress",
+            "Directly exercises live `redactor.redact_pii_and_secrets` and `core.airlock` masking/re-hydration",
+        ],
+        "caveats": ["Mock mode measures structural retention; live mode requires running endpoints"],
     },
     {
         "id": "privacy_bench/runner.py",
         "rel_path": "privacy_bench/runner.py",
         "name": "Benchmark Runner & Scorecard",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Executes scenarios across selected pipelines, aggregates privacy/utility Pareto metrics and multi-turn group audits, and writes JSON and Markdown scorecards.",
+        "summary": "Executes scenarios across selected pipelines, aggregates privacy/utility Pareto metrics, and saves JSON and Markdown scorecards.",
         "inputs": ["Selected pipelines & scenarios", "Auditor + Evaluator instances"],
         "outputs": ["`BenchmarkScorecard`", "Markdown comparison table & JSON report"],
-        "guarantees": ["Records exact per-scenario hard-leak status alongside latency and token estimates"],
-        "caveats": ["Inspect both single-turn and multi-turn group correlation tables together"],
+        "guarantees": ["Records exact per-scenario hard-leak counts alongside latency and token estimates"],
+        "caveats": ["Model upgrade promotions should check both single-turn and multi-turn group metrics"],
     },
     {
         "id": "privacy_bench/cli.py",
         "rel_path": "privacy_bench/cli.py",
         "name": "Benchmark CLI",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "CLI for listing scenarios/pipelines, running offline `--mock --pipelines all` or live benchmarks, and saving Markdown/JSON scorecards.",
-        "inputs": ["CLI flags (`--pipelines`, `--domains`, `--mock`, `--json-out`, `--md-out`)"],
+        "summary": "CLI for listing synthetic scenarios/pipelines, running offline `--mock` or live local/frontier benchmarks, and writing Markdown/JSON scorecards.",
+        "inputs": ["CLI flags (`--pipelines`, `--domains`, `--mock`, `--live-base-url`, `--json-out`, `--md-out`)"],
         "outputs": ["Printed scorecard summary and optional saved reports"],
-        "guarantees": ["Supports offline zero-network verification via `--mock`"],
-        "caveats": ["Same-origin credential inheritance guard protects API keys in live mode"],
+        "guarantees": ["Enforces same-origin API key inheritance and supports offline `--mock` verification"],
+        "caveats": ["Live evaluation requires an explicit endpoint configuration"],
     },
 
-    # ── Subpackage: atlas (This Interactive Architecture & Component Atlas) ──
+    # ── Subpackage: atlas ────────────────────────────────────────────────────
     {
         "id": "atlas/__init__.py",
         "rel_path": "atlas/__init__.py",
         "name": "Architecture Atlas Hub",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
-        "summary": "Self-contained, drift-checked Architecture & Component Atlas combining live AST introspection with the v1+v2 tiered privacy model, data-flow tracer, and threat matrix.",
-        "inputs": ["Live `gateway/` source tree (AST only)", "Declarative privacy architecture model"],
-        "outputs": ["Self-contained offline HTML Atlas (`docs/atlas.html`)", "JSON snapshot", "Coverage check status"],
+        "summary": (
+            "Self-contained, drift-checked Architecture & Component Atlas combining live AST "
+            "introspection with the 3-product + Local Engine architecture model, data-flow "
+            "walkthroughs, and honest threat matrix."
+        ),
+        "inputs": ["Live `gateway/` source tree (AST only)", "Declarative 3-product architecture model"],
+        "outputs": ["Self-contained static HTML Atlas (`docs/atlas.html`)", "JSON snapshot", "Coverage check status"],
         "guarantees": [
-            "Zero external CDNs/fonts/scripts; SHA-256 CSP script hash; safe DOM creation without `innerHTML`",
-            "`--check` catches undocumented new modules automatically to prevent doc drift",
+            "Zero external CDNs/fonts/scripts; strict SHA-256 CSP; safe DOM creation without `innerHTML`",
+            "`--check` catches undocumented new modules automatically to prevent documentation drift",
         ],
-        "caveats": ["Static export reflects the snapshot at generation time; re-run `--export` after code changes"],
+        "caveats": ["Static export reflects the snapshot at generation time; re-run `--out` after code changes"],
     },
     {
         "id": "atlas/__main__.py",
         "rel_path": "atlas/__main__.py",
         "name": "Atlas Module Runner",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
@@ -755,16 +831,20 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "atlas/introspect.py",
         "rel_path": "atlas/introspect.py",
         "name": "AST Code Introspector",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Uses Python `ast.parse` to extract strictly structural facts (relative paths, LOC, generic public class/function names, and intra-package import edges) without importing code or exporting raw docstrings, constants, or string literals.",
+        "summary": (
+            "Uses Python `ast.parse` to extract strictly structural facts (relative paths, LOC, "
+            "generic public class/function names, and intra-package import edges) without executing "
+            "code or exporting raw docstrings, constants, or string literals."
+        ),
         "inputs": ["Package root directory (`*.py` files only)"],
-        "outputs": ["Structural module metadata dict, forward/reverse import edges, relative-path parse errors, aggregate LOC stats"],
+        "outputs": ["Structural module metadata dict, forward/reverse import edges, relative-path parse errors, LOC stats"],
         "guarantees": [
-            "Never executes target code; never exports raw docstrings, top-level constants, string literals, or absolute filesystem paths",
-            "Fails closed with relative-path-only error records on unreadable files, bad UTF-8, syntax errors, or symlinks escaping root",
+            "Never executes target code; never exports raw docstrings, top-level constants, string literals, or absolute paths",
+            "Fails closed with relative-path-only error records on unreadable files, bad UTF-8, syntax errors, or escaping symlinks",
         ],
         "caveats": ["Static AST analysis does not trace dynamic `importlib` calls"],
     },
@@ -772,593 +852,538 @@ COMPONENTS: list[dict[str, Any]] = [
         "id": "atlas/model.py",
         "rel_path": "atlas/model.py",
         "name": "Atlas Conceptual Model & Flows",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Declares the 6 Privacy Layers/Tiers, curated live module catalog, 6 interactive data-flow walkthroughs, tier comparison, honest threat matrix, and fail-closed coverage checker.",
+        "summary": (
+            "Declares the 5 product/core architecture groups (Private Connector, Private Ops, "
+            "Vault Airlock, Shared Local Engine & Privacy Core, Benchmark & CLI), 100% live "
+            "module catalog, 5 end-to-end data-flow walkthroughs, active tier comparison, and "
+            "honest threat matrix."
+        ),
         "inputs": ["AST introspection result"],
         "outputs": ["Merged Atlas snapshot dict", "Catalog coverage verification report"],
-        "guarantees": ["100% generic and privacy-safe; zero personal contacts, chat IDs, raw source docstrings, or private paths"],
-        "caveats": ["Every new `.py` file added under `gateway/` must be cataloged here to keep `--check` green"],
+        "guarantees": ["100% generic and public-safe; zero personal names, private IPs, or absolute paths"],
+        "caveats": ["Run `--check` after adding or removing modules under `gateway/`"],
     },
     {
         "id": "atlas/render.py",
         "rel_path": "atlas/render.py",
         "name": "Self-Contained HTML Renderer",
-        "layer": "ops",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "Builds a single offline HTML document with inline CSS (`max-height: 760px`), SHA-256 CSP-hashed vanilla JS, embedded escaped JSON snapshot, dark/light themes, and XSS-safe DOM rendering.",
+        "summary": (
+            "Builds a single offline HTML file with inline CSS (`max-height: 760px`), SHA-256 "
+            "CSP-hashed vanilla JS, escaped JSON snapshot, dark/light themes, and XSS-safe DOM rendering."
+        ),
         "inputs": ["Merged Atlas snapshot dict"],
         "outputs": ["Standalone interactive HTML string"],
         "guarantees": [
             "Strict CSP (`default-src 'none'`, `script-src 'sha256-...'` with zero `'unsafe-inline'` for scripts) and zero external URLs",
             "Zero `innerHTML`/`outerHTML`/`document.write`; all dynamic text uses `textContent`",
         ],
-        "caveats": ["Uses inline `<style>` and one SHA-256-hashed `<script>` so the file works offline as a single artifact"],
+        "caveats": ["Uses inline `<style>` and one SHA-256-hashed `<script>` so the file works offline as one artifact"],
     },
     {
         "id": "atlas/cli.py",
         "rel_path": "atlas/cli.py",
-        "name": "Atlas CLI (`--export`, `--json`, `--check`)",
-        "layer": "ops",
+        "name": "Atlas CLI (`--check`, `--out`/`--export`, `--json`)",
+        "layer": "bench_cli",
         "subpackage": "atlas",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "CLI supporting `--check` drift verification, `--export docs/atlas.html` static Atlas build, `--json <path.json>` snapshot dump, and `--root <dir>`.",
+        "summary": "CLI supporting `--check` drift verification, `--out`/`--export <path.html>` static Atlas build, `--json <path.json>` snapshot dump, and `--root <dir>`.",
         "inputs": ["CLI flags"],
         "outputs": ["Atomic exported HTML/JSON files", "Coverage check exit code (`0` pass / `1` drift)"],
-        "guarantees": ["Atomic file writes via temp-file replace; fail-non-zero on uncovered live modules"],
+        "guarantees": ["Atomic file writes via temp-file replace; fails non-zero on uncovered live modules"],
         "caveats": ["Read-only with respect to scanned package source files"],
     },
 ]
 
-# 6 Interactive Data-Flow Walkthroughs.
+# 5 Live End-to-End Data-Flow Walkthroughs across the 3 Products + Local Engine.
 FLOWS: list[dict[str, Any]] = [
     {
-        "id": "mode_a_daily",
-        "title": "Mode A: Nightly Work Digest (v1)",
-        "badge": "Tier 1 · Live",
+        "id": "private_connector_query",
+        "title": "Private Connector: Scoped Query + Reversible Airlock",
+        "badge": "Product 1 · Live",
         "status": "live",
-        "tier_summary": "Layer 1 Filter → Local Reader → Layer 3 Redactor & Leak Guard → 0600 Archive",
-        "egress_summary": "0 bytes to external cloud (fail-closed `fallback=\"none\"`; exits 75 if local server is unreachable)",
-        "typical_latency": "60–110 s (local 30B)",
-        "typical_cost": "$0.00",
-        "description": "Sweeps a 24h local message window read-only, drops private/bot noise deterministically, runs chunked local summarization, redacts structured PII/secrets, verifies zero leaks, and writes a 0600 archive.",
-        "steps": [
-            {
-                "step": 1,
-                "title": "Read-Only 24h Window Fetch",
-                "component": "sources/jsonl_source.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "All raw messages stay strictly inside local host memory.",
-                "leaves_machine": "0 bytes — strictly local read.",
-                "guardrail": "Read-only `MessageSource` protocol; never mutates inbox state or sends messages.",
-            },
-            {
-                "step": 2,
-                "title": "Layer-1 Policy Drop & Noise Filter",
-                "component": "policy.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "Private chats, bots, social channels, and automated notifications are dropped in Python before bundling.",
-                "leaves_machine": "0 bytes — stays on host.",
-                "guardrail": "Fail-closed `config.py` rejects missing policy sections or overlapping work/private chat IDs.",
-            },
-            {
-                "step": 3,
-                "title": "Budgeted Chunking & Untrusted Delimiters",
-                "component": "mode_a.py",
-                "layer": "tier1",
-                "location": "Local code",
-                "stays_local": "Chunks wrapped in explicit untrusted-data delimiters from `prompts.py` with strict JSON schema.",
-                "leaves_machine": "0 bytes — prepared for local LLM only.",
-                "guardrail": "Zero tool definitions neutralize prompt injection from incoming messages.",
-            },
-            {
-                "step": 4,
-                "title": "Local Reader Inference (`LocalOpenAIClient`)",
-                "component": "llm_client.py",
-                "layer": "tier1",
-                "location": "Local LLM",
-                "stays_local": "Entire work digest prompt stays on local hardware (loopback or private Tailscale server).",
-                "leaves_machine": "0 bytes to external cloud — fails closed (`GatewayUnavailableError`, exit 75) if unreachable.",
-                "guardrail": "Loopback/Tailscale CGNAT allowlist + tool-less inference + forced `fallback=\"none\"`.",
-            },
-            {
-                "step": 5,
-                "title": "Layer-3 Redaction, Leak Guard & 0600 Archive",
-                "component": "pipeline.py",
-                "layer": "layer3",
-                "location": "Local code",
-                "stays_local": "Structured PII/secrets stripped by `redactor.py`; private-marker check verifies zero leaks before `0600` archival.",
-                "leaves_machine": "0 bytes — only leak-checked work summary emitted locally.",
-                "guardrail": "Fail-closed `assert_no_leaks` aborts with `PrivacyLeakError` (exit 2) if any private marker survives.",
-            },
-        ],
-    },
-    {
-        "id": "mode_b_query",
-        "title": "Mode B: Scoped Inbox Query (v1)",
-        "badge": "Tier 1 · Live",
-        "status": "live",
-        "tier_summary": "CLI → Layer 1 Scope Guard → IDF Retrieval → Local Reader → Leak Guard",
-        "egress_summary": "0 bytes to external cloud (fail-closed `fallback=\"none\"`)",
+        "tier_summary": "Layer-1 Policy → IDF Retrieval → Local Engine → Leak Guard → Reversible Airlock & Local restore",
+        "egress_summary": "0 bytes to external cloud during local extraction; optional reversible Airlock tokens only when bridging to cloud agents (`restore` runs locally)",
         "typical_latency": "~21 s (fast local MoE)",
         "typical_cost": "$0.00",
-        "description": "Answers a targeted work question over local chat and mail history using deterministic IDF ranking, fail-closed private-chat refusal, compact `ref` packing, and local extraction.",
+        "description": (
+            "Safe minimized and pseudonymized bridge from personal chats, mail, and connectors to "
+            "cloud agents: drops private chats deterministically, hard-redacts IBANs/BSNs/cards/"
+            "secrets permanently, summarizes locally, and optionally pseudonymizes names/emails/orgs "
+            "with local `restore`."
+        ),
         "steps": [
             {
                 "step": 1,
-                "title": "Parse Scoped Query & Filters",
+                "title": "Parse Scoped Query & Connector Filters",
                 "component": "cli.py",
-                "layer": "ops",
+                "layer": "bench_cli",
                 "location": "Local code",
-                "stays_local": "Question text and `--net` / `--chat` / `--grep` scope filters.",
+                "stays_local": "Query text and `--net` / `--chat` / `--grep` scope filters.",
                 "leaves_machine": "0 bytes — local CLI invocation.",
                 "guardrail": "Strict argument validation and typed exit codes (`0`, `2`, `75`).",
             },
             {
                 "step": 2,
-                "title": "Read-Only Fetch & Private-Chat Refusal",
-                "component": "mode_b.py",
-                "layer": "tier1",
+                "title": "Read-Only Source Fetch & Layer-1 Policy Drop",
+                "component": "policy.py",
+                "layer": "private_connector",
                 "location": "Local code",
-                "stays_local": "All private chats remain dropped; queries targeting private chats abort immediately.",
-                "leaves_machine": "0 bytes — local inbox read only.",
-                "guardrail": "Fail-closed `GatewayRefusalError` before inference if a private chat or contact is requested.",
+                "stays_local": "Private chats, bots, social channels, and non-matching threads dropped in Python (`sources/jsonl_source.py`).",
+                "leaves_machine": "0 bytes — strictly read-only local source.",
+                "guardrail": "Fail-closed `config.py` + `GatewayRefusalError` before inference if a private chat is requested.",
             },
             {
                 "step": 3,
-                "title": "IDF Retrieval, Redaction & Compact Packing",
-                "component": "redactor.py",
-                "layer": "layer3",
+                "title": "IDF Retrieval & Permanent Secret/PII Redaction",
+                "component": "mode_b.py",
+                "layer": "private_connector",
                 "location": "Local code",
-                "stays_local": "Raw IBANs, BSNs/SSNs, payment cards, API secrets, and auth URLs scrubbed before local packing.",
+                "stays_local": "Non-matching threads plus raw IBANs, BSNs/SSNs, cards, phones, and API secrets (`redactor.py`).",
                 "leaves_machine": "0 bytes — compact ref-coded hits stay in local RAM.",
-                "guardrail": "Unlisted-chat privacy gate + per-chat budget cap + Layer-3 redaction before LLM call.",
+                "guardrail": "Unlisted-chat guard + checksum-validated permanent redaction before local inference.",
             },
             {
                 "step": 4,
-                "title": "Fast Local Extraction",
+                "title": "Shared Local Engine Extraction (Swappable Model)",
                 "component": "llm_client.py",
-                "layer": "tier1",
-                "location": "Local LLM",
-                "stays_local": "Scoped evidence bundle processed strictly on local OpenAI-compatible server.",
-                "leaves_machine": "0 bytes to external cloud — fails closed on local unavailability.",
-                "guardrail": "Strict JSON grounding schema + tool-less inference + forced `fallback=\"none\"`.",
+                "layer": "local_engine",
+                "location": "Local Engine",
+                "stays_local": "Scoped evidence bundle processed strictly on loopback or private Tailscale local server.",
+                "leaves_machine": "0 bytes externally — fails closed (`GatewayUnavailableError`, exit 75) with forced `fallback=\"none\"`.",
+                "guardrail": "Loopback/Tailscale CGNAT allowlist + tool-less JSON output + forced `fallback=\"none\"`.",
             },
             {
                 "step": 5,
-                "title": "Citation Grounding & Post-Inference Leak Guard",
+                "title": "Leak Guard, Reversible Airlock & Local `restore`",
+                "component": "v2_cli.py",
+                "layer": "bench_cli",
+                "location": "Local code",
+                "stays_local": "Private-marker check (`pipeline.py`) and 0600 local `airlock_vault.v1` map restored locally via `restore`.",
+                "leaves_machine": "Sanitized or Airlock-pseudonymized summary only; zero raw secrets or private markers.",
+                "guardrail": "Fail-closed `assert_no_leaks` aborts with `PrivacyLeakError` if any private marker survives.",
+            },
+        ],
+    },
+    {
+        "id": "private_ops_daily",
+        "title": "Private Ops: Local-First Scheduled Digest",
+        "badge": "Product 2 · Live",
+        "status": "live",
+        "tier_summary": "24h Sweep → Layer-1 Filter → Mode A Chunks → Local Engine → Leak Guard → 0600 Archive",
+        "egress_summary": "0 bytes to external cloud (`fallback=\"none\"`, fail closed; exits 75 if local server is offline)",
+        "typical_latency": "60–110 s (local 30B reader)",
+        "typical_cost": "$0.00",
+        "description": (
+            "Local-first scheduled operations (daily digests, inbox triage, recurring reports): "
+            "sweeps 24h of work comms read-only, drops private noise deterministically, summarizes "
+            "on the shared Local Engine, verifies zero leaks, and writes a 0600 rolling archive."
+        ),
+        "steps": [
+            {
+                "step": 1,
+                "title": "Read-Only 24h Window Fetch",
+                "component": "sources/jsonl_source.py",
+                "layer": "private_connector",
+                "location": "Local code",
+                "stays_local": "All raw messages stay strictly inside local host memory.",
+                "leaves_machine": "0 bytes — strictly read-only local read.",
+                "guardrail": "Read-only `MessageSource` protocol; never mutates inbox state or sends messages.",
+            },
+            {
+                "step": 2,
+                "title": "Layer-1 Policy Drop & Deterministic Redaction",
+                "component": "policy.py",
+                "layer": "private_connector",
+                "location": "Local code",
+                "stays_local": "Private chats, bots, and checksum-validated PII/secrets (`redactor.py`).",
+                "leaves_machine": "0 bytes — dropped and scrubbed locally before bundling.",
+                "guardrail": "Fail-closed `config.py` rejects missing policy sections or overlapping chat IDs.",
+            },
+            {
+                "step": 3,
+                "title": "Priority-Budgeted Chunking & Untrusted Delimiters",
+                "component": "mode_a.py",
+                "layer": "private_ops",
+                "location": "Local code",
+                "stays_local": "Chunks wrapped in explicit untrusted-data delimiters from `prompts.py` with strict JSON schema.",
+                "leaves_machine": "0 bytes — prepared strictly for the Local Engine.",
+                "guardrail": "Zero tool definitions + strict JSON schema neutralize prompt injection.",
+            },
+            {
+                "step": 4,
+                "title": "Local Engine Summarization (`LocalOpenAIClient`)",
+                "component": "llm_client.py",
+                "layer": "local_engine",
+                "location": "Local Engine",
+                "stays_local": "Entire work digest prompt stays on local hardware over loopback or private Tailscale.",
+                "leaves_machine": "0 bytes to external cloud — fails closed (`GatewayUnavailableError`, exit 75) if offline.",
+                "guardrail": "Loopback/Tailscale CGNAT allowlist + tool-less inference + forced `fallback=\"none\"`.",
+            },
+            {
+                "step": 5,
+                "title": "Post-Inference Leak Guard & 0600 Local Archive",
                 "component": "pipeline.py",
-                "layer": "layer3",
+                "layer": "private_ops",
                 "location": "Local code",
-                "stays_local": "Ungrounded citations dropped; opaque IDs applied; leak check asserts zero private markers.",
-                "leaves_machine": "0 bytes — clean grounded Markdown/JSON answer emitted locally.",
-                "guardrail": "Fail-closed `PrivacyLeakError` if any private entity survives extraction.",
+                "stays_local": "Opaque IDs, Layer-3 redaction, private-marker verification, and `0600` local archive.",
+                "leaves_machine": "0 bytes — only leak-checked work digest emitted locally.",
+                "guardrail": "Fail-closed `assert_no_leaks` aborts with `PrivacyLeakError` before archiving or returning.",
             },
         ],
     },
     {
-        "id": "tier0_schema_exec",
-        "title": "Tier 0: Schema-Only Local Execution (v2)",
-        "badge": "Tier 0 · Live",
+        "id": "vault_airlock_search",
+        "title": "Vault Airlock: Tiered Vault Search & Review Gate",
+        "badge": "Product 3 · Live",
         "status": "live",
-        "tier_summary": "Router → Schema Profiler → Frontier SQL/Template Gen → Restricted Local Executor",
-        "egress_summary": "Scrubbed schema + synthetic dummy rows only (0 real data rows)",
-        "typical_latency": "<0.2 s local exec; 5–15 s with cloud gen",
-        "typical_cost": "$0.00 local / $0.01–$0.05 cloud gen",
-        "description": "Solves CSV/JSON tabular and `{{placeholder}}` template tasks via strictly declarative plans, restricted read-only SQLite, or placeholder templates with local-only execution and results.",
+        "tier_summary": "FTS5+Graph → Embeddings → Reranker → Local Distiller → Departure Manifest → Approved Airlock Stream",
+        "egress_summary": "0 bytes until explicit user `send` confirmation; then only distilled, hard-redacted & Airlock-masked brief",
+        "typical_latency": "2–10 s stage + live frontier stream",
+        "typical_cost": "Bounded by SpendGuard (or $0 local)",
+        "description": (
+            "Interactive review-before-send Airlock over local notes and attachments: runs 4-tier "
+            "local traversal (FTS5 + wikilink graph -> embeddings -> cross-encoder reranker -> "
+            "local distiller), stages a RAM-only Departure Manifest (`send`/`strip`/`local`/`cancel`), "
+            "and re-hydrates the approved frontier stream locally."
+        ),
         "steps": [
             {
                 "step": 1,
-                "title": "Detect Structured Data Task Shape",
-                "component": "core/router.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "Attached CSV/JSON file contents and full user metadata.",
-                "leaves_machine": "0 bytes — deterministic local routing selects `tier0_schema_exec`.",
-                "guardrail": "Inspectable dry-run `RoutingDecision` via `privacy-gateway route --structured`.",
+                "title": "Tiered Local Vault Retrieval (FTS5 + Graph → Embeddings → Reranker)",
+                "component": "core/vault_index.py",
+                "layer": "vault_airlock",
+                "location": "Local Engine",
+                "stays_local": "Full vault notes, SQLite FTS5 index, `[[wikilink]]` graph, float32 vectors, and cross-encoder scores.",
+                "leaves_machine": "0 bytes — 100% on-device retrieval with graceful offline tier degradation.",
+                "guardrail": "0600 SQLite storage, symlink refusal, sanitized FTS5 queries, loopback-only model endpoints.",
             },
             {
                 "step": 2,
-                "title": "Local Schema Extraction & Synthetic Dummy Rows",
-                "component": "core/schema_exec.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "100% of real table rows, real amounts, and customer/patient names.",
-                "leaves_machine": "Scrubbed column schema + synthetic placeholder rows only (zero real rows).",
-                "guardrail": "Outbound leak check aborts with `EgressBlockedError` if any unique real cell value appears.",
+                "title": "Local Distillation, Hard-Redaction & Airlock Masking",
+                "component": "core/vault_gate.py",
+                "layer": "vault_airlock",
+                "location": "Local Engine",
+                "stays_local": "Raw notes, attachments, secrets/IBAN/BSN/cards, local paths, and session vault.",
+                "leaves_machine": "0 bytes — staged in RAM-only `ApprovalGateStore` with SHA-256 digest.",
+                "guardrail": "Randomized Spotlighting tags + irreversible secret redaction + outbound leak guard.",
             },
             {
                 "step": 3,
-                "title": "Restricted Read-Only Local Execution",
-                "component": "core/schema_exec.py",
-                "layer": "tier0",
+                "title": "Interactive Departure Manifest Review (`send` / `strip` / `local` / `cancel`)",
+                "component": "core/vault_gate.py",
+                "layer": "vault_airlock",
                 "location": "Local code",
-                "stays_local": "Real data executes strictly on-device in in-memory read-only SQLite or declarative templates.",
-                "leaves_machine": "0 bytes — computed results stay strictly local.",
-                "guardrail": "SQLite `set_authorizer` blocks writes/ATTACH/PRAGMA; zero arbitrary Python execution and no sandbox override.",
+                "stays_local": "User inspects exact masked outbound brief, can `strip` extra terms, or answer 100% `local`.",
+                "leaves_machine": "0 bytes during review (and 0 bytes total on `local` or `cancel`).",
+                "guardrail": "One-time atomic `approve_and_pop` bound to the immediately preceding `[Airlock-ID]`.",
             },
             {
                 "step": 4,
-                "title": "Record 0600 Audit Entry",
-                "component": "core/telemetry.py",
-                "layer": "ops",
-                "location": "Local code",
-                "stays_local": "Metadata-only `gateway_audit.v2` record written with `0600` perms inside `0700` dir.",
-                "leaves_machine": "0 bytes — no raw rows or prompts logged.",
-                "guardrail": "Symlink refusal via `open_parent_dir_nofollow`.",
-            },
-        ],
-    },
-    {
-        "id": "tier2_tee_private",
-        "title": "Tier 2A: Attested TEE Cloud (v2)",
-        "badge": "Tier 2A · Live",
-        "status": "live",
-        "tier_summary": "Router → Spend Pre-Reserve → Same-Origin Attestation Pre-Flight → Hardware TEE Enclave",
-        "egress_summary": "Encrypted over request-bound verified TEE proxy transport only (hard pre-reserved spend cap)",
-        "typical_latency": "3–15 s",
-        "typical_cost": "$0.02–$0.50 (pre-reserved hard cap)",
-        "description": "Routes multi-paragraph sensitive reasoning over request-bound verified local proxy transport (`tinfoil-proxy` / `Privatemode EU`) — strictly separated from explicit opt-in Tier 2B policy-ZDR clouds.",
-        "steps": [
-            {
-                "step": 1,
-                "title": "Sensitivity Check & Tier 2A vs 2B Gate",
-                "component": "core/router.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "Routing policy and blocked-tier reasons.",
-                "leaves_machine": "0 bytes — Tier 2B policy ZDR requires explicit double opt-in and is hard-blocked on STRICT data.",
-                "guardrail": "Never blurs cryptographic TEE guarantees (`hardware_attested_tee`) with contractual policy ZDR.",
-            },
-            {
-                "step": 2,
-                "title": "Pre-Reserve Worst-Case Spend & Validate Egress URL",
-                "component": "core/egress.py",
-                "layer": "tier0",
-                "location": "Local code",
-                "stays_local": "Thread-safe Decimal spend ledger reserves worst-case request cost before any network I/O.",
-                "leaves_machine": "0 bytes on budget overflow (`BudgetExceededError`) or unknown model pricing.",
-                "guardrail": "Disables system HTTP proxies and blocks all 3xx redirects; retains spend on post-dispatch failure.",
-            },
-            {
-                "step": 3,
-                "title": "Affirmative Attestation Pre-Flight & Single-Shot Enclave Call",
-                "component": "core/tier2_tee.py",
-                "layer": "tier2",
-                "location": "Attested TEE",
-                "stays_local": "Plaintext prompt is protected from the cloud host operator inside the hardware enclave.",
-                "leaves_machine": "Request-bound enclave-encrypted prompt to `tinfoil-proxy` or `Privatemode EU`; account/billing metadata still visible to provider.",
-                "guardrail": "Same-origin pre-flight requires affirmative attestation verdict + cryptographic evidence; single-shot (`max_turns=1`) tool-less call.",
-            },
-            {
-                "step": 4,
-                "title": "Record 0600 Audit Trace",
-                "component": "core/telemetry.py",
-                "layer": "ops",
-                "location": "Local code",
-                "stays_local": "Trace metadata (`trust_guarantee=hardware_attested_tee`, bytes, actual cost) saved locally.",
-                "leaves_machine": "0 bytes — no raw prompts persisted.",
-                "guardrail": "0600 JSONL audit ledger with symlink refusal.",
-            },
-        ],
-    },
-    {
-        "id": "tier3a_airlock_proxy",
-        "title": "Tier 3A: Local Airlock Streaming Proxy (v2)",
-        "badge": "Tier 3A · Live",
-        "status": "live",
-        "tier_summary": "Local Proxy → Airlock Mask + Perturb → Leak Guard → Frontier SSE → StreamRehydrator",
-        "egress_summary": "Pseudonymized structure only (`[PERSON_1]`, shifted dates, scaled business numbers)",
-        "typical_latency": "4–18 s (local prep + stream)",
-        "typical_cost": "$0.02–$0.25",
-        "description": "Drop-in OpenAI/Anthropic proxy (`127.0.0.1:8787`) that swaps real names/orgs/numbers/dates locally with consistent session tokens, verifies zero raw leaks, streams from a frontier model, and re-hydrates SSE chunks in real time.",
-        "steps": [
-            {
-                "step": 1,
-                "title": "Receive Standard OpenAI/Anthropic Request",
+                "title": "Approved Tool-Less Frontier Streaming Dispatch",
                 "component": "core/proxy.py",
-                "layer": "tier3",
-                "location": "Local code",
-                "stays_local": "Client request, optional bearer token, and session ID stay on loopback `127.0.0.1:8787`.",
-                "leaves_machine": "0 bytes — routed by `privacy:safe-frontier/<model>` or `X-Privacy-Preset` header.",
-                "guardrail": "Loopback default bind, DNS-rebinding Host check, and mandatory `0600` bearer auth for opt-in Tailscale bind.",
-            },
-            {
-                "step": 2,
-                "title": "Local Pseudonymization, Perturbation & Zero-Leak Guard",
-                "component": "core/airlock.py",
-                "layer": "layer3",
-                "location": "Local code",
-                "stays_local": "Mapping Vault (RAM ephemeral default or optional AES-256-GCM), real identities, exact amounts, real dates, and scalar `k`/`Δd`.",
-                "leaves_machine": "0 bytes if ANY vault original or secret survives (`EgressBlockedError`).",
-                "guardrail": "Clinical/physical unit guard disables numeric scaling on medical labs/dosages; secrets hard-redacted via `redactor.py` (never vaulted).",
-            },
-            {
-                "step": 3,
-                "title": "Pre-Reserved Frontier Streaming Dispatch",
-                "component": "core/egress.py",
-                "layer": "tier0",
+                "layer": "vault_airlock",
                 "location": "Frontier Cloud",
-                "stays_local": "Real identities, raw secrets, vault table, and perturbation factors.",
-                "leaves_machine": "Pseudonymized prompt structure only (`[PERSON_1]`, shifted dates, scaled business figures).",
-                "guardrail": "Fail-closed `SpendGuard` pre-reservation + proxy/redirect-blocked HTTP transport.",
+                "stays_local": "Raw vault notes, unmasked entities, secrets, local home paths, and host tools.",
+                "leaves_machine": "Only the user-approved, hard-redacted, Airlock-masked brief.",
+                "guardrail": "Pre-reserved `SpendGuard` + proxy/redirect-blocked HTTP transport + strict response caps.",
             },
             {
-                "step": 4,
-                "title": "Per-Block Streaming Re-Hydration & Telemetry",
+                "step": 5,
+                "title": "Per-Block SSE Re-Hydration & 0600 Audit",
                 "component": "core/airlock.py",
-                "layer": "layer3",
+                "layer": "local_engine",
                 "location": "Local code",
-                "stays_local": "Original values restored on the fly inside per-block `StreamRehydrator` tail buffers.",
-                "leaves_machine": "0 bytes — response headers report `X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, and `X-Privacy-Trace-Id`.",
-                "guardrail": "Tail buffer prevents chunk-split token flashes; `core/telemetry.py` logs metadata-only trace.",
+                "stays_local": "Original entity names restored locally via `StreamRehydrator`; metadata logged to 0600 `core/telemetry.py`.",
+                "leaves_machine": "0 bytes — clean re-hydrated answer streamed to the user.",
+                "guardrail": "Bounded holdback tail buffer prevents chunk-split placeholder flashes.",
             },
         ],
     },
     {
-        "id": "tier3b_semantic_splitter",
-        "title": "Tier 3B: Semantic Query Splitter (v2)",
-        "badge": "Tier 3B · Live",
+        "id": "vault_airlock_schema_sql",
+        "title": "Vault Airlock: Schema-Only Table SQL (.csv/.json/.xlsx)",
+        "badge": "Product 3 · Tier 0 · Live",
         "status": "live",
-        "tier_summary": "Local Decomposer → Distinct-Operator Guard → Parallel Fan-Out → Local Re-Synthesis",
-        "egress_summary": "Isolated, context-free domain sub-queries across distinct corporate operators (0 full profile)",
-        "typical_latency": "12–35 s (live) · 7.4 ms (mock)",
-        "typical_cost": "$0.03–$0.20",
-        "description": "When even pseudonymized profiles would re-identify the user (e.g., complex medical labs + meds + history), decomposes locally into context-free textbook sub-queries sent to distinct corporate operators, then synthesizes privately on-device.",
+        "tier_summary": "Safe Loader → Scrubbed Schema + 3 Fake Rows → Review Gate → Read-Only SQL → Local SQLite",
+        "egress_summary": "Scrubbed table schema + 3 synthetic dummy rows only (0 real data rows ever leave)",
+        "typical_latency": "<0.2 s local exec; 3–12 s with SQL gen",
+        "typical_cost": "$0.00 local / low cloud SQL gen",
+        "description": (
+            "Built-in zero-row table analysis for `.csv`, `.json`, and `.xlsx` files: loads tables "
+            "via hardened stdlib parsers, strips real values to 3 synthetic sample rows, gets a "
+            "read-only SQLite SELECT query after confirmation, and executes strictly locally."
+        ),
         "steps": [
             {
                 "step": 1,
-                "title": "Route Complex STRICT Query to Splitter",
-                "component": "core/router.py",
-                "layer": "tier0",
+                "title": "Safe Tabular Loading (.csv / .json / .xlsx)",
+                "component": "core/schema_exec.py",
+                "layer": "vault_airlock",
                 "location": "Local code",
-                "stays_local": "Complete sensitive question and personal context.",
-                "leaves_machine": "0 bytes — selects `tier3b_split` (hard-blocks Tier 2B & raw Tier 3).",
-                "guardrail": "Deterministic routing matrix enforces distinct-operator isolation for STRICT multi-facet queries.",
+                "stays_local": "100% of real spreadsheet rows, amounts, customer names, and file paths.",
+                "leaves_machine": "0 bytes — loaded via `O_NOFOLLOW` descriptor checks (`v2_cli.py`) and hardened stdlib parsers.",
+                "guardrail": "Hardened stdlib `.xlsx` parser blocks zip bombs, forged sizes, path traversal, and XXE.",
             },
             {
                 "step": 2,
-                "title": "Local Decomposition & Zero-PII Sub-Query Guard",
-                "component": "core/splitter.py",
-                "layer": "tier3",
+                "title": "Schema Scrubbing & 3 Synthetic Dummy Rows",
+                "component": "core/schema_exec.py",
+                "layer": "vault_airlock",
                 "location": "Local code",
-                "stays_local": "Local-only personal facts, exact identities, and cross-facet correlations stay on-device.",
-                "leaves_machine": "0 bytes if any sub-query leaks PII or if distinct corporate operators < isolation groups.",
-                "guardrail": "Fails closed (`InsufficientProviderIsolationError`); cross-round concept ledger prevents Round-2 correlation.",
+                "stays_local": "Every real cell value, table alias map, and column alias map.",
+                "leaves_machine": "0 bytes during extraction — outbound leak guard fails closed if any real cell leaks.",
+                "guardrail": "Raises `SchemaLeakError` if any real identifier, short name, date, or numeric literal survives.",
             },
             {
                 "step": 3,
-                "title": "Stateless Parallel Fan-Out Across Distinct Operators",
-                "component": "core/proxy.py",
-                "layer": "tier3",
-                "location": "Frontier Cloud",
-                "stays_local": "Full user profile, other isolation groups, and synthesis goal.",
-                "leaves_machine": "Each distinct corporate operator sees ONLY one stateless, context-free domain question.",
-                "guardrail": "Pre-reserved `SpendGuard` fan-out cap; no shared thread ID across operators.",
+                "title": "Departure Manifest Review Gate",
+                "component": "core/vault_gate.py",
+                "layer": "vault_airlock",
+                "location": "Local code",
+                "stays_local": "Real data rows remain in RAM-only staged table state; user can inspect or choose `local`.",
+                "leaves_machine": "0 bytes until explicit user confirmation.",
+                "guardrail": "One-time RAM approval gate; zero disk persistence of tabular contents.",
             },
             {
                 "step": 4,
-                "title": "Private Local Re-Synthesis & Audit",
-                "component": "core/splitter.py",
-                "layer": "tier3",
+                "title": "Read-Only SQL Query Generation",
+                "component": "core/proxy.py",
+                "layer": "vault_airlock",
+                "location": "Frontier Cloud",
+                "stays_local": "All real spreadsheet rows and computed totals.",
+                "leaves_machine": "Scrubbed column schema + 3 synthetic fake sample rows + scrubbed user question only.",
+                "guardrail": "Tool-less text completion generating a single read-only SQLite SELECT query.",
+            },
+            {
+                "step": 5,
+                "title": "Restricted Local SQLite Execution & Local-Only Results",
+                "component": "core/schema_exec.py",
+                "layer": "vault_airlock",
                 "location": "Local code",
-                "stays_local": "Local synthesizer combines private local facts with generic frontier reference answers.",
-                "leaves_machine": "0 bytes — `core/telemetry.py` logs metadata-only audit trace.",
-                "guardrail": "Achieved 9.21/10 privacy at 9.67/10 utility across 12 synthetic scenarios (0.0% PII, 0.0% quasi-ID).",
+                "stays_local": "SQL runs locally against real rows in in-memory SQLite; result table stays 100% local.",
+                "leaves_machine": "0 bytes — computed results are rendered directly to the user and never sent back to cloud.",
+                "guardrail": "Read-only SQLite `set_authorizer` blocks writes/ATTACH/PRAGMA/recursive CTEs + timeout/byte caps; zero arbitrary Python.",
+            },
+        ],
+    },
+    {
+        "id": "local_airlock_proxy",
+        "title": "Shared Core: Local Streaming Privacy Proxy",
+        "badge": "Core · Live",
+        "status": "live",
+        "tier_summary": "Local Proxy → PrivacyRouter + SpendGuard → Airlock Mask → Frontier SSE → StreamRehydrator → 0600 Audit",
+        "egress_summary": "0 bytes on Tier 1 Local Engine; hard-redacted & pseudonymized tokens only on Tier 3A Airlock",
+        "typical_latency": "3–15 s (local prep + stream)",
+        "typical_cost": "Bounded by SpendGuard",
+        "description": (
+            "Drop-in OpenAI/Anthropic compatible local HTTP/SSE proxy (`127.0.0.1:8787`) routing "
+            "requests deterministically between the swappable Local Engine (Tier 1) and reversibly "
+            "pseudonymized Airlock frontier streaming (Tier 3A) with metadata-only 0600 audit telemetry."
+        ),
+        "steps": [
+            {
+                "step": 1,
+                "title": "Validate Bind, Host Header, Auth & Strict JSON",
+                "component": "core/proxy.py",
+                "layer": "vault_airlock",
+                "location": "Local code",
+                "stays_local": "Client request, 0600 bearer token, and session ID stay on loopback or opt-in Tailscale.",
+                "leaves_machine": "0 bytes — DNS-rebinding Host check, 2 MiB body cap, and strict JSON reject anomalies.",
+                "guardrail": "Refuses `0.0.0.0`/LAN binds; Tailscale bind requires a high-entropy 0600 bearer token.",
+            },
+            {
+                "step": 2,
+                "title": "Classify Sensitivity, Route & Pre-Reserve Spend",
+                "component": "core/router.py",
+                "layer": "local_engine",
+                "location": "Local code",
+                "stays_local": "Sensitivity classification (LOW/MEDIUM/HIGH/STRICT) and atomic `SpendGuard` (`core/egress.py`).",
+                "leaves_machine": "0 bytes — fails closed on unknown pricing, budget overflow, or unavailable local tier.",
+                "guardrail": "Atomic Decimal pre-reservation prevents budget races; `local` preset forces `fallback=\"none\"`.",
+            },
+            {
+                "step": 3,
+                "title": "Two-Pass Session Airlock Masking & Leak Guard",
+                "component": "core/airlock.py",
+                "layer": "local_engine",
+                "location": "Local code",
+                "stays_local": "Per-session isolated `SessionVault`, real identities, clinical lab figures, and hard-redacted secrets.",
+                "leaves_machine": "0 bytes if `verify_no_outbound_leaks` triggers (`AirlockSecurityError`).",
+                "guardrail": "Propagates entities across system + messages; clinical guard protects medical numbers/dates.",
+            },
+            {
+                "step": 4,
+                "title": "Safe Egress Dispatch & Per-Block SSE Re-Hydration",
+                "component": "core/proxy.py",
+                "layer": "vault_airlock",
+                "location": "Local Engine / Frontier Cloud",
+                "stays_local": "Real values restored live inside per-block `StreamRehydrator` buffers.",
+                "leaves_machine": "0 bytes on Tier 1 Local Engine; Airlock-masked tokens only on Tier 3A.",
+                "guardrail": "`build_safe_opener()` disables proxies and blocks all 3xx redirects; bounded SSE line/stream caps.",
+            },
+            {
+                "step": 5,
+                "title": "Record Metadata-Only 0600 Audit Entry",
+                "component": "core/telemetry.py",
+                "layer": "local_engine",
+                "location": "Local code",
+                "stays_local": "Tier, sensitivity, masked counts, bytes outbound, cost, and latency stored in 0600 JSONL.",
+                "leaves_machine": "0 bytes — inspectable via `GET /v1/audit/recent` or `privacy-gateway audit`.",
+                "guardrail": "Never logs raw prompts, raw replies, secrets, or PII; enforces 0600 via descriptor `fchmod`.",
             },
         ],
     },
 ]
 
-# Tier comparison data for View 4 (Threat Model & Tier Comparison).
+# Active Tier Comparison for View 4 (Threat Model & Active Tiers).
 TIER_COMPARISON: list[dict[str, Any]] = [
     {
-        "id": "tier0_det",
+        "id": "tier0_schema_exec",
         "tier": "Tier 0",
-        "name": "Deterministic + Schema-Exec",
+        "name": "Schema-Only Local Table SQL (.csv / .json / .xlsx)",
         "status": "live",
         "status_label": "Live",
-        "trust_model": "Zero real rows leave host (scrubbed schema + synthetic dummy rows only; local-only execution and results)",
-        "latency": "<0.2 s local; 5–15 s with cloud gen",
-        "cost": "$0 or $0.01–$0.05",
-        "intelligence": "Declarative/SQL/template generation + exact local computation",
-        "best_fit": "Private chat drops, PII redaction, CSV/JSON analysis, tax/finance tables, `{{placeholder}}` templates",
-        "guardrails": "Fail-closed policy, schema PII scrub, strictly declarative transforms / read-only SQLite authorizer / placeholder templates (zero arbitrary Python execution or sandbox override)",
+        "trust_model": "Zero real rows leave host (scrubbed schema + 3 synthetic dummy rows only; local-only SQLite execution and results)",
+        "latency": "<0.2 s local load; 3–12 s SQL gen + run",
+        "cost": "$0.00 local / low cloud SQL gen",
+        "intelligence": "Frontier SQL/declarative generation + exact local computation",
+        "best_fit": "Spreadsheets, expense ledgers, CSV/JSON/XLSX analysis, financial tables, `{{placeholder}}` templates",
+        "guardrails": (
+            "Hardened stdlib `.xlsx` parser (zip-bomb/traversal/XXE), schema leak guard, strictly "
+            "declarative transforms / read-only SQLite `set_authorizer` / placeholder templates "
+            "(zero arbitrary Python execution)"
+        ),
         "caveats": "Watch identifying column names; unsupported imperative computations fail closed instead of running arbitrary code",
     },
     {
         "id": "tier1_local",
         "tier": "Tier 1",
-        "name": "Local LLM (Loopback / Tailscale)",
+        "name": "Shared Local Engine (Swappable OpenAI-Compat Local Models)",
         "status": "live",
         "status_label": "Live",
-        "trust_model": "100% on local hardware (loopback or private Tailscale link); forced fallback=\"none\" (fail closed)",
+        "trust_model": "100% on local hardware (loopback or private tailnet); forced fallback=\"none\" (fail closed)",
         "latency": "13–21 s (fast MoE) · 60–110 s (30B reader)",
         "cost": "$0.00",
-        "intelligence": "Strong 30B-class local extraction & synthesis",
-        "best_fit": "Mode A nightly digest, Mode B inbox lookup, local offline Q&A, private re-synthesis",
-        "guardrails": "Loopback/Tailscale allowlist, tool-less inference, strict JSON schema, forced fallback=\"none\" (exit 75 on outage)",
-        "caveats": "Slower than frontier cloud; bounded by local RAM/GPU memory bandwidth",
-    },
-    {
-        "id": "tier2a_tee",
-        "tier": "Tier 2A",
-        "name": "Attested TEE Cloud (Tinfoil / Privatemode EU)",
-        "status": "live",
-        "status_label": "Live",
-        "trust_model": "Request-bound hardware cryptographic attestation verified on active local proxy transport before send",
-        "latency": "3–15 s",
-        "cost": "$0.02–$0.50 (pre-reserved hard cap)",
-        "intelligence": "Strong open-weight cloud models in confidential enclaves",
-        "best_fit": "Sensitive multi-paragraph text when local hardware is asleep or 30B is too weak, without using frontier labs",
-        "guardrails": "Request-bound verified transport (`tinfoil-proxy` / `Privatemode EU`), same-origin affirmative pre-flight, atomic pre-reserved spend cap, `max_turns=1`",
-        "caveats": "Trusts hardware enclave root of trust; account/billing metadata remains visible; benchmark text auditor scores 0.00 on plaintext payload because protection is enclave transport encryption",
-    },
-    {
-        "id": "tier2b_zdr",
-        "tier": "Tier 2B",
-        "name": "Policy-Private ZDR Cloud (Explicit Opt-In)",
-        "status": "planned",
-        "status_label": "Opt-In Policy Tier",
-        "trust_model": "Contractual/policy zero-data-retention promise only — NOT cryptographic",
-        "latency": "2–8 s",
-        "cost": "$0.005–$0.10",
-        "intelligence": "Fast semi-frontier open models",
-        "best_fit": "Fast reasoning on MEDIUM work-sensitive data when speed beats local 30B and user explicitly opts in",
-        "guardrails": "Disabled by default; requires explicit double opt-in consent (config + request); hard-blocked on STRICT sensitivity; tagged `policy_zdr_only`",
-        "caveats": "Operator can technically observe prompts in memory; never permitted on STRICT personal/medical/secret data",
+        "intelligence": "Swappable on-device LLM + embedder + reranker (benchmark upgrades with `local_llm`)",
+        "best_fit": "Private Ops daily digests, Private Connector scoped lookup, local vault indexing/reranking/distillation, offline Q&A",
+        "guardrails": "Loopback/tailnet allowlist, tool-less inference, model/effort validation, forced fallback=\"none\" (exit 75 on outage)",
+        "caveats": "Slower than frontier cloud and bounded by local hardware; re-benchmark newer local models with `privacy_bench --pipelines local_llm`",
     },
     {
         "id": "tier3a_airlock",
         "tier": "Tier 3A",
-        "name": "Local Airlock + Frontier Stream",
+        "name": "Local Airlock & Interactive Review Gate",
         "status": "live",
         "status_label": "Live",
-        "trust_model": "Bidirectional local pseudonymization + perturbation; frontier sees structure, not identities/real numbers",
-        "latency": "4–18 s (local prep + stream)",
-        "cost": "$0.02–$0.25",
-        "intelligence": "Full frontier intelligence (5.49/10 privacy, 10.00/10 utility on synthetic benchmark)",
-        "best_fit": "Contract review, client drafting, project strategy, financial modeling needing frontier quality",
-        "guardrails": "Zero-leak outbound check on encoded text, clinical/physical unit guard, quasi-ID warnings, per-block `StreamRehydrator`",
-        "caveats": "Partially vulnerable to rare quasi-ID tuples and long verbatim stylometry; never share local vault maps externally",
-    },
-    {
-        "id": "tier3b_splitter",
-        "tier": "Tier 3B",
-        "name": "Semantic Splitter + Frontier",
-        "status": "live",
-        "status_label": "Live",
-        "trust_model": "Full personal context stays local; distinct corporate operators see only context-free domain slices",
-        "latency": "12–35 s",
-        "cost": "$0.03–$0.20",
-        "intelligence": "Frontier domain knowledge + private local synthesis (9.21/10 privacy, 9.67/10 utility on synthetic benchmark)",
-        "best_fit": "Complex medical synthesis (labs + symptoms + meds), sensitive personal/HR/legal/finance decisions",
-        "guardrails": "Distinct corporate operator invariant, zero-PII check per sub-query, cross-round concept ledger, `max_rounds <= 2`",
-        "caveats": "Vulnerable if distinct corporate operators collude or correlate IP/billing without an unlinkable relay",
+        "trust_model": "Hard-redacted secrets + reversible session-isolated pseudonymization + interactive Departure Manifest review gate",
+        "latency": "3–15 s (local prep/review + live stream)",
+        "cost": "Bounded by SpendGuard",
+        "intelligence": "Full frontier reasoning (`airlock_typed` reaches 10.00/10 utility & 0.0% direct PII on synthetic bench)",
+        "best_fit": "Vault Airlock synthesis, Private Connector reversible handoff, contract review, executive drafting",
+        "guardrails": "Pre-Airlock hard redaction, zero-leak outbound check, clinical numeric guard, one-time RAM approval gate, per-block `StreamRehydrator`",
+        "caveats": "Partially vulnerable to rare cumulative quasi-identifier tuples and >150-word verbatim stylometry (warns and recommends Tier 1 Local Engine)",
     },
 ]
 
-# Honest Threat Model Matrix.
+# Honest Threat Model Matrix across the 3 active tiers.
 # Cell status values: eliminated | mitigated | reduced | partial | vulnerable | na | out_of_scope
 THREAT_MATRIX: list[dict[str, Any]] = [
     {
         "id": "direct_pii",
         "threat": "Direct PII & Secrets",
-        "example": "BSN/SSN, IBAN, payment cards, API keys, private phones",
+        "example": "BSN/SSN, IBAN, payment cards, API keys, PEM keys, private phones",
         "cells": {
-            "tier0_det": {"level": "mitigated", "label": "Mitigated", "note": "0 real rows sent; schema scrubbed"},
+            "tier0_schema_exec": {"level": "mitigated", "label": "Mitigated", "note": "0 real rows sent; schema & task scrubbed"},
             "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 bytes leave local hardware"},
-            "tier2a_tee": {"level": "mitigated", "label": "Enclave", "note": "Request-bound TEE transport + secrets stripped"},
-            "tier2b_zdr": {"level": "vulnerable", "label": "Exposed", "note": "Exposed to operator; explicit opt-in only, blocked on STRICT"},
             "tier3a_airlock": {"level": "mitigated", "label": "Mitigated", "note": "0.0% direct PII leak on 12-scenario bench"},
-            "tier3b_splitter": {"level": "mitigated", "label": "Mitigated", "note": "Stripped per sub-query + zero-PII guard (0.0%)"},
         },
-        "mitigation": "Layer-3 checksum redactor + fail-closed outbound Egress Guard aborts before send.",
+        "mitigation": "Checksum-validated Layer-3 redactor + irreversible secret stripping + fail-closed outbound leak guard before send.",
     },
     {
         "id": "quasi_id",
         "threat": "Quasi-Identifier Re-ID",
-        "example": "Rare role + small city + exact age + uncommon diagnosis",
+        "example": "Rare role + small city + exact age + uncommon diagnosis across turns",
         "cells": {
-            "tier0_det": {"level": "mitigated", "label": "Low risk", "note": "Watch identifying column names"},
-            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 egress"},
-            "tier2a_tee": {"level": "mitigated", "label": "Protected", "note": "Hidden from cloud host inside TEE"},
-            "tier2b_zdr": {"level": "vulnerable", "label": "Vulnerable", "note": "Operator sees full profile"},
-            "tier3a_airlock": {"level": "partial", "label": "Partial", "note": "Unique tuples can still re-identify (52.8% bench)"},
-            "tier3b_splitter": {"level": "reduced", "label": "Strongly reduced", "note": "Split across distinct operators (0.0% bench)"},
+            "tier0_schema_exec": {"level": "mitigated", "label": "Low risk", "note": "Watch identifying column names"},
+            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 external egress"},
+            "tier3a_airlock": {"level": "partial", "label": "Partial", "note": "Unique tuples can still re-identify; Departure Manifest review"},
         },
-        "mitigation": "`QuasiIdentifierAnalyzer` warns/blocks on STRICT; prefer Tier 3B or Tier 1 for unique personal profiles.",
+        "mitigation": "`QuasiIdentifierTracker` warns/blocks cumulative tuples and recommends escalating to Tier 1 Local Engine (`local` option in review gate).",
     },
     {
         "id": "stylometry",
         "threat": "Stylometry & Author Fingerprinting",
         "example": "Distinctive writing cadence, idioms, or long first-person prose",
         "cells": {
-            "tier0_det": {"level": "mitigated", "label": "Low risk", "note": "Short task instruction only"},
-            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 egress"},
-            "tier2a_tee": {"level": "mitigated", "label": "Protected", "note": "Hidden from cloud host inside TEE"},
-            "tier2b_zdr": {"level": "vulnerable", "label": "Vulnerable", "note": "Full verbatim prose sent"},
-            "tier3a_airlock": {"level": "vulnerable", "label": "Vulnerable", "note": "On >150-word verbatim prose"},
-            "tier3b_splitter": {"level": "reduced", "label": "Low risk", "note": "Local decomposer rewrites textbook sub-queries"},
+            "tier0_schema_exec": {"level": "mitigated", "label": "Low risk", "note": "Short scrubbed schema task only"},
+            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 external egress"},
+            "tier3a_airlock": {"level": "partial", "label": "Reduced / Warn", "note": "Vault distiller rewrites neutral brief; raw >150-word prose warns"},
         },
-        "mitigation": "Warn on >150-word verbatim prose; use Tier 3B or Tier 1 when authorship itself is sensitive.",
+        "mitigation": "Local vault distiller compresses raw notes into neutral briefs; `LONG_STYLOMETRY` warns on >150-word first-person prose.",
     },
     {
-        "id": "collusion",
-        "threat": "Provider Collusion & IP/Billing Correlation",
-        "example": "Correlating sub-queries via shared vendor, IP, or API billing key",
+        "id": "account_metadata",
+        "threat": "Account & Network Metadata",
+        "example": "Upstream provider sees timing, request size, and API/subscription account",
         "cells": {
-            "tier0_det": {"level": "reduced", "label": "Schema only", "note": "Single provider sees schema + task"},
-            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 egress"},
-            "tier2a_tee": {"level": "partial", "label": "Billing visible", "note": "Enclave hides payload; billing sees account"},
-            "tier2b_zdr": {"level": "vulnerable", "label": "Full account", "note": "Operator sees account + prompt"},
-            "tier3a_airlock": {"level": "partial", "label": "Account linked", "note": "Frontier sees account + masked text"},
-            "tier3b_splitter": {"level": "partial", "label": "If colluding", "note": "Vulnerable if operators collude or share IP"},
+            "tier0_schema_exec": {"level": "reduced", "label": "Schema only", "note": "Upstream sees schema + account, 0 rows"},
+            "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 external requests"},
+            "tier3a_airlock": {"level": "partial", "label": "Account linked", "note": "Upstream sees account + masked payload"},
         },
-        "mitigation": "Distinct corporate operator IDs + cross-round concept ledger + optional OHTTP unlinkable relay roadmap.",
+        "mitigation": "Keep strictly sensitive workflows on Tier 1 Local Engine; review exact outbound payload in Departure Manifest before `send`.",
     },
     {
         "id": "injection",
         "threat": "Prompt Injection from Untrusted Data",
-        "example": "Malicious mail/chat text attempting tool execution or exfiltration",
+        "example": "Malicious mail, chat, or vault text attempting tool calls or exfiltration",
         "cells": {
-            "tier0_det": {"level": "mitigated", "label": "Declarative/RO", "note": "Restricted RO SQLite & placeholder templates only; no arbitrary Python"},
-            "tier1_local": {"level": "mitigated", "label": "Tool-less", "note": "Text-only, zero tools, delimiters"},
-            "tier2a_tee": {"level": "mitigated", "label": "Tool-less", "note": "Text-only, zero tools"},
-            "tier2b_zdr": {"level": "mitigated", "label": "Tool-less", "note": "Text-only, zero tools"},
-            "tier3a_airlock": {"level": "partial", "label": "Fake tokens", "note": "Refuses re-hydrating secrets into tool args"},
-            "tier3b_splitter": {"level": "mitigated", "label": "Delimited", "note": "Untrusted cloud answers wrapped locally"},
+            "tier0_schema_exec": {"level": "mitigated", "label": "Declarative/RO", "note": "Read-only SQLite authorizer; zero arbitrary Python"},
+            "tier1_local": {"level": "mitigated", "label": "Tool-less", "note": "Text-only, zero tools, untrusted delimiters"},
+            "tier3a_airlock": {"level": "mitigated", "label": "Tool-less + Gate", "note": "Spotlighting tags, strict JSON, review confirmation gate"},
         },
-        "mitigation": "Gateway calls run tool-less; Tier 0 permits only declarative/restricted read-only SQLite/template execution locally.",
+        "mitigation": "All gateway calls run strictly tool-less with randomized Spotlighting tags and read-only local SQLite.",
     },
     {
-        "id": "streaming",
-        "threat": "Streaming & Perturbation Edge Cases",
-        "example": "Chunk-split `[PER`+`SON_1]`, dropped brackets, wrong clinical lab scaling",
+        "id": "streaming_clinical",
+        "threat": "Streaming Splits & Clinical Numeric Integrity",
+        "example": "Chunk-split `<<PERSON_...>>` markers or altered medical lab dosages",
         "cells": {
-            "tier0_det": {"level": "na", "label": "N/A", "note": "Local execution"},
+            "tier0_schema_exec": {"level": "na", "label": "N/A", "note": "Local deterministic computation"},
             "tier1_local": {"level": "na", "label": "N/A", "note": "Direct local output"},
-            "tier2a_tee": {"level": "mitigated", "label": "Standard SSE", "note": "No token swapping needed"},
-            "tier2b_zdr": {"level": "mitigated", "label": "Standard SSE", "note": "No token swapping needed"},
-            "tier3a_airlock": {"level": "partial", "label": "High rigor", "note": "Per-block tail buffer + clinical guard"},
-            "tier3b_splitter": {"level": "mitigated", "label": "Local stream", "note": "Local synthesizer streams cleanly"},
+            "tier3a_airlock": {"level": "mitigated", "label": "Guarded", "note": "Per-block holdback buffer + clinical unit guard"},
         },
-        "mitigation": "Per-block `StreamRehydrator` tail buffer, clinical/physical unit guard, and unit-tested SSE chunk splits.",
+        "mitigation": "Per-block `StreamRehydrator` buffers ambiguous marker prefixes; clinical unit guard disables scaling/date shifts on medical contexts.",
     },
     {
         "id": "cost_latency",
         "threat": "Cost & Latency Blowup",
-        "example": "Unbounded agent loops or sleeping local hardware",
+        "example": "Unbounded retries/fan-out or slow local hardware",
         "cells": {
-            "tier0_det": {"level": "mitigated", "label": "Low cost", "note": "Single schema-only generation call"},
-            "tier1_local": {"level": "partial", "label": "$0 · slower", "note": "21–110 s; depends on local hardware"},
-            "tier2a_tee": {"level": "partial", "label": "Pre-reserved cap", "note": "Hard pre-reserved spend cap + `max_turns=1`"},
-            "tier2b_zdr": {"level": "mitigated", "label": "Low-med", "note": "Fast open models"},
-            "tier3a_airlock": {"level": "mitigated", "label": "Low", "note": "Local masking + 1 frontier call"},
-            "tier3b_splitter": {"level": "partial", "label": "Medium", "note": "N parallel calls + local synth"},
+            "tier0_schema_exec": {"level": "mitigated", "label": "Low cost", "note": "Single SQL-gen call + fast local SQLite"},
+            "tier1_local": {"level": "partial", "label": "$0 · hardware", "note": "21–110 s; swappable as faster local models ship"},
+            "tier3a_airlock": {"level": "mitigated", "label": "Bounded", "note": "Atomic SpendGuard pre-reservation"},
         },
-        "mitigation": "Hard pre-reserved `SpendGuard` (`max_cost_usd`, `max_attempts`, `max_parallel_calls`) and `max_rounds <= 2`.",
+        "mitigation": "Atomic Decimal `SpendGuard` fails closed on unknown pricing or cap overflow; `privacy_bench` (`local_llm`) validates faster local model upgrades.",
     },
     {
         "id": "disk_bypass",
         "threat": "Full-Disk Agent Bypass",
         "example": "A coding agent with host shell access reading files directly off disk",
         "cells": {
-            "tier0_det": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
+            "tier0_schema_exec": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
             "tier1_local": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
-            "tier2a_tee": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
-            "tier2b_zdr": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
             "tier3a_airlock": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
-            "tier3b_splitter": {"level": "out_of_scope", "label": "Out of scope", "note": "Needs OS user / hook isolation"},
         },
-        "mitigation": "Gateway enforces API/CLI discipline; true disk isolation requires a separate OS user or fail-closed PreToolUse hooks.",
+        "mitigation": "Gateway enforces API/CLI discipline and tool-less isolation; full-disk isolation requires OS user separation or fail-closed PreToolUse hooks.",
     },
 ]
 
@@ -1380,7 +1405,9 @@ def _evaluate_coverage(
 
 
 def check_catalog_coverage(root: Path | None = None) -> tuple[bool, list[str], list[str]]:
-    """Return ``(ok, uncovered_live_paths, all_live_paths)``; fails closed
+    """Verify every live ``*.py`` module under ``root`` parses cleanly and is cataloged.
+
+    Returns ``(ok, uncovered_live_paths, live_paths)``. Fails closed (``ok=False``)
     if any module is uncataloged or cannot be read/parsed safely.
     """
     pkg_root = (root or default_package_root()).resolve()
@@ -1390,7 +1417,7 @@ def check_catalog_coverage(root: Path | None = None) -> tuple[bool, list[str], l
 
 
 def build_atlas_snapshot(root: Path | None = None) -> dict[str, Any]:
-    """Combine structural live AST introspection with the curated conceptual model."""
+    """Combine structural live AST introspection with the curated 3-product model."""
     pkg_root = (root or default_package_root()).resolve()
     intro = introspect_package(pkg_root)
     live_mods: dict[str, dict[str, Any]] = intro["modules"]
@@ -1436,7 +1463,7 @@ def build_atlas_snapshot(root: Path | None = None) -> dict[str, Any]:
                 "id": rel_path,
                 "rel_path": rel_path,
                 "name": live["module_id"],
-                "layer": "ops",
+                "layer": "bench_cli",
                 "subpackage": live["subpackage"],
                 "map_primary": True,
                 "status": "live",
@@ -1456,7 +1483,7 @@ def build_atlas_snapshot(root: Path | None = None) -> dict[str, Any]:
             }
         )
 
-    # Populate reverse `imported_by` for planned components too.
+    # Populate reverse `imported_by` and build intra-package edge list.
     by_id = {c["id"]: c for c in components}
     edges: list[dict[str, Any]] = []
     seen_edges: set[tuple[str, str]] = set()

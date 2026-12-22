@@ -1,4 +1,4 @@
-"""Fail-closed egress policy, Tier 2B double-opt-in gate, atomic SpendGuard, and safe HTTP transport."""
+"""Fail-closed egress policy, atomic SpendGuard, and safe HTTP transport."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from .contracts import (
     SensitivityLevel,
     SpendBudget,
     SpendError,
-    Tier2BConsentError,
     UnknownPricingError,
     normalize_sensitivity,
 )
@@ -30,7 +29,7 @@ from .contracts import (
 _TAILSCALE_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_ULA_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 _ONE_MILLION = Decimal("1000000")
-_SAFE_NON_LOCAL_FALLBACKS: frozenset[str] = frozenset({"none", "local", "tee", "airlock", "split"})
+_SAFE_NON_LOCAL_FALLBACKS: frozenset[str] = frozenset({"none", "local", "airlock"})
 
 
 def enforce_local_fallback_policy(
@@ -71,49 +70,6 @@ def enforce_local_fallback_policy(
             f"Unsupported or unsafe fallback policy {requested_fallback!r}; raw cloud fallback is forbidden."
         )
     return normalized_req
-
-
-def is_tier2b_allowed(
-    *,
-    config_opt_in: bool = False,
-    request_consent: bool = False,
-    sensitivity: SensitivityLevel | str = SensitivityLevel.MEDIUM,
-) -> tuple[bool, str]:
-    """Evaluate whether Tier 2B (policy-only ZDR) is permitted and explain why."""
-    try:
-        norm_sens = normalize_sensitivity(sensitivity)
-    except ContractValidationError as exc:
-        return False, str(exc)
-
-    if norm_sens == SensitivityLevel.STRICT:
-        return False, "Tier 2B policy-only ZDR is hard-blocked for STRICT sensitivity data."
-    if config_opt_in is not True:
-        return False, "Tier 2B policy-only ZDR is disabled by default and requires explicit config opt-in."
-    if request_consent is not True:
-        return False, "Tier 2B policy-only ZDR requires explicit per-request consent."
-    return True, "Explicit config opt-in and per-request consent verified for non-STRICT data."
-
-
-def check_tier2b_consent(
-    *,
-    config_opt_in: bool = False,
-    request_consent: bool = False,
-    sensitivity: SensitivityLevel | str = SensitivityLevel.MEDIUM,
-) -> bool:
-    """Fail-closed consent gate for Tier 2B policy-only ZDR.
-
-    Requires BOTH explicit boolean `config_opt_in=True` AND explicit boolean
-    `request_consent=True`, and unconditionally blocks `SensitivityLevel.STRICT`.
-    Raises `Tier2BConsentError` on any violation; returns `True` when permitted.
-    """
-    allowed, reason = is_tier2b_allowed(
-        config_opt_in=config_opt_in,
-        request_consent=request_consent,
-        sensitivity=sensitivity,
-    )
-    if not allowed:
-        raise Tier2BConsentError(reason)
-    return True
 
 
 def _to_decimal_usd(value: float, field_name: str) -> Decimal:

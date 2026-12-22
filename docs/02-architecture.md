@@ -2,81 +2,96 @@
 
 The central design principle of `ai-privacy-kit` is simple:
 
-> **Do not force one model or one defense to do everything.** Match each task to the lowest-exposure tier that meets the quality bar, and never blur cryptographic guarantees with contractual policies.
+> **One shared, swappable Local Engine powers three focused privacy tools.** Match each workflow to the lowest-exposure tier that meets the quality bar, keep secrets and raw rows strictly on-device, and upgrade local models mechanically as better open-weight models ship.
 
-For an interactive visual map of every live module, privacy boundary, and hop-by-hop data flow, open the offline **[Architecture & Component Atlas](atlas.html)**.
+For an interactive visual map of all 41 live modules, privacy boundaries, and hop-by-hop data flows, open the offline **[Architecture & Component Atlas](atlas.html)**.
 
 ---
 
-## Part 1 — v2 Tiered Privacy-Intelligence Gateway (Tiers 0 – 3B)
-
-The v2 gateway (`gateway/core/`, exposed through `privacy-gateway route | airlock | schema-exec | serve | audit`) organizes requests into three user presets (**`local`**, **`fast-private`**, **`safe-frontier`**, plus **`auto`**) across six distinct execution tiers:
+## Part 1 — One Shared, Swappable Local Engine + Three Privacy Products
 
 ```mermaid
 flowchart TD
-    Req["Incoming Request / OpenAI or Anthropic Client"] --> Router["core/router.py<br/>Sensitivity (LOW / MEDIUM / HIGH / STRICT) + Task Shape"]
-    Router --> T0["Tier 0: core/schema_exec.py<br/>Scrubbed schema + synthetic dummy rows only<br/>Restricted read-only SQLite / declarative templates<br/>(0 real rows leave host)"]
-    Router --> T1["Tier 1: Local LLM (Loopback / Tailscale)<br/>Forced fallback='none' (fail closed)<br/>(0 bytes leave host)"]
-    Router --> T2A["Tier 2A: core/tier2_tee.py (Attested TEE)<br/>tinfoil-proxy / Privatemode EU<br/>Request-bound attestation + pre-reserved spend cap"]
-    Router -. "Disabled by default;<br/>double opt-in, blocked on STRICT" .-> T2B["Tier 2B: Policy-ZDR Cloud<br/>Contractual zero-data-retention only<br/>(NOT cryptographic)"]
-    Router --> T3A["Tier 3A: core/airlock.py + core/proxy.py<br/>Reversible pseudonyms + clinical-guarded perturbation<br/>Zero-leak guard + per-block SSE StreamRehydrator"]
-    Router --> T3B["Tier 3B: core/splitter.py<br/>Local decomposition into context-free slices<br/>Distinct corporate operators + private local synthesis"]
-    T0 & T1 & T2A & T3A & T3B --> Audit["core/telemetry.py<br/>Metadata-only 0600 gateway_audit.v2 JSONL"]
+    subgraph Engine["Shared, Swappable Local Engine (0 Cloud Egress)"]
+        LLM["Local OpenAI-Compat LLM<br/>(llama-server / Ollama / MLX)"]
+        Emb["Local Embedding Model<br/>(Matryoshka float32 vectors)"]
+        Rerank["Local Cross-Encoder Reranker<br/>(Calibrated top-K ranking)"]
+    end
+
+    subgraph P1["1. Private Connector"]
+        PC["Layer-1 Policy + Mode B Scoped Query<br/>Permanent Secret/PII Redactor (redactor.py)<br/>Reversible Airlock + Local restore"]
+    end
+
+    subgraph P2["2. Private Ops"]
+        PO["Mode A Scheduled Daily Digests<br/>Fine-Tuned Local LoRA Triage Gate<br/>Fail-Closed Leak Guard + 0600 Archives"]
+    end
+
+    subgraph P3["3. Vault Airlock"]
+        VA["4-Tier Local Vault Traversal (vault_index.py)<br/>Local Distiller + Departure Manifest Gate (vault_gate.py)<br/>Schema-Only .csv/.json/.xlsx SQLite (schema_exec.py)"]
+    end
+
+    Engine --> PC & PO & VA
+    PC & VA --> Proxy["Local OpenAI/Anthropic Proxy (core/proxy.py)<br/>PrivacyRouter + SpendGuard + StreamRehydrator"]
+    Proxy --> Audit["Metadata-Only 0600 Audit Ledger (core/telemetry.py)"]
 ```
 
-### Tier Summary
+### The Shared, Swappable Local Engine
+Every product talks to local models strictly over loopback (`127.0.0.1`) or private Tailscale CGNAT (`100.64.0.0/10`) using standard HTTP JSON endpoints:
+- **Local LLM (`llm_client.py` / `AI_PRIVACY_KIT_LOCAL_URL`):** Powers Private Ops daily digests, Private Connector scoped retrieval, Vault Airlock local distillation, and zero-egress `local` answers. Local-only mode forces `fallback="none"` (fails closed rather than silently escalating to cloud).
+- **Local Embedding Model (`core/vault_index.py` / `AI_PRIVACY_KIT_EMBED_URL`):** Computes Matryoshka-truncated, L2-normalized `float32` chunk embeddings stored inside a local `0600` SQLite DB; degrades cleanly to FTS5 + `[[wikilink]]` graph if offline.
+- **Local Cross-Encoder Reranker (`core/vault_index.py` / `AI_PRIVACY_KIT_RERANK_URL`):** Reranks hybrid RRF candidates locally with sigmoid score calibration; degrades cleanly if offline.
+- **Upgrade discipline (`gateway/privacy_bench/`):** Swap in a new local model checkpoint and benchmark it via `python3 -m gateway.privacy_bench --pipelines local_llm --live-base-url http://127.0.0.1:8080/v1 --live-model <model>` before promoting it.
+
+### The Three Focused Privacy Tools
+
+1. **Private Connector (`policy.py`, `sources/`, `mode_b.py`, `redactor.py`, `core/airlock.py`, `v2_cli.py`):**
+   - Drops configured private chats, bots, social chatter, and automated notifications deterministically in Python before any LLM runs.
+   - Permanently hard-redacts checksum-validated IBANs, national IDs (Dutch BSN 11-proef, US SSN), IIN+Luhn payment cards, phones, PEM blocks, API tokens, OTPs, and auth URLs.
+   - Answers focused work queries locally via Mode B, and optionally masks remaining names/emails/orgs through Airlock (`airlock --vault-out <0600.json>`) so frontier agents see only pseudonyms while you restore originals locally (`restore --vault <0600.json>`).
+
+2. **Private Ops (`mode_a.py`, `prompts.py`, `pipeline.py`, LoRA triage playbook):**
+   - Runs scheduled local-first operations (nightly Mode A chunked digests, recurring inbox/board triage, reporting) on the Local Engine with untrusted-data delimiters and zero tool definitions.
+   - Enforces post-inference fail-closed `assert_no_leaks()` verification before writing `0600` rolling local archives.
+
+3. **Vault Airlock (`core/vault_index.py`, `core/vault_gate.py`, `core/schema_exec.py`, `core/proxy.py`):**
+   - **4-tier local vault traversal:**
+     1. Tier 0: SQLite FTS5 BM25 + 1-hop `[[wikilink]]` / frontmatter graph expansion.
+     2. Tier 1: Local dense vector similarity fused via Reciprocal Rank Fusion (RRF).
+     3. Tier 2: Local cross-encoder reranking.
+     4. Tier 3: Local distiller (with randomized Spotlighting tags) compresses retrieved chunks into a minimal, neutral brief.
+   - **Interactive Departure Manifest Confirmation Gate:** Hard-redacts secrets/IBANs/BSNs/cards/local home paths, masks entities with session-isolated Airlock tokens, and stages the package in a bounded RAM-only `ApprovalGateStore` with a SHA-256 digest. **Zero bytes leave the host** until the user explicitly chooses `send`, `strip <terms>`, `local` (answer 100% on-device), or `cancel`.
+   - **Built-in Schema-Only Table Analysis (`.csv`, `.json`, `.xlsx`):** Loads local spreadsheets with hardened stdlib parsers (blocking zip bombs, forged uncompressed sizes, path traversal, and XML `DOCTYPE`/`ENTITY`), strips real values to scrubbed column headers + 3 synthetic sample rows, gets a read-only SQLite `SELECT` query after confirmation, and executes strictly locally via restricted read-only SQLite (`set_authorizer`). Computed results stay strictly local.
+
+---
+
+## Part 2 — Active Execution Tiers & Routing (`core/router.py`)
+
+`PrivacyRouter` classifies sensitivity (`LOW`, `MEDIUM`, `HIGH`, `STRICT`) and task shape deterministically across three user presets (**`local`**, **`safe-frontier`**, and **`auto`**) spanning three active execution tiers:
 
 | Tier | Implementation | What Leaves Your Machine | Key Guardrails |
 |---|---|---|---|
-| **Tier 0: Schema-Only Local Exec** | `gateway/core/schema_exec.py` | PII-scrubbed column schema + synthetic dummy rows (0 real rows) | Read-only SQLite `set_authorizer` (blocks writes/`ATTACH`/`PRAGMA`), declarative placeholder templates only — zero arbitrary Python execution |
-| **Tier 1: Local LLM** | `gateway/llm_client.py`, `gateway/core/proxy.py` | **0 bytes** | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, forced `fallback="none"` |
-| **Tier 2A: Attested TEE Cloud** | `gateway/core/tier2_tee.py` | Enclave-encrypted prompt over request-bound local proxy (`tinfoil-proxy` / `Privatemode EU`) | Same-origin affirmative attestation pre-flight + cryptographic evidence check, atomic pre-reserved spend cap, `max_turns=1`, system proxies & 3xx redirects disabled |
-| **Tier 2B: Policy-ZDR Cloud** | Policy tier in `core/router.py` & `core/egress.py` | Full prompt under contractual ZDR only | Disabled by default, requires explicit double opt-in (config + request), hard-blocked on `STRICT`, tagged `policy_zdr_only` |
-| **Tier 3A: Local Airlock Proxy** | `gateway/core/airlock.py`, `gateway/core/proxy.py` | Pseudonymized structure (`[PERSON_1]` or plausible surrogates), shifted dates, scaled business amounts | Secrets hard-redacted via `redactor.py` (never vaulted), clinical/physical unit guard, quasi-ID analyzer, per-block `StreamRehydrator`, RAM-ephemeral vault by default (optional AES-256-GCM fails closed without `cryptography`) |
-| **Tier 3B: Semantic Query Splitter** | `gateway/core/splitter.py` | Isolated, context-free domain sub-queries across distinct corporate operators | Strict distinct-operator invariant (`InsufficientProviderIsolationError` fail-closed), zero-PII guard per slice, cross-round concept ledger (`max_rounds <= 2`), private local re-synthesis |
+| **Tier 0: Schema-Only Local Exec** | `gateway/core/schema_exec.py` | PII-scrubbed column schema + 3 synthetic dummy rows (**0 real rows**) | Hardened `.csv`/`.json`/`.xlsx` loader, outbound `SchemaLeakError` guard, read-only SQLite `set_authorizer` (blocks writes/`ATTACH`/`PRAGMA`/recursive CTEs), declarative placeholder templates — zero arbitrary Python execution |
+| **Tier 1: Local Engine** | `gateway/llm_client.py`, `gateway/core/vault_index.py`, `gateway/core/proxy.py` | **0 bytes** | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, forced `fallback="none"` |
+| **Tier 3A: Local Airlock Proxy & Review Gate** | `gateway/core/airlock.py`, `gateway/core/vault_gate.py`, `gateway/core/proxy.py` | Hard-redacted secrets + reversibly pseudonymized structure (`<<PERSON_<nonce>_1>>`), shifted dates, scaled business amounts, or approved distilled brief | Secrets hard-redacted permanently (never vaulted), clinical/physical unit guard, cumulative quasi-ID tracker, one-time RAM approval gate, per-block SSE `StreamRehydrator`, RAM-ephemeral vault by default (optional AES-256-GCM fails closed without `cryptography`) |
 
-### Shared v2 Hardening Invariants
-- **Atomic worst-case spend pre-reservation (`core/egress.py`):** Thread-safe `Decimal` `SpendGuard` reserves worst-case cost across retries and parallel fan-out before any HTTP dispatch, fails closed on unknown model pricing, and retains worst-case spend on post-dispatch failures.
+### Shared Core Hardening Invariants
+- **Atomic worst-case spend pre-reservation (`core/egress.py`):** Thread-safe `Decimal` `SpendGuard` reserves worst-case cost across retries before any HTTP dispatch, fails closed on unknown model pricing, retains worst-case spend on post-dispatch failures, disables system HTTP proxies (`ProxyHandler({})`), and blocks all 3xx redirects.
 - **Drop-in streaming proxy (`core/proxy.py`):** Exposes `/v1/chat/completions`, `/v1/messages`, `/health`, and `/v1/audit/recent` on `127.0.0.1:8787` by default with DNS-rebinding `Host` checks and privacy headers (`X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, `X-Privacy-Trace-Id`). Opt-in Tailscale bind requires `--allow-tailscale` plus a `0600` bearer token file or secret env var; `0.0.0.0` is refused.
 - **Metadata-only audit ledger (`core/telemetry.py`):** Appends `gateway_audit.v2` records via `O_NOFOLLOW` into a `0700` directory with `0600` file permissions, logging zero raw prompts, PII, vault originals, or perturbation keys.
 
 ---
 
-## Part 2 — v1 Four-Layer Inbox Architecture
+## Part 3 — Honest Threat Model
 
-For multi-channel inbox automation (`Mode A` daily digests and `Mode B` scoped work queries), `ai-privacy-kit` splits inbox handling across four layers:
-
-```mermaid
-flowchart LR
-    Raw["Raw Local Data<br/>(Email, Slack, WhatsApp, Telegram)"] --> L1
-
-    subgraph Local["Runs 100% On Your Hardware (Loopback / Tailscale)"]
-        L1["Layer 1: Deterministic Code<br/>- Drop listed private chat IDs<br/>- Drop bots, social channels, auto-mail<br/>- Keep active doc comments"]
-        L1 --> L2A["Layer 2A: Strong Local Reader<br/>(e.g., 30B Q4 local model)<br/>- Drop personal human mail & unlisted DMs<br/>- Compress work threads -> structured JSON"]
-        L1 --> L2B["Track 2: Small Fine-Tuned LoRA<br/>(e.g., Gemma 4 12B QLoRA)<br/>- Fast (~13 s) yes/no triage gate<br/>- 'Does this item need my attention?'"]
-        L2A --> L3["Layer 3: Deterministic Redactor & Leak Guard<br/>- Strip IBAN, national ID, card, phone, secrets, auth URLs<br/>- Mask consumer emails & local-parts<br/>- Fail-closed private-marker check"]
-    end
-
-    L3 --> Archive["Local Sanitized Archive<br/>(0600, 30-day retention)"]
-    L3 --> Cloud["Layer 4: Frontier Cloud Models<br/>(Planning, deep synthesis, task cleanup, drafting)"]
-    Archive --> Cloud
-    L2B -- "act: true (work-scoped & PII-redacted single item)" --> L3
-```
-
----
-
-## Honest Threat Model
-
-### Threats Mitigated Across Tiers
-1. **Direct PII and secret leakage:** Checksum-validated redaction (`redactor.py`) plus fail-closed outbound leak guards (`airlock.py`, `splitter.py`, `pipeline.py`) strip IBANs, enabled national IDs, Luhn cards, phones, emails, API keys, OTPs, PEM blocks, and auth URLs before egress.
-2. **Bulk private-life & tabular exposure:** Layer-1 policy drops private chats before inference; Tier 0 `schema-exec` keeps 100% of real tabular rows local.
-3. **Single-provider profile reconstruction:** Tier 3B Semantic Splitter keeps personal context local and enforces distinct corporate operators per isolation group (verified at **9.21/10 privacy** and **0.0% quasi-ID exposure** on the 12-scenario synthetic benchmark).
-4. **Indirect prompt injection & silent privacy downgrade:** Gateway inference calls run tool-less with strict delimiters; local-only modes force `fallback="none"` (never silently downgrading to cloud).
-5. **Runaway cloud loop spend:** Pre-reserved `SpendGuard` caps and single-shot Tier 2A defaults prevent unbounded agent-loop bills.
+### Threats Mitigated
+1. **Direct PII and secret leakage:** Checksum-validated redaction (`redactor.py`) plus fail-closed outbound leak guards (`airlock.py`, `vault_gate.py`, `pipeline.py`) strip IBANs, enabled national IDs, Luhn cards, phones, emails, API keys, OTPs, PEM blocks, local file paths, and auth URLs before egress (`0.0%` direct PII leak on the 12-scenario synthetic benchmark).
+2. **Bulk private-life & spreadsheet exposure:** Layer-1 policy drops private chats before inference; Vault Airlock stays 100% local during 4-tier retrieval and review; Tier 0 `schema_exec` keeps 100% of real `.csv`/`.json`/`.xlsx` rows and computed SQLite outputs strictly local.
+3. **Indirect prompt injection & silent privacy downgrade:** Gateway and distiller inference calls run tool-less with randomized Spotlighting tags / strict delimiters; local-only modes force `fallback="none"` (never silently downgrading to cloud).
+4. **Streaming token leaks & clinical numeric corruption:** Per-block `StreamRehydrator` tail buffers prevent partial placeholder flashes across arbitrary SSE chunk splits; the clinical/physical unit guard disables numeric scaling and date perturbation on medical labs and dosages.
+5. **Runaway cloud spend & malformed spreadsheets:** Pre-reserved `SpendGuard` caps prevent unbounded API bills; hardened `.xlsx` parsing blocks zip bombs, forged uncompressed header sizes, path traversal, and XXE.
 
 ### Threats NOT Eliminated (Honest Limits)
-1. **Quasi-identifier tuples & stylometry in Tier 3A Airlock:** Replacing names and numbers does not hide unique attribute combinations (e.g., rare title + city + medical lab pattern) or long verbatim writing style. Use **Tier 3B Semantic Splitter** or **Tier 1 Local** when re-identification risk is `STRICT`.
-2. **Provider collusion & IP/billing correlation in Tier 3B:** Splitting assumes distinct corporate operators do not collude and does not hide network/billing metadata without an external unlinkable relay (OHTTP / blind tokens).
-3. **Hardware enclave root-of-trust & billing metadata in Tier 2A TEE:** Enclaves protect plaintext from the cloud host operator, but you still trust the hardware attestation root and expose account/billing metadata.
-4. **Full-disk frontier agents bypassing the gateway:** Telling a cloud coding agent to use `privacy-gateway` is a workflow convention, not OS isolation. If an agent has shell access to raw files on disk, enforce separation with a dedicated OS user or fail-closed PreToolUse hooks.
-5. **Endpoint compromise:** If the local host itself is compromised, local data and vaults are exposed regardless of AI routing.
+1. **Quasi-identifier tuples & stylometry in Tier 3A Airlock:** Replacing names and numbers does not hide unique attribute combinations (e.g., rare role + small city + exact medical lab pattern) or >150-word verbatim writing style. `QuasiIdentifierTracker` detects cumulative multi-turn escalation and recommends **Tier 1 Local Engine** (`local` option in the Departure Manifest gate).
+2. **Account & network metadata on cloud calls:** Any approved Tier 0 SQL-generation or Tier 3A Airlock call still reveals request timing, size, and API account identity to the upstream provider. Keep strictly confidential workflows on **Tier 1 Local Engine** (`0` external requests).
+3. **Full-disk frontier agents bypassing the gateway:** Asking a cloud coding agent to use `privacy-gateway` is a workflow convention, not OS isolation. If an agent holds shell access to raw files on disk, enforce separation with a dedicated OS user or fail-closed `PreToolUse` hooks.
+4. **Endpoint compromise:** If the local host itself is compromised, local vault files, SQLite indexes, and session vaults are exposed regardless of AI routing.

@@ -1,4 +1,4 @@
-"""Holistic Tiered Privacy-Intelligence Router (`local`, `fast-private`, `safe-frontier`, `auto`)."""
+"""Tiered Privacy-Intelligence Router (`local`, `safe-frontier`, `auto`)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from .contracts import (
     SpendBudget,
     SpendError,
     Tier,
-    Tier2BConsentError,
     TrustGuarantee,
     UnknownPricingError,
     normalize_preset,
@@ -30,7 +29,6 @@ from .egress import (
     Reservation,
     SpendGuard,
     enforce_local_fallback_policy,
-    is_tier2b_allowed,
 )
 
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
@@ -74,22 +72,13 @@ _DEFAULT_OUTPUT_TOKENS = 1_000
 
 @dataclass(frozen=True)
 class TierAvailability:
-    """Snapshot of available local, TEE, policy-ZDR, and frontier execution backends."""
+    """Snapshot of available Local Engine, Schema-Exec, and Airlock frontier backends."""
 
     local_available: bool = True
     local_fast: bool = True
     local_model: str = "local-default"
-    tee_available: bool = False
-    tee_attested: bool = False
-    tee_model: str = "tee-flash"
-    tier2b_available: bool = False
-    tier2b_config_opt_in: bool = False
-    tier2b_model: str = "policy-zdr-default"
     frontier_available: bool = True
     airlock_model: str = "frontier-airlock"
-    split_available: bool = True
-    split_distinct_operators: int = 2
-    split_model: str = "frontier-split"
     schema_exec_available: bool = True
     schema_exec_model: str = "schema-local"
     pricing: Mapping[str, ModelPricing] = field(default_factory=dict)
@@ -101,22 +90,11 @@ class TierAvailability:
         for flag in (
             "local_available",
             "local_fast",
-            "tee_available",
-            "tee_attested",
-            "tier2b_available",
-            "tier2b_config_opt_in",
             "frontier_available",
-            "split_available",
             "schema_exec_available",
         ):
             if not isinstance(getattr(self, flag), bool):
                 raise ContractValidationError(f"TierAvailability.{flag} must be a bool.")
-        if (
-            isinstance(self.split_distinct_operators, bool)
-            or not isinstance(self.split_distinct_operators, int)
-            or self.split_distinct_operators < 0
-        ):
-            raise ContractValidationError("split_distinct_operators must be an integer >= 0.")
 
 
 def _has_hard_strict_secrets(text: str) -> bool:
@@ -358,8 +336,6 @@ class PrivacyRouter:
 
         if preset == Preset.LOCAL:
             return self._route_local(envelope, avail, sensitivity)
-        if preset == Preset.FAST_PRIVATE:
-            return self._route_fast_private(envelope, avail, sensitivity, reserve=reserve)
         if preset == Preset.SAFE_FRONTIER:
             return self._route_safe_frontier(envelope, avail, sensitivity, reserve=reserve)
         return self._route_auto(envelope, avail, sensitivity, reserve=reserve)
@@ -419,165 +395,6 @@ class PrivacyRouter:
             "(silent cloud escalation is forbidden)."
         )
 
-    def _route_fast_private(
-        self,
-        envelope: RequestEnvelope,
-        avail: TierAvailability,
-        sensitivity: SensitivityLevel,
-        *,
-        reserve: bool = False,
-    ) -> RoutingDecision:
-        blocked: dict[str, str] = {}
-        local_fallback = enforce_local_fallback_policy("none", is_local_only=True)
-
-        if _fits_schema_exec(envelope) and avail.schema_exec_available:
-            if not self._is_paid_schema_model(avail):
-                return RoutingDecision(
-                    tier=Tier.TIER_0_SCHEMA_EXEC,
-                    preset=Preset.FAST_PRIVATE,
-                    reason="Structured data and declarative task solved locally via Tier 0 before remote TEE.",
-                    leaves_machine_summary="Zero bytes leave this machine; declarative execution runs strictly locally.",
-                    fallback_policy=local_fallback,
-                    estimated_max_cost_usd=0.0,
-                    detected_sensitivity=sensitivity,
-                    trust_guarantee=TrustGuarantee.LOCAL_ZERO_EGRESS,
-                    selected_model=avail.schema_exec_model,
-                    blocked_tiers=blocked,
-                )
-            est_cost, res = self._check_schema_exec_cost(
-                envelope=envelope,
-                availability=avail,
-                reserve=reserve,
-            )
-            try:
-                return RoutingDecision(
-                    tier=Tier.TIER_0_SCHEMA_EXEC,
-                    preset=Preset.FAST_PRIVATE,
-                    reason="Structured data and declarative task solved via Tier 0 schema execution.",
-                    leaves_machine_summary=(
-                        "Only scrubbed schema, scrubbed task, and synthetic dummy rows may leave this machine; "
-                        "zero real rows leave and execution results stay strictly local."
-                    ),
-                    fallback_policy=local_fallback,
-                    estimated_max_cost_usd=est_cost,
-                    detected_sensitivity=sensitivity,
-                    trust_guarantee=TrustGuarantee.SCHEMA_ONLY_EGRESS,
-                    selected_model=avail.schema_exec_model,
-                    blocked_tiers=blocked,
-                    reservation=res,
-                )
-            except Exception:
-                if res is not None and res.status == "reserved":
-                    res.release()
-                raise
-
-        if avail.local_available and avail.local_fast:
-            return RoutingDecision(
-                tier=Tier.TIER_1_LOCAL,
-                preset=Preset.FAST_PRIVATE,
-                reason="Fast local model is available; preferring zero-egress Tier 1 over remote TEE.",
-                leaves_machine_summary="Zero bytes leave local hardware (fast local model; fallback=none).",
-                fallback_policy=local_fallback,
-                estimated_max_cost_usd=0.0,
-                detected_sensitivity=sensitivity,
-                trust_guarantee=TrustGuarantee.LOCAL_ZERO_EGRESS,
-                selected_model=avail.local_model,
-                blocked_tiers=blocked,
-            )
-        if not avail.local_available:
-            blocked[Tier.TIER_1_LOCAL.value] = "Local model unavailable."
-        elif not avail.local_fast:
-            blocked[Tier.TIER_1_LOCAL.value] = "Local model too slow for fast-private latency target."
-
-        tee_spend_error: SpendError | None = None
-        if avail.tee_available and avail.tee_attested:
-            tee_model = envelope.preferred_model or avail.tee_model
-            res: Reservation | None = None
-            try:
-                est_cost, res = self._check_remote_cost(
-                    envelope=envelope,
-                    availability=avail,
-                    model=tee_model,
-                    attempts=1,
-                    parallel_calls=1,
-                    reserve=reserve,
-                )
-                return RoutingDecision(
-                    tier=Tier.TIER_2A_TEE,
-                    preset=Preset.FAST_PRIVATE,
-                    reason="Bounded single-shot inference routed to hardware-attested TEE.",
-                    leaves_machine_summary=(
-                        f"Single-shot encrypted prompt sent to hardware-attested TEE ({tee_model}); "
-                        f"estimated worst-case cost ${est_cost:.4f}."
-                    ),
-                    fallback_policy=FORCED_LOCAL_FALLBACK,
-                    estimated_max_cost_usd=est_cost,
-                    detected_sensitivity=sensitivity,
-                    trust_guarantee=TrustGuarantee.HARDWARE_ATTESTED_TEE,
-                    selected_model=tee_model,
-                    blocked_tiers=blocked,
-                    reservation=res,
-                )
-            except SpendError as exc:
-                tee_spend_error = exc
-                blocked[Tier.TIER_2A_TEE.value] = str(exc)
-            except Exception:
-                if res is not None and res.status == "reserved":
-                    res.release()
-                raise
-        elif avail.tee_available and not avail.tee_attested:
-            blocked[Tier.TIER_2A_TEE.value] = "TEE transport is not hardware-attested (fail closed)."
-        else:
-            blocked[Tier.TIER_2A_TEE.value] = "Attested TEE backend unavailable."
-
-        t2b_allowed, t2b_reason = is_tier2b_allowed(
-            config_opt_in=avail.tier2b_config_opt_in,
-            request_consent=envelope.tier2b_request_consent,
-            sensitivity=sensitivity,
-        )
-        if avail.tier2b_available and t2b_allowed:
-            t2b_model = envelope.preferred_model or avail.tier2b_model
-            est_cost, res = self._check_remote_cost(
-                envelope=envelope,
-                availability=avail,
-                model=t2b_model,
-                attempts=1,
-                parallel_calls=1,
-                reserve=reserve,
-            )
-            try:
-                return RoutingDecision(
-                    tier=Tier.TIER_2B_POLICY_ZDR,
-                    preset=Preset.FAST_PRIVATE,
-                    reason="Explicit config opt-in and per-request consent granted for non-STRICT policy-ZDR Tier 2B.",
-                    leaves_machine_summary=(
-                        f"Prompt sent to policy-only ZDR endpoint ({t2b_model}; contractual promise, not hardware TEE); "
-                        f"estimated worst-case cost ${est_cost:.4f}."
-                    ),
-                    fallback_policy=FORCED_LOCAL_FALLBACK,
-                    estimated_max_cost_usd=est_cost,
-                    detected_sensitivity=sensitivity,
-                    trust_guarantee=TrustGuarantee.POLICY_ZDR_ONLY,
-                    selected_model=t2b_model,
-                    blocked_tiers=blocked,
-                    reservation=res,
-                )
-            except Exception:
-                if res is not None and res.status == "reserved":
-                    res.release()
-                raise
-        blocked[Tier.TIER_2B_POLICY_ZDR.value] = (
-            t2b_reason if not t2b_allowed else "Tier 2B policy-ZDR backend unavailable."
-        )
-
-        if tee_spend_error is not None and not envelope.tier2b_request_consent:
-            raise tee_spend_error
-        if envelope.tier2b_request_consent and not t2b_allowed:
-            raise Tier2BConsentError(t2b_reason)
-        raise EgressBlockedError(
-            f"fast-private failed closed with no permitted private tier available: {blocked}"
-        )
-
     def _route_safe_frontier(
         self,
         envelope: RequestEnvelope,
@@ -629,58 +446,6 @@ class PrivacyRouter:
             else 2
         )
 
-        prefer_split = (
-            sensitivity == SensitivityLevel.STRICT
-            or envelope.multi_domain_context
-            or envelope.task_shape == "multi_facet"
-            or (sensitivity == SensitivityLevel.HIGH and not envelope.identifier_heavy)
-        )
-
-        if prefer_split:
-            if avail.split_available and avail.split_distinct_operators >= 2:
-                split_model = envelope.preferred_model or avail.split_model
-                parallel_cap = eff_budget.max_parallel_calls if eff_budget is not None else 3
-                parallel = max(2, min(avail.split_distinct_operators, parallel_cap))
-                est_cost, res = self._check_remote_cost(
-                    envelope=envelope,
-                    availability=avail,
-                    model=split_model,
-                    attempts=planned_attempts,
-                    parallel_calls=parallel,
-                    reserve=reserve,
-                )
-                try:
-                    return RoutingDecision(
-                        tier=Tier.TIER_3B_SPLIT,
-                        preset=origin_preset,
-                        reason=(
-                            f"Semantic Splitter selected for {sensitivity.value} sensitivity / multi-domain context "
-                            f"across {avail.split_distinct_operators} distinct upstream operators."
-                        ),
-                        leaves_machine_summary=(
-                            f"Context-free domain sub-queries split across {avail.split_distinct_operators} distinct "
-                            f"upstream operators; full personal context and synthesis stay local."
-                        ),
-                        fallback_policy=FORCED_LOCAL_FALLBACK,
-                        estimated_max_cost_usd=est_cost,
-                        detected_sensitivity=sensitivity,
-                        trust_guarantee=TrustGuarantee.CONTEXT_FREE_SPLIT_FRONTIER,
-                        selected_model=split_model,
-                        blocked_tiers=blocked,
-                        reservation=res,
-                    )
-                except Exception:
-                    if res is not None and res.status == "reserved":
-                        res.release()
-                    raise
-            blocked[Tier.TIER_3B_SPLIT.value] = (
-                "Semantic Splitter requires split_available=True and at least 2 distinct upstream operators."
-            )
-            raise EgressBlockedError(
-                f"safe-frontier requires Tier 3B Semantic Splitter for {sensitivity.value}/multi-domain task "
-                f"but isolated split operators are unavailable: {blocked}"
-            )
-
         if avail.frontier_available:
             airlock_model = envelope.preferred_model or avail.airlock_model
             est_cost, res = self._check_remote_cost(
@@ -696,7 +461,7 @@ class PrivacyRouter:
                     tier=Tier.TIER_3A_AIRLOCK,
                     preset=origin_preset,
                     reason=(
-                        f"Local Airlock selected for {sensitivity.value} sensitivity / identifier-heavy frontier task."
+                        f"Local Airlock selected for {sensitivity.value} sensitivity frontier task."
                     ),
                     leaves_machine_summary=(
                         f"Reversibly pseudonymized prompt (identifiers masked, secrets hard-redacted) sent to "
@@ -806,47 +571,8 @@ class PrivacyRouter:
                 f"Local model is not fast enough for max_latency_ms={envelope.max_latency_ms}."
             )
 
-        # 4. Next safest fast option: hardware-attested Tier 2A TEE (subject to SpendGuard).
+        # 4. Safe frontier via Tier 3A Local Airlock (subject to pricing & SpendGuard).
         last_spend_error: SpendError | None = None
-        if avail.tee_available and avail.tee_attested:
-            tee_model = envelope.preferred_model or avail.tee_model
-            res: Reservation | None = None
-            try:
-                est_cost, res = self._check_remote_cost(
-                    envelope=envelope,
-                    availability=avail,
-                    model=tee_model,
-                    attempts=1,
-                    parallel_calls=1,
-                    reserve=reserve,
-                )
-                return RoutingDecision(
-                    tier=Tier.TIER_2A_TEE,
-                    preset=Preset.AUTO,
-                    reason="Local unavailable or too slow; auto router selected hardware-attested Tier 2A TEE.",
-                    leaves_machine_summary=(
-                        f"Encrypted single-shot prompt sent to hardware-attested TEE ({tee_model}); "
-                        f"estimated worst-case cost ${est_cost:.4f}."
-                    ),
-                    fallback_policy=FORCED_LOCAL_FALLBACK,
-                    estimated_max_cost_usd=est_cost,
-                    detected_sensitivity=sensitivity,
-                    trust_guarantee=TrustGuarantee.HARDWARE_ATTESTED_TEE,
-                    selected_model=tee_model,
-                    blocked_tiers=blocked,
-                    reservation=res,
-                )
-            except SpendError as exc:
-                last_spend_error = exc
-                blocked[Tier.TIER_2A_TEE.value] = str(exc)
-            except Exception:
-                if res is not None and res.status == "reserved":
-                    res.release()
-                raise
-        elif avail.tee_available and not avail.tee_attested:
-            blocked[Tier.TIER_2A_TEE.value] = "TEE transport is not hardware-attested."
-
-        # 5. Safe frontier (Tier 3B for STRICT/HIGH/multi-domain, Tier 3A for LOW/MEDIUM).
         try:
             return self._route_safe_frontier(
                 envelope, avail, sensitivity, origin_preset=Preset.AUTO, reserve=reserve
@@ -857,7 +583,7 @@ class PrivacyRouter:
         except EgressBlockedError as exc:
             blocked["safe_frontier"] = str(exc)
 
-        # 6. If local is available (even if slower than requested), prefer local over failing or unsafe cloud.
+        # 5. If local is available (even if slower than requested), prefer local over failing or unsafe cloud.
         if avail.local_available:
             return RoutingDecision(
                 tier=Tier.TIER_1_LOCAL,

@@ -12,8 +12,8 @@ from typing import Any
 AUDIT_SCHEMA_VERSION = "gateway_audit.v2"
 FORCED_LOCAL_FALLBACK = "none"
 
-USER_PRESETS: tuple[str, ...] = ("local", "fast-private", "safe-frontier")
-VALID_PRESETS: tuple[str, ...] = ("auto", "local", "fast-private", "safe-frontier")
+USER_PRESETS: tuple[str, ...] = ("local", "safe-frontier")
+VALID_PRESETS: tuple[str, ...] = ("auto", "local", "safe-frontier")
 
 _VALID_AUDIT_OUTCOMES: frozenset[str] = frozenset({
     "ok",
@@ -21,7 +21,6 @@ _VALID_AUDIT_OUTCOMES: frozenset[str] = frozenset({
     "blocked_policy",
     "blocked_leak",
     "blocked_budget",
-    "blocked_attestation",
     "unavailable",
     "error",
 })
@@ -58,18 +57,14 @@ class Tier(str, Enum):
 
     TIER_0_SCHEMA_EXEC = "tier0_schema_exec"
     TIER_1_LOCAL = "tier1_local"
-    TIER_2A_TEE = "tier2a_tee"
-    TIER_2B_POLICY_ZDR = "tier2b_policy_zdr"
     TIER_3A_AIRLOCK = "tier3a_airlock"
-    TIER_3B_SPLIT = "tier3b_split"
 
 
 class Preset(str, Enum):
-    """User-facing gateway presets (3 simple presets plus auto)."""
+    """User-facing gateway presets (`local`, `safe-frontier`, plus `auto`)."""
 
     AUTO = "auto"
     LOCAL = "local"
-    FAST_PRIVATE = "fast-private"
     SAFE_FRONTIER = "safe-frontier"
 
 
@@ -95,14 +90,11 @@ _SENSITIVITY_RANKS: dict[SensitivityLevel, int] = {
 
 
 class TrustGuarantee(str, Enum):
-    """Explicit trust boundary label so cryptographic and policy guarantees never blur."""
+    """Explicit trust boundary label describing what leaves the machine."""
 
     LOCAL_ZERO_EGRESS = "local_zero_egress"
     SCHEMA_ONLY_EGRESS = "schema_only_egress"
-    HARDWARE_ATTESTED_TEE = "hardware_attested_tee"
-    POLICY_ZDR_ONLY = "policy_zdr_only"
     PSEUDONYMIZED_FRONTIER = "pseudonymized_frontier"
-    CONTEXT_FREE_SPLIT_FRONTIER = "context_free_split_frontier"
 
 
 class CoreGatewayError(RuntimeError):
@@ -119,10 +111,6 @@ class EgressPolicyError(CoreGatewayError):
 
 class EgressBlockedError(EgressPolicyError):
     """Raised when outbound transmission is blocked before any bytes leave the machine."""
-
-
-class Tier2BConsentError(EgressPolicyError):
-    """Raised when Tier 2B policy-only ZDR lacks double opt-in or is requested for STRICT data."""
 
 
 class LocalUnavailableError(CoreGatewayError):
@@ -336,7 +324,6 @@ class RequestEnvelope:
     identifier_heavy: bool = False
     needs_frontier_intelligence: bool = False
     max_latency_ms: int | None = None
-    tier2b_request_consent: bool = False
     session_id: str | None = None
     budget: SpendBudget | None = None
     preferred_model: str | None = None
@@ -385,7 +372,6 @@ class RequestEnvelope:
             "multi_domain_context",
             "identifier_heavy",
             "needs_frontier_intelligence",
-            "tier2b_request_consent",
         ):
             if not isinstance(getattr(self, bool_field), bool):
                 raise ContractValidationError(f"{bool_field} must be a bool.")
@@ -440,7 +426,6 @@ class RequestEnvelope:
             "identifier_heavy": self.identifier_heavy,
             "needs_frontier_intelligence": self.needs_frontier_intelligence,
             "max_latency_ms": self.max_latency_ms,
-            "tier2b_request_consent": self.tier2b_request_consent,
             "session_id": self.session_id,
             "budget": self.budget.to_dict() if self.budget else None,
             "preferred_model": self.preferred_model,
@@ -477,10 +462,6 @@ class RoutingDecision:
         if (tier == Tier.TIER_1_LOCAL or preset == Preset.LOCAL) and fallback != FORCED_LOCAL_FALLBACK:
             raise ContractValidationError(
                 f"Local-only routing decisions MUST set fallback_policy='none', got {fallback!r}."
-            )
-        if tier == Tier.TIER_2B_POLICY_ZDR and sens == SensitivityLevel.STRICT:
-            raise ContractValidationError(
-                "RoutingDecision cannot assign TIER_2B_POLICY_ZDR to STRICT sensitivity."
             )
 
         guarantee = self.trust_guarantee
@@ -527,10 +508,7 @@ class RoutingDecision:
 _DEFAULT_TRUST_BY_TIER: dict[Tier, TrustGuarantee] = {
     Tier.TIER_0_SCHEMA_EXEC: TrustGuarantee.SCHEMA_ONLY_EGRESS,
     Tier.TIER_1_LOCAL: TrustGuarantee.LOCAL_ZERO_EGRESS,
-    Tier.TIER_2A_TEE: TrustGuarantee.HARDWARE_ATTESTED_TEE,
-    Tier.TIER_2B_POLICY_ZDR: TrustGuarantee.POLICY_ZDR_ONLY,
     Tier.TIER_3A_AIRLOCK: TrustGuarantee.PSEUDONYMIZED_FRONTIER,
-    Tier.TIER_3B_SPLIT: TrustGuarantee.CONTEXT_FREE_SPLIT_FRONTIER,
 }
 
 

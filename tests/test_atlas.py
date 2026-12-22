@@ -63,9 +63,9 @@ class GatewayAtlasTests(unittest.TestCase):
             "core/egress.py",
             "core/router.py",
             "core/schema_exec.py",
-            "core/tier2_tee.py",
             "core/airlock.py",
-            "core/splitter.py",
+            "core/vault_index.py",
+            "core/vault_gate.py",
             "core/telemetry.py",
             "core/proxy.py",
             "privacy_bench/auditor.py",
@@ -242,10 +242,14 @@ class GatewayAtlasTests(unittest.TestCase):
         self.assertGreaterEqual(snap["stats"]["live_modules"], 40)
 
         layer_ids = {layer["id"] for layer in snap["layers"]}
-        self.assertEqual(layer_ids, {"tier0", "tier1", "tier2", "layer3", "tier3", "ops"})
+        self.assertEqual(
+            layer_ids,
+            {"private_connector", "private_ops", "vault_airlock", "local_engine", "bench_cli"},
+        )
+        self.assertEqual(snap["stats"]["planned_modules"], 0)
 
         comp_by_id = {c["id"]: c for c in snap["components"]}
-        self.assertEqual(len(snap["flows"]), 6)
+        self.assertEqual(len(snap["flows"]), 5)
         for flow in snap["flows"]:
             self.assertTrue(flow["steps"], f"flow {flow['id']} has no steps")
             for hop in flow["steps"]:
@@ -259,6 +263,7 @@ class GatewayAtlasTests(unittest.TestCase):
                 self.assertTrue(hop["leaves_machine"])
 
         tier_ids = {t["id"] for t in snap["tier_comparison"]}
+        self.assertEqual(tier_ids, {"tier0_schema_exec", "tier1_local", "tier3a_airlock"})
         for row in snap["threat_matrix"]:
             self.assertEqual(set(row["cells"].keys()), tier_ids)
 
@@ -266,15 +271,20 @@ class GatewayAtlasTests(unittest.TestCase):
         self.assertIn("declarative", schema_exec_text)
         self.assertIn("sqlite", schema_exec_text)
         self.assertIn("placeholder", schema_exec_text)
+        self.assertIn(".xlsx", schema_exec_text)
+        self.assertNotIn("unless explicitly overridden", schema_exec_text)
+        self.assertNotIn("python runs under ast", schema_exec_text)
 
-        tee_text = json.dumps(comp_by_id["core/tier2_tee.py"]).lower()
-        self.assertIn("tinfoil-proxy", tee_text)
-        self.assertIn("privatemode eu", tee_text)
-        self.assertIn("request-bound", tee_text)
-        self.assertIn("pre-reserved", tee_text)
+        llm_client_text = json.dumps(comp_by_id["llm_client.py"]).lower()
+        self.assertIn('fallback=\\"none\\"', llm_client_text)
 
-        zdr_text = json.dumps(comp_by_id["tier2_zdr"]).lower()
-        self.assertIn("explicit opt-in", zdr_text)
+        vault_idx_text = json.dumps(comp_by_id["core/vault_index.py"]).lower()
+        self.assertIn("fts5", vault_idx_text)
+        self.assertIn("reranker", vault_idx_text)
+
+        vault_gate_text = json.dumps(comp_by_id["core/vault_gate.py"]).lower()
+        self.assertIn("departure manifest", vault_gate_text)
+        self.assertIn("schema-only", vault_gate_text)
 
     def test_exported_html_csp_hash_self_contained_safe_and_privacy_clean(self) -> None:
         snap = build_atlas_snapshot()
@@ -383,6 +393,7 @@ class GatewayAtlasTests(unittest.TestCase):
     def test_cli_export_and_json_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             html_out = Path(tmp) / "sub" / "atlas.html"
+            html_out_alias = Path(tmp) / "sub" / "atlas_alias.html"
             json_out = Path(tmp) / "sub" / "atlas.json"
             rc = atlas_main(["--check", "--export", str(html_out), "--json", str(json_out)])
             self.assertEqual(rc, 0)
@@ -392,6 +403,11 @@ class GatewayAtlasTests(unittest.TestCase):
             self.assertEqual(data["schema_version"], ATLAS_SCHEMA_VERSION)
             self.assertTrue(data["stats"]["coverage_ok"])
             self.assertIn("<!doctype html>", html_out.read_text(encoding="utf-8").lower())
+
+            # --out alias also works cleanly.
+            rc2 = atlas_main(["--out", str(html_out_alias)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(html_out_alias.is_file())
 
     def test_parse_errors_never_leak_source_identifiers_or_os_paths(self) -> None:
         fake_home = "/" + "Users" + "/fakeuser"

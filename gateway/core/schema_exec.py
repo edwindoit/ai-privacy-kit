@@ -8,13 +8,20 @@ Strictly declarative and local-only:
 
 from __future__ import annotations
 
+import csv
 import datetime
+import io
 import json
 import math
+import posixpath
 import re
 import sqlite3
 import time
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .contracts import (
@@ -64,6 +71,8 @@ ALLOWED_SQL_FUNCTIONS: frozenset[str] = frozenset({
 })
 
 DEFAULT_MAX_SQLITE_RESULT_BYTES = 512_000
+_MAX_CELL_NEST_DEPTH = 8
+_MAX_CELL_NEST_NODES = 10_000
 _SQLITE_LIMIT_LENGTH = 262_144
 _SQLITE_LIMIT_SQL_LENGTH = 32_768
 _SQLITE_LIMIT_EXPR_DEPTH = 64
@@ -334,30 +343,37 @@ def _collect_cell_literals(
     raw_col: str,
     col_values: Sequence[Any],
 ) -> tuple[set[str], set[str]]:
-    """Collect real cell values to scrub & leak-check (case-insensitive, case-sensitive)."""
+    """Collect real cell values to scrub & leak-check (case-insensitive, case-sensitive).
+
+    Recursively traverses nested `Mapping` (both keys and values, applying entity-name
+    heuristics to nested dict keys) and `Sequence` (excluding `str`/`bytes`) cells,
+    as well as compact JSON strings, within strict depth (`<= 8`) and node (`<= 10_000`) caps.
+    """
     ci_cells: set[str] = set()
     cs_cells: set[str] = set()
     is_entity_col = bool(_ENTITY_NAME_COLUMN_RE.search(raw_col))
+    nested_nodes = 0
 
-    for v in col_values:
+    def _collect_scalar(v: Any, *, entity_col: bool, depth: int) -> None:
+        nonlocal nested_nodes
         if v is None or isinstance(v, bool):
-            continue
+            return
         if isinstance(v, datetime.datetime):
             ci_cells.add(v.isoformat())
             ci_cells.add(v.date().isoformat())
-            continue
+            return
         if isinstance(v, datetime.date):
             ci_cells.add(v.isoformat())
-            continue
+            return
         if isinstance(v, int):
             if abs(v) >= 10 or v < 0:
                 ci_cells.add(str(v))
                 if abs(v) >= 1000:
                     ci_cells.add(f"{v:,}")
-            continue
+            return
         if isinstance(v, float):
             if not math.isfinite(v):
-                continue
+                return
             ci_cells.add(str(v))
             if abs(v - round(v, 2)) < 1e-9:
                 ci_cells.add(f"{v:.2f}")
@@ -371,27 +387,26 @@ def _collect_cell_literals(
                     ci_cells.add(str(iv))
                     if abs(iv) >= 1000:
                         ci_cells.add(f"{iv:,}")
-            continue
+            return
         if isinstance(v, str):
             s = v.strip()
             if not s:
-                continue
+                return
             if _ISO_DATE_RE.fullmatch(s) or _DATE_LITERAL_RE.fullmatch(s):
                 ci_cells.add(s)
                 if len(s) >= 10 and _ISO_DATE_RE.fullmatch(s):
                     ci_cells.add(s[:10])
-                continue
+                return
             if len(s) >= 4:
                 ci_cells.add(s)
-                continue
-            if 2 <= len(s) <= 3:
+            elif 2 <= len(s) <= 3:
                 if _is_non_trivial_numeric_str(s):
                     ci_cells.add(s)
                 elif s.lower() not in _SHORT_AMBIGUOUS_WORDS:
                     # Any non-ambiguous 2-3 char real cell (e.g., "LI", "eva", "Wu")
                     # is scrubbed & blocked case-insensitively regardless of column name or case.
                     ci_cells.add(s)
-                elif is_entity_col:
+                elif entity_col:
                     # Even short ambiguous words (e.g., "max" or "Max") in an entity/name column
                     # are real personal identifiers. Match exact cell casing so lowercase "max"
                     # in patient_name is scrubbed & guarded while capitalized "Max" preserves
@@ -401,6 +416,59 @@ def _collect_cell_literals(
                         cs_cells.add(s.capitalize())
                 elif _is_proper_case_short(s) and s[0].isupper():
                     cs_cells.add(s)
+
+            # Also parse compact JSON-encoded nested dict/list strings so serialized JSON cells
+            # have every nested key and scalar value scrubbed & leak-guarded.
+            if (
+                depth < _MAX_CELL_NEST_DEPTH
+                and nested_nodes < _MAX_CELL_NEST_NODES
+                and len(s) <= 262_144
+                and (
+                    (s.startswith("{") and s.endswith("}"))
+                    or (s.startswith("[") and s.endswith("]"))
+                )
+            ):
+                try:
+                    parsed_nested = json.loads(s)
+                except (ValueError, TypeError, RecursionError):
+                    parsed_nested = None
+                if isinstance(parsed_nested, (Mapping, list)):
+                    nested_nodes += 1
+                    if nested_nodes <= _MAX_CELL_NEST_NODES:
+                        _walk(parsed_nested, entity_col=entity_col, depth=depth + 1)
+
+    def _walk(v: Any, *, entity_col: bool, depth: int) -> None:
+        nonlocal nested_nodes
+        if v is None or isinstance(v, bool):
+            return
+        if isinstance(v, Mapping):
+            if depth >= _MAX_CELL_NEST_DEPTH or nested_nodes >= _MAX_CELL_NEST_NODES:
+                return
+            for k, sub_v in v.items():
+                nested_nodes += 1
+                if nested_nodes > _MAX_CELL_NEST_NODES:
+                    return
+                key_is_entity = entity_col or (
+                    isinstance(k, str) and bool(_ENTITY_NAME_COLUMN_RE.search(k))
+                )
+                _walk(k, entity_col=entity_col, depth=depth + 1)
+                if nested_nodes >= _MAX_CELL_NEST_NODES:
+                    return
+                _walk(sub_v, entity_col=key_is_entity, depth=depth + 1)
+            return
+        if isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray)):
+            if depth >= _MAX_CELL_NEST_DEPTH or nested_nodes >= _MAX_CELL_NEST_NODES:
+                return
+            for item in v:
+                nested_nodes += 1
+                if nested_nodes > _MAX_CELL_NEST_NODES:
+                    return
+                _walk(item, entity_col=entity_col, depth=depth + 1)
+            return
+        _collect_scalar(v, entity_col=entity_col, depth=depth)
+
+    for v in col_values:
+        _walk(v, entity_col=is_entity_col, depth=0)
     return ci_cells, cs_cells
 
 
@@ -918,7 +986,7 @@ def _strip_sql_comments_and_validate_single_statement(sql: str) -> str:
     return cleaned
 
 
-def _strip_quoted_literals(sql: str) -> str:
+def strip_sql_quoted_literals(sql: str) -> str:
     """Replace single-quoted string literals with empty quotes for safe lexical checks."""
     out: list[str] = []
     i = 0
@@ -941,6 +1009,9 @@ def _strip_quoted_literals(sql: str) -> str:
     return "".join(out)
 
 
+_strip_quoted_literals = strip_sql_quoted_literals
+
+
 def _sqlite_column_affinity(inferred_type: str) -> str:
     if inferred_type in ("integer", "boolean"):
         return "INTEGER"
@@ -954,6 +1025,11 @@ def _normalize_sqlite_value(value: Any) -> Any:
         if isinstance(value, bool):
             return 1 if value else 0
         return value
+    if isinstance(value, (Mapping, Sequence)) and not isinstance(value, (str, bytes, bytearray)):
+        try:
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return str(value)
     return str(value)
 
 
@@ -1479,4 +1555,836 @@ def evaluate_declarative_rubric(
         row_count=len(final_rows),
         elapsed_ms=elapsed_ms,
         metadata={"effective_limit": effective_limit},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hardened Stdlib Tabular Loader (.csv, .json, .xlsx)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MAX_TABULAR_BYTES = 5 * 1024 * 1024  # 5 MiB
+DEFAULT_MAX_TABULAR_ROWS = 10_000
+DEFAULT_MAX_TABULAR_COLS = 256
+DEFAULT_MAX_TABULAR_SHEETS = 16
+DEFAULT_MAX_XLSX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MiB
+_MAX_XLSX_ARCHIVE_ENTRIES = 2048
+
+_SAFE_TABLE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
+_TABULAR_INT_RE = re.compile(r"^-?(?:0|[1-9]\d{0,11})$")
+_TABULAR_FLOAT_RE = re.compile(r"^-?(?:0|[1-9]\d{0,11})\.\d+$")
+_XLSX_CELL_REF_RE = re.compile(r"^([A-Za-z]{1,4})(\d+)$")
+_XML_FORBIDDEN_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_ENCODING_ATTR_RE = re.compile(r"(<\?xml\b[^>]*?)\s+encoding\s*=\s*(['\"])[^'\"]*\2", re.IGNORECASE)
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _require_positive_bound(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ContractValidationError(f"{name} must be a positive integer, got {value!r}.")
+    return value
+
+
+def _sanitize_tabular_table_name(raw_name: str, *, fallback: str = "data") -> str:
+    cleaned = _SAFE_TABLE_NAME_RE.sub("_", (raw_name or "").replace("\x00", "").strip()).strip("_")
+    if not cleaned or cleaned.lower().startswith(_FORBIDDEN_SQL_PREFIXES):
+        return fallback
+    if cleaned[0].isdigit():
+        cleaned = f"t_{cleaned}"
+    return cleaned[:64]
+
+
+def _deduplicate_headers(raw_headers: Sequence[Any]) -> list[str]:
+    headers: list[str] = []
+    seen_lower: set[str] = set()
+    for idx, raw in enumerate(raw_headers, start=1):
+        base = "" if raw is None else str(raw).replace("\x00", "").strip()
+        if not base:
+            base = f"col_{idx}"
+        cand = base
+        suffix = 2
+        while cand.lower() in seen_lower:
+            cand = f"{base}_{suffix}"
+            suffix += 1
+        seen_lower.add(cand.lower())
+        headers.append(cand)
+    return headers
+
+
+def _coerce_csv_cell(raw: str | None) -> Any:
+    if raw is None:
+        return None
+    cleaned = raw.replace("\x00", "")
+    stripped = cleaned.strip()
+    if stripped == "":
+        return None
+    if _TABULAR_INT_RE.fullmatch(stripped):
+        return int(stripped)
+    if _TABULAR_FLOAT_RE.fullmatch(stripped):
+        val = float(stripped)
+        if math.isfinite(val):
+            return val
+    return cleaned
+
+
+def _detect_csv_delimiter(text: str) -> str:
+    sample_lines: list[str] = []
+    for line in text.splitlines():
+        if line.strip():
+            sample_lines.append(line)
+            if len(sample_lines) >= 10:
+                break
+    if not sample_lines:
+        return ","
+
+    best_consistent: tuple[int, int, str] | None = None
+    best_majority: tuple[int, int, str] | None = None
+    sample_text = "\n".join(sample_lines)
+
+    for priority, delim in enumerate((",", ";", "\t")):
+        try:
+            parsed = list(csv.reader(io.StringIO(sample_text, newline=""), delimiter=delim))
+        except csv.Error:
+            continue
+        parsed = [row for row in parsed if any(cell.strip() for cell in row)]
+        if not parsed:
+            continue
+        header_cols = len(parsed[0])
+        if header_cols <= 1:
+            continue
+        matching = sum(1 for row in parsed if len(row) == header_cols)
+        if matching == len(parsed):
+            cand = (header_cols, -priority, delim)
+            if best_consistent is None or cand > best_consistent:
+                best_consistent = cand
+        elif matching >= max(1, (len(parsed) + 1) // 2):
+            cand = (header_cols, -priority, delim)
+            if best_majority is None or cand > best_majority:
+                best_majority = cand
+
+    if best_consistent is not None:
+        return best_consistent[2]
+    if best_majority is not None:
+        return best_majority[2]
+    return ","
+
+
+def _load_csv_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    max_rows: int,
+    max_cols: int,
+) -> dict[str, list[dict[str, Any]]]:
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ContractValidationError(f"CSV file {Path(filename).name!r} must be valid UTF-8: {exc}") from exc
+
+    text = text.replace("\x00", "")
+    delimiter = _detect_csv_delimiter(text)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+
+    raw_header_row: list[str] | None = None
+    try:
+        for row in reader:
+            if any(cell.strip() for cell in row):
+                raw_header_row = row
+                break
+    except csv.Error as exc:
+        raise ContractValidationError(f"Malformed CSV file {Path(filename).name!r}: {exc}") from exc
+
+    if raw_header_row is None:
+        raise ContractValidationError(f"CSV file {Path(filename).name!r} has no header columns.")
+    if len(raw_header_row) > max_cols:
+        raise ContractValidationError(
+            f"CSV file {Path(filename).name!r} exceeds maximum allowed columns ({max_cols})."
+        )
+
+    headers = _deduplicate_headers(raw_header_row)
+    seen_lower = {h.lower() for h in headers}
+    rows: list[dict[str, Any]] = []
+
+    try:
+        for raw_row in reader:
+            if not any(cell.strip() for cell in raw_row):
+                continue
+            if len(rows) >= max_rows:
+                raise ContractValidationError(
+                    f"CSV file {Path(filename).name!r} exceeds maximum allowed row count ({max_rows})."
+                )
+            # Trim empty trailing cells beyond header width; fail closed if non-empty width exceeds max_cols.
+            effective_len = len(raw_row)
+            while effective_len > len(headers) and raw_row[effective_len - 1].strip() == "":
+                effective_len -= 1
+            if effective_len > max_cols:
+                raise ContractValidationError(
+                    f"CSV file {Path(filename).name!r} row exceeds maximum allowed columns ({max_cols})."
+                )
+            while len(headers) < effective_len:
+                idx = len(headers) + 1
+                cand = f"col_{idx}"
+                suffix = 2
+                while cand.lower() in seen_lower:
+                    cand = f"col_{idx}_{suffix}"
+                    suffix += 1
+                seen_lower.add(cand.lower())
+                headers.append(cand)
+            row_dict = {
+                col: _coerce_csv_cell(raw_row[i] if i < effective_len else None)
+                for i, col in enumerate(headers)
+            }
+            rows.append(row_dict)
+    except csv.Error as exc:
+        raise ContractValidationError(f"Malformed CSV file {Path(filename).name!r}: {exc}") from exc
+
+    if not rows:
+        raise ContractValidationError(f"CSV file {Path(filename).name!r} contains no data rows.")
+
+    table_name = _sanitize_tabular_table_name(Path(filename).stem)
+    return {table_name: rows}
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {constant!r} is not permitted.")
+
+
+def _sanitize_nested_json_cell(value: Any, *, table_label: str) -> Any:
+    """Validate and clean nested JSON dicts/lists within strict depth & node caps."""
+    nodes = 0
+
+    def _clean(val: Any, depth: int) -> Any:
+        nonlocal nodes
+        nodes += 1
+        if nodes > _MAX_CELL_NEST_NODES:
+            raise ContractValidationError(
+                f"JSON table {table_label!r} nested cell exceeds maximum node count ({_MAX_CELL_NEST_NODES})."
+            )
+        if val is None or isinstance(val, bool):
+            return val
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} contains a non-finite float value."
+                )
+            return val
+        if isinstance(val, str):
+            return val.replace("\x00", "")
+        if isinstance(val, Mapping):
+            if depth >= _MAX_CELL_NEST_DEPTH:
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} nested cell exceeds maximum depth ({_MAX_CELL_NEST_DEPTH})."
+                )
+            cleaned_map: dict[str, Any] = {}
+            for k, sub_v in val.items():
+                if not isinstance(k, str):
+                    raise ContractValidationError(
+                        f"JSON table {table_label!r} nested object contains a non-string key."
+                    )
+                cleaned_map[k.replace("\x00", "")] = _clean(sub_v, depth + 1)
+            return cleaned_map
+        if isinstance(val, list):
+            if depth >= _MAX_CELL_NEST_DEPTH:
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} nested cell exceeds maximum depth ({_MAX_CELL_NEST_DEPTH})."
+                )
+            return [_clean(item, depth + 1) for item in val]
+        raise ContractValidationError(
+            f"JSON table {table_label!r} contains unsupported nested value type {type(val).__name__!r}."
+        )
+
+    return _clean(value, 0)
+
+
+def _validate_json_table_rows(
+    raw_rows: Any,
+    *,
+    table_label: str,
+    max_rows_remaining: int,
+    max_cols: int,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise ContractValidationError(
+            f"JSON table {table_label!r} must be a non-empty list of row objects."
+        )
+    if len(raw_rows) > max_rows_remaining:
+        raise ContractValidationError(
+            f"JSON tabular data exceeds maximum allowed row count."
+        )
+
+    canonical_cols: dict[str, str] = {}
+    cleaned_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        if not isinstance(row, Mapping) or not row:
+            raise ContractValidationError(
+                f"Every row in JSON table {table_label!r} must be a non-empty object."
+            )
+        clean_row: dict[str, Any] = {}
+        row_lower_seen: set[str] = set()
+        for raw_key, val in row.items():
+            if not isinstance(raw_key, str) or not raw_key.strip():
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} contains an empty or non-string column key."
+                )
+            key = raw_key.replace("\x00", "").strip()
+            low = key.lower()
+            if low in row_lower_seen:
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} has case-colliding column key {key!r}."
+                )
+            row_lower_seen.add(low)
+            if low not in canonical_cols:
+                canonical_cols[low] = key
+                if len(canonical_cols) > max_cols:
+                    raise ContractValidationError(
+                        f"JSON table {table_label!r} exceeds maximum allowed columns ({max_cols})."
+                    )
+            canon_key = canonical_cols[low]
+            if isinstance(val, str):
+                clean_row[canon_key] = val.replace("\x00", "")
+            elif isinstance(val, float) and not math.isfinite(val):
+                raise ContractValidationError(
+                    f"JSON table {table_label!r} contains a non-finite float value."
+                )
+            elif isinstance(val, (Mapping, list)):
+                clean_nested = _sanitize_nested_json_cell(val, table_label=table_label)
+                clean_row[canon_key] = json.dumps(
+                    clean_nested,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+            else:
+                clean_row[canon_key] = val
+        cleaned_rows.append(clean_row)
+    return cleaned_rows
+
+
+def _load_json_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    max_rows: int,
+    max_cols: int,
+    max_sheets: int,
+) -> dict[str, list[dict[str, Any]]]:
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ContractValidationError(f"JSON file {Path(filename).name!r} must be valid UTF-8: {exc}") from exc
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as exc:
+        raise ContractValidationError(f"Invalid JSON file {Path(filename).name!r}: {exc}") from exc
+
+    if isinstance(parsed, list):
+        rows = _validate_json_table_rows(
+            parsed,
+            table_label=Path(filename).stem,
+            max_rows_remaining=max_rows,
+            max_cols=max_cols,
+        )
+        return {_sanitize_tabular_table_name(Path(filename).stem): rows}
+
+    if isinstance(parsed, Mapping) and parsed:
+        if len(parsed) > max_sheets:
+            raise ContractValidationError(
+                f"JSON file {Path(filename).name!r} exceeds maximum allowed tables ({max_sheets})."
+            )
+        tables: dict[str, list[dict[str, Any]]] = {}
+        seen_lower: set[str] = set()
+        total_rows = 0
+        for idx, (raw_tname, raw_rows) in enumerate(parsed.items(), start=1):
+            if not isinstance(raw_tname, str) or not raw_tname.strip():
+                raise ContractValidationError("JSON table names must be non-empty strings.")
+            rows = _validate_json_table_rows(
+                raw_rows,
+                table_label=raw_tname,
+                max_rows_remaining=max_rows - total_rows,
+                max_cols=max_cols,
+            )
+            total_rows += len(rows)
+            base_name = _sanitize_tabular_table_name(raw_tname, fallback=f"table_{idx}")
+            tname = base_name
+            suffix = 2
+            while tname.lower() in seen_lower:
+                tname = f"{base_name}_{suffix}"
+                suffix += 1
+            seen_lower.add(tname.lower())
+            tables[tname] = rows
+        return tables
+
+    raise ContractValidationError(
+        "JSON file is not tabular (expected a non-empty list of row objects or a mapping of table names to non-empty row lists)."
+    )
+
+
+def _xml_local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1]
+    return tag
+
+
+def _validate_xlsx_zip_entries(
+    infos: Sequence[zipfile.ZipInfo],
+    *,
+    max_uncompressed_bytes: int,
+) -> dict[str, zipfile.ZipInfo]:
+    if not infos:
+        raise ContractValidationError("XLSX archive is empty.")
+    if len(infos) > _MAX_XLSX_ARCHIVE_ENTRIES:
+        raise ContractValidationError(
+            f"XLSX archive exceeds maximum allowed entries ({_MAX_XLSX_ARCHIVE_ENTRIES})."
+        )
+    declared_total = 0
+    entry_map: dict[str, zipfile.ZipInfo] = {}
+    for info in infos:
+        name = info.filename
+        if not name or "\x00" in name:
+            raise ContractValidationError("XLSX archive contains an invalid or NUL-containing entry path.")
+        if name.startswith(("/", "\\")) or _WIN_DRIVE_PREFIX_RE.match(name):
+            raise ContractValidationError(f"XLSX archive contains an absolute entry path: {name!r}.")
+        parts = re.split(r"[/\\]+", name)
+        if any(part == ".." for part in parts):
+            raise ContractValidationError(f"XLSX archive contains path traversal entry: {name!r}.")
+        if info.file_size < 0 or info.file_size > max_uncompressed_bytes:
+            raise ContractValidationError(
+                f"XLSX archive entry exceeds maximum uncompressed byte limit ({max_uncompressed_bytes})."
+            )
+        declared_total += info.file_size
+        if declared_total > max_uncompressed_bytes:
+            raise ContractValidationError(
+                f"XLSX archive total declared size exceeds uncompressed byte limit ({max_uncompressed_bytes})."
+            )
+        norm_name = posixpath.normpath(name.replace("\\", "/"))
+        if norm_name.startswith("../") or norm_name == ".." or norm_name.startswith("/"):
+            raise ContractValidationError(f"XLSX archive contains unsafe normalized entry path: {name!r}.")
+        entry_map[norm_name] = info
+    return entry_map
+
+
+def _parse_safe_xlsx_xml(xml_bytes: bytes, label: str) -> ET.Element:
+    is_utf16 = False
+    if xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        is_utf16 = True
+        try:
+            xml_text = xml_bytes.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise ContractValidationError(f"Invalid UTF-16 XML in XLSX entry {label!r}: {exc}") from exc
+    elif b"\x00" in xml_bytes[:128]:
+        raise ContractValidationError(
+            f"XLSX XML entry {label!r} contains unexpected NUL bytes."
+        )
+    else:
+        try:
+            xml_text = xml_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ContractValidationError(f"Invalid UTF-8 XML in XLSX entry {label!r}: {exc}") from exc
+
+    if _XML_FORBIDDEN_DECL_RE.search(xml_text):
+        raise ContractValidationError(
+            f"XLSX XML entry {label!r} contains forbidden DOCTYPE or ENTITY declaration."
+        )
+    if is_utf16:
+        xml_text = _XML_ENCODING_ATTR_RE.sub(r"\1", xml_text, count=1)
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ContractValidationError(f"Malformed XML in XLSX entry {label!r}: {exc}") from exc
+
+
+def _extract_xlsx_text_container(elem: ET.Element) -> str:
+    """Extract text from OOXML `<si>` or `<is>` supporting both `<t>` and rich-text `<r><t>`."""
+    parts: list[str] = []
+    for child in elem:
+        local = _xml_local_tag(child.tag)
+        if local == "t":
+            parts.append(child.text or "")
+        elif local == "r":
+            for run_child in child:
+                if _xml_local_tag(run_child.tag) == "t":
+                    parts.append(run_child.text or "")
+    return "".join(parts).replace("\x00", "")
+
+
+def _col_ref_to_index(cell_ref: str) -> int | None:
+    m = _XLSX_CELL_REF_RE.fullmatch(cell_ref.strip())
+    if not m:
+        return None
+    letters = m.group(1).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _coerce_xlsx_numeric(raw_text: str | None) -> Any:
+    if raw_text is None:
+        return None
+    s = raw_text.replace("\x00", "").strip()
+    if s == "":
+        return None
+    if _TABULAR_INT_RE.fullmatch(s):
+        return int(s)
+    try:
+        fval = float(s)
+    except ValueError:
+        return s
+    if not math.isfinite(fval):
+        return None
+    if "." not in s and "e" not in s.lower() and fval.is_integer():
+        return int(fval)
+    return fval
+
+
+def _parse_xlsx_worksheet(
+    ws_root: ET.Element,
+    shared_strings: Sequence[str],
+    *,
+    max_rows_remaining: int,
+    max_cols: int,
+) -> list[dict[str, Any]]:
+    sheet_data: ET.Element | None = None
+    for elem in ws_root:
+        if _xml_local_tag(elem.tag) == "sheetData":
+            sheet_data = elem
+            break
+    if sheet_data is None:
+        return []
+
+    parsed_rows: list[dict[int, Any]] = []
+    max_seen_col = -1
+    raw_row_elements = 0
+    max_raw_row_elements = max(1000, max_rows_remaining * 10 + 1000)
+
+    for row_elem in sheet_data:
+        if _xml_local_tag(row_elem.tag) != "row":
+            continue
+        raw_row_elements += 1
+        if raw_row_elements > max_raw_row_elements:
+            raise ContractValidationError("XLSX worksheet exceeds maximum allowed row elements.")
+
+        row_cells: dict[int, Any] = {}
+        next_col = 0
+        for cell_elem in row_elem:
+            if _xml_local_tag(cell_elem.tag) != "c":
+                continue
+            ref_attr = cell_elem.attrib.get("r")
+            if ref_attr:
+                parsed_idx = _col_ref_to_index(ref_attr)
+                if parsed_idx is None:
+                    raise ContractValidationError(f"Invalid XLSX cell reference {ref_attr!r}.")
+                col_idx = parsed_idx
+            else:
+                col_idx = next_col
+            next_col = col_idx + 1
+            if col_idx < 0 or col_idx >= max_cols:
+                raise ContractValidationError(
+                    f"XLSX worksheet exceeds maximum allowed columns ({max_cols})."
+                )
+
+            cell_type = (cell_elem.attrib.get("t") or "").strip()
+            val: Any = None
+            if cell_type == "inlineStr":
+                is_elem = next(
+                    (ch for ch in cell_elem if _xml_local_tag(ch.tag) == "is"),
+                    None,
+                )
+                if is_elem is not None:
+                    txt = _extract_xlsx_text_container(is_elem)
+                    val = txt if txt != "" else None
+            else:
+                v_elem = next(
+                    (ch for ch in cell_elem if _xml_local_tag(ch.tag) == "v"),
+                    None,
+                )
+                raw_v = (v_elem.text if v_elem is not None else None)
+                if cell_type == "s":
+                    if raw_v is not None and raw_v.strip() != "":
+                        try:
+                            ss_idx = int(raw_v.strip())
+                        except ValueError as exc:
+                            raise ContractValidationError(
+                                f"Invalid XLSX shared string index {raw_v!r}."
+                            ) from exc
+                        if ss_idx < 0 or ss_idx >= len(shared_strings):
+                            raise ContractValidationError(
+                                f"XLSX shared string index {ss_idx} out of bounds."
+                            )
+                        txt = shared_strings[ss_idx]
+                        val = txt if txt != "" else None
+                elif cell_type == "b":
+                    if raw_v is not None and raw_v.strip() != "":
+                        low_b = raw_v.strip().lower()
+                        if low_b in ("1", "true"):
+                            val = True
+                        elif low_b in ("0", "false"):
+                            val = False
+                        else:
+                            raise ContractValidationError(f"Invalid XLSX boolean cell value {raw_v!r}.")
+                elif cell_type in ("str", "e"):
+                    if raw_v is not None:
+                        txt = raw_v.replace("\x00", "")
+                        val = txt if txt != "" else None
+                else:
+                    val = _coerce_xlsx_numeric(raw_v)
+
+            if val is not None:
+                row_cells[col_idx] = val
+                if col_idx > max_seen_col:
+                    max_seen_col = col_idx
+
+        if not row_cells:
+            continue
+        if len(parsed_rows) >= 1 and (len(parsed_rows) - 1) >= max_rows_remaining:
+            raise ContractValidationError("XLSX workbook exceeds maximum allowed data rows.")
+        parsed_rows.append(row_cells)
+
+    if len(parsed_rows) < 2 or max_seen_col < 0:
+        return []
+
+    num_cols = max_seen_col + 1
+    header_row = parsed_rows[0]
+    headers = _deduplicate_headers([header_row.get(i) for i in range(num_cols)])
+
+    result_rows: list[dict[str, Any]] = []
+    for rc in parsed_rows[1:]:
+        result_rows.append({headers[i]: rc.get(i, None) for i in range(num_cols)})
+    return result_rows
+
+
+def _load_xlsx_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    max_rows: int,
+    max_cols: int,
+    max_sheets: int,
+    max_uncompressed_bytes: int,
+) -> dict[str, list[dict[str, Any]]]:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, OSError) as exc:
+        raise ContractValidationError(f"Invalid XLSX archive {Path(filename).name!r}: {exc}") from exc
+
+    with zf:
+        entry_map = _validate_xlsx_zip_entries(
+            zf.infolist(),
+            max_uncompressed_bytes=max_uncompressed_bytes,
+        )
+        actual_uncompressed = 0
+
+        def _read_entry(norm_name: str) -> bytes:
+            nonlocal actual_uncompressed
+            info = entry_map[norm_name]
+            chunks: list[bytes] = []
+            try:
+                with zf.open(info, "r") as stream:
+                    while True:
+                        piece = stream.read(65_536)
+                        if not piece:
+                            break
+                        actual_uncompressed += len(piece)
+                        if actual_uncompressed > max_uncompressed_bytes:
+                            raise ContractValidationError(
+                                f"XLSX archive exceeded maximum uncompressed byte limit "
+                                f"({max_uncompressed_bytes}) while decompressing."
+                            )
+                        chunks.append(piece)
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, RuntimeError, OSError) as exc:
+                raise ContractValidationError(
+                    f"Failed to read XLSX entry {norm_name!r}: {exc}"
+                ) from exc
+            return b"".join(chunks)
+
+        # 1. Shared strings (optional)
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in entry_map:
+            ss_root = _parse_safe_xlsx_xml(_read_entry("xl/sharedStrings.xml"), "xl/sharedStrings.xml")
+            for child in ss_root:
+                if _xml_local_tag(child.tag) == "si":
+                    shared_strings.append(_extract_xlsx_text_container(child))
+
+        # 2. Workbook relationships (optional)
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in entry_map:
+            rels_root = _parse_safe_xlsx_xml(
+                _read_entry("xl/_rels/workbook.xml.rels"),
+                "xl/_rels/workbook.xml.rels",
+            )
+            for rel_elem in rels_root:
+                if _xml_local_tag(rel_elem.tag) != "Relationship":
+                    continue
+                if (rel_elem.attrib.get("TargetMode") or "").strip().lower() == "external":
+                    continue
+                rel_id = (rel_elem.attrib.get("Id") or "").strip()
+                target = (rel_elem.attrib.get("Target") or "").strip()
+                if not rel_id or not target or "\\" in target or "\x00" in target:
+                    continue
+                if "://" in target or _WIN_DRIVE_PREFIX_RE.match(target) or ".." in target.split("/"):
+                    continue
+                if target.startswith("/"):
+                    resolved = posixpath.normpath(target.lstrip("/"))
+                else:
+                    resolved = posixpath.normpath(f"xl/{target}")
+                if resolved.startswith("../") or resolved == ".." or resolved.startswith("/"):
+                    continue
+                rels_map[rel_id] = resolved
+
+        # 3. Resolve sheet list from xl/workbook.xml (fallback to xl/worksheets/sheet*.xml)
+        sheet_specs: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in entry_map:
+            wb_root = _parse_safe_xlsx_xml(_read_entry("xl/workbook.xml"), "xl/workbook.xml")
+            sheet_elems: list[ET.Element] = []
+            for elem in wb_root.iter():
+                if _xml_local_tag(elem.tag) == "sheet":
+                    sheet_elems.append(elem)
+            if len(sheet_elems) > max_sheets:
+                raise ContractValidationError(
+                    f"XLSX workbook exceeds maximum allowed sheets ({max_sheets})."
+                )
+            for idx, s_elem in enumerate(sheet_elems, start=1):
+                s_name = (s_elem.attrib.get("name") or f"sheet_{idx}").replace("\x00", "").strip()
+                rid = ""
+                for attr_k, attr_v in s_elem.attrib.items():
+                    if attr_k == "r:id" or attr_k.endswith("}id"):
+                        rid = attr_v.strip()
+                        break
+                target_path = rels_map.get(rid, "") if rid else ""
+                if not target_path or target_path not in entry_map:
+                    fallback_path = f"xl/worksheets/sheet{idx}.xml"
+                    if fallback_path in entry_map:
+                        target_path = fallback_path
+                if target_path and target_path in entry_map:
+                    sheet_specs.append((s_name or f"sheet_{idx}", target_path))
+        else:
+            ws_entries = sorted(
+                name
+                for name in entry_map
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+            )
+            if len(ws_entries) > max_sheets:
+                raise ContractValidationError(
+                    f"XLSX workbook exceeds maximum allowed sheets ({max_sheets})."
+                )
+            for idx, ws_path in enumerate(ws_entries, start=1):
+                sheet_specs.append((f"sheet_{idx}", ws_path))
+
+        if not sheet_specs:
+            raise ContractValidationError(
+                f"XLSX workbook {Path(filename).name!r} contains no readable worksheets."
+            )
+
+        # 4. Parse worksheet XMLs with cumulative row cap
+        non_empty_sheets: list[tuple[str, list[dict[str, Any]]]] = []
+        total_rows = 0
+        for s_name, ws_path in sheet_specs:
+            ws_root = _parse_safe_xlsx_xml(_read_entry(ws_path), ws_path)
+            sheet_rows = _parse_xlsx_worksheet(
+                ws_root,
+                shared_strings,
+                max_rows_remaining=max_rows - total_rows,
+                max_cols=max_cols,
+            )
+            if sheet_rows:
+                total_rows += len(sheet_rows)
+                non_empty_sheets.append((s_name, sheet_rows))
+
+        if not non_empty_sheets:
+            raise ContractValidationError(
+                f"XLSX workbook {Path(filename).name!r} contains no tabular data rows."
+            )
+
+        stem_clean = _sanitize_tabular_table_name(Path(filename).stem)
+        if len(non_empty_sheets) == 1:
+            return {stem_clean: non_empty_sheets[0][1]}
+
+        tables: dict[str, list[dict[str, Any]]] = {}
+        seen_lower: set[str] = set()
+        for idx, (s_name, sheet_rows) in enumerate(non_empty_sheets, start=1):
+            sheet_clean = _sanitize_tabular_table_name(s_name, fallback=f"sheet_{idx}")
+            if sheet_clean.lower() == stem_clean.lower():
+                base_name = stem_clean
+            else:
+                base_name = _sanitize_tabular_table_name(f"{stem_clean}__{sheet_clean}")
+            cand = base_name
+            suffix = 2
+            while cand.lower() in seen_lower:
+                cand = f"{base_name}_{suffix}"
+                suffix += 1
+            seen_lower.add(cand.lower())
+            tables[cand] = sheet_rows
+        return tables
+
+
+def load_tabular_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_TABULAR_BYTES,
+    max_rows: int = DEFAULT_MAX_TABULAR_ROWS,
+    max_cols: int = DEFAULT_MAX_TABULAR_COLS,
+    max_sheets: int = DEFAULT_MAX_TABULAR_SHEETS,
+    max_uncompressed_bytes: int = DEFAULT_MAX_XLSX_UNCOMPRESSED_BYTES,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load local `.csv`, `.json`, or `.xlsx` bytes into `{table_name: [row_dict, ...]}`.
+
+    100% Python 3 stdlib only with strict size, row, column, sheet, zip-bomb,
+    path-traversal, and XXE/DOCTYPE/ENTITY defenses.
+    """
+    _require_positive_bound(max_bytes, "max_bytes")
+    _require_positive_bound(max_rows, "max_rows")
+    _require_positive_bound(max_cols, "max_cols")
+    _require_positive_bound(max_sheets, "max_sheets")
+    _require_positive_bound(max_uncompressed_bytes, "max_uncompressed_bytes")
+
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ContractValidationError("raw_bytes must be bytes or bytearray.")
+    data = bytes(raw_bytes)
+    if not data:
+        raise ContractValidationError("Tabular data bytes must not be empty.")
+    if len(data) > max_bytes:
+        raise ContractValidationError(
+            f"Tabular data exceeds maximum allowed size of {max_bytes} bytes."
+        )
+    if not isinstance(filename, str) or not filename.strip():
+        raise ContractValidationError("filename must be a non-empty string.")
+
+    suffix = Path(filename.strip()).suffix.lower()
+    if suffix == ".csv":
+        return _load_csv_bytes(data, filename, max_rows=max_rows, max_cols=max_cols)
+    if suffix == ".json":
+        return _load_json_bytes(
+            data,
+            filename,
+            max_rows=max_rows,
+            max_cols=max_cols,
+            max_sheets=max_sheets,
+        )
+    if suffix == ".xlsx":
+        return _load_xlsx_bytes(
+            data,
+            filename,
+            max_rows=max_rows,
+            max_cols=max_cols,
+            max_sheets=max_sheets,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+        )
+    raise ContractValidationError(
+        f"Unsupported tabular file extension {suffix!r}; expected .csv, .json, or .xlsx."
     )

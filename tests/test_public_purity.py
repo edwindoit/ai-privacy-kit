@@ -28,7 +28,7 @@ _HOME_PATH_RE = re.compile(
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 
-# Encoded forbidden private/host-repo terms (checked case-insensitively across all source files).
+# Encoded forbidden private/host-repo & retired tier terms (checked case-insensitively across all public files).
 _FORBIDDEN_PRIVATE_B64: tuple[str, ...] = (
     "c2Vjb25kIGJyYWlu",                  # private vault repo name
     "b21uaWxvcmQ=",                      # private host tool name
@@ -39,6 +39,11 @@ _FORBIDDEN_PRIVATE_B64: tuple[str, ...] = (
     "ZWR3aW5fbWFpbGJveF9sYWJlbHM=",      # private mailbox allowlist constant
     "aW5mcmEub21uaV9nYXRld2F5",          # private dotted package namespace
     "b21uaV9nYXRld2F5",                  # private package directory name
+    "dGllcjJfdGVl",                      # retired module/tier name
+    "c2VtYW50aWNfc3BsaXR0ZXI=",          # retired pipeline name
+    "c3BsaXR0ZXI=",                      # retired split module/term
+    "dGluZm9pbA==",                      # retired TEE vendor name
+    "cHJpdmF0ZW1vZGU=",                  # retired TEE vendor name
 )
 
 _RESERVED_EMAIL_TLDS = (
@@ -59,10 +64,9 @@ _ALLOWED_SYNTHETIC_DEMO_DOMAINS = frozenset({
 })
 _V2_TEST_FILES = frozenset({
     "tests/test_core.py",
-    "tests/test_tier2_tee.py",
     "tests/test_airlock.py",
-    "tests/test_splitter.py",
     "tests/test_proxy.py",
+    "tests/test_vault.py",
     "tests/test_privacy_bench.py",
     "tests/test_atlas.py",
     "tests/test_v2_cli.py",

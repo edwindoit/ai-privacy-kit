@@ -874,7 +874,7 @@ class GlinerDetectorTests(unittest.TestCase):
 class QuasiIdentifierGuardTests(unittest.TestCase):
     """Cumulative multi-turn quasi-identifier escalation warning tests."""
 
-    def test_cumulative_multiturn_qi_escalation_recommends_tier3b_splitter(self) -> None:
+    def test_cumulative_multiturn_qi_escalation_recommends_tier1_local(self) -> None:
         session = AirlockSession(
             "sess-qi-multi",
             mode="typed_token",
@@ -894,7 +894,7 @@ class QuasiIdentifierGuardTests(unittest.TestCase):
         cum = [w for w in w3 if w.code == "RARE_TUPLE_CUMULATIVE"]
         self.assertEqual(len(cum), 1)
         warn = cum[0]
-        self.assertEqual(warn.recommended_tier, "tier3b_semantic_splitter")
+        self.assertEqual(warn.recommended_tier, "tier1_local")
         self.assertEqual(warn.turn_count, 3)
         self.assertIn(warn.severity, ("warn", "block"))
         self.assertGreaterEqual(len(warn.cumulative_categories), 3)
