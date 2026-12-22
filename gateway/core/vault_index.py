@@ -30,6 +30,7 @@ import math
 import operator
 import os
 import re
+import socket
 import sqlite3
 import stat
 import time
@@ -387,12 +388,36 @@ def post_local_json(
     timeout_s: float,
     max_response_bytes: int,
     api_key: str | None = None,
+    connect_timeout_s: float | None = 2.0,
 ) -> Any:
-    """POST strict JSON to a validated local URL using `build_safe_opener()`."""
+    """POST strict JSON to a validated local URL using `build_safe_opener()`.
+
+    Performs a fast bounded TCP reachability pre-check (`connect_timeout_s=2.0`) when
+    `timeout_s > connect_timeout_s`, so a sleeping/offline Tailscale peer fails over in
+    <= 2 s instead of blocking for the full read timeout.
+    """
     try:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise VaultClientError(f"Failed to serialize JSON request payload: {exc}") from exc
+
+    if (
+        connect_timeout_s is not None
+        and math.isfinite(float(connect_timeout_s))
+        and float(connect_timeout_s) > 0.0
+        and float(timeout_s) > float(connect_timeout_s)
+    ):
+        parsed_u = urllib.parse.urlsplit(url)
+        host = parsed_u.hostname
+        port = parsed_u.port or (443 if parsed_u.scheme == "https" else 80)
+        if host:
+            try:
+                with socket.create_connection((host, port), timeout=float(connect_timeout_s)):
+                    pass
+            except (TimeoutError, OSError) as exc:
+                raise VaultClientError(
+                    f"Local endpoint unreachable (connect probe {type(exc).__name__}): {exc}"
+                ) from exc
 
     headers = {
         "Content-Type": "application/json",
@@ -3475,27 +3500,27 @@ class TieredVaultRetriever:
                     ordered_rows = []
                     fallbacks.append("tier2_below_relevance_floor")
                 else:
-                    # 2. Tail noise & low-relevance strict-file pruning when strong hits exist.
-                    if max_calibrated >= 0.15:
-                        pruned_rows: list[sqlite3.Row] = []
-                        for row in ordered_rows:
-                            cid = int(row["chunk_id"])
-                            if cid in initiative_hub_cids:
-                                pruned_rows.append(row)
-                                continue
-                            rs = rerank_by_cid.get(cid)
-                            cal = rs.calibrated_score if rs is not None else 0.0
-                            c_sens = normalize_sensitivity(str(row["chunk_sensitivity"]))
-                            d_sens = normalize_sensitivity(str(row["doc_sensitivity"]))
-                            row_sens = c_sens if c_sens.rank >= d_sens.rank else d_sens
-                            if row_sens == SensitivityLevel.STRICT and cal < 0.05:
-                                filtered_by_sensitivity += 1
-                                continue
-                            if cal < 0.005 and cid not in initiative_doc_cids and cid not in recent_call_cids:
-                                continue
+                    # 2. Unconditional strict-file relevance guard & tail-noise pruning whenever
+                    #    cross-encoder ran: prevents low-relevance 0.000/0.001 personal/strict files
+                    #    from sneaking into unrelated queries even when max_calibrated is modest (< 0.15).
+                    pruned_rows: list[sqlite3.Row] = []
+                    for row in ordered_rows:
+                        cid = int(row["chunk_id"])
+                        if cid in initiative_hub_cids:
                             pruned_rows.append(row)
-                        if pruned_rows:
-                            ordered_rows = pruned_rows
+                            continue
+                        rs = rerank_by_cid.get(cid)
+                        cal = rs.calibrated_score if rs is not None else 0.0
+                        c_sens = normalize_sensitivity(str(row["chunk_sensitivity"]))
+                        d_sens = normalize_sensitivity(str(row["doc_sensitivity"]))
+                        row_sens = c_sens if c_sens.rank >= d_sens.rank else d_sens
+                        if row_sens == SensitivityLevel.STRICT and cal < 0.08:
+                            filtered_by_sensitivity += 1
+                            continue
+                        if cal < 0.005 and cid not in initiative_doc_cids and cid not in recent_call_cids:
+                            continue
+                        pruned_rows.append(row)
+                    ordered_rows = pruned_rows
 
                     # 3. Dominant-document expansion: when #1 reranked non-strict curated doc is a
                     #    strong match (>= 0.45) and caller allows multi-chunk docs (max_chunks_per_doc >= 2),
