@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import stat
 import tempfile
@@ -73,6 +74,21 @@ from .contracts import (
     VALID_PRESETS,
     normalize_preset,
     normalize_sensitivity,
+)
+from .control_center import (
+    CONTROL_CENTER_SCHEMA_VERSION,
+    ControlCenterSettings,
+    ControlCenterStore,
+    ControlCenterValidationError,
+    HARD_LOCKED_STRIP_ENTITIES,
+    LOCKED_SAFETY_INVARIANTS,
+    POSTURE_PRESETS,
+    TUNABLE_ENTITY_LABELS,
+    apply_settings_custom_strip,
+    compute_recommendations,
+    probe_local_endpoints,
+    run_ab_comparison,
+    run_privacy_sandbox,
 )
 from .dashboard import (
     compute_dashboard_analytics,
@@ -1093,6 +1109,13 @@ class _SessionStore:
                 self._sessions.popitem(last=False)
             return entry.session, entry.lock
 
+    def update_config(self, airlock_config: AirlockConfig) -> None:
+        """Hot-update AirlockConfig for future sessions and existing in-memory sessions."""
+        with self._lock:
+            self._config = airlock_config
+            for entry in self._sessions.values():
+                entry.session.config = airlock_config
+
 
 # ---------------------------------------------------------------------------
 # Proxy Configuration
@@ -1115,6 +1138,7 @@ class ProxyConfig:
     session_ttl_s: float = DEFAULT_SESSION_TTL_S
     max_sessions: int = MAX_SESSIONS_IN_MEMORY
     audit_ledger_path: Path | str | None = None
+    control_settings_path: Path | str | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
@@ -1299,6 +1323,13 @@ class _ProxyRuntimeState:
     dispatcher: UpstreamDispatcher
     ledger: AuditLedger
     sessions: _SessionStore
+    control_store: ControlCenterStore
+    control_token: str
+    active_default_preset: Preset
+    models_catalog: dict[str, list[str]] = field(default_factory=dict)
+    last_model_health: dict[str, Any] = field(default_factory=dict)
+    shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    settings_modified: bool = False
 
 
 class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -1637,11 +1668,117 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _allowed_methods_for_path(route_path: str) -> str:
-        if route_path in ("/health", "/v1/audit/recent", "/dashboard", "/v1/audit/dashboard"):
+        if route_path in (
+            "/health",
+            "/v1/audit/recent",
+            "/dashboard",
+            "/v1/audit/dashboard",
+            "/v1/control/state",
+            "/v1/control/models/probe",
+        ):
             return "GET"
-        if route_path in ("/v1/chat/completions", "/v1/messages"):
+        if route_path in (
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/control/config",
+            "/v1/control/config/reset",
+            "/v1/control/config/rollback",
+            "/v1/control/sandbox",
+            "/v1/control/ab-test",
+            "/v1/control/recommendations/apply",
+        ):
             return "POST"
         return "GET, POST"
+
+    def _enforce_control_write_guard(self) -> None:
+        """Fail-closed CSRF + Same-Origin + Fetch-Metadata guard for all Control Center writes."""
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "cross_site_blocked",
+                "Cross-site requests to Control Center endpoints are forbidden.",
+                close_connection=True,
+            )
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed_origin = urllib.parse.urlsplit(origin)
+            origin_ok = (
+                parsed_origin.scheme in ("http", "https")
+                and bool(parsed_origin.netloc)
+                and validate_host_header(
+                    [parsed_origin.netloc],
+                    bind_host=self._state.bind_host,
+                    bind_port=self._bound_port(),
+                    allow_tailscale_bind=self._state.config.allow_tailscale_bind,
+                    extra_allowed_hosts=self._state.config.allowed_host_headers,
+                )
+            )
+            if not origin_ok:
+                raise _HttpRequestError(
+                    403,
+                    "forbidden",
+                    "invalid_origin",
+                    "Cross-origin requests to Control Center endpoints are forbidden.",
+                    close_connection=True,
+                )
+
+        supplied = (self.headers.get("X-Privacy-Control-Token") or "").strip()
+        expected = self._state.control_token
+        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_control_token",
+                "Missing or invalid X-Privacy-Control-Token header.",
+                close_connection=True,
+            )
+
+    def _sync_runtime_from_control_store(self) -> ControlCenterSettings:
+        settings = self._state.control_store.get()
+        self._state.active_default_preset = normalize_preset(settings.default_preset)
+        self._state.sessions.update_config(settings.to_airlock_config(strict_outbound_leak_check=True))
+        self._state.settings_modified = True
+        return settings
+
+    def _build_control_state_payload(self, *, entries: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+        eff_entries = (
+            list(entries)
+            if entries is not None
+            else self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+        )
+        analytics = compute_dashboard_analytics(eff_entries)
+        settings = self._state.control_store.get()
+        shadow_summary: dict[str, Any] | None = None
+        if self._state.shadow_ab_summary_provider is not None:
+            try:
+                raw_sh = self._state.shadow_ab_summary_provider()
+                if isinstance(raw_sh, Mapping):
+                    shadow_summary = dict(raw_sh)
+            except Exception:
+                shadow_summary = None
+        recs = compute_recommendations(
+            analytics,
+            settings,
+            health_status=self._state.last_model_health or None,
+            shadow_summary=shadow_summary,
+        )
+        return {
+            "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
+            "settings": settings.to_dict(),
+            "posture_presets": POSTURE_PRESETS,
+            "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
+            "tunable_entities": list(TUNABLE_ENTITY_LABELS),
+            "locked_invariants": list(LOCKED_SAFETY_INVARIANTS),
+            "analytics": analytics,
+            "recommendations": recs,
+            "models_catalog": dict(self._state.models_catalog),
+            "model_health": dict(self._state.last_model_health),
+            "history_count": self._state.control_store.history_count(),
+            "shadow_ab_summary": shadow_summary,
+        }
 
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
@@ -1661,7 +1798,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             "status": "ok",
                             "bind_mode": self._state.bind_mode,
                             "presets": list(VALID_PRESETS),
-                            "default_preset": self._state.config.default_preset.value,
+                            "default_preset": self._state.active_default_preset.value,
                             "auth_required": self._state.bearer_token is not None,
                         },
                     )
@@ -1702,14 +1839,38 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 if route_path in ("/dashboard", "/v1/audit/dashboard"):
                     entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+                    ctrl_state = self._build_control_state_payload(entries=entries)
                     html_doc = render_dashboard_html(
                         entries,
                         live_api_path="/v1/audit/recent",
+                        control_api_base="/v1/control",
+                        control_token=self._state.control_token,
+                        control_state=ctrl_state,
                     )
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
 
-                if route_path in ("/v1/chat/completions", "/v1/messages"):
+                if route_path == "/v1/control/state":
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path == "/v1/control/models/probe":
+                    settings = self._state.control_store.get()
+                    health = probe_local_endpoints(settings, timeout_s=2.0)
+                    self._state.last_model_health = health
+                    self._send_json(200, health)
+                    return
+
+                if route_path in (
+                    "/v1/chat/completions",
+                    "/v1/messages",
+                    "/v1/control/config",
+                    "/v1/control/config/reset",
+                    "/v1/control/config/rollback",
+                    "/v1/control/sandbox",
+                    "/v1/control/ab-test",
+                    "/v1/control/recommendations/apply",
+                ):
                     raise _HttpRequestError(
                         405,
                         "method_not_allowed",
@@ -1733,7 +1894,136 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_inference_request("anthropic", payload)
                     return
 
-                if route_path in ("/health", "/v1/audit/recent", "/dashboard", "/v1/audit/dashboard"):
+                if route_path == "/v1/control/config":
+                    self._enforce_control_write_guard()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    try:
+                        self._state.control_store.update(payload)
+                        self._sync_runtime_from_control_store()
+                    except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_control_settings", str(exc)
+                        ) from exc
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path == "/v1/control/config/reset":
+                    self._enforce_control_write_guard()
+                    _ = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._state.control_store.reset()
+                    self._sync_runtime_from_control_store()
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path == "/v1/control/config/rollback":
+                    self._enforce_control_write_guard()
+                    _ = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._state.control_store.rollback()
+                    self._sync_runtime_from_control_store()
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path == "/v1/control/sandbox":
+                    self._enforce_control_write_guard()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    try:
+                        base_settings = self._state.control_store.get()
+                        draft_raw = payload.get("draft_settings")
+                        eff_settings = (
+                            base_settings.apply_patch(draft_raw)
+                            if isinstance(draft_raw, Mapping)
+                            else base_settings
+                        )
+                        res = run_privacy_sandbox(
+                            str(payload.get("text") or ""),
+                            eff_settings,
+                            preset_override=(
+                                str(payload["preset"]) if payload.get("preset") else None
+                            ),
+                            domain=str(payload["domain"]) if payload.get("domain") else None,
+                            local_available=self._state.availability.local_available,
+                        )
+                    except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_sandbox_request", str(exc)
+                        ) from exc
+                    self._send_json(200, res)
+                    return
+
+                if route_path == "/v1/control/ab-test":
+                    self._enforce_control_write_guard()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    try:
+                        cur_settings = self._state.control_store.get()
+                        if isinstance(payload.get("candidate_settings"), Mapping):
+                            cand_settings = cur_settings.apply_patch(payload["candidate_settings"])
+                            default_label_b = "Candidate (B)"
+                        elif isinstance(payload.get("candidate_patch"), Mapping):
+                            cand_settings = cur_settings.apply_patch(payload["candidate_patch"])
+                            default_label_b = "Candidate Patch (B)"
+                        elif isinstance(payload.get("candidate_posture"), str) and payload["candidate_posture"].strip():
+                            posture_name = payload["candidate_posture"].strip().lower()
+                            cand_settings = ControlCenterSettings.default_for_posture(
+                                posture_name, base=cur_settings
+                            )
+                            default_label_b = f"{posture_name.title()} Posture (B)"
+                        else:
+                            cand_settings = ControlCenterSettings.default_for_posture(
+                                "strict", base=cur_settings
+                            )
+                            default_label_b = "Strict Posture (B)"
+                        label_b = (
+                            str(payload.get("label_b") or default_label_b).strip()
+                            or default_label_b
+                        )
+                        ab_res = run_ab_comparison(
+                            cur_settings,
+                            cand_settings,
+                            label_a=f"Current ({cur_settings.posture})",
+                            label_b=label_b,
+                        )
+                    except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_ab_request", str(exc)
+                        ) from exc
+                    self._send_json(200, ab_res)
+                    return
+
+                if route_path == "/v1/control/recommendations/apply":
+                    self._enforce_control_write_guard()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    patch = payload.get("patch")
+                    if not isinstance(patch, Mapping) or not patch:
+                        raise _HttpRequestError(
+                            400,
+                            "invalid_request_error",
+                            "missing_recommendation_patch",
+                            "Field 'patch' must be a non-empty settings object.",
+                        )
+                    try:
+                        self._state.control_store.update(patch)
+                        self._sync_runtime_from_control_store()
+                    except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_recommendation_patch", str(exc)
+                        ) from exc
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path in (
+                    "/health",
+                    "/v1/audit/recent",
+                    "/dashboard",
+                    "/v1/audit/dashboard",
+                    "/v1/control/state",
+                    "/v1/control/models/probe",
+                ):
                     raise _HttpRequestError(
                         405,
                         "method_not_allowed",
@@ -1901,11 +2191,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         trace_id = generate_trace_id("tr")
 
         raw_model = payload.get("model")
+        ctrl_settings = self._state.control_store.get()
         try:
             preset, preferred_model = resolve_preset_and_model(
                 raw_model if isinstance(raw_model, str) else "",
                 self.headers.get("X-Privacy-Preset"),
-                default_preset=self._state.config.default_preset,
+                default_preset=self._state.active_default_preset,
             )
         except ContractValidationError as exc:
             raise _HttpRequestError(400, "invalid_request_error", "invalid_preset_or_model", str(exc)) from exc
@@ -1914,6 +2205,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         system_text: str | None = None
         if protocol == "anthropic" and payload.get("system") is not None:
             system_text = _extract_text_content(payload.get("system"), "system")
+        if ctrl_settings.extra_system_prompt:
+            extra_block = f"User Privacy & Behavior Guidance:\n{ctrl_settings.extra_system_prompt}"
+            if system_text:
+                if extra_block not in system_text:
+                    system_text = f"{system_text}\n\n{extra_block}"
+            else:
+                system_text = extra_block
 
         stream = _parse_stream_flag(payload)
         max_tokens = _parse_max_tokens(payload, default=1024 if protocol == "anthropic" else None)
@@ -1988,6 +2286,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             decision.reservation if isinstance(decision.reservation, Reservation) else None
         )
         entities_masked_counts: dict[str, int] = {}
+        permanently_removed_counts: dict[str, int] = {}
+        custom_strip_hits_total = 0
         warnings: list[str] = []
         airlock_session: AirlockSession | None = None
         session_lock: threading.Lock | None = None
@@ -2035,8 +2335,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         request_clinical = request_clinical or sys_res.clinical_guard_triggered
                         request_has_date_masks = request_has_date_masks or sys_res.date_perturbation_applied
                         all_spans.extend(sys_res.spans)
+                        for label, count in sys_res.permanent_counts.items():
+                            permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
                         for label, count in sys_res.entity_counts.items():
-                            entities_masked_counts[label] = entities_masked_counts.get(label, 0) + count
+                            rev_cnt = max(0, count - sys_res.permanent_counts.get(label, 0))
+                            if rev_cnt > 0:
+                                entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
                         for w in sys_res.warnings:
                             w_str = f"{w.code}: {w.message}"
                             if w_str not in seen_warnings:
@@ -2054,14 +2358,34 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         request_clinical = request_clinical or res.clinical_guard_triggered
                         request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
                         all_spans.extend(res.spans)
+                        for label, count in res.permanent_counts.items():
+                            permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
                         for label, count in res.entity_counts.items():
-                            entities_masked_counts[label] = entities_masked_counts.get(label, 0) + count
+                            rev_cnt = max(0, count - res.permanent_counts.get(label, 0))
+                            if rev_cnt > 0:
+                                entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
                         for w in res.warnings:
                             w_str = f"{w.code}: {w.message}"
                             if w_str not in seen_warnings:
                                 seen_warnings.add(w_str)
                                 warnings.append(w_str)
                     outbound_messages = masked_msgs
+
+                    if ctrl_settings.custom_strip_terms:
+                        protected = tuple(airlock_session.vault.mask_to_real.keys())
+                        if outbound_system:
+                            outbound_system, s_hits = apply_settings_custom_strip(
+                                outbound_system, ctrl_settings.custom_strip_terms, protected_tokens=protected
+                            )
+                            custom_strip_hits_total += s_hits
+                        stripped_msgs: list[dict[str, str]] = []
+                        for m in outbound_messages:
+                            new_c, m_hits = apply_settings_custom_strip(
+                                m["content"], ctrl_settings.custom_strip_terms, protected_tokens=protected
+                            )
+                            custom_strip_hits_total += m_hits
+                            stripped_msgs.append({"role": m["role"], "content": new_c})
+                        outbound_messages = stripped_msgs
 
                     if request_clinical:
                         airlock_session._last_turn_clinical = True
@@ -2327,6 +2651,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             raise _HttpRequestError(402, "budget_error", "spend_blocked", str(commit_err)) from commit_err
 
+        extra_audit_meta: dict[str, Any] = {}
+        if permanently_removed_counts:
+            extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
+        if custom_strip_hits_total > 0:
+            extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
+
         self._record_audit_safe(
             request_id=request_id,
             trace_id=trace_id,
@@ -2339,6 +2669,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             provider_ids=_resolve_result_provider_ids(upstream_res),
             warnings=warnings,
             leak_guard_passed=True,
+            extra_call_meta=extra_audit_meta or None,
         )
 
         if protocol == "openai":
@@ -2775,6 +3106,9 @@ class PrivacyProxyServer:
         availability: TierAvailability | None = None,
         dispatcher: UpstreamDispatcher | None = None,
         ledger: AuditLedger | None = None,
+        control_store: ControlCenterStore | None = None,
+        models_catalog: Mapping[str, Sequence[str]] | None = None,
+        shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
@@ -2803,14 +3137,39 @@ class PrivacyProxyServer:
             self._temp_audit_dir = tempfile.TemporaryDirectory(prefix="privacy_proxy_audit_")
             resolved_ledger = AuditLedger(Path(self._temp_audit_dir.name) / "audit.jsonl")
 
-        airlock_cfg = cfg.airlock_config or AirlockConfig(mode=cfg.airlock_mode)
+        resolved_avail = availability or TierAvailability()
+        default_ctrl = ControlCenterSettings(
+            default_preset=cfg.default_preset.value,
+            airlock_mode=cfg.airlock_mode,
+            local_chat_model=resolved_avail.local_model or "local-reader",
+            default_cloud_target=resolved_avail.airlock_model or "frontier-airlock",
+        )
+        if control_store is not None:
+            resolved_ctrl_store = control_store
+        else:
+            resolved_ctrl_store = ControlCenterStore(
+                path=cfg.control_settings_path,
+                defaults=default_ctrl,
+            )
+
+        loaded_ctrl = resolved_ctrl_store.get()
+        if cfg.airlock_config is not None and not (
+            resolved_ctrl_store.path is not None and resolved_ctrl_store.path.exists()
+        ):
+            airlock_cfg = cfg.airlock_config
+        else:
+            airlock_cfg = loaded_ctrl.to_airlock_config(strict_outbound_leak_check=True)
+
+        resolved_catalog = {
+            k: list(v) for k, v in (models_catalog or {}).items()
+        }
         self._state = _ProxyRuntimeState(
             config=cfg,
             bind_host=bind_host,
             bind_mode=bind_mode,
             bearer_token=token,
             router=router or PrivacyRouter(),
-            availability=availability or TierAvailability(),
+            availability=resolved_avail,
             dispatcher=dispatcher or HttpUpstreamDispatcher(),
             ledger=resolved_ledger,
             sessions=_SessionStore(
@@ -2818,10 +3177,23 @@ class PrivacyProxyServer:
                 max_sessions=cfg.max_sessions,
                 ttl_s=cfg.session_ttl_s,
             ),
+            control_store=resolved_ctrl_store,
+            control_token=secrets.token_urlsafe(32),
+            active_default_preset=normalize_preset(loaded_ctrl.default_preset),
+            models_catalog=resolved_catalog,
+            shadow_ab_summary_provider=shadow_ab_summary_provider,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+
+    @property
+    def control_store(self) -> ControlCenterStore:
+        return self._state.control_store
+
+    @property
+    def control_token(self) -> str:
+        return self._state.control_token
 
     @property
     def host(self) -> str:

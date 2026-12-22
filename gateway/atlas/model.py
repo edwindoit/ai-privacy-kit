@@ -578,24 +578,47 @@ COMPONENTS: list[dict[str, Any]] = [
     {
         "id": "core/dashboard.py",
         "rel_path": "core/dashboard.py",
-        "name": "Privacy Shield Analytics & Blocked-Egress Dashboard",
+        "name": "Privacy Control Center & Blocked-Egress Dashboard UI",
         "layer": "local_engine",
         "subpackage": "core",
         "map_primary": True,
         "privacy_boundary": "never leaves host",
         "summary": (
             "Aggregates metadata-only `gateway_audit.v2` records into blocked/stripped/masked/local-only "
-            "analytics and renders a self-contained, strict-CSP interactive HTML dashboard served live "
-            "on `GET /dashboard` or exported via `python3 -m gateway.v2_cli dashboard`."
+            "analytics and renders the self-contained, strict-CSP 5-tab Privacy Control Center HTML "
+            "(Shield & Log, Privacy Rules, Local Engine & Models, A/B Lab & Sandbox, Recommendations) "
+            "served live on `GET /dashboard` or exported via `python3 -m gateway.v2_cli dashboard`."
         ),
-        "inputs": ["Sanitized `gateway_audit.v2` entries from `AuditLedger` or synthetic demo data"],
-        "outputs": ["Structured `privacy_dashboard.v1` analytics", "CSP-hashed single-file HTML dashboard"],
+        "inputs": ["Sanitized `gateway_audit.v2` entries and live Control Center state"],
+        "outputs": ["Structured `privacy_dashboard.v1` analytics", "CSP-hashed 5-tab Control Center HTML"],
         "guarantees": [
             "Zero external CDNs or network requests; strict SHA-256 CSP script hash",
             "Shows everything blocked, permanently stripped, Airlock-masked, or kept 100% local without storing raw prompts or PII",
             "Safe `O_NOFOLLOW` + `fchmod(0600)` atomic HTML export",
         ],
         "caveats": ["Displays metadata-only receipts by design; never shows raw blocked secrets or prompts"],
+    },
+    {
+        "id": "core/control_center.py",
+        "rel_path": "core/control_center.py",
+        "name": "Control Center Settings, Sandbox, A/B Lab & Advisor",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Unified `0600` settings store with immutable hard safety floor, SSRF-proof loopback/Tailscale "
+            "local engine prober, 0-egress interactive Privacy Sandbox, 12-scenario synthetic A/B comparison "
+            "lab, and plain-English setup recommendation advisor."
+        ),
+        "inputs": ["Settings patches, sample prompts, audit analytics, and local engine endpoints"],
+        "outputs": ["Validated `privacy_control_center.v1` `0600` config", "Sandbox previews, A/B scorecards & recommendations"],
+        "guarantees": [
+            "Hard safety floor locks SECRET, IBAN, NATIONAL_ID, CARD, and LOCAL_PATH to permanent strip fail-closed",
+            "Endpoint prober strictly enforces loopback/Tailscale-only targets (`allowed_hosts=()`) — zero SSRF",
+            "Sandbox and 12-scenario A/B Lab run 100% locally with zero external cloud egress",
+        ],
+        "caveats": ["Write endpoints in `core/proxy.py` require same-origin checks and per-session CSRF token"],
     },
 
     # ── 5 · Benchmark & CLI ──────────────────────────────────────────────────

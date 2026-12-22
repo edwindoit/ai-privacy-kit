@@ -62,17 +62,21 @@ def _http_call(
     path: str,
     *,
     headers: dict[str, str] | None = None,
+    body: bytes | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     conn = http.client.HTTPConnection(server.host, server.port, timeout=10)
     try:
         req_headers = {"Host": f"{server.host}:{server.port}"}
+        if body is not None:
+            req_headers["Content-Type"] = "application/json"
+            req_headers["Content-Length"] = str(len(body))
         if headers:
             req_headers.update(headers)
-        conn.request(method, path, headers=req_headers)
+        conn.request(method, path, body=body, headers=req_headers)
         resp = conn.getresponse()
-        body = resp.read()
+        resp_body = resp.read()
         resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, resp_headers, body
+        return resp.status, resp_headers, resp_body
     finally:
         conn.close()
 
@@ -181,11 +185,11 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
         self.assertEqual(len(scripts), 1)
         self.assertEqual(scripts[0], _DASHBOARD_JS)
 
-        non_svg_urls = [
+        non_local_urls = [
             u for u in re.findall(r"https?://[^\s\"'<>]+", html_doc)
-            if not u.startswith("http://www.w3.org/")
+            if not u.startswith(("http://www.w3.org/", "http://127.0.0.1", "http://localhost"))
         ]
-        self.assertEqual(non_svg_urls, [])
+        self.assertEqual(non_local_urls, [])
 
     def test_export_dashboard_html_enforces_0600_and_refuses_symlinks(self) -> None:
         entries = build_synthetic_demo_entries()
@@ -302,22 +306,164 @@ class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
             self.assertEqual(entries, [])
 
     def test_core_dashboard_is_stdlib_only_and_public_safe(self) -> None:
-        dash_path = REPO_ROOT / "gateway" / "core" / "dashboard.py"
-        src = dash_path.read_text(encoding="utf-8")
-        self.assertIsNone(_HOME_PATH_RE.search(src))
-        self.assertIsNone(re.search(r"\.tail[a-f0-9]+\.ts\.net", src, re.IGNORECASE))
-
         stdlib_names = set(sys.stdlib_module_names)
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertIn(alias.name.split(".")[0], stdlib_names)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    self.assertEqual(node.level, 1)
-                else:
-                    self.assertIn((node.module or "").split(".")[0], stdlib_names)
+        for fname in ("dashboard.py", "control_center.py"):
+            mod_path = REPO_ROOT / "gateway" / "core" / fname
+            src = mod_path.read_text(encoding="utf-8")
+            self.assertIsNone(_HOME_PATH_RE.search(src))
+            self.assertIsNone(re.search(r"\.tail[a-f0-9]+\.ts\.net", src, re.IGNORECASE))
+
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertIn(alias.name.split(".")[0], stdlib_names)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        self.assertEqual(node.level, 1)
+                    else:
+                        self.assertIn((node.module or "").split(".")[0], stdlib_names)
+
+
+class PrivacyControlCenterTests(unittest.TestCase):
+    def test_control_center_csrf_origin_safety_floor_sandbox_ab_and_recs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger_path = root / "audit.v2.jsonl"
+            ctrl_path = root / "control-center.json"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=ledger_path,
+                control_settings_path=ctrl_path,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                tok = srv.control_token
+                origin = f"http://{srv.host}:{srv.port}"
+                good_hdrs = {
+                    "Origin": origin,
+                    "X-Privacy-Control-Token": tok,
+                }
+
+                st, _, body = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st, 200)
+                state_data = json.loads(body.decode("utf-8"))
+                self.assertEqual(state_data["settings"]["posture"], "balanced")
+                self.assertIn("SECRET", state_data["hard_locked_entities"])
+                self.assertGreaterEqual(len(state_data["locked_invariants"]), 4)
+
+                patch_bytes = json.dumps({"custom_strip_terms": ["Project Falcon"]}).encode("utf-8")
+                st_no_tok, _, _ = _http_call(srv, "POST", "/v1/control/config", body=patch_bytes)
+                self.assertEqual(st_no_tok, 403)
+
+                st_bad_tok, _, _ = _http_call(
+                    srv, "POST", "/v1/control/config",
+                    headers={"X-Privacy-Control-Token": "wrong-token"},
+                    body=patch_bytes,
+                )
+                self.assertEqual(st_bad_tok, 403)
+
+                st_bad_origin, _, _ = _http_call(
+                    srv, "POST", "/v1/control/config",
+                    headers={"Origin": "https://evil.example", "X-Privacy-Control-Token": tok},
+                    body=patch_bytes,
+                )
+                self.assertEqual(st_bad_origin, 403)
+
+                st_cross_site, _, _ = _http_call(
+                    srv, "POST", "/v1/control/config",
+                    headers={"Sec-Fetch-Site": "cross-site", "X-Privacy-Control-Token": tok},
+                    body=patch_bytes,
+                )
+                self.assertEqual(st_cross_site, 403)
+
+                for locked_cat in ("SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"):
+                    bad_floor = json.dumps({"entity_policies": {locked_cat: "allow"}}).encode("utf-8")
+                    st_fl, _, _ = _http_call(
+                        srv, "POST", "/v1/control/config", headers=good_hdrs, body=bad_floor
+                    )
+                    self.assertEqual(st_fl, 400, f"Safety floor allowed weakening {locked_cat}")
+
+                bad_url = json.dumps({"local_chat_url": "https://public.evil.example/v1"}).encode("utf-8")
+                st_ssrf, _, _ = _http_call(
+                    srv, "POST", "/v1/control/config", headers=good_hdrs, body=bad_url
+                )
+                self.assertEqual(st_ssrf, 400)
+
+                valid_patch = json.dumps({
+                    "posture": "strict",
+                    "custom_strip_terms": ["KestrelNine", "Northstar"],
+                    "extra_system_prompt": "Keep health and legal notes strictly local.",
+                    "strict_chunk_prune_threshold": 0.14,
+                }).encode("utf-8")
+                st_ok, _, body_ok = _http_call(
+                    srv, "POST", "/v1/control/config", headers=good_hdrs, body=valid_patch
+                )
+                self.assertEqual(st_ok, 200)
+                saved = json.loads(body_ok.decode("utf-8"))
+                self.assertEqual(saved["settings"]["posture"], "strict")
+                self.assertEqual(saved["settings"]["strict_chunk_prune_threshold"], 0.14)
+                self.assertIn("KestrelNine", saved["settings"]["custom_strip_terms"])
+                self.assertTrue(ctrl_path.exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(ctrl_path).st_mode), 0o600)
+
+                sb_req = json.dumps({
+                    "text": (
+                        "Elena Lindqvist (elena@clinic.example) wired EUR 4500 to IBAN "
+                        "NL91ABNA0417164300 for KestrelNine using key sk-proj-syntheticKey1234567890abcd."
+                    ),
+                    "preset": "safe-frontier",
+                }).encode("utf-8")
+                st_sb, _, body_sb = _http_call(
+                    srv, "POST", "/v1/control/sandbox", headers=good_hdrs, body=sb_req
+                )
+                self.assertEqual(st_sb, 200)
+                sb = json.loads(body_sb.decode("utf-8"))
+                self.assertTrue(sb["local_only_simulation"])
+                self.assertNotIn("NL91ABNA0417164300", sb["airlock_masked_text"])
+                self.assertNotIn("sk-proj-syntheticKey1234567890abcd", sb["airlock_masked_text"])
+                self.assertNotIn("KestrelNine", sb["airlock_masked_text"])
+                self.assertNotIn("elena@clinic.example", sb["airlock_masked_text"])
+                self.assertGreaterEqual(sb["custom_strip_hits"], 1)
+                self.assertIn("IBAN", sb["permanently_removed_counts"])
+                self.assertIn("SECRET", sb["permanently_removed_counts"])
+
+                ab_req = json.dumps({"candidate_posture": "lockdown"}).encode("utf-8")
+                st_ab, _, body_ab = _http_call(
+                    srv, "POST", "/v1/control/ab-test", headers=good_hdrs, body=ab_req
+                )
+                self.assertEqual(st_ab, 200)
+                ab = json.loads(body_ab.decode("utf-8"))
+                self.assertTrue(ab["local_only_simulation"])
+                self.assertEqual(ab["a"]["scenarios_run"], 12)
+                self.assertEqual(ab["b"]["scenarios_run"], 12)
+                self.assertEqual(ab["b"]["privacy_score"], 10.0)
+                self.assertEqual(ab["b"]["avg_outbound_bytes"], 0.0)
+                self.assertEqual(ab["a"]["hard_secrets_blocked_pct"], 100.0)
+                self.assertEqual(ab["b"]["hard_secrets_blocked_pct"], 100.0)
+
+                rec_apply = json.dumps({"patch": {"airlock_mode": "typed_token", "posture": "balanced"}}).encode("utf-8")
+                st_ra, _, body_ra = _http_call(
+                    srv, "POST", "/v1/control/recommendations/apply", headers=good_hdrs, body=rec_apply
+                )
+                self.assertEqual(st_ra, 200)
+                self.assertEqual(json.loads(body_ra.decode("utf-8"))["settings"]["posture"], "balanced")
+
+                st_rb, _, body_rb = _http_call(
+                    srv, "POST", "/v1/control/config/rollback", headers=good_hdrs, body=b"{}"
+                )
+                self.assertEqual(st_rb, 200)
+                self.assertEqual(json.loads(body_rb.decode("utf-8"))["settings"]["posture"], "strict")
+
+                st_rs, _, body_rs = _http_call(
+                    srv, "POST", "/v1/control/config/reset", headers=good_hdrs, body=b"{}"
+                )
+                self.assertEqual(st_rs, 200)
+                self.assertEqual(json.loads(body_rs.decode("utf-8"))["settings"]["posture"], "balanced")
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":

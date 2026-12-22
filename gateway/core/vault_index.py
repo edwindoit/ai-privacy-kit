@@ -2840,6 +2840,8 @@ class TieredVaultRetriever:
         max_total_chars: int = 16000,
         folder_filter: str | None = None,
         sensitivity_ceiling: SensitivityLevel | str | None = None,
+        strict_prune_threshold: float = 0.08,
+        noise_floor: float = 0.005,
     ) -> VaultRetrievalResult:
         """Execute Tier 0 -> Tier 1 -> Tier 2 hybrid local retrieval."""
         if not isinstance(query, str):
@@ -3514,10 +3516,10 @@ class TieredVaultRetriever:
                         c_sens = normalize_sensitivity(str(row["chunk_sensitivity"]))
                         d_sens = normalize_sensitivity(str(row["doc_sensitivity"]))
                         row_sens = c_sens if c_sens.rank >= d_sens.rank else d_sens
-                        if row_sens == SensitivityLevel.STRICT and cal < 0.08:
+                        if row_sens == SensitivityLevel.STRICT and cal < float(strict_prune_threshold):
                             filtered_by_sensitivity += 1
                             continue
-                        if cal < 0.005 and cid not in initiative_doc_cids and cid not in recent_call_cids:
+                        if cal < float(noise_floor) and cid not in initiative_doc_cids and cid not in recent_call_cids:
                             continue
                         pruned_rows.append(row)
                     ordered_rows = pruned_rows

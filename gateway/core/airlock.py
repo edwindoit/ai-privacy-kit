@@ -240,6 +240,15 @@ class MaskResult:
     date_perturbation_applied: bool
     warnings: tuple[QuasiIdentifierWarning, ...] = ()
     spans: tuple[EntitySpan, ...] = ()
+    permanent_counts: dict[str, int] = field(default_factory=dict)
+
+
+_HARD_LOCKED_MASK_LABELS: frozenset[str] = frozenset({
+    "SECRET",
+    "IBAN",
+    "NATIONAL_ID",
+    "CARD",
+})
 
 
 @dataclass(frozen=True)
@@ -255,6 +264,23 @@ class AirlockConfig:
     max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS
     strict_outbound_leak_check: bool = True
     hard_redact_secrets: bool = False
+    disabled_mask_labels: tuple[str, ...] = ()
+    permanent_strip_labels: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        norm_disabled = tuple(
+            sorted({str(x).strip().upper() for x in self.disabled_mask_labels if str(x).strip()})
+        )
+        forbidden = _HARD_LOCKED_MASK_LABELS.intersection(norm_disabled)
+        if forbidden:
+            raise AirlockSecurityError(
+                f"Cannot disable mandatory protection for locked categories: {sorted(forbidden)}."
+            )
+        norm_perm = tuple(
+            sorted({str(x).strip().upper() for x in self.permanent_strip_labels if str(x).strip()})
+        )
+        object.__setattr__(self, "disabled_mask_labels", norm_disabled)
+        object.__setattr__(self, "permanent_strip_labels", norm_perm)
 
 
 # ---------------------------------------------------------------------------
@@ -2490,9 +2516,13 @@ class AirlockSession:
         if propagated:
             merged = _resolve_overlapping_spans([*merged, *propagated])
 
-        # Enforce clinical guard on any span returned by a custom/ML detector too.
+        # Enforce clinical guard and explicit user entity policies on all detected spans.
+        disabled_labels = set(self.config.disabled_mask_labels)
+        perm_labels = set(self.config.permanent_strip_labels)
         filtered: list[EntitySpan] = []
         for sp in merged:
+            if sp.label in disabled_labels and sp.label not in _HARD_LOCKED_MASK_LABELS:
+                continue
             if clinical and sp.label in {"DATE", "AMOUNT"}:
                 continue
             if sp.label == "AMOUNT" and is_protected_numeric_span(text, sp.start, sp.end, domain=domain):
@@ -2513,11 +2543,16 @@ class AirlockSession:
 
         parts: list[str] = []
         counts: dict[str, int] = {}
+        perm_counts: dict[str, int] = {}
         last = 0
         for sp in filtered:
             parts.append(text[last : sp.start])
             if sp.label == "SECRET" and self.config.hard_redact_secrets:
                 replacement = "[SECRET_REDACTED]"
+                perm_counts["SECRET"] = perm_counts.get("SECRET", 0) + 1
+            elif sp.label in perm_labels:
+                replacement = f"[{sp.label}_REDACTED]"
+                perm_counts[sp.label] = perm_counts.get(sp.label, 0) + 1
             else:
                 replacement = self.vault.get_or_create(sp.text, sp.label)
             parts.append(replacement)
@@ -2559,6 +2594,7 @@ class AirlockSession:
             date_perturbation_applied=bool(counts.get("DATE", 0) and allow_dates),
             warnings=tuple(warnings),
             spans=tuple(filtered),
+            permanent_counts=perm_counts,
         )
 
     def mask_existing(self, text: str) -> str:
@@ -2644,21 +2680,31 @@ class AirlockSession:
         masked_spans: Sequence[EntitySpan] = (),
     ) -> None:
         """Fail closed if ANY raw secret, auth URL, percent-encoded token, or structured PII survived."""
+        disabled_labels = set(self.config.disabled_mask_labels)
         # 1. Confirm no already-detected non-DATE/non-AMOUNT entity literal survived verbatim.
         for sp in masked_spans:
             if len(sp.text) < 4:
                 continue
             if sp.label in {"DATE", "AMOUNT"}:
                 continue
+            if sp.label in disabled_labels and sp.label not in _HARD_LOCKED_MASK_LABELS:
+                continue
             if sp.text in masked_text:
                 raise AirlockSecurityError(
                     f"Outbound leak check failed: an entity of type {sp.label} survived masking."
                 )
 
-        # 2. Independent structured PII/secret scan via redactor.py (zero email allowlist).
+        # 2. Independent structured PII/secret scan via redactor.py.
+        #    Locked categories (SECRET, IBAN, NATIONAL_ID, CARD, auth URLs) are ALWAYS enforced.
         audit_text = self._neutralize_minted_masks_for_audit(masked_text)
-        redacted = redact_pii_and_secrets(audit_text, preserve_emails=frozenset())
-        if redacted != audit_text:
+        audit_for_redactor = audit_text
+        if "EMAIL" in disabled_labels:
+            audit_for_redactor = _EMAIL_RE.sub("SAFE_ALLOWED_MAIL", audit_for_redactor)
+        if "PHONE" in disabled_labels:
+            audit_for_redactor = _PHONE_INTL_RE.sub("SAFE_ALLOWED_PHONE", audit_for_redactor)
+            audit_for_redactor = _PHONE_DOMESTIC_RE.sub("SAFE_ALLOWED_PHONE", audit_for_redactor)
+        redacted = redact_pii_and_secrets(audit_for_redactor, preserve_emails=frozenset())
+        if redacted != audit_for_redactor:
             raise AirlockSecurityError(
                 "Outbound leak check failed: independent redactor detected surviving structured PII, "
                 "auth URL, or secret in outbound payload."

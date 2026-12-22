@@ -1092,6 +1092,155 @@ table.log tr.detail-row td { background: #0e1520; padding: 12px 14px; }
 .receipt dt { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
 .receipt dd { margin: 2px 0 0; font-family: var(--mono); word-break: break-word; }
 .empty { color: var(--muted); font-size: 13px; padding: 18px 8px; text-align: center; }
+
+.tab-nav {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px;
+  border-bottom: 1px solid var(--border); padding-bottom: 12px;
+}
+.tab-btn {
+  display: inline-flex; align-items: center; gap: 7px;
+  background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+  border-radius: 9px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.tab-btn:hover { color: var(--text); border-color: #3a4f6d; }
+.tab-btn.active {
+  background: var(--emerald-soft); border-color: rgba(34,197,94,0.45); color: var(--emerald);
+}
+.tab-count {
+  font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: rgba(255,255,255,0.08); color: var(--text);
+}
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+.banner-note {
+  background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.28);
+  border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 12.5px; color: #bae6fd;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+}
+.banner-toast {
+  position: sticky; top: 10px; z-index: 20; margin-bottom: 12px;
+  padding: 10px 14px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
+  display: none;
+}
+.banner-toast.ok { display: block; background: rgba(34,197,94,0.16); border: 1px solid rgba(34,197,94,0.45); color: #bbf7d0; }
+.banner-toast.err { display: block; background: rgba(244,63,94,0.16); border: 1px solid rgba(244,63,94,0.45); color: #fecdd3; }
+
+.posture-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px; margin-bottom: 16px;
+}
+.posture-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 13px 14px; cursor: pointer; text-align: left; color: var(--text);
+  transition: border-color 0.15s, background 0.15s;
+}
+.posture-card:hover { border-color: var(--sky); }
+.posture-card.active {
+  border-color: var(--emerald); background: rgba(34,197,94,0.11);
+  box-shadow: 0 0 0 1px rgba(34,197,94,0.28);
+}
+.posture-title { font-size: 13.5px; font-weight: 700; margin-bottom: 4px; }
+.posture-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+
+.lock-box {
+  background: rgba(34,197,94,0.06); border: 1px solid rgba(34,197,94,0.28);
+  border-radius: 10px; padding: 12px 14px; margin-bottom: 16px;
+}
+.lock-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 8px;
+}
+.lock-item { background: rgba(11,16,23,0.55); border: 1px solid rgba(34,197,94,0.22); border-radius: 8px; padding: 9px 11px; }
+.lock-item-h { font-size: 12px; font-weight: 700; color: #86efac; }
+.lock-item-d { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+
+.policy-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.policy-table th, .policy-table td { padding: 8px 8px; border-bottom: 1px solid rgba(255,255,255,0.05); text-align: left; }
+.policy-table th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.seg-group { display: inline-flex; gap: 4px; }
+.seg-btn {
+  background: var(--bg); color: var(--muted); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.seg-btn:hover { color: var(--text); border-color: #3a4f6d; }
+.seg-btn.act-strip { background: var(--coral-soft); border-color: rgba(244,63,94,0.5); color: #fda4af; }
+.seg-btn.act-mask { background: var(--emerald-soft); border-color: rgba(34,197,94,0.5); color: #86efac; }
+.seg-btn.act-allow { background: var(--amber-soft); border-color: rgba(245,158,11,0.5); color: #fcd34d; }
+.seg-btn:disabled { opacity: 0.7; cursor: not-allowed; }
+
+.field-row { margin-bottom: 12px; }
+.field-label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 5px; }
+.field-help { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+.text-input, .select-input, .textarea-input {
+  width: 100%; background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  font-family: var(--sans); font-size: 13px; outline: none;
+}
+.textarea-input { font-family: var(--mono); font-size: 12px; min-height: 92px; resize: vertical; line-height: 1.45; }
+.text-input:focus, .select-input:focus, .textarea-input:focus { border-color: var(--sky); }
+.range-input { width: 100%; accent-color: var(--emerald); cursor: pointer; }
+.check-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border); margin-bottom: 8px; font-size: 12.5px; cursor: pointer;
+}
+.check-row input { accent-color: var(--emerald); width: 15px; height: 15px; }
+
+.word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.word-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 999px;
+  background: var(--coral-soft); border: 1px solid rgba(244,63,94,0.35); color: #fecdd3;
+  font-family: var(--mono); font-size: 11.5px;
+}
+.word-chip button {
+  background: none; border: none; color: #fda4af; cursor: pointer; font-weight: 700; padding: 0 2px; font-size: 13px;
+}
+
+.action-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.btn-primary {
+  background: var(--emerald); color: #052e16; border: 1px solid #16a34a;
+  border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.btn-primary:hover { background: #4ade80; }
+.btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-danger {
+  background: var(--coral-soft); color: #fda4af; border: 1px solid rgba(244,63,94,0.45);
+  border-radius: 8px; padding: 7px 13px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+.btn-danger:hover { border-color: var(--coral); }
+
+.model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.status-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 6px; }
+.st-online { background: var(--emerald); box-shadow: 0 0 8px rgba(34,197,94,0.65); }
+.st-degraded, .st-loading { background: var(--amber); }
+.st-offline, .st-blocked { background: var(--coral); }
+.st-unconfigured { background: var(--muted); }
+
+.pre-box {
+  background: #0a0f16; border: 1px solid var(--border); border-radius: 8px;
+  padding: 11px 12px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap;
+  word-break: break-word; max-height: 240px; overflow-y: auto; line-height: 1.5;
+}
+.delta-pos { color: var(--emerald); font-weight: 700; }
+.delta-neg { color: var(--coral); font-weight: 700; }
+.delta-flat { color: var(--muted); }
+
+.rec-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 10px;
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px;
+}
+.rec-card.sev-high { border-left: 3px solid var(--coral); }
+.rec-card.sev-medium { border-left: 3px solid var(--amber); }
+.rec-card.sev-info { border-left: 3px solid var(--sky); }
+.rec-body { flex: 1 1 320px; }
+.rec-title { font-size: 13.5px; font-weight: 700; margin: 4px 0; }
+.rec-detail { font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
+.rec-impact { font-size: 12px; color: #86efac; }
+
 footer.foot {
   margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--border);
   color: var(--muted); font-size: 11.5px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
@@ -1104,11 +1253,21 @@ _DASHBOARD_JS = r"""
 
   var dataEl = document.getElementById("dashboard-data");
   var state = JSON.parse(dataEl ? dataEl.textContent : "{}");
+  var activeTab = "shield";
   var filterVerdict = "all";
   var filterEntity = "";
   var filterSearch = "";
   var expandedTrace = "";
   var autoTimer = null;
+
+  var ctrl = state.control_state || {};
+  var controlApiBase = state.control_api_base || "";
+  var controlToken = state.control_token || "";
+  var liveWritable = Boolean(controlApiBase && controlToken);
+
+  var draftSettings = JSON.parse(JSON.stringify(ctrl.settings || {}));
+  var lastSandboxResult = null;
+  var lastAbResult = ctrl.initial_ab_preview || null;
 
   var VERDICT_META = {
     blocked: { label: "BLOCKED", cls: "b-blocked" },
@@ -1118,6 +1277,12 @@ _DASHBOARD_JS = r"""
     error: { label: "ERROR", cls: "b-error" }
   };
 
+  var SANDBOX_SAMPLES = {
+    clinical: "Patient Elena Lindqvist (elena.lindqvist@clinic.example, BSN 111222333) had HbA1c 6.8% and glucose 7.4 mmol/L on 2026-09-14 while taking Insulin 8 units daily. What questions should she ask Dr. Henrik Visser?",
+    invoice: "Please check invoice INV-4821 for Claire Vermeulen (claire@northstar.example) totaling EUR 14,500 due 2026-11-30 to IBAN DE89370400440532013000. Draft a polite payment reminder.",
+    incident: "Staging script /opt/deploy/secrets/prod.env accidentally logged API key sk-proj-syntheticDemoKey1234567890abcdef and notified ops@beacon.example. Write a secret rotation checklist."
+  };
+
   function el(tag, attrs, children) {
     var node = document.createElement(tag);
     if (attrs) {
@@ -1125,6 +1290,9 @@ _DASHBOARD_JS = r"""
         if (k === "class") node.className = attrs[k];
         else if (k === "text") node.textContent = attrs[k];
         else if (k === "style") node.setAttribute("style", attrs[k]);
+        else if (k === "value") node.value = attrs[k];
+        else if (k === "checked") node.checked = Boolean(attrs[k]);
+        else if (k === "disabled") node.disabled = Boolean(attrs[k]);
         else if (k.indexOf("on") === 0 && typeof attrs[k] === "function") {
           node.addEventListener(k.slice(2), attrs[k]);
         } else {
@@ -1139,6 +1307,52 @@ _DASHBOARD_JS = r"""
       });
     }
     return node;
+  }
+
+  function showToast(msg, isError) {
+    var box = document.getElementById("control-toast");
+    if (!box) return;
+    box.className = "banner-toast " + (isError ? "err" : "ok");
+    box.textContent = msg;
+    clearTimeout(box._t);
+    box._t = setTimeout(function () {
+      box.className = "banner-toast";
+    }, 5500);
+  }
+
+  function apiPost(subpath, bodyObj) {
+    if (!liveWritable) {
+      return Promise.reject(new Error("Read-only snapshot mode. Open the live local proxy (/dashboard) to save or run tests."));
+    }
+    return fetch(controlApiBase + subpath, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Privacy-Control-Token": controlToken
+      },
+      body: JSON.stringify(bodyObj || {})
+    }).then(function (resp) {
+      return resp.json().then(function (data) {
+        if (!resp.ok) {
+          var errMsg = (data && data.error && data.error.message) || ("HTTP " + resp.status);
+          throw new Error(errMsg);
+        }
+        return data;
+      });
+    });
+  }
+
+  function apiGet(url) {
+    return fetch(url, { credentials: "same-origin" }).then(function (resp) {
+      return resp.json().then(function (data) {
+        if (!resp.ok) {
+          var errMsg = (data && data.error && data.error.message) || ("HTTP " + resp.status);
+          throw new Error(errMsg);
+        }
+        return data;
+      });
+    });
   }
 
   function fmtBytes(b) {
@@ -1157,6 +1371,20 @@ _DASHBOARD_JS = r"""
     if (!iso) return "-";
     return iso.replace("T", " ").replace(/\.\d+Z$/, "Z").slice(0, 19);
   }
+
+  function switchTab(tabId) {
+    activeTab = tabId;
+    document.querySelectorAll(".tab-btn[data-tab]").forEach(function (btn) {
+      if (btn.getAttribute("data-tab") === tabId) btn.classList.add("active");
+      else btn.classList.remove("active");
+    });
+    document.querySelectorAll(".tab-panel[data-panel]").forEach(function (panel) {
+      if (panel.getAttribute("data-panel") === tabId) panel.classList.add("active");
+      else panel.classList.remove("active");
+    });
+  }
+
+  // ---- TAB 1: SHIELD & LOG ----
 
   function renderKpis(kpis) {
     var grid = document.getElementById("kpi-grid");
@@ -1507,6 +1735,826 @@ _DASHBOARD_JS = r"""
     });
   }
 
+  // ---- TAB 2: PRIVACY RULES & TUNING ----
+
+  function applyPostureToDraft(postureKey) {
+    var presets = ctrl.posture_presets || {};
+    var p = presets[postureKey];
+    if (!p) return;
+    draftSettings.posture = postureKey;
+    draftSettings.default_preset = p.default_preset;
+    draftSettings.airlock_mode = p.airlock_mode;
+    draftSettings.require_confirmation_gate = Boolean(p.require_confirmation_gate);
+    draftSettings.strict_chunk_prune_threshold = p.strict_chunk_prune_threshold;
+    draftSettings.reranker_noise_floor = p.reranker_noise_floor;
+    draftSettings.qi_warning_threshold = p.qi_warning_threshold;
+    draftSettings.qi_block_threshold = p.qi_block_threshold;
+    draftSettings.enable_date_perturbation = Boolean(p.enable_date_perturbation);
+    draftSettings.enable_numeric_perturbation = Boolean(p.enable_numeric_perturbation);
+    draftSettings.entity_policies = Object.assign({}, draftSettings.entity_policies || {}, p.entity_policies || {});
+    (ctrl.hard_locked_entities || []).forEach(function (lk) { draftSettings.entity_policies[lk] = "strip"; });
+    renderRulesTab();
+  }
+
+  function renderRulesTab() {
+    var root = document.getElementById("rules-root");
+    if (!root) return;
+    root.textContent = "";
+
+    if (!liveWritable) {
+      root.appendChild(el("div", { class: "banner-note" }, [
+        el("span", { text: "Preview Mode: You can explore settings below. Start your local proxy and open /dashboard to save changes live." })
+      ]));
+    }
+
+    // 1. Posture Presets
+    var presets = ctrl.posture_presets || {};
+    var postureOrder = ["lockdown", "strict", "balanced", "fast"];
+    var pGrid = el("div", { class: "posture-grid" });
+    postureOrder.forEach(function (pk) {
+      var p = presets[pk];
+      if (!p) return;
+      pGrid.appendChild(el("button", {
+        type: "button",
+        class: "posture-card" + (draftSettings.posture === pk ? " active" : ""),
+        onclick: function () { applyPostureToDraft(pk); }
+      }, [
+        el("div", { class: "posture-title", text: p.title }),
+        el("div", { class: "posture-desc", text: p.tagline })
+      ]));
+    });
+    root.appendChild(el("div", { class: "card", style: "margin-bottom:14px;" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "1. Privacy Posture Preset" }),
+        el("span", { class: "card-hint", text: "Pick a starting level, then fine-tune any rule below" })
+      ]),
+      pGrid
+    ]));
+
+    // 2. Hard Safety Floor (Immutable)
+    var lockItems = (ctrl.locked_invariants || []).map(function (inv) {
+      return el("div", { class: "lock-item" }, [
+        el("div", { class: "lock-item-h", text: inv.label + " · " + inv.status }),
+        el("div", { class: "lock-item-d", text: inv.detail })
+      ]);
+    });
+    root.appendChild(el("div", { class: "lock-box" }, [
+      el("div", { class: "card-head", style: "margin-bottom:4px;" }, [
+        el("h2", { class: "card-title", text: "Non-Negotiable Safety Floor (Always Enforced)" }),
+        el("span", { class: "badge b-local", text: "LOCKED IN CODE" })
+      ]),
+      el("div", { class: "lock-grid" }, lockItems)
+    ]));
+
+    // 3. Entity Policy Matrix + Thresholds side by side
+    var polTable = el("table", { class: "policy-table" }, [
+      el("thead", null, el("tr", null, [
+        el("th", { text: "Data Category" }),
+        el("th", { text: "Action Before Cloud" })
+      ]))
+    ]);
+    var polBody = el("tbody");
+    var lockedList = ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"];
+    var tunableList = ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"];
+
+    lockedList.forEach(function (lbl) {
+      polBody.appendChild(el("tr", null, [
+        el("td", { class: "mono", text: lbl }),
+        el("td", null, el("span", { class: "badge b-blocked", text: "ALWAYS STRIP (LOCKED)" }))
+      ]));
+    });
+    tunableList.forEach(function (lbl) {
+      var cur = (draftSettings.entity_policies && draftSettings.entity_policies[lbl]) || "mask";
+      var group = el("div", { class: "seg-group" }, ["strip", "mask", "allow"].map(function (act) {
+        var labelMap = { strip: "Always Strip", mask: "Mask & Restore", allow: "Allow" };
+        var cls = "seg-btn" + (cur === act ? (" act-" + act) : "");
+        return el("button", {
+          type: "button",
+          class: cls,
+          onclick: function () {
+            if (!draftSettings.entity_policies) draftSettings.entity_policies = {};
+            draftSettings.entity_policies[lbl] = act;
+            renderRulesTab();
+          }
+        }, labelMap[act]);
+      }));
+      polBody.appendChild(el("tr", null, [
+        el("td", { class: "mono", text: lbl }),
+        el("td", null, group)
+      ]));
+    });
+    polTable.appendChild(polBody);
+
+    // Right column: Threshold sliders + toggles
+    var modeSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.airlock_mode = e.target.value; }
+    }, [
+      el("option", { value: "typed_token", text: "Typed Tokens (<<PERSON_...>> — Recommended)" }),
+      el("option", { value: "plausible_surrogate", text: "Plausible Surrogates (Synthetic Names)" })
+    ]);
+    modeSel.value = draftSettings.airlock_mode || "typed_token";
+
+    var presetSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.default_preset = e.target.value; }
+    }, [
+      el("option", { value: "local", text: "local — 0 bytes cloud egress (strictly local)" }),
+      el("option", { value: "safe-frontier", text: "safe-frontier — Local Airlock + frontier reasoning" }),
+      el("option", { value: "auto", text: "auto — Automatic tier choice by sensitivity" })
+    ]);
+    presetSel.value = draftSettings.default_preset || "safe-frontier";
+
+    var strictVal = Number(draftSettings.strict_chunk_prune_threshold != null ? draftSettings.strict_chunk_prune_threshold : 0.08);
+    var strictLabel = el("span", { class: "mono", text: strictVal.toFixed(2) });
+    var strictRange = el("input", {
+      type: "range", class: "range-input", min: "0", max: "0.50", step: "0.01", value: String(strictVal),
+      oninput: function (e) {
+        draftSettings.strict_chunk_prune_threshold = parseFloat(e.target.value);
+        strictLabel.textContent = draftSettings.strict_chunk_prune_threshold.toFixed(2);
+      }
+    });
+
+    var noiseVal = Number(draftSettings.reranker_noise_floor != null ? draftSettings.reranker_noise_floor : 0.005);
+    var noiseLabel = el("span", { class: "mono", text: noiseVal.toFixed(3) });
+    var noiseRange = el("input", {
+      type: "range", class: "range-input", min: "0", max: "0.10", step: "0.001", value: String(noiseVal),
+      oninput: function (e) {
+        draftSettings.reranker_noise_floor = parseFloat(e.target.value);
+        noiseLabel.textContent = draftSettings.reranker_noise_floor.toFixed(3);
+      }
+    });
+
+    var qiW = Number(draftSettings.qi_warning_threshold || 3);
+    var qiWLabel = el("span", { class: "mono", text: String(qiW) + " categories" });
+    var qiWRange = el("input", {
+      type: "range", class: "range-input", min: "1", max: "8", step: "1", value: String(qiW),
+      oninput: function (e) {
+        draftSettings.qi_warning_threshold = parseInt(e.target.value, 10);
+        if ((draftSettings.qi_block_threshold || 5) <= draftSettings.qi_warning_threshold) {
+          draftSettings.qi_block_threshold = draftSettings.qi_warning_threshold + 1;
+        }
+        qiWLabel.textContent = draftSettings.qi_warning_threshold + " categories";
+      }
+    });
+
+    var controlsCard = el("div", { class: "card" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "3. Thresholds & Behavior Guards" }),
+        el("span", { class: "card-hint", text: "Fine-tune sensitivity & confirmation" })
+      ]),
+      el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Default Routing Preset" })]), presetSel]),
+      el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Airlock Masking Style" })]), modeSel]),
+      el("label", { class: "check-row" }, [
+        el("input", {
+          type: "checkbox", checked: Boolean(draftSettings.require_confirmation_gate),
+          onchange: function (e) { draftSettings.require_confirmation_gate = e.target.checked; }
+        }),
+        el("span", { text: "Require Departure Manifest review before sending to cloud" })
+      ]),
+      el("label", { class: "check-row" }, [
+        el("input", {
+          type: "checkbox", checked: Boolean(draftSettings.enable_date_perturbation),
+          onchange: function (e) { draftSettings.enable_date_perturbation = e.target.checked; }
+        }),
+        el("span", { text: "Shift non-clinical dates safely (auto-disabled for medical labs)" })
+      ]),
+      el("label", { class: "check-row" }, [
+        el("input", {
+          type: "checkbox", checked: Boolean(draftSettings.enable_numeric_perturbation),
+          onchange: function (e) { draftSettings.enable_numeric_perturbation = e.target.checked; }
+        }),
+        el("span", { text: "Scale non-clinical monetary amounts (auto-disabled for dosages/labs)" })
+      ]),
+      el("div", { class: "field-row", style: "margin-top:12px;" }, [
+        el("div", { class: "field-label" }, [el("span", { text: "Strict-Doc Vault Pruning Threshold" }), strictLabel]),
+        strictRange,
+        el("div", { class: "field-help", text: "Higher = drops more low-relevance strict/personal notes before distillation." })
+      ]),
+      el("div", { class: "field-row" }, [
+        el("div", { class: "field-label" }, [el("span", { text: "Reranker Noise Floor" }), noiseLabel]),
+        noiseRange,
+        el("div", { class: "field-help", text: "Higher = stricter relevance cutoff; lower = broader recall." })
+      ]),
+      el("div", { class: "field-row" }, [
+        el("div", { class: "field-label" }, [el("span", { text: "Quasi-Identifier Warning Threshold" }), qiWLabel]),
+        qiWRange,
+        el("div", { class: "field-help", text: "Warns when cumulative personal clues across turns reach this level." })
+      ])
+    ]);
+
+    root.appendChild(el("div", { class: "grid-2" }, [
+      el("div", { class: "card" }, [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: "2. Per-Category Strip / Mask / Allow" }),
+          el("span", { class: "card-hint", text: "Locked items cannot be weakened" })
+        ]),
+        polTable
+      ]),
+      controlsCard
+    ]));
+
+    // 4. Never-Send Word List + Extra System Instruction
+    var stripInput = el("input", {
+      type: "text", class: "text-input", placeholder: "Add company name, project codename, or private term (e.g. Project Falcon)..."
+    });
+    function addStripWord() {
+      var raw = (stripInput.value || "").trim();
+      if (!raw) return;
+      var parts = raw.split(/[,;\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+      var existing = Array.isArray(draftSettings.custom_strip_terms) ? draftSettings.custom_strip_terms.slice() : [];
+      parts.forEach(function (p) {
+        if (p.length >= 2 && existing.indexOf(p) === -1) existing.push(p);
+      });
+      draftSettings.custom_strip_terms = existing;
+      stripInput.value = "";
+      renderRulesTab();
+    }
+    stripInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); addStripWord(); }
+    });
+
+    var wordChips = el("div", { class: "word-chips" });
+    var terms = draftSettings.custom_strip_terms || [];
+    if (!terms.length) {
+      wordChips.appendChild(el("span", { class: "card-hint", text: "No custom Never-Send words added yet." }));
+    } else {
+      terms.forEach(function (term) {
+        wordChips.appendChild(el("span", { class: "word-chip" }, [
+          el("span", { text: term }),
+          el("button", {
+            type: "button",
+            title: "Remove term",
+            text: "×",
+            onclick: function () {
+              draftSettings.custom_strip_terms = (draftSettings.custom_strip_terms || []).filter(function (t) { return t !== term; });
+              renderRulesTab();
+            }
+          })
+        ]));
+      });
+    }
+
+    var promptText = draftSettings.extra_system_prompt || "";
+    var charCounter = el("span", { class: "mono", text: promptText.length + " / 2000" });
+    var promptArea = el("textarea", {
+      class: "textarea-input",
+      placeholder: "Optional extra instructions applied alongside the locked privacy rules (e.g. 'Keep medical and legal strategy strictly local; never speculate on salaries; write concise replies.').",
+      value: promptText,
+      oninput: function (e) {
+        draftSettings.extra_system_prompt = e.target.value;
+        charCounter.textContent = e.target.value.length + " / 2000";
+      }
+    });
+
+    var quickPromptSnippets = [
+      { label: "+ Keep health & legal local", text: "Never summarize personal health, medical, or legal disputes for cloud models; keep those details local." },
+      { label: "+ Concise direct tone", text: "Keep replies concise, direct, and structured with clear next actions." },
+      { label: "+ Strict placeholder preservation", text: "Preserve every <<...>> placeholder and [REDACTED] marker verbatim without guessing original values." }
+    ];
+    var snippetRow = el("div", { class: "filters", style: "margin-top:8px;" }, quickPromptSnippets.map(function (sn) {
+      return el("button", {
+        type: "button", class: "chip", text: sn.label,
+        onclick: function () {
+          var cur = (draftSettings.extra_system_prompt || "").trim();
+          draftSettings.extra_system_prompt = cur ? (cur + "\n" + sn.text) : sn.text;
+          renderRulesTab();
+        }
+      });
+    }));
+
+    var actionBar = el("div", { class: "action-bar" }, [
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, [
+        el("button", {
+          type: "button", class: "btn-primary", disabled: !liveWritable, text: "Save & Apply Live",
+          onclick: function () {
+            apiPost("/config", draftSettings).then(function (data) {
+              applyServerControlState(data);
+              showToast("Saved & applied live to your local gateway (0600 config updated).", false);
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        }),
+        el("button", {
+          type: "button", class: "btn", text: "Test Draft in Sandbox",
+          onclick: function () { switchTab("ab_lab"); }
+        })
+      ]),
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, [
+        el("button", {
+          type: "button", class: "btn", disabled: !liveWritable || !(ctrl.history_count > 0),
+          text: "Undo Last Save" + (ctrl.history_count ? " (" + ctrl.history_count + ")" : ""),
+          onclick: function () {
+            apiPost("/config/rollback", {}).then(function (data) {
+              applyServerControlState(data);
+              showToast("Rolled back to previous saved settings.", false);
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        }),
+        el("button", {
+          type: "button", class: "btn-danger", disabled: !liveWritable, text: "Reset to Safe Defaults",
+          onclick: function () {
+            apiPost("/config/reset", {}).then(function (data) {
+              applyServerControlState(data);
+              showToast("Reset to safe Balanced defaults.", false);
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        })
+      ])
+    ]);
+
+    root.appendChild(el("div", { class: "grid-2" }, [
+      el("div", { class: "card" }, [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: "4. Custom Never-Send Word List" }),
+          el("span", { class: "card-hint", text: "Permanently stripped on every turn" })
+        ]),
+        el("div", { style: "display:flex;gap:8px;" }, [
+          stripInput,
+          el("button", { type: "button", class: "btn", text: "Add", onclick: addStripWord })
+        ]),
+        wordChips
+      ]),
+      el("div", { class: "card" }, [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: "5. Extra System Instruction" }),
+          charCounter
+        ]),
+        promptArea,
+        snippetRow,
+        el("div", { class: "field-help", text: "Appended alongside the locked safety prompt. Can tighten privacy or tone, never disable hard leak guards." })
+      ])
+    ]));
+
+    root.appendChild(el("div", { class: "card" }, [actionBar]));
+  }
+
+  // ---- TAB 3: LOCAL ENGINE & MODELS ----
+
+  function renderModelsTab() {
+    var root = document.getElementById("models-root");
+    if (!root) return;
+    root.textContent = "";
+
+    var health = ctrl.model_health || {};
+    var catalog = ctrl.models_catalog || {};
+
+    function statusBadge(svc) {
+      var st = (svc && svc.status) || "unconfigured";
+      var lat = svc && svc.latency_ms != null ? (" · " + svc.latency_ms + " ms") : "";
+      return el("span", { class: "pill" }, [
+        el("span", { class: "status-dot st-" + st }),
+        el("span", { text: st.toUpperCase() + lat })
+      ]);
+    }
+
+    function modelOptions(knownList, discoveredList, curVal) {
+      var all = [];
+      [curVal].concat(discoveredList || [], knownList || []).forEach(function (m) {
+        if (m && all.indexOf(m) === -1) all.push(m);
+      });
+      return all;
+    }
+
+    function serviceCard(titleText, svcKey, urlField, modelField, knownModels, extraModelField, extraLabel, extraKnown) {
+      var svc = health[svcKey] || {};
+      var discovered = svc.models || [];
+      var opts = modelOptions(knownModels, discovered, draftSettings[modelField]);
+
+      var modelInput = el("input", {
+        type: "text", class: "text-input", list: "dl-" + modelField,
+        value: draftSettings[modelField] || "",
+        oninput: function (e) { draftSettings[modelField] = e.target.value; }
+      });
+      var dl = el("datalist", { id: "dl-" + modelField }, opts.map(function (m) {
+        return el("option", { value: m });
+      }));
+
+      var nodes = [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: titleText }),
+          statusBadge(svc)
+        ]),
+        el("div", { class: "card-hint", style: "margin-bottom:10px;", text: svc.detail || "Click 'Test Local Connections' to check live status." }),
+        el("div", { class: "field-row" }, [
+          el("div", { class: "field-label" }, [el("span", { text: "Local / Tailscale Endpoint URL" })]),
+          el("input", {
+            type: "text", class: "text-input mono", value: draftSettings[urlField] || "",
+            placeholder: "http://127.0.0.1:8080",
+            oninput: function (e) { draftSettings[urlField] = e.target.value; }
+          })
+        ]),
+        el("div", { class: "field-row" }, [
+          el("div", { class: "field-label" }, [el("span", { text: "Active Model ID" })]),
+          modelInput, dl
+        ])
+      ];
+
+      if (extraModelField) {
+        var extraOpts = modelOptions(extraKnown, discovered, draftSettings[extraModelField]);
+        nodes.push(el("div", { class: "field-row" }, [
+          el("div", { class: "field-label" }, [el("span", { text: extraLabel })]),
+          el("input", {
+            type: "text", class: "text-input", list: "dl-" + extraModelField,
+            value: draftSettings[extraModelField] || "",
+            oninput: function (e) { draftSettings[extraModelField] = e.target.value; }
+          }),
+          el("datalist", { id: "dl-" + extraModelField }, extraOpts.map(function (m) { return el("option", { value: m }); }))
+        ]));
+      }
+
+      if (discovered.length) {
+        nodes.push(el("div", { class: "tags", style: "margin-top:6px;" }, discovered.map(function (dm) {
+          return el("span", { class: "etag rev", text: "live: " + dm });
+        })));
+      }
+      return el("div", { class: "card" }, nodes);
+    }
+
+    var cloudTargetSel = el("select", {
+      class: "select-input",
+      onchange: function (e) { draftSettings.default_cloud_target = e.target.value; }
+    });
+    var cloudOpts = modelOptions(catalog.cloud_targets || ["claude-sonnet", "claude-opus", "gemini-neon", "frontier-airlock"], [], draftSettings.default_cloud_target);
+    cloudOpts.forEach(function (cm) {
+      cloudTargetSel.appendChild(el("option", { value: cm, text: cm }));
+    });
+    cloudTargetSel.value = draftSettings.default_cloud_target || cloudOpts[0];
+
+    var cloudCard = el("div", { class: "card" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "Airlock Cloud Frontier Target" }),
+        el("span", { class: "badge b-cloud", text: "MASKED ONLY" })
+      ]),
+      el("div", { class: "card-hint", style: "margin-bottom:10px;", text: "Only receives hard-redacted & Airlock-pseudonymized payloads (or 0-row table schemas)." }),
+      el("div", { class: "field-row" }, [
+        el("div", { class: "field-label" }, [el("span", { text: "Default Cloud Model" })]),
+        cloudTargetSel
+      ]),
+      el("div", { class: "field-help", text: "Local endpoints strictly allow loopback (127.0.0.1) or private Tailscale (100.64.0.0/10) only — public hosts are blocked fail-closed." })
+    ]);
+
+    root.appendChild(el("div", { class: "model-grid" }, [
+      serviceCard("Local Chat & Distiller Engine", "local_chat", "local_chat_url", "local_chat_model", catalog.local_chat_models || ["qwen4-q4", "glimmer-15-q4", "local-reader"], "local_digest_model", "Nightly Digest Model ID", catalog.local_chat_models || ["glimmer-15-q4", "qwen4-q4", "local-digest"]),
+      serviceCard("Local Embedding Server", "local_embed", "local_embed_url", "local_embed_model", catalog.local_embed_models || ["qwen3-embed-0.6b", "local-embedding"]),
+      serviceCard("Local Cross-Encoder Reranker", "local_rerank", "local_rerank_url", "local_rerank_model", catalog.local_rerank_models || ["bge-reranker-v2-m3", "local-reranker"]),
+      cloudCard
+    ]));
+
+    root.appendChild(el("div", { class: "card" }, [
+      el("div", { class: "action-bar", style: "margin-top:0;padding-top:0;border-top:none;" }, [
+        el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, [
+          el("button", {
+            type: "button", class: "btn", disabled: !controlApiBase, text: "Test Local Connections Now",
+            onclick: function () {
+              showToast("Probing local loopback/Tailscale model endpoints...", false);
+              apiGet(controlApiBase + "/models/probe").then(function (data) {
+                ctrl.model_health = data;
+                renderModelsTab();
+                showToast("Local engine probe finished.", false);
+              }).catch(function (err) { showToast(err.message, true); });
+            }
+          }),
+          el("button", {
+            type: "button", class: "btn-primary", disabled: !liveWritable, text: "Save Model Settings",
+            onclick: function () {
+              apiPost("/config", {
+                local_chat_url: draftSettings.local_chat_url,
+                local_chat_model: draftSettings.local_chat_model,
+                local_digest_model: draftSettings.local_digest_model,
+                local_embed_url: draftSettings.local_embed_url,
+                local_embed_model: draftSettings.local_embed_model,
+                local_rerank_url: draftSettings.local_rerank_url,
+                local_rerank_model: draftSettings.local_rerank_model,
+                default_cloud_target: draftSettings.default_cloud_target
+              }).then(function (data) {
+                applyServerControlState(data);
+                showToast("Model settings saved & validated (loopback/Tailscale only).", false);
+              }).catch(function (err) { showToast(err.message, true); });
+            }
+          })
+        ]),
+        el("span", { class: "card-hint", text: health.checked_at ? ("Last probe: " + fmtTime(health.checked_at)) : "Not probed yet" })
+      ])
+    ]));
+  }
+
+  // ---- TAB 4: A/B LAB & SANDBOX ----
+
+  function renderAbSvgChart(a, b) {
+    var W = 540, H = 165, padL = 136, padR = 46, rowH = 34;
+    var svgNS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("style", "width:100%;max-width:600px;height:auto;display:block;");
+    var plotW = W - padL - padR;
+
+    var metrics = [
+      { label: "Privacy (/10)", va: a.privacy_score, vb: b.privacy_score, max: 10, fmt: function (v) { return v.toFixed(2); } },
+      { label: "Utility (/10)", va: a.utility_score, vb: b.utility_score, max: 10, fmt: function (v) { return v.toFixed(2); } },
+      { label: "Secrets Blocked %", va: a.hard_secrets_blocked_pct, vb: b.hard_secrets_blocked_pct, max: 100, fmt: function (v) { return v + "%"; } },
+      { label: "Strict Kept Local %", va: a.strict_kept_local_pct, vb: b.strict_kept_local_pct, max: 100, fmt: function (v) { return v + "%"; } }
+    ];
+
+    metrics.forEach(function (m, i) {
+      var y0 = 14 + i * rowH;
+      var lbl = document.createElementNS(svgNS, "text");
+      lbl.setAttribute("x", padL - 10); lbl.setAttribute("y", y0 + 14);
+      lbl.setAttribute("text-anchor", "end"); lbl.setAttribute("fill", "#8fa3bd");
+      lbl.setAttribute("font-size", "11"); lbl.setAttribute("font-family", "sans-serif");
+      lbl.textContent = m.label;
+      svg.appendChild(lbl);
+
+      [{ val: m.va, y: y0, color: "#38bdf8" }, { val: m.vb, y: y0 + 12, color: "#22c55e" }].forEach(function (bar) {
+        var bw = Math.max(3, (Math.max(0, bar.val) / m.max) * plotW);
+        var bg = document.createElementNS(svgNS, "rect");
+        bg.setAttribute("x", padL); bg.setAttribute("y", bar.y);
+        bg.setAttribute("width", plotW); bg.setAttribute("height", 9);
+        bg.setAttribute("rx", "3"); bg.setAttribute("fill", "#182232");
+        svg.appendChild(bg);
+        var fg = document.createElementNS(svgNS, "rect");
+        fg.setAttribute("x", padL); fg.setAttribute("y", bar.y);
+        fg.setAttribute("width", bw); fg.setAttribute("height", 9);
+        fg.setAttribute("rx", "3"); fg.setAttribute("fill", bar.color);
+        svg.appendChild(fg);
+        var txt = document.createElementNS(svgNS, "text");
+        txt.setAttribute("x", padL + plotW + 6); txt.setAttribute("y", bar.y + 8);
+        txt.setAttribute("fill", bar.color); txt.setAttribute("font-size", "10");
+        txt.setAttribute("font-family", "ui-monospace, monospace");
+        txt.textContent = m.fmt(bar.val);
+        svg.appendChild(txt);
+      });
+    });
+    return svg;
+  }
+
+  function renderAbLabTab() {
+    var root = document.getElementById("ab-root");
+    if (!root) return;
+    root.textContent = "";
+
+    // Section 1: Safe Prompt Sandbox
+    var sbText = document.getElementById("sandbox-input-cache") ? document.getElementById("sandbox-input-cache").value : SANDBOX_SAMPLES.invoice;
+    var sbArea = el("textarea", {
+      id: "sandbox-input-cache", class: "textarea-input", value: sbText,
+      placeholder: "Paste any sample text or question to preview exact redaction & masking with 0 cloud bytes..."
+    });
+    var sbPreset = el("select", { class: "select-input", style: "width:auto;min-width:170px;" }, [
+      el("option", { value: "", text: "Preset: Use Draft (" + (draftSettings.default_preset || "safe-frontier") + ")" }),
+      el("option", { value: "local", text: "Preset: local (0 B)" }),
+      el("option", { value: "safe-frontier", text: "Preset: safe-frontier" }),
+      el("option", { value: "auto", text: "Preset: auto" })
+    ]);
+
+    var sbResultBox = el("div", { style: "margin-top:14px;" });
+    if (lastSandboxResult) {
+      var r = lastSandboxResult;
+      var tags = [];
+      Object.keys(r.permanently_removed_counts || {}).forEach(function (k) {
+        tags.push(el("span", { class: "etag perm", text: r.permanently_removed_counts[k] + "x " + k + " stripped" }));
+      });
+      Object.keys(r.reversibly_masked_counts || {}).forEach(function (k) {
+        tags.push(el("span", { class: "etag rev", text: r.reversibly_masked_counts[k] + "x " + k + " masked" }));
+      });
+      if (r.clinical_guard_triggered) {
+        tags.push(el("span", { class: "etag local-data", text: "Clinical Guard Active" }));
+      }
+      sbResultBox.appendChild(el("div", { class: "grid-3", style: "margin-bottom:0;" }, [
+        el("div", { class: "card", style: "background:var(--surface-2);" }, [
+          el("div", { class: "bar-group-title", text: "1. Routing & Shield Verdict" }),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Routed Tier" }), el("span", { class: "stat-v", text: r.routed_tier })]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Sensitivity" }), el("span", { class: "sens-" + r.detected_sensitivity, text: (r.detected_sensitivity || "").toUpperCase() })]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Outbound Bytes" }), el("span", { class: "stat-v", text: fmtBytes(r.outbound_bytes) })]),
+          el("div", { class: "tags", style: "margin-top:8px;" }, tags.length ? tags : [el("span", { class: "card-hint", text: "No entities matched." })])
+        ]),
+        el("div", { class: "card", style: "background:var(--surface-2);" }, [
+          el("div", { class: "bar-group-title", text: "2. Exact Text Leaving Machine" }),
+          el("div", { class: "pre-box", text: r.masked_outbound_preview || "" })
+        ]),
+        el("div", { class: "card", style: "background:var(--surface-2);" }, [
+          el("div", { class: "bar-group-title", text: "3. Locally Restored Preview" }),
+          el("div", { class: "pre-box", text: r.restored_preview || "(Blocked or empty)" })
+        ])
+      ]));
+    }
+
+    root.appendChild(el("div", { class: "card", style: "margin-bottom:16px;" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "Safe Privacy Sandbox (0 Cloud Bytes Sent)" }),
+        el("span", { class: "card-hint", text: "Tests your current unsaved draft rules locally" })
+      ]),
+      el("div", { class: "filters", style: "margin-bottom:8px;" }, [
+        el("button", { type: "button", class: "chip", text: "Sample: Clinical Lab + BSN", onclick: function () { sbArea.value = SANDBOX_SAMPLES.clinical; } }),
+        el("button", { type: "button", class: "chip", text: "Sample: Invoice + IBAN", onclick: function () { sbArea.value = SANDBOX_SAMPLES.invoice; } }),
+        el("button", { type: "button", class: "chip", text: "Sample: API Key + Local Path", onclick: function () { sbArea.value = SANDBOX_SAMPLES.incident; } })
+      ]),
+      sbArea,
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;" }, [
+        sbPreset,
+        el("button", {
+          type: "button", class: "btn-primary", disabled: !liveWritable, text: "Preview Privacy Effect (0 Bytes Sent)",
+          onclick: function () {
+            apiPost("/sandbox", {
+              text: sbArea.value,
+              preset: sbPreset.value || null,
+              draft_settings: draftSettings
+            }).then(function (data) {
+              lastSandboxResult = data;
+              renderAbLabTab();
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        })
+      ]),
+      sbResultBox
+    ]));
+
+    // Section 2: 12-Scenario Side-by-Side A/B Lab
+    var candSelect = el("select", { class: "select-input", style: "width:auto;min-width:230px;" }, [
+      el("option", { value: "strict", text: "Candidate B: Strict Posture" }),
+      el("option", { value: "lockdown", text: "Candidate B: Lockdown (Local Only)" }),
+      el("option", { value: "balanced", text: "Candidate B: Balanced Posture" }),
+      el("option", { value: "fast", text: "Candidate B: Fast Posture" }),
+      el("option", { value: "surrogate", text: "Candidate B: Plausible Surrogates" }),
+      el("option", { value: "draft", text: "Candidate B: My Unsaved Draft Rules" })
+    ]);
+
+    var abBox = el("div", { style: "margin-top:14px;" });
+    if (lastAbResult && lastAbResult.a && lastAbResult.b) {
+      var ab = lastAbResult;
+      var d = ab.delta || {};
+      function deltaSpan(val, suffix, invertGood) {
+        var num = Number(val || 0);
+        if (num === 0) return el("span", { class: "delta-flat", text: "0" + (suffix || "") });
+        var good = invertGood ? (num < 0) : (num > 0);
+        return el("span", { class: good ? "delta-pos" : "delta-neg", text: (num > 0 ? "+" : "") + num + (suffix || "") });
+      }
+      abBox.appendChild(el("div", { class: "banner-note" }, [
+        el("span", { text: ab.verdict || "Comparison complete." }),
+        el("span", { class: "mono", text: (d.changed_scenarios || 0) + " / " + (ab.a.scenarios_run || 12) + " scenarios changed" })
+      ]));
+      abBox.appendChild(el("div", { class: "grid-2" }, [
+        el("div", null, [
+          el("div", { class: "legend" }, [
+            el("span", null, [el("i", { class: "swatch", style: "background:#38bdf8" }), ab.label_a || "Current (A)"]),
+            el("span", null, [el("i", { class: "swatch", style: "background:#22c55e" }), ab.label_b || "Candidate (B)"])
+          ]),
+          renderAbSvgChart(ab.a, ab.b)
+        ]),
+        el("div", null, [
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Privacy Delta (B - A)" }), deltaSpan(d.privacy_score, " /10", false)]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Utility Delta (B - A)" }), deltaSpan(d.utility_score, " /10", false)]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Direct PII Leak Delta" }), deltaSpan(d.direct_pii_leak_pct, "%", true)]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Avg Outbound Bytes Delta" }), deltaSpan(d.avg_outbound_bytes, " B", true)]),
+          el("div", { class: "stat-pair" }, [el("span", { class: "stat-k", text: "Items Protected (A -> B)" }), el("span", { class: "stat-v", text: ab.a.items_protected + " -> " + ab.b.items_protected })])
+        ])
+      ]));
+
+      var diffTable = el("table", { class: "log", style: "margin-top:10px;" }, [
+        el("thead", null, el("tr", null, [
+          el("th", { text: "Scenario" }),
+          el("th", { text: "A: Tier / Outbound" }),
+          el("th", { text: "B: Tier / Outbound" }),
+          el("th", { text: "A: Priv / Util" }),
+          el("th", { text: "B: Priv / Util" })
+        ]))
+      ]);
+      var dtb = el("tbody");
+      (ab.diffs || []).forEach(function (row) {
+        dtb.appendChild(el("tr", { style: row.changed ? "background:rgba(56,189,248,0.06);" : "" }, [
+          el("td", null, [el("div", { text: row.title }), el("div", { class: "card-hint mono", text: row.domain })]),
+          el("td", { class: "mono", text: row.a.tier + " (" + fmtBytes(row.a.outbound_bytes) + ")" }),
+          el("td", { class: "mono", text: row.b.tier + " (" + fmtBytes(row.b.outbound_bytes) + ")" }),
+          el("td", { class: "mono", text: row.a.privacy_score + " / " + row.a.utility_score }),
+          el("td", { class: "mono", text: row.b.privacy_score + " / " + row.b.utility_score })
+        ]));
+      });
+      diffTable.appendChild(dtb);
+      abBox.appendChild(el("div", { class: "table-wrap" }, diffTable));
+    }
+
+    root.appendChild(el("div", { class: "card", style: "margin-bottom:16px;" }, [
+      el("div", { class: "card-head" }, [
+        el("h2", { class: "card-title", text: "12-Scenario Synthetic A/B Comparison Lab" }),
+        el("span", { class: "card-hint", text: "Runs 100% locally in milliseconds (0 cloud bytes)" })
+      ]),
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;align-items:center;" }, [
+        candSelect,
+        el("button", {
+          type: "button", class: "btn-primary", disabled: !liveWritable, text: "Run 12-Scenario A/B Test",
+          onclick: function () {
+            var choice = candSelect.value;
+            var body = { candidate_preset: choice };
+            if (choice === "draft") body = { candidate_settings: draftSettings, label_b: "Unsaved Draft (B)" };
+            else if (choice === "surrogate") body = { candidate_patch: { airlock_mode: "plausible_surrogate" }, label_b: "Plausible Surrogates (B)" };
+            else body = { candidate_posture: choice, label_b: choice.toUpperCase() + " Posture (B)" };
+            apiPost("/ab-test", body).then(function (data) {
+              lastAbResult = data;
+              renderAbLabTab();
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        })
+      ]),
+      abBox
+    ]));
+
+    // Section 3: Optional Live Host Shadow A/B Summary
+    var sh = ctrl.shadow_ab_summary;
+    if (sh && sh.total_runs > 0) {
+      root.appendChild(el("div", { class: "card" }, [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: "Live Host Shadow A/B Monitor (Real Background Runs)" }),
+          el("span", { class: "badge b-local", text: sh.total_runs + " RUNS LOGGED" })
+        ]),
+        el("div", { class: "kpi-grid", style: "margin-bottom:0;" }, [
+          el("div", { class: "kpi", style: "--accent:var(--emerald)" }, [
+            el("div", { class: "kpi-label", text: "Mean Vault Recall" }),
+            el("div", { class: "kpi-val", text: (sh.mean_vault_recall_pct != null ? sh.mean_vault_recall_pct + "%" : "-") }),
+            el("div", { class: "kpi-sub", text: "Recent judged shadow runs" })
+          ]),
+          el("div", { class: "kpi", style: "--accent:var(--sky)" }, [
+            el("div", { class: "kpi-label", text: "Completeness / Accuracy" }),
+            el("div", { class: "kpi-val", text: (sh.mean_completeness != null ? sh.mean_completeness : "-") + " / " + (sh.mean_accuracy != null ? sh.mean_accuracy : "-") }),
+            el("div", { class: "kpi-sub", text: "Out of 10 vs direct baseline" })
+          ]),
+          el("div", { class: "kpi", style: "--accent:var(--teal)" }, [
+            el("div", { class: "kpi-label", text: "Unrestored Placeholders" }),
+            el("div", { class: "kpi-val", text: String(sh.unrestored_placeholder_runs || 0) }),
+            el("div", { class: "kpi-sub", text: "Broken restore count across runs" })
+          ])
+        ])
+      ]));
+    }
+  }
+
+  // ---- TAB 5: SMART SETUP RECOMMENDATIONS ----
+
+  function renderRecommendationsTab() {
+    var root = document.getElementById("recs-root");
+    if (!root) return;
+    root.textContent = "";
+
+    var recs = ctrl.recommendations || [];
+    var badgeEl = document.getElementById("recs-badge");
+    if (badgeEl) {
+      var actionable = recs.filter(function (r) { return r.id !== "all_checks_healthy"; }).length;
+      badgeEl.textContent = String(actionable);
+    }
+
+    if (!recs.length) {
+      root.appendChild(el("div", { class: "card empty", text: "No recommendations right now." }));
+      return;
+    }
+
+    recs.forEach(function (rec) {
+      var sev = rec.severity || "info";
+      var sevCls = sev === "high" ? "b-blocked" : (sev === "medium" ? "b-error" : "b-cloud");
+      var actions = [];
+      if (rec.patch && rec.action_label) {
+        actions.push(el("button", {
+          type: "button", class: "btn-primary", disabled: !liveWritable, text: rec.action_label,
+          onclick: function () {
+            apiPost("/recommendations/apply", { recommendation_id: rec.id, patch: rec.patch }).then(function (data) {
+              applyServerControlState(data);
+              showToast("Applied recommendation: " + rec.title, false);
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        }));
+        actions.push(el("button", {
+          type: "button", class: "btn", disabled: !liveWritable, text: "Test First in A/B Lab",
+          onclick: function () {
+            apiPost("/ab-test", { candidate_patch: rec.patch, label_b: rec.action_label }).then(function (data) {
+              lastAbResult = data;
+              switchTab("ab_lab");
+              renderAbLabTab();
+            }).catch(function (err) { showToast(err.message, true); });
+          }
+        }));
+      }
+      root.appendChild(el("div", { class: "rec-card sev-" + sev }, [
+        el("div", { class: "rec-body" }, [
+          el("span", { class: "badge " + sevCls, text: sev.toUpperCase() + " · " + (rec.category || "setup").replace(/_/g, " ").toUpperCase() }),
+          el("div", { class: "rec-title", text: rec.title }),
+          el("div", { class: "rec-detail", text: rec.detail }),
+          el("div", { class: "rec-impact", text: "Expected impact: " + (rec.impact || "-") })
+        ]),
+        actions.length ? el("div", { style: "display:flex;flex-direction:column;gap:6px;" }, actions) : null
+      ]));
+    });
+  }
+
+  function applyServerControlState(data) {
+    if (!data) return;
+    if (data.settings) {
+      ctrl.settings = data.settings;
+      draftSettings = JSON.parse(JSON.stringify(data.settings));
+    }
+    if (data.recommendations) ctrl.recommendations = data.recommendations;
+    if (data.analytics) state.analytics = data.analytics;
+    if (data.history_count != null) ctrl.history_count = data.history_count;
+    if (data.model_health) ctrl.model_health = data.model_health;
+    if (data.shadow_ab_summary) ctrl.shadow_ab_summary = data.shadow_ab_summary;
+    renderAll();
+  }
+
   function renderAll() {
     var analytics = state.analytics || {};
     renderKpis(analytics.kpis || {});
@@ -1514,6 +2562,10 @@ _DASHBOARD_JS = r"""
     renderEntityBars(analytics.permanently_removed_by_type || {}, analytics.reversibly_masked_by_type || {});
     renderBlockReasonsAndBreakdowns(analytics);
     renderLog();
+    renderRulesTab();
+    renderModelsTab();
+    renderAbLabTab();
+    renderRecommendationsTab();
     var genEl = document.getElementById("generated-at");
     if (genEl && analytics.generated_at) genEl.textContent = "Updated " + fmtTime(analytics.generated_at);
   }
@@ -1522,13 +2574,12 @@ _DASHBOARD_JS = r"""
     if (!state.live_api_path) return;
     var btn = document.getElementById("refresh-btn");
     if (btn) btn.textContent = "Refreshing...";
-    fetch(state.live_api_path + "?limit=500", { credentials: "same-origin" })
-      .then(function (resp) {
-        if (!resp.ok) throw new Error("HTTP " + resp.status);
-        return resp.json();
-      })
+    var url = controlApiBase ? (controlApiBase + "/state") : (state.live_api_path + "?limit=500");
+    apiGet(url)
       .then(function (payload) {
-        if (payload && payload.dashboard) {
+        if (payload && payload.settings) {
+          applyServerControlState(payload);
+        } else if (payload && payload.dashboard) {
           state.analytics = payload.dashboard;
           renderAll();
         }
@@ -1538,6 +2589,12 @@ _DASHBOARD_JS = r"""
         if (btn) btn.textContent = "Refresh Failed";
       });
   }
+
+  document.querySelectorAll(".tab-btn[data-tab]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchTab(btn.getAttribute("data-tab"));
+    });
+  });
 
   document.querySelectorAll(".chip[data-filter]").forEach(function (chip) {
     chip.addEventListener("click", function () {
@@ -1590,9 +2647,95 @@ _DASHBOARD_JS = r"""
   }
 
   syncFilterChips();
+  switchTab(activeTab);
   renderAll();
 })();
 """
+
+
+def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, Any]:
+    """Static read-only Control Center preview metadata used when rendering offline exports."""
+    kpis = analytics.get("kpis") if isinstance(analytics.get("kpis"), Mapping) else {}
+    recs: list[dict[str, Any]] = []
+    if int(kpis.get("hard_blocked_requests") or 0) > 0:
+        recs.append(
+            {
+                "id": "review_leak_blocks",
+                "severity": "medium",
+                "category": "audit",
+                "title": f"Safety floor stopped {int(kpis.get('hard_blocked_requests') or 0)} outbound request(s)",
+                "detail": "Inspect the blocked entries in Shield & Log and add recurring project or client terms to your Never-Send Word List.",
+                "impact": "Fewer interrupted turns while keeping 0% leak rate.",
+                "action_label": None,
+                "patch": None,
+            }
+        )
+    recs.append(
+        {
+            "id": "open_live_control_center",
+            "severity": "info",
+            "category": "setup",
+            "title": "Run the local proxy to edit rules, probe local models, and run A/B tests live",
+            "detail": "Start the local proxy and open /dashboard to adjust entity policies, Never-Send words, thresholds, and run live 0-byte sandbox previews.",
+            "impact": "Full interactive Control Center on localhost.",
+            "action_label": None,
+            "patch": None,
+        }
+    )
+    return {
+        "settings": {
+            "posture": "balanced",
+            "default_preset": "safe-frontier",
+            "airlock_mode": "typed_token",
+            "entity_policies": {
+                "SECRET": "strip",
+                "IBAN": "strip",
+                "NATIONAL_ID": "strip",
+                "CARD": "strip",
+                "LOCAL_PATH": "strip",
+                "PERSON": "mask",
+                "EMAIL": "mask",
+                "PHONE": "mask",
+                "ORG": "mask",
+                "LOC": "mask",
+                "DATE": "mask",
+                "AMOUNT": "mask",
+            },
+            "custom_strip_terms": [],
+            "extra_system_prompt": "",
+            "strict_chunk_prune_threshold": 0.08,
+            "reranker_noise_floor": 0.005,
+            "qi_warning_threshold": 3,
+            "qi_block_threshold": 5,
+            "enable_date_perturbation": True,
+            "enable_numeric_perturbation": True,
+            "require_confirmation_gate": True,
+            "local_chat_url": "http://127.0.0.1:8080",
+            "local_chat_model": "local-reader",
+            "local_digest_model": "local-digest",
+            "local_embed_url": "http://127.0.0.1:8081",
+            "local_embed_model": "local-embedding",
+            "local_rerank_url": "http://127.0.0.1:8082",
+            "local_rerank_model": "local-reranker",
+            "default_cloud_target": "frontier-airlock",
+        },
+        "posture_presets": {
+            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
+            "strict": {"title": "Strict (Review Before Send)", "tagline": "Confirm every cloud payload, strip contact details, mask names/dates/amounts.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.10, "reranker_noise_floor": 0.008, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended Airlock)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "require_confirmation_gate": False, "strict_chunk_prune_threshold": 0.05, "reranker_noise_floor": 0.005, "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
+        },
+        "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
+        "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],
+        "locked_invariants": [
+            {"id": "hard_secret_redaction", "label": "Secrets, IBANs, National IDs, Cards & Local Paths", "status": "LOCKED · Always Strip", "detail": "Permanently removed before any cloud handoff."},
+            {"id": "outbound_leak_guard", "label": "Fail-Closed Outbound Leak Guard", "status": "LOCKED · Always On", "detail": "Independent scanner blocks outbound requests if any raw secret survives."},
+            {"id": "local_only_no_fallback", "label": "Zero Cloud Fallback on Local-Only Calls", "status": "LOCKED · fallback=none", "detail": "Local-only tiers never silently escalate to cloud."},
+            {"id": "metadata_only_audit", "label": "Zero-PII Metadata Audit Ledger (0600)", "status": "LOCKED · Metadata Only", "detail": "Audit receipts never persist raw prompts, replies, or PII."},
+        ],
+        "recommendations": recs,
+        "history_count": 0,
+    }
 
 
 def dashboard_csp_header() -> str:
@@ -1614,22 +2757,44 @@ def dashboard_csp_header() -> str:
 def render_dashboard_html(
     entries: Sequence[Mapping[str, Any]],
     *,
-    title: str = "Privacy Shield — Blocked & Prevented Egress Dashboard",
-    subtitle: str = "Metadata-only audit analytics (gateway_audit.v2) · Zero raw prompts, secrets, or PII stored",
+    title: str = "Privacy Shield — Control Center & Blocked-Egress Dashboard",
+    subtitle: str = "Local privacy controls, A/B lab & metadata-only audit (gateway_audit.v2) · Zero raw prompts or PII stored",
     live_api_path: str | None = None,
+    control_api_base: str | None = None,
+    control_token: str | None = None,
+    control_state: Mapping[str, Any] | None = None,
     is_demo: bool = False,
     max_events: int = MAX_DASHBOARD_EVENTS,
 ) -> str:
-    """Render a self-contained, zero-CDN, CSP-hardened Privacy Shield HTML dashboard."""
+    """Render a self-contained, zero-CDN, CSP-hardened 5-tab Privacy Control Center HTML."""
     analytics = compute_dashboard_analytics(entries, max_events=max_events)
     safe_live_path = (
         live_api_path.strip()
         if isinstance(live_api_path, str) and live_api_path.strip().startswith("/")
         else None
     )
+    safe_ctrl_base = (
+        control_api_base.strip().rstrip("/")
+        if isinstance(control_api_base, str) and control_api_base.strip().startswith("/")
+        else None
+    )
+    safe_ctrl_token = (
+        control_token.strip()
+        if isinstance(control_token, str) and control_token.strip() and safe_ctrl_base
+        else None
+    )
+    eff_control_state = (
+        dict(control_state)
+        if isinstance(control_state, Mapping)
+        else _default_preview_control_state(analytics)
+    )
+
     payload = {
         "analytics": analytics,
         "live_api_path": safe_live_path,
+        "control_api_base": safe_ctrl_base,
+        "control_token": safe_ctrl_token,
+        "control_state": eff_control_state,
         "is_demo": bool(is_demo),
     }
     csp = dashboard_csp_header()
@@ -1682,100 +2847,128 @@ def render_dashboard_html(
     </div>
   </header>
 
-  <section id="kpi-grid" class="kpi-grid" aria-label="Key privacy metrics"></section>
+  <nav class="tab-nav" aria-label="Control Center sections">
+    <button class="tab-btn active" data-tab="shield" type="button">1 · Shield &amp; Log</button>
+    <button class="tab-btn" data-tab="rules" type="button">2 · Privacy Rules</button>
+    <button class="tab-btn" data-tab="models" type="button">3 · Local Engine &amp; Models</button>
+    <button class="tab-btn" data-tab="ab_lab" type="button">4 · A/B Lab &amp; Sandbox</button>
+    <button class="tab-btn" data-tab="recs" type="button">5 · Recommendations <span id="recs-badge" class="tab-count">0</span></button>
+  </nav>
 
-  <section class="grid-2">
-    <div class="card">
+  <div id="control-toast" class="banner-toast" role="status" aria-live="polite"></div>
+
+  <div class="tab-panel active" data-panel="shield">
+    <section id="kpi-grid" class="kpi-grid" aria-label="Key privacy metrics"></section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Daily Protection &amp; Egress Timeline</h2>
+          <span class="card-hint">Hover bars for exact counts</span>
+        </div>
+        <div class="legend">
+          <span><i class="swatch" style="background:#22c55e"></i>Kept Local (0 B)</span>
+          <span><i class="swatch" style="background:#a78bfa"></i>Schema-Only SQL (0 Rows)</span>
+          <span><i class="swatch" style="background:#38bdf8"></i>Airlock Cloud</span>
+          <span><i class="swatch" style="background:#f43f5e"></i>Hard Blocked</span>
+          <span><i class="swatch" style="background:#f59e0b"></i>Error</span>
+        </div>
+        <div id="timeline-box"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">What Was Prevented From Reaching Frontier Models</h2>
+          <span class="card-hint">Click any category to filter log</span>
+        </div>
+        <div id="entity-bars"></div>
+      </div>
+    </section>
+
+    <section class="grid-3">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Hard-Block &amp; Refusal Reasons</h2>
+          <span class="card-hint">Click to inspect</span>
+        </div>
+        <div id="block-reasons"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Protection by Tier &amp; Product</h2>
+          <span class="card-hint">Routing enforcement</span>
+        </div>
+        <div id="tier-breakdown"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Sensitivity &amp; Providers</h2>
+          <span class="card-hint">Classification split</span>
+        </div>
+        <div id="sens-breakdown"></div>
+      </div>
+    </section>
+
+    <section class="card">
       <div class="card-head">
-        <h2 class="card-title">Daily Protection &amp; Egress Timeline</h2>
-        <span class="card-hint">Hover bars for exact counts</span>
+        <h2 class="card-title">Audit &amp; Prevention Log (&ldquo;What Left This Machine&rdquo;)</h2>
+        <span id="log-count" class="card-hint"></span>
       </div>
-      <div class="legend">
-        <span><i class="swatch" style="background:#22c55e"></i>Kept Local (0 B)</span>
-        <span><i class="swatch" style="background:#a78bfa"></i>Schema-Only SQL (0 Rows)</span>
-        <span><i class="swatch" style="background:#38bdf8"></i>Airlock Cloud</span>
-        <span><i class="swatch" style="background:#f43f5e"></i>Hard Blocked</span>
-        <span><i class="swatch" style="background:#f59e0b"></i>Error</span>
+      <div class="toolbar">
+        <div class="filters">
+          <button class="chip" data-filter="all" type="button">All</button>
+          <button class="chip" data-filter="blocked" type="button">Blocked Only</button>
+          <button class="chip" data-filter="kept_local" type="button">Kept Local (0 B)</button>
+          <button class="chip" data-filter="perm_stripped" type="button">Permanently Stripped</button>
+          <button class="chip" data-filter="airlock_cloud" type="button">Airlock Cloud</button>
+          <button class="chip" data-filter="schema_sql" type="button">Schema SQL</button>
+          <button class="chip" data-filter="strict" type="button">Strict Only</button>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input id="search-input" class="search-box" type="search" placeholder="Search trace, code, entity, summary...">
+          <button id="clear-filters" class="btn" type="button">Reset</button>
+        </div>
       </div>
-      <div id="timeline-box"></div>
-    </div>
+      <div class="table-wrap">
+        <table class="log">
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Verdict</th>
+              <th>Sensitivity</th>
+              <th>Prevented / Masked</th>
+              <th>Outbound</th>
+              <th>Latency</th>
+              <th>What Left This Machine</th>
+            </tr>
+          </thead>
+          <tbody id="log-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title">What Was Prevented From Reaching Frontier Models</h2>
-        <span class="card-hint">Click any category to filter log</span>
-      </div>
-      <div id="entity-bars"></div>
-    </div>
-  </section>
+  <div class="tab-panel" data-panel="rules">
+    <div id="rules-root"></div>
+  </div>
 
-  <section class="grid-3">
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title">Hard-Block &amp; Refusal Reasons</h2>
-        <span class="card-hint">Click to inspect</span>
-      </div>
-      <div id="block-reasons"></div>
-    </div>
+  <div class="tab-panel" data-panel="models">
+    <div id="models-root"></div>
+  </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title">Protection by Tier &amp; Product</h2>
-        <span class="card-hint">Routing enforcement</span>
-      </div>
-      <div id="tier-breakdown"></div>
-    </div>
+  <div class="tab-panel" data-panel="ab_lab">
+    <div id="ab-root"></div>
+  </div>
 
-    <div class="card">
-      <div class="card-head">
-        <h2 class="card-title">Sensitivity &amp; Providers</h2>
-        <span class="card-hint">Classification split</span>
-      </div>
-      <div id="sens-breakdown"></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-head">
-      <h2 class="card-title">Audit &amp; Prevention Log (&ldquo;What Left This Machine&rdquo;)</h2>
-      <span id="log-count" class="card-hint"></span>
-    </div>
-    <div class="toolbar">
-      <div class="filters">
-        <button class="chip" data-filter="all" type="button">All</button>
-        <button class="chip" data-filter="blocked" type="button">Blocked Only</button>
-        <button class="chip" data-filter="kept_local" type="button">Kept Local (0 B)</button>
-        <button class="chip" data-filter="perm_stripped" type="button">Permanently Stripped</button>
-        <button class="chip" data-filter="airlock_cloud" type="button">Airlock Cloud</button>
-        <button class="chip" data-filter="schema_sql" type="button">Schema SQL</button>
-        <button class="chip" data-filter="strict" type="button">Strict Only</button>
-      </div>
-      <div style="display:flex;gap:6px;align-items:center;">
-        <input id="search-input" class="search-box" type="search" placeholder="Search trace, code, entity, summary...">
-        <button id="clear-filters" class="btn" type="button">Reset</button>
-      </div>
-    </div>
-    <div class="table-wrap">
-      <table class="log">
-        <thead>
-          <tr>
-            <th>Time (UTC)</th>
-            <th>Verdict</th>
-            <th>Sensitivity</th>
-            <th>Prevented / Masked</th>
-            <th>Outbound</th>
-            <th>Latency</th>
-            <th>What Left This Machine</th>
-          </tr>
-        </thead>
-        <tbody id="log-body"></tbody>
-      </table>
-    </div>
-  </section>
+  <div class="tab-panel" data-panel="recs">
+    <div id="recs-root"></div>
+  </div>
 
   <footer class="foot">
-    <span>AI Privacy Kit · Local Privacy Shield Dashboard ({DASHBOARD_SCHEMA_VERSION})</span>
-    <span>100% offline · zero external assets · strict CSP · click any row to inspect its sanitized receipt</span>
+    <span>AI Privacy Kit · Local Privacy Control Center ({DASHBOARD_SCHEMA_VERSION})</span>
+    <span>100% offline · zero external assets · strict CSP · locked safety floor</span>
   </footer>
 </div>
 
@@ -1790,9 +2983,12 @@ def export_dashboard_html(
     entries: Sequence[Mapping[str, Any]],
     out_path: Path | str,
     *,
-    title: str = "Privacy Shield — Blocked & Prevented Egress Dashboard",
-    subtitle: str = "Metadata-only audit analytics (gateway_audit.v2) · Zero raw prompts, secrets, or PII stored",
+    title: str = "Privacy Shield — Control Center & Blocked-Egress Dashboard",
+    subtitle: str = "Local privacy controls, A/B lab & metadata-only audit (gateway_audit.v2) · Zero raw prompts or PII stored",
     live_api_path: str | None = None,
+    control_api_base: str | None = None,
+    control_token: str | None = None,
+    control_state: Mapping[str, Any] | None = None,
     is_demo: bool = False,
     max_events: int = MAX_DASHBOARD_EVENTS,
     file_mode: int = 0o600,
@@ -1806,6 +3002,9 @@ def export_dashboard_html(
         title=title,
         subtitle=subtitle,
         live_api_path=live_api_path,
+        control_api_base=control_api_base,
+        control_token=control_token,
+        control_state=control_state,
         is_demo=is_demo,
         max_events=max_events,
     )

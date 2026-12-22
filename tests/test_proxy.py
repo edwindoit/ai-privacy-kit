@@ -240,7 +240,8 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts"},
             "dashboard": {"contracts", "telemetry"},
-            "proxy": {"contracts", "dashboard", "egress", "router", "airlock", "telemetry"},
+            "control_center": {"airlock", "contracts", "egress", "router", "telemetry", "vault_gate"},
+            "proxy": {"contracts", "control_center", "dashboard", "egress", "router", "airlock", "telemetry"},
         }
         for mod_name, allowed_deps in allowed_internal.items():
             path = CORE_DIR / f"{mod_name}.py"

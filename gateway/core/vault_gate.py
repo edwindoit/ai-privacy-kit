@@ -1563,6 +1563,7 @@ def build_staged_package(
     custom_strip_terms: Sequence[str] = (),
     known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
     airlock_mode: AirlockMode = "typed_token",
+    airlock_config: AirlockConfig | None = None,
     prior_turns: Sequence[tuple[str, str]] = (),
     attachments: Sequence[AttachmentExcerpt] = (),
 ) -> StagedAirlockPackage:
@@ -1592,19 +1593,48 @@ def build_staged_package(
     # Run initial `session.mask()` with deferred leak verification so 2-pass convergence
     # runs before the mandatory fail-closed `verify_no_outbound_leaks()` gate below.
     session_nonce = secrets.token_hex(4)
+    eff_mode: AirlockMode = airlock_config.mode if airlock_config is not None else airlock_mode
     strict_airlock_cfg = AirlockConfig(
-        mode=airlock_mode,
+        mode=eff_mode,
+        enable_numeric_perturbation=(
+            airlock_config.enable_numeric_perturbation if airlock_config is not None else True
+        ),
+        enable_date_perturbation=(
+            airlock_config.enable_date_perturbation if airlock_config is not None else True
+        ),
+        preserve_weekday=(
+            airlock_config.preserve_weekday if airlock_config is not None else True
+        ),
+        qi_warning_threshold=(
+            airlock_config.qi_warning_threshold if airlock_config is not None else 3
+        ),
+        qi_block_threshold=(
+            airlock_config.qi_block_threshold if airlock_config is not None else 5
+        ),
         hard_redact_secrets=True,
         strict_outbound_leak_check=True,
+        disabled_mask_labels=(
+            airlock_config.disabled_mask_labels if airlock_config is not None else ()
+        ),
+        permanent_strip_labels=(
+            airlock_config.permanent_strip_labels if airlock_config is not None else ()
+        ),
     )
     pass1_airlock_cfg = AirlockConfig(
-        mode=airlock_mode,
+        mode=strict_airlock_cfg.mode,
+        enable_numeric_perturbation=strict_airlock_cfg.enable_numeric_perturbation,
+        enable_date_perturbation=strict_airlock_cfg.enable_date_perturbation,
+        preserve_weekday=strict_airlock_cfg.preserve_weekday,
+        qi_warning_threshold=strict_airlock_cfg.qi_warning_threshold,
+        qi_block_threshold=strict_airlock_cfg.qi_block_threshold,
         hard_redact_secrets=True,
         strict_outbound_leak_check=False,
+        disabled_mask_labels=strict_airlock_cfg.disabled_mask_labels,
+        permanent_strip_labels=strict_airlock_cfg.permanent_strip_labels,
     )
     session = AirlockSession(
         session_id=f"vault_gate_{approval_id}_{session_nonce}",
-        mode=airlock_mode,
+        mode=eff_mode,
         config=pass1_airlock_cfg,
     )
 
@@ -1625,6 +1655,10 @@ def build_staged_package(
             ) from exc
     finally:
         session.config = strict_airlock_cfg
+
+    for pk, pv in mask_res.permanent_counts.items():
+        if pv > 0:
+            removed_counts[pk] = removed_counts.get(pk, 0) + pv
 
     # Apply user custom strip terms ONLY to text segments outside Airlock placeholders & redaction markers.
     protected_masks = tuple(session.vault.mask_to_real.keys())
@@ -2966,6 +3000,8 @@ class VaultAirlockGate:
         store: ApprovalGateStore | None = None,
         default_target_model: str = "frontier-default",
         airlock_mode: AirlockMode = "typed_token",
+        airlock_config: AirlockConfig | None = None,
+        default_custom_strip_terms: Sequence[str] = (),
         schema_title_prefix: str = "Airlock",
     ) -> None:
         if not isinstance(default_target_model, str) or not default_target_model.strip():
@@ -2976,6 +3012,10 @@ class VaultAirlockGate:
         self.store = store if store is not None else ApprovalGateStore()
         self.default_target_model = default_target_model.strip()
         self.airlock_mode: AirlockMode = airlock_mode
+        self.airlock_config: AirlockConfig | None = airlock_config
+        self.default_custom_strip_terms: tuple[str, ...] = normalize_custom_strip_terms(
+            default_custom_strip_terms
+        )
         self.schema_title_prefix = (
             schema_title_prefix.strip()
             if isinstance(schema_title_prefix, str) and schema_title_prefix.strip()
@@ -3070,6 +3110,7 @@ class VaultAirlockGate:
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         max_brief_chars: int = DEFAULT_DISTILL_MAX_BRIEF_CHARS,
         prior_turns: Sequence[tuple[str, str]] = (),
+        airlock_config: AirlockConfig | None = None,
     ) -> tuple[StagedAirlockPackage, str]:
         """Distill, mask, stage in RAM, and render Departure Manifest (0 cloud bytes)."""
         if not isinstance(user_request, str) or not user_request.strip():
@@ -3089,6 +3130,10 @@ class VaultAirlockGate:
             if isinstance(target_model, str) and target_model.strip()
             else self.default_target_model
         )
+        eff_terms = normalize_custom_strip_terms(
+            (*self.default_custom_strip_terms, *custom_strip_terms)
+        )
+        eff_airlock_cfg = airlock_config if airlock_config is not None else self.airlock_config
         package = build_staged_package(
             approval_id=approval_id,
             created_monotonic=now,
@@ -3098,9 +3143,10 @@ class VaultAirlockGate:
             distill_result=distill_res,
             retrieval=retrieval,
             target_model=eff_target,
-            custom_strip_terms=custom_strip_terms,
+            custom_strip_terms=eff_terms,
             known_entities=known_entities,
-            airlock_mode=self.airlock_mode,
+            airlock_mode=eff_airlock_cfg.mode if eff_airlock_cfg is not None else self.airlock_mode,
+            airlock_config=eff_airlock_cfg,
             prior_turns=prior_turns,
             attachments=attachments,
         )
@@ -3122,6 +3168,7 @@ class VaultAirlockGate:
         retrieval_kwargs: Mapping[str, Any] | None = None,
         max_brief_chars: int = DEFAULT_DISTILL_MAX_BRIEF_CHARS,
         prior_turns: Sequence[tuple[str, str]] = (),
+        airlock_config: AirlockConfig | None = None,
     ) -> tuple[StagedAirlockPackage, str]:
         """Run Tiers 0..4 locally, stage in RAM, and return `(package, manifest)`."""
         cleaned_request = strip_harness_wrappers(user_request) if isinstance(user_request, str) else ""
@@ -3145,6 +3192,7 @@ class VaultAirlockGate:
             known_entities=known_entities,
             max_brief_chars=max_brief_chars,
             prior_turns=prior_turns,
+            airlock_config=airlock_config,
         )
 
     def stage_schema_tables(
@@ -3168,6 +3216,9 @@ class VaultAirlockGate:
             if isinstance(target_model, str) and target_model.strip()
             else self.default_target_model
         )
+        eff_terms = normalize_custom_strip_terms(
+            (*self.default_custom_strip_terms, *custom_strip_terms)
+        )
         package = build_staged_schema_package(
             approval_id=approval_id,
             created_monotonic=now,
@@ -3176,7 +3227,7 @@ class VaultAirlockGate:
             real_tables=real_tables,
             sources=sources,
             target_model=eff_target,
-            custom_strip_terms=custom_strip_terms,
+            custom_strip_terms=eff_terms,
             known_entities=known_entities,
             airlock_mode=self.airlock_mode,
         )
@@ -3197,6 +3248,8 @@ class VaultAirlockGate:
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         retrieval_kwargs: Mapping[str, Any] | None = None,
         max_brief_chars: int = DEFAULT_DISTILL_MAX_BRIEF_CHARS,
+        custom_strip_terms: Sequence[str] = (),
+        airlock_config: AirlockConfig | None = None,
     ) -> GateTurnOutcome:
         """Process one interactive user turn in the two-phase confirmation protocol."""
         if not messages:
@@ -3255,6 +3308,7 @@ class VaultAirlockGate:
                 user_text,
                 tabular_attachments,
                 target_model=target_model,
+                custom_strip_terms=custom_strip_terms,
                 known_entities=known_entities,
             )
             return GateTurnOutcome(
@@ -3269,10 +3323,12 @@ class VaultAirlockGate:
             user_text,
             target_model=target_model,
             attachments=attachments,
+            custom_strip_terms=custom_strip_terms,
             known_entities=known_entities,
             retrieval_kwargs=retrieval_kwargs,
             max_brief_chars=max_brief_chars,
             prior_turns=prior_turns,
+            airlock_config=airlock_config,
         )
         return GateTurnOutcome(
             action="staged",
