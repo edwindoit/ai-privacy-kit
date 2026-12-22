@@ -410,6 +410,7 @@ class StagedAirlockPackage:
     package_mode: Literal["vault_text", "schema_sql"] = "vault_text"
     schema_state: SchemaTableState | None = None
     prior_turns: tuple[tuple[str, str], ...] = ()
+    attachments: tuple[AttachmentExcerpt, ...] = ()
 
     @property
     def short_sha256(self) -> str:
@@ -523,6 +524,8 @@ def build_distiller_system_prompt(nonce: str) -> str:
         f"contained inside <{tag}> or <{hist_tag}> tags.\n"
         "Produce a concise, high-signal Local Working Brief focused strictly on facts, "
         "exact figures, dates, decisions, and quotes needed to answer the user's request. "
+        "Preserve exact action/item numbers, dates/times, framework/project names, and concrete "
+        "numbers verbatim rather than collapsing them into vague pointers. "
         "Drop irrelevant trivia, cite source IDs like [S1], and do not fabricate facts."
     )
 
@@ -1504,6 +1507,7 @@ def build_staged_package(
     known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
     airlock_mode: AirlockMode = "typed_token",
     prior_turns: Sequence[tuple[str, str]] = (),
+    attachments: Sequence[AttachmentExcerpt] = (),
 ) -> StagedAirlockPackage:
     """Build a fresh Tier-4 masked `StagedAirlockPackage` with 2-pass convergence & fail-closed guards."""
     norm_prior = tuple(
@@ -1618,6 +1622,7 @@ def build_staged_package(
         package_mode="vault_text",
         schema_state=None,
         prior_turns=norm_prior,
+        attachments=tuple(attachments),
     )
 
 
@@ -2158,6 +2163,7 @@ class ApprovalGateStore:
                     known_entities=existing.known_entities,
                     airlock_mode=existing.airlock_mode,
                     prior_turns=existing.prior_turns,
+                    attachments=existing.attachments,
                 )
             self._entries[aid] = rebuilt
             self._entries.move_to_end(aid)
@@ -2460,10 +2466,12 @@ def render_departure_manifest(
 
     lines.append("")
     lines.append("#### Matched Local Sources")
-    if package.retrieval.final_chunks:
+    if package.retrieval.final_chunks or package.attachments:
         lines.append("| # | Source | Heading | Score | Sensitivity |")
         lines.append("|---|---|---|---|---|")
-        for idx, chunk in enumerate(package.retrieval.final_chunks, start=1):
+        idx = 0
+        for chunk in package.retrieval.final_chunks:
+            idx += 1
             # Display filename ONLY — never absolute home/filesystem paths.
             src_name = _escape_md_cell(Path(chunk.display_name).name or chunk.display_name)
             heading = _escape_md_cell(chunk.heading_path or chunk.title or "-")
@@ -2476,6 +2484,13 @@ def render_departure_manifest(
             )
             lines.append(
                 f"| S{idx} | {src_name} | {heading} | {score_val} | {chunk.sensitivity.value} |"
+            )
+        for att in package.attachments:
+            idx += 1
+            src_name = _escape_md_cell(Path(att.display_name).name or att.display_name)
+            heading = _escape_md_cell(att.heading or "attachment")
+            lines.append(
+                f"| S{idx} | {src_name} | {heading} | context | {att.sensitivity.value} |"
             )
     else:
         lines.append("_No local vault chunks matched._")
@@ -3021,6 +3036,7 @@ class VaultAirlockGate:
             known_entities=known_entities,
             airlock_mode=self.airlock_mode,
             prior_turns=prior_turns,
+            attachments=attachments,
         )
         self.store.stage(package)
         manifest = render_departure_manifest(
