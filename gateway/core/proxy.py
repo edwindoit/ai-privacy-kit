@@ -74,6 +74,11 @@ from .contracts import (
     normalize_preset,
     normalize_sensitivity,
 )
+from .dashboard import (
+    compute_dashboard_analytics,
+    dashboard_csp_header,
+    render_dashboard_html,
+)
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
@@ -1360,6 +1365,38 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    def _send_html(
+        self,
+        status: int,
+        html_text: str,
+        *,
+        csp: str,
+        extra_headers: Mapping[str, str] | None = None,
+        close_connection: bool = False,
+    ) -> None:
+        body = html_text.encode("utf-8")
+        if close_connection:
+            self.close_connection = True
+        self.send_response(status)
+        self._write_security_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", csp)
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Length", str(len(body)))
+        if close_connection:
+            self.send_header("Connection", "close")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        method = (getattr(self, "command", None) or "").upper()
+        if method == "HEAD" or status in (204, 304) or (100 <= status < 200):
+            return
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
     def _send_error_json(
         self,
         status: int,
@@ -1600,7 +1637,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _allowed_methods_for_path(route_path: str) -> str:
-        if route_path in ("/health", "/v1/audit/recent"):
+        if route_path in ("/health", "/v1/audit/recent", "/dashboard", "/v1/audit/dashboard"):
             return "GET"
         if route_path in ("/v1/chat/completions", "/v1/messages"):
             return "POST"
@@ -1658,8 +1695,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             "schema_version": AUDIT_SCHEMA_VERSION,
                             "entries": entries,
                             "stats": stats,
+                            "dashboard": compute_dashboard_analytics(entries),
                         },
                     )
+                    return
+
+                if route_path in ("/dashboard", "/v1/audit/dashboard"):
+                    entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+                    html_doc = render_dashboard_html(
+                        entries,
+                        live_api_path="/v1/audit/recent",
+                    )
+                    self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
 
                 if route_path in ("/v1/chat/completions", "/v1/messages"):
@@ -1686,7 +1733,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_inference_request("anthropic", payload)
                     return
 
-                if route_path in ("/health", "/v1/audit/recent"):
+                if route_path in ("/health", "/v1/audit/recent", "/dashboard", "/v1/audit/dashboard"):
                     raise _HttpRequestError(
                         405,
                         "method_not_allowed",
@@ -1763,6 +1810,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         warnings: Sequence[str],
         leak_guard_passed: bool,
         error_code: str | None = None,
+        extra_call_meta: Mapping[str, Any] | None = None,
     ) -> None:
         summary = format_leaves_machine_summary(
             decision,
@@ -1771,7 +1819,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             entities_masked_counts=entities_masked_counts,
             status=outcome,
         )
-        call_meta = [
+        call_meta: list[dict[str, Any]] = [
             {
                 "provider_id": pid,
                 "model": decision.selected_model or "",
@@ -1780,6 +1828,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             for pid in provider_ids
         ]
+        if extra_call_meta:
+            extra_dict = dict(extra_call_meta)
+            if call_meta:
+                call_meta[0].update(extra_dict)
+            else:
+                call_meta.append(extra_dict)
         audit_rec = build_audit_record(
             request_id=request_id,
             trace_id=trace_id,

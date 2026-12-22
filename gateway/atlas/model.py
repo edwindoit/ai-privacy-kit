@@ -414,7 +414,7 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "sanitized/pseudonymized only",
         "summary": (
             "Drop-in stdlib HTTP/SSE privacy proxy exposing `/v1/chat/completions`, `/v1/messages`, "
-            "`/health`, and `/v1/audit/recent` with `MultiTierDispatcher` (Tier 1 Local Engine and "
+            "`/health`, `/dashboard`, and `/v1/audit/recent` with `MultiTierDispatcher` (Tier 1 Local Engine and "
             "Tier 3A Airlock streaming), 0600 bearer auth, DNS-rebinding guard, and privacy headers."
         ),
         "inputs": ["Standard OpenAI/Anthropic client requests", "Virtual model (`privacy:<preset>/...`) or `X-Privacy-*` headers"],
@@ -575,6 +575,28 @@ COMPONENTS: list[dict[str, Any]] = [
         ],
         "caveats": ["Local audit files still rely on OS user isolation and full-disk encryption"],
     },
+    {
+        "id": "core/dashboard.py",
+        "rel_path": "core/dashboard.py",
+        "name": "Privacy Shield Analytics & Blocked-Egress Dashboard",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Aggregates metadata-only `gateway_audit.v2` records into blocked/stripped/masked/local-only "
+            "analytics and renders a self-contained, strict-CSP interactive HTML dashboard served live "
+            "on `GET /dashboard` or exported via `python3 -m gateway.v2_cli dashboard`."
+        ),
+        "inputs": ["Sanitized `gateway_audit.v2` entries from `AuditLedger` or synthetic demo data"],
+        "outputs": ["Structured `privacy_dashboard.v1` analytics", "CSP-hashed single-file HTML dashboard"],
+        "guarantees": [
+            "Zero external CDNs or network requests; strict SHA-256 CSP script hash",
+            "Shows everything blocked, permanently stripped, Airlock-masked, or kept 100% local without storing raw prompts or PII",
+            "Safe `O_NOFOLLOW` + `fchmod(0600)` atomic HTML export",
+        ],
+        "caveats": ["Displays metadata-only receipts by design; never shows raw blocked secrets or prompts"],
+    },
 
     # ── 5 · Benchmark & CLI ──────────────────────────────────────────────────
     {
@@ -602,7 +624,7 @@ COMPONENTS: list[dict[str, Any]] = [
         "summary": (
             "Unified CLI entrypoint preserving v1 connector/ops commands (`health`, `policy-check`, "
             "`redact`, `daily`, `query`) and delegating v2 commands (`route`, `airlock`, `restore`, "
-            "`schema-exec`, `serve`, `audit`, `bench`, `atlas`, `vault-index`, `vault-search`) to `v2_cli.py`."
+            "`schema-exec`, `serve`, `audit`, `dashboard`, `bench`, `atlas`, `vault-index`, `vault-search`) to `v2_cli.py`."
         ),
         "inputs": ["CLI arguments & flags"],
         "outputs": ["Stdout Markdown/JSON", "Typed exit codes (`0`, `1`, `2`, `75`)"],
@@ -622,8 +644,8 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "never leaves host",
         "summary": (
             "Standalone & unified v2 subcommands (`route`, `airlock`, `restore`, `schema-exec`, "
-            "`serve`, `audit`, `bench`, `atlas`, `vault-index`, `vault-search`) supporting "
-            "`.csv`/`.json`/`.xlsx`, 0600 vault restoration, local vault indexing/search, and `--check-only` proxy validation."
+            "`serve`, `audit`, `dashboard`, `bench`, `atlas`, `vault-index`, `vault-search`) supporting "
+            "`.csv`/`.json`/`.xlsx`, 0600 vault restoration, Privacy Shield HTML dashboard export, local vault indexing/search, and `--check-only` proxy validation."
         ),
         "inputs": ["CLI subcommand arguments (`--q`, `--text`, `--vault`, `--data`, `--sql`, `--root`, `--db`, `--check-only`, `--pipelines`)"],
         "outputs": ["Plain-text or JSON routing/masking/restore/schema-exec/audit/vault output", "Forwarded benchmark & Atlas results"],

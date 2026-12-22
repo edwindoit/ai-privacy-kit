@@ -118,6 +118,17 @@ _FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset({
     "private_context",
 })
 
+# Keys whose mapping values represent strictly non-negative integer entity-type counts
+# (e.g., {"SECRET": 2, "IBAN": 1}). String values are rejected fail-closed so raw secrets
+# can never be smuggled inside a count map.
+_ENTITY_COUNT_MAP_KEYS: frozenset[str] = frozenset({
+    "permanently_removed_counts",
+    "entities_masked_counts",
+    "permanently_removed",
+    "reversibly_masked",
+})
+_SAFE_ENTITY_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
 
 class TelemetryError(CoreGatewayError):
     """Base error for audit ledger and telemetry failures."""
@@ -194,6 +205,20 @@ def sanitize_error_code(error_code: str | None) -> str | None:
     return safe[:MAX_ERROR_CODE_CHARS]
 
 
+def _sanitize_entity_count_map(value: Mapping[str, Any]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for k, v in value.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            continue
+        label = _SAFE_ENTITY_LABEL_RE.sub("_", k.strip()).strip("._-")[:48]
+        if not label:
+            continue
+        out[label] = v
+    return out
+
+
 def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
     if depth > 4:
         return "[TRUNCATED]"
@@ -208,6 +233,9 @@ def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
                 continue
             key_norm = k.strip().lower()
             if key_norm in _FORBIDDEN_METADATA_KEYS:
+                continue
+            if key_norm in _ENTITY_COUNT_MAP_KEYS and isinstance(v, Mapping):
+                out[k.strip()] = _sanitize_entity_count_map(v)
                 continue
             out[k.strip()] = _sanitize_metadata_value(v, depth=depth + 1)
         return out

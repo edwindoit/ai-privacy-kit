@@ -8,6 +8,7 @@ or directly via `python3 -m gateway.v2_cli <cmd>`:
   - `schema-exec`: Tier 0 local schema extraction (`.csv`, `.json`, `.xlsx`) + restricted read-only SQLite (0 network calls)
   - `serve`: local OpenAI/Anthropic compatible privacy proxy server (`--check-only` for non-blocking validation)
   - `audit`: inspect metadata-only `gateway_audit.v2` ledger entries and summary stats
+  - `dashboard`: build or inspect the Privacy Shield Analytics & Blocked-Egress HTML dashboard
   - `bench`: forward arguments to `gateway.privacy_bench.cli.main`
   - `atlas`: forward arguments to `gateway.atlas.cli.main`
   - `vault-index`: incrementally sync and inspect metadata-only stats for a local Markdown/file vault index
@@ -45,6 +46,13 @@ from .core.contracts import (
     normalize_sensitivity,
 )
 from .core.egress import SpendGuard, enforce_local_fallback_policy
+from .core.dashboard import (
+    DASHBOARD_SCHEMA_VERSION,
+    build_synthetic_demo_entries,
+    compute_dashboard_analytics,
+    export_dashboard_html,
+    load_ledger_dashboard_entries,
+)
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
@@ -100,6 +108,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "schema-exec",
     "serve",
     "audit",
+    "dashboard",
     "bench",
     "atlas",
     "vault-index",
@@ -1024,6 +1033,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     au.add_argument("--ledger", default=None, help="Optional explicit audit JSONL ledger path.")
     au.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
 
+    db = sub.add_parser(
+        "dashboard",
+        help="Export or inspect the Privacy Shield Analytics & Blocked-Egress HTML dashboard.",
+    )
+    db.add_argument("--ledger", default=None, help="Optional explicit audit JSONL ledger path.")
+    db.add_argument("--limit", type=int, default=2000, help="Maximum audit entries to include (default: 2000).")
+    db.add_argument("--out", "--html", dest="out", default=None, help="Write self-contained HTML dashboard to PATH.")
+    db.add_argument("--demo", action="store_true", help="Render with 100%% synthetic demo data instead of local ledger.")
+    db.add_argument("--json", action="store_true", help="Output dashboard analytics JSON.")
+
     b = sub.add_parser(
         "bench",
         help="Run the synthetic Adversarial Privacy & Utility Benchmark harness.",
@@ -1398,6 +1417,54 @@ def _run_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dashboard(args: argparse.Namespace) -> int:
+    is_demo = bool(args.demo)
+    if is_demo:
+        entries = build_synthetic_demo_entries()
+        source_label = "synthetic_demo"
+    else:
+        ledger = build_default_audit_ledger(path=args.ledger)
+        entries = load_ledger_dashboard_entries(ledger, limit=args.limit)
+        source_label = str(ledger.path)
+
+    analytics = compute_dashboard_analytics(entries)
+    out_written: str | None = None
+    if args.out:
+        out_path, analytics = export_dashboard_html(
+            entries,
+            args.out,
+            is_demo=is_demo,
+            file_mode=0o644 if is_demo else 0o600,
+        )
+        out_written = str(out_path)
+
+    kpis = analytics["kpis"]
+    payload = {
+        "schema_version": DASHBOARD_SCHEMA_VERSION,
+        "source": source_label,
+        "is_demo": is_demo,
+        "html_out": out_written,
+        "analytics": analytics,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"Privacy Shield Dashboard ({DASHBOARD_SCHEMA_VERSION}) — source: {source_label}")
+        print(
+            f"  Requests: total={kpis['total_requests']} | hard_blocked={kpis['hard_blocked_requests']} | "
+            f"kept_local_0B={kpis['zero_egress_requests']} ({kpis['local_protection_pct']}%) | "
+            f"airlock_cloud={kpis['cloud_protected_requests']} | schema_sql={kpis['schema_sql_requests']}"
+        )
+        print(
+            f"  Prevented from frontier: {kpis['total_items_protected']} items "
+            f"({kpis['permanently_removed_total']} hard-stripped, {kpis['reversibly_masked_total']} Airlock-masked) | "
+            f"rows_local={kpis['table_rows_kept_local']} | msgs_filtered={kpis['private_messages_filtered']}"
+        )
+        if out_written:
+            print(f"  Saved HTML dashboard -> {out_written}")
+    return 0
+
+
 def _run_bench(args: argparse.Namespace) -> int:
     fwd: list[str] = []
     if args.mock:
@@ -1598,6 +1665,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_serve(args)
         if cmd == "audit":
             return _run_audit(args)
+        if cmd == "dashboard":
+            return _run_dashboard(args)
         if cmd == "bench":
             return _run_bench(args)
         if cmd == "atlas":

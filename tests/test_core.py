@@ -80,7 +80,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
-            "__init__": {"contracts", "egress", "router", "schema_exec", "vault_index", "vault_gate"},
+            "__init__": {"contracts", "dashboard", "egress", "router", "schema_exec", "vault_index", "vault_gate"},
         }
         for mod_name in TRACK_A_MODULES:
             path = CORE_DIR / f"{mod_name}.py"

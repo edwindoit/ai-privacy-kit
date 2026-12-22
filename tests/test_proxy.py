@@ -239,7 +239,8 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
     def test_stdlib_only_and_acyclic_core_dag(self) -> None:
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts"},
-            "proxy": {"contracts", "egress", "router", "airlock", "telemetry"},
+            "dashboard": {"contracts", "telemetry"},
+            "proxy": {"contracts", "dashboard", "egress", "router", "airlock", "telemetry"},
         }
         for mod_name, allowed_deps in allowed_internal.items():
             path = CORE_DIR / f"{mod_name}.py"

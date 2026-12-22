@@ -11,7 +11,7 @@ Most AI agent setups send raw email, chats, personal notes, or financial tables 
   2. **Private Ops** — local-first scheduled routines (daily digests, inbox/board triage, recurring reports) running on local models with fail-closed privacy guards and `0600` local archives.
   3. **Vault Airlock** — interactive review-before-send workflow over your local Markdown/PDF knowledge vault with **4-tier local traversal** (SQLite FTS5 + `[[wikilink]]` graph → local dense embeddings → local cross-encoder reranker → local distiller → RAM-only Departure Manifest confirmation gate with `send` / `strip` / `local` / `cancel`) **and built-in Schema-Only Table Analysis** for `.csv`, `.json`, and `.xlsx` files (0 real rows outbound; local read-only SQLite execution).
 
-Explore every live module, privacy boundary, data-flow hop, and honest threat matrix offline in the **[Interactive Architecture Atlas](docs/atlas.html)** (self-contained HTML, strict SHA-256 CSP, zero external requests).
+Explore every live module, privacy boundary, data-flow hop, and honest threat matrix offline in the **[Interactive Architecture Atlas](docs/atlas.html)**, and inspect everything blocked, permanently stripped, Airlock-masked, or kept 100% local in the built-in **[Privacy Shield Analytics Dashboard](docs/dashboard.html)** (served live at `GET /dashboard` on your local proxy or exported via CLI; strict SHA-256 CSP, zero external requests, metadata-only receipts).
 
 > **Point your AI agent here:** Want to know if this setup fits your workflow and hardware? Hand this repo to Claude, Codex, or Gemini and ask:
 > *"Read `README.md` and `AGENT-GUIDE.md` in this repo, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me whether `ai-privacy-kit` fits me or if another option is better."*
@@ -109,9 +109,10 @@ printf "# Security\nEnforce 0600 SQLite permissions and loopback-only local mode
 python3 -m gateway.v2_cli vault-index --root /tmp/demo-vault --db /tmp/demo-vault.sqlite3 --sync --stats --no-embed
 python3 -m gateway.v2_cli vault-search "Beacon rollout Q4" --db /tmp/demo-vault.sqlite3 --no-embed --no-rerank
 
-# 6. Validate the drop-in OpenAI/Anthropic local streaming proxy & metadata-only 0600 audit ledger
+# 6. Validate the drop-in OpenAI/Anthropic local streaming proxy, audit ledger & Privacy Shield Dashboard
 python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 --preset safe-frontier --check-only
 python3 -m gateway.v2_cli audit --limit 10
+python3 -m gateway.v2_cli dashboard --demo --out /tmp/privacy-dashboard.html
 
 # 7. Run the 12-scenario synthetic privacy benchmark across all 5 pipelines
 python3 -m gateway.v2_cli bench --mock --pipelines all
@@ -152,6 +153,7 @@ python3 -m gateway.cli daily --config examples/config.example.toml --date 2026-1
 python3 -m gateway.cli query --config examples/config.example.toml --q "When does Beacon go live?" --effort medium
 
 # Start the drop-in local OpenAI/Anthropic proxy on 127.0.0.1:8787
+# Live Privacy Shield Dashboard is served automatically at http://127.0.0.1:8787/dashboard
 # (Opt-in Tailscale bind requires --allow-tailscale plus a 0600 --token-file or --token-env)
 python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 --preset safe-frontier
 ```
@@ -176,9 +178,10 @@ Read the full trade-off guide in [docs/01-is-this-for-you.md](docs/01-is-this-fo
 
 ## Repository Guide
 
-### Documentation & Interactive Atlas
+### Documentation, Privacy Shield Dashboard & Interactive Atlas
 
-- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (41 live modules via AST, 3-product + Local Engine map, 5 data-flow walkthroughs, active tier comparison, and honest threat matrix)
+- **[docs/dashboard.html](docs/dashboard.html)** — Built-in Privacy Shield Analytics & Blocked-Egress Dashboard (synthetic demo export; runs live at `GET /dashboard` on the local proxy and via `python3 -m gateway.v2_cli dashboard`, showing every hard block, permanently stripped secret/IBAN/BSN, reversibly masked entity, local-only 0-byte run, and spreadsheet row kept off the cloud with zero raw prompts or PII stored)
+- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (42 live modules via AST, 3-product + Local Engine map, 5 data-flow walkthroughs, active tier comparison, and honest threat matrix)
 - [AGENT-GUIDE.md](AGENT-GUIDE.md) — Assessment rubric and adoption guide for AI agents evaluating this repo
 - [docs/01-is-this-for-you.md](docs/01-is-this-for-you.md) — Full decision tree (local-only, confidential enclaves, policy ZDR, anonymous proxies, data minimization)
 - [docs/02-architecture.md](docs/02-architecture.md) — 3-product + swappable Local Engine architecture, active tiers (Tier 0, Tier 1, Tier 3A), and honest threat model
@@ -189,7 +192,7 @@ Read the full trade-off guide in [docs/01-is-this-for-you.md](docs/01-is-this-fo
 
 ### Code & Fixtures
 
-- `gateway/core/` — Portable zero-dependency stdlib core (10 modules): `contracts.py`, `egress.py` (fail-closed `SpendGuard` + URL validation), `router.py` (Tier 0 / Tier 1 / Tier 3A router), `schema_exec.py` (hardened `.csv`/`.json`/`.xlsx` Tier 0 local SQLite runner), `airlock.py` (bidirectional Airlock + `StreamRehydrator`), `vault_index.py` (SQLite FTS5 + `[[wikilink]]` graph + dense embeddings + cross-encoder reranker), `vault_gate.py` (local distiller + RAM-only Departure Manifest confirmation gate + built-in schema table mode), `telemetry.py` (`0600` `gateway_audit.v2` ledger), and `proxy.py` (OpenAI + Anthropic streaming HTTP proxy)
+- `gateway/core/` — Portable zero-dependency stdlib core (11 modules): `contracts.py`, `egress.py` (fail-closed `SpendGuard` + URL validation), `router.py` (Tier 0 / Tier 1 / Tier 3A router), `schema_exec.py` (hardened `.csv`/`.json`/`.xlsx` Tier 0 local SQLite runner), `airlock.py` (bidirectional Airlock + `StreamRehydrator`), `vault_index.py` (SQLite FTS5 + `[[wikilink]]` graph + dense embeddings + cross-encoder reranker), `vault_gate.py` (local distiller + RAM-only Departure Manifest confirmation gate + built-in schema table mode), `telemetry.py` (`0600` `gateway_audit.v2` ledger), `dashboard.py` (Privacy Shield Analytics & Blocked-Egress HTML dashboard served live on `/dashboard` or exported via CLI), and `proxy.py` (OpenAI + Anthropic streaming HTTP proxy)
 - `gateway/privacy_bench/` — 100% synthetic 12-scenario adversarial privacy & utility benchmark harness (5 pipelines including `local_llm`, deterministic exposure auditor, mock & live attacker/judge)
 - `gateway/atlas/` — Drift-checked AST introspector and static HTML renderer (`python3 -m gateway.atlas --check --out docs/atlas.html`)
 - `gateway/` — Private Connector & Private Ops inbox gateway (`config.py`, `policy.py`, `redactor.py`, `llm_client.py`, `mode_a.py`, `mode_b.py`, `pipeline.py`, `prompts.py`, `sources/`) and unified CLI (`cli.py`, `v2_cli.py`)

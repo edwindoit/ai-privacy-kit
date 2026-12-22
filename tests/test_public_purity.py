@@ -66,6 +66,7 @@ _V2_TEST_FILES = frozenset({
     "tests/test_core.py",
     "tests/test_airlock.py",
     "tests/test_proxy.py",
+    "tests/test_dashboard.py",
     "tests/test_vault.py",
     "tests/test_privacy_bench.py",
     "tests/test_atlas.py",
