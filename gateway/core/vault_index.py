@@ -3348,12 +3348,95 @@ class TieredVaultRetriever:
             timings_ms["tier2"] = (time.monotonic() - t2_started) * 1000.0
 
             # ---------------------------------------------------------------
+            # Tier-2 Relevance Floor, Strict Threshold & Dominant-Doc Expansion
+            # ---------------------------------------------------------------
+            dominant_doc_id: int | None = None
+            dominant_doc_cap = max_chunks_per_doc
+            filtered_by_sensitivity = 0
+            max_calibrated = (
+                max((rs.calibrated_score for rs in rerank_by_cid.values()), default=0.0)
+                if rerank_by_cid
+                else None
+            )
+
+            if max_calibrated is not None:
+                # 1. Whole-query noise floor: when cross-encoder ran, zero initiative hub matched,
+                #    and EVERY chunk scores near zero (< 0.015), drop unrelated vault noise cleanly.
+                if not initiative_hub_cids and max_calibrated < 0.015:
+                    ordered_rows = []
+                    fallbacks.append("tier2_below_relevance_floor")
+                else:
+                    # 2. Tail noise & low-relevance strict-file pruning when strong hits exist.
+                    if max_calibrated >= 0.15:
+                        pruned_rows: list[sqlite3.Row] = []
+                        for row in ordered_rows:
+                            cid = int(row["chunk_id"])
+                            if cid in initiative_hub_cids:
+                                pruned_rows.append(row)
+                                continue
+                            rs = rerank_by_cid.get(cid)
+                            cal = rs.calibrated_score if rs is not None else 0.0
+                            c_sens = normalize_sensitivity(str(row["chunk_sensitivity"]))
+                            d_sens = normalize_sensitivity(str(row["doc_sensitivity"]))
+                            row_sens = c_sens if c_sens.rank >= d_sens.rank else d_sens
+                            if row_sens == SensitivityLevel.STRICT and cal < 0.05:
+                                filtered_by_sensitivity += 1
+                                continue
+                            if cal < 0.015 and cid not in initiative_doc_cids:
+                                continue
+                            pruned_rows.append(row)
+                        if pruned_rows:
+                            ordered_rows = pruned_rows
+
+                    # 3. Dominant-document expansion: when #1 reranked non-strict doc is a strong
+                    #    match (>= 0.45) and caller allows multi-chunk docs (max_chunks_per_doc >= 2),
+                    #    pull sibling sections in natural chunk_index order so plans/drafts aren't
+                    #    chopped to 2 isolated fragments.
+                    if ordered_rows and max_chunks_per_doc >= 2:
+                        top_row = ordered_rows[0]
+                        top_cid = int(top_row["chunk_id"])
+                        top_rs = rerank_by_cid.get(top_cid)
+                        top_cal = top_rs.calibrated_score if top_rs is not None else 0.0
+                        top_c_sens = normalize_sensitivity(str(top_row["chunk_sensitivity"]))
+                        top_d_sens = normalize_sensitivity(str(top_row["doc_sensitivity"]))
+                        top_eff_sens = top_c_sens if top_c_sens.rank >= top_d_sens.rank else top_d_sens
+                        if top_cal >= 0.45 and top_eff_sens != SensitivityLevel.STRICT:
+                            dominant_doc_id = int(top_row["doc_id"])
+                            dominant_doc_cap = min(top_k, max(max_chunks_per_doc, 6))
+                            sib_rows = conn.execute(
+                                """
+                                SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading_path,
+                                       c.text, c.sensitivity AS chunk_sensitivity,
+                                       d.rel_path, d.display_name, d.title, d.tags_json,
+                                       d.initiative, d.tldr, d.mtime_ns, d.sensitivity AS doc_sensitivity
+                                FROM chunks c
+                                JOIN documents d ON d.doc_id = c.doc_id
+                                WHERE c.doc_id = ?
+                                ORDER BY c.chunk_index ASC
+                                LIMIT ?
+                                """,
+                                (dominant_doc_id, dominant_doc_cap),
+                            ).fetchall()
+                            if len(sib_rows) > 1:
+                                sib_cids = {int(sr["chunk_id"]) for sr in sib_rows}
+                                for sr in sib_rows:
+                                    scid = int(sr["chunk_id"])
+                                    matched_via_map.setdefault(scid, set()).add("dominant_doc")
+                                    if scid not in rerank_eff_score:
+                                        rerank_eff_score[scid] = round(
+                                            max(0.10, rerank_eff_score.get(top_cid, top_cal) * 0.65),
+                                            6,
+                                        )
+                                ordered_rows = list(sib_rows) + [
+                                    r for r in ordered_rows if int(r["chunk_id"]) not in sib_cids
+                                ]
+
+            # ---------------------------------------------------------------
             # Sensitivity Ceiling, Per-Doc Diversity Cap & Char Budget
             # ---------------------------------------------------------------
             final_chunks: list[RetrievedChunk] = []
             per_doc_counts: dict[int, int] = {}
             total_chars = 0
-            filtered_by_sensitivity = 0
 
             for row in ordered_rows:
                 if len(final_chunks) >= top_k:
@@ -3368,7 +3451,8 @@ class TieredVaultRetriever:
                     filtered_by_sensitivity += 1
                     continue
 
-                if per_doc_counts.get(did, 0) >= max_chunks_per_doc:
+                doc_cap = dominant_doc_cap if (dominant_doc_id is not None and did == dominant_doc_id) else max_chunks_per_doc
+                if per_doc_counts.get(did, 0) >= doc_cap:
                     continue
 
                 chunk_text = str(row["text"])

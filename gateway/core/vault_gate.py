@@ -1486,10 +1486,11 @@ def _assemble_pre_mask_prompt(
         "User request:\n"
         f"{cleaned_request.strip()}"
     )
-    parts.append(
-        "Relevant context brief (sanitized local excerpts):\n"
-        f"{cleaned_brief.strip()}"
-    )
+    if cleaned_brief.strip():
+        parts.append(
+            "Relevant context brief (sanitized local excerpts):\n"
+            f"{cleaned_brief.strip()}"
+        )
     return "\n\n".join(parts)
 
 
@@ -2944,6 +2945,15 @@ class VaultAirlockGate:
         max_brief_chars: int = DEFAULT_DISTILL_MAX_BRIEF_CHARS,
         prior_turns: Sequence[tuple[str, str]] = (),
     ) -> DistillResult:
+        if not chunks and not attachments:
+            return DistillResult(
+                brief_text="",
+                distill_mode="deterministic_excerpts",
+                model_used="none_no_local_sources",
+                spotlight_nonce=secrets.token_hex(6),
+                elapsed_ms=0.0,
+                fallback_reason="no_local_sources",
+            )
         if self.distiller is None:
             res = self._fallback_distiller.distill(
                 user_request,

@@ -590,18 +590,33 @@ _IPV4_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){3}$")
 
 # Generic European/English person-name patterns (zero hardcoded personal names).
 _NAME_PARTICLES = r"(?:van(?:[ \t]+d(?:er|en))?|de|den|ter|ten|von|zu|la|le|du|di|da)"
-_PERSON_CORE = rf"(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.)[ \t]+)?[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+"
+_INITIALS_MULTI = r"(?:[A-Z]\.){2,4}"
+_PERSON_CORE = rf"(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+)?[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+"
+_PERSON_OR_INITIALS_CORE = (
+    rf"(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+)?"
+    rf"(?:(?:[A-Z]\.){{1,4}}|[A-Z][a-z]+)(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+"
+)
 
 _LABELED_PERSON_RE = re.compile(
     r"\b(?:Patient|Employee|Client|Founder|Taxpayer|Subject(?:[ \t]+executive)?|"
     r"Lead[ \t]+(?:deal|HR)[ \t]+contact|Bid[ \t]+owner|Follow-up[ \t]+for|"
     r"Prepared[ \t]+for(?:[ \t]+(?:CFO|CEO|CTO|COO|VP[ \t]+\w+))?|"
     r"Contact|Author|Sender|Recipient|Manager|Executive)"
-    rf"[ \t]*(?::[ \t]*|[ \t]+)({_PERSON_CORE})\b"
+    rf"[ \t]*(?::[ \t]*|[ \t]+)({_PERSON_OR_INITIALS_CORE})\b"
 )
 _HONORIFIC_PERSON_RE = re.compile(
-    rf"\b((?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.)[ \t]+[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+)\b"
+    rf"\b((?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+(?:(?:[A-Z]\.){{1,4}}|[A-Z][a-z]+)(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+)\b"
 )
+_SALUTATION_PERSON_RE = re.compile(
+    rf"\b(?:Beste|Geachte|Lieve|Hoi|Hallo|Dear|Hello|Hi)[ \t]+({_PERSON_OR_INITIALS_CORE})(?=[ \t]*[,!:\r\n]|$)"
+)
+_INITIALS_PERSON_RE = re.compile(
+    rf"\b((?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+)?{_INITIALS_MULTI}(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]{{2,24}}"
+    rf"|(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+)?[A-Z]\.[ \t]+{_NAME_PARTICLES}[ \t]+[A-Z][a-z]{{2,24}})\b"
+)
+_INITIALS_NON_PERSON_PREFIXES = frozenset({
+    "B.V.", "N.V.", "U.S.", "U.K.", "E.U.", "P.O.", "S.A.", "A.G.", "C.V.", "V.O.F.",
+})
 _PERSON_BEFORE_EMAIL_RE = re.compile(
     rf"\b({_PERSON_CORE})(?=[ \t]*\([^)\r\n]*[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{{2,}})"
 )
@@ -640,11 +655,24 @@ _ORG_STOP_WORDS = frozenset({
     "Senior", "Junior", "Principal", "General", "Dutch", "Swiss", "French", "German",
 })
 
-# Generic location patterns (postal codes + preposition-anchored proper place names).
+# Generic location patterns (postal codes, street+number, + preposition-anchored proper place names).
 _POSTAL_CODE_NL_RE = re.compile(
     r"(?:(?:postal[ \t]+code|postcode)[ \t]*[:#]?[ \t]*)(\d{4}[ \t]?[A-Z]{2})\b",
     re.IGNORECASE,
 )
+_POSTAL_CITY_NL_RE = re.compile(
+    r"\b([1-9]\d{3}[ \t]?[A-Z]{2}[ \t]+[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,})?)\b"
+)
+_STREET_ADDRESS_RE = re.compile(
+    r"\b([A-Z][a-z]{2,}(?:straat|laan|weg|gracht|plein|kade|singel|dreef|steeg|hof|pad|dijk|oord|veld|park)"
+    r"[ \t]+\d{1,4}[A-Za-z]?(?:-\d{1,4})?"
+    r"|[A-Z][a-z]{2,}(?:[ \t]+[A-Z][a-z]{2,}){0,2}[ \t]+"
+    r"(?:Street|Road|Avenue|Boulevard|Lane|Drive)[ \t]+\d{1,4}[A-Za-z]?(?:-\d{1,4})?)\b"
+)
+_POSTAL_CITY_NON_CITIES = frozenset({
+    "The", "And", "For", "With", "From", "Was", "Were", "Are", "Has", "Had", "Can", "Will",
+    "This", "That", "These", "Those", "Before", "After", "During", "Until", "Since",
+})
 _LOC_PREPOSITION_RE = re.compile(
     r"\b(?:in|from|to|offsite[ \t]+in|relocated[ \t]+from|office[ \t]+in)[ \t]+"
     r"([A-Z][a-z]{2,}(?:-[A-Z][a-z]+)?(?:[ \t]+[A-Z][a-z]{2,}){0,2})(?=[ \t]*(?:\(\d{4,5}\)|[,.;:)\s]|$))"
@@ -1070,14 +1098,26 @@ class HeuristicEntityDetector:
             if len(digits) == 10:
                 spans.append(EntitySpan(m.start(1), m.end(1), "PHONE", cand, source="redactor"))
 
-        # 7. Heuristic PERSON spans.
-        for pattern in (_LABELED_PERSON_RE, _HONORIFIC_PERSON_RE, _PERSON_BEFORE_EMAIL_RE, _PERSON_BEFORE_TITLE_RE):
+        # 7. Heuristic PERSON spans (labeled, honorific, salutation, initials+surname, email/title-anchored).
+        for pattern in (
+            _LABELED_PERSON_RE,
+            _HONORIFIC_PERSON_RE,
+            _SALUTATION_PERSON_RE,
+            _INITIALS_PERSON_RE,
+            _PERSON_BEFORE_EMAIL_RE,
+            _PERSON_BEFORE_TITLE_RE,
+        ):
             for m in pattern.finditer(text):
                 cand = m.group(1).strip()
                 if cand in _PERSON_FALSE_POSITIVES:
                     continue
-                first_word = cand.split()[0]
-                if first_word in _ORG_STOP_WORDS:
+                words = cand.split()
+                if not words:
+                    continue
+                first_word = words[0]
+                if first_word in _ORG_STOP_WORDS or first_word in _INITIALS_NON_PERSON_PREFIXES:
+                    continue
+                if words[-1] in _ORG_STOP_WORDS or words[-1] in _LOC_STOP_WORDS:
                     continue
                 spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
 
@@ -1090,9 +1130,22 @@ class HeuristicEntityDetector:
                     continue
                 spans.append(EntitySpan(m.start(1), m.end(1), "ORG", cand, source="heuristic", confidence=0.85))
 
-        # 9. Heuristic LOC spans (postal codes + preposition-anchored proper places).
+        # 9. Heuristic LOC spans (postal codes, street+number, + preposition-anchored proper places).
         for m in _POSTAL_CODE_NL_RE.finditer(text):
             spans.append(EntitySpan(m.start(1), m.end(1), "LOC", m.group(1), source="heuristic", confidence=0.9))
+        for m in _POSTAL_CITY_NL_RE.finditer(text):
+            cand = m.group(1).strip()
+            parts = cand.split()
+            city_words = parts[2:] if len(parts) >= 3 else parts[1:]
+            if not city_words or city_words[0] in _LOC_STOP_WORDS or city_words[0] in _POSTAL_CITY_NON_CITIES:
+                continue
+            spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.9))
+        for m in _STREET_ADDRESS_RE.finditer(text):
+            cand = m.group(1).strip()
+            words = cand.split()
+            if not words or words[0] in _LOC_STOP_WORDS:
+                continue
+            spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.88))
         for m in _LOC_PREPOSITION_RE.finditer(text):
             cand = m.group(1).strip()
             words = cand.split()
