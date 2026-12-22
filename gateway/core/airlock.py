@@ -711,6 +711,13 @@ _LOC_STOP_WORDS = frozenset({
     "Enterprise", "Private", "Public", "Internal", "External", "Senior", "Junior",
     "Principal", "Confidential", "Project", "University", "Engineering", "Material",
     "Option", "Clinical", "Medical", "Legal", "Treaty", "Annual", "Monthly", "Weekly",
+    # Common public software, browsers, platforms, and formats (avoid false `in Chrome` / `from Google Maps` LOC masks).
+    "Google", "Maps", "Search", "Drive", "Docs", "Sheets", "Calendar", "Gmail",
+    "Chrome", "Safari", "Firefox", "Edge", "Brave", "Arc", "Slack", "Teams", "Zoom",
+    "Notion", "Obsidian", "GitHub", "GitLab", "Jira", "Linear", "Figma", "Miro",
+    "Excel", "Word", "PowerPoint", "Outlook", "Python", "JavaScript", "TypeScript",
+    "Docker", "Linux", "Windows", "Android", "Apple", "OpenAI", "Anthropic", "Claude",
+    "Gemini", "ChatGPT", "WhatsApp", "Telegram", "Signal", "Markdown", "Airlock",
 })
 
 # Non-clinical ISO date and currency amount patterns.

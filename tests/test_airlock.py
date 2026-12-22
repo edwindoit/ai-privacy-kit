@@ -1067,6 +1067,21 @@ class HygieneAndLazyImportTests(unittest.TestCase):
                 with self.assertRaises(AirlockSecurityError, msg=f"expected fail-closed for {mode}/{url}"):
                     sess.verify_no_outbound_leaks(tampered)
 
+    def test_public_software_and_browser_names_not_overmasked_as_loc(self) -> None:
+        from gateway.core.airlock import AirlockConfig, AirlockSession
+
+        sample = (
+            "I checked the link from Google Maps and opened it in Chrome, "
+            "posted notes in Slack, and pushed code to GitHub from Rotterdam."
+        )
+        for mode in ("typed_token", "plausible_surrogate"):
+            sess = AirlockSession(f"sess-soft-{mode}", config=AirlockConfig(mode=mode))
+            res = sess.mask(sample)
+            for public_tool in ("Google Maps", "Chrome", "Slack", "GitHub"):
+                self.assertIn(public_tool, res.masked_text, f"{public_tool!r} was over-masked in {mode}")
+            self.assertNotIn("Rotterdam", res.masked_text, f"Real city leaked in {mode}")
+            self.assertEqual(sess.rehydrate(res.masked_text), sample)
+
 
 if __name__ == "__main__":
     unittest.main()
