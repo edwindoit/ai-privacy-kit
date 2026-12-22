@@ -1769,5 +1769,536 @@ class TestPublicPurityAndDependencies(unittest.TestCase):
         self.assertIn("strip_sql_quoted_literals", vg_src)
 
 
+
+
+from gateway.core.vault_index import classify_text_sensitivity
+from gateway.core.vault_gate import (
+    build_contextualized_search_query,
+    extract_prior_conversation_turns,
+)
+
+
+class TestShadowABRepairWave1Regressions(unittest.TestCase):
+    """100% synthetic regressions for Shadow A/B Repair Wave #1 (retrieval, sensitivity, multi-turn, convergence)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        self.vault.mkdir()
+        self.db_path = self.root / "idx" / "vault.sqlite3"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_wave1_initiative_hub_and_active_tasks_retrieval(self) -> None:
+        (self.vault / "initiatives").mkdir()
+        (self.vault / "energy").mkdir()
+        (self.vault / "notes").mkdir()
+
+        (self.vault / "initiatives" / "ALPHA.md").write_text(
+            "---\n"
+            "title: ALPHA Initiative Hub\n"
+            "initiative: ALPHA\n"
+            "status: active\n"
+            "---\n"
+            "# ALPHA Overview\n"
+            "Quarterly delivery program and key milestones.\n",
+            encoding="utf-8",
+        )
+        # 14 active energy tasks sharing frontmatter `initiative: ALPHA` whose bodies do NOT mention "ALPHA".
+        for day in range(1, 15):
+            (self.vault / "energy" / f"2026-12-{day:02d}-task-{day:02d}.md").write_text(
+                f"---\n"
+                f"title: Delivery Action {day:02d}\n"
+                f"initiative: ALPHA\n"
+                f"status: active\n"
+                f"---\n"
+                f"# Next Step\n"
+                f"Finish deliverable item {day:02d} before sprint review.\n",
+                encoding="utf-8",
+            )
+        # Archived/done/cancelled tasks sharing `initiative: ALPHA` MUST be excluded from initiative expansion.
+        for status_val in ("done", "completed", "archived", "closed", "cancelled"):
+            (self.vault / "energy" / f"2026-12-20-inactive-{status_val}.md").write_text(
+                f"---\n"
+                f"title: Old Item {status_val}\n"
+                f"initiative: ALPHA\n"
+                f"status: {status_val}\n"
+                f"---\n"
+                f"# Finished\n"
+                f"Already wrapped up.\n",
+                encoding="utf-8",
+            )
+        # Unrelated filler notes mentioning "tasks" to verify initiative hub + active tasks outrank them.
+        for i in range(5):
+            (self.vault / "notes" / f"generic-{i}.md").write_text(
+                f"# Today's Tasks List {i}\nOrganize today's tasks and grocery errands.\n",
+                encoding="utf-8",
+            )
+
+        VaultIndexer(self.db_path, [self.vault]).sync()
+        retriever = TieredVaultRetriever(self.db_path)
+
+        # Default top_k is now 10 -> hub + 9 newest active initiative tasks surface at the top!
+        res = retriever.search("Organize Today's ALPHA Tasks")
+        self.assertEqual(len(res.final_chunks), 10)
+        names = [c.display_name for c in res.final_chunks]
+        self.assertEqual(names[0], "ALPHA.md")
+        self.assertIn("tier0_initiative", res.trace.tiers_used)
+        self.assertEqual(res.trace.initiative_matched, 13)  # 1 hub + 12 newest active docs
+        for status_val in ("done", "completed", "archived", "closed", "cancelled"):
+            self.assertNotIn(f"2026-12-20-inactive-{status_val}.md", names)
+        # Newest active tasks (Dec 14..06) outrank older tasks (Dec 01..02).
+        self.assertIn("2026-12-14-task-14.md", names)
+        self.assertIn("2026-12-13-task-13.md", names)
+        self.assertNotIn("2026-12-01-task-01.md", names)
+
+        # With wider top_k=15, hub + all 12 newest active docs surface (oldest 2 capped out at 12).
+        res_wide = retriever.search("Organize Today's ALPHA Tasks", top_k=15)
+        wide_names = [c.display_name for c in res_wide.final_chunks]
+        self.assertIn("ALPHA.md", wide_names)
+        self.assertIn("2026-12-03-task-03.md", wide_names)
+        self.assertNotIn("2026-12-01-task-01.md", wide_names)
+        for status_val in ("done", "completed", "archived", "closed", "cancelled"):
+            self.assertNotIn(f"2026-12-20-inactive-{status_val}.md", wide_names)
+
+    def test_wave1_fuzzy_dictation_hub_matching(self) -> None:
+        (self.vault / "initiatives").mkdir()
+        (self.vault / "energy").mkdir()
+
+        (self.vault / "initiatives" / "AlphaServices.md").write_text(
+            "---\n"
+            "title: AlphaServices\n"
+            "initiative: ALPHASVC\n"
+            "status: active\n"
+            "---\n"
+            "# AlphaServices Program\n"
+            "Core API platform roadmap and partner onboarding milestones.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "energy" / "2026-12-19-alphasvc-plan.md").write_text(
+            "---\n"
+            "title: Partner Onboarding Milestone\n"
+            "initiative: ALPHASVC\n"
+            "status: active\n"
+            "---\n"
+            "# Delivery\n"
+            "Finalize staging sandbox rollout for Q1.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "initiatives" / "ModuleDiensten.md").write_text(
+            "---\n"
+            "title: ModuleDiensten\n"
+            "initiative: MODSVC\n"
+            "status: active\n"
+            "---\n"
+            "# ModuleDiensten Hub\n"
+            "Modular services roadmap and governance checkpoints.\n",
+            encoding="utf-8",
+        )
+
+        VaultIndexer(self.db_path, [self.vault]).sync()
+        retriever = TieredVaultRetriever(self.db_path)
+
+        # Dictated typo "alpha servies" fuzzy-matches "AlphaServices" hub + active task!
+        res1 = retriever.search("Check status for alpha servies")
+        names1 = [c.display_name for c in res1.final_chunks]
+        self.assertIn("AlphaServices.md", names1[:2])
+        self.assertIn("2026-12-19-alphasvc-plan.md", names1[:3])
+        self.assertGreaterEqual(res1.trace.initiative_matched, 2)
+
+        # Phonetic dictation typo "module deemster" fuzzy-matches "ModuleDiensten" hub!
+        res2 = retriever.search("What happened last week on module deemster?")
+        names2 = [c.display_name for c in res2.final_chunks]
+        self.assertIn("ModuleDiensten.md", names2[:2])
+
+    def test_wave1_date_recency_boost_curated_preference_and_raw_transcript_dedup(self) -> None:
+        (self.vault / "reports").mkdir()
+        (self.vault / "knowledge").mkdir()
+        (self.vault / "raw" / "meetings").mkdir(parents=True)
+
+        # Identical bodies & same write mtime; filename date alone differentiates recency!
+        report_body = "# Daily Report\nQuarterly deployment progress and partner sync update.\n"
+        (self.vault / "reports" / "2026-11-03-daily.md").write_text(report_body, encoding="utf-8")
+        (self.vault / "reports" / "2026-12-21-daily.md").write_text(report_body, encoding="utf-8")
+        (self.vault / "reports" / "03-11-2026-report.md").write_text(
+            "# Weekly Sync\nPartner metrics review and backlog grooming.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "reports" / "21-12-2026-report.md").write_text(
+            "# Weekly Sync\nPartner metrics review and backlog grooming.\n",
+            encoding="utf-8",
+        )
+
+        # Duplicate raw meeting transcript vs curated summary sharing `2026-12-02 1200`.
+        (self.vault / "raw" / "meetings" / "2026-12-02-1200-meeting.md").write_text(
+            "# Raw Transcript\nVerbatim discussion of Orion release schedule and staffing.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "knowledge" / "2026-12-02 1200 Planning summary.md").write_text(
+            "# Planning Summary\nCurated decisions on Orion release schedule and staffing.\n",
+            encoding="utf-8",
+        )
+        # Standalone raw transcript with NO curated summary counterpart MUST still be kept!
+        (self.vault / "raw" / "meetings" / "2026-12-05-0900-meeting.md").write_text(
+            "# Raw Transcript\nUnique discussion of Orion release schedule fallback contingency.\n",
+            encoding="utf-8",
+        )
+
+        # Curated folder vs raw dump tiebreak on identical content & date.
+        same_note = "# Architecture Checklist\nZero-trust boundary checklist for service mesh.\n"
+        (self.vault / "raw" / "2026-12-18-mesh.md").write_text(same_note, encoding="utf-8")
+        (self.vault / "knowledge" / "2026-12-18-mesh.md").write_text(same_note, encoding="utf-8")
+
+        VaultIndexer(self.db_path, [self.vault]).sync()
+        retriever = TieredVaultRetriever(self.db_path)
+
+        # Pin clock to 2026-12-22T12:00:00Z so recency buckets (<=14d vs <=90d) are deterministic.
+        fixed_now = 1797940800.0  # 2026-12-22T12:00:00Z
+        with mock.patch("gateway.core.vault_index.time.time", return_value=fixed_now):
+            res_iso = retriever.search("Daily Report quarterly deployment progress")
+            iso_names = [c.display_name for c in res_iso.final_chunks]
+            self.assertLess(
+                iso_names.index("2026-12-21-daily.md"),
+                iso_names.index("2026-11-03-daily.md"),
+            )
+
+            res_dmy = retriever.search("Weekly Sync partner metrics review")
+            dmy_names = [c.display_name for c in res_dmy.final_chunks]
+            self.assertLess(
+                dmy_names.index("21-12-2026-report.md"),
+                dmy_names.index("03-11-2026-report.md"),
+            )
+
+            res_meet = retriever.search("Orion release schedule staffing contingency")
+            meet_names = [c.display_name for c in res_meet.final_chunks]
+            self.assertIn("2026-12-02 1200 Planning summary.md", meet_names)
+            self.assertNotIn("2026-12-02-1200-meeting.md", meet_names)
+            self.assertIn("2026-12-05-0900-meeting.md", meet_names)
+
+            res_cur = retriever.search("Zero-trust boundary checklist service mesh")
+            self.assertEqual(res_cur.final_chunks[0].rel_path, "knowledge/2026-12-18-mesh.md")
+
+    def test_wave1_calibrated_sensitivity_personal_strict_vs_b2b_planning(self) -> None:
+        (self.vault / "health").mkdir()
+        (self.vault / "hr").mkdir()
+        (self.vault / "planning").mkdir()
+
+        (self.vault / "health" / "labs.md").write_text(
+            "# Annual Labs\nHbA1c measured at 6.1%, basal insulin 12 units daily, ferritin 42 ng/mL.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "hr" / "comp-review.md").write_text(
+            "# Compensation Review\nAnnual performance calibration notes.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "planning" / "healthcare-adapter-governance.md").write_text(
+            "# Healthcare Adapter Governance\n"
+            "Patient portal architecture, protocol specification, and Q2 integration roadmap.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "planning" / "health-bsn-protocol-spec.md").write_text(
+            "# Interoperability Protocol Specification\n"
+            "B2B adapter governance for conceptual BSN lookup and medication overview exchange.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "planning" / "secret-leak-spec.md").write_text(
+            "# Deployment Architecture\n"
+            "Accidental token sk-proj-syntheticTestKeyValue1234567890 in roadmap draft.\n",
+            encoding="utf-8",
+        )
+
+        VaultIndexer(self.db_path, [self.vault]).sync()
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            sens_by_path = {
+                r["rel_path"]: r["sensitivity"]
+                for r in conn.execute("SELECT rel_path, sensitivity FROM documents").fetchall()
+            }
+        finally:
+            conn.close()
+
+        # Personal health/hr and real secrets remain strictly STRICT.
+        self.assertEqual(sens_by_path["health/labs.md"], SensitivityLevel.STRICT.value)
+        self.assertEqual(sens_by_path["hr/comp-review.md"], SensitivityLevel.STRICT.value)
+        self.assertEqual(sens_by_path["planning/secret-leak-spec.md"], SensitivityLevel.STRICT.value)
+
+        # B2B planning/governance docs mentioning healthcare/patient/conceptual BSN stay MEDIUM/HIGH (NOT STRICT).
+        self.assertIn(
+            sens_by_path["planning/healthcare-adapter-governance.md"],
+            (SensitivityLevel.MEDIUM.value, SensitivityLevel.HIGH.value),
+        )
+        self.assertIn(
+            sens_by_path["planning/health-bsn-protocol-spec.md"],
+            (SensitivityLevel.MEDIUM.value, SensitivityLevel.HIGH.value),
+        )
+
+        # Direct classify_text_sensitivity unit checks.
+        self.assertEqual(
+            classify_text_sensitivity("HbA1c 6.4% and insulin 10 mg dosage"),
+            SensitivityLevel.STRICT,
+        )
+        self.assertIn(
+            classify_text_sensitivity(
+                "Patient portal architecture and adapter governance specification.",
+                rel_path="planning/healthcare-adapter-governance.md",
+            ),
+            (SensitivityLevel.MEDIUM, SensitivityLevel.HIGH),
+        )
+
+    def test_wave1_multi_turn_airlock_continuity_and_contextualized_search(self) -> None:
+        (self.vault / "reports").mkdir()
+        (self.vault / "reports" / "northstar-december-hours.md").write_text(
+            "# Northstar December Hours\n"
+            "Client contact: Clara Vance (clara.vance@example.com) at Northstar Systems.\n"
+            "Logged hours: 4.5h workshop + 6.0h architecture review = 10.5h total in December.\n",
+            encoding="utf-8",
+        )
+        VaultIndexer(self.db_path, [self.vault]).sync()
+        retriever = TieredVaultRetriever(self.db_path)
+
+        seen_distill_payloads: list[dict[str, Any]] = []
+
+        def distill_handler(req: dict[str, Any]):
+            seen_distill_payloads.append(req["body"])
+            reply = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": (
+                                "Client: Clara Vance (clara.vance@example.com) at Northstar Systems. "
+                                "Logged 4.5h workshop and 6.0h review (10.5h total) in December [S1]."
+                            ),
+                        }
+                    }
+                ]
+            }
+            return 200, {"Content-Type": "application/json"}, json.dumps(reply).encode("utf-8")
+
+        with _LoopbackMockServer(distill_handler) as srv:
+            distiller = LocalOpenAIDistiller(srv.base_url, model="local-qwen-fast")
+            gate = VaultAirlockGate(retriever, distiller=distiller)
+
+            # Turn 1: Initial draft request
+            t1_user = "Draft a December billable hours email for Clara Vance at Northstar Systems."
+            out1 = gate.handle_turn([{"role": "user", "content": t1_user}])
+            self.assertEqual(out1.action, "staged")
+            assert out1.manifest is not None
+
+            # Simulated Turn 1 approval + rehydrated assistant draft reply
+            t1_draft = (
+                "Subject: December Hours — Northstar Systems\n\n"
+                "Hi Clara Vance,\n\n"
+                "Here is the summary for December: 4.5h billed to Northstar Systems.\n\n"
+                "Best regards"
+            )
+
+            # Turn 2 follow-up with full conversation history including system msg, Manifest, and control turns!
+            turn2_messages = [
+                {"role": "system", "content": "Internal harness prompt should be ignored."},
+                {"role": "user", "content": t1_user},
+                {"role": "assistant", "content": out1.manifest},
+                {"role": "user", "content": "send"},
+                {"role": "assistant", "content": t1_draft},
+                {"role": "user", "content": "Change December from 4.5h to 10.5h and update the email draft"},
+            ]
+
+            prior = extract_prior_conversation_turns(turn2_messages)
+            self.assertEqual(len(prior), 2)
+            self.assertEqual(prior[0], ("user", t1_user))
+            self.assertEqual(prior[1], ("assistant", t1_draft))
+
+            ctx_q = build_contextualized_search_query(turn2_messages[-1]["content"], prior)
+            self.assertIn("northstar", ctx_q.lower())
+            self.assertIn("clara", ctx_q.lower())
+
+            out2 = gate.handle_turn(turn2_messages)
+            self.assertEqual(out2.action, "staged")
+            assert out2.package is not None
+            pkg2 = out2.package
+
+            # Verbatim user_request preserved, contextualized search found the Northstar hours file!
+            self.assertEqual(
+                pkg2.user_request,
+                "Change December from 4.5h to 10.5h and update the email draft",
+            )
+            self.assertIn(
+                "northstar-december-hours.md",
+                [c.display_name for c in pkg2.retrieval.final_chunks],
+            )
+
+            # Prior conversation history was passed into Tier 3 distiller inside spotlighting tags!
+            self.assertEqual(len(seen_distill_payloads), 2)
+            t2_distill_user = seen_distill_payloads[1]["messages"][1]["content"]
+            self.assertRegex(t2_distill_user, r"<conversation_history_[0-9a-f]{12}>")
+            self.assertIn("4.5h billed", t2_distill_user)
+
+            # Prior draft is included and MASKED under the SAME AirlockSession in outbound_prompt!
+            self.assertIn("Prior conversation context (sanitized):", pkg2.outbound_prompt)
+            self.assertIn("4.5h", pkg2.outbound_prompt)
+            self.assertIn("10.5h", pkg2.outbound_prompt)
+            self.assertNotIn("Clara Vance", pkg2.outbound_prompt)
+            self.assertNotIn("Northstar Systems", pkg2.outbound_prompt)
+            self.assertIn("<<PERSON_", pkg2.outbound_prompt)
+
+            # Rehydration restores the real names cleanly!
+            person_tok = pkg2.airlock_session.vault.lookup_mask("Clara Vance")
+            self.assertIsNotNone(person_tok)
+            assert person_tok
+            self.assertIn("Clara Vance", pkg2.rehydrate(f"Updated draft for {person_tok}: 10.5h."))
+
+            # `strip` on Turn 2 preserves prior_turns cleanly!
+            assert out2.manifest is not None
+            out2_strip = gate.handle_turn([
+                *turn2_messages,
+                {"role": "assistant", "content": out2.manifest},
+                {"role": "user", "content": "strip workshop"},
+            ])
+            self.assertEqual(out2_strip.action, "strip")
+            assert out2_strip.package is not None
+            self.assertEqual(len(out2_strip.package.prior_turns), 2)
+            self.assertNotIn("workshop", out2_strip.package.outbound_prompt.lower())
+
+    def test_wave1_two_pass_convergence_and_fail_closed_reason_codes(self) -> None:
+        from gateway.core import vault_gate as vg_mod
+        from gateway.core.airlock import AirlockSession
+
+        empty_ret = VaultAirlockGate().stage_query("seed")[0].retrieval
+        distill_res = DeterministicExcerptDistiller().distill("Review", ())
+
+        # 1. Distiller echoes case variants ("clara vance", "NORTHBRIDGE HOLDINGS"),
+        #    underscore/CamelCase compounds ("Northbridge_Q1", "NorthbridgePortal"), and a local path.
+        #    2-pass convergence MUST mask/redact them cleanly without throwing a false-positive 403!
+        synth_path = os.path.join("/", "Users", "demo_synth", "notes", "plan.md")
+        raw_brief = (
+            "Primary contact: Clara Vance (clara.vance@example.com) at Northbridge.\n"
+            "Action items for clara vance and NORTHBRIDGE:\n"
+            "Update Northbridge_Q1 milestone and deploy NorthbridgePortal.\n"
+            f"Reference file: {synth_path}\n"
+        )
+        pkg = build_staged_package(
+            approval_id="1234567890abcdef",
+            created_monotonic=1.0,
+            expires_monotonic=901.0,
+            user_request="Summarize Northbridge Q1 staffing for Clara Vance.",
+            raw_local_brief=raw_brief,
+            distill_result=distill_res,
+            retrieval=empty_ret,
+            target_model="gemini-neon",
+            known_entities={"Northbridge": "ORG", "Clara Vance": "PERSON"},
+        )
+        self.assertNotIn("clara vance", pkg.outbound_prompt.lower())
+        self.assertNotIn("northbridge", pkg.outbound_prompt.lower())
+        self.assertNotIn("demo_synth", pkg.outbound_prompt)
+        self.assertIn("[LOCAL_PATH_REDACTED]", pkg.outbound_prompt)
+        self.assertIn("<<ORG_", pkg.outbound_prompt)
+        self.assertIn("<<PERSON_", pkg.outbound_prompt)
+        # Rehydration restores compound & lowercase-converged references cleanly!
+        org_tok = pkg.airlock_session.vault.lookup_mask("Northbridge")
+        self.assertIsNotNone(org_tok)
+        assert org_tok
+        self.assertIn(f"{org_tok}_Q1", pkg.outbound_prompt)
+        self.assertIn(f"{org_tok}Portal", pkg.outbound_prompt)
+        self.assertEqual(pkg.rehydrate(f"{org_tok}_Q1 and {org_tok}Portal"), "Northbridge_Q1 and NorthbridgePortal")
+
+        # 1b. Simulate pass-1 masking leaving a raw case variant AND a path-like snippet in masked_text:
+        #     convergence pass catches BOTH before verify_no_outbound_leaks & assert_no_local_paths_remain!
+        orig_mask_fn = AirlockSession.mask
+
+        def _mask_leaving_variant_and_path(self_sess, text, **kwargs):
+            res = orig_mask_fn(self_sess, text, **kwargs)
+            return res.__class__(
+                masked_text=res.masked_text + f"\nEchoed variant: clara vance and path {synth_path}",
+                session_id=res.session_id,
+                mode=res.mode,
+                entity_counts=res.entity_counts,
+                clinical_guard_triggered=res.clinical_guard_triggered,
+                numeric_perturbation_applied=res.numeric_perturbation_applied,
+                date_perturbation_applied=res.date_perturbation_applied,
+                warnings=res.warnings,
+                spans=res.spans,
+            )
+
+        with mock.patch.object(AirlockSession, "mask", _mask_leaving_variant_and_path):
+            pkg_conv = build_staged_package(
+                approval_id="1234567890abcde0",
+                created_monotonic=1.0,
+                expires_monotonic=901.0,
+                user_request="Summarize notes for Clara Vance (clara.vance@example.com).",
+                raw_local_brief="Primary contact: Clara Vance (clara.vance@example.com).",
+                distill_result=distill_res,
+                retrieval=empty_ret,
+                target_model="gemini-neon",
+            )
+        self.assertNotIn("clara vance", pkg_conv.outbound_prompt.lower())
+        self.assertNotIn("demo_synth", pkg_conv.outbound_prompt)
+        self.assertIn("[LOCAL_PATH_REDACTED]", pkg_conv.outbound_prompt)
+
+        # 2. Genuine unmasked leaks STILL fail closed with accurate sanitized reason_code!
+        # 2a. Unmasked email leaking past pass 1 (not in vault, not hard-redacted) -> entity_leak
+        orig_mask = AirlockSession.mask
+
+        def _mask_with_unmasked_email(self_sess, text, **kwargs):
+            res = orig_mask(self_sess, text, **kwargs)
+            return res.__class__(
+                masked_text=res.masked_text + "\nLeaked contact: unmasked.person@example.org",
+                session_id=res.session_id,
+                mode=res.mode,
+                entity_counts=res.entity_counts,
+                clinical_guard_triggered=res.clinical_guard_triggered,
+                numeric_perturbation_applied=res.numeric_perturbation_applied,
+                date_perturbation_applied=res.date_perturbation_applied,
+                warnings=res.warnings,
+                spans=res.spans,
+            )
+
+        with mock.patch.object(AirlockSession, "mask", _mask_with_unmasked_email):
+            with self.assertRaises(OutboundLeakBlockedError) as ctx_ent:
+                build_staged_package(
+                    approval_id="abcdef1234567890",
+                    created_monotonic=1.0,
+                    expires_monotonic=901.0,
+                    user_request="Check status.",
+                    raw_local_brief="Brief summary.",
+                    distill_result=distill_res,
+                    retrieval=empty_ret,
+                    target_model="gemini-neon",
+                )
+        self.assertEqual(ctx_ent.exception.reason_code, "entity_leak")
+        self.assertNotIn("unmasked.person@example.org", str(ctx_ent.exception))
+
+        # 2b. Unmasked secret surviving past convergence -> secret
+        with mock.patch.object(
+            vg_mod,
+            "_converge_masked_outbound",
+            side_effect=lambda txt, *_a, **_kw: txt + "\nToken: sk-proj-syntheticLeakedSecret9876543210",
+        ):
+            with self.assertRaises(OutboundLeakBlockedError) as ctx_sec:
+                build_staged_package(
+                    approval_id="abcdef1234567891",
+                    created_monotonic=1.0,
+                    expires_monotonic=901.0,
+                    user_request="Check status.",
+                    raw_local_brief="Brief summary.",
+                    distill_result=distill_res,
+                    retrieval=empty_ret,
+                    target_model="gemini-neon",
+                )
+        self.assertEqual(ctx_sec.exception.reason_code, "secret")
+        self.assertNotIn("syntheticLeakedSecret", str(ctx_sec.exception))
+
+        # 2c. Direct guard reason codes: local_path & custom_term
+        with self.assertRaises(OutboundLeakBlockedError) as ctx_path:
+            assert_no_local_paths_remain(f"Check {synth_path}")
+        self.assertEqual(ctx_path.exception.reason_code, "local_path")
+
+        with self.assertRaises(OutboundLeakBlockedError) as ctx_term:
+            assert_no_custom_terms_remain("Mentions ProjectOrion", ["ProjectOrion"])
+        self.assertEqual(ctx_term.exception.reason_code, "custom_term")
+
+
 if __name__ == "__main__":
     unittest.main()

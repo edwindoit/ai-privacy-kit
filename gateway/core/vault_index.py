@@ -21,6 +21,7 @@ Implements a zero-dependency, fail-closed local retrieval stack:
 from __future__ import annotations
 
 import array
+import difflib
 import hashlib
 import heapq
 import ipaddress
@@ -37,6 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -81,16 +83,99 @@ _MEDIA_EXTENSIONS: frozenset[str] = frozenset({
 
 _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "health", "medical", "clinical", "therapy", "diary", "journal",
-    "private", "tax", "taxes", "secrets", "secret", "credentials",
+    "private", "hr", "payroll", "tax", "taxes", "secrets", "secret", "credentials",
+})
+_STRICT_FILENAME_HARD_TOKENS: frozenset[str] = frozenset({
+    "diary", "journal", "private", "payroll", "tax", "taxes",
+    "secrets", "secret", "credentials",
 })
 _HIGH_FOLDER_TOKENS: frozenset[str] = frozenset({
-    "finance", "financial", "hr", "payroll", "salary", "salaries",
+    "finance", "financial", "salary", "salaries",
     "legal", "confidential", "banking", "accounting",
 })
 _MEDIUM_FOLDER_TOKENS: frozenset[str] = frozenset({
     "clients", "client", "customers", "customer", "meetings", "meeting",
     "people", "contacts", "projects", "work", "internal", "invoices",
+    "planning", "governance", "initiatives", "energy", "reports",
 })
+_CURATED_FOLDER_SEGMENTS: frozenset[str] = frozenset({
+    "initiatives", "energy", "knowledge", "goals", "reports",
+})
+_RAW_FOLDER_SEGMENTS: frozenset[str] = frozenset({"raw"})
+_INACTIVE_DOC_STATUSES: frozenset[str] = frozenset({
+    "done", "completed", "archive", "archived", "closed", "cancelled",
+})
+_ACTIONABLE_DOC_STATUSES: frozenset[str] = frozenset({
+    "doing", "in progress", "to do", "todo", "active", "waiting", "blocked", "next", "open", "backlog",
+})
+_GENERIC_FUZZY_IGNORE: frozenset[str] = frozenset({
+    "overview", "planning", "roadmap", "meeting", "meetings", "summary",
+    "report", "reports", "tasks", "project", "projects", "notes", "update",
+    "draft", "status", "review", "budget", "today", "weekly", "daily",
+    "monthly", "index", "readme", "inbox", "archive", "general",
+    "change", "create", "check", "email", "emails", "organize", "agenda",
+    "staffing", "timeline", "action", "actions", "items",
+})
+
+_HARD_STRICT_SECRET_RE = re.compile(
+    r"(?:"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|(?<![A-Za-z0-9_-])(?:"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+    r"|\b\d{3}-\d{2}-\d{4}\b"
+    r"|\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b"
+    r")"
+)
+_HARD_STRICT_BSN_RE = re.compile(
+    r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,12}\d{9}\b",
+    re.IGNORECASE,
+)
+_CARD_CANDIDATE_SIMPLE_RE = re.compile(
+    r"(?<![A-Za-z0-9._/#-])((?:\d[ -]?){13,18}\d)(?![A-Za-z0-9_/-])"
+)
+_HARD_CLINICAL_LAB_OR_DOSAGE_RE = re.compile(
+    r"(?:"
+    r"\b(?:ferritin|hba1c|a1c|creatinine|egfr|anti-dsdna|insulin|"
+    r"blood\s+panel|lab\s+results?|biopsy|pathology|oncology|psychiatric)\b"
+    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol|mg|mcg|µg|ug|iu/ml|iu/l|"
+    r"iu|u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
+    r")",
+    re.IGNORECASE,
+)
+_WORK_GOVERNANCE_CUE_RE = re.compile(
+    r"\b(?:planning|governance|architecture|roadmap|budget|sprint|meeting|"
+    r"proposal|poc|adapter|protocol|specification|spec|contract|platform|"
+    r"portal|integration|api|endpoint|milestone|stakeholder|backlog|"
+    r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
+    r"workflow|gateway|connector)\b",
+    re.IGNORECASE,
+)
+_B2B_HEALTH_DOMAIN_RE = re.compile(
+    r"\b(?:patient|patients|health|healthcare|clinical|medical)\b",
+    re.IGNORECASE,
+)
+
+_ISO_DATE_IN_PATH_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)"
+)
+_DMY_DATE_IN_PATH_RE = re.compile(
+    r"(?<!\d)(0[1-9]|[12]\d|3[01])-(0[1-9]|1[0-2])-((?:19|20)\d{2})(?!\d)"
+)
+_RAW_MEETING_TRANSCRIPT_RE = re.compile(
+    r"^((?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))[- _](\d{4})-meeting\.[^.]+$",
+    re.IGNORECASE,
+)
+_MEETING_TIMESTAMP_PREFIX_RE = re.compile(
+    r"^((?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))[- _](\d{4})(?:[^0-9]|$)",
+    re.IGNORECASE,
+)
 
 _STOPWORDS: frozenset[str] = frozenset({
     # English
@@ -511,6 +596,7 @@ class VaultTraversalTrace:
     highest_sensitivity: SensitivityLevel
     filtered_by_sensitivity: int = 0
     index_version: int = 0
+    initiative_matched: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -529,6 +615,7 @@ class VaultTraversalTrace:
             "highest_sensitivity": self.highest_sensitivity.value,
             "filtered_by_sensitivity": self.filtered_by_sensitivity,
             "index_version": self.index_version,
+            "initiative_matched": self.initiative_matched,
         }
 
 
@@ -1026,6 +1113,54 @@ def extract_links(body: str, related_notes: Sequence[str] = ()) -> list[tuple[st
     return results
 
 
+def _has_luhn_card_number(text: str) -> bool:
+    for m in _CARD_CANDIDATE_SIMPLE_RE.finditer(text):
+        digits = re.sub(r"[ -]+", "", m.group(1))
+        if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
+            continue
+        first = digits[0]
+        if first not in ("3", "4", "5", "6"):
+            continue
+        total = 0
+        for idx, ch in enumerate(reversed(digits)):
+            d = int(ch)
+            if idx % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        if total % 10 == 0:
+            return True
+    return False
+
+
+def _has_hard_strict_content(text: str) -> bool:
+    """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key) or clinical labs/dosages."""
+    if not text:
+        return False
+    if _HARD_STRICT_SECRET_RE.search(text) or _HARD_STRICT_BSN_RE.search(text):
+        return True
+    if _HARD_CLINICAL_LAB_OR_DOSAGE_RE.search(text):
+        return True
+    if _has_luhn_card_number(text):
+        return True
+    return False
+
+
+def _is_strict_folder_path(rel_path: str) -> bool:
+    if not rel_path:
+        return False
+    dir_parts = Path(rel_path).parts[:-1]
+    for part in dir_parts:
+        low = part.lower()
+        if low in _STRICT_FOLDER_TOKENS:
+            return True
+        for tok in _PATH_SPLIT_RE.split(low):
+            if tok and tok in _STRICT_FOLDER_TOKENS:
+                return True
+    return False
+
+
 def _classify_folder_and_tag_sensitivity(
     rel_path: str,
     *,
@@ -1039,26 +1174,46 @@ def _classify_folder_and_tag_sensitivity(
         except ContractValidationError:
             pass
 
-    tokens: set[str] = set()
-    for part in Path(rel_path).parts:
+    path_obj = Path(rel_path) if rel_path else Path("")
+    dir_tokens: set[str] = set()
+    for part in path_obj.parts[:-1]:
         low = part.lower()
-        tokens.add(low)
+        dir_tokens.add(low)
         for tok in _PATH_SPLIT_RE.split(low):
             if tok:
-                tokens.add(tok)
+                dir_tokens.add(tok)
+
+    stem_tokens: set[str] = set()
+    if path_obj.stem:
+        low_stem = path_obj.stem.lower()
+        stem_tokens.add(low_stem)
+        for tok in _PATH_SPLIT_RE.split(low_stem):
+            if tok:
+                stem_tokens.add(tok)
+
+    tag_tokens: set[str] = set()
     for tag in tags:
         low = tag.strip().lower().lstrip("#")
         if low:
-            tokens.add(low)
+            tag_tokens.add(low)
             for tok in _PATH_SPLIT_RE.split(low):
                 if tok:
-                    tokens.add(tok)
+                    tag_tokens.add(tok)
 
-    if tokens & _STRICT_FOLDER_TOKENS:
+    all_tokens = dir_tokens | stem_tokens | tag_tokens
+    has_work_cue = bool(_WORK_GOVERNANCE_CUE_RE.search(f"{rel_path} {' '.join(tags)}"))
+
+    if dir_tokens & _STRICT_FOLDER_TOKENS:
         cand = SensitivityLevel.STRICT
-    elif tokens & _HIGH_FOLDER_TOKENS:
+    elif (stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS:
+        cand = SensitivityLevel.STRICT
+    elif ((stem_tokens | tag_tokens) & _STRICT_FOLDER_TOKENS) and not has_work_cue:
+        cand = SensitivityLevel.STRICT
+    elif all_tokens & _HIGH_FOLDER_TOKENS:
         cand = SensitivityLevel.HIGH
-    elif tokens & _MEDIUM_FOLDER_TOKENS:
+    elif all_tokens & _MEDIUM_FOLDER_TOKENS or (
+        ((stem_tokens | tag_tokens) & _STRICT_FOLDER_TOKENS) and has_work_cue
+    ):
         cand = SensitivityLevel.MEDIUM
     else:
         cand = SensitivityLevel.LOW
@@ -1066,13 +1221,51 @@ def _classify_folder_and_tag_sensitivity(
     return cand if cand.rank > best.rank else best
 
 
-def classify_text_sensitivity(text: str) -> SensitivityLevel:
-    """Classify raw text using `core.router.classify_sensitivity` cleanly."""
+def classify_text_sensitivity(
+    text: str,
+    *,
+    rel_path: str = "",
+    is_strict_folder: bool = False,
+    work_context: bool = False,
+) -> SensitivityLevel:
+    """Calibrated sensitivity classifier preserving strict protection for real PII/clinical/private notes.
+
+    - Personal health/diary/private/hr/payroll/tax/secrets folders and hard PII/secrets
+      (IBAN, 9-digit BSN, SSN, payment cards, API keys/PEM, clinical dosages/lab biomarkers)
+      always stay `STRICT`.
+    - Generic B2B work/planning/architecture/governance docs outside personal/strict folders
+      with zero hard PII/secrets/clinical dosages are calibrated to `HIGH`/`MEDIUM` instead of
+      false-positive `STRICT`.
+    """
     cleaned = (text or "").strip()
+    in_strict_folder = bool(is_strict_folder or _is_strict_folder_path(rel_path))
+    if in_strict_folder:
+        return SensitivityLevel.STRICT
     if not cleaned:
         return SensitivityLevel.LOW
+    if _has_hard_strict_content(cleaned):
+        return SensitivityLevel.STRICT
+
     envelope = RequestEnvelope(request_id="vault-index-classify", prompt=cleaned)
-    return classify_sensitivity(envelope)
+    base = classify_sensitivity(envelope)
+
+    has_work_cue = bool(
+        work_context
+        or _WORK_GOVERNANCE_CUE_RE.search(cleaned)
+        or (rel_path and _WORK_GOVERNANCE_CUE_RE.search(rel_path))
+    )
+
+    if base == SensitivityLevel.STRICT:
+        # No hard secrets/IDs/cards/clinical dosages were present; if this is clearly a
+        # B2B work/planning/architecture/governance doc, downgrade soft-keyword STRICT -> HIGH.
+        if has_work_cue:
+            return SensitivityLevel.HIGH
+        return SensitivityLevel.STRICT
+
+    if base == SensitivityLevel.LOW and has_work_cue and _B2B_HEALTH_DOMAIN_RE.search(cleaned):
+        return SensitivityLevel.MEDIUM
+
+    return base
 
 
 def _split_long_block(
@@ -1745,6 +1938,10 @@ class VaultIndexer:
             if not raw_chunks and raw_text.strip():
                 raw_chunks = [(display_name, raw_text.strip())]
 
+        is_strict_folder = _is_strict_folder_path(rel_path)
+        doc_has_work_context = bool(
+            _WORK_GOVERNANCE_CUE_RE.search(f"{rel_path}\n{title}\n{tldr}\n{' '.join(tags)}")
+        )
         base_sens = _classify_folder_and_tag_sensitivity(
             rel_path,
             tags=tags,
@@ -1753,13 +1950,23 @@ class VaultIndexer:
         chunk_records: list[tuple[int, str, str, SensitivityLevel]] = []
         doc_sens = max(
             base_sens,
-            classify_text_sensitivity(f"{title}\n{tldr}"),
+            classify_text_sensitivity(
+                f"{title}\n{tldr}",
+                rel_path=rel_path,
+                is_strict_folder=is_strict_folder,
+                work_context=doc_has_work_context,
+            ),
             key=lambda s: s.rank,
         )
         for idx, (heading_path, chunk_text) in enumerate(raw_chunks):
             c_sens = max(
                 base_sens,
-                classify_text_sensitivity(chunk_text),
+                classify_text_sensitivity(
+                    chunk_text,
+                    rel_path=rel_path,
+                    is_strict_folder=is_strict_folder,
+                    work_context=doc_has_work_context,
+                ),
                 key=lambda s: s.rank,
             )
             if c_sens.rank > doc_sens.rank:
@@ -2007,8 +2214,252 @@ def _escape_like(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _extract_doc_timestamp(display_name: str, rel_path: str, mtime_ns: int) -> float:
+    """Extract document timestamp from filename/path date (`YYYY-MM-DD` or `DD-MM-YYYY`), else `mtime_ns`."""
+    for candidate in (display_name or "", rel_path or ""):
+        if not candidate:
+            continue
+        m_iso = _ISO_DATE_IN_PATH_RE.search(candidate)
+        if m_iso:
+            try:
+                y, mo, dy = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+                d_obj = date(y, mo, dy)
+                return datetime(d_obj.year, d_obj.month, d_obj.day, 12, 0, tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+        m_dmy = _DMY_DATE_IN_PATH_RE.search(candidate)
+        if m_dmy:
+            try:
+                dy, mo, y = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+                d_obj = date(y, mo, dy)
+                return datetime(d_obj.year, d_obj.month, d_obj.day, 12, 0, tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+    if isinstance(mtime_ns, int) and mtime_ns > 0:
+        return mtime_ns / 1_000_000_000.0
+    return 0.0
+
+
+def _compute_recency_boost(doc_ts: float, now_ts: float) -> float:
+    """Smooth bounded recency multiplier bonus (`<=14d:+0.25`, `<=30d:+0.15`, `<=90d:+0.05`, older:0.0)."""
+    if doc_ts <= 0.0 or now_ts <= 0.0:
+        return 0.0
+    age_days = (now_ts - doc_ts) / 86_400.0
+    if age_days < -30.0:
+        return 0.0
+    if age_days <= 14.0:
+        return 0.25
+    if age_days <= 30.0:
+        return 0.15
+    if age_days <= 90.0:
+        return 0.05
+    return 0.0
+
+
+def _folder_curation_adjustment(rel_path: str) -> float:
+    """Modest structural boost for curated folders (`initiatives/`, `energy/`, etc.) over `raw/`."""
+    if not rel_path:
+        return 0.0
+    dir_parts = {p.lower() for p in Path(rel_path).parts[:-1]}
+    if dir_parts & _RAW_FOLDER_SEGMENTS:
+        return -0.10
+    if dir_parts & _CURATED_FOLDER_SEGMENTS:
+        return 0.10
+    return 0.0
+
+
+def _rel_path_matches_folder(rel_path: str, folder_filter: str | None) -> bool:
+    if not folder_filter or not folder_filter.strip():
+        return True
+    norm = folder_filter.strip().strip("/")
+    if not norm:
+        return True
+    return rel_path == norm or rel_path.startswith(f"{norm}/")
+
+
+def _compact_alnum(text: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "", (text or "").lower())
+
+
+def _fuzzy_ratio_at_least(a: str, b: str, threshold: float = 0.72) -> bool:
+    if not a or not b:
+        return False
+    la, lb = len(a), len(b)
+    if (2.0 * min(la, lb)) / (la + lb) < threshold:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= threshold
+
+
+def _deduplicate_raw_meeting_transcripts(
+    rows: Sequence[sqlite3.Row],
+    *,
+    ceiling: SensitivityLevel | None = None,
+) -> list[sqlite3.Row]:
+    """Drop raw `YYYY-MM-DD-HHMM-meeting.*` transcripts when a curated summary with the same timestamp is present."""
+    if not rows:
+        return []
+    curated_stamps: set[tuple[str, str]] = set()
+    for row in rows:
+        if ceiling is not None:
+            c_sens = normalize_sensitivity(str(row["chunk_sensitivity"]))
+            d_sens = normalize_sensitivity(str(row["doc_sensitivity"]))
+            eff = c_sens if c_sens.rank >= d_sens.rank else d_sens
+            if eff.rank > ceiling.rank:
+                continue
+        disp = str(row["display_name"] or "")
+        if _RAW_MEETING_TRANSCRIPT_RE.match(disp):
+            continue
+        m_cur = _MEETING_TIMESTAMP_PREFIX_RE.match(disp)
+        if m_cur:
+            curated_stamps.add((m_cur.group(1), m_cur.group(2)))
+
+    if not curated_stamps:
+        return list(rows)
+
+    deduped: list[sqlite3.Row] = []
+    for row in rows:
+        disp = str(row["display_name"] or "")
+        m_raw = _RAW_MEETING_TRANSCRIPT_RE.match(disp)
+        if m_raw and (m_raw.group(1), m_raw.group(2)) in curated_stamps:
+            continue
+        deduped.append(row)
+    return deduped
+
+
+@dataclass(frozen=True)
+class _InitiativeDocEntry:
+    """Cached metadata for one document participating in initiative/hub matching."""
+
+    doc_id: int
+    lead_chunk_id: int
+    rel_path: str
+    display_name: str
+    title_norm: str
+    stem_norm: str
+    aliases_norm: tuple[str, ...]
+    init_norm: str
+    status_norm: str
+    mtime_ns: int
+    doc_ts: float
+    is_hub: bool
+    associated_initiatives: tuple[str, ...]
+    exact_keys: frozenset[str]
+    fuzzy_targets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _InitiativeHubCache:
+    """Index-version-cached snapshot of indexed initiatives and hub documents."""
+
+    distinct_initiatives: tuple[str, ...]
+    docs_by_init: dict[str, tuple[_InitiativeDocEntry, ...]]
+    hubs_by_init: dict[str, tuple[_InitiativeDocEntry, ...]]
+    all_hubs: tuple[_InitiativeDocEntry, ...]
+
+
+def _build_hub_match_keys(
+    title_norm: str,
+    stem_norm: str,
+    aliases_norm: Sequence[str],
+    init_norm: str,
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    exact_keys: set[str] = set()
+    fuzzy_set: set[str] = set()
+
+    raw_labels = [title_norm, stem_norm, init_norm, *aliases_norm]
+    for label in raw_labels:
+        clean = (label or "").strip().lower()
+        if not clean:
+            continue
+        exact_keys.add(clean)
+        compact = _compact_alnum(clean)
+        if len(compact) >= 2:
+            exact_keys.add(compact)
+        if len(clean) >= 5 and clean not in _GENERIC_FUZZY_IGNORE:
+            fuzzy_set.add(clean)
+        if len(compact) >= 5 and compact not in _GENERIC_FUZZY_IGNORE:
+            fuzzy_set.add(compact)
+
+        words = [w for w in _TOKEN_RE.findall(clean) if w]
+        for w in words:
+            if len(w) >= 6 and w not in _STOPWORDS and w not in _GENERIC_FUZZY_IGNORE:
+                fuzzy_set.add(w)
+        for i in range(len(words) - 1):
+            w1, w2 = words[i], words[i + 1]
+            if len(w1) >= 2 and len(w2) >= 2 and (len(w1) + len(w2) >= 5):
+                phrase = f"{w1} {w2}"
+                joined = f"{w1}{w2}"
+                if phrase not in _GENERIC_FUZZY_IGNORE:
+                    fuzzy_set.add(phrase)
+                if joined not in _GENERIC_FUZZY_IGNORE:
+                    fuzzy_set.add(joined)
+
+    return frozenset(exact_keys), tuple(sorted(fuzzy_set))
+
+
+def _extract_query_initiative_probes(
+    query: str,
+) -> tuple[frozenset[str], frozenset[str], tuple[str, ...]]:
+    """Extract exact single-token probes, multi-word phrase probes, and fuzzy candidates (`len >= 5`)."""
+    raw_tokens = _TOKEN_RE.findall(query or "")
+    exact_tokens: set[str] = set()
+    lower_tokens: list[str] = []
+    for raw_tok in raw_tokens:
+        low = raw_tok.lower()
+        lower_tokens.append(low)
+        if len(low) < 2:
+            continue
+        if low in _STOPWORDS:
+            if raw_tok.isupper() and 2 <= len(raw_tok) <= 6:
+                exact_tokens.add(low)
+        else:
+            exact_tokens.add(low)
+
+    phrases: set[str] = set()
+    norm_q = normalize_link_target(query)
+    if norm_q:
+        phrases.add(norm_q)
+        compact_q = _compact_alnum(norm_q)
+        if len(compact_q) >= 2:
+            phrases.add(compact_q)
+
+    for span in (2, 3):
+        for i in range(len(lower_tokens) - span + 1):
+            slice_toks = lower_tokens[i : i + span]
+            if all(t in _STOPWORDS for t in slice_toks):
+                continue
+            phrase = " ".join(slice_toks)
+            joined = "".join(slice_toks)
+            phrases.add(phrase)
+            if len(joined) >= 2:
+                phrases.add(joined)
+
+    fuzzy_candidates: list[str] = []
+    seen_fuzzy: set[str] = set()
+    for tok in lower_tokens:
+        if len(tok) >= 5 and tok not in _STOPWORDS and tok not in _GENERIC_FUZZY_IGNORE:
+            if tok not in seen_fuzzy:
+                seen_fuzzy.add(tok)
+                fuzzy_candidates.append(tok)
+
+    for i in range(len(lower_tokens) - 1):
+        t1, t2 = lower_tokens[i], lower_tokens[i + 1]
+        if len(t1) < 2 or len(t2) < 2:
+            continue
+        if t1 in _STOPWORDS and t2 in _STOPWORDS:
+            continue
+        if len(t1) + len(t2) < 5:
+            continue
+        for cand in (f"{t1} {t2}", f"{t1}{t2}"):
+            if cand not in seen_fuzzy and cand not in _GENERIC_FUZZY_IGNORE:
+                seen_fuzzy.add(cand)
+                fuzzy_candidates.append(cand)
+
+    return frozenset(exact_tokens), frozenset(phrases), tuple(fuzzy_candidates[:32])
+
+
 class TieredVaultRetriever:
-    """Hybrid Tier 0 (FTS5 + 1-hop graph) -> Tier 1 (vector + RRF) -> Tier 2 (reranker)."""
+    """Hybrid Tier 0 (FTS5 + Initiative/Hub + 1-hop graph) -> Tier 1 (vector + RRF) -> Tier 2 (reranker)."""
 
     def __init__(
         self,
@@ -2032,6 +2483,8 @@ class TieredVaultRetriever:
         self._cached_dim: int | None = None
         self._cached_vectors: list[tuple[int, int, array.array]] = []  # (chunk_id, doc_id, vec)
         self._cache_reloads: int = 0
+        self._hub_cached_version: int | None = None
+        self._hub_cache: _InitiativeHubCache | None = None
 
     @property
     def vector_cache_reloads(self) -> int:
@@ -2046,6 +2499,242 @@ class TieredVaultRetriever:
         conn.execute("PRAGMA query_only=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
+
+    def _load_initiative_hub_cache(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        index_version: int,
+    ) -> _InitiativeHubCache:
+        with self._cache_lock:
+            if self._hub_cached_version == index_version and self._hub_cache is not None:
+                return self._hub_cache
+
+            init_rows = conn.execute(
+                "SELECT DISTINCT LOWER(TRIM(initiative)) AS init_val "
+                "FROM documents WHERE TRIM(initiative) != ''"
+            ).fetchall()
+            distinct_inits_set = {
+                str(r["init_val"]).strip().lower()
+                for r in init_rows
+                if str(r["init_val"]).strip()
+            }
+
+            where_clauses = [
+                "TRIM(d.initiative) != ''",
+                "LOWER(d.rel_path) LIKE 'initiatives/%'",
+                "LOWER(d.rel_path) LIKE '%/initiatives/%'",
+            ]
+            sql_params: list[str] = []
+            if distinct_inits_set:
+                sorted_inits = sorted(distinct_inits_set)
+                ph = ",".join("?" for _ in sorted_inits)
+                where_clauses.append(f"d.title_norm IN ({ph})")
+                sql_params.extend(sorted_inits)
+                where_clauses.append(f"d.stem_norm IN ({ph})")
+                sql_params.extend(sorted_inits)
+
+            rows = conn.execute(
+                f"""
+                SELECT d.doc_id, d.rel_path, d.display_name, d.title_norm, d.stem_norm,
+                       d.aliases_json, d.initiative, d.status, d.mtime_ns,
+                       c.chunk_id AS lead_chunk_id
+                FROM documents d
+                JOIN chunks c ON c.doc_id = d.doc_id
+                  AND c.chunk_index = (
+                      SELECT MIN(c2.chunk_index) FROM chunks c2 WHERE c2.doc_id = d.doc_id
+                  )
+                WHERE {' OR '.join(where_clauses)}
+                """,
+                tuple(sql_params),
+            ).fetchall()
+
+            docs_by_init_mut: dict[str, list[_InitiativeDocEntry]] = {}
+            hubs_by_init_mut: dict[str, list[_InitiativeDocEntry]] = {}
+            all_hubs_mut: list[_InitiativeDocEntry] = []
+
+            for row in rows:
+                rel_path = str(row["rel_path"] or "")
+                display_name = str(row["display_name"] or "")
+                title_norm = str(row["title_norm"] or "").strip().lower()
+                stem_norm = str(row["stem_norm"] or "").strip().lower()
+                init_norm = str(row["initiative"] or "").strip().lower()
+                status_norm = str(row["status"] or "").strip().lower()
+                mtime_ns = int(row["mtime_ns"] or 0)
+                doc_ts = _extract_doc_timestamp(display_name, rel_path, mtime_ns)
+                try:
+                    aliases_norm = tuple(
+                        normalize_link_target(str(a))
+                        for a in json.loads(row["aliases_json"] or "[]")
+                        if normalize_link_target(str(a))
+                    )
+                except ValueError:
+                    aliases_norm = ()
+
+                dir_parts = {p.lower() for p in Path(rel_path).parts[:-1]}
+                in_initiatives_dir = "initiatives" in dir_parts
+                is_hub = (
+                    in_initiatives_dir
+                    or (bool(init_norm) and (title_norm == init_norm or stem_norm == init_norm))
+                    or (title_norm in distinct_inits_set)
+                    or (stem_norm in distinct_inits_set)
+                )
+
+                assoc: set[str] = set()
+                if init_norm:
+                    assoc.add(init_norm)
+                if is_hub:
+                    if stem_norm in distinct_inits_set:
+                        assoc.add(stem_norm)
+                    if title_norm in distinct_inits_set:
+                        assoc.add(title_norm)
+                    for an in aliases_norm:
+                        if an in distinct_inits_set:
+                            assoc.add(an)
+
+                exact_keys, fuzzy_targets = _build_hub_match_keys(
+                    title_norm, stem_norm, aliases_norm, init_norm
+                )
+                entry = _InitiativeDocEntry(
+                    doc_id=int(row["doc_id"]),
+                    lead_chunk_id=int(row["lead_chunk_id"]),
+                    rel_path=rel_path,
+                    display_name=display_name,
+                    title_norm=title_norm,
+                    stem_norm=stem_norm,
+                    aliases_norm=aliases_norm,
+                    init_norm=init_norm,
+                    status_norm=status_norm,
+                    mtime_ns=mtime_ns,
+                    doc_ts=doc_ts,
+                    is_hub=is_hub,
+                    associated_initiatives=tuple(sorted(assoc)),
+                    exact_keys=exact_keys,
+                    fuzzy_targets=fuzzy_targets,
+                )
+
+                if init_norm:
+                    docs_by_init_mut.setdefault(init_norm, []).append(entry)
+                if is_hub:
+                    all_hubs_mut.append(entry)
+                    for ik in entry.associated_initiatives:
+                        hubs_by_init_mut.setdefault(ik, []).append(entry)
+
+            sort_key = lambda e: (-e.doc_ts, -e.mtime_ns, -e.doc_id)
+            docs_by_init = {
+                k: tuple(sorted(v, key=sort_key)) for k, v in docs_by_init_mut.items()
+            }
+            hubs_by_init = {
+                k: tuple(sorted(v, key=sort_key)) for k, v in hubs_by_init_mut.items()
+            }
+            cache = _InitiativeHubCache(
+                distinct_initiatives=tuple(sorted(distinct_inits_set)),
+                docs_by_init=docs_by_init,
+                hubs_by_init=hubs_by_init,
+                all_hubs=tuple(sorted(all_hubs_mut, key=sort_key)),
+            )
+            self._hub_cached_version = index_version
+            self._hub_cache = cache
+            return cache
+
+    def _match_initiatives_and_hubs(
+        self,
+        query: str,
+        cache: _InitiativeHubCache,
+        *,
+        folder_filter: str | None = None,
+    ) -> tuple[list[_InitiativeDocEntry], list[_InitiativeDocEntry]]:
+        """Match query against indexed initiatives & hubs via exact tokens + fuzzy SequenceMatcher."""
+        if not query or not query.strip():
+            return [], []
+        if not cache.distinct_initiatives and not cache.all_hubs:
+            return [], []
+
+        exact_tokens, phrases, fuzzy_candidates = _extract_query_initiative_probes(query)
+        exact_probe = exact_tokens | phrases
+
+        matched_inits: set[str] = set()
+        matched_hubs_by_id: dict[int, _InitiativeDocEntry] = {}
+
+        # 1. Match distinct indexed initiative tags (exact token/phrase + fuzzy for len >= 5).
+        for init_key in cache.distinct_initiatives:
+            init_compact = _compact_alnum(init_key)
+            if init_key in exact_probe or (len(init_compact) >= 2 and init_compact in exact_probe):
+                matched_inits.add(init_key)
+                continue
+            if len(init_compact) >= 5 and init_compact not in _GENERIC_FUZZY_IGNORE:
+                if any(
+                    _fuzzy_ratio_at_least(qc, tgt, 0.72)
+                    for qc in fuzzy_candidates
+                    for tgt in (init_key, init_compact)
+                ):
+                    matched_inits.add(init_key)
+
+        # 2. Match hub notes (`initiatives/` docs and initiative-named hubs) via exact + fuzzy titles/stems/aliases.
+        for hub in cache.all_hubs:
+            if not _rel_path_matches_folder(hub.rel_path, folder_filter):
+                continue
+            is_match = bool(hub.exact_keys & exact_probe)
+            if not is_match and fuzzy_candidates and hub.fuzzy_targets:
+                for qc in fuzzy_candidates:
+                    if any(_fuzzy_ratio_at_least(qc, tgt, 0.72) for tgt in hub.fuzzy_targets):
+                        is_match = True
+                        break
+            if is_match:
+                matched_hubs_by_id[hub.doc_id] = hub
+                for ik in hub.associated_initiatives:
+                    matched_inits.add(ik)
+
+        # 3. Collect all hub docs for matched initiatives.
+        for ik in sorted(matched_inits):
+            for hub in cache.hubs_by_init.get(ik, ()):
+                if _rel_path_matches_folder(hub.rel_path, folder_filter):
+                    matched_hubs_by_id.setdefault(hub.doc_id, hub)
+
+        # 4. Collect up to 12 newest active non-hub docs per matched initiative.
+        hub_doc_ids = set(matched_hubs_by_id.keys())
+        matched_active_docs: list[_InitiativeDocEntry] = []
+        seen_active_doc_ids: set[int] = set(hub_doc_ids)
+
+        for ik in sorted(matched_inits):
+            added_for_init = 0
+            # Prioritize explicit actionable task statuses (e.g. Doing / To Do / Waiting / Active / Backlog)
+            # ahead of undated or N/A reference notes so task/board queries surface live tasks first.
+            prioritized_docs = sorted(
+                cache.docs_by_init.get(ik, ()),
+                key=lambda e: (
+                    0 if e.status_norm in _ACTIONABLE_DOC_STATUSES else 1,
+                    -e.doc_ts,
+                    -e.mtime_ns,
+                    e.doc_id,
+                ),
+            )
+            for doc in prioritized_docs:
+                if added_for_init >= 12:
+                    break
+                if doc.doc_id in seen_active_doc_ids:
+                    continue
+                if doc.status_norm in _INACTIVE_DOC_STATUSES:
+                    continue
+                if not _rel_path_matches_folder(doc.rel_path, folder_filter):
+                    continue
+                seen_active_doc_ids.add(doc.doc_id)
+                matched_active_docs.append(doc)
+                added_for_init += 1
+
+        matched_hubs = sorted(
+            matched_hubs_by_id.values(),
+            key=lambda e: (-e.doc_ts, -e.mtime_ns, e.doc_id),
+        )
+        matched_active_docs.sort(
+            key=lambda e: (
+                0 if e.status_norm in _ACTIONABLE_DOC_STATUSES else 1,
+                -e.doc_ts,
+                -e.mtime_ns,
+                e.doc_id,
+            )
+        )
+        return matched_hubs, matched_active_docs
 
     def _load_vectors_cached(
         self,
@@ -2100,11 +2789,11 @@ class TieredVaultRetriever:
         self,
         query: str,
         *,
-        top_k: int = 6,
-        tier0_k: int = 50,
-        tier1_k: int = 25,
+        top_k: int = 10,
+        tier0_k: int = 60,
+        tier1_k: int = 30,
         max_chunks_per_doc: int = 2,
-        max_total_chars: int = 12000,
+        max_total_chars: int = 16000,
         folder_filter: str | None = None,
         sensitivity_ceiling: SensitivityLevel | str | None = None,
     ) -> VaultRetrievalResult:
@@ -2124,6 +2813,7 @@ class TieredVaultRetriever:
         )
 
         total_started = time.monotonic()
+        now_ts = time.time()
         timings_ms: dict[str, float] = {}
         tiers_used: list[str] = []
         fallbacks: list[str] = []
@@ -2145,19 +2835,22 @@ class TieredVaultRetriever:
             index_version = int(ver_row[0]) if ver_row and str(ver_row[0]).isdigit() else 0
 
             # ---------------------------------------------------------------
-            # Tier 0: Structural + FTS5 BM25 + 1-Hop Bidirectional Link Graph
+            # Tier 0: Initiative/Hub + Structural + FTS5 BM25 + 1-Hop Graph
             # ---------------------------------------------------------------
             t0_started = time.monotonic()
             tier0_scores: dict[int, float] = {}
             tier0_doc_by_chunk: dict[int, int] = {}
             matched_via_map: dict[int, set[str]] = {}
             graph_hop_map: dict[int, int] = {}
+            chunk_meta_by_cid: dict[int, tuple[float, float]] = {}  # cid -> (recency_boost, curation_adj)
+            chunk_ts_by_cid: dict[int, float] = {}
 
             if fts_expr:
                 fts_rows = conn.execute(
                     f"""
                     SELECT c.chunk_id, c.doc_id, d.title_norm, d.stem_norm,
                            d.initiative, d.aliases_json,
+                           d.display_name, d.rel_path, d.mtime_ns,
                            bm25(chunks_fts, 5.0, 2.5, 3.5, 4.0, 1.0) AS bm25_raw
                     FROM chunks_fts
                     JOIN chunks c ON c.chunk_id = chunks_fts.rowid
@@ -2190,13 +2883,21 @@ class TieredVaultRetriever:
                     tier0_doc_by_chunk[cid] = did
                     matched_via_map.setdefault(cid, set()).add("fts5")
                     graph_hop_map[cid] = 0
+                    dts = _extract_doc_timestamp(
+                        str(row["display_name"]), str(row["rel_path"]), int(row["mtime_ns"] or 0)
+                    )
+                    chunk_ts_by_cid[cid] = dts
+                    chunk_meta_by_cid[cid] = (
+                        _compute_recency_boost(dts, now_ts),
+                        _folder_curation_adjustment(str(row["rel_path"])),
+                    )
 
                 # Structural filename/title/initiative direct match bonus for notes whose title/initiative
                 # matches even if FTS5 missed a punctuation variant.
                 struct_rows = conn.execute(
                     f"""
                     SELECT d.doc_id, d.title_norm, d.stem_norm, d.initiative, d.aliases_json,
-                           c.chunk_id
+                           d.display_name, d.rel_path, d.mtime_ns, c.chunk_id
                     FROM documents d
                     JOIN chunks c ON c.doc_id = d.doc_id AND c.chunk_index = 0
                     WHERE 1=1{folder_sql}
@@ -2234,11 +2935,64 @@ class TieredVaultRetriever:
                         tier0_doc_by_chunk[cid] = did
                         matched_via_map.setdefault(cid, set()).add("structural")
                         graph_hop_map.setdefault(cid, 0)
+                        if cid not in chunk_meta_by_cid:
+                            dts = _extract_doc_timestamp(
+                                str(row["display_name"]),
+                                str(row["rel_path"]),
+                                int(row["mtime_ns"] or 0),
+                            )
+                            chunk_ts_by_cid[cid] = dts
+                            chunk_meta_by_cid[cid] = (
+                                _compute_recency_boost(dts, now_ts),
+                                _folder_curation_adjustment(str(row["rel_path"])),
+                            )
+
+            # Data-driven Initiative & Hub Note Expansion (exact codes + fuzzy SequenceMatcher >= 0.72).
+            hub_cache = self._load_initiative_hub_cache(conn, index_version=index_version)
+            matched_hubs, matched_active_docs = self._match_initiatives_and_hubs(
+                query, hub_cache, folder_filter=folder_filter
+            )
+            initiative_hub_cids: set[int] = set()
+            initiative_doc_cids: set[int] = set()
+
+            for hub in matched_hubs:
+                cid = hub.lead_chunk_id
+                tier0_scores[cid] = tier0_scores.get(cid, 0.0) + 12.0
+                tier0_doc_by_chunk[cid] = hub.doc_id
+                matched_via_map.setdefault(cid, set()).add("initiative_hub")
+                graph_hop_map.setdefault(cid, 0)
+                initiative_hub_cids.add(cid)
+                chunk_ts_by_cid[cid] = hub.doc_ts
+                chunk_meta_by_cid[cid] = (
+                    _compute_recency_boost(hub.doc_ts, now_ts),
+                    _folder_curation_adjustment(hub.rel_path),
+                )
+
+            for rank_idx, doc in enumerate(matched_active_docs):
+                cid = doc.lead_chunk_id
+                tier0_scores[cid] = tier0_scores.get(cid, 0.0) + max(6.0, 9.0 - rank_idx * 0.2)
+                tier0_doc_by_chunk[cid] = doc.doc_id
+                matched_via_map.setdefault(cid, set()).add("initiative")
+                graph_hop_map.setdefault(cid, 0)
+                initiative_doc_cids.add(cid)
+                chunk_ts_by_cid[cid] = doc.doc_ts
+                chunk_meta_by_cid[cid] = (
+                    _compute_recency_boost(doc.doc_ts, now_ts),
+                    _folder_curation_adjustment(doc.rel_path),
+                )
+
+            initiative_matched_count = len(initiative_hub_cids | initiative_doc_cids)
+
+            # Apply date-aware recency + curated-over-raw structural multiplier to Tier 0 scores.
+            for cid in list(tier0_scores.keys()):
+                rec_b, cur_adj = chunk_meta_by_cid.get(cid, (0.0, 0.0))
+                tier0_scores[cid] = tier0_scores[cid] * max(0.5, 1.0 + rec_b + cur_adj)
 
             tier0_ranked_ids = [
                 cid
                 for cid, _ in sorted(
-                    tier0_scores.items(), key=lambda kv: (-kv[1], kv[0])
+                    tier0_scores.items(),
+                    key=lambda kv: (-kv[1], -chunk_ts_by_cid.get(kv[0], 0.0), kv[0]),
                 )[:tier0_k]
             ]
             bm25_rank_map: dict[int, int] = {
@@ -2246,6 +3000,8 @@ class TieredVaultRetriever:
             }
             if tier0_ranked_ids:
                 tiers_used.append("tier0_fts5")
+            if initiative_matched_count > 0:
+                tiers_used.append("tier0_initiative")
 
             # 1-hop bidirectional link expansion from top 5 Tier-0 seed documents.
             seed_doc_ids: list[int] = []
@@ -2427,13 +3183,36 @@ class TieredVaultRetriever:
                         if tier1_candidates > 0:
                             tiers_used.append("tier1_vector")
 
-            # Combine candidates via RRF when Tier 1 ran, or Tier 0 ordering otherwise.
+            # Combine candidates via RRF with date-aware recency, curation, and initiative boosts.
             all_cand_ids: list[int] = []
             seen_cands: set[int] = set()
             for cid in (*tier0_ranked_ids, *graph_added_ids, *vector_rank_map.keys()):
                 if cid not in seen_cands:
                     seen_cands.add(cid)
                     all_cand_ids.append(cid)
+
+            missing_meta_cids = [cid for cid in all_cand_ids if cid not in chunk_meta_by_cid]
+            if missing_meta_cids:
+                m_ph = ",".join("?" for _ in missing_meta_cids)
+                meta_rows = conn.execute(
+                    f"""
+                    SELECT c.chunk_id, d.display_name, d.rel_path, d.mtime_ns
+                    FROM chunks c
+                    JOIN documents d ON d.doc_id = c.doc_id
+                    WHERE c.chunk_id IN ({m_ph})
+                    """,
+                    tuple(missing_meta_cids),
+                ).fetchall()
+                for mr in meta_rows:
+                    mcid = int(mr["chunk_id"])
+                    dts = _extract_doc_timestamp(
+                        str(mr["display_name"]), str(mr["rel_path"]), int(mr["mtime_ns"] or 0)
+                    )
+                    chunk_ts_by_cid[mcid] = dts
+                    chunk_meta_by_cid[mcid] = (
+                        _compute_recency_boost(dts, now_ts),
+                        _folder_curation_adjustment(str(mr["rel_path"])),
+                    )
 
             graph_rank_map = {cid: idx for idx, cid in enumerate(graph_added_ids, start=1)}
 
@@ -2445,12 +3224,31 @@ class TieredVaultRetriever:
                     score += 1.0 / (RRF_K + min(tier0_k, 8 + graph_rank_map[cid]))
                 if cid in vector_rank_map:
                     score += 1.0 / (RRF_K + vector_rank_map[cid])
+                if cid in initiative_hub_cids:
+                    score += 0.012
+                elif cid in initiative_doc_cids:
+                    score += 0.008
+                rec_b, cur_adj = chunk_meta_by_cid.get(cid, (0.0, 0.0))
+                score *= max(0.5, 1.0 + rec_b + cur_adj)
                 rrf_scores[cid] = score
 
             candidate_ids = sorted(
                 all_cand_ids,
-                key=lambda cid: (-rrf_scores[cid], bm25_rank_map.get(cid, 10**6), cid),
+                key=lambda cid: (
+                    -rrf_scores[cid],
+                    -chunk_ts_by_cid.get(cid, 0.0),
+                    bm25_rank_map.get(cid, 10**6),
+                    cid,
+                ),
             )[:tier1_k]
+
+            # Ensure matched initiative hub chunks always survive into Tier 2 reranking.
+            if initiative_hub_cids:
+                missing_hubs = [
+                    cid for cid in sorted(initiative_hub_cids) if cid not in candidate_ids
+                ]
+                if missing_hubs:
+                    candidate_ids = (missing_hubs + candidate_ids)[:tier1_k]
 
             timings_ms["tier1"] = (time.monotonic() - t1_started) * 1000.0
 
@@ -2463,7 +3261,7 @@ class TieredVaultRetriever:
                     SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading_path,
                            c.text, c.sensitivity AS chunk_sensitivity,
                            d.rel_path, d.display_name, d.title, d.tags_json,
-                           d.initiative, d.tldr, d.sensitivity AS doc_sensitivity
+                           d.initiative, d.tldr, d.mtime_ns, d.sensitivity AS doc_sensitivity
                     FROM chunks c
                     JOIN documents d ON d.doc_id = c.doc_id
                     WHERE c.chunk_id IN ({c_ph})
@@ -2474,24 +3272,31 @@ class TieredVaultRetriever:
 
             ordered_rows = [hydrated[cid] for cid in candidate_ids if cid in hydrated]
 
+            # Deduplicate raw meeting transcripts when a curated summary with same YYYY-MM-DD HHMM exists.
+            ordered_rows = _deduplicate_raw_meeting_transcripts(ordered_rows, ceiling=ceiling)
+
             # ---------------------------------------------------------------
             # Tier 2: Cross-Encoder Reranker Classifier
             # ---------------------------------------------------------------
             t2_started = time.monotonic()
             rerank_by_cid: dict[int, RerankScore] = {}
+            rerank_eff_score: dict[int, float] = {}
             tier2_candidates = 0
 
             if self.reranker is None:
                 fallbacks.append("tier2_disabled")
             elif ordered_rows:
-                rerank_docs = [
-                    (
-                        f"{r['title']} — {r['heading_path']}\n{r['text']}"
+                rerank_docs: list[str] = []
+                for r in ordered_rows:
+                    header = (
+                        f"{r['title']} — {r['heading_path']}"
                         if r["heading_path"]
-                        else f"{r['title']}\n{r['text']}"
+                        else f"{r['title']}"
                     )
-                    for r in ordered_rows
-                ]
+                    init_label = str(r["initiative"] or "").strip()
+                    if init_label:
+                        header = f"[Initiative: {init_label}] {header}"
+                    rerank_docs.append(f"{header}\n{r['text']}")
                 try:
                     rr_scores = self.reranker.rerank(query, rerank_docs)
                     for rs in rr_scores:
@@ -2499,20 +3304,44 @@ class TieredVaultRetriever:
                             cid = int(ordered_rows[rs.index]["chunk_id"])
                             rerank_by_cid[cid] = rs
                             matched_via_map.setdefault(cid, set()).add("rerank")
+                            rec_b, cur_adj = chunk_meta_by_cid.get(cid, (0.0, 0.0))
+                            init_b = (
+                                0.30
+                                if cid in initiative_hub_cids
+                                else (0.18 if cid in initiative_doc_cids else 0.0)
+                            )
+                            # Additive structural floor ensures concise matched initiative hub
+                            # and active task cards are not drowned out by long verbose transcripts
+                            # whose raw cross-encoder logits skew higher solely from length.
+                            init_add = (
+                                0.35
+                                if cid in initiative_hub_cids
+                                else (0.18 if cid in initiative_doc_cids else 0.0)
+                            )
+                            rerank_eff_score[cid] = (
+                                rs.calibrated_score * max(0.5, 1.0 + rec_b + cur_adj + init_b)
+                                + init_add
+                            )
                     tier2_candidates = len(rerank_by_cid)
                     if tier2_candidates > 0:
                         tiers_used.append("tier2_rerank")
                         ordered_rows.sort(
                             key=lambda r: (
-                                -(
-                                    rerank_by_cid[int(r["chunk_id"])].raw_score
-                                    if int(r["chunk_id"]) in rerank_by_cid
-                                    else -1e9
-                                ),
+                                -rerank_eff_score.get(int(r["chunk_id"]), -1e9),
                                 -rrf_scores.get(int(r["chunk_id"]), 0.0),
+                                -chunk_ts_by_cid.get(int(r["chunk_id"]), 0.0),
                                 int(r["chunk_id"]),
                             )
                         )
+                        # Guarantee at least one matched initiative hub chunk stays at the front
+                        # when an explicit initiative matched in Tier 0.
+                        if initiative_hub_cids:
+                            hub_rows = [r for r in ordered_rows if int(r["chunk_id"]) in initiative_hub_cids]
+                            if hub_rows:
+                                lead_hub = hub_rows[0]
+                                ordered_rows = [lead_hub] + [
+                                    r for r in ordered_rows if int(r["chunk_id"]) != int(lead_hub["chunk_id"])
+                                ]
                 except Exception as exc:
                     fallbacks.append(f"tier2_rerank_error:{type(exc).__name__}")
 
@@ -2559,7 +3388,7 @@ class TieredVaultRetriever:
 
                 rs = rerank_by_cid.get(cid)
                 rrf_val = rrf_scores.get(cid, 0.0)
-                final_score = rs.calibrated_score if rs is not None else rrf_val
+                final_score = rerank_eff_score[cid] if cid in rerank_eff_score else rrf_val
 
                 final_chunks.append(
                     RetrievedChunk(
@@ -2611,6 +3440,7 @@ class TieredVaultRetriever:
                 highest_sensitivity=highest_sens,
                 filtered_by_sensitivity=filtered_by_sensitivity,
                 index_version=index_version,
+                initiative_matched=initiative_matched_count,
             )
             return VaultRetrievalResult(
                 query=query,
