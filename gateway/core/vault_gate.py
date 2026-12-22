@@ -1441,11 +1441,19 @@ def extract_prior_conversation_turns(
     return tuple(selected_rev)
 
 
+_MD_FILENAME_REF_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9 _.-]{2,90})\.md\b", re.IGNORECASE)
+
+
 def build_contextualized_search_query(
     user_request: str,
     prior_turns: Sequence[tuple[str, str]],
 ) -> str:
-    """Expand short/referential follow-up queries with salient keywords from the prior user turn."""
+    """Expand short/referential follow-ups with recent user keywords AND persistent thread anchors.
+
+    Scans up to the last 6 prior turns so a short pivot (e.g. "now let's move onto the
+    adapter thing") keeps the overarching thread topic/initiative even if the immediately
+    preceding turn was a tangent (such as formatting or sending a document).
+    """
     cleaned = (user_request or "").strip()
     if not cleaned or not prior_turns:
         return cleaned
@@ -1454,18 +1462,66 @@ def build_contextualized_search_query(
     if not is_followup:
         return cleaned
 
-    prev_user_text = ""
-    for role, text in reversed(prior_turns):
-        if str(role).strip().lower() == "user" and (text or "").strip():
-            prev_user_text = text.strip()
-            break
-    if not prev_user_text:
-        return cleaned
-
     _, cur_tokens = build_safe_fts5_query(cleaned)
     cur_set = set(cur_tokens)
-    _, prev_tokens = build_safe_fts5_query(prev_user_text)
-    extra = [tok for tok in prev_tokens if tok not in cur_set][:12]
+
+    recent_turns = list(prior_turns)[-6:]
+    last_user_tokens: list[str] = []
+    for role, text in reversed(recent_turns):
+        if str(role).strip().lower() == "user" and (text or "").strip():
+            _, last_user_tokens = build_safe_fts5_query(text.strip())
+            break
+
+    # Collect persistent thread anchors across recent user + assistant turns:
+    # 1. Tokens recurring in >= 2 prior turns
+    # 2. Uppercase 2..6-char initiative/project acronyms (e.g. MOD, COT, GFG, API)
+    # 3. Stem tokens from .md filenames cited in the last 2 assistant turns
+    turn_freq: dict[str, int] = {}
+    acronym_anchors: list[str] = []
+    file_stem_tokens: list[str] = []
+    assistant_seen = 0
+
+    for role, raw_text in reversed(recent_turns):
+        txt = (raw_text or "").strip()
+        if not txt:
+            continue
+        role_low = str(role).strip().lower()
+        _, t_toks = build_safe_fts5_query(txt[:1500])
+        for tok in set(t_toks):
+            turn_freq[tok] = turn_freq.get(tok, 0) + 1
+        for acro in re.findall(r"\b([A-Z]{2,6})\b", txt[:1500]):
+            low = acro.lower()
+            if low not in cur_set and low not in acronym_anchors and low not in {"the", "and", "for", "not", "yes", "pdf", "png", "url", "utc", "cet"}:
+                acronym_anchors.append(low)
+        if role_low == "assistant" and assistant_seen < 2:
+            assistant_seen += 1
+            for m in _MD_FILENAME_REF_RE.finditer(txt[:2000]):
+                _, stem_toks = build_safe_fts5_query(m.group(1))
+                for st in stem_toks:
+                    if st not in cur_set and st not in file_stem_tokens:
+                        file_stem_tokens.append(st)
+
+    recurring = [
+        tok
+        for tok, cnt in sorted(turn_freq.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt >= 2 and tok not in cur_set
+    ]
+
+    extra: list[str] = []
+    for bucket in (
+        acronym_anchors[:4],
+        recurring[:6],
+        [t for t in last_user_tokens if t not in cur_set][:8],
+        file_stem_tokens[:4],
+    ):
+        for tok in bucket:
+            if tok not in cur_set and tok not in extra:
+                extra.append(tok)
+            if len(extra) >= 14:
+                break
+        if len(extra) >= 14:
+            break
+
     if not extra:
         return cleaned
     return f"{cleaned} {' '.join(extra)}"

@@ -154,9 +154,17 @@ _WORK_GOVERNANCE_CUE_RE = re.compile(
     r"proposal|poc|adapter|protocol|specification|spec|contract|platform|"
     r"portal|integration|api|endpoint|milestone|stakeholder|backlog|"
     r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
-    r"workflow|gateway|connector)\b",
+    r"workflow|gateway|connector|standard|standards|norm|standaard|"
+    r"richtlijn|fhir|hl7|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
     re.IGNORECASE,
 )
+_RECENT_CALL_CUE_RE = re.compile(
+    r"\b(?:just\s+(?:got\s+done|finished|had)\s+(?:with\s+)?(?:the\s+|a\s+)?(?:call|meeting|sync)|"
+    r"call\s+with|meeting\s+with|notes?\s+from\s+(?:the\s+|my\s+)?(?:call|meeting)|"
+    r"had\s+a\s+call|net\s+gebeld|gesprek\s+met|overleg\s+met|call\s+notes?)\b",
+    re.IGNORECASE,
+)
+_DATED_MEETING_FILE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[- ]\d{4}(?:\b|-)")
 _B2B_HEALTH_DOMAIN_RE = re.compile(
     r"\b(?:patient|patients|health|healthcare|clinical|medical)\b",
     re.IGNORECASE,
@@ -2042,6 +2050,7 @@ class VaultIndexer:
         *,
         batch_size: int = 32,
         ignore_embed_errors: bool = False,
+        trust_stat_cache: bool = False,
     ) -> SyncStats:
         """Incrementally sync vault files into SQLite + FTS5 + optional embeddings."""
         started = time.monotonic()
@@ -2067,13 +2076,23 @@ class VaultIndexer:
             seen_rel_paths: set[str] = set()
 
             for root_idx, rel_path, real_file, st in discovered:
+                existing = existing_rows.get(rel_path)
+                if (
+                    trust_stat_cache
+                    and existing is not None
+                    and int(existing["mtime_ns"]) == st.st_mtime_ns
+                    and int(existing["size_bytes"]) == st.st_size
+                ):
+                    seen_rel_paths.add(rel_path)
+                    unchanged += 1
+                    continue
+
                 raw_bytes = self._read_bounded_bytes(real_file)
                 if raw_bytes is None:
                     skipped += 1
                     continue
 
                 sha256 = hashlib.sha256(raw_bytes).hexdigest()
-                existing = existing_rows.get(rel_path)
 
                 if existing is not None and existing["sha256"] == sha256:
                     seen_rel_paths.add(rel_path)
@@ -2844,6 +2863,7 @@ class TieredVaultRetriever:
             graph_hop_map: dict[int, int] = {}
             chunk_meta_by_cid: dict[int, tuple[float, float]] = {}  # cid -> (recency_boost, curation_adj)
             chunk_ts_by_cid: dict[int, float] = {}
+            recent_call_cids: set[int] = set()
 
             if fts_expr:
                 fts_rows = conn.execute(
@@ -2904,6 +2924,75 @@ class TieredVaultRetriever:
                     """,
                     folder_params,
                 ).fetchall()
+
+                # Fuzzy query-token rescue for fast dictation / transposition typos (e.g. `adatper` -> `adapter`,
+                # `spreadshet` -> `spreadsheet`) against indexed document titles/stems/initiatives.
+                vocab: set[str] = set()
+                matched_tokens_in_titles: set[str] = set()
+                for row in struct_rows:
+                    t_norm = str(row["title_norm"])
+                    s_norm = str(row["stem_norm"])
+                    i_norm = str(row["initiative"]).strip().lower()
+                    for w in re.findall(r"[a-z0-9]{4,}", f"{t_norm} {s_norm} {i_norm}"):
+                        vocab.add(w)
+                    for tok in query_tokens:
+                        if tok == i_norm or tok in t_norm or tok in s_norm:
+                            matched_tokens_in_titles.add(tok)
+
+                rescued_tokens: list[str] = []
+                if vocab:
+                    vocab_list = sorted(vocab)
+                    existing_tok_set = set(query_tokens)
+                    for tok in query_tokens:
+                        if len(tok) < 5 or tok in matched_tokens_in_titles:
+                            continue
+                        for cand in difflib.get_close_matches(tok, vocab_list, n=2, cutoff=0.80):
+                            if cand not in existing_tok_set and cand not in rescued_tokens:
+                                rescued_tokens.append(cand)
+                                if len(rescued_tokens) >= 6:
+                                    break
+                        if len(rescued_tokens) >= 6:
+                            break
+
+                effective_query_tokens = tuple(list(query_tokens) + rescued_tokens)
+                if rescued_tokens:
+                    rescue_fts = " OR ".join(f'"{t}"' for t in rescued_tokens)
+                    rescue_rows = conn.execute(
+                        f"""
+                        SELECT c.chunk_id, c.doc_id, d.title_norm, d.stem_norm,
+                               d.initiative, d.display_name, d.rel_path, d.mtime_ns,
+                               bm25(chunks_fts, 5.0, 2.5, 3.5, 4.0, 1.0) AS bm25_raw
+                        FROM chunks_fts
+                        JOIN chunks c ON c.chunk_id = chunks_fts.rowid
+                        JOIN documents d ON d.doc_id = c.doc_id
+                        WHERE chunks_fts MATCH ?{folder_sql}
+                        ORDER BY bm25_raw ASC
+                        LIMIT ?
+                        """,
+                        (rescue_fts, *folder_params, tier0_k),
+                    ).fetchall()
+                    for rrow in rescue_rows:
+                        cid = int(rrow["chunk_id"])
+                        did = int(rrow["doc_id"])
+                        bm25_pos = max(0.0, -float(rrow["bm25_raw"])) * 0.85
+                        tier0_scores[cid] = max(tier0_scores.get(cid, 0.0), bm25_pos + 1.0)
+                        tier0_doc_by_chunk[cid] = did
+                        matched_via_map.setdefault(cid, set()).add("fts5_fuzzy")
+                        graph_hop_map.setdefault(cid, 0)
+                        if cid not in chunk_meta_by_cid:
+                            dts = _extract_doc_timestamp(
+                                str(rrow["display_name"]),
+                                str(rrow["rel_path"]),
+                                int(rrow["mtime_ns"] or 0),
+                            )
+                            chunk_ts_by_cid[cid] = dts
+                            chunk_meta_by_cid[cid] = (
+                                _compute_recency_boost(dts, now_ts),
+                                _folder_curation_adjustment(str(rrow["rel_path"])),
+                            )
+
+                wants_recent_call = bool(_RECENT_CALL_CUE_RE.search(query))
+
                 for row in struct_rows:
                     title_norm = str(row["title_norm"])
                     stem_norm = str(row["stem_norm"])
@@ -2918,22 +3007,37 @@ class TieredVaultRetriever:
                     struct_bonus = 0.0
                     if norm_q and norm_q in (title_norm, stem_norm, init_norm, *aliases_norm):
                         struct_bonus += 4.0
-                    elif query_tokens:
+                    elif effective_query_tokens:
                         hits = sum(
                             1
-                            for tok in query_tokens
+                            for tok in effective_query_tokens
                             if tok == init_norm
                             or re.search(rf"\b{re.escape(tok)}\b", title_norm)
                             or re.search(rf"\b{re.escape(tok)}\b", stem_norm)
                         )
                         if hits:
                             struct_bonus += 1.5 * hits
+                    # Recent-call boost: when the user explicitly references a call/meeting
+                    # that just ended, elevate dated meeting notes from the last 48 hours.
+                    is_recent_call_match = False
+                    if wants_recent_call and _DATED_MEETING_FILE_RE.match(str(row["display_name"])):
+                        dts_call = _extract_doc_timestamp(
+                            str(row["display_name"]),
+                            str(row["rel_path"]),
+                            int(row["mtime_ns"] or 0),
+                        )
+                        if dts_call > 0.0 and max(0.0, (now_ts - dts_call) / 86_400.0) <= 2.0:
+                            struct_bonus += 5.5
+                            is_recent_call_match = True
                     if struct_bonus > 0.0:
                         cid = int(row["chunk_id"])
                         did = int(row["doc_id"])
                         tier0_scores[cid] = tier0_scores.get(cid, 0.0) + struct_bonus
                         tier0_doc_by_chunk[cid] = did
                         matched_via_map.setdefault(cid, set()).add("structural")
+                        if is_recent_call_match:
+                            recent_call_cids.add(cid)
+                            matched_via_map[cid].add("recent_call")
                         graph_hop_map.setdefault(cid, 0)
                         if cid not in chunk_meta_by_cid:
                             dts = _extract_doc_timestamp(
@@ -3242,13 +3346,14 @@ class TieredVaultRetriever:
                 ),
             )[:tier1_k]
 
-            # Ensure matched initiative hub chunks always survive into Tier 2 reranking.
-            if initiative_hub_cids:
-                missing_hubs = [
-                    cid for cid in sorted(initiative_hub_cids) if cid not in candidate_ids
+            # Ensure matched initiative hub chunks and explicit recent-call notes always survive into Tier 2.
+            preserved_t0 = sorted(initiative_hub_cids | recent_call_cids)
+            if preserved_t0:
+                missing_preserved = [
+                    cid for cid in preserved_t0 if cid not in candidate_ids
                 ]
-                if missing_hubs:
-                    candidate_ids = (missing_hubs + candidate_ids)[:tier1_k]
+                if missing_preserved:
+                    candidate_ids = (missing_preserved + candidate_ids)[:tier1_k]
 
             timings_ms["tier1"] = (time.monotonic() - t1_started) * 1000.0
 
@@ -3316,7 +3421,11 @@ class TieredVaultRetriever:
                             init_add = (
                                 0.35
                                 if cid in initiative_hub_cids
-                                else (0.18 if cid in initiative_doc_cids else 0.0)
+                                else (
+                                    0.25
+                                    if cid in recent_call_cids
+                                    else (0.18 if cid in initiative_doc_cids else 0.0)
+                                )
                             )
                             rerank_eff_score[cid] = (
                                 rs.calibrated_score * max(0.5, 1.0 + rec_b + cur_adj + init_b)
@@ -3382,16 +3491,17 @@ class TieredVaultRetriever:
                             if row_sens == SensitivityLevel.STRICT and cal < 0.05:
                                 filtered_by_sensitivity += 1
                                 continue
-                            if cal < 0.015 and cid not in initiative_doc_cids:
+                            if cal < 0.005 and cid not in initiative_doc_cids and cid not in recent_call_cids:
                                 continue
                             pruned_rows.append(row)
                         if pruned_rows:
                             ordered_rows = pruned_rows
 
-                    # 3. Dominant-document expansion: when #1 reranked non-strict doc is a strong
-                    #    match (>= 0.45) and caller allows multi-chunk docs (max_chunks_per_doc >= 2),
-                    #    pull sibling sections in natural chunk_index order so plans/drafts aren't
-                    #    chopped to 2 isolated fragments.
+                    # 3. Dominant-document expansion: when #1 reranked non-strict curated doc is a
+                    #    strong match (>= 0.45) and caller allows multi-chunk docs (max_chunks_per_doc >= 2),
+                    #    pull up to 4 sibling sections in natural chunk_index order so plans/drafts aren't
+                    #    chopped to 2 fragments — while skipping raw/dated meeting transcripts so they
+                    #    never starve other distinct documents.
                     if ordered_rows and max_chunks_per_doc >= 2:
                         top_row = ordered_rows[0]
                         top_cid = int(top_row["chunk_id"])
@@ -3400,9 +3510,15 @@ class TieredVaultRetriever:
                         top_c_sens = normalize_sensitivity(str(top_row["chunk_sensitivity"]))
                         top_d_sens = normalize_sensitivity(str(top_row["doc_sensitivity"]))
                         top_eff_sens = top_c_sens if top_c_sens.rank >= top_d_sens.rank else top_d_sens
-                        if top_cal >= 0.45 and top_eff_sens != SensitivityLevel.STRICT:
+                        top_heading_low = str(top_row["heading_path"] or "").lower()
+                        top_name = str(top_row["display_name"] or "")
+                        is_transcript_doc = (
+                            "transcript" in top_heading_low
+                            or bool(_DATED_MEETING_FILE_RE.match(top_name))
+                        )
+                        if top_cal >= 0.45 and top_eff_sens != SensitivityLevel.STRICT and not is_transcript_doc:
                             dominant_doc_id = int(top_row["doc_id"])
-                            dominant_doc_cap = min(top_k, max(max_chunks_per_doc, 6))
+                            dominant_doc_cap = min(top_k, max(max_chunks_per_doc, 4))
                             sib_rows = conn.execute(
                                 """
                                 SELECT c.chunk_id, c.doc_id, c.chunk_index, c.heading_path,
