@@ -103,11 +103,13 @@ svg.arch { display: block; width: 100%; max-width: 600px; height: auto; margin-i
 .cost { color: var(--dim); font-size: 13px; }
 .gap { margin-top: 8px; }
 
-/* FYI: never looks like a control */
+/* FYI: never looks like a control or a quote */
 .fyis { display: grid; gap: 11px; }
-.fyi { display: grid; grid-template-columns: 18px 1fr; gap: 0 9px; padding: 1px 0 1px 11px; border-left: 2px solid var(--line); font-size: 14px; line-height: 1.45; color: var(--dim); }
+.fyi { display: grid; grid-template-columns: 18px 1fr; gap: 0 10px; font-size: 14px; line-height: 1.45; color: var(--dim); }
 .fyi > .i { width: 18px; height: 18px; margin-top: 1px; } .fyi b { color: var(--ink); font-weight: 600; }
-.fyi.warn { border-left-color: var(--amber); } .fyi.warn > .i { color: var(--amber); }
+.fyi > .i { color: var(--main); } .fyi.warn > .i { color: var(--amber); }
+.fyis.soft { gap: 12px; padding: 13px 14px; border-radius: var(--r); background: color-mix(in srgb, var(--soft) 72%, transparent); }
+.fyis.pair { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); margin-bottom: 9px; }
 .prot { display: grid; gap: 7px; padding: 11px 13px; border-radius: var(--r); background: color-mix(in srgb, var(--soft) 72%, transparent); font-size: 14px; }
 .prot > .hd > .i { color: var(--main); margin-right: 4px; } .prot h3 { font-size: 15px; }
 .prot code { color: var(--ink); }
@@ -118,6 +120,10 @@ svg.arch { display: block; width: 100%; max-width: 600px; height: auto; margin-i
 .how b { color: var(--ink); } .how .ex { display: block; margin-top: 4px; line-height: 1.9; color: var(--ink); }
 .pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px 1px 5px; border-radius: 99px; background: color-mix(in srgb, var(--ok) 13%, transparent); color: var(--ok); font-size: 12px; line-height: 1.5; font-weight: 600; white-space: nowrap; }
 .pill .i { width: 13px; height: 13px; stroke-width: 2.8; }
+button.pill { position: relative; min-height: 24px; border: 1px solid color-mix(in srgb, var(--ok) 42%, transparent); font-family: inherit; }
+button.pill::after { content: ""; position: absolute; inset: -8px -3px; }
+button.pill:hover, button.pill[aria-expanded=true] { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 24%, transparent); }
+button.pill.need { border-color: color-mix(in srgb, var(--dim) 42%, transparent); } button.pill.need:hover, button.pill.need[aria-expanded=true] { border-color: var(--dim); background: color-mix(in srgb, var(--dim) 24%, transparent); }
 .pill.need, .pill.plan { padding-left: 8px; background: color-mix(in srgb, var(--dim) 13%, transparent); color: var(--dim); }
 .pill.plan { white-space: normal; border-radius: 8px; padding-block: 2px; }
 
@@ -128,6 +134,7 @@ svg.arch { display: block; width: 100%; max-width: 600px; height: auto; margin-i
 .info:hover, .info[aria-expanded=true] { background: color-mix(in srgb, var(--blue) 16%, transparent); }
 #pop { position: absolute; z-index: 30; width: min(330px, calc(100vw - 24px)); padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r); background: var(--page); color: var(--ink); box-shadow: 0 8px 28px rgb(0 0 0 / .2); font-size: 13.5px; line-height: 1.5; }
 #pop b { display: block; margin-bottom: 3px; font-size: 14px; } #pop p + p { margin-top: 7px; } #pop p { color: var(--dim); }
+#pop dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin: 5px 0 0; } #pop dt { color: var(--dim); } #pop dd { margin: 0; } #pop code { font-size: 12.5px; }
 
 /* Controls */
 .btn.sm { min-height: 36px; padding: 4px 12px; font-size: 14px; } .btn .i { width: 18px; height: 18px; }
@@ -194,8 +201,11 @@ svg.arch { display: block; width: 100%; max-width: 600px; height: auto; margin-i
 .cd, .cp { grid-column: 2 / -1; } .cd { font-size: 13px; line-height: 1.4; color: var(--dim); }
 .cp { display: grid; gap: 7px; margin-top: 6px; } .cp ol { display: grid; gap: 9px; } .cp li { display: grid; gap: 5px; font-size: 13px; } .cp li > .hd { font-weight: 600; }
 .cmd { padding: 9px 12px; border-radius: var(--r); background: var(--soft); font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.dev { border: 1px solid var(--line); border-radius: var(--r); } .dev summary { min-height: 44px; padding: 6px 12px; font-size: 14px; } .dev > div { display: grid; gap: 8px; padding: 0 12px 12px; }
-.dev pre { font-size: 12px; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+pre.py { font-size: 12px; white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+.own { display: grid; gap: 8px; }
+.ram { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.45; } .ram caption { padding-bottom: 6px; text-align: left; font-size: 14px; font-weight: 650; }
+.ram th, .ram td { padding: 8px 12px 8px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; } .ram th { white-space: nowrap; font-weight: 650; } .ram td { color: var(--dim); } .ram td:last-child { padding-right: 0; }
+.ram b { display: block; color: var(--ink); font-weight: 600; }
 .build { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; } .build pre { flex-basis: 100%; }
 
 /* Gateway demo, diffs and config */
@@ -214,7 +224,10 @@ dialog::backdrop { background: rgb(8 16 16 / .5); }
 .md ul { padding-left: 20px; list-style: disc; } .md .todo { list-style: none; margin-left: -18px; } .md pre { font: 12.5px/1.6 var(--mono); color: var(--dim); white-space: pre-wrap; } .md table { border-collapse: collapse; width: 100%; font-size: 13.5px; } .md td, .md th { padding: 5px 8px 5px 0; border-bottom: 1px solid var(--line); text-align: left; }
 
 /* Loop diagram */
-.zone { fill: var(--soft); opacity: .55; }
+.frame { fill: color-mix(in srgb, var(--soft) 55%, transparent); stroke: color-mix(in srgb, var(--main) 60%, var(--line)); stroke-width: 1.75; }
+.now .frame { stroke: var(--main); stroke-width: 3; fill: color-mix(in srgb, var(--main) 9%, var(--page)); }
+.tag { fill: color-mix(in srgb, var(--main) 13%, var(--page)); } .now .tag { fill: color-mix(in srgb, var(--main) 24%, var(--page)); }
+.sp { fill: color-mix(in srgb, var(--ok) 13%, var(--page)); stroke: color-mix(in srgb, var(--ok) 45%, transparent); }
 .bx { fill: var(--page); stroke: var(--line); stroke-width: 1.25; }
 .jail { fill: color-mix(in srgb, var(--blue) 8%, transparent); stroke: var(--blue); stroke-width: 2; stroke-dasharray: 7 4; }
 .arch text { fill: var(--ink); } .arch .h { font-weight: 650; font-size: 13px; } .arch .s { fill: var(--dim); }
@@ -222,14 +235,15 @@ dialog::backdrop { background: rgb(8 16 16 / .5); }
 .arch .e { fill: var(--dim); }
 .arch .n { fill: var(--on-main); font-weight: 700; font-size: 12px; } .nb { fill: var(--main); }
 .g { fill: none; stroke: var(--dim); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.g.m { stroke: var(--main); } .g.b { stroke: var(--blue); } .g.o { opacity: .28; } .g.w { stroke: var(--on-main); stroke-width: 2.4; }
+.g.m { stroke: var(--main); } .g.a { stroke: var(--amber); } .g.r { stroke: var(--bad); } .g.b { stroke: var(--blue); } .g.o { opacity: .28; } .g.w { stroke: var(--on-main); stroke-width: 2.4; }
 .ln { fill: none; stroke: var(--dim); stroke-width: 1.7; }
 .now .bx { stroke: var(--main); stroke-width: 2; fill: color-mix(in srgb, var(--main) 9%, var(--page)); }
 .now .ln { stroke: var(--main); stroke-width: 2.3; } .now .jail { stroke-width: 3; } .arch .now .e { fill: var(--main); }
 .live .ln { stroke: var(--main); stroke-dasharray: 7 5; animation: run 1s linear infinite; }
-.risk .ln { stroke: var(--amber); stroke-dasharray: 6 4; animation: none; } .risk .bx { stroke: var(--amber); }
+.risk .sp { fill: color-mix(in srgb, var(--amber) 15%, var(--page)); stroke: color-mix(in srgb, var(--amber) 55%, transparent); }
+.shut .sp { fill: color-mix(in srgb, var(--bad) 13%, var(--page)); stroke: color-mix(in srgb, var(--bad) 55%, transparent); }
 .stop .bx { stroke: var(--bad); stroke-width: 2.5; fill: color-mix(in srgb, var(--bad) 12%, var(--page)); }
-.ghost rect { fill: none; stroke: var(--line); stroke-width: 1.25; stroke-dasharray: 2 5; } .arch .ghost text { fill: var(--dim); }
+.ghost rect { fill: var(--surface); stroke: var(--line); stroke-width: 1.25; stroke-dasharray: 2 5; } .arch .ghost text { fill: var(--dim); }
 .enter .now { animation: in .35s ease-out; }
 @keyframes in { from { opacity: 0; transform: translateY(6px); } }
 @keyframes run { to { stroke-dashoffset: -12; } }
@@ -386,16 +400,17 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
 
     <section data-step="3" aria-labelledby="h3s" hidden>
       <div class="intro"><h2 id="h3s" tabindex="-1">3. Configure mirror and sandbox</h2>
-        <p>Privacy Shield makes a masked copy of your folders: the Masked Mirror. The agent only ever sees that copy.</p></div>
+        <p>The <b>Masked Mirror</b> is a copy of your folders with private details replaced. The <b>Sandbox</b> is a locked room around it. The agent works in there.</p></div>
       <div class="body">
+        <div><div class="sub"><h3>Included automatically</h3></div>
+          <div class="fyis soft">
+            <div class="fyi"><span data-ic="sync"></span><div><b>Incremental sync</b> <span data-i="sync"></span><br>Later runs update only the files that changed.</div></div>
+            <div class="fyi"><span data-ic="map"></span><div><b>Restore map</b> <span data-i="map"></span><br>Links <span class="tok">PERSON_1</span> to the real name. It stays on your device.</div></div>
+            <div class="fyi"><span data-ic="box"></span><div><b>OS Sandbox boundaries</b> <span data-i="sandbox"></span><br>macOS enforces the walls: no internet, no other files.</div></div>
+          </div></div>
         <div><div class="sub"><div class="hd"><h3 id="entl">What gets masked</h3><span data-i="masking"></span></div><small>Tap to change</small></div><div class="ents" id="ents" role="group" aria-labelledby="entl"></div>
           <p class="cost gap" id="entcost" role="status"></p></div>
         <div class="build"><button class="btn go" type="button" id="build"><span data-ic="mirror"></span><span id="buildt">Build Mirror</span></button><span class="dim" id="bstate" role="status"></span><pre class="cmd" id="blog" hidden></pre></div>
-        <div class="fyis">
-          <div class="fyi"><span data-ic="sync"></span><div><b>Incremental sync</b> <span data-i="sync"></span><br>Later runs update only the files that changed.</div></div>
-          <div class="fyi"><span data-ic="map"></span><div><b>Restore map</b> <span data-i="map"></span><br>Links <span class="tok">PERSON_1</span> to the real name. It stays on your device.</div></div>
-          <div class="fyi"><span data-ic="box"></span><div><b>The Sandbox</b> <span data-i="sandbox"></span><br>A locked room around the mirror: no internet, no other files.</div></div>
-        </div>
       </div>
     </section>
 
@@ -404,13 +419,17 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
         <p>Agents also need live accounts and tools. Each connector masks its results on your device first.</p></div>
       <div class="body">
         <div><div class="sub"><h3>Tools</h3><small id="tools" role="status"></small></div><ul class="cons" id="inc"></ul></div>
-        <div><div class="sub"><h3>Your accounts and actions</h3><small>You connect these</small></div><ul class="cons" id="opt"></ul></div>
-        <details class="dev"><summary><span data-ic="plus"></span>Build your own connector (Developer API)</summary><div>
-          <p class="cost">Give <code>PrivacyMcpHandlers</code> your own function. Here, <code>search_comms</code> searches a CRM.</p>
-          <pre class="cmd" tabindex="0" aria-label="Python example" id="devpy"></pre>
+        <div><div class="sub"><h3>Your accounts and history</h3><small>You connect these</small></div><ul class="cons" id="opt"></ul></div>
+        <fieldset aria-label="Common built-in actions"><div class="sub"><div class="hd"><h3>Common built-in actions</h3><span data-i="act"></span></div><small>Included out of the box</small></div>
+          <div class="fyis pair">
+            <div class="fyi"><span data-ic="term"></span><div><b>Repo tests and checks</b><br>Runs your project's own tests or check script.</div></div>
+            <div class="fyi"><span data-ic="act"></span><div><b>Standard task hooks</b><br>Creates or updates a task in your task app.</div></div></div>
+          <div class="grid three" id="act"></div></fieldset>
+        <div class="own"><div class="hd"><h3>Add your own custom connectors &amp; actions</h3><span data-i="own"></span></div>
+          <p class="cost">Write a Python function and pass it in. The kit masks and leak-checks what it returns.</p>
+          <pre class="cmd py" tabindex="0" aria-label="Python example" id="devpy"></pre>
           <p class="cost">Then add the script to your agent's MCP settings:</p>
-          <pre class="cmd" tabindex="0" aria-label="JSON example" id="devjson"></pre>
-          <p class="cost">The 11 tool names are fixed. Your function plugs into one of them and gets its masking and leak check for free.</p></div></details>
+          <pre class="cmd py" tabindex="0" aria-label="JSON example" id="devjson"></pre></div>
       </div>
     </section>
 
@@ -421,9 +440,9 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
         <div><div class="sub"><div class="hd"><h3>Job 1: Mask and leak-check your prompt</h3><span data-i="guard"></span></div></div>
           <dl class="demo"><dt>You type</dt><dd>Dear <span class="real">Alex Demo</span>, your refund goes to <span class="real">NL00 DEMO 0123 4567 89</span><span id="typed" hidden> with key <span class="real">ghp_…</span></span></dd><dt>Goes out</dt><dd id="sent" role="status"></dd></dl>
           <p class="gap"><button class="btn sm" type="button" id="leak" aria-pressed="false"></button></p></div>
-        <fieldset aria-label="Engine for sensitive work"><div class="sub"><div class="hd"><h3>Job 2: Route sensitive (<code>STRICT</code>) work</h3><span data-i="route"></span></div></div>
-          <p class="cost" style="margin-bottom:8px">“What did my last blood test say?” matches a STRICT note, so it skips the cloud model. Pick an engine for sensitive work:</p>
-          <div class="grid three" id="llm"></div></fieldset>
+        <fieldset aria-label="Route for sensitive work"><div class="sub"><div class="hd"><h3>Job 2: Route sensitive (<code>STRICT</code>) work</h3><span data-i="route"></span></div></div>
+          <p class="cost" style="margin-bottom:8px">“What did my last blood test say?” matches a STRICT note. Pick what happens then:</p>
+          <div class="grid" id="llm"></div></fieldset>
         <div id="llmx"></div>
       </div>
     </section>
@@ -439,7 +458,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     </section>
 
     <section data-step="7" aria-labelledby="h7s" hidden>
-      <div class="intro"><h2 id="h7s" tabindex="-1">7. Local Reconciler and Git</h2>
+      <div class="intro"><h2 id="h7s" tabindex="-1">7. Local Reconciler</h2>
         <p>The <b>Privacy Shield Local Reconciler</b> brings the work back. It is part of the gateway on your device. <span data-i="reconciler"></span></p></div>
       <div class="body">
         <ol class="how" id="back"></ol>
@@ -469,6 +488,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
       <p>A public page holds nothing private. The risk is what goes into the query, so private details come out of the query before it is sent. You can also turn search off.</p></div></details>
     <details><summary><span data-ic="chip"></span>When does the Local LLM or ZDR engine take over?</summary><div class="ans">
       <p>When the notes that match your question are all <code>STRICT</code>. The question then skips the cloud model. If no engine answers, the request stops. It never falls back to the cloud model.</p>
+      <p>With <b>Approve case by case</b>, no engine takes over. The request stops and names the notes, and you decide per note.</p>
       <p>If only some matches are <code>STRICT</code>, those are left out and the rest is used masked.</p>
       <p>This works on <em>files</em>. Sensitive facts you type yourself go out masked, unless you use the <code>local</code> preset.</p></div></details>
     <details><summary><span data-ic="stop"></span>How does the Leak Guard block a leak?</summary><div class="ans">
@@ -532,13 +552,26 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     comms: ["Messages & Calendar", "Lets the agent look up a chat, mail or appointment when a task needs it. Results are masked first. It reads only: it cannot send.", "Personal channels are searched only when a task needs them."],
     bridge: ["Why a local bridge?", "Hosted aggregators route all your Gmail, Slack and WhatsApp through one third-party cloud company.", "A local bridge like Omnilord pulls messages straight to your device via direct, non-AI pathways first. So only your local masker or local model reads them."],
     threads: ["Past AI threads", "Finds earlier AI chats, so you do not have to explain things twice. You choose which history to connect. Results are masked."],
-    act: ["Safe Host Actions", "Four small jobs may run outside the Sandbox without asking: create a task, update a task, run tests, run a check.", "Everything else waits for your OK. Commits and pushes have their own setting in step 7."],
+    act: ["Common built-in actions", "These are just the common starter hooks that come out of the box: run_tests, run_verify, create_task and update_task. They run on your real project, outside the Sandbox. Add your own below.", "Your host setup links them to your test runner and task app. Until then, each action is saved as a proposal.", "Commits and pushes have their own setting in step 7."],
+    own: ["Your own connectors and actions", "A connector plugs your function into one of the 11 fixed tool names, such as search_comms. An action goes through propose_action with a name you choose.", "Your own action names always wait for your OK, also on Auto-safe. Your host setup runs them after you approve."],
     guard: ["Mask, then check", "A new prompt is not in the mirror, so it is masked here. The Leak Guard then scans the finished message once more.", "If a key, IBAN or real name is still in it, the request stops with 0 bytes sent."],
-    route: ["Sensitive routing", "Applies when every note that matches your question is STRICT. The request never falls back to the cloud model."],
+    route: ["Sensitive routing", "Applies when every note that matches your question is STRICT. The request never falls back to the cloud model by itself."],
     run: ["Where the agent works", "The agent has no path to your real folders. It reads, tests and edits only the masked copy. Step 7 brings its edits back."],
     reconciler: ["Privacy Shield Local Reconciler", "The return leg of the loop. It runs on your device, inside the same local gateway you started in step 1. The cloud model never sees its output."],
     git: ["Git commits and pushes", "Git runs on your real project, after the Local Reconciler has applied the edits. The agent has no git password or key.", "A force-push always asks, whatever you pick."],
     config: ["Generated config", "These are real ControlCenterSettings fields. You can set the same choices in the live dashboard.", "Your folders, channel list, history, app and drivers live in your host setup, not in this file."]
+  };
+
+  /* ---------- Badge popovers: what is installed, as [label, value, is code] ---------- */
+  var MODS = {
+    table: [["Module", "gateway/core/schema_exec.py", 1], ["Runs on", "SQLite from the Python standard library"], ["Tool", "analyze_table", 1]],
+    exec: [["Module", "gateway/core/masked_mirror.py", 1], ["Runs on", "macOS sandbox-exec (Seatbelt)"], ["Tool", "sandbox_exec", 1]],
+    img: [["Module", "gateway/core/vision_reader.py", 1], ["Runs on", "Your local vision model, or Tesseract OCR if you have it"], ["Tool", "read_image", 1]],
+    web: [["Module", "gateway/core/web_search.py", 1], ["Runs on", "DuckDuckGo, without cookies or an API key"], ["Tools", "web_search, web_fetch", 1]],
+    browser: [["Module", "gateway/core/browser_agent.py", 1], ["Driver", "OpenCode Browse, linked by your host setup"], ["Tool", "web_browse", 1]],
+    desk: [["Module", "gateway/core/desktop_agent.py", 1], ["Driver", "macOS Accessibility (AX+SoM), linked by your host setup"], ["Tool", "desktop_act", 1]],
+    comms: [["Module", "gateway/core/privacy_mcp.py", 1], ["You add", "A local bridge, such as Omnilord"], ["Tools", "search_comms, get_calendar", 1]],
+    threads: [["Module", "gateway/core/privacy_mcp.py", 1], ["Runs on", "A local SQLite FTS5 search index"], ["You add", "Your chat history, as thread_search_fn"], ["Tool", "search_threads", 1]]
   };
 
   /* ---------- Choices. Settings objects hold real ControlCenterSettings fields. ---------- */
@@ -565,8 +598,13 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   var PICK = {
     llm: {
       local: ["chip", "Local LLM on your device", "0 cloud bytes. Weaker than a frontier model.", { strict_file_policy: "auto_local", local_chat_url: "http://127.0.0.1:8080", openweight_zdr_enabled: false }],
-      zdr: ["zdr", "Zero-Data-Retention API", "Stronger, but the text leaves your device.", { strict_file_policy: "auto_local", openweight_zdr_enabled: true, openweight_zdr_model: "z-ai/glm-5.3" }],
-      block: ["stop", "Block STRICT", "No answer. It tells you which notes matched.", { strict_file_policy: "block_and_notify", openweight_zdr_enabled: false }] },
+      zdr: ["zdr", "Zero-Data-Retention API", "Stronger, but the text leaves your device. For example OpenRouter ZDR or Venice AI.", { strict_file_policy: "auto_local", openweight_zdr_enabled: true, openweight_zdr_model: "z-ai/glm-5.3" }],
+      ask: ["ask", "Approve case by case", "Most permissive. You OK each sensitive note before its masked text leaves.", { strict_file_policy: "allow_masked", require_confirmation_gate: true, openweight_zdr_enabled: false }],
+      block: ["stop", "Block STRICT", "Strictest. Nothing leaves. It tells you which notes matched.", { strict_file_policy: "block_and_notify", openweight_zdr_enabled: false }] },
+    act: {
+      ask: ["eye", "Ask", "You approve every action.", { sandbox_action_approval: "ask_always" }],
+      auto: ["bolt", "Auto-safe", "These run without asking. Anything else asks.", { sandbox_action_approval: "auto_safe" }],
+      off: ["stop", "Off", "No actions outside the Sandbox, and no git.", { sandbox_action_approval: "off" }] },
     app: { t3: ["chat", "T3 Code", "Chat app with Gemini."], cli: ["term", "Terminal / CLI", "Gemini in your shell."] },
     edit: {
       ask: ["eye", "Ask before applying", "You see every diff first.", { sandbox_edit_approval: "ask", sandbox_allow_edits: true }],
@@ -597,12 +635,11 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     browser: ["web", "Private Local Browser", "Opens signed-in pages on your device.", 1, { browser_interaction_mode: "read_only" }, { browser_interaction_mode: "off" }],
     desk: ["desk", "Desktop Control", "Works in your Mac apps, with limits.", 1, { desktop_control_mode: "interactive_confirm" }, { desktop_control_mode: "off" }],
     comms: ["chat", "Messages & Calendar", "Finds chats, mail and appointments.", "Needs a local bridge"],
-    threads: ["hist", "Past AI threads", "Finds your earlier AI chats.", "Needs your history", {}, {}],
-    act: ["act", "Safe Host Actions", "Creates tasks and runs checks for you.", "Optional", { sandbox_action_approval: "auto_safe" }, { sandbox_action_approval: "off" }]
+    threads: ["hist", "Past AI threads", "Finds your earlier AI chats.", "Needs your history", {}, {}]
   };
   var BASE = {
-    balanced: { t: "Balanced", s: { posture: "balanced", default_preset: "safe-frontier", require_confirmation_gate: true }, readable: [], pick: { edit: "ask", git: "ask", llm: "local", app: "t3" }, on: { table: 1, exec: 1, img: 1, web: 1, browser: 1, desk: 0, comms: 1, threads: 0, act: 1 } },
-    full: { t: "Full Assistant", s: { posture: "fast", default_preset: "auto", require_confirmation_gate: false }, readable: ["ORG", "LOC", "DATE", "AMOUNT"], pick: { edit: "auto", git: "commit", llm: "local", app: "t3" }, on: { table: 1, exec: 1, img: 1, web: 1, browser: 1, desk: 1, comms: 1, threads: 0, act: 1 } }
+    balanced: { t: "Balanced", s: { posture: "balanced", default_preset: "safe-frontier", require_confirmation_gate: true }, readable: [], pick: { edit: "ask", git: "ask", llm: "local", act: "auto", app: "t3" }, on: { table: 1, exec: 1, img: 1, web: 1, browser: 1, desk: 0, comms: 1, threads: 0 } },
+    full: { t: "Full Assistant", s: { posture: "fast", default_preset: "auto", require_confirmation_gate: false }, readable: ["ORG", "LOC", "DATE", "AMOUNT"], pick: { edit: "auto", git: "commit", llm: "local", act: "auto", app: "t3" }, on: { table: 1, exec: 1, img: 1, web: 1, browser: 1, desk: 1, comms: 1, threads: 0 } }
   };
   var LAST = 7, step = 1, preset, S, on, mask, sel, allow, words, chan, bridge, drv, built = false, timer = 0, leak = false;
   var copy = function (o) { return Object.assign({}, o); };
@@ -620,7 +657,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   var browserOn = function () { return on.web && on.browser; }, execOn = function () { return on.exec && !is("edit", "read"); };
   var commsOn = function () { return on.comms && bridge; };
   var anyChat = function () { return CHAN.some(function (c) { return c[0] !== "cal" && chan[c[0]]; }); };
-  var toolCount = function () { return (on.table ? 1 : 0) + (execOn() ? 1 : 0) + (on.img ? 1 : 0) + (on.web ? 2 : 0) + (browserOn() ? 1 : 0) + (on.desk ? 1 : 0) + (commsOn() && anyChat() ? 1 : 0) + (commsOn() && chan.cal ? 1 : 0) + (on.threads ? 1 : 0) + (on.act ? 1 : 0); };
+  var toolCount = function () { return (on.table ? 1 : 0) + (execOn() ? 1 : 0) + (on.img ? 1 : 0) + (on.web ? 2 : 0) + (browserOn() ? 1 : 0) + (on.desk ? 1 : 0) + (commsOn() && anyChat() ? 1 : 0) + (commsOn() && chan.cal ? 1 : 0) + (on.threads ? 1 : 0) + (is("act", "off") ? 0 : 1); };
   var drvRow = function (k) { return SEL[k][1].filter(function (r) { return r[0] === drv[k]; })[0]; };
 
   function settings() {
@@ -632,7 +669,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     if (on.browser && preset === "full") out.browser_interaction_mode = "interactive_confirm";
     if (on.web) add(drvRow("web")[3]);
     out.comms_personal_mode = on.comms && CHAN.some(function (c) { return c[2] && chan[c[0]]; }) ? "on_demand" : "off";
-    ["llm", "edit", "git"].forEach(function (k) { add(PICK[k][S[k]][3]); });
+    ["llm", "act", "edit", "git"].forEach(function (k) { add(PICK[k][S[k]][3]); });
     return out;
   }
 
@@ -649,15 +686,15 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     var c = CON[k], extra = SEL[k] ? select(k) : "";
     if (k === "comms") extra = '<ol><li><span class="hd">1. Connect a local bridge ' + info("bridge") + '</span><span><button class="btn sm" type="button" id="bridge" aria-pressed="false">' + ic("link") + '<span id="bridget"></span></button></span></li><li id="chans"><span id="chl" style="font-weight:600">2. Choose what the agent may search</span><div class="togs" role="group" aria-labelledby="chl">' +
       CHAN.map(function (h) { return '<button class="tog" type="button" data-chan="' + h[0] + '">' + ic("check") + h[1] + "</button>"; }).join("") + '</div><span class="cost" id="chnote"></span></li></ol>';
-    return '<li data-row="' + k + '">' + ic(c[0]) + '<div class="ct"><b class="t">' + c[1] + "</b>" + info(k) + (c[3] === 1 ? '<span class="pill">' + ic("check") + "Pre-installed</span>" : '<span class="pill need">' + c[3] + "</span>") + '</div><button class="sw" type="button" role="switch" data-sw="' + k + '" aria-label="' + c[1] + '"></button><span class="cd">' + c[2] + ' <span data-state="' + k + '"></span></span>' + (extra ? '<div class="cp" data-panel="' + k + '">' + extra + "</div>" : "") + "</li>";
+    return '<li data-row="' + k + '">' + ic(c[0]) + '<div class="ct"><b class="t">' + c[1] + "</b>" + info(k) + '<button class="pill' + (c[3] === 1 ? "" : " need") + '" type="button" data-mod="' + k + '" aria-expanded="false" aria-label="' + (c[3] === 1 ? "Pre-installed" : c[3]) + ": what " + c[1].replace("&", "and") + ' uses">' + (c[3] === 1 ? ic("check") + "Pre-installed" : c[3]) + "</button>" + '</div><button class="sw" type="button" role="switch" data-sw="' + k + '" aria-label="' + c[1] + '"></button><span class="cd">' + c[2] + ' <span data-state="' + k + '"></span></span>' + (extra ? '<div class="cp" data-panel="' + k + '">' + extra + "</div>" : "") + "</li>";
   }
   each("[data-ic]", function (e) { e.outerHTML = ic(e.dataset.ic); });
   each("[data-i]", function (e) { e.outerHTML = info(e.dataset.i); });
   $("preset").innerHTML = [["balanced", "Balanced"], ["full", "Full Assistant"]].map(function (i) { return '<label><input type="radio" name="preset" value="' + i[0] + '">' + i[1] + "</label>"; }).join("");
   $("ents").innerHTML = ENTS.map(function (e) { return '<button class="ent" type="button" data-ent="' + e[0] + '">' + ic(e[1]) + "<span>" + e[2] + "</span><small></small></button>"; }).join("");
-  ["llm", "app", "edit", "git"].forEach(function (k) { $(k).innerHTML = picks(k); });
+  ["llm", "app", "act", "edit", "git"].forEach(function (k) { $(k).innerHTML = picks(k); });
   $("inc").innerHTML = ["table", "exec", "img", "web", "browser", "desk"].map(conn).join("");
-  $("opt").innerHTML = ["comms", "threads", "act"].map(conn).join("");
+  $("opt").innerHTML = ["comms", "threads"].map(conn).join("");
   function two(kind, key, label) { return '<div class="seg" role="group" aria-label="' + label + '"><button type="button" data-' + kind + '="' + key + '" data-v="strict">Keep STRICT</button><button type="button" data-' + kind + '="' + key + '" data-v="allow">Allow masked</button></div>'; }
   $("sens").innerHTML = NOTES.map(function (g) {
     return '<div class="group"><div class="gh"><button class="exp" type="button" aria-expanded="false" aria-controls="g-' + g.id + '">' + ic("chev", "ch") + ic(g.ic) + "<div>" + g.t + " <span>· " + g.f.length + ' notes</span> <span data-mix="' + g.id + '"></span></div></button>' + two("grp", g.id, "All " + g.t + " notes") + '</div><ul id="g-' + g.id + '" hidden>' +
@@ -669,10 +706,16 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     "from gateway.core.privacy_mcp import PrivacyMcpHandlers, PrivacyMcpServer",
     "",
     'def search_my_crm(query, top_k, scope="work"):',
-    '    hits = [{"title": "Ticket 42", "snippet": "Reply to alex@demo.example"}]',
-    "    return hits[:top_k]  # the kit masks this before the agent sees it",
+    '    hits = [{"title": "Ticket 42", "snippet": "Mail alex@demo.example"}]',
+    "    return hits[:top_k]       # masked before the agent sees it",
     "",
-    "handlers = PrivacyMcpHandlers(settings=ControlCenterSettings(), comms_search_fn=search_my_crm)",
+    "def run_my_action(action):    # has .kind, .title and .args",
+    '    return {"ok": True, "output": f"Done: {action.title}"}',
+    "",
+    "handlers = PrivacyMcpHandlers(",
+    "    settings=ControlCenterSettings(),",
+    "    comms_search_fn=search_my_crm,",
+    "    action_executor_fn=run_my_action)",
     "PrivacyMcpServer(handlers).serve_stdio()"].join("\n");
   $("devjson").textContent = '{ "mcpServers": { "privacy-shield": {\n    "command": "python3", "args": ["my_shield.py"] } } }';
 
@@ -680,8 +723,9 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   var pop = $("pop"), popFor = null;
   function closePop() { if (!popFor) return; popFor.setAttribute("aria-expanded", "false"); popFor.removeAttribute("aria-describedby"); popFor = null; pop.hidden = true; }
   function openPop(b) {
-    closePop(); var d = INFO[b.dataset.info]; pop.textContent = ""; pop.appendChild(el("b", d[0]));
+    closePop(); var mod = b.dataset.mod, d = mod ? [CON[mod][1]] : INFO[b.dataset.info]; pop.textContent = ""; pop.appendChild(el("b", d[0]));
     d.slice(1).forEach(function (t) { pop.appendChild(el("p", t)); });
+    if (mod) { var dl = pop.appendChild(el("dl")); MODS[mod].forEach(function (m) { dl.appendChild(el("dt", m[0])); var dd = dl.appendChild(el("dd", m[2] ? null : m[1])); if (m[2]) dd.appendChild(el("code", m[1])); }); }
     pop.hidden = false; popFor = b; b.setAttribute("aria-expanded", "true"); b.setAttribute("aria-describedby", "pop");
     var r = b.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight, vw = document.documentElement.clientWidth;
     var up = r.bottom + 8 + h > innerHeight && r.top - 8 - h > 0;
@@ -689,10 +733,10 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     pop.style.top = (up ? r.top - 8 - h : r.bottom + 8) + scrollY + "px";
   }
   document.addEventListener("click", function (e) {
-    var b = e.target.closest(".info");
+    var b = e.target.closest(".info, [data-mod]");
     if (b) { e.preventDefault(); if (popFor === b) closePop(); else openPop(b); } else if (!pop.contains(e.target)) closePop();
   });
-  document.addEventListener("focusin", function (e) { if (e.target.matches(".info:focus-visible") && popFor !== e.target) openPop(e.target); else if (popFor && e.target !== popFor && !pop.contains(e.target)) closePop(); });
+  document.addEventListener("focusin", function (e) { if (e.target.matches(".info:focus-visible, [data-mod]:focus-visible") && popFor !== e.target) openPop(e.target); else if (popFor && e.target !== popFor && !pop.contains(e.target)) closePop(); });
   document.addEventListener("keydown", function (e) { if (e.key === "Escape") closePop(); });
   addEventListener("resize", closePop);
 
@@ -714,72 +758,81 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   $("mx").addEventListener("click", function () { $("modal").close(); });
   $("modal").addEventListener("click", function (e) { if (e.target === this) this.close(); });
 
-  /* ---------- Loop diagram ---------- */
-  var WIDE = { w: 560, h: 562, zone: [1, 1, 558, 460],
-    hub: [204, 212, 154, 106], proj: [14, 34, 148, 78], jail: [204, 26, 342, 140], jx: [534, 47], mir: [216, 60, 150, 80], ag: [400, 60, 134, 80],
-    con: [396, 212, 150, 106], ico: function (i) { return [412 + (i % 4) * 33, 246 + (i >> 2) * 25, 18]; }, cs: [408, 307, "start"], loc: [426, 354, 120, 92], zdr: [426, 506, 120, 50],
-    gw: [176, 354, 222, 92], cloud: [110, 506, 288, 50], rec: [14, 212, 164, 106],
-    e: { mask: ["M162 88H213", 183, 70, "copy", "middle", [187, 88]], conn: ["M467 212V143", 483, 194, "masked", "start", [467, 189]], files: ["M369 100H397", 0, 0, "", "", null, 1],
-      turns: ["M414 140V186H377V351", 369, 203, "turns", "end"], send: ["M287 446V503", 295, 490, "checked text", "start"], strict: ["M398 400H423", 0, 0, ""], strictz: ["M398 400H486V503", 493, 440, "STRICT", "start"],
-      ret: ["M110 531H60V321", 68, 490, "placeholders", "start"], home: ["M88 212V115", 96, 168, "real names", "start"] } };
-  var SLIM = { w: 344, h: 626, zone: [1, 1, 342, 545],
-    hub: [182, 30, 150, 60], proj: [12, 30, 150, 60], jail: [40, 122, 292, 108], jx: [322, 142], mir: [50, 152, 130, 68], ag: [202, 152, 120, 68],
-    con: [112, 270, 220, 64], ico: function (i) { return [122 + i * 25.5, 304, 18]; }, cs: [322, 290, "end"], loc: [224, 364, 108, 80], zdr: [224, 572, 108, 48],
-    gw: [40, 364, 160, 80], cloud: [12, 572, 200, 48], rec: [12, 472, 184, 62],
-    e: { mask: ["M148 90V149", 162, 111, "copy", "start", [148, 107]], conn: ["M270 270V223", 256, 257, "masked", "end", [270, 251]], files: ["M183 186H199", 0, 0, "", "", null, 1],
-      turns: ["M212 220V240H76V361", 84, 257, "turns", "start"], send: ["M190 444V456H206V569", 213, 562, "checked", "start"], strict: ["M200 404H221", 0, 0, ""], strictz: ["M200 404H280V569", 287, 440, "STRICT", "start"],
-      ret: ["M60 572V537", 68, 560, "placeholders", "start"], home: ["M24 472V93", 0, 0, ""] } };
-  var L = null, AT = { mask: 3, conn: 4, strict: 5, strictz: 5, files: 6, turns: 6, send: 6, ret: 7, home: 7 };
+  /* ---------- Loop diagram ----------
+     Outer frame = your device. Edge: path, [label x, y, text, anchor], [badge x, y, icon], arrow at both ends. */
+  var WIDE = { w: 560, h: 606, dev: [11, 11, 538, 465], ttl: [28, 34], prot: [330, 19, 206, 23],
+    proj: [24, 54, 248, 66], con: [288, 54, 248, 66], ico: function (i) { return [300 + i * 28, 90, 18]; },
+    rec: [24, 156, 176, 70], jail: [24, 256, 512, 108], jt: [84, 277], jx: [236, 277], mir: [36, 288, 240, 64], res: [292, 288, 232, 64],
+    you: [24, 402, 104, 56], gw: [196, 410, 340, 86], pill: [208, 446, 316, 38], ag: [196, 544, 340, 54], out: [24, 500],
+    e: { copy: ["M232 120V285", [250, 178, "masked copy"], [232, 174, "shield"]], conn: ["M440 120V285", [458, 178, "masked"], [440, 174, "shield"]],
+      ret: ["M60 288V229", [69, 246, "edits"]], home: ["M60 156V123", [69, 143, "real names back"]],
+      ask: ["M128 425H193", [158, 407, "prompt", "middle"], [155, 425, "shield"]], reply: ["M196 449H131", [161, 470, "reply", "middle"], [167, 449, "loop"]],
+      work: ["M236 407V355", [246, 391, "edits"], null, 1], call: ["M440 407V355", [450, 391, "calls tools"], null, 1], cloud: ["M366 499V541", [378, 525, "placeholders only"], null, 1] } };
+  var SLIM = { w: 344, h: 668, dev: [11, 11, 322, 514], ttl: [26, 33], prot: [24, 41, 206, 23],
+    proj: [20, 74, 164, 78], con: [196, 74, 128, 78], ico: function (i) { return [207 + (i % 4) * 28, 105 + (i >> 2) * 22, 17]; },
+    rec: [20, 188, 138, 66], jail: [20, 284, 304, 108], jt: [54, 305], jx: [190, 305], mir: [30, 316, 154, 66], res: [192, 316, 122, 66],
+    you: [20, 436, 80, 60], gw: [148, 440, 176, 112], pill: [157, 496, 158, 46], ag: [20, 602, 304, 56], out: [20, 552],
+    e: { copy: ["M173 152V313", [189, 192, "masked copy"], [173, 188, "shield"]], conn: ["M292 152V313", [276, 236, "masked", "end"], [292, 232, "shield"]],
+      ret: ["M42 316V257", [51, 275, "edits"]], home: ["M42 188V155", [51, 175, "real names back"]],
+      ask: ["M100 461H145", [120, 430, "prompt", "middle"], [119, 461, "shield"]], reply: ["M148 486H103", [124, 509, "reply", "middle"], [128, 486, "loop"]],
+      work: ["M162 437V385", [171, 421, "edits"], null, 1], call: ["M268 437V385", [277, 421, "tools"], null, 1], cloud: ["M250 555V599", [239, 582, "placeholders only", "end"], null, 1] } };
+  var L = null, AT = { copy: 3, conn: 4, ask: 5, work: 6, call: 6, cloud: 6, ret: 7, home: 7, reply: 7 };
+  /* What the Gateway does with STRICT work: icon, title, note, colour, title in the narrow drawing */
+  var ROUTE = { local: ["chip", "Local LLM", "0 cloud bytes", ""], zdr: ["zdr", "ZDR API", "leaves device", "risk"], ask: ["ask", "Ask case by case", "0 bytes until OK", "risk"], block: ["stop", "Blocked", "0 bytes", "shut", "Blocked · 0 bytes"] };
   var shown = function (n) { return n < step || (n === step && (n !== 3 || built)); };
   function rect(r, c, rx) { return '<rect class="' + (c || "") + '" x="' + r[0] + '" y="' + r[1] + '" width="' + r[2] + '" height="' + r[3] + '" rx="' + (rx || 8) + '"/>'; }
   function txt(x, y, c, t, a) { return '<text class="' + c + '" x="' + x + '" y="' + y + '"' + (a ? ' text-anchor="' + a + '"' : "") + ">" + t + "</text>"; }
   function use(n, x, y, s, c) { return '<use href="#i-' + n + '" class="g ' + (c || "") + '" x="' + x + '" y="' + y + '" width="' + s + '" height="' + s + '"/>'; }
   function badge(n, r) { var x = r[0] + 1, y = r[1] + 1; return '<circle class="nb" cx="' + x + '" cy="' + y + '" r="9.500"/>' + txt(x, y + 4.200, "n", n, "middle"); }
-  function box(n, r, icon, title, subs, cls) {
-    var s = rect(r, "bx") + use(icon, r[0] + 11, r[1] + 9, 17, "m") + txt(r[0] + 34, r[1] + 22, "h", title);
-    subs.forEach(function (t, i) { s += txt(r[0] + 12, r[1] + 41 + i * 17, "s", t); });
-    return '<g class="' + (cls || "") + '">' + s + "</g>" + (n ? badge(n, r) : "");
+  function box(n, r, icon, title, subs) {
+    var s = rect(r, "bx") + use(icon, r[0] + 9, r[1] + 10, 15, "m") + txt(r[0] + 28, r[1] + 22, "h", title);
+    subs.forEach(function (t, i) { s += txt(r[0] + 12, r[1] + 41 + i * 16, "s", t); });
+    return s + (n ? badge(n, r) : "");
   }
-  function edge(k, cls) {
+  function edge(k) {
     if (!shown(AT[k])) return "";
-    var e = L.e[k], cur = AT[k] === step, m = "url(#" + (cls ? "ar" : cur || (step >= 6 && AT[k] >= 6) ? "an" : "aa") + ")", b = e[5];
-    return '<g class="' + (cur ? "now " : "") + (step >= 6 && AT[k] >= 6 ? "live " : "") + (cls || "") + '"><path class="ln" d="' + e[0] + '" marker-end="' + m + '"' + (e[6] ? ' marker-start="' + m + '"' : "") + "/>" + (e[3] ? txt(e[1], e[2], "e", e[3], e[4]) : "") +
-      (b ? '<circle class="nb" cx="' + b[0] + '" cy="' + b[1] + '" r="10"/>' + use("shield", b[0] - 6.500, b[1] - 6.500, 13, "w") : "") + "</g>";
+    var e = L.e[k], t = e[1], b = e[2], cur = AT[k] === step, live = step >= 6 && AT[k] >= 6, m = "url(#" + (cur || live ? "an" : "aa") + ")";
+    return '<g class="' + (cur ? "now " : "") + (live ? "live" : "") + '"><path class="ln" d="' + e[0] + '" marker-end="' + m + '"' + (e[3] ? ' marker-start="' + m + '"' : "") + "/>" + txt(t[0], t[1], "e", k === "work" && is("edit", "read") ? "reads" : t[2], t[3]) +
+      (b ? '<circle class="nb" cx="' + b[0] + '" cy="' + b[1] + '" r="10"/>' + use(b[2], b[0] - 6.500, b[1] - 6.500, 13, "w") : "") + "</g>";
   }
   function grp(n, html) { return '<g class="' + (n === step ? "now" : "") + '">' + html + "</g>"; }
   function ghost(r, t) { return '<g class="ghost">' + rect(r) + txt(r[0] + r[2] / 2, r[1] + r[3] / 2 + 4, "", t, "middle") + "</g>"; }
+  function pill(small) {
+    var p = L.pill, o = leak ? ["stop", "Leak found", "0 bytes sent", "shut", "Leak · 0 bytes"] : ROUTE[S.llm], mid = p[1] + p[3] / 2, tone = { risk: "a", shut: "r" }[o[3]] || "m";
+    return '<g class="' + o[3] + '">' + rect(p, "sp", 10) + use(o[0], p[0] + 9, mid - 8, 16, tone) + (small ? txt(p[0] + 32, mid - 4, "s", leak ? "Prompt" : "STRICT work") + txt(p[0] + 32, mid + 13, "h", o[4] || o[1]) :
+      txt(p[0] + 32, mid + 4, "s", leak ? "Prompt" : "STRICT") + txt(p[0] + 84, mid + 4, "h", o[1]) + txt(p[0] + p[2] - 11, mid + 4, "s", o[2], "end")) + "</g>";
+  }
   var CAPS = {
-    1: function () { return "The engine sits in the middle. Every shield badge you see later is a place where it masks."; },
+    1: function () { return "The outer frame is Privacy Shield, on your own device. Each shield badge you see later is a place where it masks."; },
     2: function () { var n = sel.length; return n + (n === 1 ? " folder" : " folders") + " selected. Nothing is copied or sent yet."; },
-    3: function () { return built ? "Mirror and Sandbox are live. The agent gets a masked copy, never the originals." : "Press Build Mirror to light up this part of the loop."; },
-    4: function () { return "Account data passes a shield badge before it reaches the Sandbox."; },
-    5: function () { return leak ? "Blocked. The Gateway stopped the message and sent 0 bytes." : { local: "The Gateway is the last stop before the cloud. STRICT work stays on your device.", zdr: "The Gateway is the last stop before the cloud. The ZDR API sits outside your device.", block: "The Gateway is the last stop before the cloud. STRICT work stops here." }[S.llm]; },
-    6: function () { return "The cloud model gets placeholders for everything you masked."; },
-    7: function () { return "Loop closed. Real names come back only on your device."; }
+    3: function () { return built ? "The masked copy sits in the Sandbox. Your originals stay in your folders." : "Press Build Mirror to light up this part of the loop."; },
+    4: function () { return "Folders and connectors are both your private data. Both pass a shield badge before they enter the Sandbox."; },
+    5: function () { return leak ? "Blocked. The Gateway stopped the message and sent 0 bytes." : "The Gateway checks everything that goes to the cloud agent. " + { local: "STRICT work stays with your Local LLM.", zdr: "STRICT work goes to your ZDR API, outside your device.", ask: "STRICT work waits for your OK per note.", block: "STRICT work stops here." }[S.llm]; },
+    6: function () { return "The agent reaches in through the Gateway. It sees placeholders for everything you masked."; },
+    7: function () { return is("edit", "read") ? "Edits are read-only, so no files come back. Replies still get real names back on your device." : "Loop closed: Masked Mirror, Local Reconciler, your folders. Real names come back only on your device."; }
   };
   function draw(enter) {
-    var small = L === SLIM, zdr = is("llm", "zdr"), names = chosen().map(function (p) { return p.p.split("/").pop(); }), h = rect(L.zone, "zone", 12) + txt(14, 20, "s", "Your device");
-    h += grp(1, box(1, L.hub, "shield", "Privacy Shield", small ? ["finds and masks"] : ["rules find details", "+ GLiNER add-on", "Always Protected"]));
-    h += step < 2 ? ghost(L.proj, "Your folders") : grp(2, box(2, L.proj, "folder", "Your folders", small ? [names.length + " selected"] : names.length > 2 ? [names[0], "+ " + (names.length - 1) + " more"] : names));
+    var small = L === SLIM, read = is("edit", "read"), n = sel.length, names = chosen().map(function (p) { return p.p.split("/").pop(); });
+    var h = grp(1, rect(L.dev, "frame", 14) + use("shield", L.ttl[0], L.ttl[1] - 14, 18, "m") + txt(L.ttl[0] + 24, L.ttl[1], "h", "Privacy Shield · on your device") +
+      rect(L.prot, "tag", 11) + use("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m") + txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always Protected: keys, IDs")) + badge(1, L.dev);
+    h += step < 2 ? ghost(L.proj, "Your folders") : grp(2, box(2, L.proj, "folder", "Your folders", n > 2 ? [names[0], "+ " + (n - 1) + " more"] : names));
     if (shown(3)) {
-      h += grp(3, rect(L.jail, "jail", 12) + use("box", L.jail[0] + 13, L.jail[1] + 7, 17, "b") + txt(L.jail[0] + 35, L.jail[1] + 21, "j", "Sandbox") + txt(L.jx[0], L.jx[1], "x", small ? "✕ internet" : "✕ internet\u00a0\u00a0 ✕ outside files", "end") + badge(3, L.jail) +
-        box(0, L.mir, "mirror", small ? "Mirror" : "Masked Mirror", [mask.PERSON ? "PERSON_1" : "names readable", !hasNotes() ? "no STRICT notes" : strictLeft() ? "STRICT left out" : "notes masked"]));
-      if (step < 6) h += ghost(L.ag, "Agent");
-    } else h += ghost(L.jail, "Mirror and Sandbox");
-    h += edge("mask");
-    var icons = [["table", on.table], ["term", execOn()], ["image", on.img], ["find", on.web], ["web", browserOn()], ["desk", on.desk], ["chat", commsOn()], ["act", on.act]];
-    h += shown(4) ? grp(4, box(4, L.con, "plug", "Connectors", []) + icons.map(function (c, i) { var p = L.ico(i); return use(c[0], p[0], p[1], p[2], c[1] ? "" : "o"); }).join("") + txt(L.cs[0], L.cs[1], "s", small ? "masked here" : "masked on device", L.cs[2])) + edge("conn") : ghost(L.con, "Connectors");
+      h += grp(3, rect(L.jail, "jail", 12) + use("box", L.jt[0], L.jt[1] - 13, 16, "b") + txt(L.jt[0] + 21, L.jt[1], "j", "Sandbox") + txt(L.jx[0] + (small ? 0 : 16), L.jx[1], "x", small ? "✕ internet" : "✕ internet\u00a0\u00a0 ✕ other files") + badge(3, L.jail) +
+        box(0, L.mir, "mirror", "Masked Mirror", [mask.PERSON ? "PERSON_1" : "names readable", !hasNotes() ? "no STRICT notes" : strictLeft() ? "STRICT left out" : "notes masked"]));
+    } else h += ghost(L.jail, "Sandbox with Masked Mirror");
+    if (shown(4)) {
+      h += grp(4, box(4, L.con, "plug", "Connectors", []) + [["table", on.table], ["term", execOn()], ["image", on.img], ["find", on.web], ["web", browserOn()], ["desk", on.desk], ["chat", commsOn()], ["act", !is("act", "off")]].map(function (c, i) { var p = L.ico(i); return use(c[0], p[0], p[1], p[2], c[1] ? "" : "o"); }).join("") +
+        box(0, L.res, "plug", small ? "Results" : "Connector results", small ? ["live data,", "masked"] : ["live data, masked the same way"]));
+    } else h += ghost(L.con, "Connectors") + (shown(3) ? ghost(L.res, "Connector results") : "");
+    h += edge("copy") + edge("conn");
     if (shown(5)) {
-      var rows = [["shield", "mask your prompt"], ["stop", leak ? "BLOCKED, 0 bytes" : "leak check"], ["route", "route STRICT"]];
-      h += '<g class="' + (step === 5 ? "now " : "") + (leak && step === 5 ? "stop" : "") + '">' + box(5, L.gw, "gate", "Gateway", []) + rows.map(function (r, i) { var y = L.gw[1] + 31 + i * (small ? 16 : 19); return use(r[0], L.gw[0] + 12, y, 14) + txt(L.gw[0] + 34, y + 11.500, leak && i === 1 ? "x" : "s", r[1]); }).join("") + "</g>";
-      h += zdr ? '<g class="risk">' + box(0, L.zdr, "zdr", "ZDR API", ["your adapter"]) + "</g>" : grp(5, is("llm", "local") ? box(0, L.loc, "chip", "Local LLM", small ? ["STRICT files", "0 cloud bytes"] : ["for STRICT files", "0 cloud bytes"]) : box(0, L.loc, "stop", "Blocked", ["STRICT files", "0 bytes sent"]));
-      h += edge(zdr ? "strictz" : "strict", zdr ? "risk" : "");
-    } else h += ghost(L.gw, "Gateway") + ghost(L.loc, small ? "Engine" : "STRICT engine");
-    if (shown(6)) h += grp(6, box(6, L.ag, "bot", "Agent", [{ ask: "you approve edits", auto: "edits auto-apply", read: "read-only" }[S.edit], "sees placeholders"].slice(0, small ? 1 : 2)) + box(0, L.cloud, "cloud", "Cloud frontier model", [small ? "thinks in placeholders" : "reasons and replies in placeholders"])) + edge("files") + edge("turns") + edge("send");
-    else h += ghost(L.cloud, "Cloud model");
-    if (shown(7)) h += grp(7, box(7, L.rec, "loop", "Local Reconciler", small ? ["real names, synced edits"] : ["restores real names", "lists hidden items", { ask: "syncs edits you OK", auto: "syncs edits", read: "no edits to sync" }[S.edit]])) + edge("ret") + edge("home");
-    else h += ghost(L.rec, "Local Reconciler");
-    $("arch").innerHTML = '<svg class="arch' + (enter ? " enter" : "") + '" viewBox="0 0 ' + L.w + " " + L.h + '" role="img" aria-labelledby="cap"><defs>' + [["aa", "dim"], ["an", "main"], ["ar", "amber"]].map(function (m) { return '<marker id="' + m[0] + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--' + m[1] + ')"/></marker>'; }).join("") + "</defs>" + h + "</svg>";
+      h += grp(5, box(0, L.you, "user", "You", [step < 6 ? "your app" : S.app === "cli" ? (small ? "CLI" : "Terminal / CLI") : "T3 Code"]));
+      h += '<g class="' + (step === 5 ? "now " : "") + (leak ? "stop" : "") + '">' + box(5, L.gw, "gate", "Gateway", small ? ["masks + leak-checks"] : []) + (small ? "" : txt(L.gw[0] + 98, L.gw[1] + 22, "s", "masks + leak-checks every prompt")) + pill(small) + "</g>" + edge("ask");
+    } else h += ghost(L.gw, "Gateway") + ghost(L.you, "You");
+    h += txt(L.out[0], L.out[1], "s", "Outside your device");
+    h += shown(6) ? grp(6, box(6, L.ag, "cloud", "Cloud Frontier Agent", ["thinks in the cloud, works in your Sandbox"])) + edge("work") + edge("call") + edge("cloud") : ghost(L.ag, "Cloud Frontier Agent");
+    h += shown(7) ? grp(7, box(7, L.rec, "loop", "Local Reconciler", ["real names back,", { ask: "applies edits you OK", auto: "applies edits", read: "replies only" }[S.edit]])) + (read ? "" : edge("ret") + edge("home")) + edge("reply") : ghost(L.rec, "Local Reconciler");
+    $("arch").innerHTML = '<svg class="arch' + (enter ? " enter" : "") + '" viewBox="0 0 ' + L.w + " " + L.h + '" role="img" aria-labelledby="cap"><defs>' + [["aa", "dim"], ["an", "main"]].map(function (m) { return '<marker id="' + m[0] + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--' + m[1] + ')"/></marker>'; }).join("") + "</defs>" + h + "</svg>";
     $("cap").textContent = CAPS[step]();
   }
 
@@ -787,7 +840,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   function check(name, v) { var i = document.querySelector('input[name="' + name + '"][value="' + v + '"]'); if (i) i.checked = true; }
   function customized() {
     var b = BASE[preset];
-    return words.length > 0 || allowed().length > 0 || drv.web !== "duckduckgo" || ["edit", "git", "llm"].some(function (k) { return S[k] !== b.pick[k]; }) || Object.keys(on).some(function (k) { return !!on[k] !== !!b.on[k]; }) || !(chan.wa || chan.tg) || ENTS.some(function (e) { return mask[e[0]] !== (b.readable.indexOf(e[0]) < 0); });
+    return words.length > 0 || allowed().length > 0 || drv.web !== "duckduckgo" || ["edit", "git", "llm", "act"].some(function (k) { return S[k] !== b.pick[k]; }) || Object.keys(on).some(function (k) { return !!on[k] !== !!b.on[k]; }) || !(chan.wa || chan.tg) || ENTS.some(function (e) { return mask[e[0]] !== (b.readable.indexOf(e[0]) < 0); });
   }
   function drawWords() {
     $("words").textContent = "";
@@ -854,8 +907,13 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
     $("typed").hidden = !leak;
     $("sent").innerHTML = leak ? '<span class="bad">Blocked. 0 bytes sent.</span><br>The guard found a key (<code>ghp_…</code>) that masking missed.' : "Dear " + who + ', your refund goes to <span class="cut">IBAN removed</span>';
     $("leak").textContent = leak ? "Clear" : "Simulate a missed API key"; $("leak").setAttribute("aria-pressed", String(leak));
-    $("llmx").innerHTML = { local: '<div class="fyi">' + ic("chip") + "<div><b>What fits your memory</b> (rough guide)<br>16 GB: 4B to 8B, Q4<br>32 GB: 14B to 32B, Q4<br>64+ GB, Apple Silicon: 35B to 70B or MoE</div></div>",
-      zdr: '<div class="fyi warn">' + ic("warn") + "<div><b>Needs an adapter.</b> The kit saves this choice, but does not send STRICT work to a ZDR provider itself. You add the call and API key, for example for OpenRouter ZDR or Venice AI. Until then, STRICT work uses a local model if one runs. If not, it is blocked.</div></div>",
+    $("llmx").innerHTML = { local: '<table class="ram"><caption>Which model fits your memory?</caption><tbody>' + [
+        ["16 GB", "Qwen 3 8B (Q4) or Gemma 3 12B (Q4)", "Fast STRICT Q&amp;A and summaries. Uses about 5 to 7 GB."],
+        ["32 GB", "Qwen 3 32B (Q4) or Gemma 3 27B (Q4)", "Strong reasoning over several notes. Gemma also reads images. About 18 to 20 GB."],
+        ["64+ GB<br>Apple Silicon", "Qwen 3 32B (Q8), Llama 3.3 70B (Q4) or a large MoE", "Highest-accuracy local reasoning. Pick a multimodal MoE for images. About 35 to 45 GB."]
+      ].map(function (m) { return '<tr><th scope="row">' + m[0] + "</th><td><b>" + m[1] + "</b>" + m[2] + "</td></tr>"; }).join("") + "</tbody></table>",
+      zdr: '<div class="fyi warn">' + ic("warn") + "<div><b>Needs an adapter.</b> The kit saves this choice, but does not send STRICT work to a ZDR provider itself. You add the call and API key. Until then, STRICT work uses a local model if one runs. If not, it is blocked.</div></div>",
+      ask: '<div class="fyi warn">' + ic("warn") + "<div><b>What your OK means.</b> Names and contact details are masked, but the facts in the note reach the cloud model.<br><b>How it works today.</b> The request stops with 0 bytes sent and names the matching notes. You set a note to “Allow masked” in step 2 and ask again. That OK stays until you take it back. A one-click prompt is up to your host app.</div></div>",
       block: '<div class="fyi">' + ic("stop") + "<div><b>Nothing leaves, nothing is answered.</b> You can still allow one note at a time in step 2.</div></div>" }[S.llm];
 
     var li = function (t, d) { return '<li><div><b class="t">' + t + "</b><br>" + d + "</div></li>"; };
@@ -865,7 +923,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
       (read ? li("It suggests, but does not edit", "Read-only is on in step 7.") : li("It edits files inside the Masked Mirror", "Your real file has not changed yet.").replace(/<\/div><\/li>$/, '<div class="diff gap"><div class="h">mirror: planning.md</div><div class="m">- Call ' + who + ' on Monday</div><div class="p">+ Call ' + who + " on Tuesday</div></div></div></li>"));
     $("back").innerHTML = li("Restores streaming chat replies", (mask.PERSON ? '<span class="ex">' + who + " → " + real("Alex Demo") + "</span>" : "") + "Real names appear on your screen while the reply streams in. Every hidden item is listed in <code>/dashboard</code>.") +
       (read ? li("Syncs the Masked Mirror to your real project", "Nothing to sync: edits are read-only.") : li("Syncs the Masked Mirror to your real project", "It compares the edits with your real files, puts real names back and checks for conflicts. " + (is("edit", "ask") ? "Then it waits for your OK." : "Then it applies them.")).replace(/<\/div><\/li>$/, '<div class="diff gap"><div class="h">real project: planning.md</div><div class="m">- Call ' + real("Alex Demo") + ' on Monday</div><div class="p">+ Call ' + real("Alex Demo") + " on Tuesday</div></div></div></li>"));
-    $("gitnote").textContent = !on.act && !is("git", "off") ? "Safe Host Actions is off in step 4. That also blocks git, so nothing is committed or pushed." : "";
+    $("gitnote").textContent = is("act", "off") && !is("git", "off") ? "Common actions are off in step 4. That also blocks git, so nothing is committed or pushed." : is("act", "ask") && (is("git", "commit") || is("git", "push")) ? "Common actions are set to Ask in step 4, so commits and pushes ask first too." : "";
     var full = settings();
     $("json").textContent = "{\n" + Object.keys(full).map(function (k) {
       var v = full[k], s = Array.isArray(v) ? "[" + v.map(function (x) { return JSON.stringify(x); }).join(", ") + "]" : v && typeof v === "object" ? "{ " + Object.keys(v).map(function (x) { return JSON.stringify(x) + ": " + JSON.stringify(v[x]); }).join(", ") + " }" : JSON.stringify(v);
@@ -875,7 +933,7 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
   }
 
   /* ---------- Steps and events ---------- */
-  var NAMES = [["shield", "Install"], ["folder", "Folders"], ["mirror", "Mirror and Sandbox"], ["plug", "Connectors"], ["gate", "Gateway"], ["play", "Run"], ["loop", "Reconcile and Git"]];
+  var NAMES = [["shield", "Install"], ["folder", "Folders"], ["mirror", "Mirror and Sandbox"], ["plug", "Connectors"], ["gate", "Gateway"], ["play", "Run"], ["loop", "Reconciler"]];
   $("steps").innerHTML = NAMES.map(function (n, i) { return '<li><button type="button" data-go="' + (i + 1) + '" aria-label="Step ' + (i + 1) + ", " + n[1] + '">' + ic(n[0]) + "<span>" + (i + 1) + ". " + n[1] + "</span></button></li>"; }).join("");
   function go(n, move) {
     stopBuild(); closePop(); leak = false; step = Math.max(1, Math.min(LAST, n));
