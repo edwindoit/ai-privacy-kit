@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-privacy-kit"
-version = "0.1.0"
-description = "Reference local-AI privacy gateway, structured PII redactor, and playbooks for using frontier models while minimizing exposed data."
+version = "0.2.0"
+description = "Zero-dependency local-AI privacy gateway, Airlock pseudonymizer, Masked Sandbox, and playbooks for minimizing data exposed to frontier models."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 privacy-gateway = "gateway.cli:main"
+privacy-gateway-v2 = "gateway.v2_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["gateway*"]

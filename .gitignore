@@ -8,7 +8,8 @@ dist/
 build/
 .DS_Store
 
-# Never commit local configs, archives, or real inbox exports
+# Never commit local configs, host deployment notes, archives, or real inbox exports
+.local/
 config.local.toml
 local_state/
 *.jsonl.local
