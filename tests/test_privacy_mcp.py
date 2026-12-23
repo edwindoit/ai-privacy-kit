@@ -1858,6 +1858,224 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertEqual(len(shield_events), 3)
         self.assertEqual(len(shield_log.snapshot()), 3)
 
+    def test_desktop_act_concurrent_single_use_signature_race(self) -> None:
+        snap = DesktopSnapshot(
+            app_name="AcmeMail",
+            window_title="Compose — Clara Vance",
+            nodes=(
+                DesktopNode(ref="n2", role="AXButton", title="Send Message"),
+            ),
+            text_outline="Draft ready",
+        )
+        capture_barrier = threading.Barrier(2, timeout=5.0)
+        exec_lock = threading.Lock()
+        executed_actions: list[DesktopAction] = []
+
+        class _RacingDesktopDriver:
+            def capture_snapshot(self, *, app_name: str | None = None) -> DesktopSnapshot:
+                # Synchronize the first two pre-action captures so both threads race on claim.
+                try:
+                    capture_barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                return snap
+
+            def execute_action(self, action: DesktopAction) -> Mapping[str, Any]:
+                time.sleep(0.04)
+                with exec_lock:
+                    executed_actions.append(action)
+                return {"ok": True}
+
+        action = DesktopAction(kind="click_ref", ref="n2", target_label="Send Message")
+        snap_sig = desktop_action_signature(action, snapshot=snap)
+        ctrl = DesktopPrivacyController(
+            _RacingDesktopDriver(),
+            config=DesktopAgentConfig(mode="interactive_confirm"),
+        )
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(desktop_control_mode="interactive_confirm"),
+            desktop_controller=ctrl,
+            approved_desktop_signatures=(snap_sig,),
+        )
+
+        results: list[Any] = [None, None]
+        errors: list[BaseException] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                results[idx] = handlers.call_tool(
+                    "desktop_act",
+                    {"action": "click_ref", "target": "n2", "target_label": "Send Message"},
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        self.assertEqual(errors, [])
+        ok_results = [r for r in results if r is not None and r.ok]
+        confirm_results = [
+            r for r in results if r is not None and r.is_error and r.error_code == "requires_confirmation"
+        ]
+        self.assertEqual(len(ok_results), 1, f"Expected exactly 1 success, got {results!r}")
+        self.assertEqual(len(confirm_results), 1, f"Expected exactly 1 requires_confirmation, got {results!r}")
+        self.assertEqual(len(executed_actions), 1, "Single-use signature must execute action at most once")
+        for r in results:
+            assert r is not None
+            self.assertNotIn(snap_sig, r.text)
+
+    def test_airlock_session_and_vault_concurrent_mask_and_leak_check(self) -> None:
+        for mode in ("typed_token", "plausible_surrogate"):
+            sess = AirlockSession(f"concurrent-{mode}", mode=mode)
+            num_threads = 6
+            iters_per_thread = 15
+            barrier = threading.Barrier(num_threads, timeout=5.0)
+            errors: list[BaseException] = []
+            masked_outputs: list[tuple[str, str, str]] = []
+            out_lock = threading.Lock()
+
+            def _worker(tid: int) -> None:
+                try:
+                    barrier.wait()
+                    for i in range(iters_per_thread):
+                        person = f"Member{tid}X{i} Lindqvist"
+                        email = f"member{tid}.{i}@acme-synth.example"
+                        raw = (
+                            f"From {person} ({email}) and Clara Vance (clara@acme-synth.example) "
+                            f"regarding ticket {tid}-{i}."
+                        )
+                        res = sess.mask(raw)
+                        sess.verify_no_outbound_leaks(res.masked_text, res.spans)
+                        if email in res.masked_text or "clara@acme-synth.example" in res.masked_text:
+                            raise AssertionError(f"Email leaked in masked text: {res.masked_text!r}")
+                        restored = sess.rehydrate(res.masked_text)
+                        if email not in restored or "Clara Vance" not in restored:
+                            raise AssertionError(f"Rehydration lost token in {restored!r}")
+                        with out_lock:
+                            masked_outputs.append((email, res.masked_text, restored))
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15.0)
+
+            self.assertEqual(errors, [], f"Concurrent errors in {mode}: {errors!r}")
+            self.assertEqual(len(masked_outputs), num_threads * iters_per_thread)
+            r2m = sess.vault.real_to_mask
+            m2r = sess.vault.mask_to_real
+            self.assertEqual(len(r2m), len(m2r), "SessionVault bijection broke under concurrency")
+            clara_email_masks = [m for m, real in m2r.items() if real == "clara@acme-synth.example"]
+            self.assertEqual(len(clara_email_masks), 1)
+
+    def test_serve_stdio_bounded_in_flight_backpressure_and_monotonic_proposals(self) -> None:
+        max_workers = 2
+        max_in_flight = max(2, max_workers * 2)  # 4
+        total_calls = 12
+        state_lock = threading.Lock()
+        active_workers = 0
+        peak_workers = 0
+        completed_calls = 0
+
+        def slow_threads(query: str, top_k: int) -> list[dict[str, str]]:
+            nonlocal active_workers, peak_workers, completed_calls
+            with state_lock:
+                active_workers += 1
+                peak_workers = max(peak_workers, active_workers)
+            try:
+                time.sleep(0.03)
+                return [{"title": f"Thread {query}", "snippet": "No PII here."}]
+            finally:
+                with state_lock:
+                    active_workers -= 1
+                    completed_calls += 1
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_action_approval="ask_always"),
+            thread_search_fn=slow_threads,
+        )
+        server = PrivacyMcpServer(handlers, max_workers=max_workers)
+
+        reqs: list[dict[str, Any]] = [
+            {
+                "jsonrpc": "2.0",
+                "id": f"call-{i}",
+                "method": "tools/call",
+                "params": {"name": "search_threads", "arguments": {"query": f"item-{i}"}},
+            }
+            for i in range(1, total_calls + 1)
+        ]
+        # Also include concurrent propose_action calls to verify monotonic proposal_id sequencing.
+        for j in range(1, 5):
+            reqs.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"prop-{j}",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "propose_action",
+                        "arguments": {"kind": "git_commit", "title": f"Commit {j}"},
+                    },
+                }
+            )
+
+        raw_lines = [(json.dumps(r) + "\n").encode("utf-8") for r in reqs]
+        peak_unread_in_flight = 0
+        reads_dispatched = 0
+
+        class _BackpressureObservingStream:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+                self._idx = 0
+
+            def readline(self, limit: int = -1) -> bytes:
+                nonlocal reads_dispatched, peak_unread_in_flight
+                if self._idx >= len(self._lines):
+                    return b""
+                line = self._lines[self._idx]
+                self._idx += 1
+                if self._idx <= total_calls:
+                    with state_lock:
+                        reads_dispatched += 1
+                        peak_unread_in_flight = max(
+                            peak_unread_in_flight, reads_dispatched - completed_calls
+                        )
+                return line
+
+        stdout = io.BytesIO()
+        rc = server.serve_stdio(_BackpressureObservingStream(raw_lines), stdout)
+        self.assertEqual(rc, 0)
+
+        out_frames = [
+            json.loads(ln) for ln in stdout.getvalue().decode("utf-8").splitlines() if ln.strip()
+        ]
+        self.assertEqual(len(out_frames), len(reqs))
+        by_id = {f["id"]: f for f in out_frames}
+        for i in range(1, total_calls + 1):
+            self.assertIn(f"call-{i}", by_id)
+            self.assertFalse(by_id[f"call-{i}"]["result"]["isError"])
+
+        self.assertLessEqual(peak_workers, max_workers)
+        # At most max_in_flight active/queued + 1 frame currently read & waiting on semaphore.
+        self.assertLessEqual(
+            peak_unread_in_flight,
+            max_in_flight + 1,
+            f"Expected stdin backpressure <= {max_in_flight + 1}, saw {peak_unread_in_flight}",
+        )
+
+        # Verify all 4 concurrent propose_action calls received strictly unique monotonic proposal IDs.
+        prop_ids = [
+            json.loads(by_id[f"prop-{j}"]["result"]["content"][0]["text"])["proposal_id"]
+            for j in range(1, 5)
+        ]
+        self.assertEqual(sorted(prop_ids), ["act_1", "act_2", "act_3", "act_4"])
+
 
 if __name__ == "__main__":
     unittest.main()

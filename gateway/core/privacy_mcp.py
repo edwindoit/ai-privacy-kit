@@ -1511,6 +1511,7 @@ class PrivacyMcpHandlers:
         self._lock = threading.Lock()
         self._session_lock = threading.RLock()
         self._proposed_actions: list[McpProposedAction] = []
+        self._proposal_seq: int = 0
         self._session_id = f"mcp_{secrets.token_hex(6)}"
         self._shared_vault: SessionVault | None = None
         self._cached_session: AirlockSession | None = None
@@ -3468,57 +3469,100 @@ class PrivacyMcpHandlers:
             mode=settings.desktop_control_mode,  # type: ignore[arg-type]
             custom_strip_terms=settings.custom_strip_terms,
         )
+
+        # Capture pre-action snapshot outside self._lock so safety evaluation and single-use
+        # signature claiming stay strictly atomic without holding locks during driver I/O.
+        pre_snap: DesktopSnapshot | None = None
+        if self._desktop_controller is not None and d_action.kind in MUTATING_DESKTOP_ACTION_KINDS:
+            driver = getattr(self._desktop_controller, "driver", None)
+            if driver is not None and hasattr(driver, "capture_snapshot"):
+                try:
+                    pre_snap = driver.capture_snapshot(app_name=d_action.app_name)
+                except Exception as exc:
+                    return self._safe_policy_error(
+                        "desktop_act", "connector", "disabled_by_policy",
+                        f"Desktop snapshot capture error ({type(exc).__name__}).",
+                        "Verify local desktop bridge availability.",
+                        settings=settings, collector=collector,
+                    )
+
+        claimed_sig: str | None = None
+        effective_safety: Any = None
         with self._lock:
             trusted_sigs = tuple(sorted(self._approved_desktop_sigs))
+            pre_safety = check_desktop_action_safety(
+                d_action,
+                pre_snap,
+                d_cfg,
+                approved_action_signatures=trusted_sigs,
+            )
+            effective_safety = pre_safety
+            ctrl_cfg = (
+                getattr(self._desktop_controller, "config", None)
+                if self._desktop_controller is not None
+                else None
+            )
+            if effective_safety.allowed and isinstance(ctrl_cfg, DesktopAgentConfig):
+                ctrl_safety = check_desktop_action_safety(
+                    d_action,
+                    pre_snap,
+                    ctrl_cfg,
+                    approved_action_signatures=trusted_sigs,
+                )
+                if not ctrl_safety.allowed or (
+                    ctrl_safety.matched_triggers and not effective_safety.matched_triggers
+                ):
+                    effective_safety = ctrl_safety
 
-        pre_safety = check_desktop_action_safety(
-            d_action,
-            None,
-            d_cfg,
-            approved_action_signatures=trusted_sigs,
-        )
-        matched_pre_sig = (
-            pre_safety.signature
-            if (pre_safety.allowed and pre_safety.signature in trusted_sigs)
-            else None
-        )
-        defer_to_controller = bool(
-            self._desktop_controller is not None
-            and pre_safety.decision == "needs_confirmation"
-            and bool(trusted_sigs)
-        )
-        if not pre_safety.allowed and not defer_to_controller:
-            err_c: PolicyErrorCode = "requires_confirmation" if pre_safety.requires_confirmation else "disabled_by_policy"
+            if effective_safety.allowed and effective_safety.matched_triggers:
+                sig_norm = effective_safety.signature.strip().lower()
+                if sig_norm in self._approved_desktop_sigs:
+                    self._approved_desktop_sigs.discard(sig_norm)
+                    claimed_sig = sig_norm
+                else:
+                    # Fail closed if a concurrent call already consumed the single-use signature.
+                    effective_safety = None
+
+        if effective_safety is None:
+            return self._safe_policy_error(
+                "desktop_act", "connector", "requires_confirmation",
+                "Desktop action requires explicit user confirmation.",
+                "Ask the user to confirm this desktop action before proceeding.",
+                settings=settings, collector=collector, strip_signatures=True,
+                extra={"requires_confirmation": True},
+            )
+
+        if not effective_safety.allowed:
+            err_c: PolicyErrorCode = (
+                "requires_confirmation"
+                if effective_safety.requires_confirmation
+                else "disabled_by_policy"
+            )
             return self._safe_policy_error(
                 "desktop_act", "connector", err_c,
-                pre_safety.reason,
+                effective_safety.reason,
                 (
                     "Ask the user to confirm this desktop action before proceeding."
                     if err_c == "requires_confirmation"
                     else "Adjust desktop_control_mode in Privacy Control Center."
                 ),
                 settings=settings, collector=collector, strip_signatures=True,
-                extra={"requires_confirmation": pre_safety.requires_confirmation} if err_c == "requires_confirmation" else None,
+                extra={"requires_confirmation": effective_safety.requires_confirmation}
+                if err_c == "requires_confirmation"
+                else None,
             )
 
         try:
             if self._desktop_controller is not None:
-                d_res = self._desktop_controller.execute(
-                    d_action,
-                    approved_action_signatures=trusted_sigs,
-                    session=sess,
-                )
-                if d_res.status == "ok":
-                    with self._lock:
-                        if d_res.consumed_action_signature:
-                            self._approved_desktop_sigs.discard(d_res.consumed_action_signature.strip().lower())
-                        elif matched_pre_sig is not None:
-                            self._approved_desktop_sigs.discard(matched_pre_sig)
+                exec_kwargs: dict[str, Any] = {
+                    "approved_action_signatures": (claimed_sig,) if claimed_sig is not None else (),
+                    "session": sess,
+                }
+                if pre_snap is not None:
+                    exec_kwargs["snapshot"] = pre_snap
+                d_res = self._desktop_controller.execute(d_action, **exec_kwargs)
             else:
                 assert self._desktop_act_fn is not None
-                if matched_pre_sig is not None:
-                    with self._lock:
-                        self._approved_desktop_sigs.discard(matched_pre_sig)
                 # Forward ONLY validated canonical DesktopAction fields (never raw model keys!).
                 local_call_args: dict[str, Any] = d_action.to_dict()
                 local_call_args["action"] = d_action.kind
@@ -4120,7 +4164,8 @@ class PrivacyMcpHandlers:
             effective_confirm = True
 
         with self._lock:
-            prop_id = f"act_{len(self._proposed_actions) + 1}"
+            self._proposal_seq += 1
+            prop_id = f"act_{self._proposal_seq}"
 
         local_title = str(self._rehydrate_local_value(title_p, settings))
         local_preview = str(self._rehydrate_local_value(cmd_preview, settings))
@@ -5279,6 +5324,8 @@ class PrivacyMcpServer:
             max_workers=self._max_workers,
             thread_name_prefix="privacy-mcp-tool",
         )
+        max_in_flight = max(2, self._max_workers * 2)
+        in_flight_sem = threading.BoundedSemaphore(max_in_flight)
         in_flight: set[concurrent.futures.Future[None]] = set()
 
         def _drain_in_flight() -> None:
@@ -5298,19 +5345,22 @@ class PrivacyMcpServer:
             framing: Literal["ndjson", "content_length"],
         ) -> None:
             try:
-                resp = self.handle_message(parsed_msg)
-            except Exception as exc:
-                raw_id = parsed_msg.get("id")
-                safe_id = raw_id if not isinstance(raw_id, bool) and isinstance(raw_id, (str, int)) else None
-                resp = _jsonrpc_error(
-                    safe_id,
-                    _JSONRPC_INTERNAL_ERROR,
-                    f"Tool execution failed ({type(exc).__name__}).",
-                )
-            if resp is not None:
-                self._write_response(
-                    out_stream, resp, framing=framing, out_is_text=out_is_text
-                )
+                try:
+                    resp = self.handle_message(parsed_msg)
+                except Exception as exc:
+                    raw_id = parsed_msg.get("id")
+                    safe_id = raw_id if not isinstance(raw_id, bool) and isinstance(raw_id, (str, int)) else None
+                    resp = _jsonrpc_error(
+                        safe_id,
+                        _JSONRPC_INTERNAL_ERROR,
+                        f"Tool execution failed ({type(exc).__name__}).",
+                    )
+                if resp is not None:
+                    self._write_response(
+                        out_stream, resp, framing=framing, out_is_text=out_is_text
+                    )
+            finally:
+                in_flight_sem.release()
 
         def _dispatch_frame(
             payload: bytes,
@@ -5326,7 +5376,14 @@ class PrivacyMcpServer:
                 )
                 return
             if self._is_concurrent_tool_call(parsed):
-                fut = executor.submit(_run_tool_call_worker, parsed, framing)
+                in_flight_sem.acquire()
+                try:
+                    fut = executor.submit(_run_tool_call_worker, parsed, framing)
+                except Exception:
+                    in_flight_sem.release()
+                    raise
+                if in_flight:
+                    in_flight = {f for f in in_flight if not f.done()}
                 in_flight.add(fut)
                 return
             if isinstance(parsed, Mapping) and parsed.get("method") == "shutdown":

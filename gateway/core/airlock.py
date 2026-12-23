@@ -42,6 +42,7 @@ import re
 import secrets
 import stat
 import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -1516,6 +1517,7 @@ class SessionVault:
         )
 
         # Canonical bijective tables (strictly scoped to this SessionVault instance).
+        self._lock = threading.RLock()
         self._real_to_mask: dict[str, str] = {}
         self._mask_to_real: dict[str, str] = {}
         self._real_to_label: dict[str, str] = {}
@@ -1536,103 +1538,110 @@ class SessionVault:
 
     @property
     def size(self) -> int:
-        return len(self._real_to_mask)
+        with self._lock:
+            return len(self._real_to_mask)
 
     @property
     def mask_to_real(self) -> Mapping[str, str]:
-        return dict(self._mask_to_real)
+        with self._lock:
+            return dict(self._mask_to_real)
 
     @property
     def real_to_mask(self) -> Mapping[str, str]:
-        return dict(self._real_to_mask)
+        with self._lock:
+            return dict(self._real_to_mask)
 
     @property
     def real_to_label(self) -> Mapping[str, str]:
-        return dict(self._real_to_label)
+        with self._lock:
+            return dict(self._real_to_label)
 
     @property
     def reserved_literals(self) -> frozenset[str]:
-        return frozenset(self._reserved_literals)
+        with self._lock:
+            return frozenset(self._reserved_literals)
 
     def reserve_literal(self, literal: str) -> None:
         """Reserve an unmasked literal (e.g., clinical date) so surrogates never collide with it."""
         cleaned = (literal or "").strip()
         if cleaned:
-            self._reserved_literals.add(cleaned)
+            with self._lock:
+                self._reserved_literals.add(cleaned)
 
     def _generate_surrogate(self, label: str, idx: int, original: str) -> str:
-        tag = self.session_nonce
-        tag_up = tag.upper()
-        if label == "PERSON":
-            if idx <= len(self._person_pool):
-                base = self._person_pool[idx - 1]
-                cand = f"{base}-{tag}"
+        with self._lock:
+            tag = self.session_nonce
+            tag_up = tag.upper()
+            if label == "PERSON":
+                if idx <= len(self._person_pool):
+                    base = self._person_pool[idx - 1]
+                    cand = f"{base}-{tag}"
+                else:
+                    base = self._person_pool[(idx - 1) % len(self._person_pool)]
+                    cand = f"{base} {idx}-{tag}"
+            elif label == "ORG":
+                if idx <= len(self._org_pool):
+                    base = self._org_pool[idx - 1]
+                    cand = f"{base}-{tag}"
+                else:
+                    base = self._org_pool[(idx - 1) % len(self._org_pool)]
+                    cand = f"{base} {idx}-{tag}"
+            elif label == "LOC":
+                if idx <= len(self._loc_pool):
+                    base = self._loc_pool[idx - 1]
+                    cand = f"{base}-{tag}"
+                else:
+                    base = self._loc_pool[(idx - 1) % len(self._loc_pool)]
+                    cand = f"{base} {idx}-{tag}"
+            elif label == "EMAIL":
+                first = self._person_pool[(idx - 1) % len(self._person_pool)].split()[0].lower()
+                cand = f"{first}.{tag}@s{idx}.example.invalid"
+            elif label == "PHONE":
+                if idx < 9000:
+                    cand = f"+1 555-{1000 + idx:04d} x{tag}"
+                else:
+                    cand = f"+1 555-{1000 + (idx % 9000):04d} x{tag}-{idx}"
+            elif label == "IBAN":
+                cand = f"XX00 SYNT {tag_up[:4]} {tag_up[4:6]}00 {idx:04d}"
+            elif label == "NATIONAL_ID":
+                cand = f"ID-{tag_up}-{idx:04d}"
+            elif label == "CARD":
+                if idx < 100:
+                    cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}{idx:02d}"
+                else:
+                    cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}-{idx}"
+            elif label == "SECRET":
+                cand = f"synth_secret_{tag}_{idx:04d}_invalid"
+            elif label == "DATE":
+                bump = 0
+                while True:
+                    cand = _format_shifted_date(original, self.date_offset_days, bump=bump)
+                    if (
+                        cand != original
+                        and cand not in self._mask_to_real
+                        and cand not in self._real_to_mask
+                        and cand not in self._reserved_literals
+                    ):
+                        break
+                    bump += 1
+            elif label == "AMOUNT":
+                bump = 0
+                while True:
+                    cand = _format_scaled_amount(original, self.amount_scale, bump=bump)
+                    if (
+                        cand != original
+                        and cand not in self._mask_to_real
+                        and cand not in self._real_to_mask
+                        and cand not in self._reserved_literals
+                    ):
+                        break
+                    bump += 1
             else:
-                base = self._person_pool[(idx - 1) % len(self._person_pool)]
-                cand = f"{base} {idx}-{tag}"
-        elif label == "ORG":
-            if idx <= len(self._org_pool):
-                base = self._org_pool[idx - 1]
-                cand = f"{base}-{tag}"
-            else:
-                base = self._org_pool[(idx - 1) % len(self._org_pool)]
-                cand = f"{base} {idx}-{tag}"
-        elif label == "LOC":
-            if idx <= len(self._loc_pool):
-                base = self._loc_pool[idx - 1]
-                cand = f"{base}-{tag}"
-            else:
-                base = self._loc_pool[(idx - 1) % len(self._loc_pool)]
-                cand = f"{base} {idx}-{tag}"
-        elif label == "EMAIL":
-            first = self._person_pool[(idx - 1) % len(self._person_pool)].split()[0].lower()
-            cand = f"{first}.{tag}@s{idx}.example.invalid"
-        elif label == "PHONE":
-            if idx < 9000:
-                cand = f"+1 555-{1000 + idx:04d} x{tag}"
-            else:
-                cand = f"+1 555-{1000 + (idx % 9000):04d} x{tag}-{idx}"
-        elif label == "IBAN":
-            cand = f"XX00 SYNT {tag_up[:4]} {tag_up[4:6]}00 {idx:04d}"
-        elif label == "NATIONAL_ID":
-            cand = f"ID-{tag_up}-{idx:04d}"
-        elif label == "CARD":
-            if idx < 100:
-                cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}{idx:02d}"
-            else:
-                cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}-{idx}"
-        elif label == "SECRET":
-            cand = f"synth_secret_{tag}_{idx:04d}_invalid"
-        elif label == "DATE":
-            bump = 0
-            while True:
-                cand = _format_shifted_date(original, self.date_offset_days, bump=bump)
-                if (
-                    cand != original
-                    and cand not in self._mask_to_real
-                    and cand not in self._real_to_mask
-                    and cand not in self._reserved_literals
-                ):
-                    break
-                bump += 1
-        elif label == "AMOUNT":
-            bump = 0
-            while True:
-                cand = _format_scaled_amount(original, self.amount_scale, bump=bump)
-                if (
-                    cand != original
-                    and cand not in self._mask_to_real
-                    and cand not in self._real_to_mask
-                    and cand not in self._reserved_literals
-                ):
-                    break
-                bump += 1
-        else:
-            cand = f"entity_{tag}_{idx}"
+                cand = f"entity_{tag}_{idx}"
 
-        if len(cand) > MAX_MASK_LEN:
-            cand = f"{label[:4].lower()}_{tag}_{idx}"[:MAX_MASK_LEN]
-        return cand
+            if len(cand) > MAX_MASK_LEN:
+                cand = f"{label[:4].lower()}_{tag}_{idx}"[:MAX_MASK_LEN]
+            return cand
 
     def get_or_create(self, raw_value: str, label: str) -> str:
         """Bind `raw_value` to a bijective session-scoped mask (or return existing mask)."""
@@ -1642,54 +1651,58 @@ class SessionVault:
         if not val:
             raise ValueError("Cannot mask empty entity value.")
 
-        if val in self._real_to_mask:
-            return self._real_to_mask[val]
+        with self._lock:
+            if val in self._real_to_mask:
+                return self._real_to_mask[val]
 
-        while True:
-            idx = self._counters.get(label, 0) + 1
-            self._counters[label] = idx
-            if self.mode == "typed_token":
-                mask = f"<<{label}_{self.session_nonce}_{idx}>>"
-                if len(mask) > MAX_MASK_LEN:
-                    mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
-            else:
-                mask = self._generate_surrogate(label, idx, val)
-            # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
-            if (
-                mask != val
-                and (len(val) < 4 or val.casefold() not in mask.casefold())
-                and mask not in self._mask_to_real
-                and mask not in self._real_to_mask
-                and mask not in self._reserved_literals
-            ):
-                break
+            while True:
+                idx = self._counters.get(label, 0) + 1
+                self._counters[label] = idx
+                if self.mode == "typed_token":
+                    mask = f"<<{label}_{self.session_nonce}_{idx}>>"
+                    if len(mask) > MAX_MASK_LEN:
+                        mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
+                else:
+                    mask = self._generate_surrogate(label, idx, val)
+                # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
+                if (
+                    mask != val
+                    and (len(val) < 4 or val.casefold() not in mask.casefold())
+                    and mask not in self._mask_to_real
+                    and mask not in self._real_to_mask
+                    and mask not in self._reserved_literals
+                ):
+                    break
 
-        self._real_to_mask[val] = mask
-        self._mask_to_real[mask] = val
-        self._real_to_label[val] = label
-        return mask
+            self._real_to_mask[val] = mask
+            self._mask_to_real[mask] = val
+            self._real_to_label[val] = label
+            return mask
 
     def lookup_real(self, mask: str) -> str | None:
-        return self._mask_to_real.get(mask)
+        with self._lock:
+            return self._mask_to_real.get(mask)
 
     def lookup_mask(self, real_value: str) -> str | None:
-        return self._real_to_mask.get(real_value)
+        with self._lock:
+            return self._real_to_mask.get(real_value)
 
     def to_payload_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": VAULT_SCHEMA_VERSION,
-            "session_id": self.session_id,
-            "session_nonce": self.session_nonce,
-            "mode": self.mode,
-            "preserve_weekday": self.preserve_weekday,
-            "date_offset_days": self.date_offset_days,
-            "amount_scale": self.amount_scale,
-            "real_to_mask": dict(self._real_to_mask),
-            "mask_to_real": dict(self._mask_to_real),
-            "real_to_label": dict(self._real_to_label),
-            "counters": dict(self._counters),
-            "reserved_literals": sorted(self._reserved_literals),
-        }
+        with self._lock:
+            return {
+                "schema_version": VAULT_SCHEMA_VERSION,
+                "session_id": self.session_id,
+                "session_nonce": self.session_nonce,
+                "mode": self.mode,
+                "preserve_weekday": self.preserve_weekday,
+                "date_offset_days": self.date_offset_days,
+                "amount_scale": self.amount_scale,
+                "real_to_mask": dict(self._real_to_mask),
+                "mask_to_real": dict(self._mask_to_real),
+                "real_to_label": dict(self._real_to_label),
+                "counters": dict(self._counters),
+                "reserved_literals": sorted(self._reserved_literals),
+            }
 
     @classmethod
     def from_payload_dict(cls, data: Mapping[str, Any]) -> SessionVault:
@@ -2103,10 +2116,11 @@ class StreamRehydrator:
         if max_holdback_chars < 1:
             raise ValueError("max_holdback_chars must be >= 1.")
         self._session_id = vault.session_id
-        excluded = set(exclude_masks) | set(vault.reserved_literals)
-        self._mask_to_real: dict[str, str] = {
-            k: v for k, v in vault.mask_to_real.items() if k and k not in excluded
-        }
+        with vault._lock:
+            excluded = set(exclude_masks) | set(vault._reserved_literals)
+            self._mask_to_real: dict[str, str] = {
+                k: v for k, v in vault._mask_to_real.items() if k and k not in excluded
+            }
         self._max_key_len = max((len(k) for k in self._mask_to_real), default=0)
         # Dynamically size holdback to guarantee ANY registered mask fits cleanly.
         self.max_holdback_chars = max(max_holdback_chars, self._max_key_len)
@@ -2345,6 +2359,7 @@ class QuasiIdentifierTracker:
     ) -> None:
         self.warning_threshold = max(1, int(warning_threshold))
         self.block_threshold = max(self.warning_threshold + 1, int(block_threshold))
+        self._lock = threading.RLock()
         self._turn_count: int = 0
         self._categories: set[str] = set()
         self._descriptor_hashes: set[str] = set()
@@ -2352,15 +2367,18 @@ class QuasiIdentifierTracker:
 
     @property
     def turn_count(self) -> int:
-        return self._turn_count
+        with self._lock:
+            return self._turn_count
 
     @property
     def cumulative_categories(self) -> tuple[str, ...]:
-        return tuple(sorted(self._categories))
+        with self._lock:
+            return tuple(sorted(self._categories))
 
     @property
     def unique_descriptor_count(self) -> int:
-        return len(self._descriptor_hashes)
+        with self._lock:
+            return len(self._descriptor_hashes)
 
     def _hash_descriptor(self, raw: str) -> str:
         norm = re.sub(r"\s+", " ", raw.strip().lower())
@@ -2373,35 +2391,48 @@ class QuasiIdentifierTracker:
         descriptors: Sequence[str] | None = None,
     ) -> list[QuasiIdentifierWarning]:
         """Record one turn's identifying descriptors and return any QI escalation warnings."""
-        self._turn_count += 1
+        found_cats: set[str] = set()
+        found_hashes: set[str] = set()
+        stylo_hit = False
         if text:
             for category, pattern in _QI_CATEGORY_PATTERNS:
                 for m in pattern.finditer(text):
-                    self._categories.add(category)
-                    self._descriptor_hashes.add(self._hash_descriptor(f"{category}:{m.group(0)}"))
+                    found_cats.add(category)
+                    found_hashes.add(self._hash_descriptor(f"{category}:{m.group(0)}"))
             words = re.findall(r"[A-Za-z0-9'-]+", text)
             if len(words) > 150 and len(_FIRST_PERSON_RE.findall(text)) >= 3:
-                self._stylometry_flagged = True
+                stylo_hit = True
 
         if descriptors:
             for desc in descriptors:
                 cleaned = (desc or "").strip()
                 if cleaned:
-                    self._categories.add("EXPLICIT_DESCRIPTOR")
-                    self._descriptor_hashes.add(self._hash_descriptor(cleaned))
+                    found_cats.add("EXPLICIT_DESCRIPTOR")
+                    found_hashes.add(self._hash_descriptor(cleaned))
 
-        return self.check_quasi_identifiers()
+        with self._lock:
+            self._turn_count += 1
+            self._categories.update(found_cats)
+            self._descriptor_hashes.update(found_hashes)
+            if stylo_hit:
+                self._stylometry_flagged = True
+            return self.check_quasi_identifiers()
 
     def check_quasi_identifiers(self) -> list[QuasiIdentifierWarning]:
         """Evaluate cumulative quasi-identifier exposure and emit structured warnings."""
+        with self._lock:
+            turn_count = self._turn_count
+            cats = tuple(sorted(self._categories))
+            desc_count = len(self._descriptor_hashes)
+            stylo = self._stylometry_flagged
+
         warnings: list[QuasiIdentifierWarning] = []
-        cat_count = len(self._categories)
-        desc_count = len(self._descriptor_hashes)
+        cat_count = len(cats)
         effective_count = max(cat_count, desc_count)
 
         if effective_count >= self.warning_threshold:
             is_block = effective_count >= self.block_threshold or (
-                self._turn_count >= 2 and cat_count >= self.warning_threshold
+                turn_count >= 2 and cat_count >= self.warning_threshold
             )
             severity: Literal["info", "warn", "block"] = "block" if is_block else "warn"
             warnings.append(
@@ -2410,16 +2441,16 @@ class QuasiIdentifierTracker:
                     severity=severity,
                     message=(
                         f"Cumulative quasi-identifier exposure reached {cat_count} distinct "
-                        f"categories ({desc_count} unique descriptors) across {self._turn_count} "
+                        f"categories ({desc_count} unique descriptors) across {turn_count} "
                         f"turn(s); escalate to local Tier 1 execution (zero egress) to prevent re-identification."
                     ),
-                    turn_count=self._turn_count,
-                    cumulative_categories=tuple(sorted(self._categories)),
+                    turn_count=turn_count,
+                    cumulative_categories=cats,
                     recommended_tier="tier1_local",
                 )
             )
 
-        if self._stylometry_flagged:
+        if stylo:
             warnings.append(
                 QuasiIdentifierWarning(
                     code="LONG_STYLOMETRY",
@@ -2428,8 +2459,8 @@ class QuasiIdentifierTracker:
                         "Turn exceeded 150 words of first-person prose; consider structured "
                         "extraction or local Tier 1 execution to minimize stylometric leakage."
                     ),
-                    turn_count=self._turn_count,
-                    cumulative_categories=tuple(sorted(self._categories)),
+                    turn_count=turn_count,
+                    cumulative_categories=cats,
                     recommended_tier="tier1_local",
                 )
             )
@@ -2473,6 +2504,7 @@ class AirlockSession:
             warning_threshold=config.qi_warning_threshold,
             block_threshold=config.qi_block_threshold,
         )
+        self._lock = threading.RLock()
         self._last_turn_clinical: bool = False
         self._last_turn_has_date_masks: bool = False
         # Incremental exact-token index over `self.vault.real_to_mask` so multi-thousand-entry
@@ -2483,56 +2515,63 @@ class AirlockSession:
         self._vault_pat_cache: dict[str, re.Pattern[str]] = {}
 
     def _sync_vault_token_index(self) -> None:
-        r2m = self.vault._real_to_mask
-        if len(self._vault_indexed_keys) == len(r2m):
-            return
-        if len(r2m) < len(self._vault_indexed_keys):
-            self._vault_indexed_keys.clear()
-            self._vault_word_index.clear()
-            self._vault_fallback_entries.clear()
-            self._vault_pat_cache.clear()
-        for real_val in r2m:
-            if real_val in self._vault_indexed_keys:
-                continue
-            self._vault_indexed_keys.add(real_val)
-            words = re.findall(r"\w{2,}", real_val)
-            if words:
-                # Index by longest word token (most selective anchor); exact match still checked.
-                anchor = max(words, key=len)
-                self._vault_word_index.setdefault(anchor, []).append(real_val)
-            else:
-                self._vault_fallback_entries.append(real_val)
+        with self._lock:
+            with self.vault._lock:
+                r2m_keys = tuple(self.vault._real_to_mask.keys())
+            if len(self._vault_indexed_keys) == len(r2m_keys):
+                return
+            if len(r2m_keys) < len(self._vault_indexed_keys):
+                self._vault_indexed_keys.clear()
+                self._vault_word_index.clear()
+                self._vault_fallback_entries.clear()
+                self._vault_pat_cache.clear()
+            for real_val in r2m_keys:
+                if real_val in self._vault_indexed_keys:
+                    continue
+                self._vault_indexed_keys.add(real_val)
+                words = re.findall(r"\w{2,}", real_val)
+                if words:
+                    # Index by longest word token (most selective anchor); exact match still checked.
+                    anchor = max(words, key=len)
+                    self._vault_word_index.setdefault(anchor, []).append(real_val)
+                else:
+                    self._vault_fallback_entries.append(real_val)
 
     def _find_known_vault_spans(self, text: str) -> list[EntitySpan]:
         """Match any real entity values already bound in THIS session's vault."""
-        if not self.vault.size or not text:
+        if not text or not self.vault.size:
             return []
-        self._sync_vault_token_index()
-        candidates: list[str] = []
-        if self._vault_word_index:
-            text_words = set(re.findall(r"\w{2,}", text))
-            for w in text_words:
-                bucket = self._vault_word_index.get(w)
-                if bucket:
-                    for rv in bucket:
-                        if rv in text:
-                            candidates.append(rv)
-        for rv in self._vault_fallback_entries:
-            if rv in text:
-                candidates.append(rv)
-        if not candidates:
-            return []
+        text_words = set(re.findall(r"\w{2,}", text))
+        compiled_candidates: list[tuple[str, re.Pattern[str]]] = []
+        with self._lock:
+            self._sync_vault_token_index()
+            candidates: list[str] = []
+            if self._vault_word_index:
+                for w in text_words:
+                    bucket = self._vault_word_index.get(w)
+                    if bucket:
+                        for rv in bucket:
+                            if rv in text:
+                                candidates.append(rv)
+            for rv in self._vault_fallback_entries:
+                if rv in text:
+                    candidates.append(rv)
+            if not candidates:
+                return []
+            with self.vault._lock:
+                r2l = dict(self.vault._real_to_label)
+            for real_val in sorted(set(candidates), key=len, reverse=True):
+                label = r2l.get(real_val, "PERSON")
+                pat = self._vault_pat_cache.get(real_val)
+                if pat is None:
+                    if real_val[0].isalnum() and real_val[-1].isalnum():
+                        pat = re.compile(rf"(?<!\w){re.escape(real_val)}(?!\w)")
+                    else:
+                        pat = re.compile(re.escape(real_val))
+                    self._vault_pat_cache[real_val] = pat
+                compiled_candidates.append((label, pat))
         spans: list[EntitySpan] = []
-        r2l = self.vault._real_to_label
-        for real_val in sorted(set(candidates), key=len, reverse=True):
-            label = r2l.get(real_val, "PERSON")
-            pat = self._vault_pat_cache.get(real_val)
-            if pat is None:
-                if real_val[0].isalnum() and real_val[-1].isalnum():
-                    pat = re.compile(rf"(?<!\w){re.escape(real_val)}(?!\w)")
-                else:
-                    pat = re.compile(re.escape(real_val))
-                self._vault_pat_cache[real_val] = pat
+        for label, pat in compiled_candidates:
             for m in pat.finditer(text):
                 spans.append(
                     EntitySpan(
@@ -2645,8 +2684,9 @@ class AirlockSession:
         parts.append(text[last:])
         masked_text = "".join(parts)
 
-        self._last_turn_clinical = clinical
-        self._last_turn_has_date_masks = bool(counts.get("DATE", 0) and allow_dates)
+        with self._lock:
+            self._last_turn_clinical = clinical
+            self._last_turn_has_date_masks = bool(counts.get("DATE", 0) and allow_dates)
 
         # Defense-in-depth: independent redactor + percent-decoded URL secret leak guard.
         if self.config.strict_outbound_leak_check:
@@ -2688,12 +2728,12 @@ class AirlockSession:
         spans = _resolve_overlapping_spans(self._find_known_vault_spans(text))
         if not spans:
             return text
+        r2m = self.vault.real_to_mask
         out: list[str] = []
         last = 0
-        r2m = self.vault._real_to_mask
         for sp in spans:
             out.append(text[last : sp.start])
-            out.append(r2m[sp.text])
+            out.append(r2m.get(sp.text, sp.text))
             last = sp.end
         out.append(text[last:])
         return "".join(out)
@@ -2701,8 +2741,9 @@ class AirlockSession:
     def _neutralize_minted_masks_for_audit(self, masked_text: str) -> str:
         """Replace ONLY this session's minted masks with inert placeholders for independent audit."""
         audit = masked_text
-        r2l = self.vault._real_to_label
-        m2r = self.vault._mask_to_real
+        with self.vault._lock:
+            r2l = dict(self.vault._real_to_label)
+            m2r = dict(self.vault._mask_to_real)
         if m2r:
             # Neutralize ALL 11 entity mask labels to short (<12-char) URL-safe placeholders so
             # angle brackets/spaces never truncate URL scans AND `<word> <placeholder>` (e.g.
@@ -2858,26 +2899,29 @@ class AirlockSession:
         exclude_date_amount: bool | None = None,
     ) -> StreamRehydrator:
         """Create a fresh ``StreamRehydrator`` bound strictly to this session's vault."""
-        skip_da = self._last_turn_clinical if exclude_date_amount is None else exclude_date_amount
-        excluded: set[str] = set(self.vault.reserved_literals)
-        if skip_da:
-            r2l = self.vault.real_to_label
-            for mask_val, real_val in self.vault.mask_to_real.items():
-                if r2l.get(real_val) in {"DATE", "AMOUNT"}:
-                    excluded.add(mask_val)
-        return StreamRehydrator(
-            self.vault,
-            max_holdback_chars=self.config.max_holdback_chars,
-            exclude_masks=excluded,
-        )
+        with self._lock:
+            skip_da = self._last_turn_clinical if exclude_date_amount is None else exclude_date_amount
+        with self.vault._lock:
+            excluded: set[str] = set(self.vault._reserved_literals)
+            if skip_da:
+                r2l = self.vault._real_to_label
+                for mask_val, real_val in self.vault._mask_to_real.items():
+                    if r2l.get(real_val) in {"DATE", "AMOUNT"}:
+                        excluded.add(mask_val)
+            return StreamRehydrator(
+                self.vault,
+                max_holdback_chars=self.config.max_holdback_chars,
+                exclude_masks=excluded,
+            )
 
     def rehydrate(self, text: str) -> str:
         """Re-hydrate a complete masked response using ONLY this session's isolated vault."""
         if not text or not self.vault.size:
             return text
-        skip_da = self._last_turn_clinical or (
-            is_clinical_context(text) and not self._last_turn_has_date_masks
-        )
+        with self._lock:
+            skip_da = self._last_turn_clinical or (
+                is_clinical_context(text) and not self._last_turn_has_date_masks
+            )
         rehydrator = self.new_stream_rehydrator(exclude_date_amount=skip_da)
         return rehydrator.feed(text) + rehydrator.finish()
 

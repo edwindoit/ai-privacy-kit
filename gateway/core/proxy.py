@@ -262,9 +262,11 @@ def _load_architecture_guide_html(
     except (FileNotFoundError, ProxyError, OSError):
         return None
     try:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
             fd = os.open(leaf_name, flags, dir_fd=parent_fd)
         except OSError:
