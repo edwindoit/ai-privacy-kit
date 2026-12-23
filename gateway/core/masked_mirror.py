@@ -569,6 +569,7 @@ class ProjectMirrorConfig:
     extra_exclude_globs: tuple[str, ...] = ()
     disabled_mask_labels: tuple[str, ...] = ()
     permanent_strip_labels: tuple[str, ...] = ()
+    inherit_workspace_rules: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.project_id, str) or not _SAFE_PROJECT_ID_RE.fullmatch(
@@ -596,6 +597,8 @@ class ProjectMirrorConfig:
             )
         if not isinstance(self.exclude_strict, bool):
             raise ContractValidationError("exclude_strict must be a bool.")
+        if not isinstance(self.inherit_workspace_rules, bool):
+            raise ContractValidationError("inherit_workspace_rules must be a bool.")
         if not isinstance(self.strict_stub_text, str):
             raise ContractValidationError("strict_stub_text must be a string.")
         if isinstance(self.max_file_bytes, bool) or not isinstance(self.max_file_bytes, int) or self.max_file_bytes < 1:
@@ -638,6 +641,7 @@ class ProjectMirrorConfig:
             "extra_exclude_globs": list(self.extra_exclude_globs),
             "disabled_mask_labels": list(self.disabled_mask_labels),
             "permanent_strip_labels": list(self.permanent_strip_labels),
+            "inherit_workspace_rules": self.inherit_workspace_rules,
         }
 
 
@@ -3976,6 +3980,7 @@ class MirrorProjectEntry:
     files_synced: int = 0
     strict_excluded_count: int = 0
     blocked_files_count: int = 0
+    inherit_workspace_rules: bool = True
 
     def to_config(self) -> ProjectMirrorConfig:
         return ProjectMirrorConfig(
@@ -3987,6 +3992,7 @@ class MirrorProjectEntry:
             mode=self.mode,
             exclude_strict=self.exclude_strict,
             custom_strip_terms=self.custom_strip_terms,
+            inherit_workspace_rules=self.inherit_workspace_rules,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -3998,6 +4004,7 @@ class MirrorProjectEntry:
             "profile": self.profile,
             "mode": self.mode,
             "exclude_strict": self.exclude_strict,
+            "inherit_workspace_rules": self.inherit_workspace_rules,
             "custom_strip_terms_count": len(self.custom_strip_terms),
             "onboarded_at": self.onboarded_at,
             "last_sync_at": self.last_sync_at,
@@ -4069,6 +4076,7 @@ class MirrorProjectRegistry:
                 if sync_result is not None
                 else (prev.blocked_files_count if prev else 0)
             ),
+            inherit_workspace_rules=bool(config.inherit_workspace_rules),
         )
         self._entries[config.project_id] = entry
         return entry
@@ -4093,6 +4101,7 @@ class MirrorProjectRegistry:
                     "files_synced": e.files_synced,
                     "strict_excluded_count": e.strict_excluded_count,
                     "blocked_files_count": e.blocked_files_count,
+                    "inherit_workspace_rules": e.inherit_workspace_rules,
                 }
                 for pid, e in sorted(self._entries.items())
             },
@@ -4152,6 +4161,7 @@ class MirrorProjectRegistry:
                 files_synced=int(item.get("files_synced", 0) or 0),
                 strict_excluded_count=int(item.get("strict_excluded_count", 0) or 0),
                 blocked_files_count=int(item.get("blocked_files_count", 0) or 0),
+                inherit_workspace_rules=bool(item.get("inherit_workspace_rules", True)),
             )
         return reg
 

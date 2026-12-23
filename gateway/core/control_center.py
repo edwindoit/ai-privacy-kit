@@ -534,6 +534,7 @@ class ControlCenterSettings:
     sandbox_allow_edits: bool = True
     sandbox_preflight_approval: bool = False
     sandbox_max_turns: int = 8
+    sandbox_inherit_workspace_rules: bool = True
     image_policy_mode: str = "balanced"
     enable_ocr_fallback: bool = True
     web_search_policy_mode: str = "auto_minimize"
@@ -597,6 +598,7 @@ class ControlCenterSettings:
             "mirror_exclude_strict",
             "sandbox_allow_edits",
             "sandbox_preflight_approval",
+            "sandbox_inherit_workspace_rules",
             "enable_ocr_fallback",
             "openweight_zdr_enabled",
         ):
@@ -777,6 +779,7 @@ class ControlCenterSettings:
             sandbox_allow_edits=src.sandbox_allow_edits,
             sandbox_preflight_approval=src.sandbox_preflight_approval,
             sandbox_max_turns=src.sandbox_max_turns,
+            sandbox_inherit_workspace_rules=src.sandbox_inherit_workspace_rules,
             image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
             enable_ocr_fallback=src.enable_ocr_fallback,
             web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
@@ -821,6 +824,7 @@ class ControlCenterSettings:
             "sandbox_allow_edits": self.sandbox_allow_edits,
             "sandbox_preflight_approval": self.sandbox_preflight_approval,
             "sandbox_max_turns": self.sandbox_max_turns,
+            "sandbox_inherit_workspace_rules": self.sandbox_inherit_workspace_rules,
             "image_policy_mode": self.image_policy_mode,
             "enable_ocr_fallback": self.enable_ocr_fallback,
             "web_search_policy_mode": self.web_search_policy_mode,
@@ -881,6 +885,7 @@ class ControlCenterSettings:
             "sandbox_allow_edits",
             "sandbox_preflight_approval",
             "sandbox_max_turns",
+            "sandbox_inherit_workspace_rules",
             "image_policy_mode",
             "enable_ocr_fallback",
             "web_search_policy_mode",

@@ -669,6 +669,30 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Requires pre-synced masked mirror(s) via `mirror onboard` or `mirror sync`"],
     },
     {
+        "id": "core/rules_inheritance.py",
+        "rel_path": "core/rules_inheritance.py",
+        "name": "Cached Scrubbed Workspace Rules Inheritance",
+        "layer": "vault_airlock",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Auto-discovers trusted workspace/user rule files (`AGENTS.md`, `CLAUDE.md`, skill guidelines), "
+            "strips host plumbing, private infra, secrets, PII, and privacy-override injections locally, "
+            "maps host CLIs to exact sandbox tools (`web_search`/`web_fetch`, `web_browse`, `search_comms`, "
+            "`git_inspect`), optionally distills via local LLM with deterministic fallback, and SHA-256-caches "
+            "a bounded subordinate `<workspace_rules>` block (`0600`, `O_NOFOLLOW`, 0 cloud bytes)."
+        ),
+        "inputs": ["Trusted workspace `ProjectMirrorConfig`s, optional global/skill rule files, custom strip terms"],
+        "outputs": ["Bounded subordinate `<workspace_rules>` text", "SHA-256 `0600` local cache", "Metadata-only audit dict"],
+        "guarantees": [
+            "Zero cloud bytes during rule discovery, scrubbing, or distillation; symlinked files refused fail-closed",
+            "Prompt-injection override directives stripped before caching and again before subordinate prompt injection",
+            "Per-project `inherit_workspace_rules=False` and Control Center toggle disable inheritance cleanly for untrusted repos",
+        ],
+        "caveats": ["Cache invalidates automatically on any source file, strip-term, or pseudonym-nonce change"],
+    },
+    {
         "id": "core/vision_reader.py",
         "rel_path": "core/vision_reader.py",
         "name": "Local Vision & Offline OCR Privacy Reader",

@@ -2697,6 +2697,7 @@ _DASHBOARD_JS = r"""
     var quickDefs = [
       { key: "mirror_exclude_strict", label: "Exclude STRICT Notes from Mirrors (Local 0 B)", lockLockdown: true },
       { key: "sandbox_allow_edits", label: "Allow Propose-and-Apply Mirror Edits", lockLockdown: false },
+      { key: "sandbox_inherit_workspace_rules", label: "Inherit Scrubbed Workspace Rules (AGENTS.md / CLAUDE.md)", lockLockdown: false },
       { key: "enable_ocr_fallback", label: "Local Offline OCR + Vision Fallback (0 raw pixels)", lockLockdown: false },
       { key: "openweight_zdr_enabled", label: "Enable Option 2: Open-Weight ZDR Direct Route", lockLockdown: true }
     ];
@@ -3006,6 +3007,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "sandbox_allow_edits": True,
             "sandbox_preflight_approval": False,
             "sandbox_max_turns": 8,
+            "sandbox_inherit_workspace_rules": True,
             "image_policy_mode": "balanced",
             "enable_ocr_fallback": True,
             "web_search_policy_mode": "auto_minimize",
