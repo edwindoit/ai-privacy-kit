@@ -339,6 +339,92 @@ class MaskedSandboxAgentTests(unittest.TestCase):
         self.assertNotIn("x()", r_ok["text"])
         self.assertIn("<untrusted_web_page", r_ok["text"])
 
+    def test_web_browse_blocks_ssrf_custom_strip_local_preset_and_masks_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "repo"
+            src.mkdir()
+            (src / "README.md").write_text("# Demo\n", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            cfg = ProjectMirrorConfig(
+                project_id="demo",
+                source_root=src,
+                mirror_root=mirrors_root / "worktrees" / "demo",
+                state_dir=mirrors_root / "state" / "demo",
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+            ws = SandboxWorkspace(name="demo", config=cfg)
+
+            calls: list[tuple[str, str]] = []
+
+            def _fake_browse(url: str, goal: str) -> dict[str, Any]:
+                calls.append((url, goal))
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "text": "Price EUR 49. Email clara.vance@northstar.example IBAN NL91ABNA0417164300 SecretCodeword99",
+                    "bytes_outbound": 0,
+                }
+
+            turn_n = {"i": 0}
+            seen_msgs: list[str] = []
+
+            def _llm(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn_n["i"] += 1
+                if turn_n["i"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "web_browse", "args": {"url": "http://127.0.0.1:8787/dashboard", "goal": "x"}},
+                                {"tool": "web_browse", "args": {"url": "https://example.org/SecretCodeword99", "goal": "x"}},
+                                {"tool": "web_browse", "args": {"url": "https://example.org/pricing", "goal": "read SecretCodeword99"}},
+                            ]
+                        }
+                    )
+                seen_msgs.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Price EUR 49."})
+
+            agent = MaskedSandboxAgent(
+                [ws],
+                llm_fn=_llm,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_web_search=True,
+                    preset=Preset.SAFE_FRONTIER,
+                    custom_strip_terms=("SecretCodeword99",),
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                web_browse_fn=_fake_browse,
+                resolve_browse_dns=False,
+            )
+            res = agent.run("Check pricing.")
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "https://example.org/pricing")
+            self.assertNotIn("SecretCodeword99", calls[0][1])
+            self.assertIn("<untrusted_web_page", seen_msgs[0])
+            self.assertNotIn("clara.vance@northstar.example", seen_msgs[0])
+            self.assertNotIn("NL91ABNA0417164300", seen_msgs[0])
+            self.assertNotIn("SecretCodeword99", seen_msgs[0])
+
+            calls.clear()
+            turn_n["i"] = 0
+            agent_local = MaskedSandboxAgent(
+                [ws],
+                llm_fn=_llm,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_web_search=True,
+                    preset=Preset.LOCAL,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                web_browse_fn=_fake_browse,
+                resolve_browse_dns=False,
+            )
+            agent_local.run("Check pricing.")
+            self.assertEqual(len(calls), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

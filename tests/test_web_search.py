@@ -1078,6 +1078,17 @@ class PolicyModeRunnerTests(unittest.TestCase):
         self.assertFalse(leaked_en.leak_guard_passed)
         self.assertEqual(leaked_en.minimized_query, "")
 
+    def test_email_derived_full_name_is_stripped_from_search_query(self) -> None:
+        res = minimize_search_query(
+            "Clara Vance clara.vance@northstar.example IBAN NL91ABNA0417164300 Netherlands standard BTW VAT rate"
+        )
+        self.assertTrue(res.leak_guard_passed)
+        self.assertNotIn("clara", res.minimized_query.lower())
+        self.assertNotIn("vance", res.minimized_query.lower())
+        self.assertNotIn("northstar", res.minimized_query.lower())
+        self.assertNotIn("nl91", res.minimized_query.lower())
+        self.assertIn("vat rate", res.minimized_query.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

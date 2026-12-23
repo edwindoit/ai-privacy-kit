@@ -1214,8 +1214,23 @@ def _strip_hard_safety_floor(
     for m in _SSN_RE.finditer(cur):
         pii_spans.append((m.start(1), m.end(1), "NATIONAL_ID"))
 
+    email_derived_names: list[str] = []
     for m in _EMAIL_RE.finditer(cur):
+        email_s = m.group(1)
         pii_spans.append((m.start(1), m.end(1), "EMAIL"))
+        local_part = email_s.split("@", 1)[0]
+        parts = [p for p in re.split(r"[._+-]+", local_part) if len(p) >= 2 and p.isalpha()]
+        if 2 <= len(parts) <= 3:
+            email_derived_names.append(" ".join(parts))
+
+    if email_derived_names:
+        for full_name in email_derived_names:
+            name_pat = re.compile(
+                r"(?<![A-Za-z0-9_])" + r"\s+".join(re.escape(p) for p in full_name.split()) + r"(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            for nm in name_pat.finditer(cur):
+                pii_spans.append((nm.start(), nm.end(), "PERSON"))
 
     for m in _PHONE_INTL_RE.finditer(cur):
         cand = m.group(1)
