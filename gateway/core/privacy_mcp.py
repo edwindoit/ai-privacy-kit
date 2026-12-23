@@ -213,6 +213,21 @@ _SANDBOX_FLAG_OUTSIDE_PATH_RE = re.compile(
 )
 _SANDBOX_TILDE_REF_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])~(?:[A-Za-z0-9._-]+)?(?:/|\\|$)")
 _SANDBOX_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])[A-Za-z]:[/\\]")
+_SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = frozenset({
+    "osascript",
+    "open",
+    "pbpaste",
+    "pbcopy",
+    "security",
+    "launchctl",
+    "defaults",
+    "plutil",
+    "curl",
+    "wget",
+    "nc",
+    "ssh",
+    "scp",
+})
 _REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED(?:_\d+)?\]")
 _SIGNATURE_TEXT_STRIP_RE = re.compile(
     r"(?:;\s*)?(?:explicit\s+)?(?:confirmation\s+required\s+)?for\s+(?:action\s+)?signature\s+[0-9a-f]{8,64}\.?",
@@ -1261,6 +1276,9 @@ def _validate_sandbox_exec_argv(
                 return None, "argv[0] must not contain control characters."
             if item.strip().startswith("-"):
                 return None, "argv[0] must be an executable name or relative script, not a flag."
+            exe_basename = item.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if exe_basename in _SANDBOX_EXEC_DENIED_COMMANDS:
+                return None, f"argv[0] executable '{exe_basename}' is blocked by sandbox_exec security policy."
 
         total_chars += len(item)
         if total_chars > MAX_SANDBOX_EXEC_TOTAL_CHARS:

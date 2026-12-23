@@ -2044,6 +2044,205 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertIn("alpha.py", res.final_answer)
             self.assertIn("beta.py", res.final_answer)
 
+    def test_strict_manifest_override_stays_fail_closed_for_non_allowlisted_and_stale_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-strict-failclosed-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="failclosed-vault",
+                profile="vault",
+                files={
+                    "notes/newly-sensitive.md": "Initial non-strict project note.\n",
+                    "health/allowlisted-panel.md": "Blood panel: Vitamin D 50 ng/mL.\n",
+                    "health/strict-only.md": "Private medical diagnosis: acute ferritin deficiency.\n",
+                },
+                strict_allowlist=("health/allowlisted-panel.md",),
+            )
+            store = ProjectPseudonymStore.load(v_cfg.state_dir, project_id=v_cfg.project_id)
+            self.assertFalse(store.file_manifest["notes/newly-sensitive.md"]["excluded_strict"])
+            self.assertFalse(store.file_manifest["notes/newly-sensitive.md"]["strict_allowlisted"])
+            self.assertFalse(store.file_manifest["health/allowlisted-panel.md"]["excluded_strict"])
+            self.assertTrue(store.file_manifest["health/allowlisted-panel.md"]["strict_allowlisted"])
+            self.assertTrue(store.file_manifest["health/strict-only.md"]["excluded_strict"])
+
+            # 1. Stale non-strict manifest (strict_allowlisted=False, excluded_strict=False)
+            #    MUST NOT override hit.excluded_strict=True in Turn-0 pre-check!
+            turn0_local_calls: list[tuple[str, tuple[str, ...]]] = []
+
+            def must_not_call_cloud(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                raise AssertionError("Newly marked STRICT note slipped through Turn-0 pre-check to cloud!")
+
+            ag_t0 = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=must_not_call_cloud,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "notes/newly-sensitive.md",
+                        "heading": "Newly Sensitive",
+                        "snippet": "Now marked STRICT in vault_index before mirror resync",
+                        "score": 0.92,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    turn0_local_calls.append((p, tuple(paths))) or "Handled newly STRICT note locally."
+                ),
+            )
+            r_t0 = ag_t0.run("Summarize my newly sensitive project note right now")
+            self.assertEqual(r_t0.status, "ok")
+            self.assertEqual(r_t0.turns_used, 0)
+            self.assertEqual(r_t0.bytes_outbound, 0)
+            self.assertEqual(
+                turn0_local_calls,
+                [("Summarize my newly sensitive project note right now", ("notes/newly-sensitive.md",))],
+            )
+            self.assertIn("auto_routed_local_for_strict", r_t0.limits_hit)
+
+            # 2. Same stale non-strict manifest MUST NOT override hit.excluded_strict=True in search_notes!
+            sn_local_calls: list[tuple[str, tuple[str, ...]]] = []
+            sn_cloud_turns = {"n": 0}
+
+            def llm_sn(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                sn_cloud_turns["n"] += 1
+                if sn_cloud_turns["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "sensitive"}}]})
+                raise AssertionError("search_notes must withhold newly-STRICT note and route locally!")
+
+            ag_sn = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_sn,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "notes/newly-sensitive.md",
+                        "heading": "Newly Sensitive",
+                        "snippet": "Now marked STRICT in vault_index",
+                        "score": 0.91,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    sn_local_calls.append((p, tuple(paths))) or "Handled newly STRICT note in search_notes locally."
+                ),
+            )
+            # Short prompt (< 12 chars) bypasses Turn-0 pre-check so Turn 1 exercises search_notes directly.
+            r_sn = ag_sn.run("Sensitive?")
+            self.assertEqual(r_sn.status, "ok")
+            self.assertEqual(sn_cloud_turns["n"], 1)
+            self.assertEqual(sn_local_calls, [("Sensitive?", ("notes/newly-sensitive.md",))])
+            self.assertIn("auto_routed_local_for_strict", r_sn.limits_hit)
+
+            # 3. Manifest excluded_strict=True still overrides hit.excluded_strict=False (fail-closed OR).
+            or_local_calls: list[tuple[str, tuple[str, ...]]] = []
+            ag_or = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=must_not_call_cloud,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "health/strict-only.md",
+                        "heading": "Strict Only",
+                        "snippet": "Private medical diagnosis",
+                        "score": 0.90,
+                        "excluded_strict": False,
+                    }
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    or_local_calls.append((p, tuple(paths))) or "Protected via manifest STRICT OR."
+                ),
+            )
+            r_or = ag_or.run("Summarize my private medical diagnosis note")
+            self.assertEqual(r_or.status, "ok")
+            self.assertEqual(r_or.turns_used, 0)
+            self.assertEqual(
+                or_local_calls,
+                [("Summarize my private medical diagnosis note", ("health/strict-only.md",))],
+            )
+
+            # 4. Explicit strict_allowlisted=True, excluded_strict=False IS honored when source is fresh,
+            #    but FAILS CLOSED if the source file changed on disk since the last mirror sync!
+            cloud_ok_turns = {"n": 0}
+
+            def llm_allow_ok(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_ok_turns["n"] += 1
+                if cloud_ok_turns["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "vitamin"}}]})
+                return json.dumps({"final_answer": "Vitamin D is 50 ng/mL."})
+
+            ag_fresh = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_allow_ok,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "health/allowlisted-panel.md",
+                        "heading": "Panel",
+                        "snippet": "Vitamin D 50 ng/mL",
+                        "score": 0.93,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=lambda _p, _paths: (_ for _ in ()).throw(
+                    AssertionError("Fresh strict_allowlisted=True entry should stay in cloud!")
+                ),
+            )
+            r_fresh = ag_fresh.run("Summarize my allowlisted blood panel note")
+            self.assertEqual(r_fresh.status, "ok")
+            self.assertEqual(cloud_ok_turns["n"], 2)
+            self.assertEqual(r_fresh.strict_hits, ())
+
+            # Now mutate the allowlisted source file WITHOUT resyncing the mirror (stale mtime_ns/size):
+            (v_cfg.source_root / "health/allowlisted-panel.md").write_text(
+                "Blood panel: Vitamin D 50 ng/mL plus newly added private API key.\n",
+                encoding="utf-8",
+            )
+            stale_local_calls: list[tuple[str, tuple[str, ...]]] = []
+            ag_stale_allow = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=must_not_call_cloud,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "health/allowlisted-panel.md",
+                        "heading": "Panel",
+                        "snippet": "Vitamin D 50 ng/mL",
+                        "score": 0.93,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    stale_local_calls.append((p, tuple(paths))) or "Stale allowlisted file failed closed locally."
+                ),
+            )
+            r_stale_allow = ag_stale_allow.run("Summarize my allowlisted blood panel note")
+            self.assertEqual(r_stale_allow.status, "ok")
+            self.assertEqual(r_stale_allow.turns_used, 0)
+            self.assertEqual(
+                stale_local_calls,
+                [("Summarize my allowlisted blood panel note", ("health/allowlisted-panel.md",))],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

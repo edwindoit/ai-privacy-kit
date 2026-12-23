@@ -1859,6 +1859,83 @@ def _build_sandbox_system_prompt(
 
 
 # ---------------------------------------------------------------------------
+# Fail-Closed STRICT Search-Hit Resolution
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_search_hit(
+    hit: Mapping[str, Any],
+    v_store: ProjectPseudonymStore,
+    *,
+    source_root: Path | None = None,
+) -> bool:
+    """Resolve STRICT status fail-closed across search-index hit and mirror manifest.
+
+    ONLY allows `v_store.file_manifest` to override `hit["excluded_strict"] == True`
+    when `meta` is a mapping with `bool(meta.get("strict_allowlisted")) == True` AND
+    `bool(meta.get("excluded_strict")) == False`, and (when `source_root` and integer
+    `mtime_ns`/`size` are present) the live source file is a symlink-free regular file
+    matching the manifest's `mtime_ns` and `size`.
+
+    In ALL other cases, preserves fail-closed OR:
+        `bool(hit.get("excluded_strict")) or (isinstance(meta, Mapping) and bool(meta.get("excluded_strict")))`
+    so a newly marked STRICT note can NEVER slip through via a stale non-strict manifest entry.
+    """
+    rel_raw = str(hit.get("rel_path") or "").strip()
+    rel_norm = rel_raw.replace("\\", "/").lstrip("/")
+    meta = v_store.file_manifest.get(rel_raw)
+    manifest_key = rel_raw
+    if meta is None and rel_norm != rel_raw:
+        meta = v_store.file_manifest.get(rel_norm)
+        manifest_key = rel_norm
+
+    meta_is_map = isinstance(meta, Mapping)
+    meta_strict = meta_is_map and bool(meta.get("excluded_strict"))
+    hit_strict = bool(hit.get("excluded_strict"))
+
+    if meta_strict:
+        return True
+    if not hit_strict:
+        return False
+
+    # hit_strict is True and meta_strict is False:
+    # Only allow explicit strict_allowlisted=True manifest entries to override.
+    if not (meta_is_map and bool(meta.get("strict_allowlisted"))):
+        return True
+
+    if source_root is not None and manifest_key:
+        m_mtime = meta.get("mtime_ns")
+        m_size = meta.get("size")
+        if (
+            isinstance(m_mtime, int)
+            and not isinstance(m_mtime, bool)
+            and isinstance(m_size, int)
+            and not isinstance(m_size, bool)
+        ):
+            norm_key = manifest_key.replace("\\", "/")
+            if norm_key.startswith("/") or Path(norm_key).is_absolute():
+                return True
+            parts = [p for p in norm_key.split("/") if p]
+            if not parts or any(p in (".", "..") for p in parts):
+                return True
+            try:
+                cur = source_root.resolve()
+                st: os.stat_result | None = None
+                for part in parts:
+                    cur = cur / part
+                    st = os.lstat(cur)
+                    if stat.S_ISLNK(st.st_mode):
+                        return True
+                if st is None or not stat.S_ISREG(st.st_mode):
+                    return True
+                if st.st_mtime_ns != m_mtime or st.st_size != m_size:
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # MaskedSandboxAgent
 # ---------------------------------------------------------------------------
 
@@ -2310,13 +2387,10 @@ class MaskedSandboxAgent:
                         continue
                     rel_r = str(h.get("rel_path") or "").strip()
                     rel_r_norm = rel_r.replace("\\", "/").lstrip("/")
-                    meta_r = v_store.file_manifest.get(rel_r)
-                    if meta_r is None and rel_r_norm != rel_r:
-                        meta_r = v_store.file_manifest.get(rel_r_norm)
-                    is_st = (
-                        bool(meta_r.get("excluded_strict"))
-                        if isinstance(meta_r, Mapping)
-                        else bool(h.get("excluded_strict"))
+                    is_st = _is_strict_search_hit(
+                        h,
+                        v_store,
+                        source_root=vault_ws_pref.config.source_root,
                     )
                     if is_st:
                         strict_pre += 1
@@ -4308,15 +4382,13 @@ class MaskedSandboxAgent:
                             rel_real,
                             v_store.real_relpath_to_mirror_relpath.get(rel_real_norm, rel_real),
                         )
-                        meta = v_store.file_manifest.get(rel_real)
-                        if meta is None and rel_real_norm != rel_real:
-                            meta = v_store.file_manifest.get(rel_real_norm)
-                        # Mirror manifest is authoritative when present so stale vault_index
-                        # flags never override non-strict or strict_allowlisted=True files.
-                        is_strict_hit = (
-                            bool(meta.get("excluded_strict"))
-                            if isinstance(meta, Mapping)
-                            else bool(hit.get("excluded_strict"))
+                        # Fail-closed STRICT resolution: only an explicitly allowlisted,
+                        # fresh manifest entry (`strict_allowlisted=True`, `excluded_strict=False`)
+                        # may override a stale `vault_index` `excluded_strict=True` flag.
+                        is_strict_hit = _is_strict_search_hit(
+                            hit,
+                            v_store,
+                            source_root=vault_ws.config.source_root,
                         )
                         if is_strict_hit:
                             strict_hidden += 1

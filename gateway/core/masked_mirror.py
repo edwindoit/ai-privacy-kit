@@ -3945,23 +3945,27 @@ def build_seatbelt_sandbox_profile(
     """Build a macOS Seatbelt `(version 1)` profile isolating a command to `mirror_root`.
 
     In macOS Seatbelt, the **last matching rule wins**:
-    1. `(allow default)` permits non-filesystem process/mach/sysctl primitives,
-       immediately followed by `(deny file-read* file-write*)` so ALL filesystem
-       reads and writes outside the explicit allowlist are DENIED by default.
-    2. Optional `(deny network*)` blocks network access when `allow_network=False`.
-    3. Explicit read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
+    1. `(allow default)` permits non-filesystem process/sysctl primitives,
+       immediately followed by kernel-level IPC lockdown (`(deny appleevent-send)`,
+       `(deny lsopen)`, and `(deny mach-lookup ...)` blocking Apple Events,
+       LaunchServices, Pasteboard, and Keychain/Security daemons), optional
+       `(deny network*)` when `allow_network=False`, and `(deny file-read* file-write*)`
+       so ALL filesystem reads and writes outside the explicit allowlist are DENIED
+       by default.
+    2. Explicit read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
        `/Library/Frameworks`, `/Library/Apple`, `/Library/Developer/CommandLineTools`,
        `/Library/Preferences`, `/opt/homebrew`, `/private/etc`, `/private/var/db`,
        `/private/var/run`, `/private/var/select`, `/dev`) and pseudo-device writes
        (`/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd`) allow
        macOS binaries, Python, and git to run without exposing any user files.
-    4. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
+    3. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
        of all standard sensitive user directories, `source_root`, and `deny_paths`.
-    5. Minimal `file-read-metadata` on literal ancestor directories of `mirror_root`
+    4. Minimal `file-read-metadata` on literal ancestor directories of `mirror_root`
        permits `getcwd()`/`realpath()` traversal without allowing directory listing
        (`file-read-data`) or file reads in denied parents.
-    6. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))`
-       is placed LAST so only `mirror_root` is readable and writable.
+    5. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))`
+       is placed near the end, followed by final `.git` and `_live` write denies so
+       only non-protected paths inside `mirror_root` are readable and writable.
     """
     mir_path = Path(mirror_root)
     reject_symlinks(mir_path, error_cls=MirrorSecurityError, label="mirror_root")
@@ -4003,6 +4007,27 @@ def build_seatbelt_sandbox_profile(
     lines: list[str] = [
         "(version 1)",
         "(allow default)",
+        # Block macOS host IPC / covert exfiltration channels unconditionally:
+        # Apple Events, LaunchServices, Pasteboard (clipboard), and Keychain/Security.
+        "(deny appleevent-send)",
+        "(deny lsopen)",
+        "(deny mach-lookup\n"
+        '    (global-name "com.apple.coreservices.appleevents")\n'
+        '    (global-name "com.apple.coreservices.launchservicesd")\n'
+        '    (global-name "com.apple.lsd.mapdb")\n'
+        '    (global-name "com.apple.lsd.modifydb")\n'
+        '    (global-name "com.apple.lsd.open")\n'
+        '    (global-name "com.apple.lsd.openurl")\n'
+        '    (global-name-prefix "com.apple.lsd.")\n'
+        '    (global-name "com.apple.pasteboard.1")\n'
+        '    (global-name-prefix "com.apple.pasteboard.")\n'
+        '    (global-name "com.apple.SecurityServer")\n'
+        '    (global-name "com.apple.securityd")\n'
+        '    (global-name "com.apple.securityd.xpc")\n'
+        '    (global-name "com.apple.secd")\n'
+        '    (global-name "com.apple.TrustEvaluationAgent")\n'
+        '    (global-name-prefix "com.apple.security.")\n'
+        ")",
     ]
     if not allow_network:
         lines.append("(deny network*)")

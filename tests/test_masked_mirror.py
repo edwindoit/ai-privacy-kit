@@ -1611,6 +1611,114 @@ class SeatbeltSandboxTests(unittest.TestCase):
             self.assertTrue(leaf.endswith(".md"))
             self.assertTrue((mir / mir_rel).is_file())
 
+    def test_seatbelt_ipc_lockdown_profile_and_live_macos_denies(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-seatbelt-ipc-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "sample.py").write_text("VALUE = 4\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="seatbelt-ipc-lockdown",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            profile = build_seatbelt_sandbox_profile(
+                mir,
+                source_root=src,
+                deny_paths=(st,),
+                allow_network=False,
+            )
+            for required_rule in (
+                "(deny appleevent-send)",
+                "(deny lsopen)",
+                "(deny mach-lookup",
+                '(global-name "com.apple.coreservices.appleevents")',
+                '(global-name "com.apple.coreservices.launchservicesd")',
+                '(global-name "com.apple.lsd.mapdb")',
+                '(global-name "com.apple.lsd.modifydb")',
+                '(global-name "com.apple.lsd.open")',
+                '(global-name "com.apple.lsd.openurl")',
+                '(global-name "com.apple.pasteboard.1")',
+                '(global-name "com.apple.SecurityServer")',
+                '(global-name "com.apple.securityd")',
+                '(global-name "com.apple.securityd.xpc")',
+                '(global-name "com.apple.secd")',
+                '(global-name "com.apple.TrustEvaluationAgent")',
+            ):
+                self.assertIn(required_rule, profile)
+
+            if sys.platform != "darwin":
+                return
+
+            # 1. Normal Python execution inside Seatbelt succeeds.
+            py_res = run_in_masked_sandbox(
+                [sys.executable, "-c", "print(2+2)"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=15.0,
+            )
+            self.assertEqual(py_res.returncode, 0, f"python3 failed under hardened Seatbelt: {py_res.stderr!r}")
+            self.assertEqual(py_res.stdout.strip(), "4")
+
+            # 2. Pasteboard (pbpaste) is denied at the kernel level.
+            pb_res = run_in_masked_sandbox(
+                ["pbpaste"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(pb_res.returncode, 0, "pbpaste must be denied by macOS Seatbelt")
+
+            # 3. Keychain / SecurityServer access is denied at the kernel level.
+            sec_dump = run_in_masked_sandbox(
+                ["security", "dump-keychain"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(sec_dump.returncode, 0, "security dump-keychain must be denied by macOS Seatbelt")
+
+            sec_find = run_in_masked_sandbox(
+                ["security", "find-generic-password", "-s", "synthetic_nonexistent_probe_key"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(sec_find.returncode, 0, "security find-generic-password must be denied by macOS Seatbelt")
+
+            # 4. Apple Events / clipboard via osascript are denied at the kernel level.
+            osa_clip = run_in_masked_sandbox(
+                ["osascript", "-e", "the clipboard"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(osa_clip.returncode, 0, "osascript clipboard read must be denied by macOS Seatbelt")
+
+            osa_ae = run_in_masked_sandbox(
+                ["osascript", "-e", 'tell application "System Events" to count processes'],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(osa_ae.returncode, 0, "osascript AppleEvent send must be denied by macOS Seatbelt")
+
+            # 5. LaunchServices (`open`) is denied at the kernel level.
+            open_res = run_in_masked_sandbox(
+                ["open", "https://example.com"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(open_res.returncode, 0, "open (LaunchServices) must be denied by macOS Seatbelt")
+
 
 if __name__ == "__main__":
     unittest.main()

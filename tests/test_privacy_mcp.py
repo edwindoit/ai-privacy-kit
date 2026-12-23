@@ -1637,6 +1637,61 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             self.assertTrue(any(ev.get("tool") == "sandbox_exec" and "PERSON" in ev.get("entities_masked_counts", {}) for ev in cb_events))
             self.assertGreaterEqual(len(shield_log.snapshot()), 1)
 
+    def test_sandbox_exec_argv0_denylist_blocks_ipc_and_network_binaries(self) -> None:
+        exec_calls: list[tuple[str, list[str], float]] = []
+
+        def must_not_run(ws: str, argv: Any, timeout_s: float) -> dict[str, Any]:
+            exec_calls.append((ws, list(argv), timeout_s))
+            return {"returncode": 0, "stdout": "should not run", "stderr": ""}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("X = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="code",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+                sandbox_exec_fn=must_not_run,
+            )
+
+            denied_argvs: list[list[str]] = [
+                ["osascript", "-e", 'tell application "Finder" to get name'],
+                ["OSASCRIPT", "-e", "the clipboard"],
+                ["./osascript", "-e", "return 1"],
+                ["open", "https://example.com"],
+                ["pbpaste"],
+                ["pbcopy"],
+                ["./pbpaste"],
+                ["security", "dump-keychain"],
+                ["security", "find-generic-password", "-s", "demo"],
+                ["launchctl", "list"],
+                ["defaults", "read", "NSGlobalDomain"],
+                ["plutil", "-p", "sample.plist"],
+                ["curl", "https://example.com"],
+                ["wget", "https://example.com"],
+                ["nc", "127.0.0.1", "80"],
+                ["ssh", "example.com"],
+                ["scp", "app.py", "example.com:/tmp"],
+            ]
+            for argv in denied_argvs:
+                res = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": argv})
+                self.assertTrue(res.is_error, f"Expected argv[0] to be rejected: {argv!r}")
+                self.assertEqual(res.error_code, "invalid_params", f"Expected invalid_params for {argv!r}")
+                self.assertIn("blocked by sandbox_exec security policy", res.text)
+            self.assertEqual(exec_calls, [], "Denied binaries must never invoke sandbox executor")
+
 
 if __name__ == "__main__":
     unittest.main()
