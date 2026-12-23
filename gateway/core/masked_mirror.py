@@ -44,6 +44,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -244,6 +245,22 @@ _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "secrets",
     "secret",
     "credentials",
+    # Dutch + bilingual medical/financial/personal folder terms
+    "persoonlijk",
+    "bloed",
+    "bloedonderzoek",
+    "medisch",
+    "gezondheid",
+    "huisarts",
+    "ziekenhuis",
+    "belasting",
+    "fiscaal",
+    "paspoort",
+    "bsn",
+    "salaris",
+    "diagnose",
+    "recept",
+    "patient",
 })
 _STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
     "diary",
@@ -255,6 +272,22 @@ _STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
     "secrets",
     "secret",
     "credentials",
+    # Dutch + bilingual medical/financial/personal filename terms
+    "persoonlijk",
+    "bloed",
+    "bloedonderzoek",
+    "medisch",
+    "gezondheid",
+    "huisarts",
+    "ziekenhuis",
+    "belasting",
+    "fiscaal",
+    "paspoort",
+    "bsn",
+    "salaris",
+    "diagnose",
+    "recept",
+    "patient",
 })
 # Hard-locked secret/credential file indicators that MUST NEVER be un-stricted via `strict_allowlist`.
 _HARD_LOCKED_SECRET_PATH_TOKENS: frozenset[str] = frozenset({
@@ -339,16 +372,76 @@ STANDARD_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
     ".private-agent",
 )
 
+# Dutch medical/tax body indicators that classify OCR or note bodies as STRICT even under generic filenames.
+_STRICT_DUTCH_BODY_RE = re.compile(
+    r"\b(?:"
+    r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
+    r"medisch|gezondheid|recept|patiënt|zorgverzekering"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Minimal safe inherited environment allowlist for sandboxed commands.
+# Never inherit real host HOME or TMPDIR (synthetic non-identifying values are set instead).
+# PATH is always filtered through `_SANDBOX_ALLOWED_PATH_DIRS` (never inherited verbatim).
 _SANDBOX_SAFE_ENV_KEYS: tuple[str, ...] = (
-    "PATH",
-    "HOME",
-    "TMPDIR",
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
     "TERM",
 )
+_SANDBOX_ALLOWED_PATH_DIRS: frozenset[str] = frozenset({
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+})
+_SANDBOX_DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Shared sandbox_exec command deny list & argv validation constants (used by MCP + Portable Loop).
+MAX_SANDBOX_EXEC_ARGS = 32
+MAX_SANDBOX_EXEC_TOTAL_CHARS = 2048
+SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = frozenset({
+    "osascript",
+    "open",
+    "pbpaste",
+    "pbcopy",
+    "security",
+    "launchctl",
+    "defaults",
+    "plutil",
+    "curl",
+    "wget",
+    "nc",
+    "ssh",
+    "scp",
+    "mdfind",
+    "mdls",
+    "ps",
+    "lsof",
+    "sysctl",
+    "sqlite3",
+    "dscacheutil",
+    "scutil",
+    "networksetup",
+    "system_profiler",
+})
+_SANDBOX_EXEC_PROTECTED_REF_RE = re.compile(
+    r"(?:^|[\s/\\:=,'\"`(\[{])(?:\.git|_live|\.agents)(?:$|[\s/\\,'\"`)\]}:;*?])",
+    re.IGNORECASE,
+)
+_SANDBOX_EXEC_PARENT_TRAVERSAL_RE = re.compile(
+    r"(?:^|[\s/\\:=,'\"`(\[{])\.\.(?:$|[\s/\\,'\"`)\]}:;*?])"
+)
+_SANDBOX_EXEC_FLAG_OUTSIDE_PATH_RE = re.compile(
+    r"(?:^|[\s,'\"`(\[{])(?:--?[A-Za-z0-9_-]+=(?:/|\\|~|[A-Za-z]:[/\\]|file://)|-[A-Za-z](?:/|\\|~))",
+    re.IGNORECASE,
+)
+_SANDBOX_EXEC_TILDE_REF_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])~(?:[A-Za-z0-9._-]+)?(?:/|\\|$)")
+_SANDBOX_EXEC_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])[A-Za-z]:[/\\]")
 
 # Wikilink and markdown fence patterns.
 _FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
@@ -1866,8 +1959,12 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
     if is_strict_folder or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_TOKENS):
         return SensitivityLevel.STRICT
 
+    probe_body = body or text
+    if probe_body and _STRICT_DUTCH_BODY_RE.search(probe_body):
+        return SensitivityLevel.STRICT
+
     text_sens = classify_text_sensitivity(
-        body or text,
+        probe_body,
         rel_path=rel_path,
         is_strict_folder=is_strict_folder,
     )
@@ -3953,36 +4050,45 @@ def build_seatbelt_sandbox_profile(
     source_root: Path | str | None = None,
     deny_paths: Sequence[Path | str] = (),
     allow_network: bool = True,
+    temp_dir: Path | str | None = None,
 ) -> str:
     """Build a macOS Seatbelt `(version 1)` profile isolating a command to `mirror_root`.
 
     In macOS Seatbelt, the **last matching rule wins**:
-    1. `(allow default)` permits non-filesystem process/sysctl primitives,
-       immediately followed by kernel-level IPC lockdown (`(deny appleevent-send)`,
-       `(deny lsopen)`, and `(deny mach-lookup ...)` blocking Apple Events,
-       LaunchServices, Pasteboard, and Keychain/Security daemons), optional
-       `(deny network*)` when `allow_network=False`, and `(deny file-read* file-write*)`
-       so ALL filesystem reads and writes outside the explicit allowlist are DENIED
-       by default.
-    2. Explicit read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
+    1. `(allow default)` is immediately locked down with kernel-level default-deny IPC
+       (`(deny appleevent-send)`, `(deny lsopen)`, `(deny mach-lookup)` allowing only
+       `com.apple.system.logger`), `(deny process-info*)` (allowing only self pidinfo/
+       setcontrol), `(deny sysctl-read (sysctl-name-prefix "kern.proc"))`,
+       `(deny ipc-posix-shm* ipc-sysv*)`, optional `(deny network*)` when
+       `allow_network=False`, and `(deny file-read* file-write*)`.
+    2. Explicit minimal read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
        `/Library/Frameworks`, `/Library/Apple`, `/Library/Developer/CommandLineTools`,
-       `/Library/Preferences`, `/opt/homebrew`, `/private/etc`, `/private/var/db`,
-       `/private/var/run`, `/private/var/select`, `/dev`) and pseudo-device writes
-       (`/dev/null`, `/dev/zero`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd`) allow
-       macOS binaries, Python, and git to run without exposing any user files.
+       `/opt/homebrew` minus `etc`/`var`, explicit `/private/etc` literals without
+       `/etc/hosts`, explicit `/private/var/db/{timezone,dyld,xcode_select_link}`,
+       `/private/var/select`, `/dev`) and pseudo-device writes allow macOS binaries,
+       Python, unittest, and git to run offline without exposing host config or user data.
     3. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
-       of all standard sensitive user directories, `source_root`, and `deny_paths`.
-    4. Minimal `file-read-metadata` on literal ancestor directories of `mirror_root`
-       permits `getcwd()`/`realpath()` traversal without allowing directory listing
-       (`file-read-data`) or file reads in denied parents.
-    5. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))`
-       is placed near the end, followed by final `.git` and `_live` write denies so
-       only non-protected paths inside `mirror_root` are readable and writable.
+       of `/opt/homebrew/etc`, `/opt/homebrew/var`, standard sensitive user directories,
+       `source_root`, and `deny_paths`.
+    4. Minimal `file-read-metadata` on literal ancestor directories permits `getcwd()` /
+       `realpath()` traversal without allowing directory listing in denied parents.
+    5. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))` (and
+       optional ephemeral per-exec `temp_dir`) is followed by final
+       `(deny file-write-create (vnode-type SYMLINK))` and `.git`/`_live` write denies so
+       sandboxed code can never create symlinks or mutate protected paths inside mirrors.
     """
     mir_path = Path(mirror_root)
     reject_symlinks(mir_path, error_cls=MirrorSecurityError, label="mirror_root")
     resolved_mirror = _resolve_seatbelt_subpath(mir_path)
     resolved_mirror_path = Path(resolved_mirror)
+
+    resolved_temp: str | None = None
+    resolved_temp_path: Path | None = None
+    if temp_dir is not None:
+        tmp_p = Path(temp_dir)
+        reject_symlinks(tmp_p, error_cls=MirrorSecurityError, label="temp_dir")
+        resolved_temp = _resolve_seatbelt_subpath(tmp_p)
+        resolved_temp_path = Path(resolved_temp)
 
     home_dir = Path.home()
     deny_candidates: list[str] = []
@@ -4019,27 +4125,20 @@ def build_seatbelt_sandbox_profile(
     lines: list[str] = [
         "(version 1)",
         "(allow default)",
-        # Block macOS host IPC / covert exfiltration channels unconditionally:
-        # Apple Events, LaunchServices, Pasteboard (clipboard), and Keychain/Security.
+        # Default-deny macOS IPC, Mach services, process inspection, and SysV/POSIX shared memory.
         "(deny appleevent-send)",
         "(deny lsopen)",
-        "(deny mach-lookup\n"
-        '    (global-name "com.apple.coreservices.appleevents")\n'
-        '    (global-name "com.apple.coreservices.launchservicesd")\n'
-        '    (global-name "com.apple.lsd.mapdb")\n'
-        '    (global-name "com.apple.lsd.modifydb")\n'
-        '    (global-name "com.apple.lsd.open")\n'
-        '    (global-name "com.apple.lsd.openurl")\n'
-        '    (global-name-prefix "com.apple.lsd.")\n'
-        '    (global-name "com.apple.pasteboard.1")\n'
-        '    (global-name-prefix "com.apple.pasteboard.")\n'
-        '    (global-name "com.apple.SecurityServer")\n'
-        '    (global-name "com.apple.securityd")\n'
-        '    (global-name "com.apple.securityd.xpc")\n'
-        '    (global-name "com.apple.secd")\n'
-        '    (global-name "com.apple.TrustEvaluationAgent")\n'
-        '    (global-name-prefix "com.apple.security.")\n'
+        "(deny mach-lookup)",
+        "(allow mach-lookup\n"
+        '    (global-name "com.apple.system.logger")\n'
         ")",
+        "(deny process-info*)",
+        "(allow process-info-pidinfo (target self))",
+        "(allow process-info-setcontrol (target self))",
+        '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+        '(deny sysctl-read (sysctl-name "kern.hostname") (sysctl-name "kern.nisdomainname") (sysctl-name "kern.uuid"))',
+        "(deny iokit-get-properties)",
+        "(deny ipc-posix-shm* ipc-sysv*)",
     ]
     if not allow_network:
         lines.append("(deny network*)")
@@ -4048,6 +4147,7 @@ def build_seatbelt_sandbox_profile(
     lines.append("(deny file-read* file-write*)")
 
     # Minimal read-only OS runtime resources required for shells, git, and Python.
+    # Never allow /private/etc (or /etc/hosts), /Library/Preferences, or broad /private/var/db.
     readonly_runtime_subpaths: list[str] = [
         "/System",
         "/usr",
@@ -4056,11 +4156,10 @@ def build_seatbelt_sandbox_profile(
         "/Library/Frameworks",
         "/Library/Apple",
         "/Library/Developer/CommandLineTools",
-        "/Library/Preferences",
         "/opt/homebrew",
-        "/private/etc",
-        "/private/var/db",
-        "/private/var/run",
+        "/private/etc/ssl/certs",
+        "/private/var/db/timezone",
+        "/private/var/db/dyld",
         "/private/var/select",
         "/dev",
     ]
@@ -4077,12 +4176,48 @@ def build_seatbelt_sandbox_profile(
             ):
                 readonly_runtime_subpaths.append(py_real)
 
+    readonly_runtime_literals: list[str] = [
+        "/private/etc/ssl/cert.pem",
+        "/private/etc/localtime",
+        "/private/etc/protocols",
+        "/private/etc/services",
+        "/private/var/db/xcode_select_link",
+        "/",
+        "/etc",
+        "/var",
+        "/tmp",
+    ]
+    if allow_network:
+        readonly_runtime_literals.append("/private/etc/resolv.conf")
+
+    readonly_runtime_metadata_literals: tuple[str, ...] = (
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/private/var/db",
+        "/private/tmp",
+        "/Library",
+        "/opt",
+    )
+
     lines.append("(allow file-read*")
     for rt_path in readonly_runtime_subpaths:
         lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
-    for lit_path in ("/", "/etc", "/var", "/tmp", "/private", "/private/var", "/Library", "/opt"):
-        lines.append(f'    (literal "{lit_path}")')
+    for lit_path in readonly_runtime_literals:
+        lines.append(f'    (literal "{_escape_seatbelt_str(lit_path)}")')
     lines.append(")")
+    lines.append("(allow file-read-metadata")
+    for meta_path in readonly_runtime_metadata_literals:
+        lines.append(f'    (literal "{_escape_seatbelt_str(meta_path)}")')
+    lines.append(")")
+
+    # Explicitly deny Homebrew config/state subdirectories after allowing /opt/homebrew.
+    lines.append(
+        "(deny file-read* file-write*\n"
+        '    (subpath "/opt/homebrew/etc")\n'
+        '    (subpath "/opt/homebrew/var")\n'
+        ")"
+    )
 
     # Allow writes strictly to standard Unix pseudo-devices (no host filesystem writes).
     lines.append(
@@ -4100,25 +4235,34 @@ def build_seatbelt_sandbox_profile(
         escaped = _escape_seatbelt_str(dpath)
         lines.append(f'(deny file-read* file-write* (subpath "{escaped}"))')
 
-    # Allow metadata-only stat traversal on exact literal parent prefixes of mirror_root so
-    # `getcwd()`/`realpath()` succeed when mirror_root lives under a denied parent like `~/.local/state`.
+    # Allow metadata-only stat traversal on exact literal parent prefixes of mirror_root (and temp_dir)
+    # so `getcwd()`/`realpath()` succeed when mirror_root lives under a denied parent like `~/.local/state`.
     ancestors: list[str] = []
-    for anc in reversed(resolved_mirror_path.parents):
-        anc_s = str(anc)
-        if anc_s and anc_s not in ancestors:
-            ancestors.append(anc_s)
+    for base_p in (resolved_mirror_path, resolved_temp_path):
+        if base_p is None:
+            continue
+        for anc in reversed(base_p.parents):
+            anc_s = str(anc)
+            if anc_s and anc_s not in ancestors:
+                ancestors.append(anc_s)
     if ancestors:
         lines.append("(allow file-read-metadata")
         for anc_s in ancestors:
             lines.append(f'    (literal "{_escape_seatbelt_str(anc_s)}")')
         lines.append(")")
 
-    # Allow read+write strictly scoped to mirror_root, then lock down `.git` and read-only `_live`.
+    # Allow read+write strictly scoped to mirror_root (and optional ephemeral per-exec temp_dir).
     escaped_mirror = _escape_seatbelt_str(resolved_mirror)
     lines.append(f'(allow file-read* file-write* (subpath "{escaped_mirror}"))')
+    if resolved_temp is not None:
+        escaped_temp = _escape_seatbelt_str(resolved_temp)
+        lines.append(f'(allow file-read* file-write* (subpath "{escaped_temp}"))')
 
     # LAST RULES (Seatbelt last-match-wins):
-    # Never allow sandboxed commands to write, unlink, rename, or modify metadata under
+    # 1. Block symlink creation everywhere (including inside mirror_root / temp_dir) at kernel level (EPERM).
+    lines.append("(deny file-write-create (vnode-type SYMLINK))")
+
+    # 2. Never allow sandboxed commands to write, unlink, rename, or modify metadata under
     # `<mirror_root>/.git` (prevents tampering with `.git/hooks` or `.git/config`) or
     # read-only `<mirror_root>/_live` snapshots.
     escaped_git = _escape_seatbelt_str(os.path.join(resolved_mirror, ".git"))
@@ -4134,15 +4278,40 @@ def build_seatbelt_sandbox_profile(
     return "\n".join(lines) + "\n"
 
 
-def _build_scrubbed_sandbox_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Construct a minimal scrubbed environment without inherited tokens or credentials."""
+def _filter_safe_sandbox_path(raw_path: str | None) -> str:
+    """Keep only allowlisted system/Homebrew bin directories; never inherit user-home PATH segments."""
+    if not raw_path:
+        return _SANDBOX_DEFAULT_PATH
+    kept: list[str] = []
+    seen: set[str] = set()
+    for seg in raw_path.split(os.pathsep):
+        norm = seg.strip().rstrip("/")
+        if not norm:
+            continue
+        if norm in _SANDBOX_ALLOWED_PATH_DIRS and norm not in seen:
+            seen.add(norm)
+            kept.append(norm)
+    return os.pathsep.join(kept) if kept else _SANDBOX_DEFAULT_PATH
+
+
+def _build_scrubbed_sandbox_env(
+    extra_env: Mapping[str, str] | None = None,
+    *,
+    temp_dir: Path | str | None = None,
+) -> dict[str, str]:
+    """Construct a minimal scrubbed environment without host HOME/TMPDIR, user PATH entries, or credentials."""
     scrubbed: dict[str, str] = {}
     for key in _SANDBOX_SAFE_ENV_KEYS:
         val = os.environ.get(key)
         if val is not None:
             scrubbed[key] = val
-    if "PATH" not in scrubbed:
-        scrubbed["PATH"] = "/usr/bin:/bin:/usr/local/bin"
+    scrubbed["PATH"] = _filter_safe_sandbox_path(os.environ.get("PATH"))
+
+    # Never leak real host HOME or per-user TMPDIR into sandboxed processes.
+    scrubbed["HOME"] = "/var/empty"
+    scrubbed["TMPDIR"] = str(temp_dir) if temp_dir is not None else "/var/empty"
+    scrubbed["PYTHONNOUSERSITE"] = "1"
+    scrubbed["PYTHONDONTWRITEBYTECODE"] = "1"
 
     if extra_env:
         for k, v in extra_env.items():
@@ -4152,6 +4321,227 @@ def _build_scrubbed_sandbox_env(extra_env: Mapping[str, str] | None = None) -> d
                 raise MirrorSecurityError(f"Invalid sandbox environment variable key/value: {k!r}")
             scrubbed[k] = v
     return scrubbed
+
+
+def _unquote_deep_sandbox(value: str, *, max_rounds: int = 4) -> str:
+    cur = value
+    for _ in range(max_rounds):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def validate_sandbox_exec_argv(
+    raw_argv: Any,
+    *,
+    mirror_root: Path | None = None,
+    allow_current_python_executable: bool = False,
+) -> tuple[tuple[str, ...] | None, str]:
+    """Validate ``sandbox_exec`` argv strictly (never ``shell=True``, no protected/external paths)."""
+    if isinstance(raw_argv, (str, bytes, bytearray)):
+        return None, "argv must be a list of non-empty strings (shell command strings are forbidden)."
+    if not isinstance(raw_argv, (list, tuple)) or not raw_argv:
+        return None, "argv must be a non-empty list of strings."
+    if len(raw_argv) > MAX_SANDBOX_EXEC_ARGS:
+        return None, f"argv exceeds maximum argument count ({MAX_SANDBOX_EXEC_ARGS})."
+
+    argv: list[str] = []
+    total_chars = 0
+    mir_resolved = mirror_root.resolve() if mirror_root is not None else None
+    cur_py_variants: set[str] = set()
+    if allow_current_python_executable and sys.executable:
+        cur_py_variants.add(sys.executable)
+        try:
+            cur_py_variants.add(os.path.realpath(sys.executable))
+        except OSError:
+            pass
+
+    for idx, item in enumerate(raw_argv):
+        if not isinstance(item, str):
+            return None, "Every argv element must be a string."
+        if "\x00" in item:
+            return None, "argv must not contain NUL bytes."
+        if not item or not item.strip():
+            return None, "argv must not contain empty arguments."
+        is_exact_cur_python = idx == 0 and item in cur_py_variants
+        if idx == 0:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                return None, "argv[0] must not contain control characters."
+            if item.strip().startswith("-"):
+                return None, "argv[0] must be an executable name or relative script, not a flag."
+            exe_basename = item.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if exe_basename in SANDBOX_EXEC_DENIED_COMMANDS:
+                return None, f"argv[0] executable '{exe_basename}' is blocked by sandbox_exec security policy."
+
+        total_chars += len(item)
+        if total_chars > MAX_SANDBOX_EXEC_TOTAL_CHARS:
+            return None, f"argv exceeds maximum total character length ({MAX_SANDBOX_EXEC_TOTAL_CHARS})."
+
+        if not is_exact_cur_python:
+            norm = item.replace("\\", "/")
+            unq = _unquote_deep_sandbox(norm)
+            for variant in (item, norm, unq):
+                if _SANDBOX_EXEC_PROTECTED_REF_RE.search(variant):
+                    return None, "argv must not reference protected paths (.git, _live, or .agents)."
+                if _SANDBOX_EXEC_PARENT_TRAVERSAL_RE.search(variant):
+                    return None, "argv must not contain parent directory traversal ('..')."
+                stripped_v = variant.strip()
+                if (
+                    stripped_v.startswith(("/", "\\", "~"))
+                    or _SANDBOX_EXEC_FLAG_OUTSIDE_PATH_RE.search(variant)
+                    or _SANDBOX_EXEC_TILDE_REF_RE.search(variant)
+                    or _SANDBOX_EXEC_WIN_DRIVE_RE.search(variant)
+                    or _POSIX_PATH_RE.search(variant)
+                    or _TILDE_PATH_RE.search(variant)
+                    or _FILE_URI_RE.search(variant)
+                    or _WINDOWS_PATH_RE.search(variant)
+                ):
+                    return None, "argv must not pass absolute, home-relative, or outside-mirror paths."
+
+            # If a mirror is mounted and the arg (or flag RHS) looks like a relative path inside it,
+            # reject symlinks or resolved paths escaping the mirror.
+            if mirror_root is not None and mir_resolved is not None and len(item) <= 256:
+                path_cands: list[str] = []
+                if not item.startswith("-") and not any(ch.isspace() for ch in item):
+                    path_cands.append(norm)
+                elif item.startswith("-") and "=" in item:
+                    rhs = norm.split("=", 1)[1].strip()
+                    if rhs and not any(ch.isspace() for ch in rhs):
+                        path_cands.append(rhs)
+                for cand_norm in path_cands:
+                    parts = [p for p in cand_norm.split("/") if p and p != "."]
+                    cur = mirror_root
+                    for part in parts:
+                        cur = cur / part
+                        try:
+                            st = os.lstat(cur)
+                        except OSError:
+                            break
+                        if stat.S_ISLNK(st.st_mode):
+                            return None, "argv must not reference symlink paths inside the workspace."
+                    try:
+                        cand_res = (mirror_root / cand_norm).resolve()
+                    except OSError:
+                        cand_res = None
+                    if (
+                        cand_res is not None
+                        and cand_res != mir_resolved
+                        and not str(cand_res).startswith(str(mir_resolved) + os.sep)
+                    ):
+                        return None, "argv path escapes the mounted mirror."
+
+        argv.append(item)
+
+    return tuple(argv), ""
+
+
+def list_mirror_symlinks(mirror_root: Path) -> frozenset[str]:
+    """Return relative POSIX paths of any existing symlinks inside ``mirror_root`` without following links."""
+    if not mirror_root.exists() or not mirror_root.is_dir():
+        return frozenset()
+    reject_symlinks(mirror_root, error_cls=MirrorSecurityError, label="mirror_root")
+    found: set[str] = set()
+    if hasattr(os, "fwalk"):
+        for cur, dirs, files, dirfd in os.fwalk(mirror_root, follow_symlinks=False):
+            cur_path = Path(cur)
+            keep_dirs: list[str] = []
+            for dname in dirs:
+                try:
+                    st = os.lstat(dname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add((cur_path / dname).relative_to(mirror_root).as_posix())
+                else:
+                    keep_dirs.append(dname)
+            dirs[:] = keep_dirs
+            for fname in files:
+                try:
+                    st = os.lstat(fname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add((cur_path / fname).relative_to(mirror_root).as_posix())
+    else:
+        for cur, dirs, files in os.walk(mirror_root, followlinks=False):
+            cur_path = Path(cur)
+            keep_dirs = []
+            for dname in dirs:
+                dpath = cur_path / dname
+                try:
+                    st = os.lstat(dpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add(dpath.relative_to(mirror_root).as_posix())
+                else:
+                    keep_dirs.append(dname)
+            dirs[:] = keep_dirs
+            for fname in files:
+                fpath = cur_path / fname
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add(fpath.relative_to(mirror_root).as_posix())
+    return frozenset(found)
+
+
+def _unlink_symlink_nofollow(target: Path, *, mirror_root: Path | None = None) -> None:
+    """Safely unlink a symlink leaf via stepwise ``dir_fd`` + ``O_NOFOLLOW`` (zero intermediate-dir TOCTOU)."""
+    if mirror_root is not None:
+        reject_symlinks(mirror_root, error_cls=MirrorSecurityError, label="mirror_root")
+        mir_real = Path(os.path.realpath(str(mirror_root)))
+        parent_real = Path(os.path.realpath(str(target.parent)))
+        if parent_real != mir_real and not _is_subpath(parent_real, mir_real):
+            raise MirrorSecurityError(f"Refusing symlink unlink outside mirror_root: {target}")
+    pfd, leaf_name = open_parent_dir_nofollow(
+        target,
+        create_missing=False,
+        error_cls=MirrorSecurityError,
+        label="mirror symlink parent",
+        allow_leaf_symlink=True,
+    )
+    try:
+        st = os.lstat(leaf_name, dir_fd=pfd)
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(leaf_name, dir_fd=pfd)
+    finally:
+        os.close(pfd)
+
+
+def cleanup_mirror_symlinks(
+    mirror_root: Path,
+    *,
+    ignore_relpaths: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Scan ``mirror_root`` for newly created symlinks, unlink them safely (``O_NOFOLLOW``), and return their relpaths.
+
+    Raises ``MirrorSecurityError`` if any newly created symlink cannot be unlinked.
+    """
+    if not mirror_root.exists() or not mirror_root.is_dir():
+        return ()
+    removed: list[str] = []
+    failed: list[str] = []
+    for rel in sorted(list_mirror_symlinks(mirror_root)):
+        if rel in ignore_relpaths:
+            continue
+        target = mirror_root / rel
+        try:
+            _unlink_symlink_nofollow(target, mirror_root=mirror_root)
+            removed.append(rel)
+        except FileNotFoundError:
+            removed.append(rel)
+        except (OSError, MirrorSecurityError) as exc:
+            failed.append(f"{rel} ({type(exc).__name__})")
+    if failed:
+        raise MirrorSecurityError(
+            f"Failed to remove newly created mirror symlink(s): {', '.join(failed)}"
+        )
+    return tuple(removed)
 
 
 def run_in_masked_sandbox(
@@ -4182,50 +4572,58 @@ def run_in_masked_sandbox(
             "macOS Seatbelt `sandbox-exec` is unavailable on this platform; refusing to run unsandboxed."
         )
 
-    profile = build_seatbelt_sandbox_profile(
-        config.mirror_root,
-        source_root=config.source_root,
-        deny_paths=(config.state_dir, *deny_paths),
-        allow_network=allow_network,
-    )
-    sandbox_env = _build_scrubbed_sandbox_env(env)
-    resolved_cwd = _resolve_seatbelt_subpath(config.mirror_root)
+    # Dedicated ephemeral per-exec 0700 tmpdir (never leaks real host per-user $TMPDIR).
+    tmp_parent = "/private/tmp" if os.path.isdir("/private/tmp") else None
+    ephemeral_tmp = os.path.realpath(tempfile.mkdtemp(prefix="apk-sb-tmp-", dir=tmp_parent))
 
-    started = time.monotonic()
     try:
-        proc = subprocess.run(
-            [sandbox_bin, "-p", profile, "--", *argv],
-            cwd=resolved_cwd,
-            env=sandbox_env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=float(timeout_s),
-            check=False,
+        profile = build_seatbelt_sandbox_profile(
+            config.mirror_root,
+            source_root=config.source_root,
+            deny_paths=(config.state_dir, *deny_paths),
+            allow_network=allow_network,
+            temp_dir=ephemeral_tmp,
         )
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        return SandboxRunResult(
-            returncode=proc.returncode,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
-            timed_out=False,
-            elapsed_ms=elapsed_ms,
-            sandbox_profile=profile,
-            command=argv,
-        )
-    except subprocess.TimeoutExpired as exc:
-        elapsed_ms = (time.monotonic() - started) * 1000.0
-        out_str = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_str = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return SandboxRunResult(
-            returncode=-1,
-            stdout=out_str,
-            stderr=err_str,
-            timed_out=True,
-            elapsed_ms=elapsed_ms,
-            sandbox_profile=profile,
-            command=argv,
-        )
+        sandbox_env = _build_scrubbed_sandbox_env(env, temp_dir=ephemeral_tmp)
+        resolved_cwd = _resolve_seatbelt_subpath(config.mirror_root)
+
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [sandbox_bin, "-p", profile, "--", *argv],
+                cwd=resolved_cwd,
+                env=sandbox_env,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_s),
+                check=False,
+            )
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            return SandboxRunResult(
+                returncode=proc.returncode,
+                stdout=proc.stdout or "",
+                stderr=proc.stderr or "",
+                timed_out=False,
+                elapsed_ms=elapsed_ms,
+                sandbox_profile=profile,
+                command=argv,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            out_str = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_str = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            return SandboxRunResult(
+                returncode=-1,
+                stdout=out_str,
+                stderr=err_str,
+                timed_out=True,
+                elapsed_ms=elapsed_ms,
+                sandbox_profile=profile,
+                command=argv,
+            )
+    finally:
+        shutil.rmtree(ephemeral_tmp, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

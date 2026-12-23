@@ -23,6 +23,7 @@ from .browser_agent import (
     validate_browser_url,
 )
 from .desktop_agent import (
+    DEFAULT_BLOCKED_DESKTOP_APPS,
     DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS,
     DESKTOP_SNAPSHOT_CLOSE_TAG,
     DESKTOP_SNAPSHOT_OPEN_TAG,
@@ -312,6 +313,7 @@ __all__ = [
     "ControlCenterValidationError",
     "CoreGatewayError",
     "DASHBOARD_SCHEMA_VERSION",
+    "DEFAULT_BLOCKED_DESKTOP_APPS",
     "DEFAULT_DASHBOARD_LIMIT",
     "DeterministicExcerptDistiller",
     "DistillResult",

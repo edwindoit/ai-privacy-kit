@@ -304,11 +304,16 @@ def open_parent_dir_nofollow(
     create_missing: bool,
     error_cls: type[Exception] = TelemetrySecurityError,
     label: str = "audit path",
+    allow_leaf_symlink: bool = False,
 ) -> tuple[int, str]:
     """Open `target.parent` segment-by-segment using `O_DIRECTORY | O_NOFOLLOW`."""
-    reject_symlinks(target, error_cls=error_cls, label=label)
     if not target.name or target.name in (".", ".."):
         raise error_cls(f"Invalid {label}: {target}")
+    reject_symlinks(
+        target.parent if allow_leaf_symlink else target,
+        error_cls=error_cls,
+        label=label,
+    )
 
     abs_target = target if target.is_absolute() else (Path.cwd() / target)
     parent_parts = list(abs_target.parent.parts)

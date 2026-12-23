@@ -52,7 +52,9 @@ _PHONE_RE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4
 _STRICT_DOMAIN_RE = re.compile(
     r"\b(?:ferritin|hba1c|creatinine|egfr|anti-dsdna|diagnosis|prescription|dosage|medication|"
     r"blood\s+panel|lab\s+results?|medical\s+record|biopsy|pathology|oncology|psychiatric|"
-    r"tax\s+return|tax\s+filing|social\s+security|bsn|burgerservicenummer)\b",
+    r"tax\s+return|tax\s+filing|social\s+security|bsn|burgerservicenummer|"
+    r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
+    r"diagnose|medisch|gezondheid|recept|pati[eë]nt|zorgverzekering)\b",
     re.IGNORECASE,
 )
 _HIGH_DOMAIN_RE = re.compile(

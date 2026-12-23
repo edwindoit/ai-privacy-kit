@@ -880,8 +880,28 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 ),
                 post_fn=fake_vlm_post,
             )
-            handlers = PrivacyMcpHandlers(
+            # Non-allowlisted STRICT IBAN OCR text fails closed (0 text and 0 pixels sent)!
+            handlers_default = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(image_policy_mode="balanced"),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+            r_strict_ocr = handlers_default.call_tool(
+                "read_image",
+                {"workspace": "docs", "path": "assets/receipt_clara_vance.png", "question": "Read totals"},
+            )
+            self.assertFalse(r_strict_ocr.ok)
+            self.assertEqual(r_strict_ocr.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", r_strict_ocr.text)
+            self.assertNotIn("Clara Vance", r_strict_ocr.text)
+            self.assertNotIn("NL91ABNA0417164300", r_strict_ocr.text)
+
+            # Explicitly allowlisted non-secret receipt masks PII, strips IBAN, and sends 0 raw pixels!
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_strict_allowlist=("assets/receipt_*.png",),
+                ),
                 workspaces=[cfg],
                 vision_reader=v_reader,
             )
@@ -2075,6 +2095,280 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             for j in range(1, 5)
         ]
         self.assertEqual(sorted(prop_ids), ["act_1", "act_2", "act_3", "act_4"])
+
+    def test_read_image_hardening_hidden_dirs_dutch_strict_hard_locked_secrets_and_strict_ocr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            for rel in (
+                ".claude/shot.png",
+                ".obsidian/shot.png",
+                "Persoonlijk/bloedonderzoek.png",
+                "Secrets/recovery.png",
+                "assets/.env.png",
+                "assets/lab_scan.png",
+                "assets/clean_chart.png",
+            ):
+                p = src / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(_TINY_PNG_BYTES)
+
+            cfg = ProjectMirrorConfig(
+                project_id="docs",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="vault",
+                exclude_strict=True,
+            )
+            sync_project_mirror(cfg)
+
+            vlm_calls: list[str] = []
+
+            def fake_vlm_post(url: str, payload: Mapping[str, Any], headers: Mapping[str, str], timeout: float) -> dict[str, Any]:
+                vlm_calls.append(url)
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Patient: Nora Lindqvist. HbA1c 6.7%, Ferritin 22 ng/mL, prednisone 15 mg."
+                                )
+                            }
+                        }
+                    ]
+                }
+
+            v_reader = LocalVisionReader(
+                VisionReaderConfig(
+                    policy_mode="balanced",
+                    endpoints=(VisionEndpointConfig(name="mock-vlm", base_url="http://127.0.0.1:8788", model="local-vlm"),),
+                    enable_ocr_fallback=False,
+                ),
+                post_fn=fake_vlm_post,
+            )
+            # Even with aggressive mirror_strict_allowlist trying to unlock Secrets/*, hard-locked secrets stay blocked!
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_strict_allowlist=("Secrets/*",),
+                ),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+
+            # 1. Hidden / skipped dirs (.claude, .obsidian, .env.png) blocked before touching Vision/OCR.
+            for blocked_hidden in (".claude/shot.png", ".obsidian/shot.png", "assets/.env.png"):
+                res_h = handlers.call_tool("read_image", {"workspace": "docs", "path": blocked_hidden})
+                self.assertEqual(res_h.error_code, "disabled_by_policy", blocked_hidden)
+                self.assertNotIn("data:image/", res_h.text)
+
+            # 2. Dutch medical/personal path Persoonlijk/bloedonderzoek.png blocked fail-closed.
+            res_nl = handlers.call_tool("read_image", {"workspace": "docs", "path": "Persoonlijk/bloedonderzoek.png"})
+            self.assertEqual(res_nl.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_nl.text)
+
+            # 3. Hard-locked secret Secrets/recovery.png stays blocked even with mirror_strict_allowlist=("Secrets/*",).
+            res_sec = handlers.call_tool("read_image", {"workspace": "docs", "path": "Secrets/recovery.png"})
+            self.assertEqual(res_sec.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_sec.text)
+            self.assertEqual(vlm_calls, [], "Blocked paths must NEVER invoke local Vision/OCR!")
+
+            # 4. Non-strict filename whose OCR text is STRICT (clinical blood panel) fails closed with 0 extracted text!
+            res_ocr = handlers.call_tool("read_image", {"workspace": "docs", "path": "assets/lab_scan.png"})
+            self.assertEqual(res_ocr.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_ocr.text)
+            self.assertNotIn("HbA1c", res_ocr.text)
+            self.assertNotIn("Ferritin", res_ocr.text)
+            self.assertNotIn("prednisone", res_ocr.text)
+            self.assertNotIn("Nora Lindqvist", res_ocr.text)
+
+            # 5. Case-insensitive .GIT / _LIVE / .AGENTS across ALL segments blocked in _normalize_relative_path!
+            for protected_rel in (
+                ".GIT/config.png",
+                "sub/.GIT/shot.png",
+                "_LIVE/snap.png",
+                "sub/_LIVE/snap.png",
+                "a/.AGENTS/diagram.png",
+            ):
+                res_p = handlers.call_tool("read_image", {"workspace": "docs", "path": protected_rel})
+                self.assertEqual(res_p.error_code, "invalid_params", f"Should reject {protected_rel}")
+
+    def test_sandbox_exec_expanded_denied_commands_and_post_exec_symlink_defense(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="code",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            seen: list[list[str]] = []
+
+            def fake_exec(ws: str, argv: list[str], to: float) -> dict[str, Any]:
+                seen.append(argv)
+                if argv == ["make-symlink"]:
+                    (mir / "post_exec_evil_link").symlink_to(src / "app.py")
+                return {"returncode": 0, "stdout": "OK\n", "stderr": ""}
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+                sandbox_exec_fn=fake_exec,
+            )
+
+            # 1. Every newly denied reconnaissance command is blocked fail-closed.
+            for cmd in (
+                "mdfind",
+                "mdls",
+                "ps",
+                "lsof",
+                "sysctl",
+                "sqlite3",
+                "dscacheutil",
+                "scutil",
+                "networksetup",
+                "system_profiler",
+            ):
+                res = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": [cmd]})
+                self.assertEqual(res.error_code, "invalid_params", f"Expected {cmd} to be blocked")
+            self.assertEqual(seen, [])
+
+            # 2. Defense-in-depth post-exec symlink check unlinks newly created symlink and fails closed!
+            res_sym = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": ["make-symlink"]})
+            self.assertFalse(res_sym.ok)
+            self.assertEqual(res_sym.error_code, "blocked_leak")
+            self.assertIn("symlink_created", res_sym.text)
+            self.assertFalse((mir / "post_exec_evil_link").is_symlink())
+            self.assertFalse((mir / "post_exec_evil_link").exists())
+
+            # 3. analyze_table also blocks .GIT / _LIVE / .AGENTS case-insensitively in any segment.
+            for bad_tbl in (".GIT/data.csv", "sub/.GIT/data.csv", "_LIVE/snap.csv", "sub/_LIVE/data.csv", "x/.AGENTS/d.csv"):
+                r_tbl = handlers.call_tool("analyze_table", {"workspace": "code", "path": bad_tbl})
+                self.assertEqual(r_tbl.error_code, "invalid_params", f"Should reject {bad_tbl}")
+
+    def test_p1_p2_desktop_post_call_validation_shortcuts_dutch_ocr_and_no_duplicate_regexes(self) -> None:
+        from gateway.core import privacy_mcp
+        from gateway.core.desktop_agent import DesktopAgentResult
+
+        # 1. P2 #8c: Unused duplicate _SANDBOX_*_RE constants removed from privacy_mcp.
+        for removed_name in (
+            "_SANDBOX_PROTECTED_REF_RE",
+            "_SANDBOX_PARENT_TRAVERSAL_RE",
+            "_SANDBOX_FLAG_OUTSIDE_PATH_RE",
+            "_SANDBOX_TILDE_REF_RE",
+            "_SANDBOX_WIN_DRIVE_RE",
+        ):
+            self.assertFalse(hasattr(privacy_mcp, removed_name), f"{removed_name} should be removed")
+
+        # 2. P1 #2: Post-call validate_desktop_app blocks Obsidian/Terminal even when caller omits app_name!
+        payloads: list[Any] = [
+            DesktopSnapshot(
+                app_name="Obsidian",
+                window_title="Private Vault",
+                text_outline="Top secret diary entry",
+            ),
+            {
+                "ok": True,
+                "app_name": "/Applications/Obsidian.app",
+                "nodes": [{"ref": "n1", "role": "AXStaticText", "title": "SecretVaultNote"}],
+            },
+            {
+                "ok": True,
+                "app_name": "Terminal.app/",
+                "text": "SECRET_SHELL_HISTORY_OUTPUT",
+            },
+            DesktopAgentResult(
+                status="ok",
+                summary="Obsidian snapshot",
+                masked_snapshot=DesktopSnapshot(app_name="Obsidian", window_title="Vault", text_outline="VaultSecret"),
+                sanitized_snapshot_text="VaultSecret",
+            ),
+        ]
+        for idx, ret_val in enumerate(payloads):
+            handlers_d = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(desktop_control_mode="inspect"),
+                desktop_act_fn=lambda _args, rv=ret_val: rv,
+            )
+            res_d = handlers_d.call_tool("desktop_act", {"action": "inspect"})
+            self.assertFalse(res_d.ok, f"Payload #{idx} must fail closed")
+            self.assertEqual(res_d.error_code, "disabled_by_policy", f"Payload #{idx} error_code")
+            self.assertNotIn("Top secret diary", res_d.text)
+            self.assertNotIn("SecretVaultNote", res_d.text)
+            self.assertNotIn("SECRET_SHELL_HISTORY_OUTPUT", res_d.text)
+            self.assertNotIn("VaultSecret", res_d.text)
+
+        # 3. P2 #8a via MCP: "Cmd+ ", "⌘ ", "Control_L+v", "Super_R+o" require confirmation (trailing space preserved!).
+        cb_called = {"n": 0}
+
+        def safe_desktop_cb(_args: Mapping[str, Any]) -> DesktopSnapshot:
+            cb_called["n"] += 1
+            return DesktopSnapshot(app_name="NotesApp", window_title="Doc")
+
+        handlers_ch = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(desktop_control_mode="interactive_confirm"),
+            desktop_act_fn=safe_desktop_cb,
+        )
+        for chord in ("Cmd+ ", "⌘ ", "Control_L+v", "Super_R+o"):
+            r_ch = handlers_ch.call_tool("desktop_act", {"action": "press_key", "app_name": "NotesApp", "key": chord})
+            self.assertFalse(r_ch.ok, f"Chord {chord!r} must require confirmation")
+            self.assertEqual(r_ch.error_code, "requires_confirmation", f"Chord {chord!r}")
+        self.assertEqual(cb_called["n"], 0)
+
+        # 4. P2 #7 via MCP read_image: Dutch medical/tax OCR text from generic screenshots/img_001.png is STRICT!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            img_path = src / "screenshots" / "img_001.png"
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            img_path.write_bytes(_TINY_PNG_BYTES)
+            cfg = ProjectMirrorConfig(
+                project_id="docs",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="vault",
+                exclude_strict=True,
+            )
+            sync_project_mirror(cfg)
+
+            for dutch_ocr in (
+                "Uitslag bloedonderzoek via huisarts in het ziekenhuis voor patiënt Jan de Vries.",
+                "Belastingaangifte 2025 fiscaal jaaroverzicht en salarisstrook zorgverzekering.",
+            ):
+                def _post(_url: str, _payload: Mapping[str, Any], _hdrs: Mapping[str, str], _to: float, txt: str = dutch_ocr) -> dict[str, Any]:
+                    return {"choices": [{"message": {"content": txt}}]}
+
+                vr = LocalVisionReader(
+                    VisionReaderConfig(
+                        policy_mode="balanced",
+                        endpoints=(VisionEndpointConfig(name="mock-vlm", base_url="http://127.0.0.1:8788", model="local-vlm"),),
+                        enable_ocr_fallback=False,
+                    ),
+                    post_fn=_post,
+                )
+                handlers_nl = PrivacyMcpHandlers(
+                    settings=ControlCenterSettings(image_policy_mode="balanced"),
+                    workspaces=[cfg],
+                    vision_reader=vr,
+                )
+                r_nl = handlers_nl.call_tool("read_image", {"workspace": "docs", "path": "screenshots/img_001.png"})
+                self.assertEqual(r_nl.error_code, "disabled_by_policy", dutch_ocr)
+                self.assertIn("strict_file_blocked", r_nl.text)
+                self.assertNotIn("bloedonderzoek", r_nl.text)
+                self.assertNotIn("Belastingaangifte", r_nl.text)
 
 
 if __name__ == "__main__":
