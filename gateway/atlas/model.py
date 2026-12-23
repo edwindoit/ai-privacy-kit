@@ -654,10 +654,11 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "sanitized/pseudonymized only",
         "summary": (
             "Multi-turn OS-sandboxed frontier tool loop (`list_dir`, `find_files`, `grep`, `read_file`, "
-            "optional `edit_file`, `run_tests`, `git_inspect`, `search_notes`, `search_threads`, "
-            "`search_comms`, and privacy-minimized `web_search`) locked inside `core/masked_mirror.py` "
-            "Seatbelt jails with local prompt path rewriting, Auto-STRICT zero-egress routing, local "
-            "vision injection, and deterministic token/`[[wikilink]]`/filename re-hydration."
+            "optional `edit_file`, `run_tests`, `sandbox_exec`, `analyze_table`, `propose_action`, "
+            "`desktop_act`, `git_inspect`, `search_notes`, `search_threads`, scoped `search_comms`, "
+            "`web_search`, `web_fetch`, and `web_browse`) locked inside `core/masked_mirror.py` "
+            "Seatbelt jails with structured dead-end errors, early-stop circuit breaker, real masked-entity "
+            "tracking, Auto-STRICT zero-egress routing, and deterministic re-hydration."
         ),
         "inputs": ["User prompt, mounted `SandboxWorkspace` mirrors, optional local vision transcriptions"],
         "outputs": ["Re-hydrated Markdown answer", "Optional proposed mirror edits for diff/apply review", "Metadata-only audit trace"],
@@ -747,16 +748,40 @@ COMPONENTS: list[dict[str, Any]] = [
         "summary": (
             "3-stage local-first browser automation harness (Stage 1 deterministic rules -> Stage 2 "
             "local Fast Driver over sanitized accessibility snapshots -> Stage 3 local Backup Eyes "
-            "visual coordinate grounding) with strict outside-the-LLM safety gates."
+            "visual coordinate grounding) supporting read-only and interactive modes, generic focus-lock "
+            "hooks, and strict outside-the-LLM irreversible confirmation gates."
         ),
-        "inputs": ["User browser goal", "Pluggable `BrowserTransport`", "`BrowserSafetyPolicy`"],
+        "inputs": ["User browser goal", "Pluggable `BrowserTransport`", "`BrowserSafetyPolicy`", "Optional generic `acquire_focus_lock` hook"],
         "outputs": ["`BrowserRunResult` with 0 cloud bytes and metadata-only step audit log"],
         "guarantees": [
-            "Enforces domain allow/block lists, HTTP(S)-only schemes, viewport bounds, upload detection, and EN/NL irreversible-action confirmation",
+            "Enforces domain allow/block lists, HTTP(S)-only schemes, read_only vs interactive_confirm/interactive_auto modes, viewport bounds, upload detection, and EN/NL irreversible-action confirmation",
             "Approval signatures bind strictly to `(tab_id, page_url, resolved element)` and are consumed after one execution",
             "Shuffled-element consistency checks catch positional bias; canvas apps (Docs/Miro/Figma) enforce configurable local-only or confirm-before-handoff policy",
         ],
         "caveats": ["Browser automation backends (CDP/Playwright/MCP) are injected via `BrowserTransport` outside `core/`"],
+    },
+    {
+        "id": "core/desktop_agent.py",
+        "rel_path": "core/desktop_agent.py",
+        "name": "Portable AX+SoM Desktop Privacy Controller",
+        "layer": "private_connector",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Stdlib-only Accessibility Tree + Set-of-Marks (AX+SoM) desktop privacy controller with "
+            "local Airlock PII masking (`mask_desktop_snapshot`), fail-closed policy enforcement "
+            "(`off` | `inspect` | `interactive_confirm`), irreversible confirmation gates, injectable "
+            "platform `DesktopDriver` protocol, and generic `acquire_focus_lock` serialization hook."
+        ),
+        "inputs": ["`DesktopAction` requests", "Pluggable `DesktopDriver`", "`DesktopAgentConfig`", "Optional generic `acquire_focus_lock` hook"],
+        "outputs": ["Airlock-masked `DesktopSnapshot` & `<untrusted_desktop_snapshot>` text", "`DesktopAgentResult` with metadata-only audit summary"],
+        "guarantees": [
+            "Masks window titles, AX node labels/values, and outlines locally via Airlock and unconditionally strips secure/password fields before any text reaches cloud models",
+            "Fail-closed modes (`off` blocks all; `inspect` blocks all UI mutations; `interactive_confirm` mandates signature-bound confirmation before irreversible submits/sends/deletes/payments)",
+            "100% platform-agnostic and stdlib-only with zero host-specific tool or site dependencies",
+        ],
+        "caveats": ["OS-specific accessibility and input bridges implement `DesktopDriver` outside `core/`"],
     },
 
     # ── 5 · Benchmark & CLI ──────────────────────────────────────────────────

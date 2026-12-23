@@ -20,9 +20,12 @@ import stat
 import sys
 import threading
 import uuid
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import secrets
+from typing import Any, Literal, Mapping, Sequence
 
 from .contracts import (
     AUDIT_SCHEMA_VERSION,
@@ -116,6 +119,8 @@ _FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset({
     "password",
     "vault_secrets",
     "private_context",
+    "hidden_items",
+    "original",
 })
 
 # Keys whose mapping values represent strictly non-negative integer entity-type counts
@@ -860,12 +865,463 @@ class AuditLedger:
         return self._compute_summary_stats(self._read_all_entries())
 
 
+# ---------------------------------------------------------------------------
+# Strictly Local-Only Vivid Privacy Activity Ring Buffer
+# ---------------------------------------------------------------------------
+
+LOCAL_SHIELD_SCHEMA_VERSION = "local_shield_events.v1"
+DEFAULT_SHIELD_RING_MAX_EVENTS = 50
+MAX_SHIELD_RING_EVENTS = 200
+MAX_HIDDEN_ITEMS_PER_EVENT = 100
+MAX_SHIELD_FILE_BYTES = 1024 * 1024  # 1 MiB
+MAX_LOCAL_ORIGINAL_CHARS = 200
+MAX_LOCAL_PLACEHOLDER_CHARS = 160
+
+ShieldProduct = Literal["sandbox", "connector", "ops"]
+HiddenItemAction = Literal["masked", "stripped"]
+VALID_SHIELD_PRODUCTS: frozenset[str] = frozenset({"sandbox", "connector", "ops"})
+VALID_HIDDEN_ITEM_ACTIONS: frozenset[str] = frozenset({"masked", "stripped"})
+
+
+def _flatten_local_display_text(value: Any, *, max_length: int) -> str:
+    if not isinstance(value, str):
+        raise ContractValidationError("Local shield display field must be a string.")
+    cleaned = _WHITESPACE_CTRL_RE.sub(" ", value).strip()
+    if max_length > 0 and len(cleaned) > max_length:
+        cleaned = cleaned[: max(1, max_length - 3)].rstrip() + "..."
+    return cleaned
+
+
+@dataclass(frozen=True)
+class LocalHiddenItem:
+    """One strictly local-only masked or stripped display item (NEVER written to audit.jsonl)."""
+
+    label: str
+    original: str
+    placeholder: str
+    action: HiddenItemAction
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.label, str) or not self.label.strip():
+            raise ContractValidationError("LocalHiddenItem.label must be a non-empty string.")
+        norm_label = _SAFE_ENTITY_LABEL_RE.sub("_", self.label.strip().upper()).strip("._-")[:48]
+        if not norm_label:
+            raise ContractValidationError("LocalHiddenItem.label must contain alphanumeric characters.")
+        object.__setattr__(self, "label", norm_label)
+
+        orig = _flatten_local_display_text(self.original, max_length=MAX_LOCAL_ORIGINAL_CHARS)
+        if not orig:
+            raise ContractValidationError("LocalHiddenItem.original must be non-empty.")
+        object.__setattr__(self, "original", orig)
+
+        ph = _flatten_local_display_text(self.placeholder, max_length=MAX_LOCAL_PLACEHOLDER_CHARS)
+        if not ph:
+            raise ContractValidationError("LocalHiddenItem.placeholder must be non-empty.")
+        object.__setattr__(self, "placeholder", ph)
+
+        act = str(self.action or "").strip().lower()
+        if act not in VALID_HIDDEN_ITEM_ACTIONS:
+            raise ContractValidationError(
+                f"Invalid LocalHiddenItem.action {self.action!r}; expected 'masked' or 'stripped'."
+            )
+        object.__setattr__(self, "action", act)
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "label": self.label,
+            "original": self.original,
+            "placeholder": self.placeholder,
+            "action": self.action,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LocalHiddenItem:
+        if not isinstance(data, Mapping):
+            raise ContractValidationError("LocalHiddenItem entry must be a JSON object.")
+        return cls(
+            label=str(data.get("label") or ""),
+            original=str(data.get("original") or ""),
+            placeholder=str(data.get("placeholder") or ""),
+            action=str(data.get("action") or ""),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True)
+class LocalShieldEvent:
+    """Strictly local-only vivid privacy activity event for UI inspection."""
+
+    product: ShieldProduct
+    summary: str
+    model: str = ""
+    bytes_outbound: int = 0
+    hidden_items: tuple[LocalHiddenItem, ...] = ()
+    event_id: str = ""
+    timestamp: str = ""
+
+    def __post_init__(self) -> None:
+        prod = str(self.product or "").strip().lower()
+        if prod not in VALID_SHIELD_PRODUCTS:
+            raise ContractValidationError(
+                f"Invalid LocalShieldEvent.product {self.product!r}; "
+                f"expected one of {sorted(VALID_SHIELD_PRODUCTS)}."
+            )
+        object.__setattr__(self, "product", prod)
+
+        clean_summary = _flatten_local_display_text(
+            self.summary if isinstance(self.summary, str) else str(self.summary or ""),
+            max_length=MAX_SUMMARY_CHARS,
+        )
+        if not clean_summary:
+            raise ContractValidationError("LocalShieldEvent.summary must be a non-empty string.")
+        object.__setattr__(self, "summary", clean_summary)
+
+        clean_model = _flatten_local_display_text(
+            self.model if isinstance(self.model, str) else "",
+            max_length=128,
+        )
+        object.__setattr__(self, "model", clean_model)
+
+        if isinstance(self.bytes_outbound, bool) or not isinstance(self.bytes_outbound, int) or self.bytes_outbound < 0:
+            raise ContractValidationError("LocalShieldEvent.bytes_outbound must be a non-negative integer.")
+
+        ev_id = _flatten_local_display_text(
+            self.event_id if isinstance(self.event_id, str) else "",
+            max_length=64,
+        )
+        object.__setattr__(self, "event_id", ev_id or generate_trace_id("sh"))
+
+        ts = _flatten_local_display_text(
+            self.timestamp if isinstance(self.timestamp, str) else "",
+            max_length=64,
+        )
+        object.__setattr__(self, "timestamp", ts or utc_now_iso())
+
+        if not isinstance(self.hidden_items, (tuple, list)):
+            raise ContractValidationError("LocalShieldEvent.hidden_items must be a sequence.")
+        coerced: list[LocalHiddenItem] = []
+        for raw_item in self.hidden_items[:MAX_HIDDEN_ITEMS_PER_EVENT]:
+            if isinstance(raw_item, LocalHiddenItem):
+                coerced.append(raw_item)
+            elif isinstance(raw_item, Mapping):
+                coerced.append(LocalHiddenItem.from_dict(raw_item))
+            else:
+                raise ContractValidationError(
+                    "LocalShieldEvent.hidden_items entries must be LocalHiddenItem or mapping."
+                )
+        object.__setattr__(self, "hidden_items", tuple(coerced))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "timestamp": self.timestamp,
+            "product": self.product,
+            "summary": self.summary,
+            "model": self.model,
+            "bytes_outbound": self.bytes_outbound,
+            "hidden_items": [item.to_dict() for item in self.hidden_items],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LocalShieldEvent:
+        if not isinstance(data, Mapping):
+            raise ContractValidationError("LocalShieldEvent payload must be a JSON object.")
+        return cls(
+            event_id=str(data.get("event_id") or ""),
+            timestamp=str(data.get("timestamp") or ""),
+            product=str(data.get("product") or ""),  # type: ignore[arg-type]
+            summary=str(data.get("summary") or ""),
+            model=str(data.get("model") or ""),
+            bytes_outbound=data.get("bytes_outbound", 0),
+            hidden_items=tuple(data.get("hidden_items") or ()),
+        )
+
+
+class LocalShieldEventLog:
+    """Thread-safe local-only ring buffer for vivid shield activity (optional 0600 O_NOFOLLOW persistence).
+
+    NEVER shares storage with `AuditLedger` / `audit.jsonl`. Holds bounded local-only
+    display items with explicit `clear()` and `snapshot(limit=...)`.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_events: int = DEFAULT_SHIELD_RING_MAX_EVENTS,
+        path: Path | str | None = None,
+    ) -> None:
+        if isinstance(max_events, bool) or not isinstance(max_events, int) or not (1 <= max_events <= MAX_SHIELD_RING_EVENTS):
+            raise ContractValidationError(
+                f"max_events must be an integer in [1, {MAX_SHIELD_RING_EVENTS}]."
+            )
+        self._max_events = max_events
+        self._lock = threading.Lock()
+        self._events: deque[LocalShieldEvent] = deque(maxlen=max_events)
+        self._path: Path | None = None
+        if path is not None:
+            if not isinstance(path, (Path, str)) or not str(path).strip():
+                raise ContractValidationError("LocalShieldEventLog path must be a non-empty Path or string.")
+            self._path = Path(path).expanduser()
+            reject_symlinks(
+                self._path,
+                error_cls=TelemetrySecurityError,
+                label="local shield event log path",
+            )
+            self._load_locked()
+
+    @property
+    def max_events(self) -> int:
+        return self._max_events
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._events)
+
+    def _load_locked(self) -> None:
+        if self._path is None:
+            return
+        try:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                self._path,
+                create_missing=False,
+                error_cls=TelemetrySecurityError,
+                label="local shield event log path",
+            )
+        except FileNotFoundError:
+            return
+        try:
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            try:
+                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise TelemetrySecurityError(
+                    f"Refusing to open local shield event log {self._path}: {exc}"
+                ) from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise TelemetrySecurityError(
+                        f"Local shield event log path is not a regular file: {self._path}"
+                    )
+                if st.st_size > MAX_SHIELD_FILE_BYTES:
+                    raise TelemetrySecurityError("Local shield event log exceeds size limit.")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    buf = os.read(fd, 65_536)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > MAX_SHIELD_FILE_BYTES:
+                        raise TelemetrySecurityError("Local shield event log exceeds size limit.")
+                    chunks.append(buf)
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+
+        if not raw_bytes.strip():
+            return
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(parsed, dict) or parsed.get("schema_version") != LOCAL_SHIELD_SCHEMA_VERSION:
+            return
+        raw_events = parsed.get("events")
+        if not isinstance(raw_events, list):
+            return
+        self._events.clear()
+        for item in raw_events[-self._max_events :]:
+            if isinstance(item, Mapping):
+                try:
+                    self._events.append(LocalShieldEvent.from_dict(item))
+                except ContractValidationError:
+                    continue
+
+    def _persist_locked(self) -> None:
+        if self._path is None:
+            return
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            self._path,
+            create_missing=True,
+            error_cls=TelemetrySecurityError,
+            label="local shield event log path",
+        )
+        try:
+            try:
+                st = os.lstat(leaf_name, dir_fd=parent_fd)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise TelemetrySecurityError(
+                        f"Refusing symlink or non-regular local shield log target: {self._path}"
+                    )
+            except FileNotFoundError:
+                pass
+
+            payload = {
+                "schema_version": LOCAL_SHIELD_SCHEMA_VERSION,
+                "local_only": True,
+                "max_events": self._max_events,
+                "events": [ev.to_dict() for ev in self._events],
+            }
+            blob = (
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+            ).encode("utf-8")
+            if len(blob) > MAX_SHIELD_FILE_BYTES:
+                raise TelemetrySecurityError("Serialized local shield event log exceeds size limit.")
+
+            tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(blob)
+                written = 0
+                while written < len(blob):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise TelemetryError("Short write persisting local shield event log.")
+                    written += n
+                os.fsync(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                finally:
+                    try:
+                        os.unlink(tmp_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                raise
+            os.close(fd)
+            os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+
+    def record(
+        self,
+        event: LocalShieldEvent | Mapping[str, Any] | None = None,
+        *,
+        product: ShieldProduct | None = None,
+        summary: str = "",
+        model: str = "",
+        bytes_outbound: int = 0,
+        hidden_items: Sequence[LocalHiddenItem | Mapping[str, Any]] = (),
+        event_id: str = "",
+        timestamp: str = "",
+    ) -> dict[str, Any]:
+        """Append one local-only vivid shield event to the ring buffer."""
+        if event is not None:
+            if isinstance(event, LocalShieldEvent):
+                ev = event
+            elif isinstance(event, Mapping):
+                ev = LocalShieldEvent.from_dict(event)
+            else:
+                raise ContractValidationError("event must be a LocalShieldEvent or mapping.")
+        else:
+            if product is None:
+                raise ContractValidationError("product is required when event is not provided.")
+            ev = LocalShieldEvent(
+                product=product,
+                summary=summary,
+                model=model,
+                bytes_outbound=bytes_outbound,
+                hidden_items=tuple(hidden_items),
+                event_id=event_id,
+                timestamp=timestamp,
+            )
+
+        with self._lock:
+            self._events.append(ev)
+            self._persist_locked()
+        return ev.to_dict()
+
+    def append(
+        self,
+        event: LocalShieldEvent | Mapping[str, Any] | None = None,
+        *,
+        product: ShieldProduct | None = None,
+        summary: str = "",
+        model: str = "",
+        bytes_outbound: int = 0,
+        hidden_items: Sequence[LocalHiddenItem | Mapping[str, Any]] = (),
+        event_id: str = "",
+        timestamp: str = "",
+    ) -> dict[str, Any]:
+        """Alias for `record()`."""
+        return self.record(
+            event,
+            product=product,
+            summary=summary,
+            model=model,
+            bytes_outbound=bytes_outbound,
+            hidden_items=hidden_items,
+            event_id=event_id,
+            timestamp=timestamp,
+        )
+
+    def snapshot(
+        self,
+        *,
+        limit: int | None = None,
+        product: ShieldProduct | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return up to `limit` newest local shield events (newest first)."""
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ContractValidationError("limit must be a positive integer or None.")
+        if product is not None:
+            norm_prod = str(product).strip().lower()
+            if norm_prod not in VALID_SHIELD_PRODUCTS:
+                raise ContractValidationError(
+                    f"Invalid product filter {product!r}; expected one of {sorted(VALID_SHIELD_PRODUCTS)}."
+                )
+        else:
+            norm_prod = None
+
+        with self._lock:
+            items = list(reversed(self._events))
+        if norm_prod is not None:
+            items = [ev for ev in items if ev.product == norm_prod]
+        if limit is not None:
+            items = items[:limit]
+        return [ev.to_dict() for ev in items]
+
+    def clear(self) -> int:
+        """Clear all buffered local shield events from RAM (and disk if persistent)."""
+        with self._lock:
+            cleared = len(self._events)
+            self._events.clear()
+            self._persist_locked()
+            return cleared
+
+
 __all__ = [
     "AuditLedger",
     "DEFAULT_RECENT_LIMIT",
+    "DEFAULT_SHIELD_RING_MAX_EVENTS",
+    "HiddenItemAction",
+    "LOCAL_SHIELD_SCHEMA_VERSION",
+    "LocalHiddenItem",
+    "LocalShieldEvent",
+    "LocalShieldEventLog",
+    "MAX_HIDDEN_ITEMS_PER_EVENT",
     "MAX_RECENT_LIMIT",
+    "MAX_SHIELD_RING_EVENTS",
+    "ShieldProduct",
     "TelemetryError",
     "TelemetrySecurityError",
+    "VALID_HIDDEN_ITEM_ACTIONS",
+    "VALID_SHIELD_PRODUCTS",
     "build_audit_record",
     "format_leaves_machine_summary",
     "generate_trace_id",

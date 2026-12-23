@@ -53,6 +53,11 @@ from .contracts import (
 from .egress import build_safe_opener, validate_egress_url
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
+    DEFAULT_SHIELD_RING_MAX_EVENTS,
+    LOCAL_SHIELD_SCHEMA_VERSION,
+    LocalHiddenItem,
+    LocalShieldEvent,
+    LocalShieldEventLog,
     TelemetrySecurityError,
     open_parent_dir_nofollow,
     sanitize_audit_text,
@@ -99,6 +104,27 @@ VALID_WEB_SEARCH_POLICY_MODES: tuple[str, ...] = ("auto_minimize", "confirm_firs
 VALID_WEB_SEARCH_BACKENDS: tuple[str, ...] = ("duckduckgo", "searxng", "brave")
 VALID_BROWSER_CANVAS_MODES: tuple[str, ...] = ("local_only", "ask_cloud_handoff", "allow_frontier")
 VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "masked_frontier")
+VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask", "auto_apply", "read_only")
+VALID_SANDBOX_GIT_MODES: tuple[str, ...] = ("off", "ask", "auto_commit", "auto_commit_and_push")
+VALID_SANDBOX_ACTION_APPROVALS: tuple[str, ...] = ("auto_safe", "ask_always", "off")
+VALID_COMMS_PERSONAL_MODES: tuple[str, ...] = ("off", "on_demand", "ask_first")
+VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
+    "off",
+    "read_only",
+    "interactive_confirm",
+    "interactive_auto",
+)
+VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
+VALID_NORMIE_PRESETS: tuple[str, ...] = ("maximum_privacy", "balanced", "full_assistant")
+PRESET_POSTURE_ALIASES: dict[str, str] = {
+    "maximum_privacy": "lockdown",
+    "lockdown": "lockdown",
+    "strict": "strict",
+    "balanced": "balanced",
+    "full_assistant": "fast",
+    "convenience": "fast",
+    "fast": "fast",
+}
 _SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
 THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
@@ -270,6 +296,16 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "qi_block_threshold": 4,
         "enable_date_perturbation": True,
         "enable_numeric_perturbation": True,
+        "sandbox_prefer_deterministic_tables": True,
+        "sandbox_allow_exec": False,
+        "sandbox_allow_edits": False,
+        "sandbox_edit_approval": "read_only",
+        "sandbox_git_mode": "off",
+        "sandbox_action_approval": "ask_always",
+        "mirror_auto_onboard_projects": False,
+        "comms_personal_mode": "off",
+        "browser_interaction_mode": "off",
+        "desktop_control_mode": "off",
         "entity_policies": {
             "PERSON": "strip",
             "EMAIL": "strip",
@@ -292,6 +328,16 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "qi_block_threshold": 4,
         "enable_date_perturbation": True,
         "enable_numeric_perturbation": True,
+        "sandbox_prefer_deterministic_tables": True,
+        "sandbox_allow_exec": False,
+        "sandbox_allow_edits": True,
+        "sandbox_edit_approval": "ask",
+        "sandbox_git_mode": "ask",
+        "sandbox_action_approval": "ask_always",
+        "mirror_auto_onboard_projects": True,
+        "comms_personal_mode": "ask_first",
+        "browser_interaction_mode": "read_only",
+        "desktop_control_mode": "off",
         "entity_policies": {
             "PERSON": "mask",
             "EMAIL": "strip",
@@ -314,6 +360,16 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "qi_block_threshold": 5,
         "enable_date_perturbation": True,
         "enable_numeric_perturbation": True,
+        "sandbox_prefer_deterministic_tables": True,
+        "sandbox_allow_exec": True,
+        "sandbox_allow_edits": True,
+        "sandbox_edit_approval": "ask",
+        "sandbox_git_mode": "ask",
+        "sandbox_action_approval": "auto_safe",
+        "mirror_auto_onboard_projects": True,
+        "comms_personal_mode": "on_demand",
+        "browser_interaction_mode": "read_only",
+        "desktop_control_mode": "off",
         "entity_policies": {
             "PERSON": "mask",
             "EMAIL": "mask",
@@ -336,6 +392,16 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "qi_block_threshold": 6,
         "enable_date_perturbation": False,
         "enable_numeric_perturbation": False,
+        "sandbox_prefer_deterministic_tables": True,
+        "sandbox_allow_exec": True,
+        "sandbox_allow_edits": True,
+        "sandbox_edit_approval": "auto_apply",
+        "sandbox_git_mode": "auto_commit",
+        "sandbox_action_approval": "auto_safe",
+        "mirror_auto_onboard_projects": True,
+        "comms_personal_mode": "on_demand",
+        "browser_interaction_mode": "interactive_confirm",
+        "desktop_control_mode": "interactive_confirm",
         "entity_policies": {
             "PERSON": "mask",
             "EMAIL": "mask",
@@ -344,6 +410,90 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
             "LOC": "allow",
             "DATE": "allow",
             "AMOUNT": "allow",
+        },
+    },
+}
+
+NORMIE_PRESETS: dict[str, dict[str, Any]] = {
+    "maximum_privacy": {
+        "id": "maximum_privacy",
+        "title": "Maximum Privacy",
+        "tagline": "Everything stays on-device (0 cloud bytes); read-only sandbox, browser/desktop/personal comms off.",
+        "posture": "lockdown",
+        "aliases": ("lockdown",),
+        "patch": {
+            "posture": "lockdown",
+            "default_preset": Preset.LOCAL.value,
+            "preferred_privacy_option": "local_only",
+            "require_confirmation_gate": True,
+            "sandbox_prefer_deterministic_tables": True,
+            "sandbox_allow_exec": False,
+            "sandbox_allow_edits": False,
+            "sandbox_edit_approval": "read_only",
+            "sandbox_git_mode": "off",
+            "sandbox_action_approval": "ask_always",
+            "mirror_auto_onboard_projects": False,
+            "comms_personal_mode": "off",
+            "browser_interaction_mode": "off",
+            "desktop_control_mode": "off",
+            "web_search_policy_mode": "off",
+            "image_policy_mode": "strict",
+            "browser_canvas_handoff_mode": "local_only",
+            "openweight_zdr_enabled": False,
+        },
+    },
+    "balanced": {
+        "id": "balanced",
+        "title": "Balanced",
+        "tagline": "Masked frontier sandbox with ask-before-apply edits, git ask, read-only browser, and desktop off.",
+        "posture": "balanced",
+        "aliases": ("strict",),
+        "patch": {
+            "posture": "balanced",
+            "default_preset": Preset.SAFE_FRONTIER.value,
+            "preferred_privacy_option": "masked_frontier",
+            "require_confirmation_gate": True,
+            "sandbox_prefer_deterministic_tables": True,
+            "sandbox_allow_exec": True,
+            "sandbox_allow_edits": True,
+            "sandbox_edit_approval": "ask",
+            "sandbox_git_mode": "ask",
+            "sandbox_action_approval": "auto_safe",
+            "mirror_auto_onboard_projects": True,
+            "comms_personal_mode": "on_demand",
+            "browser_interaction_mode": "read_only",
+            "desktop_control_mode": "off",
+            "web_search_policy_mode": "auto_minimize",
+            "image_policy_mode": "balanced",
+            "browser_canvas_handoff_mode": "ask_cloud_handoff",
+            "openweight_zdr_enabled": False,
+        },
+    },
+    "full_assistant": {
+        "id": "full_assistant",
+        "title": "Full Assistant",
+        "tagline": "High autonomy with auto-apply mirror edits, auto-commit, interactive confirm browser & desktop; secrets and irreversible actions stay locked.",
+        "posture": "fast",
+        "aliases": ("convenience", "fast"),
+        "patch": {
+            "posture": "fast",
+            "default_preset": Preset.AUTO.value,
+            "preferred_privacy_option": "masked_frontier",
+            "require_confirmation_gate": False,
+            "sandbox_prefer_deterministic_tables": True,
+            "sandbox_allow_exec": True,
+            "sandbox_allow_edits": True,
+            "sandbox_edit_approval": "auto_apply",
+            "sandbox_git_mode": "auto_commit",
+            "sandbox_action_approval": "auto_safe",
+            "mirror_auto_onboard_projects": True,
+            "comms_personal_mode": "on_demand",
+            "browser_interaction_mode": "interactive_confirm",
+            "desktop_control_mode": "interactive_confirm",
+            "web_search_policy_mode": "auto_minimize",
+            "image_policy_mode": "balanced",
+            "browser_canvas_handoff_mode": "ask_cloud_handoff",
+            "openweight_zdr_enabled": False,
         },
     },
 }
@@ -531,27 +681,38 @@ class ControlCenterSettings:
     default_cloud_target: str = "frontier-airlock"
     mirror_mode: str = "persistent"
     mirror_exclude_strict: bool = True
+    mirror_auto_onboard_projects: bool = True
     sandbox_allow_edits: bool = True
+    sandbox_edit_approval: str = "ask"
+    sandbox_allow_exec: bool = True
+    sandbox_prefer_deterministic_tables: bool = True
+    sandbox_git_mode: str = "ask"
+    sandbox_action_approval: str = "auto_safe"
     sandbox_preflight_approval: bool = False
     sandbox_max_turns: int = 8
     sandbox_inherit_workspace_rules: bool = True
+    comms_personal_mode: str = "on_demand"
     image_policy_mode: str = "balanced"
     enable_ocr_fallback: bool = True
     web_search_policy_mode: str = "auto_minimize"
     web_search_backend: str = "duckduckgo"
     searxng_url: str = ""
     browser_canvas_handoff_mode: str = "ask_cloud_handoff"
+    browser_interaction_mode: str = "read_only"
     browser_allowed_domains: tuple[str, ...] = ()
+    desktop_control_mode: str = "off"
     preferred_privacy_option: str = "masked_frontier"
     openweight_zdr_enabled: bool = False
     openweight_zdr_model: str = "z-ai/glm-5.3"
     updated_at: str = field(default_factory=_utc_now_iso)
 
     def __post_init__(self) -> None:
-        posture = str(self.posture or "balanced").strip().lower()
+        raw_posture = str(self.posture or "balanced").strip().lower()
+        posture = PRESET_POSTURE_ALIASES.get(raw_posture, raw_posture)
         if posture not in VALID_POSTURES:
             raise ControlCenterValidationError(
-                f"Invalid posture {posture!r}; expected one of: {', '.join(VALID_POSTURES)}."
+                f"Invalid posture {self.posture!r}; expected one of: {', '.join(VALID_POSTURES)} "
+                f"(or preset alias: {', '.join(VALID_NORMIE_PRESETS)}, convenience)."
             )
         object.__setattr__(self, "posture", posture)
 
@@ -596,7 +757,10 @@ class ControlCenterSettings:
             "enable_numeric_perturbation",
             "require_confirmation_gate",
             "mirror_exclude_strict",
+            "mirror_auto_onboard_projects",
             "sandbox_allow_edits",
+            "sandbox_allow_exec",
+            "sandbox_prefer_deterministic_tables",
             "sandbox_preflight_approval",
             "sandbox_inherit_workspace_rules",
             "enable_ocr_fallback",
@@ -605,6 +769,71 @@ class ControlCenterSettings:
             val = getattr(self, bfield)
             if not isinstance(val, bool):
                 raise ControlCenterValidationError(f"{bfield} must be a boolean.")
+
+        if not isinstance(self.sandbox_edit_approval, str):
+            raise ControlCenterValidationError("sandbox_edit_approval must be a string.")
+        edit_approval = self.sandbox_edit_approval.strip().lower()
+        if edit_approval not in VALID_SANDBOX_EDIT_APPROVALS:
+            raise ControlCenterValidationError(
+                f"Invalid sandbox_edit_approval {self.sandbox_edit_approval!r}; "
+                f"expected one of: {', '.join(VALID_SANDBOX_EDIT_APPROVALS)}."
+            )
+        # Keep sandbox_edit_approval and sandbox_allow_edits strictly coherent (fail-closed).
+        if edit_approval == "read_only":
+            object.__setattr__(self, "sandbox_allow_edits", False)
+        elif not self.sandbox_allow_edits:
+            edit_approval = "read_only"
+        object.__setattr__(self, "sandbox_edit_approval", edit_approval)
+
+        if not isinstance(self.sandbox_git_mode, str):
+            raise ControlCenterValidationError("sandbox_git_mode must be a string.")
+        git_mode = self.sandbox_git_mode.strip().lower()
+        if git_mode not in VALID_SANDBOX_GIT_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid sandbox_git_mode {self.sandbox_git_mode!r}; "
+                f"expected one of: {', '.join(VALID_SANDBOX_GIT_MODES)}."
+            )
+        object.__setattr__(self, "sandbox_git_mode", git_mode)
+
+        if not isinstance(self.sandbox_action_approval, str):
+            raise ControlCenterValidationError("sandbox_action_approval must be a string.")
+        action_approval = self.sandbox_action_approval.strip().lower()
+        if action_approval not in VALID_SANDBOX_ACTION_APPROVALS:
+            raise ControlCenterValidationError(
+                f"Invalid sandbox_action_approval {self.sandbox_action_approval!r}; "
+                f"expected one of: {', '.join(VALID_SANDBOX_ACTION_APPROVALS)}."
+            )
+        object.__setattr__(self, "sandbox_action_approval", action_approval)
+
+        if not isinstance(self.comms_personal_mode, str):
+            raise ControlCenterValidationError("comms_personal_mode must be a string.")
+        comms_mode = self.comms_personal_mode.strip().lower()
+        if comms_mode not in VALID_COMMS_PERSONAL_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid comms_personal_mode {self.comms_personal_mode!r}; "
+                f"expected one of: {', '.join(VALID_COMMS_PERSONAL_MODES)}."
+            )
+        object.__setattr__(self, "comms_personal_mode", comms_mode)
+
+        if not isinstance(self.browser_interaction_mode, str):
+            raise ControlCenterValidationError("browser_interaction_mode must be a string.")
+        br_int_mode = self.browser_interaction_mode.strip().lower()
+        if br_int_mode not in VALID_BROWSER_INTERACTION_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid browser_interaction_mode {self.browser_interaction_mode!r}; "
+                f"expected one of: {', '.join(VALID_BROWSER_INTERACTION_MODES)}."
+            )
+        object.__setattr__(self, "browser_interaction_mode", br_int_mode)
+
+        if not isinstance(self.desktop_control_mode, str):
+            raise ControlCenterValidationError("desktop_control_mode must be a string.")
+        desk_mode = self.desktop_control_mode.strip().lower()
+        if desk_mode not in VALID_DESKTOP_CONTROL_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid desktop_control_mode {self.desktop_control_mode!r}; "
+                f"expected one of: {', '.join(VALID_DESKTOP_CONTROL_MODES)}."
+            )
+        object.__setattr__(self, "desktop_control_mode", desk_mode)
 
         object.__setattr__(
             self,
@@ -730,8 +959,48 @@ class ControlCenterSettings:
             object.__setattr__(self, "image_policy_mode", "strict")
             object.__setattr__(self, "web_search_policy_mode", "off")
             object.__setattr__(self, "browser_canvas_handoff_mode", "local_only")
+            object.__setattr__(self, "browser_interaction_mode", "off")
+            object.__setattr__(self, "desktop_control_mode", "off")
+            object.__setattr__(self, "comms_personal_mode", "off")
+            object.__setattr__(self, "sandbox_git_mode", "off")
+            if self.sandbox_edit_approval == "auto_apply":
+                object.__setattr__(self, "sandbox_edit_approval", "ask")
+            if self.sandbox_action_approval == "auto_safe":
+                object.__setattr__(self, "sandbox_action_approval", "ask_always")
             object.__setattr__(self, "preferred_privacy_option", "local_only")
             object.__setattr__(self, "openweight_zdr_enabled", False)
+
+    @property
+    def normie_preset(self) -> str:
+        """Return the closest canonical normie preset (`maximum_privacy | balanced | full_assistant`)."""
+        if self.posture == "lockdown":
+            return "maximum_privacy"
+        if self.posture == "fast":
+            return "full_assistant"
+        return "balanced"
+
+    @classmethod
+    def default_for_preset(
+        cls,
+        preset: str = "balanced",
+        *,
+        base: ControlCenterSettings | None = None,
+    ) -> ControlCenterSettings:
+        """Build settings for a normie or legacy preset (`maximum_privacy`, `balanced`, `full_assistant`, `strict`, `convenience`, `lockdown`, `fast`)."""
+        key = str(preset or "balanced").strip().lower()
+        if key == "convenience":
+            key = "full_assistant"
+        if key in NORMIE_PRESETS:
+            spec = NORMIE_PRESETS[key]
+            posture_key = spec["posture"]
+            posture_settings = cls.default_for_posture(posture_key, base=base)
+            return cls.from_dict(dict(spec["patch"]), defaults=posture_settings)
+        if key in POSTURE_PRESETS:
+            return cls.default_for_posture(key, base=base)
+        raise ControlCenterValidationError(
+            f"Unknown preset {preset!r}; expected one of: "
+            f"{', '.join(VALID_NORMIE_PRESETS)}, strict, convenience, lockdown, fast."
+        )
 
     @classmethod
     def default_for_posture(
@@ -740,7 +1009,10 @@ class ControlCenterSettings:
         *,
         base: ControlCenterSettings | None = None,
     ) -> ControlCenterSettings:
-        key = str(posture or "balanced").strip().lower()
+        raw_key = str(posture or "balanced").strip().lower()
+        if raw_key in ("maximum_privacy", "full_assistant", "convenience"):
+            return cls.default_for_preset(raw_key, base=base)
+        key = raw_key
         if key not in POSTURE_PRESETS:
             raise ControlCenterValidationError(
                 f"Unknown posture {posture!r}; expected one of: {', '.join(VALID_POSTURES)}."
@@ -776,17 +1048,28 @@ class ControlCenterSettings:
             default_cloud_target=src.default_cloud_target,
             mirror_mode=src.mirror_mode,
             mirror_exclude_strict=src.mirror_exclude_strict,
-            sandbox_allow_edits=src.sandbox_allow_edits,
+            mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
+            sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
+            sandbox_edit_approval=p.get("sandbox_edit_approval", src.sandbox_edit_approval),
+            sandbox_allow_exec=p.get("sandbox_allow_exec", src.sandbox_allow_exec),
+            sandbox_prefer_deterministic_tables=p.get(
+                "sandbox_prefer_deterministic_tables", src.sandbox_prefer_deterministic_tables
+            ),
+            sandbox_git_mode=p.get("sandbox_git_mode", src.sandbox_git_mode),
+            sandbox_action_approval=p.get("sandbox_action_approval", src.sandbox_action_approval),
             sandbox_preflight_approval=src.sandbox_preflight_approval,
             sandbox_max_turns=src.sandbox_max_turns,
             sandbox_inherit_workspace_rules=src.sandbox_inherit_workspace_rules,
+            comms_personal_mode=p.get("comms_personal_mode", src.comms_personal_mode),
             image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
             enable_ocr_fallback=src.enable_ocr_fallback,
             web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
             web_search_backend=src.web_search_backend,
             searxng_url=src.searxng_url,
             browser_canvas_handoff_mode="local_only" if key == "lockdown" else src.browser_canvas_handoff_mode,
+            browser_interaction_mode=p.get("browser_interaction_mode", src.browser_interaction_mode),
             browser_allowed_domains=src.browser_allowed_domains,
+            desktop_control_mode=p.get("desktop_control_mode", src.desktop_control_mode),
             preferred_privacy_option="local_only" if key == "lockdown" else src.preferred_privacy_option,
             openweight_zdr_enabled=False if key == "lockdown" else src.openweight_zdr_enabled,
             openweight_zdr_model=src.openweight_zdr_model,
@@ -821,17 +1104,26 @@ class ControlCenterSettings:
             "default_cloud_target": self.default_cloud_target,
             "mirror_mode": self.mirror_mode,
             "mirror_exclude_strict": self.mirror_exclude_strict,
+            "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "sandbox_allow_edits": self.sandbox_allow_edits,
+            "sandbox_edit_approval": self.sandbox_edit_approval,
+            "sandbox_allow_exec": self.sandbox_allow_exec,
+            "sandbox_prefer_deterministic_tables": self.sandbox_prefer_deterministic_tables,
+            "sandbox_git_mode": self.sandbox_git_mode,
+            "sandbox_action_approval": self.sandbox_action_approval,
             "sandbox_preflight_approval": self.sandbox_preflight_approval,
             "sandbox_max_turns": self.sandbox_max_turns,
             "sandbox_inherit_workspace_rules": self.sandbox_inherit_workspace_rules,
+            "comms_personal_mode": self.comms_personal_mode,
             "image_policy_mode": self.image_policy_mode,
             "enable_ocr_fallback": self.enable_ocr_fallback,
             "web_search_policy_mode": self.web_search_policy_mode,
             "web_search_backend": self.web_search_backend,
             "searxng_url": self.searxng_url,
             "browser_canvas_handoff_mode": self.browser_canvas_handoff_mode,
+            "browser_interaction_mode": self.browser_interaction_mode,
             "browser_allowed_domains": list(self.browser_allowed_domains),
+            "desktop_control_mode": self.desktop_control_mode,
             "preferred_privacy_option": self.preferred_privacy_option,
             "openweight_zdr_enabled": self.openweight_zdr_enabled,
             "openweight_zdr_model": self.openweight_zdr_model,
@@ -850,11 +1142,25 @@ class ControlCenterSettings:
         base = defaults if defaults is not None else cls()
         merged = base.to_dict()
 
-        # If caller switched `posture` without specifying explicit sub-fields, apply posture defaults first.
+        # Support explicit normie_preset / preset or posture switch defaults first.
+        if "normie_preset" in data and data["normie_preset"] is not None and not isinstance(data["normie_preset"], str):
+            raise ControlCenterValidationError("normie_preset must be a string.")
+        if "preset" in data and data["preset"] is not None and not isinstance(data["preset"], str):
+            raise ControlCenterValidationError("preset must be a string.")
+        raw_preset_name = data.get("normie_preset") if "normie_preset" in data else data.get("preset")
         raw_posture = data.get("posture")
-        if isinstance(raw_posture, str) and raw_posture.strip().lower() != base.posture:
-            posture_base = cls.default_for_posture(raw_posture, base=base)
-            merged = posture_base.to_dict()
+        if isinstance(raw_preset_name, str) and raw_preset_name.strip():
+            preset_base = cls.default_for_preset(raw_preset_name, base=base)
+            merged = preset_base.to_dict()
+        elif isinstance(raw_posture, str) and raw_posture.strip():
+            raw_p_norm = raw_posture.strip().lower()
+            mapped_p = PRESET_POSTURE_ALIASES.get(raw_p_norm, raw_p_norm)
+            if raw_p_norm in ("maximum_privacy", "full_assistant", "convenience") or mapped_p != base.posture:
+                posture_base = cls.default_for_posture(raw_posture, base=base)
+                merged = posture_base.to_dict()
+
+        prev_allow_edits = bool(merged["sandbox_allow_edits"])
+        prev_edit_approval = str(merged["sandbox_edit_approval"])
 
         allowed_keys = {
             "posture",
@@ -882,23 +1188,32 @@ class ControlCenterSettings:
             "default_cloud_target",
             "mirror_mode",
             "mirror_exclude_strict",
+            "mirror_auto_onboard_projects",
             "sandbox_allow_edits",
+            "sandbox_edit_approval",
+            "sandbox_allow_exec",
+            "sandbox_prefer_deterministic_tables",
+            "sandbox_git_mode",
+            "sandbox_action_approval",
             "sandbox_preflight_approval",
             "sandbox_max_turns",
             "sandbox_inherit_workspace_rules",
+            "comms_personal_mode",
             "image_policy_mode",
             "enable_ocr_fallback",
             "web_search_policy_mode",
             "web_search_backend",
             "searxng_url",
             "browser_canvas_handoff_mode",
+            "browser_interaction_mode",
             "browser_allowed_domains",
+            "desktop_control_mode",
             "preferred_privacy_option",
             "openweight_zdr_enabled",
             "openweight_zdr_model",
         }
         for k, v in data.items():
-            if k in ("schema_version", "updated_at"):
+            if k in ("schema_version", "updated_at", "normie_preset", "preset"):
                 continue
             if k not in allowed_keys:
                 raise ControlCenterValidationError(f"Unknown settings field: {k!r}.")
@@ -909,6 +1224,33 @@ class ControlCenterSettings:
                 merged["entity_policies"] = pol
             else:
                 merged[k] = v
+
+        # Reconcile `sandbox_allow_edits` <-> `sandbox_edit_approval` cleanly across partial & full-form saves.
+        edits_in = "sandbox_allow_edits" in data
+        approval_in = "sandbox_edit_approval" in data
+        if approval_in and not isinstance(data["sandbox_edit_approval"], str):
+            raise ControlCenterValidationError("sandbox_edit_approval must be a string.")
+        if edits_in and not isinstance(data["sandbox_allow_edits"], bool):
+            raise ControlCenterValidationError("sandbox_allow_edits must be a boolean.")
+        if edits_in and not approval_in:
+            if not data["sandbox_allow_edits"]:
+                merged["sandbox_edit_approval"] = "read_only"
+            elif merged["sandbox_edit_approval"] == "read_only":
+                merged["sandbox_edit_approval"] = "ask"
+        elif approval_in and not edits_in:
+            norm_app = data["sandbox_edit_approval"].strip().lower()
+            merged["sandbox_allow_edits"] = norm_app != "read_only"
+        elif edits_in and approval_in:
+            norm_app = data["sandbox_edit_approval"].strip().lower()
+            edits_changed = data["sandbox_allow_edits"] != prev_allow_edits
+            approval_changed = norm_app != prev_edit_approval
+            if edits_changed and not approval_changed:
+                if not data["sandbox_allow_edits"]:
+                    merged["sandbox_edit_approval"] = "read_only"
+                elif prev_edit_approval == "read_only":
+                    merged["sandbox_edit_approval"] = "ask"
+            elif approval_changed and not edits_changed:
+                merged["sandbox_allow_edits"] = norm_app != "read_only"
 
         merged["updated_at"] = _utc_now_iso()
         merged.pop("schema_version", None)
@@ -2058,19 +2400,33 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
+    "DEFAULT_SHIELD_RING_MAX_EVENTS",
     "HARD_LOCKED_STRIP_ENTITIES",
+    "LOCAL_SHIELD_SCHEMA_VERSION",
     "LOCKED_SAFETY_INVARIANTS",
+    "LocalHiddenItem",
+    "LocalShieldEvent",
+    "LocalShieldEventLog",
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
     "MAX_SANDBOX_TEXT_CHARS",
+    "NORMIE_PRESETS",
     "POSTURE_PRESETS",
+    "PRESET_POSTURE_ALIASES",
     "SYNTHETIC_AB_SCENARIOS",
     "THREE_OPTION_TIERS",
     "TUNABLE_ENTITY_LABELS",
+    "VALID_BROWSER_INTERACTION_MODES",
+    "VALID_COMMS_PERSONAL_MODES",
+    "VALID_DESKTOP_CONTROL_MODES",
     "VALID_ENTITY_ACTIONS",
+    "VALID_NORMIE_PRESETS",
     "VALID_POSTURES",
     "VALID_PRIVACY_OPTIONS",
+    "VALID_SANDBOX_ACTION_APPROVALS",
+    "VALID_SANDBOX_EDIT_APPROVALS",
+    "VALID_SANDBOX_GIT_MODES",
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",
     "compute_recommendations",

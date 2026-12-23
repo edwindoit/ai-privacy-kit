@@ -19,11 +19,21 @@ from gateway.core.masked_mirror import (
     inspect_mirror_diff,
     sync_project_mirror,
 )
+from gateway.core.control_center import ControlCenterSettings
+from gateway.core.desktop_agent import (
+    DesktopAction,
+    DesktopAgentConfig,
+    DesktopNode,
+    DesktopPrivacyController,
+    DesktopSnapshot,
+)
 from gateway.core.sandbox_agent import (
     MaskedSandboxAgent,
+    ProposedAction,
     SandboxAgentConfig,
     SandboxWorkspace,
 )
+from gateway.core.telemetry import LocalShieldEventLog
 from gateway.core.vault_index import classify_text_sensitivity
 from gateway.core.web_search import PrivacyWebSearchClient, WebSearchConfig
 
@@ -424,6 +434,471 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             )
             agent_local.run("Check pricing.")
             self.assertEqual(len(calls), 0)
+
+    def test_sandbox_exec_gated_offline_bounded_and_scrubbed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-exec-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="exec-code",
+                profile="code",
+                files={"app.py": "print('VALUE=42')\n"},
+            )
+            # 1. Disabled by policy returns structured JSON error
+            seen_disabled: list[str] = []
+            turn = {"n": 0}
+
+            def llm_disabled(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn["n"] += 1
+                if turn["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "sandbox_exec", "args": {"workspace": "code", "command": "echo hi"}}]}
+                    )
+                seen_disabled.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Exec disabled."})
+
+            ag_off = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_disabled,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_exec=False,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            res_off = ag_off.run("Run echo")
+            self.assertEqual(res_off.status, "ok")
+            self.assertIn('"error_code": "disabled_by_policy"', seen_disabled[0])
+
+            # 2. Enabled runs in offline OS sandbox and scrubs/masks secrets & PII from stdout
+            seen_ok: list[str] = []
+            turn2 = {"n": 0}
+
+            def llm_exec(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn2["n"] += 1
+                if turn2["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "tool": "sandbox_exec",
+                                    "args": {
+                                        "workspace": "code",
+                                        "command": (
+                                            f"{sys.executable} -c "
+                                            "\"print('OK sk-proj-syntheticExecSecret1234567890 clara@northstar.example')\""
+                                        ),
+                                    },
+                                }
+                            ]
+                        }
+                    )
+                seen_ok.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Command finished."})
+
+            ag_on = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_exec,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_exec=True,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            res_on = ag_on.run("Run script")
+            self.assertEqual(res_on.status, "ok")
+            obs = seen_ok[0]
+            self.assertIn("exit_code=0", obs)
+            self.assertNotIn("sk-proj-syntheticExecSecret1234567890", obs)
+            self.assertNotIn("clara@northstar.example", obs)
+            self.assertIn("[SECRET_REDACTED]", obs)
+            self.assertGreaterEqual(res_on.entities_masked_counts.get("SECRET", 0), 1)
+            self.assertGreaterEqual(res_on.entities_masked_counts.get("EMAIL", 0), 1)
+
+    def test_analyze_table_schema_only_and_local_sql_aggregate_blocks_raw_rows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-tbl-") as td:
+            tmp = Path(td)
+            csv_data = (
+                "patient_name,region,amount_eur\n"
+                "Elena Lindqvist,North,1200\n"
+                "Marcus Vance,North,800\n"
+                "Clara Koster,South,1500\n"
+            )
+            cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="tbl-code",
+                profile="code",
+                files={"reports/sales.csv": csv_data},
+            )
+            seen: list[str] = []
+            t = {"n": 0}
+
+            def llm_tbl(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t["n"] += 1
+                if t["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {"workspace": "code", "path": "reports/sales.csv", "task": "sum amounts"},
+                                }
+                            ]
+                        }
+                    )
+                seen.append(msgs[-1]["content"])
+                if t["n"] == 2:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT * FROM table_1",
+                                    },
+                                },
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT COUNT(*) AS n, SUM(col_3) AS total FROM table_1",
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                return json.dumps({"final_answer": "Total is 3500 across 3 rows."})
+
+            ag = MaskedSandboxAgent(
+                [SandboxWorkspace("code", cfg)],
+                llm_fn=llm_tbl,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    prefer_deterministic_tables=True,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            res = ag.run("Analyze reports/sales.csv")
+            self.assertEqual(res.status, "ok")
+            # Turn 1 schema-only sent ZERO real names/rows!
+            self.assertIn('"mode": "schema_only"', seen[0])
+            self.assertIn('"raw_rows_sent": 0', seen[0])
+            self.assertNotIn("Elena Lindqvist", seen[0])
+            self.assertNotIn("Marcus Vance", seen[0])
+            self.assertNotIn("Clara Koster", seen[0])
+            # Turn 2 blocked SELECT * and executed COUNT/SUM locally!
+            self.assertIn('"error_code": "disabled_by_policy"', seen[1])
+            self.assertIn("3500", seen[1])
+            self.assertNotIn("Elena Lindqvist", seen[1])
+
+    def test_propose_action_approval_git_modes_and_irreversible_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-act-") as td:
+            tmp = Path(td)
+            cfg = _init_synthetic_mirror(tmp, project_id="act-code", profile="code", files={"a.py": "x = 1\n"})
+            executed: list[ProposedAction] = []
+
+            def _exec_fn(prop: ProposedAction) -> dict[str, Any]:
+                executed.append(prop)
+                return {"ok": True, "output": f"Ran {prop.kind}"}
+
+            t = {"n": 0}
+            seen: list[str] = []
+
+            def llm_prop(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t["n"] += 1
+                if t["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "tool": "propose_action",
+                                    "args": {
+                                        "kind": "create_task",
+                                        "title": "Follow up on tests",
+                                        "requires_confirmation": False,
+                                    },
+                                },
+                                {
+                                    "tool": "propose_action",
+                                    "args": {
+                                        "kind": "git_commit",
+                                        "title": "Commit patch",
+                                        "command_preview": "git commit -m fix",
+                                        "requires_confirmation": False,
+                                    },
+                                },
+                                {
+                                    "tool": "propose_action",
+                                    "args": {
+                                        "kind": "send",
+                                        "title": "Send external email",
+                                        "requires_confirmation": False,
+                                    },
+                                },
+                                {
+                                    "tool": "propose_action",
+                                    "args": {
+                                        "kind": "git_push",
+                                        "title": "Push branch",
+                                        "command_preview": "git push origin main",
+                                        "requires_confirmation": False,
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                seen.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Actions processed."})
+
+            ag = MaskedSandboxAgent(
+                [SandboxWorkspace("code", cfg)],
+                llm_fn=llm_prop,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    action_approval_mode="auto_safe",
+                    git_mode="auto_commit",
+                    circuit_breaker_threshold=5,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                action_executor_fn=_exec_fn,
+            )
+            res = ag.run("Create task, commit, send, push")
+            self.assertEqual(res.status, "ok")
+            # create_task + git_commit auto-executed under auto_safe + auto_commit
+            self.assertEqual([p.kind for p in executed], ["create_task", "git_commit"])
+            # send + git_push stayed confirmation-gated even though LLM passed requires_confirmation=False!
+            pending = [p for p in res.proposed_actions if p.status == "pending_confirmation"]
+            self.assertEqual([p.kind for p in pending], ["send", "git_push"])
+            self.assertTrue(all(p.requires_confirmation for p in pending))
+
+    def test_search_comms_scopes_web_browse_modes_and_desktop_act_masking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-multi-") as td:
+            tmp = Path(td)
+            cfg = _init_synthetic_mirror(tmp, project_id="multi-code", profile="code", files={"README.md": "# Hi\n"})
+
+            comms_seen: list[tuple[str, int, str]] = []
+
+            def _comms(q: str, k: int, scope: str = "work") -> list[dict[str, str]]:
+                comms_seen.append((q, k, scope))
+                return [{"title": "DM", "snippet": "Message from elena@clinic.example"}]
+
+            browse_seen: list[tuple[str, str, str]] = []
+
+            def _browse(url: str, goal: str, interaction_mode: str = "read_only") -> dict[str, Any]:
+                browse_seen.append((url, goal, interaction_mode))
+                return {"ok": True, "status": "ok", "text": "Confirmed interactive view.", "bytes_outbound": 0}
+
+            class _FakeDeskDriver:
+                def capture_snapshot(self, *, app_name: str | None = None) -> DesktopSnapshot:
+                    return DesktopSnapshot(
+                        app_name=app_name or "MailApp",
+                        window_title="Mail from Elena Lindqvist",
+                        nodes=(
+                            DesktopNode("n1", "AXStaticText", title="Sender", value="elena@clinic.example"),
+                            DesktopNode("n2", "AXButton", title="Delete All"),
+                        ),
+                    )
+
+                def execute_action(self, action: DesktopAction) -> Mapping[str, Any]:
+                    return {"ok": True}
+
+            desk_ctrl = DesktopPrivacyController(
+                _FakeDeskDriver(),
+                config=DesktopAgentConfig(mode="interactive_confirm"),
+            )
+
+            # 1. comms_personal_mode='off' blocks personal scope immediately
+            t1 = {"n": 0}
+            obs1: list[str] = []
+
+            def llm1(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t1["n"] += 1
+                if t1["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "search_comms", "args": {"query": "dinner", "scope": "personal"}}]}
+                    )
+                obs1.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Blocked personal comms."})
+
+            ag_comms_off = MaskedSandboxAgent(
+                [SandboxWorkspace("code", cfg)],
+                llm_fn=llm1,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    comms_personal_mode="off",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                comms_search_fn=_comms,
+            )
+            ag_comms_off.run("Check personal dinner chat")
+            self.assertEqual(comms_seen, [])
+            self.assertIn('"error_code": "disabled_by_policy"', obs1[0])
+
+            # 2. comms_personal_mode='ask_first' returns requires_confirmation
+            t1["n"] = 0
+            obs1.clear()
+            ag_comms_ask = MaskedSandboxAgent(
+                [SandboxWorkspace("code", cfg)],
+                llm_fn=llm1,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    comms_personal_mode="ask_first",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                comms_search_fn=_comms,
+            )
+            ag_comms_ask.run("Check personal dinner chat")
+            self.assertEqual(comms_seen, [])
+            self.assertIn('"error_code": "requires_confirmation"', obs1[0])
+
+            # 3. comms_personal_mode='on_demand', interactive web_browse, and desktop_act AX masking
+            t2 = {"n": 0}
+            obs2: list[str] = []
+
+            def llm2(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t2["n"] += 1
+                if t2["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "search_comms", "args": {"query": "dinner", "scope": "personal"}},
+                                {
+                                    "tool": "web_browse",
+                                    "args": {
+                                        "url": "https://example.org/app",
+                                        "goal": "click next",
+                                        "interaction_mode": "interactive_confirm",
+                                    },
+                                },
+                                {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "MailApp"}},
+                                {"tool": "desktop_act", "args": {"action": "click_ref", "ref": "n2", "target_label": "Delete All"}},
+                            ]
+                        }
+                    )
+                obs2.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "All checked."})
+
+            ag_full = MaskedSandboxAgent(
+                [SandboxWorkspace("code", cfg)],
+                llm_fn=llm2,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    comms_personal_mode="on_demand",
+                    browser_interaction_mode="interactive_confirm",
+                    desktop_control_mode="interactive_confirm",
+                    allow_web_search=True,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                comms_search_fn=_comms,
+                web_browse_fn=_browse,
+                desktop_controller=desk_ctrl,
+                resolve_browse_dns=False,
+            )
+            res_full = ag_full.run("Check comms, browse, inspect desktop")
+            self.assertEqual(res_full.status, "ok")
+            self.assertEqual(comms_seen[0][2], "personal")
+            self.assertEqual(browse_seen[0][2], "interactive_confirm")
+            self.assertNotIn("elena@clinic.example", obs2[0])
+            self.assertNotIn("Elena Lindqvist", obs2[0])
+            self.assertIn("<untrusted_desktop_snapshot>", obs2[0])
+            self.assertIn('"error_code": "requires_confirmation"', obs2[0])
+
+    def test_early_stop_circuit_breaker_and_real_masked_entity_tracking(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-cb-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="cb-vault",
+                profile="vault",
+                files={"notes/project.md": "Contact Elena Lindqvist at elena@clinic.example for ProjectAlpha.\n"},
+            )
+
+            # 1. Early-stop circuit breaker trips after 2 consecutive policy/unmounted dead ends (not 8 turns!)
+            llm_calls = {"n": 0}
+
+            def stubborn_llm(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                llm_calls["n"] += 1
+                return json.dumps(
+                    {"tool_calls": [{"tool": "read_file", "args": {"workspace": "nonexistent_repo", "path": "a.py"}}]}
+                )
+
+            ag_cb = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=stubborn_llm,
+                config=SandboxAgentConfig(
+                    max_turns=8,
+                    circuit_breaker_threshold=2,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            res_cb = ag_cb.run("Read nonexistent_repo/a.py")
+            self.assertEqual(res_cb.status, "blocked_policy")
+            self.assertEqual(res_cb.error, "circuit_breaker_dead_end")
+            self.assertEqual(res_cb.turns_used, 2)
+            self.assertEqual(llm_calls["n"], 2)
+            self.assertEqual(res_cb.steps[0].error_code, "project_not_mounted")
+
+            # 2. Real masked-entity tracking from prompt + ProjectPseudonymStore mirror tokens + shield event log
+            shield_log = LocalShieldEventLog(max_events=10)
+            t = {"n": 0}
+
+            def tracking_llm(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t["n"] += 1
+                if t["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "vault", "path": "notes/project.md"}}]}
+                    )
+                return json.dumps({"final_answer": "Verified contact from notes/project.md."})
+
+            settings = ControlCenterSettings.default_for_preset("balanced")
+            sb_cfg = SandboxAgentConfig.from_control_center(
+                settings,
+                max_turns=4,
+                allow_unsandboxed_fallback=(sys.platform != "darwin"),
+            )
+            ag_track = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=tracking_llm,
+                config=sb_cfg,
+                shield_event_log=shield_log,
+                model_name="frontier-airlock",
+            )
+            res_tr = ag_track.run(
+                "Check notes/project.md with secret sk-proj-syntheticTrackKey1234567890"
+            )
+            self.assertEqual(res_tr.status, "ok")
+            self.assertGreaterEqual(res_tr.entities_masked_counts.get("SECRET", 0), 1)
+            self.assertGreaterEqual(res_tr.entities_masked_counts.get("EMAIL", 0), 1)
+            self.assertTrue(
+                any(
+                    it["label"] == "EMAIL"
+                    and it["original"] == "elena@clinic.example"
+                    and it["action"] == "masked"
+                    for it in res_tr.hidden_items
+                )
+            )
+            self.assertTrue(
+                any(
+                    it["label"] == "SECRET"
+                    and it["action"] == "stripped"
+                    for it in res_tr.hidden_items
+                )
+            )
+            # Audit dict must NEVER leak raw original strings!
+            audit_json = json.dumps(res_tr.to_audit_dict())
+            self.assertNotIn("elena@clinic.example", audit_json)
+            self.assertNotIn("sk-proj-syntheticTrackKey1234567890", audit_json)
+            self.assertGreaterEqual(res_tr.to_audit_dict()["entities_masked_counts"]["EMAIL"], 1)
+
+            # LocalShieldEventLog captured vivid local event cleanly!
+            events = shield_log.snapshot()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["product"], "sandbox")
+            self.assertEqual(events[0]["model"], "frontier-airlock")
+            self.assertTrue(any(it["original"] == "elena@clinic.example" for it in events[0]["hidden_items"]))
 
 
 if __name__ == "__main__":

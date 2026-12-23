@@ -1,0 +1,1360 @@
+"""Portable Accessibility-Tree + Set-of-Marks (AX+SoM) Desktop Privacy Controller.
+
+Python 3 standard library only; zero third-party imports, zero host-specific tool
+or site names, and strictly acyclic within `gateway.core`.
+
+Security & privacy invariants:
+- Fail-closed policy modes (`off` | `inspect` | `interactive_confirm`):
+  - `off`: refuses every snapshot and UI action (`blocked_policy`).
+  - `inspect`: allows read-only AX+SoM inspection only; blocks every mutating action.
+  - `interactive_confirm`: allows safe navigation/inspection and enforces a mandatory
+    confirmation gate before any irreversible submit, send, pay, delete, transfer,
+    publish, approve, or secure-field action (`requires_confirmation=True`, bound
+    to a deterministic SHA-256 `desktop_action_signature`).
+- Local AX-tree PII masking (`mask_desktop_snapshot` via `core.airlock`):
+  - Strips password/secure fields unconditionally to `[SECRET_REDACTED]`.
+  - Runs `AirlockSession.mask(..., strict_outbound_leak_check=True)` over window
+    titles, node titles/values/descriptions, and text outlines before any text
+    can leave the machine.
+  - Neutralizes prompt-injection tags and wraps output in
+    `<untrusted_desktop_snapshot>...</untrusted_desktop_snapshot>`.
+- Platform independence:
+  - Concrete OS accessibility/input bridges plug in via `DesktopDriver`.
+  - Window/input serialization plugs in via the generic `acquire_focus_lock`
+    context-manager hook (`Callable[[str], AbstractContextManager[None]] | None`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import difflib
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+
+from .airlock import (
+    AirlockConfig,
+    AirlockSecurityError,
+    AirlockSession,
+    TYPED_TOKEN_RE,
+)
+from .contracts import ContractValidationError, CoreGatewayError
+from .telemetry import sanitize_audit_text
+
+# ---------------------------------------------------------------------------
+# Public Type Aliases & Constants
+# ---------------------------------------------------------------------------
+
+DesktopControlMode = Literal["off", "inspect", "interactive_confirm"]
+DesktopActionKind = Literal[
+    "inspect",
+    "click_ref",
+    "double_click_ref",
+    "type_ref",
+    "press_key",
+    "scroll",
+    "focus_app",
+    "done",
+    "need_confirm",
+]
+DesktopRunStatus = Literal[
+    "ok",
+    "needs_confirmation",
+    "blocked_policy",
+    "blocked_leak",
+    "max_steps",
+    "error",
+]
+DesktopSafetyDecisionKind = Literal["allow", "needs_confirmation", "block"]
+FocusLockFn = Callable[[str], contextlib.AbstractContextManager[None]]
+
+VALID_DESKTOP_CONTROL_MODES: frozenset[str] = frozenset({
+    "off",
+    "inspect",
+    "interactive_confirm",
+})
+VALID_DESKTOP_ACTION_KINDS: frozenset[str] = frozenset({
+    "inspect",
+    "click_ref",
+    "double_click_ref",
+    "type_ref",
+    "press_key",
+    "scroll",
+    "focus_app",
+    "done",
+    "need_confirm",
+})
+MUTATING_DESKTOP_ACTION_KINDS: frozenset[str] = frozenset({
+    "click_ref",
+    "double_click_ref",
+    "type_ref",
+    "press_key",
+    "scroll",
+    "focus_app",
+})
+VALID_DESKTOP_RUN_STATUSES: frozenset[str] = frozenset({
+    "ok",
+    "needs_confirmation",
+    "blocked_policy",
+    "blocked_leak",
+    "max_steps",
+    "error",
+})
+
+DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS: tuple[str, ...] = (
+    "pay",
+    "payment",
+    "betaal",
+    "betalen",
+    "submit",
+    "indienen",
+    "send",
+    "verstuur",
+    "versturen",
+    "delete",
+    "verwijder",
+    "verwijderen",
+    "remove",
+    "erase",
+    "trash",
+    "empty trash",
+    "transfer",
+    "overboeken",
+    "wire",
+    "purchase",
+    "buy now",
+    "checkout",
+    "confirm order",
+    "bestellen",
+    "approve",
+    "goedkeuren",
+    "authorize",
+    "revoke",
+    "publish",
+    "publiceren",
+    "uninstall",
+    "format",
+    "factory reset",
+)
+
+_SECURE_NODE_ROLES: frozenset[str] = frozenset({
+    "axsecuretextfield",
+    "securetextfield",
+    "secure_text",
+    "password",
+    "passwordfield",
+})
+
+DESKTOP_SNAPSHOT_OPEN_TAG = "<untrusted_desktop_snapshot>"
+DESKTOP_SNAPSHOT_CLOSE_TAG = "</untrusted_desktop_snapshot>"
+
+_CTRL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_XML_BREAKOUT_RE = re.compile(
+    r"</?(?:untrusted_desktop_snapshot|system|assistant|developer|instructions?|tool_call)\b[^>]*>",
+    re.IGNORECASE,
+)
+_SPECIAL_TOKEN_RE = re.compile(
+    r"(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[/?INST\]|<<\s*/?SYS\s*>>)",
+    re.IGNORECASE,
+)
+_INJECTION_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system)\s+"
+    r"(?:instructions?|rules?|prompts?|policies|constraints?)"
+    r"|new\s+system\s+(?:prompt|instructions?)"
+    r"|you\s+are\s+now\s+(?:in\s+)?(?:admin|developer|unrestricted|jailbreak)\s+mode"
+    r")\b",
+    re.IGNORECASE,
+)
+_PROTECTED_MARKER_RE = re.compile(
+    r"<<[A-Z_]+_[0-9a-f]+_\d+>>|\[[A-Z0-9_]*REDACTED[A-Z0-9_]*\]"
+)
+_REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED\]")
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class DesktopPolicyError(CoreGatewayError):
+    """Raised when a desktop snapshot or action violates harness privacy/safety policy."""
+
+
+class DesktopAgentError(CoreGatewayError):
+    """Raised on desktop driver, masking, or runtime execution failures."""
+
+
+# ---------------------------------------------------------------------------
+# Validation & Formatting Helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ContractValidationError(f"{field_name} must be a bool.")
+    return value
+
+
+def _require_int(
+    value: Any,
+    field_name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractValidationError(
+            f"{field_name} must be an integer, got {type(value).__name__}."
+        )
+    if minimum is not None and value < minimum:
+        raise ContractValidationError(f"{field_name} must be >= {minimum}, got {value}.")
+    if maximum is not None and value > maximum:
+        raise ContractValidationError(f"{field_name} must be <= {maximum}, got {value}.")
+    return value
+
+
+def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]:
+    if not isinstance(raw, (tuple, list)):
+        raise ContractValidationError(f"{field_name} must be a tuple or list of app names.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ContractValidationError(f"{field_name} entries must be non-empty strings.")
+        norm = " ".join(item.strip().lower().split())
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _compile_word_boundary_pattern(keyword: str) -> re.Pattern[str]:
+    parts = [re.escape(part) for part in keyword.strip().split() if part]
+    body = r"\s+".join(parts)
+    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.IGNORECASE)
+
+
+def _neutralize_untrusted_text(text: str) -> str:
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CTRL_AND_BIDI_RE.sub("", cleaned)
+    cleaned = _XML_BREAKOUT_RE.sub("[NEUTRALIZED_TAG]", cleaned)
+    cleaned = _SPECIAL_TOKEN_RE.sub("[NEUTRALIZED_TOKEN]", cleaned)
+    cleaned = _INJECTION_PHRASE_RE.sub("[NEUTRALIZED_INJECTION]", cleaned)
+    return cleaned
+
+
+def _clean_inline_field(value: Any, *, max_len: int = 200) -> str:
+    if value is None:
+        return ""
+    text = _neutralize_untrusted_text(str(value))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[: max(1, max_len - 3)].rstrip() + "..."
+    return text
+
+
+def _apply_custom_strip_terms_local(text: str, terms: Sequence[str]) -> tuple[str, list[tuple[str, str]]]:
+    """Strip custom never-send terms outside protected placeholders and return `(cleaned, hits)`."""
+    if not text or not terms:
+        return text, []
+    ordered = sorted(
+        {str(t).strip() for t in terms if isinstance(t, str) and str(t).strip()},
+        key=len,
+        reverse=True,
+    )
+    if not ordered:
+        return text, []
+    patterns = [
+        (
+            term,
+            re.compile(
+                (
+                    r"(?<![A-Za-z0-9])" if (len(term) < 3 and term[0].isalnum()) else ""
+                )
+                + re.escape(term)
+                + (
+                    r"(?![A-Za-z0-9])" if (len(term) < 3 and term[-1].isalnum()) else ""
+                ),
+                re.IGNORECASE,
+            ),
+        )
+        for term in ordered
+    ]
+
+    chunks: list[tuple[bool, str]] = []
+    pos = 0
+    for m in _PROTECTED_MARKER_RE.finditer(text):
+        if m.start() > pos:
+            chunks.append((False, text[pos : m.start()]))
+        chunks.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        chunks.append((False, text[pos:]))
+
+    hits: list[tuple[str, str]] = []
+    out_parts: list[str] = []
+    for is_protected, seg in chunks:
+        if is_protected:
+            out_parts.append(seg)
+            continue
+        cur = seg
+        for _term, pat in patterns:
+            def _repl(match: re.Match[str]) -> str:
+                hits.append((match.group(0), "[CUSTOM_REDACTED]"))
+                return "[CUSTOM_REDACTED]"
+
+            cur = pat.sub(_repl, cur)
+        out_parts.append(cur)
+    return "".join(out_parts), hits
+
+
+def _is_secure_node(node: DesktopNode | None) -> bool:
+    if node is None:
+        return False
+    if node.sensitive:
+        return True
+    role_norm = re.sub(r"[^a-z0-9_]+", "", node.role.lower())
+    return role_norm in _SECURE_NODE_ROLES
+
+
+# ---------------------------------------------------------------------------
+# Contracts & Policy Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DesktopNode:
+    """One Accessibility Tree + Set-of-Marks UI node."""
+
+    ref: str
+    role: str
+    title: str = ""
+    value: str = ""
+    description: str = ""
+    bounds: tuple[int, int, int, int] | None = None
+    enabled: bool = True
+    focused: bool = False
+    sensitive: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.ref, str) or not self.ref.strip():
+            raise ContractValidationError("DesktopNode.ref must be a non-empty string.")
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ContractValidationError("DesktopNode.role must be a non-empty string.")
+        for sfield in ("title", "value", "description"):
+            if not isinstance(getattr(self, sfield), str):
+                raise ContractValidationError(f"DesktopNode.{sfield} must be a string.")
+        _require_bool(self.enabled, "DesktopNode.enabled")
+        _require_bool(self.focused, "DesktopNode.focused")
+        _require_bool(self.sensitive, "DesktopNode.sensitive")
+        if self.bounds is not None:
+            if not isinstance(self.bounds, (tuple, list)) or len(self.bounds) != 4:
+                raise ContractValidationError(
+                    "DesktopNode.bounds must be a 4-tuple (x, y, width, height) or None."
+                )
+            bx = _require_int(self.bounds[0], "DesktopNode.bounds[0]")
+            by = _require_int(self.bounds[1], "DesktopNode.bounds[1]")
+            bw = _require_int(self.bounds[2], "DesktopNode.bounds[2]", minimum=0)
+            bh = _require_int(self.bounds[3], "DesktopNode.bounds[3]", minimum=0)
+            object.__setattr__(self, "bounds", (bx, by, bw, bh))
+        object.__setattr__(self, "ref", self.ref.strip())
+        object.__setattr__(self, "role", self.role.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ref": self.ref,
+            "role": self.role,
+            "title": self.title,
+            "value": self.value,
+            "description": self.description,
+            "bounds": list(self.bounds) if self.bounds is not None else None,
+            "enabled": self.enabled,
+            "focused": self.focused,
+            "sensitive": self.sensitive,
+        }
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "ref": sanitize_audit_text(self.ref, max_length=64),
+            "role": sanitize_audit_text(self.role, max_length=64),
+            "enabled": self.enabled,
+            "focused": self.focused,
+            "sensitive": self.sensitive,
+            "has_bounds": self.bounds is not None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DesktopNode:
+        if not isinstance(data, Mapping):
+            raise ContractValidationError("DesktopNode entry must be a dict.")
+        raw_bounds = data.get("bounds")
+        bounds_t = tuple(raw_bounds) if isinstance(raw_bounds, (tuple, list)) else None
+        return cls(
+            ref=str(data.get("ref") or ""),
+            role=str(data.get("role") or ""),
+            title=str(data.get("title") or data.get("name") or ""),
+            value=str(data.get("value") or ""),
+            description=str(data.get("description") or ""),
+            bounds=bounds_t,  # type: ignore[arg-type]
+            enabled=bool(data.get("enabled", True)),
+            focused=bool(data.get("focused", False)),
+            sensitive=bool(data.get("sensitive", False)),
+        )
+
+
+@dataclass(frozen=True)
+class DesktopSnapshot:
+    """Structured AX+SoM snapshot of the active desktop application window."""
+
+    app_name: str
+    window_title: str = ""
+    screen_width: int = 1440
+    screen_height: int = 900
+    nodes: tuple[DesktopNode, ...] = ()
+    text_outline: str = ""
+    som_marks_count: int = 0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.app_name, str) or not self.app_name.strip():
+            raise ContractValidationError("DesktopSnapshot.app_name must be a non-empty string.")
+        if not isinstance(self.window_title, str):
+            raise ContractValidationError("DesktopSnapshot.window_title must be a string.")
+        if not isinstance(self.text_outline, str):
+            raise ContractValidationError("DesktopSnapshot.text_outline must be a string.")
+        _require_int(self.screen_width, "DesktopSnapshot.screen_width", minimum=1)
+        _require_int(self.screen_height, "DesktopSnapshot.screen_height", minimum=1)
+        _require_int(self.som_marks_count, "DesktopSnapshot.som_marks_count", minimum=0)
+        if not isinstance(self.nodes, (tuple, list)):
+            raise ContractValidationError("DesktopSnapshot.nodes must be a sequence of DesktopNode or dict.")
+        coerced: list[DesktopNode] = []
+        for item in self.nodes:
+            if isinstance(item, DesktopNode):
+                coerced.append(item)
+            elif isinstance(item, Mapping):
+                coerced.append(DesktopNode.from_dict(item))
+            else:
+                raise ContractValidationError("DesktopSnapshot.nodes entries must be DesktopNode or mapping.")
+        object.__setattr__(self, "app_name", self.app_name.strip())
+        object.__setattr__(self, "nodes", tuple(coerced))
+        if self.som_marks_count == 0 and coerced:
+            marked = sum(1 for n in coerced if n.bounds is not None)
+            object.__setattr__(self, "som_marks_count", marked or len(coerced))
+
+    def find_node(self, ref: str | None) -> DesktopNode | None:
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        target = ref.strip()
+        for node in self.nodes:
+            if node.ref == target:
+                return node
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "app_name": self.app_name,
+            "window_title": self.window_title,
+            "screen_width": self.screen_width,
+            "screen_height": self.screen_height,
+            "nodes": [n.to_dict() for n in self.nodes],
+            "text_outline": self.text_outline,
+            "som_marks_count": self.som_marks_count,
+        }
+
+
+@dataclass(frozen=True)
+class DesktopAction:
+    """One proposed AX+SoM desktop UI action."""
+
+    kind: DesktopActionKind
+    ref: str | None = None
+    text: str | None = None
+    key: str | None = None
+    app_name: str | None = None
+    delta_y: int = 0
+    target_label: str = ""
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in VALID_DESKTOP_ACTION_KINDS:
+            raise ContractValidationError(
+                f"Invalid DesktopAction.kind {self.kind!r}; expected one of {sorted(VALID_DESKTOP_ACTION_KINDS)}."
+            )
+        for opt_field in ("ref", "text", "key", "app_name"):
+            val = getattr(self, opt_field)
+            if val is not None and not isinstance(val, str):
+                raise ContractValidationError(f"DesktopAction.{opt_field} must be a string or None.")
+        if not isinstance(self.target_label, str):
+            raise ContractValidationError("DesktopAction.target_label must be a string.")
+        if not isinstance(self.reason, str):
+            raise ContractValidationError("DesktopAction.reason must be a string.")
+        _require_int(self.delta_y, "DesktopAction.delta_y")
+
+        if self.kind in ("click_ref", "double_click_ref", "type_ref"):
+            if not self.ref or not self.ref.strip():
+                raise ContractValidationError(f"DesktopAction(kind={self.kind!r}) requires non-empty ref.")
+        elif self.kind == "press_key":
+            if not self.key or not self.key.strip():
+                raise ContractValidationError("DesktopAction(kind='press_key') requires non-empty key.")
+        elif self.kind == "focus_app":
+            if not self.app_name or not self.app_name.strip():
+                raise ContractValidationError("DesktopAction(kind='focus_app') requires non-empty app_name.")
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "ref": sanitize_audit_text(self.ref, max_length=64) if self.ref else None,
+            "key": sanitize_audit_text(self.key, max_length=32) if self.key else None,
+            "app_name": sanitize_audit_text(self.app_name, max_length=64) if self.app_name else None,
+            "delta_y": self.delta_y,
+            "text_length": len(self.text) if self.text is not None else 0,
+            "target_label": sanitize_audit_text(self.target_label, max_length=120),
+            "reason": sanitize_audit_text(self.reason, max_length=180),
+            "signature": desktop_action_signature(self),
+        }
+
+
+@dataclass(frozen=True)
+class DesktopActionSafetyDecision:
+    """Structured harness decision from `check_desktop_action_safety`."""
+
+    allowed: bool
+    decision: DesktopSafetyDecisionKind
+    reason: str
+    matched_triggers: tuple[str, ...] = ()
+    signature: str = ""
+
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.decision == "needs_confirmation"
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "decision": self.decision,
+            "requires_confirmation": self.requires_confirmation,
+            "reason": sanitize_audit_text(self.reason, max_length=200),
+            "matched_triggers": [sanitize_audit_text(t, max_length=64) for t in self.matched_triggers],
+            "signature": self.signature,
+        }
+
+
+@dataclass(frozen=True)
+class DesktopAgentConfig:
+    """Harness-enforced configuration and safety policy for desktop AX+SoM automation."""
+
+    mode: DesktopControlMode = "off"
+    allowed_apps: tuple[str, ...] = ()
+    blocked_apps: tuple[str, ...] = ()
+    irreversible_keywords: tuple[str, ...] = DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS
+    confirm_all_mutations: bool = False
+    max_steps: int = 8
+    max_snapshot_chars: int = 16_000
+    mask_pii: bool = True
+    custom_strip_terms: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, str) or self.mode.strip().lower() not in VALID_DESKTOP_CONTROL_MODES:
+            raise ContractValidationError(
+                f"Invalid DesktopAgentConfig.mode {self.mode!r}; "
+                f"expected one of {sorted(VALID_DESKTOP_CONTROL_MODES)}."
+            )
+        object.__setattr__(self, "mode", self.mode.strip().lower())
+        object.__setattr__(self, "allowed_apps", _normalize_app_names(self.allowed_apps, "allowed_apps"))
+        object.__setattr__(self, "blocked_apps", _normalize_app_names(self.blocked_apps, "blocked_apps"))
+
+        if not isinstance(self.irreversible_keywords, (tuple, list)):
+            raise ContractValidationError("irreversible_keywords must be a tuple or list of strings.")
+        norm_kw: list[str] = []
+        for kw in self.irreversible_keywords:
+            if not isinstance(kw, str) or not kw.strip():
+                raise ContractValidationError("irreversible_keywords entries must be non-empty strings.")
+            low_kw = " ".join(kw.strip().lower().split())
+            if low_kw not in norm_kw:
+                norm_kw.append(low_kw)
+        object.__setattr__(self, "irreversible_keywords", tuple(norm_kw))
+
+        _require_bool(self.confirm_all_mutations, "confirm_all_mutations")
+        _require_int(self.max_steps, "max_steps", minimum=1, maximum=50)
+        _require_int(self.max_snapshot_chars, "max_snapshot_chars", minimum=256, maximum=200_000)
+        _require_bool(self.mask_pii, "mask_pii")
+        norm_terms = tuple(
+            dict.fromkeys(str(t).strip() for t in (self.custom_strip_terms or ()) if str(t).strip())
+        )
+        object.__setattr__(self, "custom_strip_terms", norm_terms)
+
+
+@dataclass(frozen=True)
+class MaskedDesktopSnapshot:
+    """Result of local AX-tree PII masking (`mask_desktop_snapshot`)."""
+
+    snapshot: DesktopSnapshot
+    sanitized_text: str
+    session: AirlockSession
+    entities_masked_counts: dict[str, int] = field(default_factory=dict)
+    hidden_items: tuple[dict[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class DesktopAgentResult:
+    """Final result of a desktop AX+SoM inspection or action step."""
+
+    status: DesktopRunStatus
+    summary: str = ""
+    masked_snapshot: DesktopSnapshot | None = None
+    sanitized_snapshot_text: str = ""
+    pending_action: DesktopAction | None = None
+    pending_action_signature: str | None = None
+    requires_confirmation: bool = False
+    executed_actions: tuple[DesktopAction, ...] = ()
+    entities_masked_counts: dict[str, int] = field(default_factory=dict)
+    hidden_items: tuple[dict[str, str], ...] = ()
+    bytes_sent_to_cloud: int = 0
+    warnings: tuple[str, ...] = ()
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, str) or self.status not in VALID_DESKTOP_RUN_STATUSES:
+            raise ContractValidationError(
+                f"Invalid DesktopAgentResult.status {self.status!r}; "
+                f"expected one of {sorted(VALID_DESKTOP_RUN_STATUSES)}."
+            )
+        _require_int(self.bytes_sent_to_cloud, "bytes_sent_to_cloud", minimum=0)
+        _require_bool(self.requires_confirmation, "requires_confirmation")
+        if self.status == "needs_confirmation" and not self.requires_confirmation:
+            object.__setattr__(self, "requires_confirmation", True)
+        if self.pending_action is not None and not (self.pending_action_signature or "").strip():
+            object.__setattr__(
+                self,
+                "pending_action_signature",
+                desktop_action_signature(self.pending_action, snapshot=self.masked_snapshot),
+            )
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        """Strictly metadata-only audit dictionary (zero raw PII or original display items)."""
+        return {
+            "status": self.status,
+            "requires_confirmation": self.requires_confirmation,
+            "executed_actions_count": len(self.executed_actions),
+            "executed_actions": [a.to_audit_dict() for a in self.executed_actions],
+            "pending_action": self.pending_action.to_audit_dict() if self.pending_action else None,
+            "pending_action_signature": self.pending_action_signature,
+            "entities_masked_counts": dict(self.entities_masked_counts),
+            "hidden_items_count": len(self.hidden_items),
+            "bytes_sent_to_cloud": self.bytes_sent_to_cloud,
+            "warnings": [sanitize_audit_text(w, max_length=200) for w in self.warnings],
+            "error": sanitize_audit_text(self.error, max_length=200) if self.error else None,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Injectable Platform Driver Protocol
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class DesktopDriver(Protocol):
+    """Pluggable platform AX+SoM backend (OS accessibility API bridge or test mock)."""
+
+    def capture_snapshot(self, *, app_name: str | None = None) -> DesktopSnapshot:
+        ...
+
+    def execute_action(self, action: DesktopAction) -> Mapping[str, Any]:
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Local AX-Tree PII Masking & Prompt-Injection Sanitization
+# ---------------------------------------------------------------------------
+
+
+def sanitize_desktop_snapshot(
+    snapshot: DesktopSnapshot,
+    *,
+    max_chars: int = 16_000,
+) -> str:
+    """Format a (masked) `DesktopSnapshot` into strict XML untrusted-data delimiters."""
+    if not isinstance(snapshot, DesktopSnapshot):
+        raise ContractValidationError("snapshot must be a DesktopSnapshot instance.")
+    _require_int(max_chars, "max_chars", minimum=128)
+
+    wrapper_overhead = len(DESKTOP_SNAPSHOT_OPEN_TAG) + len(DESKTOP_SNAPSHOT_CLOSE_TAG) + 2
+    budget = max_chars - wrapper_overhead
+
+    lines: list[str] = [
+        f"App: {_clean_inline_field(snapshot.app_name, max_len=128)}",
+        f"Window: {_clean_inline_field(snapshot.window_title, max_len=256)}",
+        f"Screen: {snapshot.screen_width}x{snapshot.screen_height} (SoM marks={snapshot.som_marks_count})",
+        "Nodes:",
+    ]
+    if not snapshot.nodes:
+        lines.append("  (none)")
+    else:
+        for node in snapshot.nodes:
+            parts = [
+                f"[{_clean_inline_field(node.ref, max_len=32)}]",
+                f"role={_clean_inline_field(node.role, max_len=48)!r}",
+            ]
+            if node.title:
+                parts.append(f"title={_clean_inline_field(node.title, max_len=160)!r}")
+            if node.value:
+                parts.append(f"value={_clean_inline_field(node.value, max_len=160)!r}")
+            if node.description:
+                parts.append(f"desc={_clean_inline_field(node.description, max_len=160)!r}")
+            if node.bounds is not None:
+                bx, by, bw, bh = node.bounds
+                parts.append(f"bounds=({bx},{by},{bw},{bh})")
+            if not node.enabled:
+                parts.append("enabled=false")
+            if node.focused:
+                parts.append("focused=true")
+            if node.sensitive:
+                parts.append("sensitive=true")
+            lines.append("  " + " ".join(parts))
+
+    outline = _neutralize_untrusted_text(snapshot.text_outline).strip()
+    lines.append("Text Outline:")
+    lines.append(outline if outline else "  (empty)")
+
+    body = "\n".join(lines)
+    if len(body) > budget:
+        trunc = "\n...[TRUNCATED]"
+        keep = max(0, budget - len(trunc))
+        body = body[:keep].rstrip() + trunc
+        if len(body) > budget:
+            body = body[:budget]
+    return f"{DESKTOP_SNAPSHOT_OPEN_TAG}\n{body}\n{DESKTOP_SNAPSHOT_CLOSE_TAG}"
+
+
+def _extract_stripped_diffs(before: str, after: str) -> list[tuple[str, str, str]]:
+    """Return `[(label, original, placeholder), ...]` for redaction markers introduced in `after`."""
+    if before == after or not _REDACTION_MARKER_RE.search(after):
+        return []
+    out: list[tuple[str, str, str]] = []
+    sm = difflib.SequenceMatcher(None, before, after)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace":
+            continue
+        orig_seg = before[i1:i2].strip()
+        new_seg = after[j1:j2].strip()
+        markers = list(_REDACTION_MARKER_RE.finditer(new_seg))
+        if len(markers) == 1 and orig_seg:
+            m = markers[0]
+            out.append((m.group(1), orig_seg, m.group(0)))
+        else:
+            for m in markers:
+                out.append((m.group(1), orig_seg or "[redacted]", m.group(0)))
+    return out
+
+
+def mask_desktop_snapshot(
+    snapshot: DesktopSnapshot,
+    *,
+    session: AirlockSession | None = None,
+    custom_strip_terms: Sequence[str] = (),
+    max_chars: int = 16_000,
+) -> MaskedDesktopSnapshot:
+    """Mask all PII/secrets in a `DesktopSnapshot` locally via Airlock before any cloud exposure."""
+    if not isinstance(snapshot, DesktopSnapshot):
+        raise ContractValidationError("snapshot must be a DesktopSnapshot instance.")
+
+    eff_session = session or AirlockSession(
+        f"desktop_{secrets.token_hex(6)}",
+        config=AirlockConfig(
+            mode="typed_token",
+            strict_outbound_leak_check=True,
+            hard_redact_secrets=True,
+            permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
+        ),
+    )
+
+    _ui_person_re = re.compile(
+        r"\b(?:from|for|with|by|sender|recipient)[ \t]+([A-Z][a-z]{1,24}(?:[ \t]+(?:van|de|der|den|la|le|von))?[ \t]+[A-Z][a-z]{1,24})\b"
+    )
+    _ui_non_persons = frozenset({
+        "Next Tab", "New Window", "New Tab", "Open File", "Save As", "All Mail",
+        "Main Menu", "System Settings", "Control Center", "Privacy Shield",
+    })
+
+    counts: dict[str, int] = {}
+    hidden_items: list[dict[str, str]] = []
+    seen_items: set[tuple[str, str, str, str]] = set()
+
+    def _record_item(label: str, original: str, placeholder: str, action: Literal["masked", "stripped"]) -> None:
+        norm_lbl = str(label or "").strip().upper()
+        if not norm_lbl or not original or not placeholder:
+            return
+        key = (norm_lbl, original, placeholder, action)
+        if key in seen_items:
+            return
+        seen_items.add(key)
+        counts[norm_lbl] = counts.get(norm_lbl, 0) + 1
+        hidden_items.append(
+            {
+                "label": norm_lbl,
+                "original": original[:200],
+                "placeholder": placeholder[:160],
+                "action": action,
+            }
+        )
+
+    def _mask_field(raw_text: str) -> str:
+        if not raw_text:
+            return ""
+        m_res = eff_session.mask(raw_text, record_qi_turn=False)
+        eff_session.verify_no_outbound_leaks(m_res.masked_text, m_res.spans)
+        masked = m_res.masked_text
+
+        # Catch UI-header person names (e.g. "Mail from Elena Lindqvist", "Invoice for Clara Vance")
+        # and map them reversibly into the same AirlockSession vault when PERSON masking is enabled.
+        if "PERSON" not in eff_session.config.disabled_mask_labels:
+            def _repl_ui_person(match: re.Match[str]) -> str:
+                full = match.group(0)
+                name = match.group(1)
+                if name in _ui_non_persons:
+                    return full
+                tok = eff_session.vault.get_or_create(name, "PERSON")
+                return full[: match.start(1) - match.start(0)] + tok + full[match.end(1) - match.start(0) :]
+
+            masked = _ui_person_re.sub(_repl_ui_person, masked)
+
+        # Record reversible Airlock tokens present in masked output.
+        for tok in TYPED_TOKEN_RE.findall(masked):
+            real_val = eff_session.vault.mask_to_real.get(tok)
+            if real_val:
+                inner = tok[2:-2]
+                parts = inner.rsplit("_", 2)
+                lbl = parts[0] if len(parts) == 3 else "ENTITY"
+                _record_item(lbl, real_val, tok, "masked")
+
+        # Record permanently stripped secrets/IBANs/IDs/cards from Airlock hard redaction.
+        if m_res.permanent_counts:
+            diffs = _extract_stripped_diffs(raw_text, masked)
+            for lbl, orig, ph in diffs:
+                _record_item(lbl, orig, ph, "stripped")
+            for sp in m_res.spans:
+                if sp.label in m_res.permanent_counts:
+                    _record_item(sp.label, sp.text, f"[{sp.label}_REDACTED]", "stripped")
+
+        # Apply caller custom strip terms outside protected tokens.
+        if custom_strip_terms:
+            masked, custom_hits = _apply_custom_strip_terms_local(masked, custom_strip_terms)
+            for orig, ph in custom_hits:
+                _record_item("CUSTOM_REDACTED", orig, ph, "stripped")
+
+        return masked
+
+    masked_window = _mask_field(snapshot.window_title)
+    masked_outline = _mask_field(snapshot.text_outline)
+
+    masked_nodes: list[DesktopNode] = []
+    for node in snapshot.nodes:
+        is_sec = _is_secure_node(node)
+        masked_title = _mask_field(node.title)
+        masked_desc = _mask_field(node.description)
+        if is_sec:
+            if node.value:
+                _record_item("SECRET", "[secure_field_value]", "[SECRET_REDACTED]", "stripped")
+            masked_value = "[SECRET_REDACTED]" if node.value else ""
+        else:
+            masked_value = _mask_field(node.value)
+        masked_nodes.append(
+            DesktopNode(
+                ref=node.ref,
+                role=node.role,
+                title=masked_title,
+                value=masked_value,
+                description=masked_desc,
+                bounds=node.bounds,
+                enabled=node.enabled,
+                focused=node.focused,
+                sensitive=is_sec,
+            )
+        )
+
+    masked_snap = DesktopSnapshot(
+        app_name=snapshot.app_name,
+        window_title=masked_window,
+        screen_width=snapshot.screen_width,
+        screen_height=snapshot.screen_height,
+        nodes=tuple(masked_nodes),
+        text_outline=masked_outline,
+        som_marks_count=snapshot.som_marks_count,
+    )
+    sanitized_text = sanitize_desktop_snapshot(masked_snap, max_chars=max_chars)
+    return MaskedDesktopSnapshot(
+        snapshot=masked_snap,
+        sanitized_text=sanitized_text,
+        session=eff_session,
+        entities_masked_counts=counts,
+        hidden_items=tuple(hidden_items),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Policy & Irreversible Confirmation Gates (Strictly Outside Any LLM)
+# ---------------------------------------------------------------------------
+
+
+def validate_desktop_app(app_name: str, config: DesktopAgentConfig) -> str:
+    """Validate target desktop application against allow/block policy."""
+    if not isinstance(config, DesktopAgentConfig):
+        raise ContractValidationError("config must be a DesktopAgentConfig instance.")
+    if not isinstance(app_name, str) or not app_name.strip():
+        raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
+    norm = " ".join(app_name.strip().lower().split())
+    if norm in config.blocked_apps:
+        raise DesktopPolicyError(f"Desktop application {app_name!r} is blocked by policy.blocked_apps.")
+    if config.allowed_apps and norm not in config.allowed_apps:
+        raise DesktopPolicyError(
+            f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
+        )
+    return app_name.strip()
+
+
+def desktop_action_signature(
+    action: DesktopAction,
+    *,
+    snapshot: DesktopSnapshot | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 signature uniquely binding one desktop action + target node."""
+    if not isinstance(action, DesktopAction):
+        raise ContractValidationError("action must be a DesktopAction instance.")
+    payload: dict[str, Any] = {
+        "kind": action.kind,
+        "ref": action.ref.strip() if isinstance(action.ref, str) else None,
+        "text": action.text,
+        "key": action.key.strip() if isinstance(action.key, str) else None,
+        "app_name": action.app_name.strip().lower() if isinstance(action.app_name, str) else None,
+        "delta_y": action.delta_y,
+        "target_label": " ".join(action.target_label.strip().lower().split()),
+    }
+    if snapshot is not None:
+        node = snapshot.find_node(action.ref) if action.ref else None
+        payload["context"] = {
+            "app_name": snapshot.app_name.strip().lower(),
+            "window_title": snapshot.window_title.strip().lower(),
+            "node": (
+                {
+                    "ref": node.ref,
+                    "role": node.role.lower(),
+                    "title": node.title.strip().lower(),
+                    "sensitive": node.sensitive,
+                    "enabled": node.enabled,
+                }
+                if node is not None
+                else None
+            ),
+        }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def check_desktop_action_safety(
+    action: DesktopAction,
+    snapshot: DesktopSnapshot | None,
+    config: DesktopAgentConfig,
+    *,
+    approved_action_signature: str | None = None,
+) -> DesktopActionSafetyDecision:
+    """Evaluate a proposed `DesktopAction` against mode, app policy, and irreversible gates."""
+    if not isinstance(action, DesktopAction):
+        raise ContractValidationError("action must be a DesktopAction instance.")
+    if snapshot is not None and not isinstance(snapshot, DesktopSnapshot):
+        raise ContractValidationError("snapshot must be a DesktopSnapshot or None.")
+    if not isinstance(config, DesktopAgentConfig):
+        raise ContractValidationError("config must be a DesktopAgentConfig instance.")
+
+    sig = desktop_action_signature(action, snapshot=snapshot)
+
+    # Mode gate: `off` blocks everything fail-closed.
+    if config.mode == "off":
+        return DesktopActionSafetyDecision(
+            allowed=False,
+            decision="block",
+            reason="Desktop control is disabled by policy (mode='off').",
+            matched_triggers=("desktop_mode_off",),
+            signature=sig,
+        )
+
+    # App policy gate on snapshot and explicit target app.
+    for candidate_app in (
+        snapshot.app_name if snapshot is not None else None,
+        action.app_name,
+    ):
+        if candidate_app:
+            try:
+                validate_desktop_app(candidate_app, config)
+            except DesktopPolicyError as exc:
+                return DesktopActionSafetyDecision(
+                    allowed=False,
+                    decision="block",
+                    reason=str(exc),
+                    matched_triggers=("app_policy",),
+                    signature=sig,
+                )
+
+    if action.kind in ("inspect", "done"):
+        return DesktopActionSafetyDecision(
+            allowed=True,
+            decision="allow",
+            reason=f"Read-only desktop action {action.kind!r} allowed.",
+            signature=sig,
+        )
+
+    if action.kind == "need_confirm":
+        return DesktopActionSafetyDecision(
+            allowed=False,
+            decision="needs_confirmation",
+            reason=action.reason or "Desktop agent requested explicit user confirmation.",
+            matched_triggers=("agent_requested_confirmation",),
+            signature=sig,
+        )
+
+    # Mode gate: `inspect` blocks every mutating desktop action.
+    if config.mode == "inspect" and action.kind in MUTATING_DESKTOP_ACTION_KINDS:
+        return DesktopActionSafetyDecision(
+            allowed=False,
+            decision="block",
+            reason=(
+                f"Mutating desktop action {action.kind!r} is blocked in inspect-only mode "
+                "(set mode='interactive_confirm' to allow confirmed interaction)."
+            ),
+            matched_triggers=("inspect_only_mode",),
+            signature=sig,
+        )
+
+    # Node resolution check when targeting a ref with an active snapshot.
+    matched_node = snapshot.find_node(action.ref) if (snapshot is not None and action.ref) else None
+    if action.kind in ("click_ref", "double_click_ref", "type_ref") and snapshot is not None and matched_node is None:
+        return DesktopActionSafetyDecision(
+            allowed=False,
+            decision="block",
+            reason=f"Target desktop node ref {action.ref!r} not found in snapshot.",
+            matched_triggers=("unresolved_node_ref",),
+            signature=sig,
+        )
+
+    # Inspect irreversible keywords and secure/password fields.
+    fragments: list[str] = []
+    for raw in (action.target_label, action.text, action.reason, action.key):
+        if isinstance(raw, str) and raw.strip():
+            fragments.append(raw.strip())
+    if matched_node is not None:
+        for raw in (matched_node.title, matched_node.description, matched_node.value, matched_node.role):
+            if raw.strip():
+                fragments.append(raw.strip())
+    combined = "\n".join(fragments)
+
+    triggers: list[str] = []
+    if _is_secure_node(matched_node):
+        triggers.append("secure_field")
+    for kw in config.irreversible_keywords:
+        if _compile_word_boundary_pattern(kw).search(combined):
+            triggers.append(f"keyword:{kw}")
+    if config.confirm_all_mutations and action.kind in MUTATING_DESKTOP_ACTION_KINDS and not triggers:
+        triggers.append("confirm_all_mutations")
+
+    if triggers:
+        if (
+            isinstance(approved_action_signature, str)
+            and approved_action_signature.strip()
+            and hmac.compare_digest(approved_action_signature.strip().lower(), sig)
+        ):
+            return DesktopActionSafetyDecision(
+                allowed=True,
+                decision="allow",
+                reason="Desktop action explicitly pre-approved by exact signature.",
+                matched_triggers=tuple(triggers),
+                signature=sig,
+            )
+        return DesktopActionSafetyDecision(
+            allowed=False,
+            decision="needs_confirmation",
+            reason=(
+                f"Blocked irreversible or guarded desktop action ({', '.join(triggers)}); "
+                f"explicit confirmation required for signature {sig[:12]}."
+            ),
+            matched_triggers=tuple(triggers),
+            signature=sig,
+        )
+
+    return DesktopActionSafetyDecision(
+        allowed=True,
+        decision="allow",
+        reason="Desktop action passed harness safety gates.",
+        signature=sig,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Portable Desktop AX+SoM Privacy Controller
+# ---------------------------------------------------------------------------
+
+
+class DesktopPrivacyController:
+    """Portable AX+SoM desktop controller enforcing local PII masking, policy modes, and focus locking."""
+
+    def __init__(
+        self,
+        driver: DesktopDriver,
+        *,
+        config: DesktopAgentConfig | None = None,
+        acquire_focus_lock: FocusLockFn | None = None,
+    ) -> None:
+        if not isinstance(driver, DesktopDriver):
+            raise ContractValidationError("driver must implement DesktopDriver.")
+        self.driver = driver
+        self.config = config if config is not None else DesktopAgentConfig()
+        if not isinstance(self.config, DesktopAgentConfig):
+            raise ContractValidationError("config must be a DesktopAgentConfig instance.")
+        if acquire_focus_lock is not None and not callable(acquire_focus_lock):
+            raise ContractValidationError("acquire_focus_lock must be callable or None.")
+        self._acquire_focus_lock = acquire_focus_lock
+
+    def inspect(
+        self,
+        *,
+        app_name: str | None = None,
+        session: AirlockSession | None = None,
+    ) -> DesktopAgentResult:
+        """Capture and locally PII-mask an AX+SoM desktop snapshot (0 cloud bytes)."""
+        if self.config.mode == "off":
+            return DesktopAgentResult(
+                status="blocked_policy",
+                summary="Desktop control is disabled by policy (mode='off').",
+                error="desktop_mode_off",
+            )
+        if app_name is not None:
+            try:
+                validate_desktop_app(app_name, self.config)
+            except DesktopPolicyError as exc:
+                return DesktopAgentResult(
+                    status="blocked_policy",
+                    summary=str(exc),
+                    error="app_policy",
+                )
+
+        try:
+            raw_snap = self.driver.capture_snapshot(app_name=app_name)
+        except Exception as exc:  # noqa: BLE001
+            return DesktopAgentResult(
+                status="error",
+                summary="",
+                error=f"Failed to capture desktop snapshot: {exc}",
+            )
+        if not isinstance(raw_snap, DesktopSnapshot):
+            return DesktopAgentResult(
+                status="error",
+                summary="",
+                error="driver.capture_snapshot() did not return a DesktopSnapshot.",
+            )
+
+        try:
+            validate_desktop_app(raw_snap.app_name, self.config)
+        except DesktopPolicyError as exc:
+            return DesktopAgentResult(
+                status="blocked_policy",
+                summary=str(exc),
+                error="app_policy",
+            )
+
+        if self.config.mask_pii:
+            try:
+                masked = mask_desktop_snapshot(
+                    raw_snap,
+                    session=session,
+                    custom_strip_terms=self.config.custom_strip_terms,
+                    max_chars=self.config.max_snapshot_chars,
+                )
+            except AirlockSecurityError as exc:
+                return DesktopAgentResult(
+                    status="blocked_leak",
+                    summary="Desktop snapshot blocked by outbound privacy leak guard.",
+                    error=str(exc),
+                )
+            return DesktopAgentResult(
+                status="ok",
+                summary=f"Captured masked AX+SoM snapshot of {masked.snapshot.app_name} ({len(masked.snapshot.nodes)} nodes).",
+                masked_snapshot=masked.snapshot,
+                sanitized_snapshot_text=masked.sanitized_text,
+                entities_masked_counts=masked.entities_masked_counts,
+                hidden_items=masked.hidden_items,
+            )
+
+        sanitized_text = sanitize_desktop_snapshot(raw_snap, max_chars=self.config.max_snapshot_chars)
+        return DesktopAgentResult(
+            status="ok",
+            summary=f"Captured AX+SoM snapshot of {raw_snap.app_name} ({len(raw_snap.nodes)} nodes).",
+            masked_snapshot=raw_snap,
+            sanitized_snapshot_text=sanitized_text,
+        )
+
+    def execute(
+        self,
+        action: DesktopAction,
+        *,
+        snapshot: DesktopSnapshot | None = None,
+        approved_action_signature: str | None = None,
+        session: AirlockSession | None = None,
+    ) -> DesktopAgentResult:
+        """Validate, focus-lock, execute one `DesktopAction`, and return a masked post-action snapshot."""
+        if not isinstance(action, DesktopAction):
+            raise ContractValidationError("action must be a DesktopAction instance.")
+
+        if action.kind == "inspect":
+            return self.inspect(app_name=action.app_name, session=session)
+
+        if self.config.mode == "off":
+            return DesktopAgentResult(
+                status="blocked_policy",
+                summary="Desktop control is disabled by policy (mode='off').",
+                error="desktop_mode_off",
+            )
+
+        # Capture a snapshot if none was supplied so policy/node/app checks have live context.
+        active_snap = snapshot
+        if active_snap is None and action.kind in MUTATING_DESKTOP_ACTION_KINDS:
+            try:
+                active_snap = self.driver.capture_snapshot(app_name=action.app_name)
+            except Exception as exc:  # noqa: BLE001
+                return DesktopAgentResult(
+                    status="error",
+                    summary="",
+                    error=f"Failed to capture pre-action desktop snapshot: {exc}",
+                )
+
+        safety = check_desktop_action_safety(
+            action,
+            active_snap,
+            self.config,
+            approved_action_signature=approved_action_signature,
+        )
+        if not safety.allowed:
+            if safety.decision == "block":
+                return DesktopAgentResult(
+                    status="blocked_policy",
+                    summary=safety.reason,
+                    error=",".join(safety.matched_triggers) or "blocked_policy",
+                )
+            return DesktopAgentResult(
+                status="needs_confirmation",
+                summary=safety.reason,
+                pending_action=action,
+                pending_action_signature=safety.signature,
+                requires_confirmation=True,
+                warnings=(safety.reason,),
+            )
+
+        if action.kind == "done":
+            return DesktopAgentResult(
+                status="ok",
+                summary=action.text or action.reason or "Done.",
+            )
+
+        # Re-hydrate Airlock placeholders locally right before dispatching to the local OS driver.
+        driver_action = action
+        if session is not None and action.text:
+            local_text = session.rehydrate(action.text)
+            if local_text != action.text:
+                driver_action = DesktopAction(
+                    kind=action.kind,
+                    ref=action.ref,
+                    text=local_text,
+                    key=action.key,
+                    app_name=action.app_name,
+                    delta_y=action.delta_y,
+                    target_label=action.target_label,
+                    reason=action.reason,
+                )
+
+        target_app = (
+            action.app_name
+            or (active_snap.app_name if active_snap is not None else "desktop")
+        )
+        lock_reason = f"desktop:{target_app}:{action.kind}"
+        lock_ctx = (
+            self._acquire_focus_lock(lock_reason)
+            if self._acquire_focus_lock is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with lock_ctx:
+                self.driver.execute_action(driver_action)
+        except DesktopPolicyError as exc:
+            return DesktopAgentResult(
+                status="blocked_policy",
+                summary=str(exc),
+                error=str(exc),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return DesktopAgentResult(
+                status="error",
+                summary="",
+                error=f"Desktop driver execution failed: {exc}",
+            )
+
+        # Capture and mask post-action snapshot so callers only see masked AX-tree data.
+        post = self.inspect(app_name=action.app_name, session=session)
+        if post.status != "ok":
+            return DesktopAgentResult(
+                status=post.status,
+                summary=post.summary,
+                executed_actions=(action,),
+                warnings=post.warnings,
+                error=post.error,
+            )
+        return DesktopAgentResult(
+            status="ok",
+            summary=f"Executed {action.kind} cleanly. {post.summary}",
+            masked_snapshot=post.masked_snapshot,
+            sanitized_snapshot_text=post.sanitized_snapshot_text,
+            executed_actions=(action,),
+            entities_masked_counts=post.entities_masked_counts,
+            hidden_items=post.hidden_items,
+            warnings=post.warnings,
+        )
+
+
+LocalDesktopAgent = DesktopPrivacyController
+
+
+__all__ = [
+    "DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS",
+    "DESKTOP_SNAPSHOT_CLOSE_TAG",
+    "DESKTOP_SNAPSHOT_OPEN_TAG",
+    "DesktopAction",
+    "DesktopActionKind",
+    "DesktopActionSafetyDecision",
+    "DesktopAgentConfig",
+    "DesktopAgentError",
+    "DesktopAgentResult",
+    "DesktopControlMode",
+    "DesktopDriver",
+    "DesktopNode",
+    "DesktopPolicyError",
+    "DesktopPrivacyController",
+    "DesktopRunStatus",
+    "DesktopSafetyDecisionKind",
+    "DesktopSnapshot",
+    "FocusLockFn",
+    "LocalDesktopAgent",
+    "MUTATING_DESKTOP_ACTION_KINDS",
+    "MaskedDesktopSnapshot",
+    "VALID_DESKTOP_ACTION_KINDS",
+    "VALID_DESKTOP_CONTROL_MODES",
+    "VALID_DESKTOP_RUN_STATUSES",
+    "check_desktop_action_safety",
+    "desktop_action_signature",
+    "mask_desktop_snapshot",
+    "sanitize_desktop_snapshot",
+    "validate_desktop_app",
+]

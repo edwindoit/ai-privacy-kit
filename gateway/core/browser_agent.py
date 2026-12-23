@@ -24,6 +24,7 @@ All safety boundaries live in deterministic Python harness code outside the LLM:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -57,6 +58,8 @@ from .vault_index import (
 # ---------------------------------------------------------------------------
 
 CanvasHandoffMode = Literal["local_only", "ask_cloud_handoff", "allow_frontier"]
+BrowserInteractionMode = Literal["off", "read_only", "interactive_confirm", "interactive_auto"]
+FocusLockFn = Callable[[str], contextlib.AbstractContextManager[None]]
 BrowserActionKind = Literal[
     "click_ref",
     "click_xy",
@@ -144,6 +147,22 @@ _VALID_CANVAS_HANDOFF_MODES: frozenset[str] = frozenset({
     "local_only",
     "ask_cloud_handoff",
     "allow_frontier",
+})
+
+_VALID_INTERACTION_MODES: frozenset[str] = frozenset({
+    "off",
+    "read_only",
+    "interactive_confirm",
+    "interactive_auto",
+})
+
+_MUTATING_ACTION_KINDS: frozenset[str] = frozenset({
+    "click_ref",
+    "click_xy",
+    "fill_ref",
+    "type_ref",
+    "select_ref",
+    "press",
 })
 
 _VALID_ACTION_KINDS: frozenset[str] = frozenset({
@@ -363,6 +382,8 @@ class BrowserSafetyPolicy:
     max_steps: int = 12
     max_snapshot_chars: int = 24_000
     enable_shuffled_consistency_check: bool = True
+    read_only: bool = False
+    interaction_mode: BrowserInteractionMode | None = None
 
     def __post_init__(self) -> None:
         allowed_domains = _normalize_domain_patterns(self.allowed_domains, "allowed_domains")
@@ -411,7 +432,29 @@ class BrowserSafetyPolicy:
         _require_bool(
             self.enable_shuffled_consistency_check, "enable_shuffled_consistency_check"
         )
+        _require_bool(self.read_only, "read_only")
+        if self.interaction_mode is None:
+            resolved_interaction: BrowserInteractionMode = (
+                "read_only" if self.read_only else "interactive_auto"
+            )
+            resolved_read_only = self.read_only
+        else:
+            if not isinstance(self.interaction_mode, str) or (
+                self.interaction_mode not in _VALID_INTERACTION_MODES
+            ):
+                raise ContractValidationError(
+                    f"Invalid interaction_mode {self.interaction_mode!r}; "
+                    f"expected one of {sorted(_VALID_INTERACTION_MODES)}."
+                )
+            resolved_interaction = self.interaction_mode  # type: ignore[assignment]
+            if self.read_only and resolved_interaction in ("interactive_confirm", "interactive_auto"):
+                raise ContractValidationError(
+                    f"read_only=True conflicts with interaction_mode={resolved_interaction!r}."
+                )
+            resolved_read_only = resolved_interaction in ("off", "read_only")
 
+        object.__setattr__(self, "read_only", resolved_read_only)
+        object.__setattr__(self, "interaction_mode", resolved_interaction)
         object.__setattr__(self, "allowed_domains", allowed_domains)
         object.__setattr__(self, "blocked_domains", blocked_domains)
         object.__setattr__(self, "allowed_schemes", tuple(norm_schemes))
@@ -553,10 +596,15 @@ class ActionSafetyDecision:
     matched_triggers: tuple[str, ...] = ()
     signature: str = ""
 
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.decision == "needs_confirmation"
+
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "allowed": self.allowed,
             "decision": self.decision,
+            "requires_confirmation": self.requires_confirmation,
             "reason": sanitize_audit_text(self.reason, max_length=200),
             "matched_triggers": [
                 sanitize_audit_text(t, max_length=64) for t in self.matched_triggers
@@ -653,10 +701,15 @@ class BrowserRunResult:
         if self.pending_action is not None and not (self.pending_action_signature or "").strip():
             object.__setattr__(self, "pending_action_signature", action_signature(self.pending_action))
 
+    @property
+    def requires_confirmation(self) -> bool:
+        return self.status in ("needs_confirmation", "needs_cloud_handoff_confirmation")
+
     def to_audit_dict(self) -> dict[str, Any]:
         """Return a strict metadata-only audit dictionary (zero raw prompts, page text, or form input)."""
         return {
             "status": self.status,
+            "requires_confirmation": self.requires_confirmation,
             "step_count": len(self.steps),
             "bytes_sent_to_cloud": self.bytes_sent_to_cloud,
             "final_answer_length": len(self.final_answer),
@@ -869,6 +922,16 @@ def check_action_safety(
 
     sig = action_signature(action, snapshot=snapshot)
 
+    # Gate 0: Interaction mode off / read-only enforcement (outside the LLM).
+    if policy.interaction_mode == "off":
+        return ActionSafetyDecision(
+            allowed=False,
+            decision="block",
+            reason="Browser automation is disabled by policy (interaction_mode='off').",
+            matched_triggers=("browser_mode_off",),
+            signature=sig,
+        )
+
     # Validate current page URL fail-closed (missing/empty page URL is blocked).
     try:
         validate_browser_url(snapshot.url, policy)
@@ -942,6 +1005,18 @@ def check_action_safety(
             signature=sig,
         )
 
+    if (policy.read_only or policy.interaction_mode == "read_only") and action.kind in _MUTATING_ACTION_KINDS:
+        return ActionSafetyDecision(
+            allowed=False,
+            decision="block",
+            reason=(
+                f"Interactive browser action {action.kind!r} is blocked in read_only mode "
+                "(set read_only=False with interaction_mode='interactive_confirm' or 'interactive_auto')."
+            ),
+            matched_triggers=("read_only_mode",),
+            signature=sig,
+        )
+
     # Collect all untrusted/proposed text relevant to this action for keyword & upload gating.
     matched_elem = snapshot.find_element(action.ref) if action.ref else None
     if action.kind in ("click_ref", "fill_ref", "type_ref", "select_ref") and matched_elem is None:
@@ -983,6 +1058,13 @@ def check_action_safety(
     for kw in policy.irreversible_keywords:
         if _compile_word_boundary_pattern(kw).search(combined):
             triggers.append(f"keyword:{kw}")
+
+    if (
+        policy.interaction_mode == "interactive_confirm"
+        and action.kind in _MUTATING_ACTION_KINDS
+        and not triggers
+    ):
+        triggers.append("interactive_confirm_mode")
 
     if triggers:
         if (
@@ -1842,6 +1924,7 @@ class LocalBrowserAgent:
         timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
         api_key: str | None = None,
         api_key_file: Path | str | None = None,
+        acquire_focus_lock: FocusLockFn | None = None,
     ) -> None:
         if not isinstance(transport, BrowserTransport):
             raise ContractValidationError("transport must implement BrowserTransport.")
@@ -1849,6 +1932,9 @@ class LocalBrowserAgent:
         self.policy = policy if policy is not None else BrowserSafetyPolicy()
         if not isinstance(self.policy, BrowserSafetyPolicy):
             raise ContractValidationError("policy must be a BrowserSafetyPolicy instance.")
+        if acquire_focus_lock is not None and not callable(acquire_focus_lock):
+            raise ContractValidationError("acquire_focus_lock must be callable or None.")
+        self._acquire_focus_lock = acquire_focus_lock
 
         if driver_fn is not None:
             self._driver_fn: DriverFn | None = driver_fn
@@ -1960,6 +2046,17 @@ class LocalBrowserAgent:
             if isinstance(approved_action_signature, str) and approved_action_signature.strip()
             else None
         )
+
+        # Gate 0: Disabled browser mode fails closed before capturing any snapshot or driving the browser.
+        if self.policy.interaction_mode == "off":
+            err_msg = "Browser automation is disabled by policy (interaction_mode='off')."
+            return BrowserRunResult(
+                status="blocked_policy",
+                steps=(),
+                bytes_sent_to_cloud=0,
+                warnings=(err_msg,),
+                error=err_msg,
+            )
 
         for step_num in range(1, self.policy.max_steps + 1):
             step_started = time.monotonic()
@@ -2344,9 +2441,15 @@ class LocalBrowserAgent:
                     warnings=tuple(warnings),
                 )
 
-            # Execute verified action through transport.
+            # Execute verified action through transport (guarded by generic focus-lock hook if provided).
+            lock_ctx = (
+                self._acquire_focus_lock(f"browser:{action.kind}")
+                if self._acquire_focus_lock is not None
+                else contextlib.nullcontext()
+            )
             try:
-                self.transport.execute_action(action)
+                with lock_ctx:
+                    self.transport.execute_action(action)
             except BrowserPolicyError as exc:
                 elapsed_ms = (time.monotonic() - step_started) * 1000.0
                 steps.append(
@@ -2455,6 +2558,7 @@ __all__ = [
     "BrowserActionKind",
     "BrowserActionSource",
     "BrowserAgentError",
+    "BrowserInteractionMode",
     "BrowserPolicyError",
     "BrowserRunResult",
     "BrowserRunStatus",
@@ -2469,6 +2573,7 @@ __all__ = [
     "DEFAULT_UPLOAD_KEYWORDS",
     "DriverFn",
     "EyesFn",
+    "FocusLockFn",
     "LocalBrowserAgent",
     "LocalOpenAIBrowserDriver",
     "LocalOpenAIBrowserEyes",

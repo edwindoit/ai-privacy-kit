@@ -1395,7 +1395,149 @@ class LocalHttpTransportAndAuditTests(unittest.TestCase):
         )
         res = agent.run("Pay invoice", approved_action_signature=sig1)
         self.assertEqual(res.status, "needs_confirmation")
+        self.assertTrue(res.requires_confirmation)
         self.assertEqual(len(transport.executed_actions), 1)
+
+
+class InteractiveModesAndFocusLockTests(unittest.TestCase):
+    """Test read_only vs interactive_confirm/interactive_auto modes, confirmation gates, and focus-lock hook."""
+
+    def _safe_and_irreversible_snapshot(self) -> BrowserSnapshot:
+        return BrowserSnapshot(
+            url="https://portal.example/form",
+            title="Portal Form",
+            viewport_width=1280,
+            viewport_height=720,
+            elements=(
+                {"ref": "e1", "role": "textbox", "name": "Search query"},
+                {"ref": "e2", "role": "button", "name": "Filter results"},
+                {"ref": "e3", "role": "button", "name": "Submit Payment"},
+            ),
+            text_outline="Invoice form ready.",
+        )
+
+    def test_policy_interaction_modes_and_contradiction_rejection(self) -> None:
+        p_ro = BrowserSafetyPolicy(read_only=True)
+        self.assertTrue(p_ro.read_only)
+        self.assertEqual(p_ro.interaction_mode, "read_only")
+
+        p_ro2 = BrowserSafetyPolicy(interaction_mode="read_only")
+        self.assertTrue(p_ro2.read_only)
+        self.assertEqual(p_ro2.interaction_mode, "read_only")
+
+        p_off = BrowserSafetyPolicy(interaction_mode="off")
+        self.assertTrue(p_off.read_only)
+        self.assertEqual(p_off.interaction_mode, "off")
+
+        p_ic = BrowserSafetyPolicy(read_only=False, interaction_mode="interactive_confirm")
+        self.assertFalse(p_ic.read_only)
+        self.assertEqual(p_ic.interaction_mode, "interactive_confirm")
+
+        p_ia = BrowserSafetyPolicy(read_only=False, interaction_mode="interactive_auto")
+        self.assertFalse(p_ia.read_only)
+        self.assertEqual(p_ia.interaction_mode, "interactive_auto")
+
+        with self.assertRaises(ContractValidationError):
+            BrowserSafetyPolicy(read_only=True, interaction_mode="interactive_auto")
+        with self.assertRaises(ContractValidationError):
+            BrowserSafetyPolicy(interaction_mode="unsafe_auto")  # type: ignore[arg-type]
+
+    def test_off_and_read_only_block_mutations(self) -> None:
+        snap = self._safe_and_irreversible_snapshot()
+        transport = FakeBrowserTransport([snap])
+
+        agent_off = LocalBrowserAgent(
+            transport,
+            policy=BrowserSafetyPolicy(interaction_mode="off"),
+            driver_fn=lambda *_: BrowserAction(kind="done", text="done"),
+        )
+        res_off = agent_off.run("Read page")
+        self.assertEqual(res_off.status, "blocked_policy")
+        self.assertEqual(len(transport.executed_actions), 0)
+
+        pol_ro = BrowserSafetyPolicy(read_only=True)
+        dec_scroll = check_action_safety(BrowserAction(kind="scroll", delta_y=200), snap, pol_ro)
+        self.assertTrue(dec_scroll.allowed)
+        dec_click = check_action_safety(BrowserAction(kind="click_ref", ref="e2"), snap, pol_ro)
+        self.assertFalse(dec_click.allowed)
+        self.assertEqual(dec_click.decision, "block")
+        self.assertIn("read_only_mode", dec_click.matched_triggers)
+
+    def test_interactive_confirm_and_interactive_auto_with_generic_focus_lock(self) -> None:
+        import contextlib
+
+        snap = self._safe_and_irreversible_snapshot()
+        lock_log: list[str] = []
+
+        @contextlib.contextmanager
+        def _focus_lock(reason: str):
+            lock_log.append(f"enter:{reason}")
+            try:
+                yield
+            finally:
+                lock_log.append(f"exit:{reason}")
+
+        # 1. interactive_confirm gates even ordinary safe clicks until approved
+        safe_click = BrowserAction(kind="click_ref", ref="e2", target_label="Filter results")
+        pol_ic = BrowserSafetyPolicy(
+            read_only=False,
+            interaction_mode="interactive_confirm",
+            enable_shuffled_consistency_check=False,
+        )
+        dec_ic = check_action_safety(safe_click, snap, pol_ic)
+        self.assertFalse(dec_ic.allowed)
+        self.assertTrue(dec_ic.requires_confirmation)
+        self.assertIn("interactive_confirm_mode", dec_ic.matched_triggers)
+        self.assertTrue(check_action_safety(safe_click, snap, pol_ic, approved_action_signature=dec_ic.signature).allowed)
+
+        # 2. interactive_auto executes safe clicks under focus lock, but STILL gates irreversible Submit Payment!
+        transport = FakeBrowserTransport([snap, snap])
+        pol_ia = BrowserSafetyPolicy(
+            read_only=False,
+            interaction_mode="interactive_auto",
+            enable_shuffled_consistency_check=False,
+        )
+        seq = [
+            safe_click,
+            BrowserAction(kind="click_ref", ref="e3", target_label="Submit Payment"),
+        ]
+        idx = {"i": 0}
+
+        def _drv(*_: Any) -> BrowserAction:
+            act = seq[min(idx["i"], len(seq) - 1)]
+            idx["i"] += 1
+            return act
+
+        agent = LocalBrowserAgent(
+            transport,
+            policy=pol_ia,
+            driver_fn=_drv,
+            acquire_focus_lock=_focus_lock,
+        )
+        res = agent.run("Filter then submit payment")
+        self.assertEqual(res.status, "needs_confirmation")
+        self.assertTrue(res.requires_confirmation)
+        self.assertEqual(len(transport.executed_actions), 1)
+        self.assertEqual(transport.executed_actions[0].ref, "e2")
+        self.assertEqual(lock_log, ["enter:browser:click_ref", "exit:browser:click_ref"])
+        self.assertTrue(res.to_audit_dict()["requires_confirmation"])
+
+        # 3. Focus lock ALWAYS releases even if transport.execute_action raises
+        lock_log.clear()
+
+        class _ExplodingTransport(FakeBrowserTransport):
+            def execute_action(self, action: BrowserAction) -> dict[str, Any]:
+                raise RuntimeError("tab crashed")
+
+        agent_err = LocalBrowserAgent(
+            _ExplodingTransport([snap]),
+            policy=pol_ia,
+            driver_fn=lambda *_: safe_click,
+            acquire_focus_lock=_focus_lock,
+        )
+        res_err = agent_err.run("Click filter")
+        self.assertEqual(res_err.status, "error")
+        self.assertEqual(lock_log, ["enter:browser:click_ref", "exit:browser:click_ref"])
 
 
 if __name__ == "__main__":

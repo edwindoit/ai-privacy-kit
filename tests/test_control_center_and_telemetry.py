@@ -1,0 +1,391 @@
+"""100% synthetic tests for canonical ControlCenterSettings and LocalShieldEventLog."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gateway.core.contracts import (  # noqa: E402
+    ContractValidationError,
+    FORCED_LOCAL_FALLBACK,
+    Preset,
+    RoutingDecision,
+    SensitivityLevel,
+    Tier,
+    TrustGuarantee,
+)
+from gateway.core.control_center import (  # noqa: E402
+    ControlCenterSettings,
+    ControlCenterStore,
+    ControlCenterValidationError,
+    HARD_LOCKED_STRIP_ENTITIES,
+    NORMIE_PRESETS,
+    VALID_BROWSER_INTERACTION_MODES,
+    VALID_COMMS_PERSONAL_MODES,
+    VALID_DESKTOP_CONTROL_MODES,
+    VALID_NORMIE_PRESETS,
+    VALID_SANDBOX_ACTION_APPROVALS,
+    VALID_SANDBOX_EDIT_APPROVALS,
+    VALID_SANDBOX_GIT_MODES,
+)
+from gateway.core.telemetry import (  # noqa: E402
+    AuditLedger,
+    LocalHiddenItem,
+    LocalShieldEvent,
+    LocalShieldEventLog,
+    TelemetrySecurityError,
+    build_audit_record,
+)
+
+
+class CanonicalControlCenterSettingsTests(unittest.TestCase):
+    def test_defaults_and_roundtrip_all_nine_canonical_fields(self) -> None:
+        s = ControlCenterSettings()
+        self.assertTrue(s.sandbox_prefer_deterministic_tables)
+        self.assertTrue(s.sandbox_allow_exec)
+        self.assertEqual(s.sandbox_edit_approval, "ask")
+        self.assertTrue(s.sandbox_allow_edits)
+        self.assertEqual(s.sandbox_git_mode, "ask")
+        self.assertEqual(s.sandbox_action_approval, "auto_safe")
+        self.assertTrue(s.mirror_auto_onboard_projects)
+        self.assertEqual(s.comms_personal_mode, "on_demand")
+        self.assertEqual(s.browser_interaction_mode, "read_only")
+        self.assertEqual(s.desktop_control_mode, "off")
+        self.assertEqual(s.normie_preset, "balanced")
+
+        d = s.to_dict()
+        restored = ControlCenterSettings.from_dict(d)
+        self.assertEqual(restored.sandbox_prefer_deterministic_tables, s.sandbox_prefer_deterministic_tables)
+        self.assertEqual(restored.sandbox_allow_exec, s.sandbox_allow_exec)
+        self.assertEqual(restored.sandbox_edit_approval, s.sandbox_edit_approval)
+        self.assertEqual(restored.sandbox_git_mode, s.sandbox_git_mode)
+        self.assertEqual(restored.sandbox_action_approval, s.sandbox_action_approval)
+        self.assertEqual(restored.mirror_auto_onboard_projects, s.mirror_auto_onboard_projects)
+        self.assertEqual(restored.comms_personal_mode, s.comms_personal_mode)
+        self.assertEqual(restored.browser_interaction_mode, s.browser_interaction_mode)
+        self.assertEqual(restored.desktop_control_mode, s.desktop_control_mode)
+
+    def test_backwards_compatibility_with_legacy_settings_json(self) -> None:
+        legacy_payload = {
+            "schema_version": "privacy_control_center.v1",
+            "posture": "balanced",
+            "default_preset": "safe-frontier",
+            "sandbox_allow_edits": False,
+            "custom_strip_terms": ["ProjectKestrel"],
+        }
+        loaded = ControlCenterSettings.from_dict(legacy_payload)
+        self.assertFalse(loaded.sandbox_allow_edits)
+        self.assertEqual(loaded.sandbox_edit_approval, "read_only")
+        self.assertTrue(loaded.sandbox_prefer_deterministic_tables)
+        self.assertTrue(loaded.sandbox_allow_exec)
+        self.assertEqual(loaded.sandbox_git_mode, "ask")
+        self.assertEqual(loaded.sandbox_action_approval, "auto_safe")
+        self.assertTrue(loaded.mirror_auto_onboard_projects)
+        self.assertEqual(loaded.comms_personal_mode, "on_demand")
+        self.assertEqual(loaded.browser_interaction_mode, "read_only")
+        self.assertEqual(loaded.desktop_control_mode, "off")
+
+    def test_sandbox_edit_approval_and_allow_edits_coherence(self) -> None:
+        # Direct construction coherence
+        s1 = ControlCenterSettings(sandbox_allow_edits=False)
+        self.assertFalse(s1.sandbox_allow_edits)
+        self.assertEqual(s1.sandbox_edit_approval, "read_only")
+
+        s2 = ControlCenterSettings(sandbox_edit_approval="read_only")
+        self.assertFalse(s2.sandbox_allow_edits)
+        self.assertEqual(s2.sandbox_edit_approval, "read_only")
+
+        s3 = ControlCenterSettings(sandbox_edit_approval="auto_apply")
+        self.assertTrue(s3.sandbox_allow_edits)
+        self.assertEqual(s3.sandbox_edit_approval, "auto_apply")
+
+        # Partial patches keep both fields synchronized
+        s4 = s3.apply_patch({"sandbox_allow_edits": False})
+        self.assertFalse(s4.sandbox_allow_edits)
+        self.assertEqual(s4.sandbox_edit_approval, "read_only")
+
+        s5 = s4.apply_patch({"sandbox_allow_edits": True})
+        self.assertTrue(s5.sandbox_allow_edits)
+        self.assertEqual(s5.sandbox_edit_approval, "ask")
+
+        s6 = s4.apply_patch({"sandbox_edit_approval": "auto_apply"})
+        self.assertTrue(s6.sandbox_allow_edits)
+        self.assertEqual(s6.sandbox_edit_approval, "auto_apply")
+
+        # Full-form legacy save toggling only sandbox_allow_edits
+        full_form = s3.to_dict()
+        full_form["sandbox_allow_edits"] = False
+        s7 = ControlCenterSettings.from_dict(full_form, defaults=s3)
+        self.assertFalse(s7.sandbox_allow_edits)
+        self.assertEqual(s7.sandbox_edit_approval, "read_only")
+
+    def test_validation_rejects_invalid_enum_and_boolean_values(self) -> None:
+        bad_patches = [
+            {"sandbox_prefer_deterministic_tables": "yes"},
+            {"sandbox_allow_exec": 1},
+            {"mirror_auto_onboard_projects": "true"},
+            {"sandbox_edit_approval": "yolo"},
+            {"sandbox_git_mode": "force_push"},
+            {"sandbox_action_approval": "allow_all"},
+            {"comms_personal_mode": "always"},
+            {"browser_interaction_mode": "unrestricted"},
+            {"desktop_control_mode": "full_root"},
+            {"normie_preset": "unknown_preset"},
+            {"normie_preset": 123},
+        ]
+        for patch in bad_patches:
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {patch!r}"):
+                ControlCenterSettings.from_dict(patch)
+
+        # Every declared enum value is accepted cleanly.
+        for val in VALID_SANDBOX_EDIT_APPROVALS:
+            ControlCenterSettings.from_dict({"sandbox_edit_approval": val})
+        for val in VALID_SANDBOX_GIT_MODES:
+            ControlCenterSettings.from_dict({"sandbox_git_mode": val})
+        for val in VALID_SANDBOX_ACTION_APPROVALS:
+            ControlCenterSettings.from_dict({"sandbox_action_approval": val})
+        for val in VALID_COMMS_PERSONAL_MODES:
+            ControlCenterSettings.from_dict({"comms_personal_mode": val})
+        for val in VALID_BROWSER_INTERACTION_MODES:
+            ControlCenterSettings.from_dict({"browser_interaction_mode": val})
+        for val in VALID_DESKTOP_CONTROL_MODES:
+            ControlCenterSettings.from_dict({"desktop_control_mode": val})
+
+    def test_three_normie_presets_and_legacy_preset_aliases_keep_safety_floor(self) -> None:
+        self.assertEqual(VALID_NORMIE_PRESETS, ("maximum_privacy", "balanced", "full_assistant"))
+        self.assertEqual(set(NORMIE_PRESETS.keys()), set(VALID_NORMIE_PRESETS))
+
+        max_priv = ControlCenterSettings.default_for_preset("maximum_privacy")
+        self.assertEqual(max_priv.posture, "lockdown")
+        self.assertEqual(max_priv.normie_preset, "maximum_privacy")
+        self.assertEqual(max_priv.default_preset, Preset.LOCAL.value)
+        self.assertFalse(max_priv.sandbox_allow_exec)
+        self.assertFalse(max_priv.sandbox_allow_edits)
+        self.assertEqual(max_priv.sandbox_edit_approval, "read_only")
+        self.assertEqual(max_priv.sandbox_git_mode, "off")
+        self.assertEqual(max_priv.comms_personal_mode, "off")
+        self.assertEqual(max_priv.browser_interaction_mode, "off")
+        self.assertEqual(max_priv.desktop_control_mode, "off")
+
+        bal = ControlCenterSettings.default_for_preset("balanced")
+        self.assertEqual(bal.posture, "balanced")
+        self.assertEqual(bal.normie_preset, "balanced")
+        self.assertTrue(bal.sandbox_allow_exec)
+        self.assertEqual(bal.sandbox_edit_approval, "ask")
+        self.assertEqual(bal.sandbox_git_mode, "ask")
+        self.assertEqual(bal.browser_interaction_mode, "read_only")
+        self.assertEqual(bal.desktop_control_mode, "off")
+
+        full_a = ControlCenterSettings.default_for_preset("full_assistant")
+        conv = ControlCenterSettings.default_for_preset("convenience")
+        self.assertEqual(full_a.posture, "fast")
+        self.assertEqual(conv.posture, "fast")
+        self.assertEqual(full_a.normie_preset, "full_assistant")
+        self.assertEqual(full_a.sandbox_edit_approval, "auto_apply")
+        self.assertEqual(full_a.sandbox_git_mode, "auto_commit")
+        self.assertEqual(full_a.browser_interaction_mode, "interactive_confirm")
+        self.assertEqual(full_a.desktop_control_mode, "interactive_confirm")
+        self.assertEqual(conv.sandbox_edit_approval, "auto_apply")
+
+        strict_p = ControlCenterSettings.default_for_preset("strict")
+        self.assertEqual(strict_p.posture, "strict")
+        self.assertEqual(strict_p.comms_personal_mode, "ask_first")
+        self.assertEqual(strict_p.sandbox_action_approval, "ask_always")
+
+        # Hard safety floor remains permanently locked to strip across all presets!
+        for cfg in (max_priv, bal, full_a, conv, strict_p):
+            for locked in HARD_LOCKED_STRIP_ENTITIES:
+                self.assertEqual(cfg.entity_policies[locked], "strip")
+
+        # Applying normie_preset via ControlCenterStore persists cleanly at 0600.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            store = ControlCenterStore(p)
+            updated = store.update({"normie_preset": "full_assistant", "sandbox_git_mode": "auto_commit_and_push"})
+            self.assertEqual(updated.sandbox_git_mode, "auto_commit_and_push")
+            self.assertEqual(updated.browser_interaction_mode, "interactive_confirm")
+            self.assertEqual(stat.S_IMODE(os.lstat(p).st_mode), 0o600)
+
+            reloaded = ControlCenterStore(p).get()
+            self.assertEqual(reloaded.sandbox_git_mode, "auto_commit_and_push")
+            self.assertEqual(reloaded.desktop_control_mode, "interactive_confirm")
+
+
+class LocalShieldEventLogTests(unittest.TestCase):
+    def test_ring_buffer_eviction_snapshot_filter_thread_safety_and_clear(self) -> None:
+        log = LocalShieldEventLog(max_events=5)
+        self.assertEqual(len(log), 0)
+
+        for idx in range(8):
+            prod = ("sandbox", "connector", "ops")[idx % 3]
+            ev = log.record(
+                product=prod,  # type: ignore[arg-type]
+                summary=f"Request #{idx} protected locally",
+                model="frontier-airlock",
+                bytes_outbound=100 * idx,
+                hidden_items=[
+                    {
+                        "label": "PERSON",
+                        "original": f"Elena Lindqvist {idx}",
+                        "placeholder": f"<<PERSON_abc123_{idx + 1}>>",
+                        "action": "masked",
+                    },
+                    LocalHiddenItem(
+                        label="SECRET",
+                        original=f"sk-proj-syntheticKey{idx:012d}",
+                        placeholder="[SECRET_REDACTED]",
+                        action="stripped",
+                    ),
+                ],
+            )
+            self.assertTrue(ev["event_id"])
+            self.assertTrue(ev["timestamp"])
+            self.assertEqual(ev["product"], prod)
+            self.assertEqual(len(ev["hidden_items"]), 2)
+
+        self.assertEqual(len(log), 5)
+        snap_all = log.snapshot()
+        self.assertEqual(len(snap_all), 5)
+        # Newest-first ordering (#7 down to #3)
+        self.assertIn("#7", snap_all[0]["summary"])
+        self.assertIn("#3", snap_all[-1]["summary"])
+        self.assertEqual(snap_all[0]["hidden_items"][0]["original"], "Elena Lindqvist 7")
+        self.assertEqual(snap_all[0]["hidden_items"][1]["action"], "stripped")
+
+        self.assertEqual(len(log.snapshot(limit=2)), 2)
+        ops_only = log.snapshot(product="ops")
+        self.assertTrue(all(e["product"] == "ops" for e in ops_only))
+
+        # Concurrent writes stay thread-safe and bounded.
+        errors: list[Exception] = []
+
+        def _worker(tid: int) -> None:
+            try:
+                for j in range(10):
+                    log.record(
+                        product="sandbox",
+                        summary=f"t{tid}-j{j}",
+                        model="m",
+                        bytes_outbound=j,
+                        hidden_items=[{"label": "EMAIL", "original": "a@b.example", "placeholder": "<<EMAIL_a_1>>", "action": "masked"}],
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(log), 5)
+
+        cleared = log.clear()
+        self.assertEqual(cleared, 5)
+        self.assertEqual(len(log), 0)
+        self.assertEqual(log.snapshot(), [])
+
+    def test_optional_0600_nofollow_persistence_and_symlink_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shield_path = root / "state" / "shield_events.json"
+            log = LocalShieldEventLog(max_events=10, path=shield_path)
+            log.record(
+                LocalShieldEvent(
+                    product="sandbox",
+                    summary="Masked 1 person and stripped 1 IBAN",
+                    model="frontier-airlock",
+                    bytes_outbound=512,
+                    hidden_items=(
+                        LocalHiddenItem("PERSON", "Clara Vance", "<<PERSON_112233_1>>", "masked"),
+                        LocalHiddenItem("IBAN", "NL91ABNA0417164300", "[IBAN_REDACTED]", "stripped"),
+                    ),
+                )
+            )
+            self.assertTrue(shield_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(shield_path).st_mode), 0o600)
+
+            reloaded = LocalShieldEventLog(max_events=10, path=shield_path)
+            items = reloaded.snapshot()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["hidden_items"][0]["original"], "Clara Vance")
+            self.assertEqual(items[0]["hidden_items"][1]["original"], "NL91ABNA0417164300")
+
+            # clear() removes vivid items from disk too!
+            reloaded.clear()
+            raw_after = shield_path.read_text(encoding="utf-8")
+            self.assertNotIn("Clara Vance", raw_after)
+            self.assertNotIn("NL91ABNA0417164300", raw_after)
+            self.assertEqual(LocalShieldEventLog(max_events=10, path=shield_path).snapshot(), [])
+
+            # Symlink target must be refused fail-closed.
+            sym_path = root / "evil_link.json"
+            sym_path.symlink_to(shield_path)
+            with self.assertRaises(TelemetrySecurityError):
+                LocalShieldEventLog(max_events=10, path=sym_path)
+
+    def test_audit_ledger_never_persists_raw_originals_or_hidden_items(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audit_path = Path(td) / "audit.jsonl"
+            ledger = AuditLedger(audit_path)
+            decision = RoutingDecision(
+                tier=Tier.TIER_3A_AIRLOCK,
+                preset=Preset.SAFE_FRONTIER,
+                reason="Airlock masked prompt cleanly.",
+                leaves_machine_summary="512 bytes sent after Airlock masking.",
+                fallback_policy=FORCED_LOCAL_FALLBACK,
+                estimated_max_cost_usd=0.01,
+                detected_sensitivity=SensitivityLevel.HIGH,
+                trust_guarantee=TrustGuarantee.PSEUDONYMIZED_FRONTIER,
+                selected_model="frontier-airlock",
+            )
+            rec = build_audit_record(
+                request_id="req_strict_sep_1",
+                routing=decision,
+                outcome="ok",
+                egress_bytes=512,
+                entities_masked_counts={"PERSON": 1, "IBAN": 1},
+                provider_calls_metadata=[
+                    {
+                        "provider_id": "frontier-airlock",
+                        "original": "Clara Vance RAW_SHOULD_DROP",
+                        "hidden_items": [
+                            {
+                                "label": "PERSON",
+                                "original": "Clara Vance",
+                                "placeholder": "<<PERSON_a1b2c3_1>>",
+                                "action": "masked",
+                            }
+                        ],
+                    }
+                ],
+            )
+            ledger.record(rec)
+            raw_jsonl = audit_path.read_text(encoding="utf-8")
+            self.assertNotIn("Clara Vance", raw_jsonl)
+            self.assertNotIn("RAW_SHOULD_DROP", raw_jsonl)
+            self.assertNotIn("hidden_items", raw_jsonl)
+            parsed = json.loads(raw_jsonl.strip())
+            self.assertEqual(parsed["entities_masked_counts"], {"PERSON": 1, "IBAN": 1})
+
+    def test_invalid_shield_event_fields_fail_closed(self) -> None:
+        with self.assertRaises(ContractValidationError):
+            LocalShieldEvent(product="invalid", summary="x")  # type: ignore[arg-type]
+        with self.assertRaises(ContractValidationError):
+            LocalHiddenItem(label="PERSON", original="Clara", placeholder="<<P>>", action="leaked")  # type: ignore[arg-type]
+        with self.assertRaises(ContractValidationError):
+            LocalShieldEventLog(max_events=0)
+
+
+if __name__ == "__main__":
+    unittest.main()
