@@ -30,6 +30,7 @@ Strict security & privacy invariants:
 
 from __future__ import annotations
 
+import concurrent.futures
 import difflib
 import fnmatch
 import html
@@ -136,6 +137,8 @@ PRIVACY_MCP_SERVER_VERSION = "1.0.0"
 
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_MAX_TOOL_OUTPUT_BYTES = 64 * 1024  # 64 KiB
+DEFAULT_MAX_TOOL_WORKERS = 4
+DEFAULT_SHUTDOWN_WAIT_S = 60.0
 DEFAULT_MAX_TABULAR_BYTES = 5 * 1024 * 1024  # 5 MiB
 DEFAULT_MAX_SANDBOX_STREAM_BYTES = 16 * 1024  # 16 KiB per stream (stdout/stderr)
 DEFAULT_SANDBOX_EXEC_TIMEOUT_S = 30.0
@@ -1506,6 +1509,7 @@ class PrivacyMcpHandlers:
         self._resolve_public_dns = bool(resolve_public_dns)
 
         self._lock = threading.Lock()
+        self._session_lock = threading.RLock()
         self._proposed_actions: list[McpProposedAction] = []
         self._session_id = f"mcp_{secrets.token_hex(6)}"
         self._shared_vault: SessionVault | None = None
@@ -1547,7 +1551,7 @@ class PrivacyMcpHandlers:
             cfg.qi_warning_threshold,
             cfg.qi_block_threshold,
         )
-        with self._lock:
+        with self._session_lock:
             if self._cached_session is not None and self._cached_session_key == key:
                 return self._cached_session
             if self._shared_vault is None or self._shared_vault.mode != cfg.mode:
@@ -1595,8 +1599,9 @@ class PrivacyMcpHandlers:
     def _rehydrate_local_str(self, text: str, settings: ControlCenterSettings) -> str:
         if not text:
             return ""
-        sess = self._get_airlock_session(settings)
-        restored = sess.rehydrate(text)
+        with self._session_lock:
+            sess = self._get_airlock_session(settings)
+            restored = sess.rehydrate(text)
         for store in self._all_loaded_stores():
             for mask_tok, real_val in sorted(
                 store.mask_to_real.items(), key=lambda kv: len(kv[0]), reverse=True
@@ -1637,20 +1642,21 @@ class PrivacyMcpHandlers:
             bytes_outbound=max(0, int(bytes_outbound)),
             hidden_items=tuple(collector.items),
         )
-        if self._shield_event_log is not None:
-            try:
-                self._shield_event_log.record(event_obj)
-            except Exception:
-                pass
-        if self._on_shield_event is not None:
-            payload = event_obj.to_dict()
-            payload["tool"] = tool_name
-            payload["entities_masked_counts"] = dict(collector.counts)
-            payload["blocked_leak"] = blocked_leak
-            try:
-                self._on_shield_event(payload)
-            except Exception:
-                pass
+        with self._session_lock:
+            if self._shield_event_log is not None:
+                try:
+                    self._shield_event_log.record(event_obj)
+                except Exception:
+                    pass
+            if self._on_shield_event is not None:
+                payload = event_obj.to_dict()
+                payload["tool"] = tool_name
+                payload["entities_masked_counts"] = dict(collector.counts)
+                payload["blocked_leak"] = blocked_leak
+                try:
+                    self._on_shield_event(payload)
+                except Exception:
+                    pass
 
     def _scrub_and_mask_text(
         self,
@@ -1694,7 +1700,6 @@ class PrivacyMcpHandlers:
                 red_txt = custom_res
 
         # Step 4: Full Airlock PII masking (preserving existing [.._REDACTED] markers).
-        sess = self._get_airlock_session(settings)
         eff_known: list[tuple[str, str]] = list(known_entities)
         seen_k: set[tuple[str, str]] = {(v, lbl) for v, lbl in eff_known}
         for person_pat in (_CLOUD_TEXT_PERSON_RE, _HEADER_SEP_PERSON_RE):
@@ -1707,17 +1712,22 @@ class PrivacyMcpHandlers:
                         eff_known.append(pair)
 
         red_iso, iso_repls = _isolate_redaction_markers(red_txt)
-        m_res = sess.mask(
-            red_iso,
-            known_entities=eff_known or None,
-            record_qi_turn=False,
-        )
-        masked_txt = m_res.masked_text
-        for sent, mark in iso_repls:
-            masked_txt = masked_txt.replace(sent, mark, 1)
+        stores = self._all_loaded_stores()
+        with self._session_lock:
+            sess = self._get_airlock_session(settings)
+            m_res = sess.mask(
+                red_iso,
+                known_entities=eff_known or None,
+                record_qi_turn=False,
+            )
+            masked_txt = m_res.masked_text
+            for sent, mark in iso_repls:
+                masked_txt = masked_txt.replace(sent, mark, 1)
 
-        # Step 5: Fail-closed outbound leak guard (Airlock + Hard Safety Floor + paths + custom terms + hook).
-        sess.verify_no_outbound_leaks(masked_txt, m_res.spans)
+            # Step 5a: Fail-closed Airlock outbound leak guard under session lock.
+            sess.verify_no_outbound_leaks(masked_txt, m_res.spans)
+
+        # Step 5b: Additional fail-closed outbound checks (paths, Hard Safety Floor, custom terms, hook).
         if _has_local_path(masked_txt):
             raise AirlockSecurityError("Local filesystem path survived outbound masking.")
         _, residual_hard = hard_redact_mirror_text(masked_txt, preserve_code_syntax=False)
@@ -1740,7 +1750,8 @@ class PrivacyMcpHandlers:
                 ) from exc
 
         # Step 6: Record masked tokens into shield collector and enforce bounded output size.
-        collector.record_tokens_in_text(masked_txt, [sess], self._all_loaded_stores())
+        with self._session_lock:
+            collector.record_tokens_in_text(masked_txt, [sess], stores)
         limit = self._max_tool_output_bytes if max_bytes is None else min(max_bytes, self._max_tool_output_bytes)
         bounded = _truncate_utf8_safe(masked_txt, limit)
 
@@ -1844,8 +1855,9 @@ class PrivacyMcpHandlers:
             text, settings.custom_strip_terms
         ):
             raise AirlockSecurityError("Custom Never-Send strip term detected in final MCP output.")
-        sess = self._get_airlock_session(settings)
-        sess.verify_no_outbound_leaks(text)
+        with self._session_lock:
+            sess = self._get_airlock_session(settings)
+            sess.verify_no_outbound_leaks(text)
         if self._leak_guard_fn is not None:
             try:
                 self._leak_guard_fn(text)
@@ -3515,7 +3527,8 @@ class PrivacyMcpHandlers:
                 else:
                     local_call_args["text"] = None
                 raw_d = self._desktop_act_fn(local_call_args)
-                d_res = self._normalize_desktop_result(raw_d, app_val, sess, settings, collector)
+                with self._session_lock:
+                    d_res = self._normalize_desktop_result(raw_d, app_val, sess, settings, collector)
         except AirlockSecurityError:
             return self._safe_policy_error(
                 "desktop_act", "connector", "blocked_leak",
@@ -5011,6 +5024,8 @@ class PrivacyMcpServer:
         server_version: str = PRIVACY_MCP_SERVER_VERSION,
         extra_deny_paths: Sequence[Path | str] = (),
         read_only: bool = False,
+        max_workers: int = DEFAULT_MAX_TOOL_WORKERS,
+        shutdown_timeout_s: float = DEFAULT_SHUTDOWN_WAIT_S,
     ) -> None:
         if not isinstance(handlers, PrivacyMcpHandlers):
             raise ContractValidationError("handlers must be a PrivacyMcpHandlers instance.")
@@ -5018,12 +5033,24 @@ class PrivacyMcpServer:
             raise ContractValidationError("max_frame_bytes must be an integer >= 256.")
         if not isinstance(read_only, bool):
             raise ContractValidationError("read_only must be a bool.")
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ContractValidationError("max_workers must be a positive integer.")
+        if (
+            isinstance(shutdown_timeout_s, bool)
+            or not isinstance(shutdown_timeout_s, (int, float))
+            or not math.isfinite(float(shutdown_timeout_s))
+            or float(shutdown_timeout_s) <= 0.0
+        ):
+            raise ContractValidationError("shutdown_timeout_s must be a positive finite number.")
         self._handlers = handlers
         self._max_frame_bytes = max_frame_bytes
         self._server_name = server_name
         self._server_version = server_version
         self._extra_deny_paths = _normalize_extra_deny_paths(extra_deny_paths)
         self._read_only = read_only
+        self._max_workers = max_workers
+        self._shutdown_timeout_s = float(shutdown_timeout_s)
+        self._write_lock = threading.Lock()
         self._initialized = False
         self._negotiated_version: str = PRIVACY_MCP_PROTOCOL_VERSIONS[0]
 
@@ -5047,10 +5074,10 @@ class PrivacyMcpServer:
     def negotiated_protocol_version(self) -> str:
         return self._negotiated_version
 
-    def handle_raw_bytes(self, payload: bytes) -> dict[str, Any] | None:
-        """Parse and dispatch one bounded JSON-RPC 2.0 frame."""
+    def _parse_raw_frame(self, payload: bytes) -> tuple[Any, dict[str, Any] | None]:
+        """Parse one bounded JSON-RPC frame into ``(parsed_msg, error_response)``."""
         if len(payload) > self._max_frame_bytes:
-            return _jsonrpc_error(
+            return None, _jsonrpc_error(
                 None,
                 _JSONRPC_INVALID_REQUEST,
                 f"Request frame exceeds maximum allowed size ({self._max_frame_bytes} bytes).",
@@ -5059,7 +5086,33 @@ class PrivacyMcpServer:
             text = payload.decode("utf-8")
             parsed = _strict_json_loads(text)
         except (UnicodeDecodeError, ValueError):
-            return _jsonrpc_error(None, _JSONRPC_PARSE_ERROR, "Malformed JSON-RPC payload.")
+            return None, _jsonrpc_error(None, _JSONRPC_PARSE_ERROR, "Malformed JSON-RPC payload.")
+        return parsed, None
+
+    @staticmethod
+    def _is_concurrent_tool_call(message: Any) -> bool:
+        """Return True when a parsed JSON-RPC message is a valid ``tools/call`` request."""
+        if not isinstance(message, Mapping):
+            return False
+        if "id" not in message:
+            return False
+        msg_id = message.get("id")
+        if isinstance(msg_id, bool) or (msg_id is not None and not isinstance(msg_id, (str, int))):
+            return False
+        if message.get("jsonrpc") != "2.0":
+            return False
+        if message.get("method") != "tools/call":
+            return False
+        params = message.get("params")
+        if params is not None and not isinstance(params, Mapping):
+            return False
+        return True
+
+    def handle_raw_bytes(self, payload: bytes) -> dict[str, Any] | None:
+        """Parse and dispatch one bounded JSON-RPC 2.0 frame."""
+        parsed, parse_err = self._parse_raw_frame(payload)
+        if parse_err is not None:
+            return parse_err
         return self.handle_message(parsed)
 
     def handle_message(self, message: Any) -> dict[str, Any] | None:
@@ -5202,119 +5255,187 @@ class PrivacyMcpServer:
             frame = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
         else:
             frame = encoded + b"\n"
-        if out_is_text:
-            stdout.write(frame.decode("utf-8"))
-        else:
-            stdout.write(frame)
-        stdout.flush()
+        with self._write_lock:
+            if out_is_text:
+                stdout.write(frame.decode("utf-8"))
+            else:
+                stdout.write(frame)
+            stdout.flush()
 
     def serve_stdio(self, stdin: Any = None, stdout: Any = None) -> int:
         """Serve JSON-RPC 2.0 MCP frames from ``stdin`` to ``stdout`` until EOF.
 
         Automatically supports both NDJSON (newline-delimited JSON) and
         ``Content-Length:`` framed messages, replying in the matching framing.
+        Dispatches ``tools/call`` requests concurrently via a bounded worker pool
+        while keeping lifecycle requests ordered and deterministic.
         """
         in_stream = stdin if stdin is not None else sys.stdin.buffer
         out_stream = stdout if stdout is not None else sys.stdout.buffer
         in_is_text = _is_text_stream(in_stream)
         out_is_text = _is_text_stream(out_stream)
 
-        while True:
-            line, is_eof, exceeded = _readline_bounded_bytes(
-                in_stream, self._max_frame_bytes, is_text=in_is_text
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="privacy-mcp-tool",
+        )
+        in_flight: set[concurrent.futures.Future[None]] = set()
+
+        def _drain_in_flight() -> None:
+            nonlocal in_flight
+            if not in_flight:
+                return
+            _done, pending = concurrent.futures.wait(
+                in_flight,
+                timeout=self._shutdown_timeout_s,
             )
-            if is_eof:
-                break
-            if exceeded:
-                err_resp = _jsonrpc_error(
-                    None,
-                    _JSONRPC_INVALID_REQUEST,
-                    f"Request frame exceeds maximum allowed size ({self._max_frame_bytes} bytes).",
+            for fut in pending:
+                fut.cancel()
+            in_flight = set(pending)
+
+        def _run_tool_call_worker(
+            parsed_msg: Mapping[str, Any],
+            framing: Literal["ndjson", "content_length"],
+        ) -> None:
+            try:
+                resp = self.handle_message(parsed_msg)
+            except Exception as exc:
+                raw_id = parsed_msg.get("id")
+                safe_id = raw_id if not isinstance(raw_id, bool) and isinstance(raw_id, (str, int)) else None
+                resp = _jsonrpc_error(
+                    safe_id,
+                    _JSONRPC_INTERNAL_ERROR,
+                    f"Tool execution failed ({type(exc).__name__}).",
                 )
-                self._write_response(out_stream, err_resp, framing="ndjson", out_is_text=out_is_text)
-                continue
+            if resp is not None:
+                self._write_response(
+                    out_stream, resp, framing=framing, out_is_text=out_is_text
+                )
 
-            assert line is not None
-            stripped = line.strip()
-            if not stripped:
-                continue
+        def _dispatch_frame(
+            payload: bytes,
+            framing: Literal["ndjson", "content_length"],
+        ) -> None:
+            nonlocal in_flight
+            if in_flight:
+                in_flight = {f for f in in_flight if not f.done()}
+            parsed, parse_err = self._parse_raw_frame(payload)
+            if parse_err is not None:
+                self._write_response(
+                    out_stream, parse_err, framing=framing, out_is_text=out_is_text
+                )
+                return
+            if self._is_concurrent_tool_call(parsed):
+                fut = executor.submit(_run_tool_call_worker, parsed, framing)
+                in_flight.add(fut)
+                return
+            if isinstance(parsed, Mapping) and parsed.get("method") == "shutdown":
+                _drain_in_flight()
+            resp = self.handle_message(parsed)
+            if resp is not None:
+                self._write_response(
+                    out_stream, resp, framing=framing, out_is_text=out_is_text
+                )
 
-            # Detect LSP/MCP `Content-Length:` header framing vs NDJSON.
-            low_line = stripped.lower()
-            if low_line.startswith(b"content-length:") or (
-                not stripped.startswith((b"{", b"[")) and b":" in stripped
-            ):
-                headers: dict[str, str] = {}
-                cur_line = stripped
-                header_err = False
-                for _ in range(_MAX_HEADER_LINES):
-                    if len(cur_line) > _MAX_HEADER_LINE_BYTES:
-                        header_err = True
-                        break
-                    colon = cur_line.find(b":")
-                    if colon <= 0:
-                        header_err = True
-                        break
-                    hk = cur_line[:colon].decode("ascii", errors="replace").strip().lower()
-                    hv = cur_line[colon + 1 :].decode("ascii", errors="replace").strip()
-                    headers[hk] = hv
-
-                    nxt_line, nxt_eof, nxt_exc = _readline_bounded_bytes(
-                        in_stream, _MAX_HEADER_LINE_BYTES, is_text=in_is_text
-                    )
-                    if nxt_eof:
-                        return 0
-                    if nxt_exc or nxt_line is None:
-                        header_err = True
-                        break
-                    if nxt_line in (b"\r\n", b"\n") or not nxt_line.strip():
-                        break
-                    cur_line = nxt_line.strip()
-                else:
-                    header_err = True
-
-                cl_raw = headers.get("content-length", "")
-                if header_err or not cl_raw.isdigit():
-                    err_resp = _jsonrpc_error(
-                        None, _JSONRPC_INVALID_REQUEST, "Malformed Content-Length header."
-                    )
-                    self._write_response(
-                        out_stream, err_resp, framing="content_length", out_is_text=out_is_text
-                    )
-                    if header_err:
-                        break
-                    continue
-
-                content_length = int(cl_raw)
-                if content_length > self._max_frame_bytes:
+        try:
+            while True:
+                line, is_eof, exceeded = _readline_bounded_bytes(
+                    in_stream, self._max_frame_bytes, is_text=in_is_text
+                )
+                if is_eof:
+                    break
+                if exceeded:
                     err_resp = _jsonrpc_error(
                         None,
                         _JSONRPC_INVALID_REQUEST,
                         f"Request frame exceeds maximum allowed size ({self._max_frame_bytes} bytes).",
                     )
-                    self._write_response(
-                        out_stream, err_resp, framing="content_length", out_is_text=out_is_text
-                    )
-                    # Drain modest oversized frames cleanly; abort on huge DoS Content-Length values.
-                    if content_length <= self._max_frame_bytes * 16:
-                        _drain_exact_bytes(in_stream, content_length, is_text=in_is_text)
+                    self._write_response(out_stream, err_resp, framing="ndjson", out_is_text=out_is_text)
+                    continue
+
+                assert line is not None
+                stripped = line.strip()
+                if not stripped:
+                    continue
+
+                # Detect LSP/MCP `Content-Length:` header framing vs NDJSON.
+                low_line = stripped.lower()
+                if low_line.startswith(b"content-length:") or (
+                    not stripped.startswith((b"{", b"[")) and b":" in stripped
+                ):
+                    headers: dict[str, str] = {}
+                    cur_line = stripped
+                    header_err = False
+                    hit_eof = False
+                    for _ in range(_MAX_HEADER_LINES):
+                        if len(cur_line) > _MAX_HEADER_LINE_BYTES:
+                            header_err = True
+                            break
+                        colon = cur_line.find(b":")
+                        if colon <= 0:
+                            header_err = True
+                            break
+                        hk = cur_line[:colon].decode("ascii", errors="replace").strip().lower()
+                        hv = cur_line[colon + 1 :].decode("ascii", errors="replace").strip()
+                        headers[hk] = hv
+
+                        nxt_line, nxt_eof, nxt_exc = _readline_bounded_bytes(
+                            in_stream, _MAX_HEADER_LINE_BYTES, is_text=in_is_text
+                        )
+                        if nxt_eof:
+                            hit_eof = True
+                            break
+                        if nxt_exc or nxt_line is None:
+                            header_err = True
+                            break
+                        if nxt_line in (b"\r\n", b"\n") or not nxt_line.strip():
+                            break
+                        cur_line = nxt_line.strip()
+                    else:
+                        header_err = True
+
+                    if hit_eof:
+                        break
+
+                    cl_raw = headers.get("content-length", "")
+                    if header_err or not cl_raw.isdigit():
+                        err_resp = _jsonrpc_error(
+                            None, _JSONRPC_INVALID_REQUEST, "Malformed Content-Length header."
+                        )
+                        self._write_response(
+                            out_stream, err_resp, framing="content_length", out_is_text=out_is_text
+                        )
+                        if header_err:
+                            break
                         continue
-                    break
 
-                body = _read_exact_bytes(in_stream, content_length, is_text=in_is_text)
-                if body is None:
-                    break
-                resp = self.handle_raw_bytes(body)
-                if resp is not None:
-                    self._write_response(
-                        out_stream, resp, framing="content_length", out_is_text=out_is_text
-                    )
-                continue
+                    content_length = int(cl_raw)
+                    if content_length > self._max_frame_bytes:
+                        err_resp = _jsonrpc_error(
+                            None,
+                            _JSONRPC_INVALID_REQUEST,
+                            f"Request frame exceeds maximum allowed size ({self._max_frame_bytes} bytes).",
+                        )
+                        self._write_response(
+                            out_stream, err_resp, framing="content_length", out_is_text=out_is_text
+                        )
+                        # Drain modest oversized frames cleanly; abort on huge DoS Content-Length values.
+                        if content_length <= self._max_frame_bytes * 16:
+                            _drain_exact_bytes(in_stream, content_length, is_text=in_is_text)
+                            continue
+                        break
 
-            # NDJSON frame
-            resp = self.handle_raw_bytes(stripped)
-            if resp is not None:
-                self._write_response(out_stream, resp, framing="ndjson", out_is_text=out_is_text)
+                    body = _read_exact_bytes(in_stream, content_length, is_text=in_is_text)
+                    if body is None:
+                        break
+                    _dispatch_frame(body, "content_length")
+                    continue
+
+                # NDJSON frame
+                _dispatch_frame(stripped, "ndjson")
+        finally:
+            _drain_in_flight()
+            executor.shutdown(wait=not in_flight, cancel_futures=bool(in_flight))
 
         return 0
 

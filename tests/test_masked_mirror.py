@@ -1719,6 +1719,74 @@ class SeatbeltSandboxTests(unittest.TestCase):
             )
             self.assertNotEqual(open_res.returncode, 0, "open (LaunchServices) must be denied by macOS Seatbelt")
 
+    def test_sync_preserves_source_mtime_with_atomic_0600_nofollow(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            (src / "notes").mkdir(parents=True)
+
+            older_src = src / "notes" / "older.md"
+            newer_src = src / "notes" / "newer.md"
+            older_src.write_text("# Older Note\nSpoke with Alice Mercer.\n", encoding="utf-8")
+            newer_src.write_text("# Newer Note\nSpoke with Bob Lindholm.\n", encoding="utf-8")
+
+            older_ns = 1_700_000_000_000_000_000
+            newer_ns = 1_710_000_000_000_000_000
+            os.utime(older_src, ns=(older_ns, older_ns))
+            os.utime(newer_src, ns=(newer_ns, newer_ns))
+
+            cfg = ProjectMirrorConfig(
+                project_id="mtime-preserve-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="vault",
+            )
+            res = sync_project_mirror(cfg)
+            self.assertEqual(res.synced_files, 2)
+
+            older_mir = mir / "notes" / "older.md"
+            newer_mir = mir / "notes" / "newer.md"
+            self.assertTrue(older_mir.is_file() and not older_mir.is_symlink())
+            self.assertTrue(newer_mir.is_file() and not newer_mir.is_symlink())
+
+            older_src_st = os.stat(older_src)
+            newer_src_st = os.stat(newer_src)
+            older_mir_st = os.lstat(older_mir)
+            newer_mir_st = os.lstat(newer_mir)
+
+            # Permissions stay strictly 0600 and chronology matches source mtimes.
+            self.assertEqual(stat.S_IMODE(older_mir_st.st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(newer_mir_st.st_mode), 0o600)
+            self.assertAlmostEqual(older_mir_st.st_mtime, older_src_st.st_mtime, delta=0.01)
+            self.assertAlmostEqual(newer_mir_st.st_mtime, newer_src_st.st_mtime, delta=0.01)
+            self.assertLess(older_mir_st.st_mtime_ns, newer_mir_st.st_mtime_ns)
+
+            # Symlink targets are still refused fail-closed when preserve_mtime_ns is passed.
+            sym_target = mir / "notes" / "symlink.md"
+            sym_target.symlink_to(older_mir)
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._atomic_write_nofollow(
+                    sym_target,
+                    b"blocked",
+                    file_mode=0o600,
+                    preserve_mtime_ns=older_ns,
+                )
+
+            # Unsupported fd-utime platforms fail open cleanly without aborting atomic write.
+            fallback_file = mir / "notes" / "fallback.md"
+            with mock.patch("gateway.core.masked_mirror.os.utime", side_effect=NotImplementedError):
+                masked_mirror._atomic_write_nofollow(
+                    fallback_file,
+                    b"ok",
+                    file_mode=0o600,
+                    preserve_mtime_ns=older_ns,
+                )
+            self.assertEqual(fallback_file.read_bytes(), b"ok")
+            self.assertEqual(stat.S_IMODE(os.lstat(fallback_file).st_mode), 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

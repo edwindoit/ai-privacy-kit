@@ -16,6 +16,8 @@ import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
@@ -1691,6 +1693,170 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 self.assertEqual(res.error_code, "invalid_params", f"Expected invalid_params for {argv!r}")
                 self.assertIn("blocked by sandbox_exec security policy", res.text)
             self.assertEqual(exec_calls, [], "Denied binaries must never invoke sandbox executor")
+
+    def test_serve_stdio_concurrent_tool_calls_parallel_and_thread_safe(self) -> None:
+        active_lock = threading.Lock()
+        active_count = 0
+        peak_concurrency = 0
+        shield_events: list[dict[str, Any]] = []
+        shield_log = LocalShieldEventLog()
+
+        def slow_comms(query: str, top_k: int, scope: str = "work") -> list[dict[str, str]]:
+            nonlocal active_count, peak_concurrency
+            with active_lock:
+                active_count += 1
+                peak_concurrency = max(peak_concurrency, active_count)
+            try:
+                time.sleep(0.15)
+                if "alpha" in query.lower():
+                    return [
+                        {
+                            "title": "Alpha sync",
+                            "snippet": (
+                                "Update from Alice Mercer (alice@acme-work.example) "
+                                "and Clara Vance (clara@acme-work.example)."
+                            ),
+                        }
+                    ]
+                return [
+                    {
+                        "title": "Beta sync",
+                        "snippet": (
+                            "Update from Bob Lindholm (bob@acme-work.example) "
+                            "and Clara Vance (clara@acme-work.example)."
+                        ),
+                    }
+                ]
+            finally:
+                with active_lock:
+                    active_count -= 1
+
+        def slow_threads(query: str, top_k: int) -> list[dict[str, str]]:
+            nonlocal active_count, peak_concurrency
+            with active_lock:
+                active_count += 1
+                peak_concurrency = max(peak_concurrency, active_count)
+            try:
+                time.sleep(0.15)
+                return [
+                    {
+                        "title": "Design thread",
+                        "snippet": (
+                            "Notes by Dana Vermeer (dana@client-alpha.example) "
+                            "with Clara Vance (clara@acme-work.example)."
+                        ),
+                    }
+                ]
+            finally:
+                with active_lock:
+                    active_count -= 1
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(),
+            comms_search_fn=slow_comms,
+            thread_search_fn=slow_threads,
+            on_shield_event=shield_events.append,
+            shield_event_log=shield_log,
+        )
+        server = PrivacyMcpServer(handlers)
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {
+                "jsonrpc": "2.0",
+                "id": "call-1",
+                "method": "tools/call",
+                "params": {"name": "search_comms", "arguments": {"query": "alpha", "scope": "work"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "call-2",
+                "method": "tools/call",
+                "params": {"name": "search_threads", "arguments": {"query": "design"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "call-3",
+                "method": "tools/call",
+                "params": {"name": "search_comms", "arguments": {"query": "beta", "scope": "work"}},
+            },
+            {"jsonrpc": "2.0", "id": "ping-1", "method": "ping"},
+        ]
+        stdin = io.BytesIO(
+            b"".join((json.dumps(r) + "\n").encode("utf-8") for r in reqs)
+        )
+        stdout = io.BytesIO()
+
+        t0 = time.monotonic()
+        rc = server.serve_stdio(stdin, stdout)
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(server.initialized)
+        # 3 calls x 0.15s = 0.45s serial; concurrent dispatch should finish well under 0.38s.
+        self.assertLess(elapsed, 0.38, f"Expected parallel execution <0.38s, got {elapsed:.3f}s")
+        self.assertGreaterEqual(peak_concurrency, 2, "Expected overlapping connector execution")
+
+        raw_out = stdout.getvalue().decode("utf-8")
+        # Every line must be a valid, uncorrupted JSON-RPC response frame.
+        lines = [ln for ln in raw_out.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 5)
+        by_id: dict[Any, dict[str, Any]] = {}
+        for ln in lines:
+            frame = json.loads(ln)
+            self.assertEqual(frame.get("jsonrpc"), "2.0")
+            by_id[frame["id"]] = frame
+
+        self.assertEqual(set(by_id.keys()), {"init", "call-1", "call-2", "call-3", "ping-1"})
+        self.assertEqual(by_id["ping-1"]["result"], {})
+
+        # Zero raw PII may leak in stdout.
+        for raw_pii in (
+            "Alice Mercer",
+            "Bob Lindholm",
+            "Clara Vance",
+            "Dana Vermeer",
+            "alice@acme-work.example",
+            "bob@acme-work.example",
+            "clara@acme-work.example",
+            "dana@client-alpha.example",
+        ):
+            self.assertNotIn(raw_pii, raw_out)
+
+        # Every Airlock token must rehydrate cleanly with zero lost mappings.
+        sess = handlers._get_airlock_session(handlers.current_settings())
+        text_1 = by_id["call-1"]["result"]["content"][0]["text"]
+        text_2 = by_id["call-2"]["result"]["content"][0]["text"]
+        text_3 = by_id["call-3"]["result"]["content"][0]["text"]
+
+        for txt in (text_1, text_2, text_3):
+            self.assertIn("<<PERSON_", txt)
+            self.assertIn("<<EMAIL_", txt)
+
+        self.assertIn("Alice Mercer", sess.rehydrate(text_1))
+        self.assertIn("alice@acme-work.example", sess.rehydrate(text_1))
+        self.assertIn("Clara Vance", sess.rehydrate(text_1))
+        self.assertIn("Dana Vermeer", sess.rehydrate(text_2))
+        self.assertIn("dana@client-alpha.example", sess.rehydrate(text_2))
+        self.assertIn("Clara Vance", sess.rehydrate(text_2))
+        self.assertIn("Bob Lindholm", sess.rehydrate(text_3))
+        self.assertIn("bob@acme-work.example", sess.rehydrate(text_3))
+        self.assertIn("Clara Vance", sess.rehydrate(text_3))
+
+        # Shared entity receives one consistent token across concurrent calls.
+        clara_tokens = [
+            tok for tok, real in sess.vault.mask_to_real.items() if real == "Clara Vance"
+        ]
+        self.assertEqual(len(clara_tokens), 1, f"Expected single token for Clara Vance, got {clara_tokens!r}")
+        clara_token = clara_tokens[0]
+        self.assertIn(clara_token, text_1)
+        self.assertIn(clara_token, text_2)
+        self.assertIn(clara_token, text_3)
+
+        # Shield event emissions remained consistent across worker threads.
+        self.assertEqual(len(shield_events), 3)
+        self.assertEqual(len(shield_log.snapshot()), 3)
 
 
 if __name__ == "__main__":

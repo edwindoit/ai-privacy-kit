@@ -24,6 +24,8 @@ Security & privacy invariants:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import http.server
 import ipaddress
@@ -122,6 +124,7 @@ DEFAULT_PROXY_PORT = 8787
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_MAX_SSE_STREAM_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_MAX_GUIDE_HTML_BYTES = 512 * 1024  # 512 KiB
 DEFAULT_REQUEST_TIMEOUT_S = 30.0
 DEFAULT_SESSION_TTL_S = 1800.0  # 30 minutes
 MIN_BEARER_TOKEN_LEN = 24
@@ -143,6 +146,7 @@ _IDENTIFIER_HINT_RE = re.compile(
     r"(?:\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b"
     r"|(?<!\d)\+[1-9]\d{0,2}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}(?!\d))"
 )
+_INLINE_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
 
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
@@ -210,6 +214,87 @@ def _parse_bounded_ascii_uint(raw: str, *, max_digits: int = MAX_UINT_DIGITS) ->
     if not (raw.isascii() and raw.isdigit()):
         return None
     return int(raw)
+
+
+def _architecture_guide_csp_header(html_doc: str) -> str:
+    """Compute a strict SHA-256 CSP header matching all inline ``<script>`` blocks."""
+    scripts = _INLINE_SCRIPT_RE.findall(html_doc)
+    if scripts:
+        script_src = " ".join(
+            f"'sha256-{base64.b64encode(hashlib.sha256(body.encode('utf-8')).digest()).decode('ascii')}'"
+            for body in scripts
+        )
+    else:
+        script_src = "'none'"
+    return (
+        f"default-src 'none'; "
+        f"img-src 'self' data:; "
+        f"style-src 'unsafe-inline'; "
+        f"script-src {script_src}; "
+        f"base-uri 'none'; "
+        f"form-action 'none'; "
+        f"frame-ancestors 'self'"
+    )
+
+
+def _load_architecture_guide_html(
+    guide_path: Path | None = None,
+    *,
+    max_bytes: int = DEFAULT_MAX_GUIDE_HTML_BYTES,
+) -> tuple[str, str] | None:
+    """Safely load ``docs/architecture-guide.html`` via ``O_RDONLY | O_NOFOLLOW`` + ``fstat``.
+
+    Returns ``(html_doc, csp_header)`` or ``None`` if the file is absent, non-regular,
+    a symlink, oversized, or invalid UTF-8.
+    """
+    target = (
+        guide_path
+        if guide_path is not None
+        else Path(__file__).resolve().parents[2] / "docs" / "architecture-guide.html"
+    )
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            target,
+            create_missing=False,
+            error_cls=ProxyError,
+            label="architecture guide path",
+        )
+    except (FileNotFoundError, ProxyError, OSError):
+        return None
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, min(65_536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+    try:
+        html_doc = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return html_doc, _architecture_guide_csp_header(html_doc)
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -1425,6 +1510,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         html_text: str,
         *,
         csp: str,
+        frame_options: str = "DENY",
         extra_headers: Mapping[str, str] | None = None,
         close_connection: bool = False,
     ) -> None:
@@ -1435,7 +1521,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self._write_security_headers()
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Security-Policy", csp)
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", frame_options)
         self.send_header("Content-Length", str(len(body)))
         if close_connection:
             self.send_header("Connection", "close")
@@ -1696,6 +1782,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/audit/recent",
             "/dashboard",
             "/v1/audit/dashboard",
+            "/guide",
+            "/architecture",
             "/v1/control/state",
             "/v1/control/models/probe",
         ):
@@ -1996,6 +2084,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
 
+                if route_path in ("/guide", "/architecture"):
+                    loaded = _load_architecture_guide_html()
+                    if loaded is None:
+                        raise _HttpRequestError(
+                            404, "not_found", "not_found", "Architecture guide not found."
+                        )
+                    html_doc, guide_csp = loaded
+                    self._send_html(200, html_doc, csp=guide_csp, frame_options="SAMEORIGIN")
+                    return
+
                 if route_path == "/v1/control/state":
                     self._send_json(200, self._build_control_state_payload())
                     return
@@ -2237,6 +2335,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/audit/recent",
                     "/dashboard",
                     "/v1/audit/dashboard",
+                    "/guide",
+                    "/architecture",
                     "/v1/control/state",
                     "/v1/control/models/probe",
                 ):

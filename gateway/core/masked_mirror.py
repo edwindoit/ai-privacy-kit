@@ -1155,6 +1155,7 @@ def _atomic_write_nofollow(
     *,
     file_mode: int = 0o600,
     dir_mode: int | None = None,
+    preserve_mtime_ns: int | None = None,
     label: str = "file",
 ) -> None:
     """Atomically write `data` to `target` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod` + `fsync`."""
@@ -1196,6 +1197,16 @@ def _atomic_write_nofollow(
                 if n <= 0:
                     raise MirrorSecurityError(f"Short write while saving {label}.")
                 written += n
+            if (
+                preserve_mtime_ns is not None
+                and not isinstance(preserve_mtime_ns, bool)
+                and isinstance(preserve_mtime_ns, int)
+                and preserve_mtime_ns >= 0
+            ):
+                try:
+                    os.utime(fd, ns=(preserve_mtime_ns, preserve_mtime_ns))
+                except (OSError, NotImplementedError, TypeError):
+                    pass
             os.fsync(fd)
         except Exception:
             os.close(fd)
@@ -3194,6 +3205,7 @@ def sync_project_mirror(
             mir_path,
             masked_text.encode("utf-8"),
             file_mode=0o600,
+            preserve_mtime_ns=st.st_mtime_ns,
             label=f"mirror file {mir_rel}",
         )
         active_mirror_paths.add(mir_rel)

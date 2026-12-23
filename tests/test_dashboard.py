@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -53,6 +54,7 @@ from gateway.core.proxy import (  # noqa: E402
     ProxyConfig,
     UpstreamRequest,
     UpstreamResult,
+    _load_architecture_guide_html,
 )
 from gateway.core.router import TierAvailability  # noqa: E402
 from gateway.core.telemetry import (  # noqa: E402
@@ -1394,6 +1396,76 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     body=json.dumps({"mirror_strict_allowlist": ["../escape.md"]}).encode("utf-8"),
                 )
                 self.assertEqual(st_bad, 400)
+            finally:
+                srv.shutdown()
+
+    def test_architecture_guide_endpoints_csp_and_hygiene(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = PrivacyProxyServer(
+                ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=root / "audit.v2.jsonl",
+                    control_settings_path=root / "control.json",
+                )
+            )
+            srv.start()
+            try:
+                for route in ("/guide", "/architecture"):
+                    st, hdrs, body = _http_call(srv, "GET", route)
+                    self.assertEqual(st, 200, f"GET {route} must return 200")
+                    self.assertIn("text/html", hdrs.get("content-type", ""))
+                    self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+                    self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+                    self.assertEqual(hdrs.get("cache-control"), "no-store")
+                    self.assertEqual(hdrs.get("x-frame-options"), "SAMEORIGIN")
+
+                    html_doc = body.decode("utf-8")
+                    self.assertIn("<!DOCTYPE html>", html_doc)
+                    self.assertIn('<meta name="referrer" content="no-referrer">', html_doc)
+                    self.assertIn("html, body { background: transparent; }", html_doc)
+                    self.assertIn(
+                        "html.standalone, html.standalone body { background: var(--page); }",
+                        html_doc,
+                    )
+
+                    scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
+                    self.assertEqual(len(scripts), 1)
+                    expected_hash = base64.b64encode(
+                        hashlib.sha256(scripts[0].encode("utf-8")).digest()
+                    ).decode("ascii")
+                    csp = hdrs.get("content-security-policy", "")
+                    self.assertIn("default-src 'none'", csp)
+                    self.assertIn(f"script-src 'sha256-{expected_hash}'", csp)
+                    self.assertIn("style-src 'unsafe-inline'", csp)
+                    self.assertIn("base-uri 'none'", csp)
+                    self.assertIn("form-action 'none'", csp)
+                    self.assertIn("frame-ancestors 'self'", csp)
+
+                    st_post, hdrs_post, _ = _http_call(
+                        srv,
+                        "POST",
+                        route,
+                        body=b"{}",
+                    )
+                    self.assertEqual(st_post, 405, f"POST {route} must return 405")
+                    self.assertEqual(hdrs_post.get("allow"), "GET")
+
+                # Missing file in a stripped install returns clean 404 JSON
+                self.assertIsNone(_load_architecture_guide_html(root / "does-not-exist.html"))
+                real_file = root / "real.html"
+                real_file.write_text("<html><body>ok</body></html>", encoding="utf-8")
+                sym_file = root / "sym.html"
+                sym_file.symlink_to(real_file)
+                self.assertIsNone(_load_architecture_guide_html(sym_file))
+
+                with mock.patch("gateway.core.proxy._load_architecture_guide_html", return_value=None):
+                    st_404, hdrs_404, body_404 = _http_call(srv, "GET", "/guide")
+                    self.assertEqual(st_404, 404)
+                    self.assertIn("application/json", hdrs_404.get("content-type", ""))
+                    err_obj = json.loads(body_404.decode("utf-8"))
+                    self.assertEqual(err_obj["error"]["code"], "not_found")
             finally:
                 srv.shutdown()
 
