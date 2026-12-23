@@ -407,7 +407,9 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 return (200, html.encode("utf-8"))
             page = (
                 "<html><head><title>Public Guide</title></head>"
-                "<body><p>Guide by Clara Vance (clara@example.org) key sk-proj-syntheticKey1234567890abcd.</p></body></html>"
+                "<body><p>Comprehensive public developer reference guide authored by Clara Vance "
+                "(clara@example.org) documenting sample rotation patterns and key "
+                "sk-proj-syntheticKey1234567890abcd for integration testing.</p></body></html>"
             )
             return (200, page.encode("utf-8"))
 
@@ -2369,6 +2371,403 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 self.assertIn("strict_file_blocked", r_nl.text)
                 self.assertNotIn("bloedonderzoek", r_nl.text)
                 self.assertNotIn("Belastingaangifte", r_nl.text)
+
+
+class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
+    def test_web_fetch_js_shell_falls_back_to_read_only_browser_and_masks_pii(self) -> None:
+        browse_calls: list[tuple[str, str, str]] = []
+
+        def fake_fetch(url: str, max_chars: int = 12000) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "status": "ok",
+                "text": "JavaScript is not available. Please enable JavaScript to view this page.",
+                "bytes_outbound": 48,
+            }
+
+        def fake_browse(url: str, goal: str, interaction_mode: str = "read_only") -> dict[str, Any]:
+            browse_calls.append((url, goal, interaction_mode))
+            return {
+                "ok": True,
+                "status": "ok",
+                "text": (
+                    "Rendered SPA article by Clara Vance (clara@example.org) "
+                    "with token sk-proj-syntheticKey1234567890abcd and summary link https://example.org/docs."
+                ),
+                "bytes_outbound": 192,
+            }
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="interactive_confirm",
+            ),
+            web_fetch_fn=fake_fetch,
+            web_browse_fn=fake_browse,
+            resolve_public_dns=False,
+        )
+
+        res = handlers.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(res.ok)
+        self.assertEqual(len(browse_calls), 1)
+        self.assertEqual(browse_calls[0][0], "https://example.org/post/123")
+        self.assertEqual(
+            browse_calls[0][1],
+            "Extract the full rendered text content and key links from this public page.",
+        )
+        # Always strictly read_only even when ControlCenter allows interactive_confirm!
+        self.assertEqual(browse_calls[0][2], "read_only")
+        self.assertEqual(res.bytes_outbound, 192)
+        self.assertIn("<untrusted_web_page", res.text)
+        self.assertIn("Rendered SPA article by", res.text)
+        self.assertIn("https://example.org/docs", res.text)
+        self.assertNotIn("Clara Vance", res.text)
+        self.assertNotIn("clara@example.org", res.text)
+        self.assertNotIn("sk-proj-syntheticKey1234567890abcd", res.text)
+        self.assertIn("<<PERSON_", res.text)
+        self.assertIn("<<EMAIL_", res.text)
+        self.assertIn("[SECRET_REDACTED]", res.text)
+
+    def test_web_fetch_http_error_without_captcha_falls_back_to_read_only_browser(self) -> None:
+        browse_calls: list[tuple[str, str, str]] = []
+
+        def fake_fetch(url: str, max_chars: int = 12000) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "status": "http_403",
+                "error": "http_403",
+                "text": "",
+                "bytes_outbound": 30,
+            }
+
+        def fake_browse(url: str, goal: str, mode: str) -> dict[str, Any]:
+            browse_calls.append((url, goal, mode))
+            return {
+                "ok": True,
+                "status": "ok",
+                "text": "Public changelog rendered for Jonas Mercer (jonas@example.org).",
+                "bytes_outbound": 88,
+            }
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=fake_fetch,
+            web_browse_fn=fake_browse,
+            resolve_public_dns=False,
+        )
+        res = handlers.call_tool("web_fetch", {"url": "https://example.org/post/456"})
+        self.assertTrue(res.ok)
+        self.assertEqual(len(browse_calls), 1)
+        self.assertEqual(browse_calls[0][2], "read_only")
+        self.assertIn("Public changelog rendered", res.text)
+        self.assertNotIn("Jonas Mercer", res.text)
+        self.assertNotIn("jonas@example.org", res.text)
+
+    def test_web_fetch_never_falls_back_on_captcha_or_antibot_challenges(self) -> None:
+        captcha_payloads: list[dict[str, Any]] = [
+            {
+                "ok": True,
+                "status": "ok",
+                "text": "Please verify you are human to continue. JavaScript is not available.",
+                "bytes_outbound": 40,
+            },
+            {
+                "ok": True,
+                "status": "ok",
+                "text": "Just a moment... Checking your browser before accessing example.org (Cloudflare Turnstile).",
+                "bytes_outbound": 40,
+            },
+            {
+                "ok": True,
+                "status": "ok",
+                "text": "Attention Required! | Cloudflare - Please complete the hCaptcha check.",
+                "bytes_outbound": 40,
+            },
+            {
+                "ok": False,
+                "status": "antibot_blocked",
+                "error": "antibot_challenge",
+                "text": "",
+                "bytes_outbound": 40,
+            },
+            {
+                "ok": False,
+                "status": "http_403",
+                "error": "DDoS protection / reCAPTCHA challenge required",
+                "text": "",
+                "bytes_outbound": 40,
+            },
+        ]
+
+        for idx, payload in enumerate(captcha_payloads):
+            browse_calls: list[Any] = []
+
+            def _browse(url: str, goal: str, interaction_mode: str = "read_only") -> dict[str, Any]:
+                browse_calls.append((url, goal, interaction_mode))
+                return {"ok": True, "status": "ok", "text": "Should never run"}
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    web_search_policy_mode="auto_minimize",
+                    browser_interaction_mode="read_only",
+                ),
+                web_fetch_fn=lambda url, max_chars=12000, p=payload: p,
+                web_browse_fn=_browse,
+                resolve_public_dns=False,
+            )
+            handlers.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+            self.assertEqual(browse_calls, [], f"CAPTCHA payload #{idx} must NEVER invoke web_browse_fn")
+
+        # Also verify rendered browser output containing a CAPTCHA challenge is NOT bypassed/masked away.
+        handlers_wb_cap = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=lambda url, max_chars=12000: {
+                "ok": True,
+                "status": "ok",
+                "text": "Please enable JavaScript to continue.",
+                "bytes_outbound": 30,
+            },
+            web_browse_fn=lambda url, goal, interaction_mode="read_only": {
+                "ok": True,
+                "status": "ok",
+                "text": "Verify you are human — Cloudflare Turnstile challenge.",
+                "bytes_outbound": 50,
+            },
+            resolve_public_dns=False,
+        )
+        res_wb_cap = handlers_wb_cap.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(res_wb_cap.is_error)
+        self.assertEqual(res_wb_cap.error_code, "disabled_by_policy")
+        self.assertIn("CAPTCHA", res_wb_cap.text)
+
+    def test_web_fetch_fallback_respects_browser_mode_and_allowed_domains(self) -> None:
+        shell_fetch = lambda url, max_chars=12000: {
+            "ok": True,
+            "status": "ok",
+            "text": "JavaScript is not available. Please enable JavaScript.",
+            "bytes_outbound": 35,
+        }
+
+        # 1. browser_interaction_mode="off" -> never invokes web_browse_fn
+        calls_off: list[Any] = []
+        h_off = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="off",
+            ),
+            web_fetch_fn=shell_fetch,
+            web_browse_fn=lambda u, g, interaction_mode="read_only": calls_off.append((u, g, interaction_mode)) or {"ok": True, "text": "x"},
+            resolve_public_dns=False,
+        )
+        r_off = h_off.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(r_off.ok)
+        self.assertEqual(calls_off, [])
+        self.assertIn("JavaScript is not available", r_off.text)
+
+        # 2. browser_allowed_domains excludes host -> never invokes web_browse_fn
+        calls_dom: list[Any] = []
+        h_dom = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+                browser_allowed_domains=("allowed.example.net",),
+            ),
+            web_fetch_fn=shell_fetch,
+            web_browse_fn=lambda u, g, interaction_mode="read_only": calls_dom.append((u, g, interaction_mode)) or {"ok": True, "text": "x"},
+            resolve_public_dns=False,
+        )
+        r_dom = h_dom.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(r_dom.ok)
+        self.assertEqual(calls_dom, [])
+
+        # 3. Subdomain matching browser_allowed_domains IS allowed to fall back
+        r_sub = h_dom.call_tool("web_fetch", {"url": "https://sub.allowed.example.net/post/123"})
+        self.assertTrue(r_sub.ok)
+        self.assertEqual(len(calls_dom), 1)
+        self.assertEqual(calls_dom[0][2], "read_only")
+
+    def test_web_fetch_never_falls_back_on_blocked_leak_or_ssrf_blocked(self) -> None:
+        for blocked_status, expected_err in (
+            ("blocked_leak", "blocked_leak"),
+            ("ssrf_blocked", "disabled_by_policy"),
+            ("disabled", "disabled_by_policy"),
+        ):
+            browse_calls: list[Any] = []
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    web_search_policy_mode="auto_minimize",
+                    browser_interaction_mode="read_only",
+                ),
+                web_fetch_fn=lambda url, max_chars=12000, st=blocked_status: {
+                    "ok": False,
+                    "status": st,
+                    "text": "",
+                    "bytes_outbound": 0,
+                },
+                web_browse_fn=lambda u, g, interaction_mode="read_only": browse_calls.append(u) or {
+                    "ok": True,
+                    "text": "Should never run",
+                },
+                resolve_public_dns=False,
+            )
+            res = handlers.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+            self.assertTrue(res.is_error)
+            self.assertEqual(res.error_code, expected_err)
+            self.assertEqual(browse_calls, [], f"Status {blocked_status} must NEVER invoke web_browse_fn")
+
+        # Also verify URL-level SSRF / leak blocks never invoke web_browse_fn
+        browse_calls_pre: list[Any] = []
+        h_pre = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=lambda url, max_chars=12000: {"ok": True, "status": "ok", "text": "short"},
+            web_browse_fn=lambda u, g, interaction_mode="read_only": browse_calls_pre.append(u) or {"ok": True, "text": "x"},
+            resolve_public_dns=False,
+        )
+        self.assertEqual(
+            h_pre.call_tool("web_fetch", {"url": "http://127.0.0.1/secret"}).error_code,
+            "disabled_by_policy",
+        )
+        self.assertEqual(
+            h_pre.call_tool("web_fetch", {"url": "https://example.org/?email=alice@example.org"}).error_code,
+            "blocked_leak",
+        )
+        self.assertEqual(browse_calls_pre, [])
+
+    def test_web_fetch_clamps_positive_max_chars_and_rejects_invalid_values(self) -> None:
+        seen_max: list[int] = []
+
+        def fake_fetch(url: str, max_chars: int = 12000) -> dict[str, Any]:
+            seen_max.append(max_chars)
+            return {
+                "ok": True,
+                "status": "ok",
+                "text": "Q" * 50000,
+                "bytes_outbound": 30,
+            }
+
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(web_search_policy_mode="auto_minimize"),
+            web_fetch_fn=fake_fetch,
+            resolve_public_dns=False,
+        )
+
+        # Positive values above 40000 clamp to 40000; below 256 clamp to 256
+        r_hi = handlers.call_tool("web_fetch", {"url": "https://example.org/doc", "max_chars": 60000})
+        self.assertTrue(r_hi.ok)
+        self.assertEqual(seen_max[-1], 40000)
+        self.assertEqual(r_hi.text.count("Q"), 40000)
+
+        r_lo = handlers.call_tool("web_fetch", {"url": "https://example.org/doc", "max_chars": 100})
+        self.assertTrue(r_lo.ok)
+        self.assertEqual(seen_max[-1], 256)
+        self.assertEqual(r_lo.text.count("Q"), 256)
+
+        # Zero, negative, booleans, and non-integers still fail with invalid_params
+        for bad_val in (0, -5, True, False, "abc", 12.5, None):
+            r_bad = handlers.call_tool("web_fetch", {"url": "https://example.org/doc", "max_chars": bad_val})
+            self.assertTrue(r_bad.is_error, f"Expected invalid_params for {bad_val!r}")
+            self.assertEqual(r_bad.error_code, "invalid_params", f"Wrong code for {bad_val!r}")
+            self.assertIn("max_chars must be a positive integer (256..40000).", r_bad.text)
+
+    def test_web_fetch_gracefully_keeps_original_outcome_when_browser_fallback_fails(self) -> None:
+        # 1. Original ok=True JS shell preserved when web_browse_fn raises
+        h_raise = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=lambda url, max_chars=12000: {
+                "ok": True,
+                "status": "ok",
+                "text": "Please enable JavaScript to continue.",
+                "bytes_outbound": 25,
+            },
+            web_browse_fn=lambda u, g, interaction_mode="read_only": (_ for _ in ()).throw(RuntimeError("browser crashed")),
+            resolve_public_dns=False,
+        )
+        r_raise = h_raise.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(r_raise.ok)
+        self.assertIn("Please enable JavaScript to continue.", r_raise.text)
+        self.assertIn("<untrusted_web_page", r_raise.text)
+
+        # 2. Original ok=False HTTP error preserved when web_browse_fn returns ok=False
+        h_fail = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=lambda url, max_chars=12000: {
+                "ok": False,
+                "status": "http_406",
+                "text": "",
+                "bytes_outbound": 25,
+            },
+            web_browse_fn=lambda u, g, interaction_mode="read_only": {
+                "ok": False,
+                "status": "timeout",
+                "error": "navigation timed out",
+            },
+            resolve_public_dns=False,
+        )
+        r_fail = h_fail.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(r_fail.is_error)
+        self.assertEqual(r_fail.error_code, "disabled_by_policy")
+        self.assertIn("http_406", r_fail.text)
+
+        # 3. web_browse_fn lacking interaction_mode param is skipped cleanly without crashing
+        bad_sig_calls: list[Any] = []
+        h_sig = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_fetch_fn=lambda url, max_chars=12000: {
+                "ok": True,
+                "status": "ok",
+                "text": "Please enable JavaScript to continue.",
+                "bytes_outbound": 25,
+            },
+            web_browse_fn=lambda u, g: bad_sig_calls.append((u, g)) or {"ok": True, "text": "x"},
+            resolve_public_dns=False,
+        )
+        r_sig = h_sig.call_tool("web_fetch", {"url": "https://example.org/post/123"})
+        self.assertTrue(r_sig.ok)
+        self.assertEqual(bad_sig_calls, [])
+
+    def test_web_browse_preserves_up_to_40000_chars_with_masking(self) -> None:
+        long_text = ("Public section text with Clara Vance (clara@example.org). " + ("B" * 39900))
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+            ),
+            web_browse_fn=lambda u, g, interaction_mode="read_only": {
+                "ok": True,
+                "status": "ok",
+                "text": long_text,
+                "bytes_outbound": 100,
+            },
+            resolve_public_dns=False,
+        )
+        res = handlers.call_tool(
+            "web_browse",
+            {"url": "https://example.org/long", "goal": "Read full article", "interaction_mode": "read_only"},
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.text.count("B"), 39900)
+        self.assertNotIn("Clara Vance", res.text)
+        self.assertNotIn("clara@example.org", res.text)
+        self.assertIn("<<PERSON_", res.text)
+        self.assertIn("<<EMAIL_", res.text)
 
 
 if __name__ == "__main__":
