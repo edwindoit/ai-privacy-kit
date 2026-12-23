@@ -2391,6 +2391,126 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertIn(sibling_cfg.source_root, captured_deny[0])
             self.assertIn(sibling_cfg.state_dir, captured_deny[0])
 
+    def test_run_tests_hardening_protected_targets_sibling_denies_symlink_cleanup_and_desktop_post_check(self) -> None:
+        from unittest import mock
+        from gateway.core import sandbox_agent
+        from gateway.core.desktop_agent import DesktopSnapshot
+
+        with tempfile.TemporaryDirectory(prefix="apk-runtests-hard-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="code-rt",
+                profile="code",
+                files={
+                    "tests/test_ok.py": (
+                        "import unittest\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        self.assertEqual(2 + 2, 4)\n"
+                    ),
+                },
+            )
+            sibling_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="vault-rt",
+                profile="vault",
+                files={"notes/private.md": "Sibling vault private content.\n"},
+            )
+            # Create decoy files inside protected dirs so target rejection happens BEFORE existence check.
+            for rel in (".git/test_x.py", "_live/test_x.py", "sub/.agents/test_x.py"):
+                p = code_cfg.mirror_root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x = 1\n", encoding="utf-8")
+
+            # 1. Case-insensitive .git / _live / .agents segments rejected in run_tests target.
+            seen_obs: list[str] = []
+            turn = {"n": 0}
+
+            def llm_bad_targets(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn["n"] += 1
+                if turn["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "run_tests", "args": {"workspace": "code", "runner": "python_unittest", "target": ".GIT/test_x.py"}},
+                                {"tool": "run_tests", "args": {"workspace": "code", "runner": "python_unittest", "target": "_LIVE/test_x.py"}},
+                                {"tool": "run_tests", "args": {"workspace": "code", "runner": "python_unittest", "target": "sub/.AGENTS/test_x.py"}},
+                                {"tool": "desktop_act", "args": {"action": "inspect"}},
+                            ]
+                        }
+                    )
+                seen_obs.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "All blocked."})
+
+            ag_bad = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg), SandboxWorkspace("vault", sibling_cfg)],
+                llm_fn=llm_bad_targets,
+                desktop_act_fn=lambda _a: DesktopSnapshot(app_name="Obsidian", window_title="Secret", text_outline="VaultSecret"),
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_exec=True,
+                    desktop_control_mode="inspect",
+                    circuit_breaker_threshold=10,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            ag_bad.run("Test protected targets and omitted desktop app")
+            self.assertEqual(len(seen_obs), 1)
+            self.assertNotIn("ok=True", seen_obs[0])
+            self.assertNotIn("VaultSecret", seen_obs[0])
+            self.assertIn("unsafe target path", seen_obs[0])
+
+            # 2. run_tests passes sibling_deny_paths AND cleans up newly created symlinks fail-closed!
+            captured_rt_denies: list[tuple[Path, ...]] = []
+
+            def fake_run_tests_sb(
+                argv: Sequence[str],
+                *,
+                config: ProjectMirrorConfig,
+                deny_paths: Sequence[Path | str] = (),
+                **kwargs: Any,
+            ) -> Any:
+                captured_rt_denies.append(tuple(Path(p) for p in deny_paths))
+                (config.mirror_root / "rt_evil_symlink").symlink_to(sibling_cfg.source_root / "notes/private.md")
+                return type(
+                    "_Res",
+                    (),
+                    {"returncode": 0, "stdout": "OK\n", "stderr": "", "timed_out": False},
+                )()
+
+            seen_rt_obs: list[str] = []
+            turn2 = {"n": 0}
+
+            def llm_rt_sym(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn2["n"] += 1
+                if turn2["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "run_tests", "args": {"workspace": "code", "runner": "python_unittest", "target": "tests/test_ok.py"}}
+                            ]
+                        }
+                    )
+                seen_rt_obs.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Symlink blocked."})
+
+            with mock.patch.object(sandbox_agent.sys, "platform", "darwin"):
+                with mock.patch("gateway.core.sandbox_agent.shutil.which", return_value="/usr/bin/sandbox-exec"):
+                    with mock.patch("gateway.core.sandbox_agent.run_in_masked_sandbox", side_effect=fake_run_tests_sb):
+                        ag_rt = MaskedSandboxAgent(
+                            [SandboxWorkspace("code", code_cfg), SandboxWorkspace("vault", sibling_cfg)],
+                            llm_fn=llm_rt_sym,
+                            config=SandboxAgentConfig(max_turns=3, allow_exec=True),
+                        )
+                        ag_rt.run("Run tests")
+
+            self.assertEqual(len(captured_rt_denies), 1)
+            self.assertIn(sibling_cfg.source_root, captured_rt_denies[0])
+            self.assertIn(sibling_cfg.state_dir, captured_rt_denies[0])
+            self.assertFalse((code_cfg.mirror_root / "rt_evil_symlink").is_symlink())
+            self.assertIn("symlink_created", seen_rt_obs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

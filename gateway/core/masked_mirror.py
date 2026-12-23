@@ -372,15 +372,34 @@ STANDARD_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
     ".private-agent",
 )
 
+# Dutch medical/tax body indicators that classify OCR or note bodies as STRICT even under generic filenames.
+_STRICT_DUTCH_BODY_RE = re.compile(
+    r"\b(?:"
+    r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
+    r"medisch|gezondheid|recept|patiënt|zorgverzekering"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Minimal safe inherited environment allowlist for sandboxed commands.
 # Never inherit real host HOME or TMPDIR (synthetic non-identifying values are set instead).
+# PATH is always filtered through `_SANDBOX_ALLOWED_PATH_DIRS` (never inherited verbatim).
 _SANDBOX_SAFE_ENV_KEYS: tuple[str, ...] = (
-    "PATH",
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
     "TERM",
 )
+_SANDBOX_ALLOWED_PATH_DIRS: frozenset[str] = frozenset({
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+})
+_SANDBOX_DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # Shared sandbox_exec command deny list & argv validation constants (used by MCP + Portable Loop).
 MAX_SANDBOX_EXEC_ARGS = 32
@@ -1940,8 +1959,12 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
     if is_strict_folder or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_TOKENS):
         return SensitivityLevel.STRICT
 
+    probe_body = body or text
+    if probe_body and _STRICT_DUTCH_BODY_RE.search(probe_body):
+        return SensitivityLevel.STRICT
+
     text_sens = classify_text_sensitivity(
-        body or text,
+        probe_body,
         rel_path=rel_path,
         is_strict_folder=is_strict_folder,
     )
@@ -4113,6 +4136,8 @@ def build_seatbelt_sandbox_profile(
         "(allow process-info-pidinfo (target self))",
         "(allow process-info-setcontrol (target self))",
         '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+        '(deny sysctl-read (sysctl-name "kern.hostname") (sysctl-name "kern.nisdomainname") (sysctl-name "kern.uuid"))',
+        "(deny iokit-get-properties)",
         "(deny ipc-posix-shm* ipc-sysv*)",
     ]
     if not allow_network:
@@ -4161,6 +4186,11 @@ def build_seatbelt_sandbox_profile(
         "/etc",
         "/var",
         "/tmp",
+    ]
+    if allow_network:
+        readonly_runtime_literals.append("/private/etc/resolv.conf")
+
+    readonly_runtime_metadata_literals: tuple[str, ...] = (
         "/private",
         "/private/etc",
         "/private/var",
@@ -4168,15 +4198,17 @@ def build_seatbelt_sandbox_profile(
         "/private/tmp",
         "/Library",
         "/opt",
-    ]
-    if allow_network:
-        readonly_runtime_literals.append("/private/etc/resolv.conf")
+    )
 
     lines.append("(allow file-read*")
     for rt_path in readonly_runtime_subpaths:
         lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
     for lit_path in readonly_runtime_literals:
         lines.append(f'    (literal "{_escape_seatbelt_str(lit_path)}")')
+    lines.append(")")
+    lines.append("(allow file-read-metadata")
+    for meta_path in readonly_runtime_metadata_literals:
+        lines.append(f'    (literal "{_escape_seatbelt_str(meta_path)}")')
     lines.append(")")
 
     # Explicitly deny Homebrew config/state subdirectories after allowing /opt/homebrew.
@@ -4246,19 +4278,34 @@ def build_seatbelt_sandbox_profile(
     return "\n".join(lines) + "\n"
 
 
+def _filter_safe_sandbox_path(raw_path: str | None) -> str:
+    """Keep only allowlisted system/Homebrew bin directories; never inherit user-home PATH segments."""
+    if not raw_path:
+        return _SANDBOX_DEFAULT_PATH
+    kept: list[str] = []
+    seen: set[str] = set()
+    for seg in raw_path.split(os.pathsep):
+        norm = seg.strip().rstrip("/")
+        if not norm:
+            continue
+        if norm in _SANDBOX_ALLOWED_PATH_DIRS and norm not in seen:
+            seen.add(norm)
+            kept.append(norm)
+    return os.pathsep.join(kept) if kept else _SANDBOX_DEFAULT_PATH
+
+
 def _build_scrubbed_sandbox_env(
     extra_env: Mapping[str, str] | None = None,
     *,
     temp_dir: Path | str | None = None,
 ) -> dict[str, str]:
-    """Construct a minimal scrubbed environment without host HOME/TMPDIR, tokens, or credentials."""
+    """Construct a minimal scrubbed environment without host HOME/TMPDIR, user PATH entries, or credentials."""
     scrubbed: dict[str, str] = {}
     for key in _SANDBOX_SAFE_ENV_KEYS:
         val = os.environ.get(key)
         if val is not None:
             scrubbed[key] = val
-    if "PATH" not in scrubbed:
-        scrubbed["PATH"] = "/usr/bin:/bin:/usr/local/bin"
+    scrubbed["PATH"] = _filter_safe_sandbox_path(os.environ.get("PATH"))
 
     # Never leak real host HOME or per-user TMPDIR into sandboxed processes.
     scrubbed["HOME"] = "/var/empty"
@@ -4394,46 +4441,74 @@ def list_mirror_symlinks(mirror_root: Path) -> frozenset[str]:
     """Return relative POSIX paths of any existing symlinks inside ``mirror_root`` without following links."""
     if not mirror_root.exists() or not mirror_root.is_dir():
         return frozenset()
+    reject_symlinks(mirror_root, error_cls=MirrorSecurityError, label="mirror_root")
     found: set[str] = set()
-    for cur, dirs, files in os.walk(mirror_root, followlinks=False):
-        cur_path = Path(cur)
-        keep_dirs: list[str] = []
-        for dname in dirs:
-            dpath = cur_path / dname
-            try:
-                st = os.lstat(dpath)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                found.add(dpath.relative_to(mirror_root).as_posix())
-            else:
-                keep_dirs.append(dname)
-        dirs[:] = keep_dirs
-        for fname in files:
-            fpath = cur_path / fname
-            try:
-                st = os.lstat(fpath)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                found.add(fpath.relative_to(mirror_root).as_posix())
+    if hasattr(os, "fwalk"):
+        for cur, dirs, files, dirfd in os.fwalk(mirror_root, follow_symlinks=False):
+            cur_path = Path(cur)
+            keep_dirs: list[str] = []
+            for dname in dirs:
+                try:
+                    st = os.lstat(dname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add((cur_path / dname).relative_to(mirror_root).as_posix())
+                else:
+                    keep_dirs.append(dname)
+            dirs[:] = keep_dirs
+            for fname in files:
+                try:
+                    st = os.lstat(fname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add((cur_path / fname).relative_to(mirror_root).as_posix())
+    else:
+        for cur, dirs, files in os.walk(mirror_root, followlinks=False):
+            cur_path = Path(cur)
+            keep_dirs = []
+            for dname in dirs:
+                dpath = cur_path / dname
+                try:
+                    st = os.lstat(dpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add(dpath.relative_to(mirror_root).as_posix())
+                else:
+                    keep_dirs.append(dname)
+            dirs[:] = keep_dirs
+            for fname in files:
+                fpath = cur_path / fname
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    found.add(fpath.relative_to(mirror_root).as_posix())
     return frozenset(found)
 
 
-def _unlink_symlink_nofollow(target: Path, *, mirror_root: Path) -> None:
-    """Safely unlink a symlink leaf inside ``mirror_root`` without following symlinks in parent dirs."""
-    parent = target.parent
-    reject_symlinks(parent, error_cls=MirrorSecurityError, label="mirror symlink parent")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    pfd = os.open(str(parent), flags)
+def _unlink_symlink_nofollow(target: Path, *, mirror_root: Path | None = None) -> None:
+    """Safely unlink a symlink leaf via stepwise ``dir_fd`` + ``O_NOFOLLOW`` (zero intermediate-dir TOCTOU)."""
+    if mirror_root is not None:
+        reject_symlinks(mirror_root, error_cls=MirrorSecurityError, label="mirror_root")
+        mir_real = Path(os.path.realpath(str(mirror_root)))
+        parent_real = Path(os.path.realpath(str(target.parent)))
+        if parent_real != mir_real and not _is_subpath(parent_real, mir_real):
+            raise MirrorSecurityError(f"Refusing symlink unlink outside mirror_root: {target}")
+    pfd, leaf_name = open_parent_dir_nofollow(
+        target,
+        create_missing=False,
+        error_cls=MirrorSecurityError,
+        label="mirror symlink parent",
+        allow_leaf_symlink=True,
+    )
     try:
-        st = os.lstat(target.name, dir_fd=pfd)
+        st = os.lstat(leaf_name, dir_fd=pfd)
         if stat.S_ISLNK(st.st_mode):
-            os.unlink(target.name, dir_fd=pfd)
+            os.unlink(leaf_name, dir_fd=pfd)
     finally:
         os.close(pfd)
 
@@ -4443,19 +4518,29 @@ def cleanup_mirror_symlinks(
     *,
     ignore_relpaths: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
-    """Scan ``mirror_root`` for newly created symlinks, unlink them safely (``O_NOFOLLOW``), and return their relpaths."""
+    """Scan ``mirror_root`` for newly created symlinks, unlink them safely (``O_NOFOLLOW``), and return their relpaths.
+
+    Raises ``MirrorSecurityError`` if any newly created symlink cannot be unlinked.
+    """
     if not mirror_root.exists() or not mirror_root.is_dir():
         return ()
     removed: list[str] = []
+    failed: list[str] = []
     for rel in sorted(list_mirror_symlinks(mirror_root)):
         if rel in ignore_relpaths:
             continue
         target = mirror_root / rel
         try:
             _unlink_symlink_nofollow(target, mirror_root=mirror_root)
-        except (OSError, MirrorSecurityError):
-            pass
-        removed.append(rel)
+            removed.append(rel)
+        except FileNotFoundError:
+            removed.append(rel)
+        except (OSError, MirrorSecurityError) as exc:
+            failed.append(f"{rel} ({type(exc).__name__})")
+    if failed:
+        raise MirrorSecurityError(
+            f"Failed to remove newly created mirror symlink(s): {', '.join(failed)}"
+        )
     return tuple(removed)
 
 

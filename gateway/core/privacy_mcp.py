@@ -77,6 +77,7 @@ from .desktop_agent import (
     DesktopAgentConfig,
     DesktopAgentResult,
     DesktopNode,
+    DesktopPolicyError,
     DesktopPrivacyController,
     DesktopSnapshot,
     MUTATING_DESKTOP_ACTION_KINDS,
@@ -84,6 +85,7 @@ from .desktop_agent import (
     check_desktop_action_safety,
     mask_desktop_snapshot,
     sanitize_desktop_snapshot,
+    validate_desktop_app,
 )
 from .masked_mirror import (
     MirrorSecurityError,
@@ -212,19 +214,6 @@ _BROWSER_INTERACTION_RANK: dict[str, int] = {
 }
 _SAFE_ACTION_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _SAFE_WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SANDBOX_PROTECTED_REF_RE = re.compile(
-    r"(?:^|[\s/\\:=,'\"`(\[{])(?:\.git|_live|\.agents)(?:$|[\s/\\,'\"`)\]}:;*?])",
-    re.IGNORECASE,
-)
-_SANDBOX_PARENT_TRAVERSAL_RE = re.compile(
-    r"(?:^|[\s/\\:=,'\"`(\[{])\.\.(?:$|[\s/\\,'\"`)\]}:;*?])"
-)
-_SANDBOX_FLAG_OUTSIDE_PATH_RE = re.compile(
-    r"(?:^|[\s,'\"`(\[{])(?:--?[A-Za-z0-9_-]+=(?:/|\\|~|[A-Za-z]:[/\\]|file://)|-[A-Za-z](?:/|\\|~))",
-    re.IGNORECASE,
-)
-_SANDBOX_TILDE_REF_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])~(?:[A-Za-z0-9._-]+)?(?:/|\\|$)")
-_SANDBOX_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])[A-Za-z]:[/\\]")
 _SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = SANDBOX_EXEC_DENIED_COMMANDS
 _ALWAYS_SKIP_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in _ALWAYS_SKIP_DIRS)
 _REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED(?:_\d+)?\]")
@@ -3370,11 +3359,12 @@ class PrivacyMcpHandlers:
         raw_key = sanitized_args.get("key")
         if act_kind == "press_key":
             if raw_key is not None:
-                key_val = (
-                    raw_key
-                    if isinstance(raw_key, str) and raw_key in (" ", "\n", "\r", "\r\n")
-                    else (str(raw_key).strip() or None)
-                )
+                if isinstance(raw_key, str) and raw_key in (" ", "\n", "\r", "\r\n"):
+                    key_val = raw_key
+                elif isinstance(raw_key, str) and raw_key.endswith(" ") and raw_key.strip():
+                    key_val = raw_key.lstrip()
+                else:
+                    key_val = str(raw_key).strip() or None
             else:
                 key_val = target_str
         else:
@@ -3528,7 +3518,16 @@ class PrivacyMcpHandlers:
                     local_call_args["text"] = None
                 raw_d = self._desktop_act_fn(local_call_args)
                 with self._session_lock:
-                    d_res = self._normalize_desktop_result(raw_d, app_val, sess, settings, collector)
+                    d_res = self._normalize_desktop_result(
+                        raw_d, app_val, sess, settings, collector, d_cfg=d_cfg
+                    )
+        except DesktopPolicyError as exc:
+            return self._safe_policy_error(
+                "desktop_act", "connector", "disabled_by_policy",
+                sanitize_audit_text(str(exc), max_length=180),
+                "Desktop application is blocked by policy.",
+                settings=settings, collector=collector, strip_signatures=True,
+            )
         except AirlockSecurityError:
             return self._safe_policy_error(
                 "desktop_act", "connector", "blocked_leak",
@@ -3543,6 +3542,19 @@ class PrivacyMcpHandlers:
                 "Verify local desktop bridge availability.",
                 settings=settings, collector=collector,
             )
+
+        # Post-call defense-in-depth: validate any returned snapshot app_name against d_cfg
+        # before merging hidden items or releasing any snapshot text.
+        if d_res.masked_snapshot is not None:
+            try:
+                validate_desktop_app(d_res.masked_snapshot.app_name, d_cfg)
+            except DesktopPolicyError as exc:
+                return self._safe_policy_error(
+                    "desktop_act", "connector", "disabled_by_policy",
+                    sanitize_audit_text(str(exc), max_length=180),
+                    "Desktop application is blocked by policy.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                )
 
         collector.merge_hidden_items(d_res.hidden_items, d_res.entities_masked_counts)
 
@@ -3590,8 +3602,32 @@ class PrivacyMcpHandlers:
         sess: AirlockSession,
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
+        *,
+        d_cfg: DesktopAgentConfig | None = None,
     ) -> DesktopAgentResult:
+        eff_cfg = d_cfg or DesktopAgentConfig(
+            mode=settings.desktop_control_mode,  # type: ignore[arg-type]
+            custom_strip_terms=settings.custom_strip_terms,
+        )
+
+        def _validate_returned_app(candidate: Any) -> DesktopAgentResult | None:
+            if not isinstance(candidate, str) or not candidate.strip():
+                return None
+            try:
+                validate_desktop_app(candidate, eff_cfg)
+            except DesktopPolicyError as exc:
+                return DesktopAgentResult(
+                    status="blocked_policy",
+                    summary=str(exc),
+                    error="app_policy",
+                )
+            return None
+
         if isinstance(raw_d, DesktopAgentResult):
+            if raw_d.masked_snapshot is not None:
+                blocked_res = _validate_returned_app(raw_d.masked_snapshot.app_name)
+                if blocked_res is not None:
+                    return blocked_res
             if raw_d.masked_snapshot is not None and any(
                 _is_secure_node(nd) and nd.value and nd.value != "[SECRET_REDACTED]"
                 for nd in raw_d.masked_snapshot.nodes
@@ -3618,6 +3654,9 @@ class PrivacyMcpHandlers:
             return raw_d
 
         if isinstance(raw_d, DesktopSnapshot):
+            blocked_res = _validate_returned_app(raw_d.app_name)
+            if blocked_res is not None:
+                return blocked_res
             m_snap = mask_desktop_snapshot(
                 raw_d, session=sess, custom_strip_terms=settings.custom_strip_terms
             )
@@ -3631,6 +3670,9 @@ class PrivacyMcpHandlers:
             )
 
         if isinstance(raw_d, Mapping):
+            blocked_top = _validate_returned_app(raw_d.get("app_name"))
+            if blocked_top is not None:
+                return blocked_top
             raw_status = str(raw_d.get("status") or ("ok" if raw_d.get("ok", True) else "error"))
             if raw_d.get("requires_confirmation") or raw_status == "needs_confirmation":
                 return DesktopAgentResult(
@@ -3640,6 +3682,9 @@ class PrivacyMcpHandlers:
                 )
             snap_obj = raw_d.get("snapshot")
             if isinstance(snap_obj, DesktopSnapshot):
+                blocked_snap = _validate_returned_app(snap_obj.app_name)
+                if blocked_snap is not None:
+                    return blocked_snap
                 m_snap = mask_desktop_snapshot(
                     snap_obj, session=sess, custom_strip_terms=settings.custom_strip_terms
                 )
@@ -3653,9 +3698,13 @@ class PrivacyMcpHandlers:
                 )
             if isinstance(snap_obj, Mapping) or isinstance(raw_d.get("nodes"), (list, tuple)):
                 s_dict = snap_obj if isinstance(snap_obj, Mapping) else raw_d
+                resolved_app = str(s_dict.get("app_name") or raw_d.get("app_name") or app_name or "DesktopApp")
+                blocked_dict = _validate_returned_app(resolved_app)
+                if blocked_dict is not None:
+                    return blocked_dict
                 nodes = _coerce_desktop_nodes(s_dict.get("nodes") or ())
                 built = DesktopSnapshot(
-                    app_name=str(s_dict.get("app_name") or app_name or "DesktopApp"),
+                    app_name=resolved_app,
                     window_title=str(s_dict.get("window_title") or ""),
                     screen_width=int(s_dict.get("screen_width", 1440) or 1440),
                     screen_height=int(s_dict.get("screen_height", 900) or 900),
@@ -3681,7 +3730,10 @@ class PrivacyMcpHandlers:
                 status="ok" if raw_d.get("ok", True) else "error",
                 summary=masked_txt,
                 sanitized_snapshot_text=sanitize_desktop_snapshot(
-                    DesktopSnapshot(app_name=str(app_name or "DesktopApp"), text_outline=masked_txt)
+                    DesktopSnapshot(
+                        app_name=str(raw_d.get("app_name") or app_name or "DesktopApp"),
+                        text_outline=masked_txt,
+                    )
                 ),
                 error=None if raw_d.get("ok", True) else masked_txt,
             )
@@ -4939,7 +4991,16 @@ class PrivacyMcpHandlers:
 
         # Defense-in-depth post-exec symlink sweep: reject and unlink any newly created symlink inside mirror_root.
         if ws is not None and ws.mirror_root.is_dir():
-            removed_symlinks = cleanup_mirror_symlinks(ws.mirror_root, ignore_relpaths=pre_symlinks)
+            try:
+                removed_symlinks = cleanup_mirror_symlinks(ws.mirror_root, ignore_relpaths=pre_symlinks)
+            except (MirrorSecurityError, OSError):
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "blocked_leak",
+                    "sandbox_exec failed post-exec mirror symlink cleanup; blocked fail-closed.",
+                    "Inspect the mirror workspace locally for unexpected symlinks.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "symlink_cleanup_failed"},
+                )
             if removed_symlinks:
                 return self._safe_policy_error(
                     "sandbox_exec", "sandbox", "blocked_leak",

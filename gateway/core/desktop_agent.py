@@ -284,6 +284,34 @@ def _require_int(
     return value
 
 
+def _normalize_single_app_name(app_name: str) -> str:
+    """Normalize an app name or bundle path to a canonical lowercase base name."""
+    cleaned = app_name.strip().rstrip("/\\").strip()
+    if "/" in cleaned or "\\" in cleaned:
+        cleaned = re.split(r"[/\\]+", cleaned)[-1].strip()
+    norm = " ".join(cleaned.lower().split())
+    if norm.endswith(".app"):
+        norm = norm[:-4].strip()
+    return norm
+
+
+def _extract_app_name_candidates(app_name: str) -> tuple[str, tuple[str, ...]]:
+    """Return `(primary_norm, all_candidate_norms)` including any `.app` bundle path segments."""
+    primary = _normalize_single_app_name(app_name)
+    candidates: list[str] = []
+    if primary:
+        candidates.append(primary)
+    cleaned = app_name.strip().rstrip("/\\").strip()
+    if "/" in cleaned or "\\" in cleaned:
+        for seg in re.split(r"[/\\]+", cleaned):
+            seg_clean = seg.strip()
+            if seg_clean.lower().endswith(".app"):
+                seg_norm = _normalize_single_app_name(seg_clean)
+                if seg_norm and seg_norm not in candidates:
+                    candidates.append(seg_norm)
+    return primary, tuple(candidates)
+
+
 def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]:
     if not isinstance(raw, (tuple, list)):
         raise ContractValidationError(f"{field_name} must be a tuple or list of app names.")
@@ -292,7 +320,9 @@ def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]
     for item in raw:
         if not isinstance(item, str) or not item.strip():
             raise ContractValidationError(f"{field_name} entries must be non-empty strings.")
-        norm = " ".join(item.strip().lower().split())
+        norm = _normalize_single_app_name(item)
+        if not norm:
+            raise ContractValidationError(f"{field_name} entries must be non-empty app names.")
         if norm not in seen:
             seen.add(norm)
             out.append(norm)
@@ -423,6 +453,7 @@ def _classify_sensitive_desktop_shortcut(key: str | None) -> str | None:
     """
     if not isinstance(key, str) or not key.strip():
         return None
+    has_trailing_space = key.endswith(" ")
     raw = key.strip()
     # Expand common macOS Unicode modifier glyphs into explicit tokens.
     expanded = (
@@ -432,22 +463,26 @@ def _classify_sensitive_desktop_shortcut(key: str | None) -> str | None:
         .replace("⌥", " alt ")
     )
     parts = [p.strip().lower() for p in re.split(r"[+\-\s]+", expanded) if p.strip()]
-    if len(parts) < 2:
+    if not parts or (len(parts) < 2 and not has_trailing_space):
         return None
 
     mods: set[str] = set()
     keys: list[str] = []
     for tok in parts:
-        if tok in ("cmd", "command", "meta", "super", "win", "gui"):
+        mod_tok = re.sub(r"_(?:l|r|left|right)$", "", tok)
+        if mod_tok in ("cmd", "command", "meta", "super", "win", "gui"):
             mods.add("cmd")
-        elif tok in ("ctrl", "control", "ctl"):
+        elif mod_tok in ("ctrl", "control", "ctl"):
             mods.add("ctrl")
-        elif tok in ("shift",):
+        elif mod_tok in ("shift",):
             mods.add("shift")
-        elif tok in ("alt", "opt", "option"):
+        elif mod_tok in ("alt", "opt", "option"):
             mods.add("alt")
         else:
             keys.append(tok)
+
+    if not keys and has_trailing_space and (mods & {"cmd", "ctrl"}):
+        keys.append("space")
 
     if not keys or not (mods & {"cmd", "ctrl"}):
         return None
@@ -1084,11 +1119,12 @@ def validate_desktop_app(app_name: str, config: DesktopAgentConfig) -> str:
         raise ContractValidationError("config must be a DesktopAgentConfig instance.")
     if not isinstance(app_name, str) or not app_name.strip():
         raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
-    norm = " ".join(app_name.strip().lower().split())
-    norm_base = norm[:-4].strip() if norm.endswith(".app") else norm
-    if norm in config.blocked_apps or norm_base in config.blocked_apps:
+    norm, candidates = _extract_app_name_candidates(app_name)
+    if not norm:
+        raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
+    if any(cand in config.blocked_apps for cand in candidates):
         raise DesktopPolicyError(f"Desktop application {app_name!r} is blocked by policy.blocked_apps.")
-    if config.allowed_apps and norm not in config.allowed_apps and norm_base not in config.allowed_apps:
+    if config.allowed_apps and norm not in config.allowed_apps:
         raise DesktopPolicyError(
             f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
         )
@@ -1110,7 +1146,11 @@ def desktop_action_signature(
         "key": (
             action.key
             if isinstance(action.key, str) and action.key in (" ", "\n", "\r", "\r\n")
-            else (action.key.strip() if isinstance(action.key, str) else None)
+            else (
+                action.key.lstrip()
+                if isinstance(action.key, str) and action.key.endswith(" ") and action.key.strip()
+                else (action.key.strip() if isinstance(action.key, str) else None)
+            )
         ),
         "app_name": action.app_name.strip().lower() if isinstance(action.app_name, str) else None,
         "delta_y": action.delta_y,

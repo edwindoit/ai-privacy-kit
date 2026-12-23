@@ -1816,11 +1816,15 @@ class SeatbeltSandboxTests(unittest.TestCase):
             )
 
             # 3. sysctl KERN_PROCARGS2 on parent PID fails with -1 / EPERM inside Seatbelt.
+            # Note: ctypes/__init__.py calls os.uname() on macOS import, which is also kernel-denied
+            # because kern.hostname is blocked; stub os.uname locally in the probe to test KERN_PROCARGS2 directly.
             sys_res = run_in_masked_sandbox(
                 [
                     sys.executable,
                     "-c",
-                    f"import ctypes, errno\n"
+                    f"import errno, os\n"
+                    f"os.uname = lambda: type('_U', (), {{'release': '24.0.0'}})()\n"
+                    f"import ctypes\n"
                     f"libc = ctypes.CDLL(None, use_errno=True)\n"
                     f"mib = (ctypes.c_int * 3)(1, 49, {os.getpid()})\n"
                     f"buf = ctypes.create_string_buffer(4096)\n"
@@ -1858,6 +1862,8 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
+                    "import os\n"
+                    "os.uname = lambda: type('_U', (), {'release': '24.0.0'})()\n"
                     "import ctypes\n"
                     "cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')\n"
                     "cf.CFStringCreateWithCString.restype = ctypes.c_void_p\n"
@@ -1974,6 +1980,238 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 )
             self.assertEqual(fallback_file.read_bytes(), b"ok")
             self.assertEqual(stat.S_IMODE(os.lstat(fallback_file).st_mode), 0o600)
+
+    def test_p1_p2_metadata_only_dirs_filtered_path_symlink_sweep_and_dutch_strict(self) -> None:
+        from gateway.core.contracts import RequestEnvelope
+        from gateway.core.router import classify_sensitivity
+
+        # 1. P1 #1 & P2 #6: Seatbelt profile puts 7 dir literals in file-read-metadata (NOT file-read*)
+        #    and blocks hostname/nisdomainname/uuid sysctls + iokit-get-properties.
+        with tempfile.TemporaryDirectory(prefix="mir-p1p2-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st_dir = root / "state"
+            src.mkdir()
+            (src / "test_sample.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n",
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="p1p2-seatbelt",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            profile = build_seatbelt_sandbox_profile(mir, source_root=src, allow_network=False)
+            self.assertIn(
+                '(deny sysctl-read (sysctl-name "kern.hostname") (sysctl-name "kern.nisdomainname") (sysctl-name "kern.uuid"))',
+                profile,
+            )
+            self.assertIn("(deny iokit-get-properties)", profile)
+
+            # Extract the (allow file-read* ...) block vs (allow file-read-metadata ...) block.
+            read_star_idx = profile.index("(allow file-read*\n")
+            read_star_end = profile.index("\n)\n", read_star_idx)
+            read_star_block = profile[read_star_idx:read_star_end]
+            meta_idx = profile.index("(allow file-read-metadata\n", read_star_end)
+            meta_end = profile.index("\n)\n", meta_idx)
+            meta_block = profile[meta_idx:meta_end]
+
+            for must_stay_read_star in ('(literal "/")', '(literal "/etc")', '(literal "/var")', '(literal "/tmp")'):
+                self.assertIn(must_stay_read_star, read_star_block)
+            for moved_dir in (
+                "/private",
+                "/private/etc",
+                "/private/var",
+                "/private/var/db",
+                "/private/tmp",
+                "/Library",
+                "/opt",
+            ):
+                lit = f'(literal "{moved_dir}")'
+                self.assertNotIn(lit, read_star_block, f"{moved_dir} must NOT be in file-read*")
+                self.assertIn(lit, meta_block, f"{moved_dir} must be in file-read-metadata")
+
+            # 2. P2 #4: _build_scrubbed_sandbox_env filters out user-home segments from PATH.
+            users_root = os.sep + "Users" + os.sep
+            home_root = os.sep + "home" + os.sep
+            fake_mac_home_bin = os.path.join(os.sep, "Users", "exampleuser", ".local", "bin")
+            fake_lin_home_bin = os.path.join(os.sep, "home", "devuser", "bin")
+            dirty_path = os.pathsep.join([
+                fake_mac_home_bin,
+                fake_lin_home_bin,
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/tmp/custombin",
+            ])
+            with mock.patch.dict(os.environ, {"PATH": dirty_path}, clear=False):
+                scrubbed = masked_mirror._build_scrubbed_sandbox_env()
+            self.assertEqual(scrubbed["PATH"], "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+            self.assertNotIn(users_root, scrubbed["PATH"])
+            self.assertNotIn(home_root, scrubbed["PATH"])
+            self.assertNotIn("/tmp/custombin", scrubbed["PATH"])
+
+            # When PATH has only user dirs, fall back to safe default PATH.
+            only_user_path = os.pathsep.join([
+                os.path.join(os.sep, "Users", "exampleuser", "bin"),
+                os.path.join(os.sep, "home", "devuser", ".cargo", "bin"),
+            ])
+            with mock.patch.dict(os.environ, {"PATH": only_user_path}, clear=False):
+                scrubbed_fb = masked_mirror._build_scrubbed_sandbox_env()
+            self.assertNotIn(users_root, scrubbed_fb["PATH"])
+            self.assertNotIn(home_root, scrubbed_fb["PATH"])
+            self.assertIn("/usr/bin", scrubbed_fb["PATH"])
+
+            # 3. P2 #5: Zero-TOCTOU symlink sweep with fwalk, open_parent_dir_nofollow, and explicit error surfacing.
+            sub_dir = mir / "nested"
+            sub_dir.mkdir()
+            (sub_dir / "link_a").symlink_to(src / "test_sample.py")
+            (mir / "link_b").symlink_to(src)
+            found = masked_mirror.list_mirror_symlinks(mir)
+            self.assertEqual(found, frozenset({"nested/link_a", "link_b"}))
+
+            # Unlink failure must raise MirrorSecurityError instead of silently swallowing OSError.
+            with mock.patch("gateway.core.masked_mirror.os.unlink", side_effect=PermissionError("denied")):
+                with self.assertRaises(MirrorSecurityError):
+                    masked_mirror.cleanup_mirror_symlinks(mir)
+            self.assertTrue((sub_dir / "link_a").is_symlink())
+
+            # Normal cleanup removes only non-ignored symlinks cleanly.
+            removed = masked_mirror.cleanup_mirror_symlinks(mir, ignore_relpaths=frozenset({"link_b"}))
+            self.assertEqual(removed, ("nested/link_a",))
+            self.assertFalse((sub_dir / "link_a").is_symlink())
+            self.assertTrue((mir / "link_b").is_symlink())
+            self.assertEqual(masked_mirror.cleanup_mirror_symlinks(mir), ("link_b",))
+            self.assertFalse((mir / "link_b").is_symlink())
+
+            # Refuses symlink unlink outside mirror_root.
+            outside_link = root / "outside_link"
+            outside_link.symlink_to(src / "test_sample.py")
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._unlink_symlink_nofollow(outside_link, mirror_root=mir)
+            outside_link.unlink()
+
+            # 4. Live Darwin Seatbelt verification for P1 #1, P2 #4, P2 #6.
+            if sys.platform == "darwin":
+                # All 7 metadata-only dirs fail os.listdir with PermissionError.
+                for blocked_dir in (
+                    "/private",
+                    "/private/etc",
+                    "/private/var",
+                    "/private/var/db",
+                    "/private/tmp",
+                    "/Library",
+                    "/opt",
+                ):
+                    ld_res = run_in_masked_sandbox(
+                        [sys.executable, "-c", f"import os; os.listdir({blocked_dir!r})"],
+                        config=cfg,
+                        allow_network=False,
+                        timeout_s=10.0,
+                    )
+                    self.assertNotEqual(ld_res.returncode, 0, f"os.listdir({blocked_dir!r}) must fail in Seatbelt")
+                    self.assertIn("PermissionError", ld_res.stderr, f"Expected PermissionError on {blocked_dir!r}")
+
+                # sysctl kern.hostname & kern.uuid & os.uname() leak nothing.
+                for sc_key in ("kern.hostname", "kern.nisdomainname", "kern.uuid"):
+                    sc_res = run_in_masked_sandbox(
+                        ["/usr/sbin/sysctl", "-n", sc_key],
+                        config=cfg,
+                        allow_network=False,
+                        timeout_s=10.0,
+                    )
+                    self.assertTrue(
+                        sc_res.returncode != 0 or sc_res.stdout.strip() == "",
+                        f"sysctl {sc_key} leaked output: {sc_res.stdout!r}",
+                    )
+                uname_res = run_in_masked_sandbox(
+                    [sys.executable, "-c", "import os; os.uname()"],
+                    config=cfg,
+                    allow_network=False,
+                    timeout_s=10.0,
+                )
+                self.assertNotEqual(uname_res.returncode, 0)
+                self.assertIn("PermissionError", uname_res.stderr)
+
+                # ioreg leaks no hardware UUID/serial properties.
+                io_res = run_in_masked_sandbox(
+                    ["/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                    config=cfg,
+                    allow_network=False,
+                    timeout_s=10.0,
+                )
+                self.assertNotIn("IOPlatformUUID", io_res.stdout)
+                self.assertNotIn("IOPlatformSerialNumber", io_res.stdout)
+
+                # Filtered PATH inside live sandbox never contains user-home dirs.
+                injected_path = os.pathsep.join([
+                    fake_mac_home_bin,
+                    fake_lin_home_bin,
+                    os.environ.get("PATH", ""),
+                ])
+                with mock.patch.dict(os.environ, {"PATH": injected_path}, clear=False):
+                    path_res = run_in_masked_sandbox(
+                        [sys.executable, "-c", "import os; print(os.environ.get('PATH', ''))"],
+                        config=cfg,
+                        allow_network=False,
+                        timeout_s=10.0,
+                    )
+                self.assertEqual(path_res.returncode, 0, path_res.stderr)
+                self.assertNotIn(users_root, path_res.stdout)
+                self.assertNotIn(home_root, path_res.stdout)
+
+                # python3 -m unittest and git still run cleanly under the hardened profile.
+                ut_res = run_in_masked_sandbox(
+                    [sys.executable, "-m", "unittest", "discover", "-s", "."],
+                    config=cfg,
+                    allow_network=False,
+                    timeout_s=15.0,
+                )
+                self.assertEqual(ut_res.returncode, 0, ut_res.stderr)
+                git_res = run_in_masked_sandbox(
+                    ["git", "status", "-s"],
+                    config=cfg,
+                    allow_network=False,
+                    timeout_s=10.0,
+                )
+                self.assertEqual(git_res.returncode, 0, git_res.stderr)
+
+        # 5. P2 #7: Dutch medical/tax body patterns classify generic filenames as STRICT in router & masked_mirror.
+        dutch_samples = (
+            "Uitslag bloedonderzoek ontvangen op dinsdag.",
+            "Afspraak bij de huisarts volgende week.",
+            "Opnamebrief van het ziekenhuis voor controle.",
+            "Belastingaangifte 2025 definitieve aanslag.",
+            "Salarisstrook maand november netto loon.",
+            "Fiscaal jaaroverzicht vermogensbelasting.",
+            "Voorlopige diagnose besproken tijdens consult.",
+            "Medisch dossier bijgewerkt na onderzoek.",
+            "Overzicht gezondheid en herstelplan.",
+            "Herhaal recept ophalen bij de apotheek.",
+            "Gegevens patiënt nummer 4412 voor afspraak.",
+            "Gegevens patient voor controle op poli.",
+            "Polisblad zorgverzekering eigen risico.",
+        )
+        for sample in dutch_samples:
+            self.assertEqual(
+                classify_sensitivity(RequestEnvelope(request_id="nl-test", prompt=sample)),
+                SensitivityLevel.STRICT,
+                f"router.classify_sensitivity failed on: {sample!r}",
+            )
+            self.assertEqual(
+                classify_note_sensitivity("screenshots/img_001.png", sample),
+                SensitivityLevel.STRICT,
+                f"classify_note_sensitivity failed on: {sample!r}",
+            )
 
 
 if __name__ == "__main__":

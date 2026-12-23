@@ -26,11 +26,13 @@ from gateway.core.desktop_agent import (  # noqa: E402
     DesktopAgentResult,
     DesktopDriver,
     DesktopNode,
+    DesktopPolicyError,
     DesktopPrivacyController,
     DesktopSnapshot,
     check_desktop_action_safety,
     desktop_action_signature,
     mask_desktop_snapshot,
+    validate_desktop_app,
 )
 
 
@@ -427,14 +429,23 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
             ("Cmd+V", "shortcut:paste"),
             ("Ctrl+V", "shortcut:paste"),
             ("⌘V", "shortcut:paste"),
+            ("Control_L+v", "shortcut:paste"),
+            ("Control_R+V", "shortcut:paste"),
             ("Cmd+O", "shortcut:open"),
             ("Ctrl+O", "shortcut:open"),
+            ("Super_R+o", "shortcut:open"),
             ("Cmd+Shift+G", "shortcut:go_to_folder"),
             ("⌘⇧G", "shortcut:go_to_folder"),
+            ("Shift_L+Super_L+g", "shortcut:go_to_folder"),
             ("Cmd+Space", "shortcut:spotlight"),
+            ("Cmd+ ", "shortcut:spotlight"),
+            ("⌘ ", "shortcut:spotlight"),
+            ("Cmd+Shift+ ", "shortcut:spotlight"),
             ("Cmd+Tab", "shortcut:app_switch"),
             ("Cmd+Q", "shortcut:quit"),
+            ("Super_L+q", "shortcut:quit"),
             ("Cmd+W", "shortcut:close_window"),
+            ("Meta_L+w", "shortcut:close_window"),
         ):
             dec_ch = check_desktop_action_safety(
                 DesktopAction(kind="press_key", key=chord), snap_safe, cfg_default
@@ -443,6 +454,40 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
             self.assertEqual(dec_ch.decision, "needs_confirmation")
             self.assertTrue(dec_ch.requires_confirmation)
             self.assertIn(expected_trigger, dec_ch.matched_triggers)
+
+    def test_consistent_app_name_normalization_blocks_bundle_paths_and_dot_app_suffixes(self) -> None:
+        cfg_default = DesktopAgentConfig(mode="inspect")
+        for bundle_variant in (
+            "/System/Applications/Utilities/Terminal.app",
+            "/Applications/Obsidian.app",
+            "/Applications/Obsidian.app/",
+            "Utilities/Terminal.app",
+            "Terminal.app/",
+            "C:\\Program Files\\Bitwarden\\Bitwarden.app\\",
+            "/Applications/Obsidian.app/Contents/MacOS/Helper",
+        ):
+            with self.assertRaises(DesktopPolicyError, msg=f"Expected {bundle_variant!r} to be blocked"):
+                validate_desktop_app(bundle_variant, cfg_default)
+            dec = check_desktop_action_safety(
+                DesktopAction(kind="inspect"),
+                DesktopSnapshot(app_name=bundle_variant, window_title="Window"),
+                cfg_default,
+            )
+            self.assertEqual(dec.decision, "block", bundle_variant)
+            self.assertIn("app_policy", dec.matched_triggers)
+
+        # Custom blocked_apps with `.app` suffix normalizes cleanly so bare name is also blocked.
+        cfg_custom_blocked = DesktopAgentConfig(mode="inspect", blocked_apps=("MyPrivate.app",))
+        self.assertIn("myprivate", cfg_custom_blocked.blocked_apps)
+        for variant in ("MyPrivate", "MyPrivate.app", "MyPrivate.app/", "/Applications/MyPrivate.app"):
+            with self.assertRaises(DesktopPolicyError, msg=f"Expected {variant!r} to be blocked"):
+                validate_desktop_app(variant, cfg_custom_blocked)
+
+        # Allowed apps normalize identically (bare name matches `.app` in allowed_apps).
+        cfg_allowed = DesktopAgentConfig(mode="inspect", allowed_apps=("NotesApp.app",))
+        self.assertEqual(cfg_allowed.allowed_apps, ("notesapp",))
+        self.assertEqual(validate_desktop_app("NotesApp", cfg_allowed), "NotesApp")
+        self.assertEqual(validate_desktop_app("/Applications/NotesApp.app/", cfg_allowed), "/Applications/NotesApp.app/")
 
 
 if __name__ == "__main__":
