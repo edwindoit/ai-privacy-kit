@@ -124,9 +124,9 @@ LlmTurnFn = Callable[[str, Sequence[Mapping[str, str]]], str]
 LocalStrictFallbackFn = Callable[[str, Sequence[str]], Mapping[str, Any] | str]
 
 DEFAULT_MAX_TURNS = 8
-DEFAULT_MAX_WALL_SECONDS = 210.0
+DEFAULT_MAX_WALL_SECONDS = 900.0
 _WALL_SOFT_DEADLINE_RATIO = 0.78
-MAX_WALL_SECONDS_CAP = 330.0
+MAX_WALL_SECONDS_CAP = 900.0
 DEFAULT_MAX_TOOL_CALLS_PER_TURN = 8
 DEFAULT_MAX_TOOL_OUTPUT_CHARS = 26_000
 DEFAULT_MAX_READ_LINES = 300
@@ -2773,7 +2773,7 @@ class MaskedSandboxAgent:
             if summary_line:
                 lines.append(f"- {summary_line}")
             lines.append(
-                "You can raise the Sandbox Time Limit (up to 300s/330s) in Privacy Control Center -> Sandbox, "
+                "You can raise the Sandbox Time Limit (up to 900s) in Privacy Control Center -> Sandbox, "
                 "or ask a narrower follow-up question."
             )
             return "\n".join(lines)
@@ -2818,7 +2818,7 @@ class MaskedSandboxAgent:
                 )
 
             # Enforce wall-clock safety deadline BEFORE starting each cloud turn so runs
-            # NEVER hang past client timeout (360s).
+            # NEVER hang indefinitely past configured budgets.
             elapsed_s = time.monotonic() - started
             if elapsed_s >= wall_budget:
                 _record_limit("wall_clock_limit")

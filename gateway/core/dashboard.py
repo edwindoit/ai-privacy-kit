@@ -1585,9 +1585,9 @@ _DASHBOARD_JS = r"""
     {
       title: "Time Limit", desc: "Stops long exploration early so your AI always finishes with a clean answer instead of timing out.",
       controls: [{ key: "sandbox_max_wall_seconds", unit: "s", label: "Maximum time per sandbox task", options: [
-        { values: [90], label: "Fast (90s)", hint: "Wraps up quickly for short checks and quick edits.", badges: ["auto"] },
-        { values: [210], label: "Balanced (210s)", hint: "Recommended. Plenty of room for multi-file tasks while staying safely below client timeouts.", badges: ["auto"] },
-        { values: [300], label: "Deep (300s)", hint: "Extra time for deep multi-repo investigations.", badges: ["auto"] }
+        { values: [120], label: "Fast (120s)", hint: "Wraps up quickly for short checks and quick edits.", badges: ["auto"] },
+        { values: [300], label: "Standard (300s)", hint: "Room for multi-file tasks and medium investigations.", badges: ["auto"] },
+        { values: [900], label: "Generous (900s · Recommended)", hint: "Up to 15 minutes for deep multi-repo investigations and long tasks.", badges: ["auto"] }
       ] }]
     },
     {
@@ -2888,7 +2888,7 @@ _DASHBOARD_JS = r"""
         el("div", null, [
           selectField("Masked project copies", "mirror_mode", [["persistent", "One copy for each project"], ["ephemeral", "New copy for each question"]]),
           rangeField("Most steps for each task", "sandbox_max_turns", 2, 16, 1),
-          rangeField("Time limit (seconds)", "sandbox_max_wall_seconds", 30, 330, 10, "Stops exploration early before 360s client timeouts."),
+          rangeField("Time limit (seconds)", "sandbox_max_wall_seconds", 30, 900, 30, "Stops long exploration early so your AI wraps up cleanly (up to 15 min)."),
           checkField("Ask before the sandbox starts to explore", "sandbox_preflight_approval")
         ]),
         el("div", null, [
@@ -3090,7 +3090,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "sandbox_allow_edits": True,
             "sandbox_preflight_approval": False,
             "sandbox_max_turns": 8,
-            "sandbox_max_wall_seconds": 210,
+            "sandbox_max_wall_seconds": 900,
             "sandbox_inherit_workspace_rules": True,
             "image_policy_mode": "balanced",
             "enable_ocr_fallback": True,

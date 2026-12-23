@@ -249,7 +249,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
         "sandbox_harness_mode": {"portable", "native_antigravity", "auto"},
         "strict_file_policy": {"auto_local", "block_and_notify", "allow_masked"},
-        "sandbox_max_wall_seconds": {90, 210, 300},
+        "sandbox_max_wall_seconds": {120, 300, 900},
     }
     EXPECTED_SWITCHES = {
         "enable_ocr_fallback",
@@ -1308,7 +1308,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertGreaterEqual(len(demo_payload["control_state"]["strict_excluded_files"]), 2)
         self.assertIn("health/annual-blood-panel.md", demo_payload["control_state"]["strict_excluded_files"])
         self.assertEqual(demo_payload["control_state"]["settings"]["strict_file_policy"], "auto_local")
-        self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 210)
+        self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 900)
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_harness_mode"], "portable")
         self.assertEqual(demo_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
         for label in (
@@ -1324,9 +1324,9 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Allow masked",
             "Keep strict",
             "Time Limit",
-            "Fast (90s)",
-            "Balanced (210s)",
-            "Deep (300s)",
+            "Fast (120s)",
+            "Standard (300s)",
+            "Generous (900s · Recommended)",
         ):
             self.assertIn(label, _DASHBOARD_JS, f"Missing Sandbox UI control label: {label}")
 
@@ -1388,14 +1388,19 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(upd_settings["sandbox_harness_mode"], "native_antigravity")
 
                 # Invalid wall-clock / allowlist patch fails closed with 400
-                st_bad, _, _ = _http_call(
-                    srv,
-                    "POST",
-                    "/v1/control/settings",
-                    headers=good_hdrs,
-                    body=json.dumps({"mirror_strict_allowlist": ["../escape.md"]}).encode("utf-8"),
-                )
-                self.assertEqual(st_bad, 400)
+                for bad_patch in (
+                    {"mirror_strict_allowlist": ["../escape.md"]},
+                    {"sandbox_max_wall_seconds": 29},
+                    {"sandbox_max_wall_seconds": 901},
+                ):
+                    st_bad, _, _ = _http_call(
+                        srv,
+                        "POST",
+                        "/v1/control/settings",
+                        headers=good_hdrs,
+                        body=json.dumps(bad_patch).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bad, 400)
             finally:
                 srv.shutdown()
 

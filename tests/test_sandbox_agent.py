@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from gateway.core.airlock import AirlockConfig, AirlockSession
-from gateway.core.contracts import Preset, SensitivityLevel
+from gateway.core.contracts import ContractValidationError, Preset, SensitivityLevel
 from gateway.core.masked_mirror import (
     ProjectMirrorConfig,
     ProjectPseudonymStore,
@@ -1509,7 +1509,14 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 },
             )
 
-            # Verify SandboxAgentConfig.from_control_center propagates wall-clock & strict policy.
+            # Verify SandboxAgentConfig default, cap, and from_control_center propagation.
+            self.assertEqual(SandboxAgentConfig().max_wall_seconds, 900.0)
+            self.assertEqual(SandboxAgentConfig(max_wall_seconds=900.0).max_wall_seconds, 900.0)
+            self.assertEqual(SandboxAgentConfig.from_control_center(ControlCenterSettings()).max_wall_seconds, 900.0)
+            for bad_wall in (0.0, -5.0, 901.0, float("inf"), float("nan"), True):
+                with self.assertRaises(ContractValidationError, msg=f"Should reject max_wall_seconds={bad_wall!r}"):
+                    SandboxAgentConfig(max_wall_seconds=bad_wall)
+
             cc = ControlCenterSettings(sandbox_max_wall_seconds=180, strict_file_policy="block_and_notify")
             sb_cfg = SandboxAgentConfig.from_control_center(cc)
             self.assertEqual(sb_cfg.max_wall_seconds, 180.0)

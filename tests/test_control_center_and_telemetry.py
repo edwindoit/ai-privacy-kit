@@ -64,7 +64,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(s.comms_personal_mode, "on_demand")
         self.assertEqual(s.browser_interaction_mode, "read_only")
         self.assertEqual(s.desktop_control_mode, "off")
-        self.assertEqual(s.sandbox_max_wall_seconds, 210)
+        self.assertEqual(s.sandbox_max_wall_seconds, 900)
         self.assertEqual(s.strict_file_policy, "auto_local")
         self.assertEqual(s.mirror_strict_allowlist, ())
         self.assertEqual(s.normie_preset, "balanced")
@@ -81,7 +81,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(restored.comms_personal_mode, s.comms_personal_mode)
         self.assertEqual(restored.browser_interaction_mode, s.browser_interaction_mode)
         self.assertEqual(restored.desktop_control_mode, s.desktop_control_mode)
-        self.assertEqual(restored.sandbox_max_wall_seconds, 210)
+        self.assertEqual(restored.sandbox_max_wall_seconds, 900)
         self.assertEqual(restored.strict_file_policy, "auto_local")
         self.assertEqual(restored.mirror_strict_allowlist, ())
 
@@ -105,16 +105,16 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(loaded.comms_personal_mode, "on_demand")
         self.assertEqual(loaded.browser_interaction_mode, "read_only")
         self.assertEqual(loaded.desktop_control_mode, "off")
-        self.assertEqual(loaded.sandbox_max_wall_seconds, 210)
+        self.assertEqual(loaded.sandbox_max_wall_seconds, 900)
         self.assertEqual(loaded.strict_file_policy, "auto_local")
         self.assertEqual(loaded.mirror_strict_allowlist, ())
 
     def test_wall_clock_strict_policy_and_allowlist_validation(self) -> None:
-        # Valid wall-clock limits [30, 330]
-        for valid_sec in (30, 90, 210, 300, 330):
+        # Valid wall-clock limits [30, 900]
+        for valid_sec in (30, 120, 300, 600, 900):
             cfg = ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": valid_sec})
             self.assertEqual(cfg.sandbox_max_wall_seconds, valid_sec)
-        for bad_sec in (0, 29, 331, 360, True, "210", 210.5):
+        for bad_sec in (0, 29, 901, 1200, True, "900", 900.5):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_sec!r}"):
                 ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": bad_sec})
 
