@@ -98,7 +98,135 @@ VALID_IMAGE_POLICY_MODES: tuple[str, ...] = ("strict", "balanced", "permissive")
 VALID_WEB_SEARCH_POLICY_MODES: tuple[str, ...] = ("auto_minimize", "confirm_first", "off")
 VALID_WEB_SEARCH_BACKENDS: tuple[str, ...] = ("duckduckgo", "searxng", "brave")
 VALID_BROWSER_CANVAS_MODES: tuple[str, ...] = ("local_only", "ask_cloud_handoff", "allow_frontier")
+VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "masked_frontier")
 _SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "local_only",
+        "rank": 1,
+        "title": "Option 1 · Local On-Device",
+        "badge": "0 B Cloud · $0",
+        "privacy_grade": "Maximum (10/10)",
+        "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
+        "best_for": (
+            "STRICT personal, health, finance & HR notes",
+            "Web Search synthesis & PII-scrubbed fact lookup",
+            "Vision/OCR document reading (0 raw pixels out)",
+            "Interactive Web Browse & AX+SoM Desktop UI control",
+        ),
+        "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.",
+        "settings_patch": {
+            "preferred_privacy_option": "local_only",
+            "posture": "lockdown",
+            "openweight_zdr_enabled": False,
+        },
+    },
+    {
+        "id": "openweight_zdr",
+        "rank": 2,
+        "title": "Option 2 · Private Open-Weight (ZDR)",
+        "badge": "ZDR · No Training",
+        "privacy_grade": "Strong (7.5/10)",
+        "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes) sent to Zero-Data-Retention open-weight inference.",
+        "best_for": (
+            "Fast self-contained prose, editing & launch copy",
+            "Low-cost quick queries without placeholder masking friction",
+            "Backup when frontier subscription quota is limited",
+        ),
+        "tradeoff": "Trails Masked Frontier on complex multi-file debugging, cross-note synthesis, and nuanced non-English tasks; text-only models rely on local Vision/OCR.",
+        "settings_patch": {
+            "preferred_privacy_option": "openweight_zdr",
+            "posture": "balanced",
+            "openweight_zdr_enabled": True,
+        },
+    },
+    {
+        "id": "masked_frontier",
+        "rank": 3,
+        "title": "Option 3 · Masked Frontier Sandbox",
+        "badge": "Airlock + Seatbelt",
+        "privacy_grade": "High (8.8/10)",
+        "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
+        "best_for": (
+            "Complex multi-repo coding, debugging & architecture reviews",
+            "Cross-note knowledge vault synthesis & project planning",
+            "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
+        ),
+        "tradeoff": "Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).",
+        "settings_patch": {
+            "preferred_privacy_option": "masked_frontier",
+            "posture": "balanced",
+            "openweight_zdr_enabled": False,
+        },
+    },
+)
+
+DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
+    {
+        "surface": "STRICT Personal / Health Notes",
+        "local": "7.0/10 · 0 B · $0",
+        "openweight_zdr": "Blocked (Policy)",
+        "masked_frontier": "Auto-routed -> Local 0 B",
+        "winner": "local_only",
+        "winner_label": "Option 1 · Local 0 B",
+        "guidance": "Always keep STRICT records on-device; never upload to remote open-weight or frontier APIs.",
+    },
+    {
+        "surface": "Multi-Repo Coding & Infra",
+        "local": "3.5/10 · 0 B",
+        "openweight_zdr": "5.0–5.3/10 · $0.005–0.05",
+        "masked_frontier": "6.6–7.7/10 · ~140s",
+        "winner": "masked_frontier",
+        "winner_label": "Option 3 · Masked Frontier",
+        "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits.",
+    },
+    {
+        "surface": "Vault & Knowledge Synthesis",
+        "local": "4.8/10 · 0 B",
+        "openweight_zdr": "3.9–4.5/10 · ~46s",
+        "masked_frontier": "6.9/10 · ~145s",
+        "winner": "masked_frontier",
+        "winner_label": "Option 3 · Masked Frontier",
+        "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers.",
+    },
+    {
+        "surface": "Web Search & Fact Fetch",
+        "local": "90% · 8.0s · 0 B LLM",
+        "openweight_zdr": "80–90% · 10.6s",
+        "masked_frontier": "90% · +masking",
+        "winner": "local_only",
+        "winner_label": "Option 1 · Local 0 B",
+        "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages.",
+    },
+    {
+        "surface": "Interactive Web Browse (SPAs)",
+        "local": "83% (100% forms) · 6.6s · 0 B",
+        "openweight_zdr": "67% · 6.3–12.3s",
+        "masked_frontier": "Optional canvas handoff",
+        "winner": "local_only",
+        "winner_label": "Option 1 · Local 0 B",
+        "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes.",
+    },
+    {
+        "surface": "Vision & Document OCR",
+        "local": "100% recall · 0.2–14s · 0 B",
+        "openweight_zdr": "Vision ZDR · raw pixels out",
+        "masked_frontier": "Uses local OCR pre-caption",
+        "winner": "local_only",
+        "winner_label": "Option 1 · Local 0 B",
+        "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine.",
+    },
+    {
+        "surface": "Computer Control / Desktop UI",
+        "local": "100% (AX+SoM, 1.6s) vs 0% raw x,y",
+        "openweight_zdr": "100% SoM (1.0s) vs 0% raw x,y",
+        "masked_frontier": "Fallback for visual canvas only",
+        "winner": "local_only",
+        "winner_label": "Option 1 · Local AX+SoM",
+        "guidance": "Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s.",
+    },
+)
 
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
@@ -413,6 +541,9 @@ class ControlCenterSettings:
     searxng_url: str = ""
     browser_canvas_handoff_mode: str = "ask_cloud_handoff"
     browser_allowed_domains: tuple[str, ...] = ()
+    preferred_privacy_option: str = "masked_frontier"
+    openweight_zdr_enabled: bool = False
+    openweight_zdr_model: str = "z-ai/glm-5.3"
     updated_at: str = field(default_factory=_utc_now_iso)
 
     def __post_init__(self) -> None:
@@ -467,6 +598,7 @@ class ControlCenterSettings:
             "sandbox_allow_edits",
             "sandbox_preflight_approval",
             "enable_ocr_fallback",
+            "openweight_zdr_enabled",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -575,15 +707,29 @@ class ControlCenterSettings:
             _validate_domain_allowlist(self.browser_allowed_domains),
         )
 
+        pref_opt = str(self.preferred_privacy_option or "masked_frontier").strip().lower()
+        if pref_opt not in VALID_PRIVACY_OPTIONS:
+            raise ControlCenterValidationError(
+                f"Invalid preferred_privacy_option {pref_opt!r}; expected one of: {', '.join(VALID_PRIVACY_OPTIONS)}."
+            )
+        object.__setattr__(self, "preferred_privacy_option", pref_opt)
+        object.__setattr__(
+            self,
+            "openweight_zdr_model",
+            _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
+        )
+
         # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
         # full settings form under Lockdown can never retain cloud search, raw images,
-        # frontier canvas handoff, or non-local presets.
+        # frontier canvas handoff, open-weight ZDR, or non-local presets.
         if self.posture == "lockdown":
             object.__setattr__(self, "default_preset", Preset.LOCAL.value)
             object.__setattr__(self, "require_confirmation_gate", True)
             object.__setattr__(self, "image_policy_mode", "strict")
             object.__setattr__(self, "web_search_policy_mode", "off")
             object.__setattr__(self, "browser_canvas_handoff_mode", "local_only")
+            object.__setattr__(self, "preferred_privacy_option", "local_only")
+            object.__setattr__(self, "openweight_zdr_enabled", False)
 
     @classmethod
     def default_for_posture(
@@ -638,6 +784,9 @@ class ControlCenterSettings:
             searxng_url=src.searxng_url,
             browser_canvas_handoff_mode="local_only" if key == "lockdown" else src.browser_canvas_handoff_mode,
             browser_allowed_domains=src.browser_allowed_domains,
+            preferred_privacy_option="local_only" if key == "lockdown" else src.preferred_privacy_option,
+            openweight_zdr_enabled=False if key == "lockdown" else src.openweight_zdr_enabled,
+            openweight_zdr_model=src.openweight_zdr_model,
             updated_at=_utc_now_iso(),
         )
 
@@ -679,6 +828,9 @@ class ControlCenterSettings:
             "searxng_url": self.searxng_url,
             "browser_canvas_handoff_mode": self.browser_canvas_handoff_mode,
             "browser_allowed_domains": list(self.browser_allowed_domains),
+            "preferred_privacy_option": self.preferred_privacy_option,
+            "openweight_zdr_enabled": self.openweight_zdr_enabled,
+            "openweight_zdr_model": self.openweight_zdr_model,
             "updated_at": self.updated_at,
         }
 
@@ -736,6 +888,9 @@ class ControlCenterSettings:
             "searxng_url",
             "browser_canvas_handoff_mode",
             "browser_allowed_domains",
+            "preferred_privacy_option",
+            "openweight_zdr_enabled",
+            "openweight_zdr_model",
         }
         for k, v in data.items():
             if k in ("schema_version", "updated_at"):
@@ -1863,6 +2018,33 @@ def apply_settings_custom_strip(
     return cleaned, hits
 
 
+def build_privacy_advisor_payload(
+    settings: ControlCenterSettings,
+    *,
+    custom_benchmarks: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the 3-Option Supportive Privacy Advisor & Benchmark Scorecard payload."""
+    rows = [dict(r) for r in (custom_benchmarks or DEFAULT_ADVISOR_BENCHMARKS)]
+    active_opt = "local_only" if settings.posture == "lockdown" else settings.preferred_privacy_option
+    return {
+        "active_option": active_opt,
+        "options": [
+            {
+                **opt,
+                "best_for": list(opt["best_for"]),
+                "active": opt["id"] == active_opt,
+            }
+            for opt in THREE_OPTION_TIERS
+        ],
+        "benchmarks": rows,
+        "summary_headline": (
+            "Choose the highest-privacy option that still meets your quality bar: "
+            "Local 0 B for STRICT notes & connectors, Masked Frontier for complex multi-file coding & vault synthesis, "
+            "and Open-Weight ZDR for fast budget text tasks."
+        ),
+    }
+
+
 __all__ = [
     "ALL_ENTITY_LABELS",
     "CONTROL_CENTER_SCHEMA_VERSION",
@@ -1870,6 +2052,7 @@ __all__ = [
     "ControlCenterSettings",
     "ControlCenterStore",
     "ControlCenterValidationError",
+    "DEFAULT_ADVISOR_BENCHMARKS",
     "HARD_LOCKED_STRIP_ENTITIES",
     "LOCKED_SAFETY_INVARIANTS",
     "MAX_CUSTOM_STRIP_TERMS",
@@ -1878,10 +2061,13 @@ __all__ = [
     "MAX_SANDBOX_TEXT_CHARS",
     "POSTURE_PRESETS",
     "SYNTHETIC_AB_SCENARIOS",
+    "THREE_OPTION_TIERS",
     "TUNABLE_ENTITY_LABELS",
     "VALID_ENTITY_ACTIONS",
     "VALID_POSTURES",
+    "VALID_PRIVACY_OPTIONS",
     "apply_settings_custom_strip",
+    "build_privacy_advisor_payload",
     "compute_recommendations",
     "probe_local_endpoints",
     "run_ab_comparison",

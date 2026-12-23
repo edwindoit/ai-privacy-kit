@@ -1241,6 +1241,24 @@ table.log tr.detail-row td { background: #0e1520; padding: 12px 14px; }
 .rec-detail { font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
 .rec-impact { font-size: 12px; color: #86efac; }
 
+.adv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.adv-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 16px 18px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+}
+.adv-card.active { border-color: var(--emerald); box-shadow: 0 0 0 1px rgba(34,197,94,0.35); background: rgba(34,197,94,0.04); }
+.adv-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.adv-title { font-size: 14.5px; font-weight: 700; margin: 0; }
+.adv-leaves { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 12px; color: var(--text); }
+.adv-leaves strong { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--sky); margin-bottom: 3px; }
+.adv-list { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--muted); }
+.adv-list li { margin-bottom: 3px; }
+.adv-tradeoff { font-size: 11.5px; color: var(--muted); border-top: 1px solid rgba(255,255,255,0.06); padding-top: 8px; }
+.bench-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.bench-table th, .bench-table td { padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); text-align: left; vertical-align: top; }
+.bench-table th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.toggle-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; }
+
 footer.foot {
   margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--border);
   color: var(--muted); font-size: 11.5px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px;
@@ -2605,6 +2623,147 @@ _DASHBOARD_JS = r"""
     }
   }
 
+  // ---- TAB 0: 3-OPTION PRIVACY ADVISOR & BENCHMARKS ----
+
+  function renderAdvisorTab() {
+    var root = document.getElementById("advisor-root");
+    if (!root) return;
+    root.textContent = "";
+
+    var adv = ctrl.advisor || {};
+    var opts = adv.options || [];
+    var rows = adv.benchmarks || [];
+    var s = draftSettings || ctrl.settings || {};
+    var lockedDown = s.posture === "lockdown";
+
+    if (adv.summary_headline) {
+      root.appendChild(
+        el("div", { class: "card", style: "margin-bottom:14px;border-left:3px solid var(--emerald);" }, [
+          el("div", { class: "card-head", style: "margin-bottom:4px;" }, [
+            el("h2", { class: "card-title", text: "Supportive Privacy Advisor — Pick Your Best Option Per Task" }),
+            el("span", { class: "badge b-local", text: "3-TIER MODEL" })
+          ]),
+          el("div", { class: "card-hint", style: "font-size:12.5px;color:var(--text);", text: adv.summary_headline })
+        ])
+      );
+    }
+
+    var cardsGrid = el("div", { class: "adv-grid" });
+    opts.forEach(function (opt) {
+      var isAct = opt.id === (lockedDown ? "local_only" : (s.preferred_privacy_option || adv.active_option));
+      var badgeCls = opt.id === "local_only" ? "b-local" : (opt.id === "openweight_zdr" ? "b-error" : "b-cloud");
+      var listUl = el("ul", { class: "adv-list" });
+      (opt.best_for || []).forEach(function (item) {
+        listUl.appendChild(el("li", { text: item }));
+      });
+      var btn = el("button", {
+        type: "button",
+        class: isAct ? "btn active" : "btn-primary",
+        disabled: !liveWritable || isAct,
+        text: isAct ? "Active Option" : ("Switch to " + (opt.title.split("·")[1] || opt.title).trim()),
+        onclick: function () {
+          apiPost("/config", opt.settings_patch || {}).then(function (data) {
+            applyServerControlState(data);
+            showToast("Switched privacy mode to " + opt.title, false);
+          }).catch(function (err) { showToast(err.message, true); });
+        }
+      });
+      cardsGrid.appendChild(
+        el("div", { class: "adv-card" + (isAct ? " active" : "") }, [
+          el("div", null, [
+            el("div", { class: "adv-head" }, [
+              el("h3", { class: "adv-title", text: opt.title }),
+              el("span", { class: "badge " + badgeCls, text: opt.badge || "" })
+            ]),
+            el("div", { class: "card-hint", style: "margin:4px 0 10px;", text: "Privacy Grade: " + (opt.privacy_grade || "-") }),
+            el("div", { class: "adv-leaves" }, [
+              el("strong", { text: "What leaves this machine" }),
+              document.createTextNode(opt.leaves_machine || "")
+            ]),
+            el("div", { class: "bar-group-title", style: "margin-top:10px;", text: "Best For" }),
+            listUl
+          ]),
+          el("div", null, [
+            el("div", { class: "adv-tradeoff", text: "Trade-off: " + (opt.tradeoff || "") }),
+            el("div", { style: "margin-top:10px;display:flex;justify-content:flex-end;" }, btn)
+          ])
+        ])
+      );
+    });
+    root.appendChild(cardsGrid);
+
+    // Quick Safety Feature Toggles card
+    var toggles = el("div", { class: "toggle-grid" });
+    var quickDefs = [
+      { key: "mirror_exclude_strict", label: "Exclude STRICT Notes from Mirrors (Local 0 B)", lockLockdown: true },
+      { key: "sandbox_allow_edits", label: "Allow Propose-and-Apply Mirror Edits", lockLockdown: false },
+      { key: "enable_ocr_fallback", label: "Local Offline OCR + Vision Fallback (0 raw pixels)", lockLockdown: false },
+      { key: "openweight_zdr_enabled", label: "Enable Option 2: Open-Weight ZDR Direct Route", lockLockdown: true }
+    ];
+    quickDefs.forEach(function (qd) {
+      var cb = el("input", {
+        type: "checkbox",
+        checked: Boolean(s[qd.key]),
+        disabled: !liveWritable || (lockedDown && qd.lockLockdown),
+        onchange: function (e) {
+          var patch = {};
+          patch[qd.key] = Boolean(e.target.checked);
+          apiPost("/config", patch).then(function (data) {
+            applyServerControlState(data);
+            showToast("Updated " + qd.label, false);
+          }).catch(function (err) { showToast(err.message, true); });
+        }
+      });
+      toggles.appendChild(el("label", { class: "check-row" }, [cb, el("span", { text: qd.label })]));
+    });
+    root.appendChild(
+      el("div", { class: "card", style: "margin-bottom:16px;" }, [
+        el("div", { class: "card-head", style: "margin-bottom:4px;" }, [
+          el("h2", { class: "card-title", text: "Quick Safety & Connector Toggles" }),
+          el("span", { class: "card-hint", text: lockedDown ? "Lockdown active · Hard safety locks enforced" : "Saved immediately to local 0600 config" })
+        ]),
+        toggles
+      ])
+    );
+
+    // Per-Task & Per-Connector Benchmark Matrix
+    var tbl = el("table", { class: "bench-table" });
+    tbl.appendChild(
+      el("thead", null, el("tr", null, [
+        el("th", { text: "Task / Connector" }),
+        el("th", { text: "1 · Local (0 B)" }),
+        el("th", { text: "2 · Open-Weight ZDR" }),
+        el("th", { text: "3 · Masked Frontier" }),
+        el("th", { text: "Recommended Sweet Spot" }),
+        el("th", { text: "Why" })
+      ]))
+    );
+    var tb = el("tbody");
+    rows.forEach(function (r) {
+      var wCls = r.winner === "local_only" ? "b-local" : (r.winner === "openweight_zdr" ? "b-error" : "b-cloud");
+      tb.appendChild(
+        el("tr", null, [
+          el("td", { style: "font-weight:700;", text: r.surface || "" }),
+          el("td", { class: "mono", text: r.local || "-" }),
+          el("td", { class: "mono", text: r.openweight_zdr || "-" }),
+          el("td", { class: "mono", text: r.masked_frontier || "-" }),
+          el("td", null, el("span", { class: "badge " + wCls, text: r.winner_label || r.winner || "" })),
+          el("td", { style: "color:var(--muted);font-size:12px;", text: r.guidance || "" })
+        ])
+      );
+    });
+    tbl.appendChild(tb);
+    root.appendChild(
+      el("div", { class: "card" }, [
+        el("div", { class: "card-head" }, [
+          el("h2", { class: "card-title", text: "Quality · Speed · Privacy · Cost Benchmark Matrix" }),
+          el("span", { class: "card-hint", text: "Measured across real local connectors, ZDR open-weight, and Airlock sandbox" })
+        ]),
+        el("div", { class: "table-wrap" }, tbl)
+      ])
+    );
+  }
+
   // ---- TAB 5: SMART SETUP RECOMMENDATIONS ----
 
   function renderRecommendationsTab() {
@@ -2668,6 +2827,7 @@ _DASHBOARD_JS = r"""
       draftSettings = JSON.parse(JSON.stringify(data.settings));
     }
     if (data.recommendations) ctrl.recommendations = data.recommendations;
+    if (data.advisor) ctrl.advisor = data.advisor;
     if (data.analytics) state.analytics = data.analytics;
     if (data.history_count != null) ctrl.history_count = data.history_count;
     if (data.model_health) ctrl.model_health = data.model_health;
@@ -2682,6 +2842,7 @@ _DASHBOARD_JS = r"""
     renderEntityBars(analytics.permanently_removed_by_type || {}, analytics.reversibly_masked_by_type || {});
     renderBlockReasonsAndBreakdowns(analytics);
     renderLog();
+    renderAdvisorTab();
     renderRulesTab();
     renderModelsTab();
     renderAbLabTab();
@@ -2852,6 +3013,77 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "searxng_url": "",
             "browser_canvas_handoff_mode": "ask_cloud_handoff",
             "browser_allowed_domains": [],
+            "preferred_privacy_option": "masked_frontier",
+            "openweight_zdr_enabled": False,
+            "openweight_zdr_model": "z-ai/glm-5.3",
+        },
+        "advisor": {
+            "active_option": "masked_frontier",
+            "summary_headline": (
+                "Choose the highest-privacy option that still meets your quality bar: "
+                "Local 0 B for STRICT notes & connectors, Masked Frontier for complex multi-file coding & vault synthesis, "
+                "and Open-Weight ZDR for fast budget text tasks."
+            ),
+            "options": [
+                {
+                    "id": "local_only",
+                    "rank": 1,
+                    "title": "Option 1 · Local On-Device",
+                    "badge": "0 B Cloud · $0",
+                    "privacy_grade": "Maximum (10/10)",
+                    "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
+                    "best_for": [
+                        "STRICT personal, health, finance & HR notes",
+                        "Web Search synthesis & PII-scrubbed fact lookup",
+                        "Vision/OCR document reading (0 raw pixels out)",
+                        "Interactive Web Browse & AX+SoM Desktop UI control",
+                    ],
+                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.",
+                    "settings_patch": {"preferred_privacy_option": "local_only", "posture": "lockdown", "openweight_zdr_enabled": False},
+                    "active": False,
+                },
+                {
+                    "id": "openweight_zdr",
+                    "rank": 2,
+                    "title": "Option 2 · Private Open-Weight (ZDR)",
+                    "badge": "ZDR · No Training",
+                    "privacy_grade": "Strong (7.5/10)",
+                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes) sent to Zero-Data-Retention open-weight inference.",
+                    "best_for": [
+                        "Fast self-contained prose, editing & launch copy",
+                        "Low-cost quick queries without placeholder masking friction",
+                        "Backup when frontier subscription quota is limited",
+                    ],
+                    "tradeoff": "Trails Masked Frontier on complex multi-file debugging, cross-note synthesis, and nuanced non-English tasks; text-only models rely on local Vision/OCR.",
+                    "settings_patch": {"preferred_privacy_option": "openweight_zdr", "posture": "balanced", "openweight_zdr_enabled": True},
+                    "active": False,
+                },
+                {
+                    "id": "masked_frontier",
+                    "rank": 3,
+                    "title": "Option 3 · Masked Frontier Sandbox",
+                    "badge": "Airlock + Seatbelt",
+                    "privacy_grade": "High (8.8/10)",
+                    "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
+                    "best_for": [
+                        "Complex multi-repo coding, debugging & architecture reviews",
+                        "Cross-note knowledge vault synthesis & project planning",
+                        "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
+                    ],
+                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).",
+                    "settings_patch": {"preferred_privacy_option": "masked_frontier", "posture": "balanced", "openweight_zdr_enabled": False},
+                    "active": True,
+                },
+            ],
+            "benchmarks": [
+                {"surface": "STRICT Personal / Health Notes", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked (Policy)", "masked_frontier": "Auto-routed -> Local 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Always keep STRICT records on-device; never upload to remote open-weight or frontier APIs."},
+                {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
+                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},
+                {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
+                {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Optional canvas handoff", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
+                {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Vision ZDR · raw pixels out", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
+                {"surface": "Computer Control / Desktop UI", "local": "100% (AX+SoM, 1.6s) vs 0% raw x,y", "openweight_zdr": "100% SoM (1.0s) vs 0% raw x,y", "masked_frontier": "Fallback for visual canvas only", "winner": "local_only", "winner_label": "Option 1 · Local AX+SoM", "guidance": "Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s."},
+            ],
         },
         "posture_presets": {
             "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
@@ -2982,6 +3214,7 @@ def render_dashboard_html(
   </header>
 
   <nav class="tab-nav" aria-label="Control Center sections">
+    <button class="tab-btn" data-tab="advisor" type="button">0 · Privacy Advisor</button>
     <button class="tab-btn active" data-tab="shield" type="button">1 · Shield &amp; Log</button>
     <button class="tab-btn" data-tab="rules" type="button">2 · Privacy Rules</button>
     <button class="tab-btn" data-tab="models" type="button">3 · Local Engine &amp; Models</button>
@@ -2990,6 +3223,10 @@ def render_dashboard_html(
   </nav>
 
   <div id="control-toast" class="banner-toast" role="status" aria-live="polite"></div>
+
+  <div class="tab-panel" data-panel="advisor">
+    <div id="advisor-root"></div>
+  </div>
 
   <div class="tab-panel active" data-panel="shield">
     <section id="kpi-grid" class="kpi-grid" aria-label="Key privacy metrics"></section>

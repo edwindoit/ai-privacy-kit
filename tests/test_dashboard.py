@@ -462,6 +462,36 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 )
                 self.assertEqual(st_rs, 200)
                 self.assertEqual(json.loads(body_rs.decode("utf-8"))["settings"]["posture"], "balanced")
+
+                lockdown_payload = json.dumps(
+                    {
+                        "posture": "lockdown",
+                        "default_preset": "safe-frontier",
+                        "require_confirmation_gate": False,
+                        "web_search_policy_mode": "auto_minimize",
+                        "image_policy_mode": "permissive",
+                        "browser_canvas_handoff_mode": "allow_frontier",
+                        "preferred_privacy_option": "openweight_zdr",
+                        "openweight_zdr_enabled": True,
+                    }
+                ).encode("utf-8")
+                st_lk, _, body_lk = _http_call(
+                    srv, "POST", "/v1/control/config", headers=good_hdrs, body=lockdown_payload
+                )
+                self.assertEqual(st_lk, 200)
+                lk_data = json.loads(body_lk.decode("utf-8"))
+                lk = lk_data["settings"]
+                self.assertEqual(lk["posture"], "lockdown")
+                self.assertEqual(lk["default_preset"], "local")
+                self.assertTrue(lk["require_confirmation_gate"])
+                self.assertEqual(lk["web_search_policy_mode"], "off")
+                self.assertEqual(lk["image_policy_mode"], "strict")
+                self.assertEqual(lk["browser_canvas_handoff_mode"], "local_only")
+                self.assertEqual(lk["preferred_privacy_option"], "local_only")
+                self.assertFalse(lk["openweight_zdr_enabled"])
+                self.assertEqual(lk_data["advisor"]["active_option"], "local_only")
+                self.assertEqual(len(lk_data["advisor"]["options"]), 3)
+                self.assertGreaterEqual(len(lk_data["advisor"]["benchmarks"]), 6)
             finally:
                 srv.shutdown()
 
