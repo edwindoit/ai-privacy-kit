@@ -645,6 +645,30 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["OS Seatbelt enforcement requires macOS `sandbox-exec`; non-macOS callers fail closed on sandbox runs"],
     },
     {
+        "id": "core/sandbox_agent.py",
+        "rel_path": "core/sandbox_agent.py",
+        "name": "Masked Sandbox Multi-Turn Frontier Agent",
+        "layer": "vault_airlock",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Multi-turn OS-sandboxed frontier tool loop (`list_dir`, `find_files`, `grep`, `read_file`, "
+            "optional `edit_file`, `run_tests`, `git_inspect`, `search_notes`, `search_threads`, "
+            "`search_comms`, and privacy-minimized `web_search`) locked inside `core/masked_mirror.py` "
+            "Seatbelt jails with local prompt path rewriting, Auto-STRICT zero-egress routing, local "
+            "vision injection, and deterministic token/`[[wikilink]]`/filename re-hydration."
+        ),
+        "inputs": ["User prompt, mounted `SandboxWorkspace` mirrors, optional local vision transcriptions"],
+        "outputs": ["Re-hydrated Markdown answer", "Optional proposed mirror edits for diff/apply review", "Metadata-only audit trace"],
+        "guarantees": [
+            "Every workspace tool runs inside `sandbox-exec` with `allow_network=False`, denying `source_root` and `$HOME`",
+            "Prompt paths, `search_notes`/`search_threads`/`git_inspect` hits, and image descriptions pass Hard Safety Floor + fail-closed outbound leak checks",
+            "Edits never touch real source files until explicitly reviewed and applied via `apply_mirror_diff`",
+        ],
+        "caveats": ["Requires pre-synced masked mirror(s) via `mirror onboard` or `mirror sync`"],
+    },
+    {
         "id": "core/vision_reader.py",
         "rel_path": "core/vision_reader.py",
         "name": "Local Vision & Offline OCR Privacy Reader",

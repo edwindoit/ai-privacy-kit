@@ -403,6 +403,9 @@ class ControlCenterSettings:
     default_cloud_target: str = "frontier-airlock"
     mirror_mode: str = "persistent"
     mirror_exclude_strict: bool = True
+    sandbox_allow_edits: bool = True
+    sandbox_preflight_approval: bool = False
+    sandbox_max_turns: int = 8
     image_policy_mode: str = "balanced"
     enable_ocr_fallback: bool = True
     web_search_policy_mode: str = "auto_minimize"
@@ -461,11 +464,19 @@ class ControlCenterSettings:
             "enable_numeric_perturbation",
             "require_confirmation_gate",
             "mirror_exclude_strict",
+            "sandbox_allow_edits",
+            "sandbox_preflight_approval",
             "enable_ocr_fallback",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
                 raise ControlCenterValidationError(f"{bfield} must be a boolean.")
+
+        object.__setattr__(
+            self,
+            "sandbox_max_turns",
+            _validate_int_range(self.sandbox_max_turns, "sandbox_max_turns", 2, 16),
+        )
 
         object.__setattr__(
             self,
@@ -617,6 +628,9 @@ class ControlCenterSettings:
             default_cloud_target=src.default_cloud_target,
             mirror_mode=src.mirror_mode,
             mirror_exclude_strict=src.mirror_exclude_strict,
+            sandbox_allow_edits=src.sandbox_allow_edits,
+            sandbox_preflight_approval=src.sandbox_preflight_approval,
+            sandbox_max_turns=src.sandbox_max_turns,
             image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
             enable_ocr_fallback=src.enable_ocr_fallback,
             web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
@@ -655,6 +669,9 @@ class ControlCenterSettings:
             "default_cloud_target": self.default_cloud_target,
             "mirror_mode": self.mirror_mode,
             "mirror_exclude_strict": self.mirror_exclude_strict,
+            "sandbox_allow_edits": self.sandbox_allow_edits,
+            "sandbox_preflight_approval": self.sandbox_preflight_approval,
+            "sandbox_max_turns": self.sandbox_max_turns,
             "image_policy_mode": self.image_policy_mode,
             "enable_ocr_fallback": self.enable_ocr_fallback,
             "web_search_policy_mode": self.web_search_policy_mode,
@@ -709,6 +726,9 @@ class ControlCenterSettings:
             "default_cloud_target",
             "mirror_mode",
             "mirror_exclude_strict",
+            "sandbox_allow_edits",
+            "sandbox_preflight_approval",
+            "sandbox_max_turns",
             "image_policy_mode",
             "enable_ocr_fallback",
             "web_search_policy_mode",

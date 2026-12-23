@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import base64
 import ipaddress
 import re
 import sys
@@ -28,23 +27,14 @@ _HOME_PATH_RE = re.compile(
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 
-# Encoded forbidden private/host-repo & retired tier terms (checked case-insensitively across all public files).
-_FORBIDDEN_PRIVATE_B64: tuple[str, ...] = (
-    "c2Vjb25kIGJyYWlu",                  # private vault repo name
-    "b21uaWxvcmQ=",                      # private host tool name
-    "dGVsbG93",                          # private bookkeeping tool name
-    "Ym9hcmQtY2xlYW51cA==",              # private routine name
-    "c2Itcm91dGluZXM=",                  # private state directory name
-    "dGFpbGJhNDg0OQ==",                  # private tailnet suffix
-    "ZWR3aW5fbWFpbGJveF9sYWJlbHM=",      # private mailbox allowlist constant
-    "aW5mcmEub21uaV9nYXRld2F5",          # private dotted package namespace
-    "b21uaV9nYXRld2F5",                  # private package directory name
-    "dGllcjJfdGVl",                      # retired module/tier name
-    "c2VtYW50aWNfc3BsaXR0ZXI=",          # retired pipeline name
-    "c3BsaXR0ZXI=",                      # retired split module/term
-    "dGluZm9pbA==",                      # retired TEE vendor name
-    "cHJpdmF0ZW1vZGU=",                  # retired TEE vendor name
+# Generic retired-module terms and private tailnet pattern (zero private/personal identifiers stored here).
+_RETIRED_MODULE_TERMS: tuple[str, ...] = (
+    "tier2_tee",
+    "semantic_splitter",
+    "tinfoil",
+    "privatemode",
 )
+_REAL_TAILNET_SUFFIX_RE = re.compile(r"\b[a-z0-9-]+\.tail[0-9a-f]{4,}\.ts\.net\b", re.IGNORECASE)
 
 _RESERVED_EMAIL_TLDS = (
     ".example",
@@ -132,17 +122,21 @@ class PublicPurityAndArchitectureTests(unittest.TestCase):
                         violations.append(f"{rel}: {ip_str}")
         self.assertEqual(violations, [], f"Non-example Tailscale/CGNAT IP found: {violations}")
 
-    def test_zero_forbidden_private_identifiers(self) -> None:
-        terms = [base64.b64decode(tok).decode("utf-8") for tok in _FORBIDDEN_PRIVATE_B64]
+    def test_zero_retired_terms_or_real_tailnet_hostnames(self) -> None:
         violations: list[str] = []
         for path in _iter_public_files():
             rel = path.relative_to(REPO_ROOT).as_posix()
+            if rel == "tests/test_public_purity.py":
+                continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             lowered = text.lower()
-            for term in terms:
+            for term in _RETIRED_MODULE_TERMS:
                 if term in lowered:
-                    violations.append(f"{rel}: matched forbidden private term")
-        self.assertEqual(violations, [], f"Forbidden private identifiers found: {violations}")
+                    violations.append(f"{rel}: matched retired term {term!r}")
+            m_ts = _REAL_TAILNET_SUFFIX_RE.search(text)
+            if m_ts:
+                violations.append(f"{rel}: matched non-example tailnet host {m_ts.group(0)!r}")
+        self.assertEqual(violations, [], f"Forbidden terms or real tailnet host found: {violations}")
 
     def test_no_non_reserved_real_emails_in_v2_modules_or_docs(self) -> None:
         violations: list[str] = []

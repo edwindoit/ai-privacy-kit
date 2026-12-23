@@ -586,9 +586,9 @@ _CARD_GROUPING_RE = re.compile(
     rf"^(?:\d{{13,19}}|\d{{4}}(?:{_HSEP}\d{{4}}){{2,3}}(?:{_HSEP}\d{{1,3}})?|\d{{4}}{_HSEP}\d{{6}}{_HSEP}\d{{4,5}})$"
 )
 _PHONE_INTL_RE = re.compile(
-    r"(?<![A-Za-z0-9_+-])(?<!\d:)"
+    r"(?<![A-Za-z0-9._/#+-])(?<!\d:)"
     r"((?:\+|00)[1-9]\d{0,2}(?:[ \t\u00a0.-]{1,3}\(0\)|\(0\))?(?:[ \t\u00a0.-]{1,3}(?:\(\d{1,4}\)|\d{1,4})|\(\d{1,4}\)|\d{1,4}){2,5})"
-    r"(?![A-Za-z0-9_-]|:\d)"
+    r"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
 )
 _PHONE_DOMESTIC_RE = re.compile(
     r"(?<![A-Za-z0-9._/#+-])(?<!\d:)"
@@ -2704,20 +2704,21 @@ class AirlockSession:
         r2l = self.vault._real_to_label
         m2r = self.vault._mask_to_real
         if m2r:
-            # Neutralize ALL 11 entity mask labels to URL-safe placeholders so angle brackets
-            # (typed_token) or spaces (plausible_surrogate) never truncate URL scanning during audit.
+            # Neutralize ALL 11 entity mask labels to short (<12-char) URL-safe placeholders so
+            # angle brackets/spaces never truncate URL scans AND `<word> <placeholder>` (e.g.
+            # `Basic Books:` -> `Basic SYN_LOC:`) never false-triggers `_AUTH_HEADER_RE`.
             label_replacements = {
                 "SECRET": "[SECRET_REDACTED]",
-                "EMAIL": "SAFE_SYNTH_MAIL",
-                "PHONE": "SAFE_SYNTH_PHONE",
-                "IBAN": "SAFE_SYNTH_IBAN",
-                "CARD": "SAFE_SYNTH_CARD",
-                "NATIONAL_ID": "SAFE_SYNTH_ID",
-                "PERSON": "SAFE_SYNTH_PERSON",
-                "ORG": "SAFE_SYNTH_ORG",
-                "LOC": "SAFE_SYNTH_LOC",
-                "DATE": "SAFE_SYNTH_DATE",
-                "AMOUNT": "SAFE_SYNTH_AMOUNT",
+                "EMAIL": "SYN_MAIL",
+                "PHONE": "SYN_PHONE",
+                "IBAN": "SYN_IBAN",
+                "CARD": "SYN_CARD",
+                "NATIONAL_ID": "SYN_ID",
+                "PERSON": "SYN_PER",
+                "ORG": "SYN_ORG",
+                "LOC": "SYN_LOC",
+                "DATE": "SYN_DATE",
+                "AMOUNT": "SYN_AMT",
             }
             if self.vault.mode == "typed_token":
                 def _sub_typed_mask(m: re.Match[str]) -> str:
@@ -2797,6 +2798,9 @@ class AirlockSession:
                 and sp.text[-1].isalnum()
             ):
                 if not re.search(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text):
+                    continue
+            if sp.label == "SECRET" and sp.text.isdigit() and len(sp.text) <= 8:
+                if not re.search(rf"(?<!\d){re.escape(sp.text)}(?!\d)", masked_text):
                     continue
             raise AirlockSecurityError(
                 f"Outbound leak check failed: an entity of type {sp.label} survived masking."

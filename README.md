@@ -121,6 +121,10 @@ python3 -m gateway.v2_cli bench --mock --pipelines all
 python3 -m gateway.v2_cli mirror onboard /path/to/your-repo-or-vault
 python3 -m gateway.v2_cli mirror list
 python3 -m gateway.v2_cli mirror sync --all
+# Ask a frontier model to inspect/propose edits strictly inside the OS-sandboxed mirror (review with diff/apply):
+python3 -m gateway.v2_cli mirror ask --project my-repo --allow-edits "Inspect failing tests and propose a fix"
+python3 -m gateway.v2_cli mirror diff --project my-repo
+python3 -m gateway.v2_cli mirror apply --project my-repo --dry-run
 
 # 9. Preview privacy-stripped web search minimization (0 network calls) or read an image locally
 python3 -m gateway.v2_cli search "Check my gift list for Clara Vance at Marketstraat 42 — running shop opening hours Rotterdam" --minimize-only

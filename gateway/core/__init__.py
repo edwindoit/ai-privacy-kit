@@ -114,6 +114,15 @@ from .router import (
     TierAvailability,
     classify_sensitivity,
 )
+from .sandbox_agent import (
+    SANDBOX_AGENT_SYSTEM_PREFIX,
+    MaskedSandboxAgent,
+    SandboxAgentConfig,
+    SandboxAgentError,
+    SandboxAgentResult,
+    SandboxToolStep,
+    SandboxWorkspace,
+)
 from .schema_exec import (
     ALLOWED_SQL_FUNCTIONS,
     SanitizedColumnSchema,
@@ -385,7 +394,14 @@ __all__ = [
     "PrivacyWebSearchClient",
     "ProjectMirrorConfig",
     "ProjectPseudonymStore",
+    "SANDBOX_AGENT_SYSTEM_PREFIX",
+    "MaskedSandboxAgent",
+    "SandboxAgentConfig",
+    "SandboxAgentError",
+    "SandboxAgentResult",
     "SandboxRunResult",
+    "SandboxToolStep",
+    "SandboxWorkspace",
     "VisionEndpointConfig",
     "VisionReaderConfig",
     "VisionReaderError",

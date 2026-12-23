@@ -417,18 +417,27 @@ def validate_host_header(
     if parsed is None:
         return False
     host, port = parsed
+
+    allowed_hosts: set[str] = {"localhost", "127.0.0.1", "::1", bind_host.lower()}
+    allowed_host_ports: set[tuple[str, int]] = set()
+    for extra in extra_allowed_hosts:
+        if isinstance(extra, str) and extra.strip():
+            ep = _parse_host_header(extra.strip())
+            if ep is not None:
+                eh, eport = ep
+                if eport is not None:
+                    allowed_host_ports.add((eh, eport))
+                else:
+                    allowed_hosts.add(eh)
+
+    # Exact `(host, port)` match for explicit reverse-proxy origins (e.g. Tailscale Serve).
+    if port is not None and (host, port) in allowed_host_ports:
+        return True
+
     if port is not None and bind_port > 0 and port != bind_port:
         return False
 
-    allowed: set[str] = {"localhost", "127.0.0.1", "::1", bind_host.lower()}
-    for extra in extra_allowed_hosts:
-        if isinstance(extra, str) and extra.strip():
-            cleaned = extra.strip().lower()
-            if cleaned.startswith("[") and cleaned.endswith("]"):
-                cleaned = cleaned[1:-1]
-            allowed.add(cleaned)
-
-    if host in allowed:
+    if host in allowed_hosts:
         return True
     if allow_tailscale_bind and _TS_NET_HOST_RE.fullmatch(host):
         return True

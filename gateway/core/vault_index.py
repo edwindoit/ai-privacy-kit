@@ -141,12 +141,35 @@ _HARD_STRICT_BSN_RE = re.compile(
 _CARD_CANDIDATE_SIMPLE_RE = re.compile(
     r"(?<![A-Za-z0-9._/#-])((?:\d[ -]?){13,18}\d)(?![A-Za-z0-9_/-])"
 )
-_HARD_CLINICAL_LAB_OR_DOSAGE_RE = re.compile(
+_HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE = re.compile(
     r"(?:"
     r"\b(?:ferritin|hba1c|a1c|creatinine|egfr|anti-dsdna|insulin|"
-    r"blood\s+panel|lab\s+results?|biopsy|pathology|oncology|psychiatric)\b"
+    r"blood\s+panel|biopsy)\b"
     r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol|mg|mcg|µg|ug|iu/ml|iu/l|"
     r"iu|u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
+    r")",
+    re.IGNORECASE,
+)
+_CLINICAL_DOMAIN_TERM_RE = re.compile(
+    r"\b(?:lab\s+results?|pathology|oncology|psychiatric)\b",
+    re.IGNORECASE,
+)
+_B2B_HEALTH_IT_STRONG_RE = re.compile(
+    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|"
+    r"schema|gateway|connector|platform|governance|architecture|"
+    r"use\s+cases?|user\s+testing|system\s+boundary|home\s+monitoring|"
+    r"interaction\s+patterns?|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
+    re.IGNORECASE,
+)
+_PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
+    r"(?:"
+    r"\b(?:positive\s+for|negative\s+for|tested\s+(?:positive|negative)|"
+    r"hepatitis|hiv|patient\s+portal|mijn\s+zorg|positief\s+getest|"
+    r"i\s+(?:was\s+diagnosed|have\s+been\s+diagnosed|tested|saw\s+(?:the|my)\s+lab\s+results?))\b"
+    r"|\b(?:my|mijn)\s+(?:lab\s+results?|labuitslag(?:en)?|pathology|oncology|"
+    r"psychiatric|biopsy|blood\s+(?:test|panel|work)|doctor|gp|physician|"
+    r"huisarts|arts|diagnosis|diagnose|treatment|behandeling|medication|medicatie|"
+    r"prescription|recept|appointment|afspraak|uitslag(?:en)?|symptoms?)\b"
     r")",
     re.IGNORECASE,
 )
@@ -1167,14 +1190,35 @@ def _has_luhn_card_number(text: str) -> bool:
     return False
 
 
-def _has_hard_strict_content(text: str) -> bool:
+def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
     """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key) or clinical labs/dosages."""
     if not text:
         return False
     if _HARD_STRICT_SECRET_RE.search(text) or _HARD_STRICT_BSN_RE.search(text):
         return True
-    if _HARD_CLINICAL_LAB_OR_DOSAGE_RE.search(text):
+    if _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
         return True
+    if _CLINICAL_DOMAIN_TERM_RE.search(text):
+        # Allow dated B2B healthcare IT governance/architecture/UX meeting notes
+        # mentioning "lab results" or "oncology" conceptually ONLY when >= 3 distinct
+        # B2B IT/standards cues are present AND zero personal clinical outcome/visit
+        # phrases appear. Ambiguous or personal clinical notes always fail closed as STRICT.
+        base_name = Path(rel_path).name if rel_path else ""
+        is_dated_meeting = bool(
+            base_name
+            and (
+                _DATED_MEETING_FILE_RE.match(base_name)
+                or _RAW_MEETING_TRANSCRIPT_RE.match(base_name)
+            )
+        )
+        b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(text)}
+        is_b2b_work_meeting = (
+            is_dated_meeting
+            and not _PERSONAL_CLINICAL_OUTCOME_RE.search(text)
+            and len(b2b_cues) >= 3
+        )
+        if not is_b2b_work_meeting:
+            return True
     if _has_luhn_card_number(text):
         return True
     return False
@@ -1276,7 +1320,7 @@ def classify_text_sensitivity(
         return SensitivityLevel.STRICT
     if not cleaned:
         return SensitivityLevel.LOW
-    if _has_hard_strict_content(cleaned):
+    if _has_hard_strict_content(cleaned, rel_path=rel_path):
         return SensitivityLevel.STRICT
 
     envelope = RequestEnvelope(request_id="vault-index-classify", prompt=cleaned)

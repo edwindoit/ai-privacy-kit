@@ -120,6 +120,17 @@ _ALWAYS_SKIP_DIRS: frozenset[str] = frozenset({
     ".tox",
     ".nox",
     "htmlcov",
+    ".netlify",
+    ".vercel",
+    ".contentlayer",
+    ".svelte-kit",
+    ".nuxt",
+    ".astro",
+    ".vite",
+    ".parcel-cache",
+    ".claude",
+    ".codex",
+    ".t3",
 })
 _ALWAYS_SKIP_BASENAMES: frozenset[str] = frozenset({
     ".DS_Store",
@@ -512,12 +523,12 @@ _TILDE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOWS_QUOTED_PATH_RE = re.compile(
-    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
+    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
     re.IGNORECASE,
 )
 _WINDOWS_PATH_RE = re.compile(
     rf"(?<![A-Za-z0-9_.:/\\])"
-    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
+    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
     re.IGNORECASE,
 )
 
@@ -1174,16 +1185,12 @@ def _sanitize_query_or_fragment_kv(blob: str) -> tuple[str, bool]:
             raw_k, raw_v = part.split("=", 1)
             k_dec = _unquote_deep(urllib.parse.unquote_plus(raw_k), passes=2)
             v_dec = _unquote_deep(urllib.parse.unquote_plus(raw_v), passes=2)
-            if (
-                raw_v
-                and not _REDACTED_PLACEHOLDER_RE.fullmatch(raw_v)
-                and v_dec.strip().lower() not in _NON_SECRET_WORDS
-            ):
+            if raw_v and not _REDACTED_PLACEHOLDER_RE.fullmatch(raw_v):
                 if _is_sensitive_query_param(k_dec):
                     rebuilt.append("[AUTH_REDACTED]")
                     changed = True
                     continue
-                if _matches_secret_when_unquoted(raw_v):
+                if v_dec.strip().lower() not in _NON_SECRET_WORDS and _matches_secret_when_unquoted(raw_v):
                     rebuilt.append(f"{raw_k}=[SECRET_REDACTED]")
                     changed = True
                     continue
@@ -2630,16 +2637,24 @@ def _mask_content_for_mirror(
             if rebuilt.endswith("]]"):
                 prefix = "![[" if rebuilt.startswith("![[") else "[["
                 inner = rebuilt[len(prefix) : -2]
+                alias_part: str | None = None
                 if "|" in inner:
-                    tgt, alias = inner.split("|", 1)
-                    safe_alias = session.mask_existing(alias)
-                    if "#" in tgt:
-                        t_base, t_head = tgt.split("#", 1)
-                        tgt = f"{t_base}#{session.mask_existing(t_head)}"
-                    safe_rebuilt = f"{prefix}{tgt}|{safe_alias}]]"
-                elif "#" in inner:
-                    t_base, t_head = inner.split("#", 1)
-                    safe_rebuilt = f"{prefix}{t_base}#{session.mask_existing(t_head)}]]"
+                    tgt, alias_raw = inner.split("|", 1)
+                    alias_part = session.mask_existing(alias_raw)
+                else:
+                    tgt = inner
+                if "#" in tgt:
+                    t_base, t_head = tgt.split("#", 1)
+                    if t_base:
+                        t_base = session.mask_existing(t_base)
+                    tgt = f"{t_base}#{session.mask_existing(t_head)}"
+                else:
+                    if tgt:
+                        tgt = session.mask_existing(tgt)
+                if alias_part is not None:
+                    safe_rebuilt = f"{prefix}{tgt}|{alias_part}]]"
+                else:
+                    safe_rebuilt = f"{prefix}{tgt}]]"
             masked_text = masked_text.replace(sentinel, safe_rebuilt, 1)
 
     # 6. Final fail-closed outbound leak verification on the EXACT bytes about to hit mirror_root.
@@ -3170,6 +3185,8 @@ def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
             continue
         if mir_rel == ".git" or mir_rel.startswith(".git/"):
             continue
+        if any(seg in _ALWAYS_SKIP_DIRS for seg in Path(mir_rel).parts) or mir_rel.endswith((".pyc", ".pyo")):
+            continue
 
         clean_mir = _validate_safe_relpath(mir_rel, label="mirror_relpath")
         real_rel = _unmask_mirror_relpath(clean_mir, session, store)
@@ -3250,6 +3267,9 @@ def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
                 after_links = _restore_wikilinks_from_mirror(fragment, session=session, store=store)
             else:
                 after_links = fragment
+            if session.mode == "typed_token":
+                rehyd = session.new_stream_rehydrator(exclude_date_amount=False)
+                return rehyd.feed(after_links) + rehyd.finish()
             return session.rehydrate(after_links)
 
         if status != "deleted":

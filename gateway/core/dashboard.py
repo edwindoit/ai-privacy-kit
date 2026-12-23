@@ -169,7 +169,7 @@ def _extract_prevention_details(entry: Mapping[str, Any]) -> dict[str, Any]:
         elif "private_ops" in pipeline or "omni_daily" in pipeline:
             product = "private_ops"
         elif any("vault" in p for p in providers) or gate_action in ("staged", "strip", "local", "cancel"):
-            product = "second_brain_airlock"
+            product = "vault_airlock"
         else:
             product = "airlock_proxy"
 
@@ -512,7 +512,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "warnings": ["Blocked before any cloud bytes left this host."],
             "provider_calls_metadata": [
                 {
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "blocked_reason": "secret",
                     "permanently_removed_counts": {"SECRET": 2, "IBAN": 1},
                 }
@@ -617,7 +617,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "provider_calls_metadata": [
                 {
                     "provider_id": "local-vault-gate",
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "gate_action": "staged",
                     "permanently_removed_counts": {"IBAN": 2, "LOCAL_PATH": 3, "SECRET": 1},
                 }
@@ -650,7 +650,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "provider_calls_metadata": [
                 {
                     "provider_id": "local-vault-gate",
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "gate_action": "strip",
                     "custom_strip_hits": 4,
                     "permanently_removed_counts": {"IBAN": 2, "LOCAL_PATH": 3, "SECRET": 1},
@@ -684,7 +684,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "provider_calls_metadata": [
                 {
                     "provider_id": "frontier-subscription",
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "gate_action": "send",
                     "custom_strip_hits": 4,
                     "permanently_removed_counts": {"IBAN": 2, "LOCAL_PATH": 3, "SECRET": 1},
@@ -716,7 +716,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "leak_guard_passed": True,
             "warnings": [],
             "provider_calls_metadata": [
-                {"product": "second_brain_airlock", "blocked_reason": "local_only_policy"}
+                {"product": "vault_airlock", "blocked_reason": "local_only_policy"}
             ],
             "routing": {
                 "tier": "tier1_local",
@@ -816,7 +816,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "provider_calls_metadata": [
                 {
                     "provider_id": "local-vault-answerer",
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "gate_action": "local",
                     "permanently_removed_counts": {"NATIONAL_ID": 2, "IBAN": 1},
                 }
@@ -849,7 +849,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "provider_calls_metadata": [
                 {
                     "provider_id": "frontier-subscription",
-                    "product": "second_brain_airlock",
+                    "product": "vault_airlock",
                     "gate_action": "send",
                     "permanently_removed_counts": {"LOCAL_PATH": 4, "SECRET": 1},
                 }
@@ -2159,6 +2159,31 @@ _DASHBOARD_JS = r"""
             }),
             el("span", { text: "Exclude STRICT notes from persistent masked mirrors by default" })
           ]),
+          el("label", { class: "check-row" }, [
+            el("input", {
+              type: "checkbox", checked: draftSettings.sandbox_allow_edits !== false,
+              onchange: function (e) { draftSettings.sandbox_allow_edits = e.target.checked; }
+            }),
+            el("span", { text: "Allow Masked Sandbox to propose edits in mirror (asks before applying locally)" })
+          ]),
+          el("label", { class: "check-row" }, [
+            el("input", {
+              type: "checkbox", checked: Boolean(draftSettings.sandbox_preflight_approval),
+              onchange: function (e) { draftSettings.sandbox_preflight_approval = e.target.checked; }
+            }),
+            el("span", { text: "Require pre-flight confirmation before Masked Sandbox starts exploring" })
+          ]),
+          el("div", { class: "field-row" }, [
+            el("div", { class: "field-label" }, [el("span", { text: "Masked Sandbox Max Turns (2–16)" })]),
+            el("input", {
+              class: "text-input", type: "number", min: "2", max: "16",
+              value: String(draftSettings.sandbox_max_turns || 8),
+              oninput: function (e) {
+                var n = parseInt(e.target.value, 10);
+                if (!isNaN(n) && n >= 2 && n <= 16) draftSettings.sandbox_max_turns = n;
+              }
+            })
+          ]),
           el("div", { class: "field-row" }, [el("div", { class: "field-label" }, [el("span", { text: "Screenshots & Photos Policy" })]), imgSel]),
           el("label", { class: "check-row" }, [
             el("input", {
@@ -2817,6 +2842,9 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "default_cloud_target": "frontier-airlock",
             "mirror_mode": "persistent",
             "mirror_exclude_strict": True,
+            "sandbox_allow_edits": True,
+            "sandbox_preflight_approval": False,
+            "sandbox_max_turns": 8,
             "image_policy_mode": "balanced",
             "enable_ocr_fallback": True,
             "web_search_policy_mode": "auto_minimize",

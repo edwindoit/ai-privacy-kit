@@ -1134,6 +1134,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ("apply", "Un-mask, reconcile, and apply approved mirror edits back to real files."),
         ("rotate", "Rotate project pseudonym IDs and rebuild the masked mirror cleanly."),
         ("sandbox", "Run a command inside macOS Seatbelt locked strictly to the masked mirror."),
+        ("ask", "Run the multi-turn OS-sandboxed MaskedSandboxAgent against an onboarded mirror."),
     ):
         mp = mir_sub.add_parser(act_name, help=act_help)
         mp.add_argument(
@@ -1162,6 +1163,12 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "sandbox":
                 mp.add_argument("--no-network", action="store_true", help="Deny network inside Seatbelt sandbox.")
                 mp.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute inside masked sandbox.")
+            if act_name == "ask":
+                mp.add_argument("prompt", help="Question or task for MaskedSandboxAgent.")
+                mp.add_argument("--allow-edits", action="store_true", help="Allow proposed edits inside the masked mirror (review with `mirror diff` / `mirror apply`).")
+                mp.add_argument("--max-turns", type=int, default=8, help="Max multi-turn tool steps (default: 8).")
+                mp.add_argument("--no-web-search", action="store_true", help="Disable privacy-stripped public web search.")
+                mp.add_argument("--preset", choices=("auto", "local", "safe-frontier"), default="safe-frontier")
         mp.add_argument("--json", action="store_true", help="Output JSON.")
 
     vis = sub.add_parser(
@@ -1875,6 +1882,73 @@ def _run_mirror(args: argparse.Namespace) -> int:
             if res.stderr:
                 print(res.stderr, end="", file=sys.stderr)
         return int(res.returncode)
+    if action == "ask":
+        from .core.sandbox_agent import (  # noqa: PLC0415
+            MaskedSandboxAgent,
+            SandboxAgentConfig,
+            SandboxWorkspace,
+        )
+        from .core.web_search import PrivacyWebSearchClient, WebSearchConfig  # noqa: PLC0415
+
+        rt_cfg = load_runtime_config()
+        preset = normalize_preset(args.preset)
+        use_frontier = bool(rt_cfg.frontier_url and preset != Preset.LOCAL)
+        endpoint_url = _normalize_chat_completions_url(rt_cfg.frontier_url) if use_frontier and rt_cfg.frontier_url else rt_cfg.local_url
+        model_id = rt_cfg.frontier_model if use_frontier else rt_cfg.local_model
+        api_key = os.environ.get(rt_cfg.frontier_api_key_env, "").strip() if (use_frontier and rt_cfg.frontier_api_key_env) else ""
+
+        def _cli_llm_turn(sys_prompt: str, messages: Sequence[Mapping[str, str]]) -> str:
+            import urllib.request  # noqa: PLC0415
+
+            body = json.dumps(
+                {
+                    "model": model_id,
+                    "messages": [{"role": "system", "content": sys_prompt}, *messages],
+                    "temperature": 0.1,
+                    "stream": False,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            hdrs = {"Content-Type": "application/json"}
+            if api_key:
+                hdrs["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(endpoint_url, data=body, headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=120.0) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = parsed.get("choices") or []
+            if choices and isinstance(choices[0], Mapping):
+                msg = choices[0].get("message") or {}
+                if isinstance(msg, Mapping):
+                    return str(msg.get("content") or "")
+            return ""
+
+        ws_client = None
+        if not args.no_web_search and preset != Preset.LOCAL:
+            ws_client = PrivacyWebSearchClient(WebSearchConfig(policy_mode="auto_minimize"))
+        agent = MaskedSandboxAgent(
+            [SandboxWorkspace(cfg.project_id, cfg)],
+            llm_fn=_cli_llm_turn,
+            config=SandboxAgentConfig(
+                max_turns=max(1, min(16, int(args.max_turns))),
+                allow_edits=bool(args.allow_edits),
+                allow_web_search=bool(ws_client is not None),
+                preset=preset,
+            ),
+            web_search_client=ws_client,
+        )
+        res = agent.run(args.prompt)
+        if args.json:
+            payload = dict(res.to_audit_dict())
+            payload["final_answer"] = res.final_answer
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(res.final_answer or f"[status={res.status}] {res.error}")
+            if res.edited_files:
+                print(
+                    f"\n---\nProposed {len(res.edited_files)} edit(s) inside masked mirror. "
+                    f"Inspect with `mirror diff --project {cfg.project_id}` and apply with `mirror apply --project {cfg.project_id}`."
+                )
+        return 0 if res.status == "ok" else 1
     raise ContractValidationError(f"Unsupported mirror action: {action!r}.")
 
 
