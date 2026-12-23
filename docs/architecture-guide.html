@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Privacy Shield works</title>
+<meta name="description" content="An interactive map of how AI Privacy Kit keeps real names, files and secrets on your device while a cloud AI helps, with a plain-English module guide and FAQ.">
+<style>
+/* Fallback palette (same family as dashboard.html). Host theme variables win when present. */
+:where(:root) {
+  color-scheme: light dark;
+  --fb-ink: #1d2b29; --fb-dim: #566a66; --fb-page: #ffffff; --fb-card: #ffffff; --fb-soft: #eef3f1; --fb-line: #cfdbd7;
+  --fb-ok: #1c6b5a; --fb-info: #2b5f8f; --fb-warn: #a86a00; --fb-bad: #a33a2c; --fb-main: #1c6b5a;
+  --fb-marker: #ffe39a; --fb-marker-ink: #4a3500;
+}
+@media (prefers-color-scheme: dark) {
+  :where(:root) {
+    --fb-ink: #e8efed; --fb-dim: #a0b2ae; --fb-page: #141c1d; --fb-card: #1c2628; --fb-soft: #232f31; --fb-line: #3a4b4d;
+    --fb-ok: #8bd6bf; --fb-info: #9cc5ec; --fb-warn: #f0c675; --fb-bad: #f3a598; --fb-main: #7fd0b8;
+  }
+}
+:root {
+  --ink: var(--foreground, var(--fb-ink));
+  --dim: var(--muted-foreground, var(--fb-dim));
+  --page: var(--background, var(--fb-page));
+  --surface: var(--card, var(--fb-card));
+  --soft: var(--muted, var(--fb-soft));
+  --line: var(--border, var(--fb-line));
+  --main: var(--primary, var(--fb-main));
+  --ok: var(--success, var(--fb-ok));
+  --blue: var(--info, var(--fb-info));
+  --amber: var(--warning, var(--fb-warn));
+  --bad: var(--destructive, var(--fb-bad));
+  --r: var(--radius, 12px);
+  --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif);
+  --mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  --round: ui-rounded, "SF Pro Rounded", var(--sans);
+}
+* { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
+html, body { background: transparent; }
+body { margin: 0; color: var(--ink); font: 16px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 1080px; margin: 0 auto; padding-block: 4px 12px; }
+.standalone { color: var(--ink); }
+.standalone .wrap { padding: 28px max(16px, 3vw) 64px; }
+h1, h2, h3, p, ul, dl, dd, figure { margin: 0; }
+h1, h2, h3 { font-family: var(--round); letter-spacing: -.01em; text-wrap: balance; line-height: 1.2; }
+h1 { font-size: clamp(28px, 6vw, 38px); line-height: 1.08; }
+h2 { font-size: 25px; }
+h3 { font-size: 17px; }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+section { margin-top: 56px; }
+.lead { max-width: 62ch; margin-top: 10px; font-size: 17px; color: var(--dim); }
+.head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 10px 20px; margin-bottom: 16px; }
+.head p { color: var(--dim); margin-top: 4px; max-width: 60ch; }
+
+/* Real detail = highlighter. Stand-in = dark label tape. Used everywhere on the page. */
+.real, .tape { border-radius: 5px; padding: 1px 6px; white-space: nowrap; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.real { background: var(--fb-marker); color: var(--fb-marker-ink); font-weight: 600; }
+.tape { background: var(--ink); color: var(--page); font: 600 .82em/1.5 var(--mono); padding-block: 2px; }
+.gone { border: 1px dashed var(--bad); border-radius: 5px; padding: 0 6px; white-space: nowrap; font-size: .92em; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 18px 0 14px; font-size: 14px; color: var(--dim); }
+
+.pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.pill, .btn {
+  min-height: 44px; padding: 8px 15px; border: 1px solid var(--line); border-radius: 999px;
+  background: transparent; font-size: 14px; font-weight: 600; transition: background .18s, border-color .18s;
+}
+.pill { display: inline-flex; align-items: center; gap: 8px; }
+.pill i { width: 10px; height: 10px; border-radius: 3px; background: var(--z, var(--dim)); }
+.pill:hover, .btn:hover:not(:disabled) { border-color: var(--main); }
+.pill[aria-pressed="true"] { background: color-mix(in srgb, var(--main) 14%, transparent); border-color: var(--main); }
+.btn { border-radius: var(--r); }
+.btn.go { background: var(--main); color: var(--primary-foreground, var(--fb-page)); border-color: transparent; }
+.btn:disabled { opacity: .4; cursor: default; }
+
+.map { display: grid; gap: 16px; }
+svg.flow { display: block; width: 100%; max-width: 760px; height: auto; margin-inline: auto; font-family: var(--sans); }
+.zone rect { fill: color-mix(in srgb, var(--z) 9%, transparent); stroke: color-mix(in srgb, var(--z) 45%, transparent); }
+.zone { cursor: pointer; }
+.zone text { fill: var(--ink); font: 700 13px var(--round); }
+svg.narrow { max-width: 460px; }
+.narrow .zone text { font-size: 12px; }
+.zone:hover rect { fill: color-mix(in srgb, var(--z) 15%, transparent); }
+.jail { fill: none; stroke: var(--blue); stroke-width: 2; stroke-dasharray: 6 5; }
+.node { cursor: pointer; outline: none; }
+.node .box { fill: var(--page); stroke: var(--line); stroke-width: 1.25; }
+.node:hover .box { stroke: var(--main); }
+.node:focus-visible .box { stroke: var(--main); stroke-width: 3; }
+.node.on .box { stroke: var(--main); stroke-width: 2.5; }
+.node .t { fill: var(--ink); font-weight: 650; }
+.node .s, .edge text { fill: var(--dim); font-size: 12px; }
+.chip-real { fill: var(--fb-marker); } .chip-tape { fill: var(--ink); }
+.ct-real { fill: var(--fb-marker-ink); font-weight: 600; font-size: 12px; }
+.ct-tape { fill: var(--page); font: 600 11px var(--mono); }
+.edge path { fill: none; stroke: var(--dim); stroke-width: 1.6; }
+.edge .tip { fill: var(--dim); stroke: none; }
+.edge.on path { stroke: var(--main); stroke-width: 2.6; }
+.edge.on .tip { fill: var(--main); stroke: none; }
+.edge.on text { fill: var(--ink); font-weight: 600; }
+.node, .edge, .zone { transition: opacity .2s; }
+.focus .off { opacity: .4; }
+
+.panel { padding: 18px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); scroll-margin: 12px; }
+.panel .where { font-size: 13px; color: var(--dim); }
+.panel h3 { font-size: 21px; margin-top: 2px; }
+.sample { margin: 12px 0 14px; padding: 10px 12px; border-radius: calc(var(--r) - 3px); background: var(--soft); font-size: 15px; line-height: 1.9; }
+.panel dl { display: grid; gap: 12px; }
+.panel dt, .lockline b { font-size: 14px; font-weight: 700; }
+.panel dd { font-size: 15px; }
+.steps { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+
+.tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: calc(var(--r) + 3px); margin-bottom: 14px; }
+.tabs button { min-height: 48px; padding: 6px 8px; border: 0; border-radius: var(--r); background: transparent; color: var(--dim); font: 600 15px/1.2 var(--round); }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--main) 14%, transparent); color: var(--ink); }
+.intro { max-width: 64ch; margin-bottom: 14px; color: var(--dim); }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; }
+.card { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-radius: var(--r); background: var(--surface); border: 1px solid var(--line); }
+.card p { font-size: 15px; }
+.lockline { display: grid; grid-template-columns: 16px 1fr; gap: 8px; margin-top: auto; padding-top: 6px; font-size: 14px; color: var(--dim); }
+.lockline svg { margin-top: 3px; color: var(--ok); }
+.file { align-self: start; font: 12px var(--mono); color: var(--dim); background: var(--soft); padding: 2px 7px; border-radius: 5px; overflow-wrap: anywhere; }
+.tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 0 28px; margin: 0 0 20px; padding: 0; list-style: none; }
+.tools li { display: grid; grid-template-columns: 124px 1fr; gap: 10px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.tools code { font: 600 13px var(--mono); }
+
+.faq details { border-bottom: 1px solid var(--line); }
+.faq details:first-of-type { border-top: 1px solid var(--line); }
+.faq summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; padding: 13px 2px; cursor: pointer; list-style: none; font: 600 17px/1.35 var(--round); }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: ""; flex: none; width: 9px; height: 9px; margin: 0 6px 4px 0; border: solid var(--dim); border-width: 0 2px 2px 0; transform: rotate(45deg); transition: transform .2s; }
+.faq details[open] summary::after { transform: rotate(-135deg); margin-bottom: -4px; }
+.faq summary:hover { color: var(--main); }
+.ans { max-width: 70ch; padding: 0 2px 20px; }
+.ans > * + * { margin-top: 10px; }
+.ans ul, .ans ol { margin-bottom: 0; padding-left: 20px; }
+.ans li + li { margin-top: 5px; }
+.presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 10px; }
+.presets div { padding: 14px; border-radius: var(--r); background: var(--soft); font-size: 14px; }
+.presets b { display: block; font: 700 16px var(--round); margin-bottom: 4px; }
+.presets span { display: block; margin-top: 8px; color: var(--dim); }
+footer { margin-top: 32px; font-size: 14px; color: var(--dim); }
+
+@media (min-width: 1000px) {
+  .map { grid-template-columns: minmax(0, 1fr) 330px; align-items: start; gap: 24px; }
+  .panel { position: sticky; top: 16px; }
+}
+@media (max-width: 560px) {
+  section { margin-top: 44px; }
+  .tabs { grid-template-columns: 1fr 1fr; }
+  .steps .btn { flex: 1; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>How Privacy Shield works</h1>
+    <p class="lead">A cloud AI can help with your work without learning who you are. Your details are swapped for stand-ins on your own computer, and swapped back when the answer returns.</p>
+  </header>
+
+  <section id="map" style="margin-top:0" aria-label="Interactive architecture map">
+    <div class="legend">
+      <span><span class="real">Alex</span> your real detail</span>
+      <span><span class="tape">PERSON_1</span> the stand-in the AI sees</span>
+    </div>
+    <div class="pills" id="pills" role="group" aria-label="Highlight one part of the map"></div>
+    <div class="map">
+      <figure id="figure"></figure>
+      <div class="panel" id="panel" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <section id="modules" aria-labelledby="modules-h">
+    <div class="head"><div>
+      <h2 id="modules-h">What each part does</h2>
+      <p>Every working part of the kit, in everyday words. The small grey label is its file name.</p>
+    </div></div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Module groups"></div>
+    <div id="tabpanel" role="tabpanel" tabindex="0"></div>
+  </section>
+
+  <section id="faq" class="faq" aria-labelledby="faq-h">
+    <div class="head">
+      <h2 id="faq-h">Questions people ask</h2>
+      <button class="btn" id="expand" type="button" aria-expanded="false">Expand all</button>
+    </div>
+
+    <details open><summary>Wait — the AI still connects to the internet to think. How can it not leak my data?</summary><div class="ans">
+      <p>Because your real details are taken out before anything is sent. You write <span class="real">Alex</span>. The cloud AI reads <span class="tape">PERSON_1</span>. It can still write you a good reply, and your computer puts <span class="real">Alex</span> back in afterwards.</p>
+      <p>Before a masked message goes out, a leak guard checks it again. If it finds a password or a personal detail it recognises, it stops the message.</p>
+      <p>For questions that should never go out at all, choose <b>Maximum Privacy</b>. A model on your own hardware answers, and nothing is sent to a cloud AI.</p>
+    </div></details>
+
+    <details><summary>Can the AI escape the sandbox and read my Downloads, passwords, or browser?</summary><div class="ans">
+      <p>It is built so that it can't. This is not a polite request to the AI: macOS itself refuses. Commands in the sandbox can open the masked copy and basic system files. Your home folders, your original project, your clipboard and your keychain are blocked, and those commands have no internet.</p>
+      <p>If the macOS sandbox is missing, for example on another system, the command does not run at all. It never falls back to running without protection.</p>
+      <p>One limit: this protects you from agents that run <em>inside</em> the kit. A different AI app that you gave full access to your disk is not covered.</p>
+    </div></details>
+
+    <details><summary>What is the Masked Mirror, and how does it stay up to date?</summary><div class="ans">
+      <p>It is a second copy of your notes or project, made for the AI. The files look the same, but names are stand-ins and secrets are gone. The AI works in this copy, never in your originals.</p>
+      <p>Each sync looks at what changed and refreshes only those files, so it is quick. A setup that runs in the background can sync for you; otherwise you run <code>mirror sync</code>. The same person keeps the same stand-in, so the AI can follow a story across files.</p>
+      <p>If you make the masking stricter, the copy is rebuilt and its old history is wiped.</p>
+    </div></details>
+
+    <details><summary><span>What happens to super-sensitive files (medical notes, <code>.env</code> keys, bank statements)?</span></summary><div class="ans">
+      <ul>
+        <li><b><code>.env</code> and key files</b> are never copied into the mirror.</li>
+        <li><b>Health, diary, payroll, tax and private notes</b> in your vault are left out. The AI finds only a line that says the file was excluded.</li>
+        <li><b>Notes with bank account, card or ID numbers</b> are treated the same way. PDF and Excel files are not copied either.</li>
+        <li><b>If such a number turns up anywhere else,</b> it is <span class="gone">removed for good</span>, not swapped. No preset can turn that off.</li>
+      </ul>
+      <p>When your question is about one of these private notes, the standard setting answers it with the AI on your own computer.</p>
+      <p>The kit recognises these notes by folder, file name, tags and content. Put private notes in a folder named “private” or “health” to be certain.</p>
+    </div></details>
+
+    <details><summary>Why do we have 11 Local Privacy MCP tools instead of letting the AI just run scripts?</summary><div class="ans">
+      <p>A script can do anything. A tool can do one thing, and we can check it. Think of a hotel desk: the guest asks for something, and the staff decide what to hand over.</p>
+      <p>Each tool follows your settings, masks its answer and passes the leak guard before the AI sees it. The AI can run commands too, but that is one of the 11 tools, <code>sandbox_exec</code>, and it only works offline in the masked copy.</p>
+    </div></details>
+
+    <details><summary>How does it analyze my spreadsheets or read screenshots without uploading them?</summary><div class="ans">
+      <p><b>Spreadsheets:</b> the AI sees cleaned-up column names and made-up sample rows. It writes the question, such as “total per category”. Your computer does the sum, and only the masked totals go back to the AI. Your rows are not sent.</p>
+      <p><b>Screenshots:</b> a vision model or text reader on your computer reads the picture. The AI gets the masked text, not the image. If your computer can't read it, the standard setting asks you before the original picture is sent. Only the “Send if needed” image setting skips that question, and no preset uses it.</p>
+    </div></details>
+
+    <details><summary>What happens when the AI wants to edit a file, click a website button, or run code?</summary><div class="ans">
+      <ul>
+        <li><b>Edit a file:</b> it edits the masked copy. On Balanced, you see each change before it reaches your real file. On Full Assistant, safe edits are applied for you.</li>
+        <li><b>Click a website button:</b> Balanced only lets it read pages. Full Assistant lets it click and fill in, and it asks you first.</li>
+        <li><b>Use a desktop app:</b> off, unless you choose Full Assistant. Sending, paying, deleting and password fields always need your yes.</li>
+        <li><b>Run code:</b> only in the sandbox, offline, for at most 60 seconds per command through the tool.</li>
+      </ul>
+      <p>The AI can't approve its own request. Your yes counts for that one exact action.</p>
+    </div></details>
+
+    <details><summary>What are the 3 presets (Maximum Privacy, Balanced, Full Assistant) and when should I switch?</summary><div class="ans">
+      <div class="presets">
+        <div><b>Maximum Privacy</b>Everything is answered on your computer. Web, browser, personal chats and app control are off. The AI can't change files.<span>Use it for health, money and family questions.</span></div>
+        <div><b>Balanced</b>A cloud AI helps, but sees stand-ins. It can read web pages. You approve file changes.<span>Use it every day. This is the recommended one.</span></div>
+        <div><b>Full Assistant</b>It applies edits, saves versions, and uses websites and apps.<span>Use it for a big job. The cloud AI can then see company names, places, dates and amounts. People, emails and phone numbers stay hidden.</span></div>
+      </div>
+      <p>You can switch at any time in the Control Center. Passwords, bank and card numbers, ID numbers and file locations stay blocked on all three.</p>
+    </div></details>
+
+    <details><summary>How can I actually prove it hid my personal info?</summary><div class="ans">
+      <ol>
+        <li>Open your Control Center and look at <b>What Privacy Shield Hid</b>. It shows each hidden detail next to its stand-in. This list stays on your computer, and you can clear it.</li>
+        <li>Try the test box under Advanced. Type a fake name and a fake phone number, and see what would be sent. Nothing leaves your computer.</li>
+        <li>Open the masked copy yourself. It is a normal folder, so you can read exactly what the AI reads.</li>
+        <li>Check the activity log for how many bytes went out. It stores counts, never your text.</li>
+      </ol>
+    </div></details>
+
+    <details><summary>What can it not protect me from?</summary><div class="ans">
+      <p>Masking hides names, not every clue. A rare job in a small town can still point to one person. Long text in your own style can too. An unusual name can be missed: add it to your “never send” words.</p>
+      <p>The AI company still knows which account sent a request, and when. A website you visit still sees a visit. If that matters for a question, use Maximum Privacy.</p>
+    </div></details>
+  </section>
+
+  <footer>All names on this page are made up. Real stand-ins also carry a short random code, so they never clash with your own text.</footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  try { if (window.self === window.top) document.documentElement.classList.add("standalone"); } catch (e) { /* framed */ }
+  var $ = function (id) { return document.getElementById(id); };
+  var real = function (t) { return '<span class="real">' + t + "</span>"; };
+  var tape = function (t) { return '<span class="tape">' + t + "</span>"; };
+  var masked = "Reply to " + tape("PERSON_1") + " at " + tape("ORG_1") + " about the delivery";
+  var plain = "Reply to " + real("Alex") + " at " + real("Demo Bakery") + " about the delivery";
+
+  var ZONES = {
+    device: { name: "Your device", color: "var(--ok)", nodes: ["files", "mirror", "airlock", "local"],
+      does: "Holds your real files and does all the hiding. This part never moves to the cloud.",
+      sees: "Your real names, files and messages. This is the private side.",
+      lock: "Passwords, keys, bank, card and ID numbers are always removed. No setting can turn that off." },
+    room: { name: "The sandboxed room", color: "var(--blue)", nodes: ["agent", "mcp"],
+      does: "Gives the AI a sealed place to work. It gets the masked copy and one service desk with 11 tools.",
+      sees: "Masked files and masked tool answers only.",
+      lock: "macOS blocks sandboxed commands from your real folders, clipboard, keychain and the internet." },
+    cloud: { name: "The cloud boundary", color: "var(--amber)", nodes: ["guard", "cloud"],
+      does: "The only place where a request can leave your computer, after one last check.",
+      sees: "Text with stand-ins. Never your disk, your accounts or your real files.",
+      lock: "If the guard finds a detail that should be hidden, the message is stopped." },
+    back: { name: "Back to you", color: "var(--ok)", nodes: ["proxy", "answer", "feed"],
+      does: "Puts your real names back into the answer and shows you what was hidden.",
+      sees: "Your real details again, because you are back on your own computer.",
+      lock: "The list that matches stand-ins to real names stays on your computer." }
+  };
+
+  // t: title, n: shorter title for phones, chips: what the data looks like at this point.
+  var NODES = {
+    files: { t: "Your files & messages", n: "Your real files", chips: ["Alex"], text: plain,
+      does: "Your notes, projects, chats and calendar, exactly as you left them.",
+      sees: "Everything, in full. It is your own computer.",
+      lock: "The sandbox is blocked from opening these originals. The AI gets a masked copy instead." },
+    mirror: { t: "Masked Mirror", chips: ["PERSON_1"], text: masked,
+      does: "Keeps a second copy of your project with stand-ins for names. Each sync refreshes only the files that changed.",
+      sees: "Your real files, while it makes the copy on your computer.",
+      lock: "Secrets are removed before the copy is saved. Key files, and strict notes such as health or tax, are left out." },
+    airlock: { t: "Airlock & Router", sub: "stay local or mask?", text: plain + " → " + tape("PERSON_1"),
+      does: "Decides whether your question stays on this computer or may go out masked. Then it swaps your details for stand-ins.",
+      sees: "Your real question. All of this happens on your computer.",
+      lock: "A question with a password, key or bank number is marked strict. On the local setting it never switches to the cloud by itself." },
+    local: { t: "On-device AI", chips: ["Alex"], text: plain,
+      does: "Answers private questions with a model on your own hardware.",
+      sees: "Your real question, but only on your computer.",
+      lock: "Nothing goes to a cloud AI. If the local model is off, you get an error, not a hidden cloud backup." },
+    agent: { t: "Agent Engine", chips: ["PERSON_1"], subWide: "works in the masked copy, sealed by macOS", text: masked,
+      does: "Does the actual work: reads, searches, edits and tests. You choose the Portable Loop or a faster Native Harness.",
+      sees: "Only the masked copy, plus masked answers from the tools.",
+      lock: "macOS seals the room. The Portable Loop also checks every message to the AI. A Native Harness talks to its AI directly, so there the masked files and gated tools protect you." },
+    mcp: { t: "Local Privacy MCP", sub: "11 gated tools", text: "“Find the last message from " + tape("PERSON_1") + "”",
+      does: "The service desk. The agent asks, the desk fetches it on your computer, masks it and hands it over.",
+      sees: "Real data on your side. It passes on only masked results.",
+      lock: "Every answer, and every error message, is masked and leak-checked first. Tools you switched off refuse." },
+    guard: { t: "Outbound Leak Guard", n: "Leak Guard", sub: "checks, then sends", text: masked,
+      does: "Reads the masked message once more before it goes out, and looks for anything that should not be there.",
+      sees: "The message that is about to leave.",
+      lock: "When in doubt it blocks. It does not just warn and send anyway." },
+    cloud: { t: "Cloud AI", chips: ["PERSON_1"], text: masked,
+      does: "Thinks about the masked question and writes an answer with the same stand-ins.",
+      sees: "Stand-ins such as PERSON_1. On Full Assistant it can also see company names, places, dates and amounts.",
+      lock: "It has no line to your disk or accounts. It can only ask the agent, which works in the masked copy." },
+    proxy: { t: "Swap names back", chips: ["PERSON_1", "Alex"], text: "Hi " + tape("PERSON_1") + " → Hi " + real("Alex"),
+      does: "Your local privacy proxy replaces each stand-in with the real name while the answer comes in.",
+      sees: "The masked answer, and the local list of who is who.",
+      lock: "The list belongs to one session or project. A stand-in from another one means nothing here." },
+    answer: { t: "Your answer", chips: ["Alex"], text: "Hi " + real("Alex") + ", the delivery is planned for Friday.",
+      does: "You read a normal answer with normal names, as if nothing happened in between.",
+      sees: "Only you see this version.",
+      lock: "On Balanced, a change to your files waits for your approval." },
+    feed: { t: "What Privacy Shield Hid", chips: ["PERSON_1", "Alex"], text: real("Alex") + " → " + tape("PERSON_1") + "&ensp; " + real("door code") + " → " + '<span class="gone">removed</span>',
+      does: "A list in your Control Center that shows each hidden detail next to its stand-in.",
+      sees: "The real details and their stand-ins, on this computer only.",
+      lock: "It is kept apart from the activity log, which stores counts and never your text. You can clear it at any time." }
+  };
+  var ORDER = ["files", "mirror", "airlock", "agent", "mcp", "guard", "cloud", "proxy", "answer", "feed"];
+
+  // Two hand-placed layouts. Edge: from, to, path, label, label x, label y, [anchor], [both ways].
+  var WIDE = {
+    w: 726, h: 652, size: 13.5,
+    zones: [["device", 28, 36, 686, 128], ["room", 28, 200, 686, 130], ["cloud", 264, 366, 450, 126], ["device", 28, 366, 212, 126, "Still your device"], ["back", 28, 528, 686, 120]],
+    jail: [270, 230, 436, 92],
+    nodes: { files: [44, 72, 180, 76], mirror: [280, 72, 180, 76], airlock: [516, 72, 180, 76], mcp: [44, 238, 180, 76], agent: [280, 238, 416, 76],
+      cloud: [280, 402, 180, 76], guard: [516, 402, 180, 76], local: [44, 402, 180, 76], answer: [44, 560, 180, 76], proxy: [280, 560, 180, 76], feed: [516, 560, 180, 76] },
+    edges: [["files", "mirror", "M224 110H280", "copy", 250, 102, "middle"], ["mirror", "airlock", "M460 110H516", "", 0, 0],
+      ["mirror", "agent", "M370 148V238", "masked copy", 379, 186], ["airlock", "agent", "M606 148V238", "masked request", 615, 186],
+      ["files", "mcp", "M204 148V238", "looked up, then masked", 213, 186, "start", 1], ["agent", "mcp", "M280 276H224", "asks", 252, 268, "middle", 1],
+      ["agent", "guard", "M606 314V402", "outgoing", 615, 352], ["guard", "cloud", "M516 440H460", "sends", 489, 432, "middle"],
+      ["cloud", "proxy", "M370 478V560", "masked answer", 379, 514], ["proxy", "answer", "M280 598H224", "real", 254, 590, "middle"], ["proxy", "feed", "M460 598H516", "logs", 486, 590, "middle"],
+      ["airlock", "local", "M606 72V22H12V440H44", "local-only route: nothing goes to the cloud", 309, 15, "middle"], ["local", "answer", "M204 478V560", "", 0, 0]]
+  };
+  var NARROW = {
+    w: 360, h: 880, size: 13,
+    zones: [["device", 16, 12, 328, 218], ["room", 16, 266, 328, 126], ["cloud", 182, 428, 162, 208], ["device", 16, 428, 156, 208, "Still your device"], ["back", 16, 672, 328, 204]],
+    jail: [188, 298, 154, 84],
+    nodes: { files: [24, 46, 142, 72], mirror: [194, 46, 142, 72], airlock: [194, 146, 142, 72], mcp: [24, 304, 142, 72], agent: [194, 304, 142, 72],
+      guard: [194, 462, 142, 72], cloud: [194, 556, 142, 72], local: [24, 510, 142, 72], answer: [24, 706, 142, 72], proxy: [194, 706, 142, 72], feed: [24, 798, 312, 70] },
+    edges: [["files", "mirror", "M166 82H194", "", 0, 0], ["mirror", "airlock", "M265 118V146", "", 0, 0],
+      ["mirror", "agent", "M336 82H351V340H336", "", 0, 0], ["airlock", "agent", "M265 218V304", "masked", 272, 252],
+      ["files", "mcp", "M160 118V304", "looked up, masked", 152, 252, "end", 1], ["agent", "mcp", "M194 340H166", "", 0, 0, "", 1],
+      ["agent", "guard", "M331 376V462", "outgoing", 324, 414, "end"], ["guard", "cloud", "M265 534V556", "", 0, 0],
+      ["cloud", "proxy", "M265 628V706", "masked answer", 258, 659, "end"], ["proxy", "answer", "M194 742H166", "", 0, 0], ["proxy", "feed", "M265 778V798", "", 0, 0],
+      ["airlock", "local", "M194 182H7V546H24", "local-only route", 24, 174], ["local", "answer", "M160 582V706", "", 0, 0]]
+  };
+
+  var state = { kind: "zone", id: "all" }, layout = null;
+
+  function chipsSvg(list, x, y) {
+    return list.map(function (c, i) {
+      var isTape = /_\d$/.test(c), w = isTape ? 67 : 38, out = "";
+      if (i) { out += '<text class="s" x="' + (x + 3) + '" y="' + (y + 15) + '">→</text>'; x += 19; }
+      out += '<rect class="' + (isTape ? "chip-tape" : "chip-real") + '" x="' + x + '" y="' + y + '" width="' + w + '" height="21" rx="5"/>' +
+        '<text class="' + (isTape ? "ct-tape" : "ct-real") + '" text-anchor="middle" x="' + (x + w / 2) + '" y="' + (y + 15) + '">' + c + "</text>";
+      x += w; return out;
+    }).join("");
+  }
+  function tip(x, y, dir) {
+    var p = { R: [[-9, -5], [-9, 5]], L: [[9, -5], [9, 5]], D: [[-5, -9], [5, -9]], U: [[-5, 9], [5, 9]] }[dir];
+    return '<polygon class="tip" points="' + x + "," + y + " " + p.map(function (q) { return (x + q[0]) + "," + (y + q[1]); }).join(" ") + '"/>';
+  }
+  // Read start and end direction from the simple M/H/V path strings above.
+  function tips(d, both) {
+    var m = /^M(\d+) (\d+)(.*)$/.exec(d), x = +m[1], y = +m[2], sx = x, sy = y, first = "", dir = "";
+    m[3].replace(/([HV])(\d+)/g, function (_, c, v) {
+      v = +v;
+      if (c === "H") { dir = v > x ? "R" : "L"; x = v; } else { dir = v > y ? "D" : "U"; y = v; }
+      first = first || dir;
+    });
+    return tip(x, y, dir) + (both ? tip(sx, sy, { R: "L", L: "R", D: "U", U: "D" }[first]) : "");
+  }
+  function draw() {
+    var L = layout;
+    var esc = function (s) { return s.replace(/&/g, "&amp;"); };
+    var svg = '<svg class="flow' + (L === NARROW ? " narrow" : "") + '" viewBox="0 0 ' + L.w + " " + L.h + '" role="group" aria-label="Map of one request: your device masks it, a sandboxed agent works on it, a leak guard checks it, the cloud AI answers, and your device puts the real names back.">';
+    svg += L.zones.map(function (z) {
+      return '<g class="zone" data-zone="' + z[0] + '" style="--z:' + ZONES[z[0]].color + '"><rect x="' + z[1] + '" y="' + z[2] + '" width="' + z[3] + '" height="' + z[4] + '" rx="16"/><text x="' + (z[1] + (L === WIDE ? 16 : (z[0] === "cloud" ? 12 : 8))) + '" y="' + (z[2] + 23) + '">' + (z[5] || ZONES[z[0]].name) + "</text></g>";
+    }).join("");
+    svg += '<rect class="jail" x="' + L.jail[0] + '" y="' + L.jail[1] + '" width="' + L.jail[2] + '" height="' + L.jail[3] + '" rx="15"/>';
+    svg += L.edges.map(function (e) {
+      return '<g class="edge" data-from="' + e[0] + '" data-to="' + e[1] + '"><path d="' + e[2] + '"/>' + tips(e[2], e[7]) +
+        (e[3] ? '<text x="' + e[4] + '" y="' + e[5] + '" text-anchor="' + (e[6] || "start") + '">' + e[3] + "</text>" : "") + "</g>";
+    }).join("");
+    svg += Object.keys(L.nodes).map(function (id) {
+      var b = L.nodes[id], n = NODES[id], title = L === NARROW && n.n ? n.n : n.t, x = b[0] + 12, y = b[1];
+      var body = n.chips ? chipsSvg(n.chips, x, y + 40) : '<text class="s" x="' + x + '" y="' + (y + 53) + '">' + n.sub + "</text>";
+      if (n.subWide && L === WIDE) body += '<text class="s" x="' + (x + 78) + '" y="' + (y + 55) + '">' + n.subWide + "</text>";
+      return '<g class="node" tabindex="0" role="button" aria-pressed="false" aria-label="' + esc(n.t) + '" data-node="' + id + '"><rect class="box" x="' + b[0] + '" y="' + y + '" width="' + b[2] + '" height="' + b[3] + '" rx="11"/>' +
+        '<text class="t" font-size="' + L.size + '" x="' + x + '" y="' + (y + 27) + '">' + esc(title) + "</text>" + body + "</g>";
+    }).join("");
+    $("figure").innerHTML = svg + "</svg>";
+    paint();
+  }
+
+  function zoneOf(id) { return Object.keys(ZONES).filter(function (z) { return ZONES[z].nodes.indexOf(id) > -1; })[0]; }
+  function paint() {
+    var svg = $("figure").firstChild, all = state.kind === "zone" && state.id === "all", lit = {}, picked = {};
+    if (state.kind === "node") picked[state.id] = 1; else if (!all) ZONES[state.id].nodes.forEach(function (n) { picked[n] = 1; });
+    Object.keys(picked).forEach(function (n) { lit[n] = 1; });
+    svg.classList.toggle("focus", !all);
+    svg.querySelectorAll(".edge").forEach(function (e) {
+      var on = !all && !!(picked[e.dataset.from] || picked[e.dataset.to]);
+      if (on) { lit[e.dataset.from] = 1; lit[e.dataset.to] = 1; }
+      e.classList.toggle("on", on); e.classList.toggle("off", !on);
+    });
+    svg.querySelectorAll(".node").forEach(function (g) {
+      var id = g.dataset.node;
+      g.classList.toggle("on", !!picked[id]); g.classList.toggle("off", !lit[id]);
+      g.setAttribute("aria-pressed", String(state.kind === "node" && state.id === id));
+    });
+    var zid = state.kind === "node" ? zoneOf(state.id) : state.id;
+    $("pills").querySelectorAll("button").forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.zone === zid)); });
+  }
+  function facts(o) {
+    return "<dl><div><dt>What it does</dt><dd>" + o.does + "</dd></div><div><dt>What data it sees</dt><dd>" + o.sees + "</dd></div><div><dt>Hard safety lock</dt><dd>" + o.lock + "</dd></div></dl>";
+  }
+  function showPanel() {
+    var html, i;
+    if (state.kind === "node") {
+      var n = NODES[state.id]; i = ORDER.indexOf(state.id);
+      html = '<div class="where">' + ZONES[zoneOf(state.id)].name + (i < 0 ? ", the local-only route" : ", stop " + (i + 1) + " of " + ORDER.length) + "</div><h3>" + n.t + '</h3><div class="sample">' + n.text + "</div>" + facts(n) +
+        '<div class="steps">' + (i < 0 ? '<button class="btn" type="button" data-go="airlock">Back to the router</button>'
+          : '<button class="btn" type="button" data-go="' + (ORDER[i - 1] || "") + '"' + (i ? "" : " disabled") + '>Previous</button><button class="btn go" type="button" data-go="' + (ORDER[i + 1] || "all") + '">' + (ORDER[i + 1] ? "Next: " + NODES[ORDER[i + 1]].t : "Show the whole map") + "</button>") + "</div>";
+    } else if (state.id === "all") {
+      html = '<h3>Follow one request</h3><div class="sample">' + plain + "</div>" + facts({
+        does: "Your question is masked, worked on in a sealed room, checked, answered, and turned back into normal text.",
+        sees: "The cloud AI reads stand-ins. Your real details stay on the green side.",
+        lock: "Private questions can skip the cloud completely through the local-only route."
+      }) + '<div class="steps"><button class="btn go" type="button" data-go="files">Start at your files</button></div>';
+    } else {
+      var z = ZONES[state.id];
+      html = "<h3>" + z.name + "</h3>" + '<div style="height:12px"></div>' + facts(z) + '<div class="steps"><button class="btn go" type="button" data-go="' + z.nodes[0] + '">Look inside: ' + NODES[z.nodes[0]].t + "</button></div>";
+    }
+    $("panel").innerHTML = html;
+  }
+  function select(kind, id, reveal) {
+    state = { kind: kind, id: id }; paint(); showPanel();
+    if (reveal) $("panel").scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }
+  function toggleNode(id) { state.kind === "node" && state.id === id ? select("zone", "all") : select("node", id, true); }
+
+  $("pills").innerHTML = '<button class="pill" type="button" data-zone="all">Whole journey</button>' + Object.keys(ZONES).map(function (z) {
+    return '<button class="pill" type="button" data-zone="' + z + '" style="--z:' + ZONES[z].color + '"><i></i>' + ZONES[z].name + "</button>";
+  }).join("");
+  $("pills").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) select("zone", b.dataset.zone); });
+  $("figure").addEventListener("click", function (e) {
+    var n = e.target.closest(".node"), z = e.target.closest(".zone");
+    if (n) toggleNode(n.dataset.node); else if (z) select("zone", z.dataset.zone, true);
+  });
+  $("figure").addEventListener("keydown", function (e) {
+    var n = e.target.closest(".node");
+    if (n && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleNode(n.dataset.node); }
+  });
+  $("panel").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-go]"); if (!b || !b.dataset.go) return;
+    select(b.dataset.go === "all" ? "zone" : "node", b.dataset.go);
+    var next = $("panel").querySelector(".btn.go") || $("panel").querySelector(".btn"); if (next) next.focus({ preventScroll: true });
+  });
+  function fit() {
+    var next = $("figure").clientWidth < 600 ? NARROW : WIDE;
+    if (next !== layout) { layout = next; draw(); }
+  }
+  fit(); showPanel();
+  new ResizeObserver(fit).observe($("figure"));
+
+  // Module guide: [file, everyday title, what it does, safety lock]
+  var GROUPS = [
+    { name: "Shield & routing", intro: "These parts decide where a question goes and hide your details on the way.", cards: [
+      ["proxy.py", "The front door", "Your AI app talks to this local address instead of the cloud. It hides details on the way out and puts them back on the way in.", "Listens on your own computer by default, and refuses to open itself to the wider network."],
+      ["router.py", "The traffic controller", "Picks the safest way to answer: calculate here, use the AI on this computer, or go to the cloud masked.", "A question with a real secret is always strict. Nothing can lower that."],
+      ["airlock.py", "The name swapper", "Swaps names, emails and phone numbers for stand-ins, and swaps them back in the answer.", "Each session has its own list. If a detail survives the swap, sending stops."],
+      ["egress.py", "The exit guard", "Checks which addresses may be contacted, and keeps cloud spending inside your budget.", "A local-only request can never fall back to the cloud. Redirects are refused."],
+      ["contracts.py", "The shared rulebook", "Gives all parts the same words for “private”, “strict” and “local”, so they can't misunderstand each other.", "It has no switch to skip protection for strict data."],
+      ["rules_inheritance.py", "The house rules", "Lets the AI follow your project's style and conventions, after private details are taken out.", "Your rules can never overrule the privacy rules. Lines that try are deleted."]
+    ] },
+    { name: "Masked workspace", intro: "Where the AI reads, searches and edits without touching your originals.", cards: [
+      ["masked_mirror.py", "The masked copy", "Makes a safe twin of your notes or project, keeps it fresh, and brings approved edits back to the real files.", "The macOS sandbox locks commands inside this copy. Edits near a removed secret are blocked."],
+      ["sandbox_agent.py", "The worker", "Lets a cloud AI explore, edit and test step by step in the masked copy, until it has an answer.", "File commands run offline. Real files change only when an edit is applied from the copy."],
+      ["vault_index.py", "The librarian", "Finds the right notes by words, links and meaning, with a search index on your own disk.", "The index and the search models stay on your own hardware."],
+      ["vault_gate.py", "The departure desk", "Makes a short masked summary of your notes and shows you what would leave: send it, strip more, keep it local or cancel.", "Nothing is sent until you confirm. The package lives in memory only."]
+    ] },
+    { name: "The 11 gated tools", intro: "The AI has no free run of your computer. It asks for one of these tools, and your settings decide.", tools: [
+      ["search_comms", "Look up a chat or mail"], ["get_calendar", "Read your upcoming agenda"], ["search_threads", "Find earlier AI conversations"],
+      ["web_search", "Search the public web"], ["web_fetch", "Read one public web page"], ["web_browse", "Use a website"], ["desktop_act", "See or use an app"],
+      ["analyze_table", "Calculate on a spreadsheet"], ["propose_action", "Suggest an action, such as a task"], ["read_image", "Read a picture on this computer"], ["sandbox_exec", "Run a command, sealed and offline"]
+    ], cards: [
+      ["privacy_mcp.py", "The service desk", "Offers all 11 tools to the agent and carries out each request on your computer.", "Every reply is masked and leak-checked, also the error messages."],
+      ["web_search.py", "The careful searcher", "Removes names, addresses and other private words from a search before it goes to the web.", "If the search still holds something private, it isn't sent."],
+      ["browser_agent.py", "The web assistant", "Reads pages and, if you allow it, clicks and fills in forms. The model that steers it runs locally.", "Paying, sending and uploading need your yes. The rule sits outside the AI."],
+      ["desktop_agent.py", "The app assistant", "Reads the buttons and labels of an app on your screen and can use them for you.", "Password fields are always blanked. Sending, paying and deleting need your yes."],
+      ["schema_exec.py", "The calculator", "Lets the AI write the sum while your computer does the calculating.", "Your rows never leave. It can only read tables, never change them or run other code."],
+      ["vision_reader.py", "The picture reader", "Turns screenshots and receipts into masked text, with a vision model or offline text reader on your own hardware.", "Unless you choose “Send if needed”, the picture itself is never sent without asking."]
+    ] },
+    { name: "Controls & visibility", intro: "Where you choose the rules and check that they work.", cards: [
+      ["control_center.py", "Your settings", "Stores your preset and choices, and has a test box and comparison lab to try them safely.", "Secrets, bank, card and ID numbers stay blocked, whatever you choose. Tests run locally."],
+      ["dashboard.py", "The screen you see", "Shows your presets, connectors, activity and the “What Privacy Shield Hid” list in one page.", "The page loads nothing from the internet."],
+      ["telemetry.py", "The receipt book", "Writes down what left your computer: how much, where to, and how many details were hidden.", "The activity log never stores your text. The list of hidden details is kept apart, on this computer."],
+      ["atlas/", "The technical map", "A detailed map for developers of every part, its limits and its risks.", "A check fails if a new part is missing from the map."]
+    ] }
+  ];
+  var lock = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="2"/><path d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/></svg>';
+  $("tabs").innerHTML = GROUPS.map(function (g, i) { return '<button type="button" role="tab" id="tab-' + i + '" aria-controls="tabpanel">' + g.name.replace("&", "&amp;") + "</button>"; }).join("");
+  function openTab(i, focus) {
+    var g = GROUPS[i];
+    $("tabs").querySelectorAll("button").forEach(function (b, k) { b.setAttribute("aria-selected", String(k === i)); b.tabIndex = k === i ? 0 : -1; if (focus && k === i) b.focus(); });
+    $("tabpanel").setAttribute("aria-labelledby", "tab-" + i);
+    $("tabpanel").innerHTML = '<p class="intro">' + g.intro + "</p>" +
+      (g.tools ? '<ul class="tools">' + g.tools.map(function (t) { return "<li><code>" + t[0] + "</code><span>" + t[1] + "</span></li>"; }).join("") + "</ul>" : "") +
+      '<div class="cards">' + g.cards.map(function (c) {
+        return '<article class="card"><h3>' + c[1] + "</h3><p>" + c[2] + '</p><div class="lockline">' + lock + "<span>" + c[3] + '</span></div><span class="file">' + c[0] + "</span></article>";
+      }).join("") + "</div>";
+  }
+  $("tabs").addEventListener("click", function (e) { var b = e.target.closest("button"); if (b) openTab(+b.id.slice(4)); });
+  $("tabs").addEventListener("keydown", function (e) {
+    var step = { ArrowRight: 1, ArrowLeft: -1 }[e.key], b = e.target.closest("button");
+    if (step && b) { e.preventDefault(); openTab((+b.id.slice(4) + step + GROUPS.length) % GROUPS.length, true); }
+  });
+  openTab(0);
+
+  var items = [].slice.call(document.querySelectorAll("#faq details"));
+  function syncExpand() {
+    var all = items.every(function (d) { return d.open; });
+    $("expand").textContent = all ? "Collapse all" : "Expand all"; $("expand").setAttribute("aria-expanded", String(all));
+  }
+  $("expand").addEventListener("click", function () {
+    var open = !items.every(function (d) { return d.open; }); items.forEach(function (d) { d.open = open; }); syncExpand();
+  });
+  items.forEach(function (d) { d.addEventListener("toggle", syncExpand); });
+})();
+</script>
+</body>
+</html>
