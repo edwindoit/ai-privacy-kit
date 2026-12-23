@@ -900,6 +900,512 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertEqual(events[0]["model"], "frontier-airlock")
             self.assertTrue(any(it["original"] == "elena@clinic.example" for it in events[0]["hidden_items"]))
 
+    def test_security_regressions_p0_and_p1_comprehensive(self) -> None:
+        from unittest import mock
+
+        from gateway.core import sandbox_agent
+        from gateway.core.desktop_agent import desktop_action_signature
+
+        with tempfile.TemporaryDirectory(prefix="apk-sec-reg-") as td:
+            tmp = Path(td).resolve()
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="sec-code",
+                profile="code",
+                files={
+                    "app.py": "def val():\n    return 1\n",
+                    "test_app.py": (
+                        "import unittest\nfrom app import val\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_v(self): self.assertEqual(val(), 1)\n"
+                        "if __name__ == '__main__': unittest.main()\n"
+                    ),
+                    "reports/sales.csv": (
+                        "patient_name,region,amount_eur\n"
+                        "Elena Lindqvist,North,1200\n"
+                        "Marcus Vance,North,800\n"
+                        "Clara Koster,South,1500\n"
+                    ),
+                },
+            )
+            # Also plant an UNLISTED raw XLSX directly inside source_root (never synced into mirror manifest!).
+            (code_cfg.source_root / "secret_payroll.xlsx").write_bytes(b"PK\x03\x04UNLISTED_XLSX_SECRET")
+
+            # --- P0 #2: LLM cannot self-supply desktop confirmation signatures; signatures never leak to LLM ---
+            class _TrackedDeskDriver:
+                def __init__(self) -> None:
+                    self.executed: list[DesktopAction] = []
+                    self.snap = DesktopSnapshot(
+                        app_name="MailApp",
+                        window_title="Draft for Elena Lindqvist",
+                        nodes=(
+                            DesktopNode("n1", "AXButton", title="Delete All"),
+                            DesktopNode("n2", "AXTextField", title="Master Password", value="PlainSecret99!"),
+                        ),
+                    )
+
+                def capture_snapshot(self, *, app_name: str | None = None) -> DesktopSnapshot:
+                    return self.snap
+
+                def execute_action(self, action: DesktopAction) -> Mapping[str, Any]:
+                    self.executed.append(action)
+                    return {"ok": True}
+
+            driver = _TrackedDeskDriver()
+            desk_ctrl = DesktopPrivacyController(driver, config=DesktopAgentConfig(mode="interactive_confirm"))
+            del_act = DesktopAction(kind="click_ref", ref="n1", target_label="Delete All")
+            real_snap_sig = desktop_action_signature(del_act, snapshot=driver.snap)
+            real_nosnap_sig = desktop_action_signature(del_act, snapshot=None)
+
+            seen_p0: list[str] = []
+            turn_p0 = {"n": 0}
+
+            def llm_self_approve(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn_p0["n"] += 1
+                if turn_p0["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "tool": "desktop_act",
+                                    "args": {
+                                        "action": "click_ref",
+                                        "ref": "n1",
+                                        "target_label": "Delete All",
+                                        "approved_action_signature": real_snap_sig,
+                                    },
+                                },
+                                {
+                                    "tool": "desktop_act",
+                                    "args": {
+                                        "action": "click_ref",
+                                        "ref": "n1",
+                                        "target_label": "Delete All",
+                                        "approved_action_signature": real_nosnap_sig,
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                seen_p0.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Blocked."})
+
+            ag_self = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_self_approve,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    desktop_control_mode="interactive_confirm",
+                    circuit_breaker_threshold=5,
+                ),
+                desktop_controller=desk_ctrl,
+            )
+            ag_self.run("Delete all mail")
+            self.assertEqual(driver.executed, [], "LLM self-supplied signature MUST NEVER execute desktop action!")
+            self.assertNotIn(real_snap_sig[:12], seen_p0[0], "Raw confirmation signature leaked to LLM!")
+            self.assertNotIn(real_nosnap_sig[:12], seen_p0[0], "Raw confirmation signature leaked to LLM!")
+
+            # Trusted caller-supplied SandboxAgentConfig.approved_desktop_signatures authorizes ONCE (single-use!).
+            turn_ok = {"n": 0}
+            seen_ok_sig: list[str] = []
+
+            def llm_two_deletes(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn_ok["n"] += 1
+                if turn_ok["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "desktop_act", "args": {"action": "click_ref", "ref": "n1", "target_label": "Delete All"}},
+                                {"tool": "desktop_act", "args": {"action": "click_ref", "ref": "n1", "target_label": "Delete All"}},
+                            ]
+                        }
+                    )
+                seen_ok_sig.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Done."})
+
+            ag_approved = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_two_deletes,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    desktop_control_mode="interactive_confirm",
+                    approved_desktop_signatures=(real_snap_sig,),
+                    circuit_breaker_threshold=5,
+                ),
+                desktop_controller=desk_ctrl,
+            )
+            ag_approved.run("Run approved delete twice")
+            self.assertEqual(len(driver.executed), 1, "Trusted signature must authorize exactly once (single-use)!")
+            self.assertIn('"error_code": "requires_confirmation"', seen_ok_sig[0])
+            self.assertNotIn("PlainSecret99!", seen_ok_sig[0])
+
+            # --- P1 #3: sandbox_exec refuses unsandboxed fallback AND run_tests enforces allow_exec=False ---
+            seen_p3: list[str] = []
+            t3 = {"n": 0}
+
+            def llm_exec_and_tests(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t3["n"] += 1
+                if t3["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "sandbox_exec", "args": {"workspace": "code", "command": "echo SHOULD_NOT_RUN"}},
+                                {
+                                    "tool": "run_tests",
+                                    "args": {"workspace": "code", "runner": "python_unittest", "target": "test_app.py"},
+                                },
+                            ]
+                        }
+                    )
+                seen_p3.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Blocked."})
+
+            # 3a: allow_exec=False blocks BOTH sandbox_exec AND run_tests!
+            ag_noexec = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_exec_and_tests,
+                config=SandboxAgentConfig(max_turns=3, allow_exec=False, circuit_breaker_threshold=5),
+            )
+            ag_noexec.run("Run command and tests")
+            self.assertNotIn("SHOULD_NOT_RUN", seen_p3[0])
+            self.assertNotIn("exit_code=0", seen_p3[0])
+            self.assertEqual(seen_p3[0].count('"error_code": "disabled_by_policy"'), 2)
+
+            # 3b: sandbox_exec ignores allow_unsandboxed_fallback=True when Seatbelt is unavailable!
+            seen_p3.clear()
+            t3["n"] = 0
+            with mock.patch.object(sandbox_agent.sys, "platform", "linux"):
+                ag_nosb = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=llm_exec_and_tests,
+                    config=SandboxAgentConfig(
+                        max_turns=3,
+                        allow_exec=True,
+                        allow_unsandboxed_fallback=True,
+                        circuit_breaker_threshold=5,
+                    ),
+                )
+                ag_nosb.run("Try unsandboxed exec")
+            self.assertNotIn("SHOULD_NOT_RUN", seen_p3[0])
+            self.assertIn("sandbox_unavailable", seen_p3[0])
+
+            # --- P1 #4: Maximum Privacy / local-only lockdown refuses cloud frontier llm_fn ---
+            cloud_hits = {"n": 0}
+
+            def must_not_call_cloud(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_hits["n"] += 1
+                raise AssertionError("Cloud frontier llm_fn must NEVER be called under local-only lockdown!")
+
+            for locked_settings in (
+                ControlCenterSettings.default_for_preset("maximum_privacy"),
+                ControlCenterSettings(posture="strict", default_preset="local"),
+                ControlCenterSettings(posture="balanced", preferred_privacy_option="local_only"),
+            ):
+                ag_lk = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=must_not_call_cloud,
+                    config=SandboxAgentConfig.from_control_center(locked_settings),
+                )
+                r_lk = ag_lk.run("Inspect app.py")
+                self.assertEqual(r_lk.status, "blocked_policy")
+                self.assertEqual(r_lk.bytes_outbound, 0)
+                self.assertEqual(r_lk.turns_used, 0)
+                self.assertEqual(r_lk.error, "local_only_lockdown")
+            self.assertEqual(cloud_hits["n"], 0)
+
+            # --- P1 #5: analyze_table blocks unlisted source XLSX + SQL row-dump bypasses + masks group keys ---
+            seen_p5: list[str] = []
+            t5 = {"n": 0}
+
+            def llm_tbl_bypass(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t5["n"] += 1
+                if t5["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "analyze_table", "args": {"workspace": "code", "path": "secret_payroll.xlsx"}},
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT *, COUNT(*) OVER () FROM table_1",
+                                    },
+                                },
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT col_1, col_2 FROM table_1 GROUP BY col_1, col_2",
+                                    },
+                                },
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT GROUP_CONCAT(col_1) FROM table_1",
+                                    },
+                                },
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT col_1, COUNT(*) FROM table_1",
+                                    },
+                                },
+                                {
+                                    "tool": "analyze_table",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "reports/sales.csv",
+                                        "sql": "SELECT col_1, SUM(col_3) AS total FROM table_1 GROUP BY col_1",
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                seen_p5.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Checked tables."})
+
+            ag_tbl = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_tbl_bypass,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    prefer_deterministic_tables=True,
+                    circuit_breaker_threshold=5,
+                ),
+            )
+            r_tbl = ag_tbl.run("Inspect tables")
+            self.assertEqual(r_tbl.status, "ok")
+            obs5 = seen_p5[0]
+            self.assertNotIn("UNLISTED_XLSX_SECRET", obs5)
+            # All 4 SQL row-dump bypasses blocked!
+            self.assertEqual(obs5.count('"error_code": "disabled_by_policy"'), 4)
+            # Valid GROUP BY on patient_name masked raw names even in code workspace!
+            self.assertNotIn("Elena Lindqvist", obs5)
+            self.assertNotIn("Marcus Vance", obs5)
+            self.assertNotIn("Clara Koster", obs5)
+            self.assertIn("<<PERSON_", obs5)
+            self.assertIn("1200", obs5)
+
+            # --- P1 #6: propose_action auto_safe strict explicit allowlist ---
+            executed_kinds: list[str] = []
+            t6 = {"n": 0}
+
+            def llm_actions(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t6["n"] += 1
+                if t6["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "propose_action", "args": {"kind": "update_task", "title": "Update task", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "run_verify", "title": "Verify build", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "submit", "title": "Submit form", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "shell", "title": "Run shell", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "custom_action", "title": "Arbitrary action", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "pay", "title": "Pay invoice", "requires_confirmation": False}},
+                                {"tool": "propose_action", "args": {"kind": "delete", "title": "Delete file", "requires_confirmation": False}},
+                            ]
+                        }
+                    )
+                return json.dumps({"final_answer": "Actions done."})
+
+            ag_act = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_actions,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    action_approval_mode="auto_safe",
+                    circuit_breaker_threshold=5,
+                ),
+                action_executor_fn=lambda p: (executed_kinds.append(p.kind), {"ok": True, "output": "ok"})[1],
+            )
+            r_act = ag_act.run("Test actions")
+            self.assertEqual(r_act.status, "ok")
+            self.assertEqual(executed_kinds, ["update_task", "run_verify"])
+            pending_kinds = [p.kind for p in r_act.proposed_actions if p.status == "pending_confirmation"]
+            self.assertEqual(pending_kinds, ["submit", "shell", "custom_action", "pay", "delete"])
+
+            # --- P1 #8: Callback signature inspection ONCE (never retry dropping scope/interaction_mode; fail closed) ---
+            comms_calls: list[tuple[str, str]] = []
+
+            def buggy_scoped_comms(q: str, k: int, scope: str = "all") -> list[dict[str, Any]]:
+                comms_calls.append((q, scope))
+                raise TypeError("internal type error inside comms callback")
+
+            browse_calls: list[tuple[str, str]] = []
+
+            def buggy_mode_browse(url: str, goal: str, interaction_mode: str = "interactive_auto") -> dict[str, Any]:
+                browse_calls.append((url, interaction_mode))
+                raise TypeError("internal type error inside browse callback")
+
+            t8 = {"n": 0}
+
+            def llm_cb_calls(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t8["n"] += 1
+                if t8["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "search_comms", "args": {"query": "status", "scope": "work"}},
+                                {"tool": "web_browse", "args": {"url": "https://example.org/doc", "goal": "read"}},
+                            ]
+                        }
+                    )
+                return json.dumps({"final_answer": "Done."})
+
+            ag_cb_err = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_cb_calls,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    comms_personal_mode="off",
+                    browser_interaction_mode="read_only",
+                    allow_web_search=True,
+                ),
+                comms_search_fn=buggy_scoped_comms,
+                web_browse_fn=buggy_mode_browse,
+                resolve_browse_dns=False,
+            )
+            ag_cb_err.run("Check comms and web")
+            # Each callback invoked ONCE with its security param, NEVER retried without it!
+            self.assertEqual(comms_calls, [("status", "work")])
+            self.assertEqual(browse_calls, [("https://example.org/doc", "read_only")])
+
+            # 2-arg callbacks fail closed when restricted (comms_personal_mode='off' or explicit read_only)!
+            legacy_hits = {"comms": 0, "browse": 0}
+            t8["n"] = 0
+            ag_cb_legacy_blocked = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_cb_calls,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    comms_personal_mode="off",
+                    browser_interaction_mode="read_only",
+                    allow_web_search=True,
+                ),
+                comms_search_fn=lambda q, k: (legacy_hits.__setitem__("comms", legacy_hits["comms"] + 1), [])[1],
+                web_browse_fn=lambda u, g: (legacy_hits.__setitem__("browse", legacy_hits["browse"] + 1), {"ok": True})[1],
+                resolve_browse_dns=False,
+            )
+            ag_cb_legacy_blocked.run("Check restricted legacy callbacks")
+            self.assertEqual(legacy_hits, {"comms": 0, "browse": 0})
+
+            # --- P1 #9: Desktop errors & browser confirmation text masked + leak-checked (no raw PII/tokens/sigs) ---
+            seen_p9: list[str] = []
+            t9 = {"n": 0}
+
+            def llm_err_and_browse(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t9["n"] += 1
+                if t9["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "MailApp"}},
+                                {
+                                    "tool": "web_browse",
+                                    "args": {
+                                        "url": "https://example.org/pay",
+                                        "goal": "submit",
+                                        "interaction_mode": "interactive_confirm",
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                seen_p9.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Handled."})
+
+            def failing_desktop(_args: Mapping[str, Any]) -> Any:
+                raise RuntimeError(
+                    "AX failure for Elena Lindqvist (elena@clinic.example) SecretWord77 key=sk-proj-syntheticDeskKey1234567890"
+                )
+
+            def confirm_browse(url: str, goal: str, interaction_mode: str = "read_only") -> dict[str, Any]:
+                return {
+                    "ok": False,
+                    "status": "needs_confirmation",
+                    "requires_confirmation": True,
+                    "message": (
+                        "Confirm payment to Elena Lindqvist (elena@clinic.example) "
+                        "IBAN NL91ABNA0417164300 SecretWord77 for action signature abcdef123456."
+                    ),
+                    "pending_action_signature": "abcdef1234567890abcdef1234567890",
+                    "bytes_outbound": 0,
+                }
+
+            ag_p9 = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg)],
+                llm_fn=llm_err_and_browse,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    desktop_control_mode="inspect",
+                    browser_interaction_mode="interactive_confirm",
+                    allow_web_search=True,
+                    custom_strip_terms=("SecretWord77",),
+                    circuit_breaker_threshold=5,
+                ),
+                desktop_act_fn=failing_desktop,
+                web_browse_fn=confirm_browse,
+                resolve_browse_dns=False,
+            )
+            ag_p9.run("Check desktop error and browser confirm")
+            obs9 = seen_p9[0]
+            for forbidden in (
+                "Elena Lindqvist",
+                "elena@clinic.example",
+                "NL91ABNA0417164300",
+                "SecretWord77",
+                "sk-proj-syntheticDeskKey1234567890",
+                "abcdef123456",
+            ):
+                self.assertNotIn(forbidden, obs9, f"Unmasked sensitive text leaked to cloud LLM: {forbidden}")
+
+            # --- #11: Circuit breaker increments ONLY on whole turns with ZERO successful tool calls ---
+            v_cb_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="cb-mixed",
+                profile="vault",
+                files={
+                    "notes/work.md": "Status: open\n",
+                    "health/private.md": "Blood panel: ferritin 44 ng/mL.\n",
+                },
+            )
+            t11 = {"n": 0}
+
+            def llm_mixed_turn(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t11["n"] += 1
+                if t11["n"] == 1:
+                    # 1 valid edit + 2 refused dead-end edits in the SAME turn -> must NOT trip threshold=2!
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "edit_file", "args": {"workspace": "vault", "path": "notes/work.md", "old_text": "open", "new_text": "done"}},
+                                {"tool": "edit_file", "args": {"workspace": "vault", "path": "health/private.md", "old_text": "STRICT", "new_text": "X"}},
+                                {"tool": "edit_file", "args": {"workspace": "vault", "path": "_live/tasks.md", "old_text": "a", "new_text": "b"}},
+                            ]
+                        }
+                    )
+                return json.dumps({"final_answer": "Completed valid edit despite refused protected edits."})
+
+            ag_mixed = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cb_cfg)],
+                llm_fn=llm_mixed_turn,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    allow_edits=True,
+                    circuit_breaker_threshold=2,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            r_mixed = ag_mixed.run("Update work.md")
+            self.assertEqual(r_mixed.status, "ok")
+            self.assertEqual(r_mixed.turns_used, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

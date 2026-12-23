@@ -1060,6 +1060,231 @@ class PrivacyControlCenterTests(unittest.TestCase):
             finally:
                 srv_auth.shutdown()
 
+    def test_lockdown_blocks_cloud_preset_overrides_remote_shield_originals_and_export_sanitization(self) -> None:
+        cloud_dispatches = {"n": 0}
+
+        class _CountingDispatcher:
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                if request.decision.tier != Tier.TIER_1_LOCAL:
+                    cloud_dispatches["n"] += 1
+                return UpstreamResult(
+                    provider_id="local-llm" if request.decision.tier == Tier.TIER_1_LOCAL else "cloud-llm",
+                    model=request.model,
+                    content="ok",
+                    input_tokens=10,
+                    output_tokens=5,
+                    actual_cost_usd=0.0,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger_path = root / "audit.v2.jsonl"
+            ctrl_path = root / "control-center.json"
+            avail = TierAvailability(
+                local_available=True,
+                frontier_available=True,
+                local_model="local-reader",
+                airlock_model="frontier-airlock",
+                pricing={
+                    "frontier-airlock": ModelPricing(
+                        model="frontier-airlock",
+                        input_usd_per_1m=2.0,
+                        output_usd_per_1m=8.0,
+                        provider="frontier",
+                    )
+                },
+            )
+            bearer = "synthetic-remote-shield-bearer-token-9876543210-AbC"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                bearer_token=bearer,
+                allowed_host_headers=("demo.example.ts.net:8445",),
+                audit_ledger_path=ledger_path,
+                control_settings_path=ctrl_path,
+            )
+            srv = PrivacyProxyServer(cfg, availability=avail, dispatcher=_CountingDispatcher())
+            srv.start()
+            try:
+                tok = srv.control_token
+                auth_hdrs = {
+                    "Authorization": f"Bearer {bearer}",
+                    "Origin": f"http://{srv.host}:{srv.port}",
+                    "X-Privacy-Control-Token": tok,
+                }
+                # 1. Lockdown / Maximum Privacy rejects per-request cloud preset overrides (403, 0 cloud dispatches).
+                st_lk, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=auth_hdrs,
+                    body=json.dumps({"preset": "maximum_privacy"}).encode("utf-8"),
+                )
+                self.assertEqual(st_lk, 200)
+
+                for req_body, extra_hdrs in (
+                    ({"model": "privacy:safe-frontier/frontier-airlock", "messages": [{"role": "user", "content": "hi"}]}, {}),
+                    ({"model": "privacy/auto/frontier-airlock", "messages": [{"role": "user", "content": "hi"}]}, {}),
+                    ({"model": "frontier-airlock", "messages": [{"role": "user", "content": "hi"}]}, {"X-Privacy-Preset": "safe-frontier"}),
+                ):
+                    hdrs = {"Authorization": f"Bearer {bearer}", **extra_hdrs}
+                    st_blk, _, body_blk = _http_call(
+                        srv,
+                        "POST",
+                        "/v1/chat/completions",
+                        headers=hdrs,
+                        body=json.dumps(req_body).encode("utf-8"),
+                    )
+                    self.assertEqual(st_blk, 403)
+                    self.assertEqual(json.loads(body_blk.decode("utf-8"))["error"]["code"], "local_only_lockdown")
+
+                # preferred_privacy_option='local_only' under strict/balanced ALSO blocks cloud overrides!
+                st_pref, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/config",
+                    headers=auth_hdrs,
+                    body=json.dumps({"posture": "strict", "preferred_privacy_option": "local_only"}).encode("utf-8"),
+                )
+                self.assertEqual(st_pref, 200)
+                st_blk2, _, body_blk2 = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {bearer}", "X-Privacy-Preset": "safe-frontier"},
+                    body=json.dumps({"model": "frontier-airlock", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                )
+                self.assertEqual(st_blk2, 403)
+                self.assertEqual(json.loads(body_blk2.decode("utf-8"))["error"]["code"], "local_only_lockdown")
+                self.assertEqual(cloud_dispatches["n"], 0)
+
+                # Local request without override still succeeds locally (0 cloud dispatches).
+                st_loc, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {bearer}"},
+                    body=json.dumps({"model": "local-reader", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                )
+                self.assertEqual(st_loc, 200)
+                self.assertEqual(cloud_dispatches["n"], 0)
+
+                # 2. Remote shield_events omit raw `original` strings by default; loopback includes them.
+                srv.shield_event_log.record(
+                    product="sandbox",
+                    summary="Protected synthetic identity",
+                    model="frontier-airlock",
+                    bytes_outbound=128,
+                    hidden_items=(LocalHiddenItem("PERSON", "Nora Lindqvist", "<<PERSON_1>>", "masked"),),
+                )
+                st_local_st, _, body_local_st = _http_call(
+                    srv,
+                    "GET",
+                    "/v1/control/state",
+                    headers={"Authorization": f"Bearer {bearer}"},
+                )
+                self.assertEqual(st_local_st, 200)
+                local_items = json.loads(body_local_st.decode("utf-8"))["shield_events"][0]["hidden_items"]
+                self.assertEqual(local_items[0]["original"], "Nora Lindqvist")
+
+                # Remote client (via X-Forwarded-For / remote Host) MUST NOT receive raw `original`!
+                st_rem_st, _, body_rem_st = _http_call(
+                    srv,
+                    "GET",
+                    "/v1/control/state",
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "Host": "demo.example.ts.net:8445",
+                        "X-Forwarded-For": "100.64.10.20",
+                    },
+                )
+                self.assertEqual(st_rem_st, 200)
+                rem_items = json.loads(body_rem_st.decode("utf-8"))["shield_events"][0]["hidden_items"]
+                self.assertNotIn("original", rem_items[0])
+                self.assertEqual(rem_items[0]["label"], "PERSON")
+                self.assertEqual(rem_items[0]["placeholder"], "<<PERSON_1>>")
+                self.assertEqual(rem_items[0]["action"], "masked")
+                self.assertNotIn("Nora Lindqvist", body_rem_st.decode("utf-8"))
+            finally:
+                srv.shutdown()
+
+            # Explicit expose_local_shield_originals=True opts into returning originals to authenticated remote clients.
+            srv_opt = PrivacyProxyServer(
+                cfg,
+                availability=avail,
+                dispatcher=_CountingDispatcher(),
+                expose_local_shield_originals=True,
+            )
+            srv_opt.shield_event_log.record(
+                product="sandbox",
+                summary="Protected synthetic identity",
+                model="frontier-airlock",
+                bytes_outbound=128,
+                hidden_items=(LocalHiddenItem("PERSON", "Nora Lindqvist", "<<PERSON_1>>", "masked"),),
+            )
+            srv_opt.start()
+            try:
+                st_opt, _, body_opt = _http_call(
+                    srv_opt,
+                    "GET",
+                    "/v1/control/state",
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "Host": "demo.example.ts.net:8445",
+                        "X-Forwarded-For": "100.64.10.20",
+                    },
+                )
+                self.assertEqual(st_opt, 200)
+                opt_items = json.loads(body_opt.decode("utf-8"))["shield_events"][0]["hidden_items"]
+                self.assertEqual(opt_items[0]["original"], "Nora Lindqvist")
+            finally:
+                srv_opt.shutdown()
+
+            # 3. export_dashboard_html and offline render_dashboard_html strip custom_strip_terms,
+            #    control/auth tokens, and raw shield_events originals.
+            poisoned_state = {
+                "control_token": "leaked-ctrl-token-999",
+                "bearer_token": "leaked-bearer-token-888",
+                "settings": {
+                    "posture": "balanced",
+                    "custom_strip_terms": ["SecretClientAlpha", "SecretCodenameBeta"],
+                    "extra_system_prompt": "Private user instruction for SecretClientAlpha",
+                },
+                "shield_events": [
+                    {
+                        "event_id": "e1",
+                        "timestamp": "2026-12-22T10:00:00Z",
+                        "product": "sandbox",
+                        "summary": "Synthetic",
+                        "hidden_items": [
+                            {"label": "PERSON", "original": "Nora Lindqvist", "placeholder": "<<PERSON_1>>", "action": "masked"}
+                        ],
+                    }
+                ],
+            }
+            out_export = root / "exported-sanitized.html"
+            export_dashboard_html(
+                [],
+                out_export,
+                control_api_base="/v1/control",
+                control_token="live-csrf-token-should-strip-123456",
+                control_state=poisoned_state,
+            )
+            exp_text = out_export.read_text(encoding="utf-8")
+            exp_payload = _page_payload(exp_text)
+            self.assertIsNone(exp_payload["control_token"])
+            self.assertIsNone(exp_payload["shield_events"])
+            self.assertEqual(exp_payload["control_state"]["settings"]["custom_strip_terms"], [])
+            for forbidden in (
+                "SecretClientAlpha",
+                "SecretCodenameBeta",
+                "live-csrf-token-should-strip-123456",
+                "leaked-ctrl-token-999",
+                "leaked-bearer-token-888",
+                "Nora Lindqvist",
+            ):
+                self.assertNotIn(forbidden, exp_text, f"Exported HTML leaked {forbidden}")
+
 
 if __name__ == "__main__":
     unittest.main()

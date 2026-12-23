@@ -561,7 +561,7 @@ class BrowserAction:
             if self.x is None or self.y is None:
                 raise ContractValidationError("BrowserAction(kind='click_xy') requires integer x and y.")
         elif self.kind == "press":
-            if not self.key or not self.key.strip():
+            if not self.key or (not self.key.strip() and self.key not in (" ", "\n", "\r", "\r\n")):
                 raise ContractValidationError("BrowserAction(kind='press') requires non-empty key.")
         elif self.kind == "navigate":
             if not self.url or not self.url.strip():
@@ -856,13 +856,18 @@ def action_signature(
         "x": action.x,
         "y": action.y,
         "text": action.text,
-        "key": action.key.strip() if isinstance(action.key, str) else None,
+        "key": (
+            action.key
+            if isinstance(action.key, str) and action.key in (" ", "\n", "\r", "\r\n")
+            else (action.key.strip() if isinstance(action.key, str) else None)
+        ),
         "url": action.url.strip() if isinstance(action.url, str) else None,
         "delta_y": action.delta_y,
         "target_label": " ".join(action.target_label.strip().lower().split()),
     }
     if snapshot is not None:
         matched_elem = snapshot.find_element(action.ref) if action.ref else None
+        focused_elems = [el for el in snapshot.elements if _is_focused_element(el)]
         elem_sig: dict[str, Any] | None = None
         if matched_elem is not None:
             elem_sig = {
@@ -881,11 +886,23 @@ def action_signature(
                 "value": str(matched_elem.get("value")) if matched_elem.get("value") is not None else None,
                 "disabled": bool(matched_elem.get("disabled", False)),
             }
-        canonical_payload["context"] = {
+        ctx_obj: dict[str, Any] = {
             "tab_id": str(snapshot.tab_id) if snapshot.tab_id is not None else None,
             "page_url": _canonical_snapshot_url_for_sig(snapshot.url),
             "element": elem_sig,
         }
+        if action.ref is None and focused_elems:
+            ctx_obj["focused_elements"] = [
+                {
+                    "ref": str(fe.get("ref") or "").strip(),
+                    "role": str(fe.get("role") or "").strip().lower(),
+                    "name": " ".join(
+                        str(fe.get("name") or fe.get("aria_label") or fe.get("label") or "").strip().lower().split()
+                    ),
+                }
+                for fe in focused_elems[:4]
+            ]
+        canonical_payload["context"] = ctx_obj
     encoded = json.dumps(
         canonical_payload,
         sort_keys=True,
@@ -893,6 +910,69 @@ def action_signature(
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+_ENTER_KEY_TOKENS: frozenset[str] = frozenset({
+    "enter",
+    "return",
+    "kp_enter",
+    "numpadenter",
+    "linefeed",
+    "cr",
+    "lf",
+})
+_SPACE_KEY_TOKENS: frozenset[str] = frozenset({
+    "space",
+    "spacebar",
+    "kp_space",
+})
+_RISKY_FOCUS_ROLES: frozenset[str] = frozenset({
+    "button",
+    "submit",
+    "link",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "checkbox",
+    "radio",
+    "switch",
+})
+
+
+def _classify_activation_key(key: str | None) -> tuple[bool, bool]:
+    """Return `(is_enter_like, is_space_like)` for keyboard activation checks."""
+    if not isinstance(key, str) or not key:
+        return False, False
+    if "\n" in key or "\r" in key:
+        return True, False
+    if key == " ":
+        return False, True
+    norm = key.strip().lower()
+    if not norm:
+        return False, False
+    parts = [p.strip() for p in re.split(r"[+\-\s]+", norm) if p.strip()]
+    if norm in _ENTER_KEY_TOKENS or (parts and parts[-1] in _ENTER_KEY_TOKENS):
+        return True, False
+    if norm in _SPACE_KEY_TOKENS or (parts and parts[-1] in _SPACE_KEY_TOKENS):
+        return False, True
+    return False, False
+
+
+def _element_text_blob(element: Mapping[str, Any] | None) -> str:
+    if not element:
+        return ""
+    parts: list[str] = []
+    for key in ("name", "role", "label", "aria_label", "value", "title", "placeholder", "type", "input_type"):
+        val = element.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+    return "\n".join(parts)
+
+
+def _is_focused_element(element: Mapping[str, Any] | None) -> bool:
+    if not element:
+        return False
+    return bool(element.get("focused") or element.get("active") or element.get("has_focus"))
 
 
 def _is_upload_element(element: Mapping[str, Any] | None) -> bool:
@@ -1019,6 +1099,7 @@ def check_action_safety(
 
     # Collect all untrusted/proposed text relevant to this action for keyword & upload gating.
     matched_elem = snapshot.find_element(action.ref) if action.ref else None
+    focused_elems = [el for el in snapshot.elements if _is_focused_element(el)]
     if action.kind in ("click_ref", "fill_ref", "type_ref", "select_ref") and matched_elem is None:
         return ActionSafetyDecision(
             allowed=False,
@@ -1038,16 +1119,22 @@ def check_action_safety(
     if action.reason:
         text_fragments.append(action.reason)
     if matched_elem is not None:
-        for key in ("name", "role", "label", "aria_label", "value", "title", "placeholder", "type"):
-            val = matched_elem.get(key)
-            if isinstance(val, str) and val.strip():
-                text_fragments.append(val.strip())
+        elem_blob = _element_text_blob(matched_elem)
+        if elem_blob:
+            text_fragments.append(elem_blob)
+    if action.kind == "press":
+        for f_el in focused_elems:
+            f_blob = _element_text_blob(f_el)
+            if f_blob:
+                text_fragments.append(f_blob)
 
     combined = "\n".join(text_fragments)
     triggers: list[str] = []
 
     if policy.require_confirmation_for_uploads:
-        if _is_upload_element(matched_elem):
+        if _is_upload_element(matched_elem) or (
+            action.kind == "press" and any(_is_upload_element(fe) for fe in focused_elems)
+        ):
             triggers.append("upload:file_input")
         else:
             for up_kw in DEFAULT_UPLOAD_KEYWORDS:
@@ -1058,6 +1145,76 @@ def check_action_safety(
     for kw in policy.irreversible_keywords:
         if _compile_word_boundary_pattern(kw).search(combined):
             triggers.append(f"keyword:{kw}")
+
+    # Keyboard submit/activation guard: Enter/Return/\n/\r (and Space on risky focused buttons)
+    # can submit forms or activate Send/Pay/Delete buttons without clicking them directly.
+    is_enter_key, is_space_key = _classify_activation_key(action.key if action.kind == "press" else None)
+    has_submit_newline = action.kind in ("fill_ref", "type_ref") and bool(
+        isinstance(action.text, str) and ("\n" in action.text or "\r" in action.text)
+    )
+    if is_enter_key or has_submit_newline or is_space_key:
+        page_has_risky_control = False
+        for el in snapshot.elements:
+            el_role = str(el.get("role", "")).strip().lower()
+            el_type = str(el.get("type", el.get("input_type", ""))).strip().lower()
+            if el_role == "submit" or el_type == "submit" or _is_upload_element(el):
+                page_has_risky_control = True
+                break
+            el_blob = _element_text_blob(el)
+            if any(_compile_word_boundary_pattern(kw).search(el_blob) for kw in policy.irreversible_keywords):
+                page_has_risky_control = True
+                break
+        if not page_has_risky_control:
+            page_meta = f"{snapshot.title}\n{snapshot.text_outline}"
+            if any(_compile_word_boundary_pattern(kw).search(page_meta) for kw in policy.irreversible_keywords):
+                page_has_risky_control = True
+
+        if is_enter_key:
+            # Pressing Enter/Return can submit forms or trigger default Submit/Send/Pay/Delete buttons.
+            focused_is_risky = any(
+                str(fe.get("role", "")).strip().lower() in _RISKY_FOCUS_ROLES
+                or str(fe.get("type", fe.get("input_type", ""))).strip().lower() == "submit"
+                or _is_upload_element(fe)
+                or any(_compile_word_boundary_pattern(kw).search(_element_text_blob(fe)) for kw in policy.irreversible_keywords)
+                for fe in focused_elems
+            )
+            if (
+                policy.interaction_mode == "interactive_confirm"
+                or focused_is_risky
+                or page_has_risky_control
+                or not focused_elems
+            ):
+                triggers.append("key_submit:enter")
+        elif has_submit_newline:
+            # Embedded CR/LF in fill/type can submit forms or send chat/email messages.
+            elem_role = str(matched_elem.get("role", "")).strip().lower() if matched_elem else ""
+            if (
+                policy.interaction_mode == "interactive_confirm"
+                or page_has_risky_control
+                or elem_role != "textarea"
+            ):
+                triggers.append("key_submit:newline")
+        elif is_space_key:
+            focused_is_risky_button = any(
+                (
+                    str(fe.get("role", "")).strip().lower() in _RISKY_FOCUS_ROLES
+                    or str(fe.get("type", fe.get("input_type", ""))).strip().lower() == "submit"
+                    or _is_upload_element(fe)
+                )
+                and (
+                    str(fe.get("role", "")).strip().lower() == "submit"
+                    or str(fe.get("type", fe.get("input_type", ""))).strip().lower() == "submit"
+                    or _is_upload_element(fe)
+                    or any(_compile_word_boundary_pattern(kw).search(_element_text_blob(fe)) for kw in policy.irreversible_keywords)
+                )
+                for fe in focused_elems
+            )
+            if (
+                policy.interaction_mode == "interactive_confirm"
+                or focused_is_risky_button
+                or (not focused_elems and page_has_risky_control)
+            ):
+                triggers.append("key_submit:space")
 
     if (
         policy.interaction_mode == "interactive_confirm"

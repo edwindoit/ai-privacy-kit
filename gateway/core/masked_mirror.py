@@ -1971,7 +1971,14 @@ def _run_git(
     text: bool = True,
 ) -> subprocess.CompletedProcess[Any]:
     proc = subprocess.run(
-        ["git", *args],
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            *args,
+        ],
         cwd=str(mirror_root),
         env=_git_env(),
         shell=False,
@@ -2006,12 +2013,16 @@ def _ensure_mirror_git_repo(mirror_root: Path) -> None:
         _run_git(mirror_root, ["config", "user.email", MIRROR_GIT_USER_EMAIL])
         _run_git(mirror_root, ["config", "commit.gpgsign", "false"])
         _run_git(mirror_root, ["config", "core.quotepath", "false"])
+        _run_git(mirror_root, ["config", "core.hooksPath", "/dev/null"])
+        _run_git(mirror_root, ["config", "core.fsmonitor", "false"])
     else:
         # Ensure local identity and branch configuration are intact.
         _run_git(mirror_root, ["config", "user.name", MIRROR_GIT_USER_NAME])
         _run_git(mirror_root, ["config", "user.email", MIRROR_GIT_USER_EMAIL])
         _run_git(mirror_root, ["config", "commit.gpgsign", "false"])
         _run_git(mirror_root, ["config", "core.quotepath", "false"])
+        _run_git(mirror_root, ["config", "core.hooksPath", "/dev/null"])
+        _run_git(mirror_root, ["config", "core.fsmonitor", "false"])
 
 
 def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
@@ -3812,9 +3823,24 @@ def build_seatbelt_sandbox_profile(
             lines.append(f'    (literal "{_escape_seatbelt_str(anc_s)}")')
         lines.append(")")
 
-    # LAST RULE: full read+write strictly scoped to mirror_root only.
+    # Allow read+write strictly scoped to mirror_root, then lock down `.git` and read-only `_live`.
     escaped_mirror = _escape_seatbelt_str(resolved_mirror)
     lines.append(f'(allow file-read* file-write* (subpath "{escaped_mirror}"))')
+
+    # LAST RULES (Seatbelt last-match-wins):
+    # Never allow sandboxed commands to write, unlink, rename, or modify metadata under
+    # `<mirror_root>/.git` (prevents tampering with `.git/hooks` or `.git/config`) or
+    # read-only `<mirror_root>/_live` snapshots.
+    escaped_git = _escape_seatbelt_str(os.path.join(resolved_mirror, ".git"))
+    escaped_live = _escape_seatbelt_str(os.path.join(resolved_mirror, LIVE_DIR_PREFIX))
+    lines.append(
+        "(deny file-write*\n"
+        f'    (literal "{escaped_git}")\n'
+        f'    (subpath "{escaped_git}")\n'
+        f'    (literal "{escaped_live}")\n'
+        f'    (subpath "{escaped_live}")\n'
+        ")"
+    )
     return "\n".join(lines) + "\n"
 
 

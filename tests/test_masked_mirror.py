@@ -1336,6 +1336,82 @@ class SeatbeltSandboxTests(unittest.TestCase):
             self.assertEqual([e.project_id for e in reg.list_entries()], ["client-app", "my-notes"])
             self.assertEqual(stat.S_IMODE(os.lstat(reg.registry_path).st_mode), 0o600)
 
+    def test_seatbelt_denies_git_and_live_writes_and_host_git_disables_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="git-lock",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg, live_files={"_live/tasks.md": "# Tasks\n- Keep read-only.\n"})
+
+            # 1. Seatbelt profile explicitly denies file-write* to `.git` and `_live` AFTER mirror_root allow.
+            profile = build_seatbelt_sandbox_profile(
+                cfg.mirror_root,
+                source_root=cfg.source_root,
+                deny_paths=(cfg.state_dir,),
+                allow_network=False,
+            )
+            allow_mir_idx = profile.index(f'(allow file-read* file-write* (subpath "{mir}"))')
+            deny_git_idx = profile.index(f'(subpath "{mir}/.git")')
+            deny_live_idx = profile.index(f'(subpath "{mir}/_live")')
+            self.assertGreater(deny_git_idx, allow_mir_idx)
+            self.assertGreater(deny_live_idx, allow_mir_idx)
+
+            # 2. Live macOS Seatbelt enforcement: sandboxed commands cannot tamper with .git/hooks, .git/config, or _live.
+            if sys.platform == "darwin":
+                for target_rel in (".git/hooks/pre-commit", ".git/config", "_live/tasks.md"):
+                    tamper_res = run_in_masked_sandbox(
+                        [
+                            sys.executable,
+                            "-c",
+                            (
+                                "from pathlib import Path; "
+                                f"Path({target_rel!r}).write_text('TAMPERED\\n', encoding='utf-8')"
+                            ),
+                        ],
+                        config=cfg,
+                        timeout_s=15.0,
+                        allow_network=False,
+                    )
+                    self.assertNotEqual(tamper_res.returncode, 0, f"Seatbelt allowed write to {target_rel}")
+                self.assertFalse((mir / ".git" / "hooks" / "pre-commit").exists())
+                self.assertNotIn("TAMPERED", (mir / ".git" / "config").read_text(encoding="utf-8"))
+                self.assertNotIn("TAMPERED", (mir / "_live" / "tasks.md").read_text(encoding="utf-8"))
+
+                # Renaming `.git` inside sandbox is also blocked.
+                mv_res = run_in_masked_sandbox(
+                    ["/bin/mv", ".git", ".git_moved"],
+                    config=cfg,
+                    timeout_s=15.0,
+                    allow_network=False,
+                )
+                self.assertNotEqual(mv_res.returncode, 0)
+                self.assertTrue((mir / ".git").is_dir())
+
+            # 3. Host-side mirror git invocations disable hooks (`-c core.hooksPath=/dev/null -c core.fsmonitor=false`).
+            sentinel = root / "hook_ran_sentinel.txt"
+            hooks_dir = mir / ".git" / "hooks"
+            hooks_dir.mkdir(parents=True, exist_ok=True)
+            hook_path = hooks_dir / "pre-commit"
+            fd = os.open(str(hook_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+            try:
+                os.fchmod(fd, 0o700)
+                os.write(fd, f"#!/bin/sh\necho PWN > {str(sentinel)!r}\nexit 1\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+            (src / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            sync_project_mirror(cfg, force_full=False)
+            self.assertFalse(sentinel.exists(), "Host mirror git executed pre-commit hook!")
+
 
 if __name__ == "__main__":
     unittest.main()

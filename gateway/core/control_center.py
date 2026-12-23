@@ -2365,6 +2365,25 @@ def apply_settings_custom_strip(
     return cleaned, hits
 
 
+def is_local_only_lockdown(settings: ControlCenterSettings | Mapping[str, Any] | Any) -> bool:
+    """Return True when Control Center settings enforce a local-only (0 cloud egress) policy."""
+    if settings is None:
+        return False
+    if isinstance(settings, Mapping):
+        posture = str(settings.get("posture") or "").strip().lower()
+        pref = str(settings.get("preferred_privacy_option") or "").strip().lower()
+        def_preset = str(settings.get("default_preset") or "").strip().lower()
+    else:
+        posture = str(getattr(settings, "posture", "") or "").strip().lower()
+        pref = str(getattr(settings, "preferred_privacy_option", "") or "").strip().lower()
+        def_preset = str(getattr(settings, "default_preset", "") or "").strip().lower()
+    return (
+        posture in ("lockdown", "maximum_privacy")
+        or pref in ("local_only", "local")
+        or def_preset == Preset.LOCAL.value
+    )
+
+
 def build_privacy_advisor_payload(
     settings: ControlCenterSettings,
     *,
@@ -2430,6 +2449,7 @@ __all__ = [
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",
     "compute_recommendations",
+    "is_local_only_lockdown",
     "probe_local_endpoints",
     "run_ab_comparison",
     "run_privacy_sandbox",

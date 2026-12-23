@@ -66,7 +66,9 @@ from .desktop_agent import (
     DesktopSnapshot,
     MUTATING_DESKTOP_ACTION_KINDS,
     VALID_DESKTOP_CONTROL_MODES,
+    _is_secure_node,
     check_desktop_action_safety,
+    desktop_action_signature,
     mask_desktop_snapshot,
     sanitize_desktop_snapshot,
 )
@@ -91,6 +93,8 @@ from .rules_inheritance import (
 )
 from .schema_exec import (
     DEFAULT_MAX_TABULAR_BYTES,
+    _ENTITY_NAME_COLUMN_RE,
+    _strip_sql_comments_and_validate_single_statement,
     execute_restricted_sqlite,
     extract_sanitized_schema,
     load_tabular_bytes,
@@ -138,11 +142,57 @@ _SQL_AGGREGATE_RE = re.compile(
 _TABLE_ALIAS_RE = re.compile(r"\btable_[1-9]\d*\b", re.IGNORECASE)
 _IRREVERSIBLE_ACTION_RE = re.compile(
     r"(?<![A-Za-z0-9])("
-    r"send|pay|payment|delete|remove|erase|transfer|wire|purchase|publish|revoke|"
-    r"drop|destroy|uninstall|format|force[-_ ]?push|--force\b|-f\b|rm\s+-rf"
+    r"send|submit|pay|payment|delete|remove|erase|transfer|wire|purchase|publish|revoke|"
+    r"drop|destroy|uninstall|format|shell|sudo|chmod|chown|curl|wget|"
+    r"force[-_ ]?push|--force\b|-f\b|rm\s+-rf"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_AUTO_SAFE_LOCAL_ACTION_KINDS: frozenset[str] = frozenset({
+    "create_task",
+    "update_task",
+    "run_verify",
+    "run_tests",
+})
+_SIGNATURE_TEXT_STRIP_RE = re.compile(
+    r"(?:;\s*)?(?:explicit\s+)?(?:confirmation\s+required\s+)?for\s+(?:action\s+)?signature\s+[0-9a-f]{8,64}\.?",
+    re.IGNORECASE,
+)
+_ORG_ENTITY_COLUMN_RE = re.compile(
+    r"(?:company|firm|org|organization|vendor|supplier|merchant|employer|institution)",
+    re.IGNORECASE,
+)
+_CLOUD_TEXT_PERSON_RE = re.compile(
+    r"\b(?:from|for|with|by|to|sender|recipient|user|client|customer|patient|contact|author|owner)[ \t]+"
+    r"([A-Z][a-z]{1,24}(?:[ \t]+(?:van|de|der|den|la|le|von))?[ \t]+[A-Z][a-z]{1,24})\b"
+)
+_NON_PERSON_UI_BIGRAMS: frozenset[str] = frozenset({
+    "next tab",
+    "new window",
+    "new tab",
+    "open file",
+    "save as",
+    "all mail",
+    "main menu",
+    "system settings",
+    "control center",
+    "privacy shield",
+    "submit payment",
+    "delete all",
+    "master password",
+    "api token",
+    "api secret",
+    "recipient email",
+    "desktop action",
+    "browser action",
+    "confirm payment",
+    "confirm order",
+    "empty trash",
+    "factory reset",
+    "verify desktop",
+    "check now",
+    "local models",
+})
 _GIT_PUSH_CMD_RE = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
 _GIT_COMMIT_CMD_RE = re.compile(r"\bgit\s+commit\b", re.IGNORECASE)
 
@@ -290,15 +340,18 @@ class SandboxAgentConfig:
     max_read_lines: int = DEFAULT_MAX_READ_LINES
     allow_edits: bool | None = None
     edit_approval_mode: SandboxEditApprovalMode | None = None
-    allow_exec: bool = False
+    allow_exec: bool | None = None
+    allow_tests: bool | None = None
     prefer_deterministic_tables: bool = True
     git_mode: SandboxGitMode = "ask"
     action_approval_mode: SandboxActionApprovalMode = "auto_safe"
     comms_personal_mode: CommsPersonalMode = "on_demand"
-    browser_interaction_mode: BrowserInteractionMode = "read_only"
+    browser_interaction_mode: BrowserInteractionMode | None = None
     desktop_control_mode: DesktopControlMode = "off"
     allow_web_search: bool = True
     preset: Preset = Preset.SAFE_FRONTIER
+    local_only_lockdown: bool = False
+    approved_desktop_signatures: tuple[str, ...] = ()
     tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S
     exec_timeout_s: float = DEFAULT_EXEC_TIMEOUT_S
     max_exec_output_chars: int = DEFAULT_MAX_EXEC_OUTPUT_CHARS
@@ -306,17 +359,41 @@ class SandboxAgentConfig:
     allow_unsandboxed_fallback: bool = False
     custom_strip_terms: tuple[str, ...] = ()
     inherit_workspace_rules: bool = True
+    _explicit_browser_interaction_mode: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for bfield in (
-            "allow_exec",
             "prefer_deterministic_tables",
             "allow_web_search",
+            "local_only_lockdown",
             "allow_unsandboxed_fallback",
             "inherit_workspace_rules",
         ):
             if not isinstance(getattr(self, bfield), bool):
                 raise ContractValidationError(f"{bfield} must be a bool.")
+
+        # Reconcile allow_exec <-> allow_tests:
+        # - Explicit allow_exec=False disables BOTH sandbox_exec and run_tests (fail-closed).
+        # - Explicit allow_exec=True enables BOTH (unless allow_tests=False).
+        # - Omitted allow_exec (None) keeps sandbox_exec=False by default while allowing
+        #   narrow Seatbelt-confined run_tests for legacy callers unless allow_tests=False.
+        if self.allow_exec is not None and not isinstance(self.allow_exec, bool):
+            raise ContractValidationError("allow_exec must be a bool or None.")
+        if self.allow_tests is not None and not isinstance(self.allow_tests, bool):
+            raise ContractValidationError("allow_tests must be a bool or None.")
+        if self.allow_exec is False:
+            if self.allow_tests is True:
+                raise ContractValidationError("allow_exec=False conflicts with allow_tests=True.")
+            resolved_allow_exec = False
+            resolved_allow_tests = False
+        elif self.allow_exec is True:
+            resolved_allow_exec = True
+            resolved_allow_tests = True if self.allow_tests is None else bool(self.allow_tests)
+        else:
+            resolved_allow_exec = False
+            resolved_allow_tests = True if self.allow_tests is None else bool(self.allow_tests)
+        object.__setattr__(self, "allow_exec", resolved_allow_exec)
+        object.__setattr__(self, "allow_tests", resolved_allow_tests)
 
         # Reconcile allow_edits <-> edit_approval_mode coherently while preserving default allow_edits=False.
         if self.allow_edits is not None and not isinstance(self.allow_edits, bool):
@@ -346,6 +423,11 @@ class SandboxAgentConfig:
         object.__setattr__(self, "allow_edits", resolved_allow_edits)
         object.__setattr__(self, "edit_approval_mode", resolved_edit_mode)
 
+        explicit_br = self.browser_interaction_mode is not None
+        object.__setattr__(self, "_explicit_browser_interaction_mode", explicit_br)
+        if self.browser_interaction_mode is None:
+            object.__setattr__(self, "browser_interaction_mode", "read_only")
+
         for field_name, valid_set in (
             ("git_mode", _VALID_GIT_MODES),
             ("action_approval_mode", _VALID_ACTION_APPROVAL_MODES),
@@ -359,6 +441,17 @@ class SandboxAgentConfig:
                     f"Invalid {field_name} {raw_v!r}; expected one of {sorted(valid_set)}."
                 )
             object.__setattr__(self, field_name, raw_v.strip().lower())
+
+        if not isinstance(self.approved_desktop_signatures, (tuple, list)):
+            raise ContractValidationError("approved_desktop_signatures must be a tuple or list of strings.")
+        norm_desk_sigs = tuple(
+            dict.fromkeys(
+                s.strip().lower()
+                for s in self.approved_desktop_signatures
+                if isinstance(s, str) and s.strip()
+            )
+        )
+        object.__setattr__(self, "approved_desktop_signatures", norm_desk_sigs)
 
         norm_terms = tuple(
             dict.fromkeys(str(t).strip() for t in (self.custom_strip_terms or ()) if str(t).strip())
@@ -405,6 +498,9 @@ class SandboxAgentConfig:
         preset_raw = str(getattr(settings, "default_preset", Preset.SAFE_FRONTIER.value) or Preset.SAFE_FRONTIER.value)
         preset_map = {p.value: p for p in Preset}
         eff_preset = preset_map.get(preset_raw, Preset.SAFE_FRONTIER)
+        locked_local = _is_control_settings_local_only(settings)
+        if locked_local:
+            eff_preset = Preset.LOCAL
         kwargs: dict[str, Any] = {
             "max_turns": int(getattr(settings, "sandbox_max_turns", DEFAULT_MAX_TURNS)),
             "edit_approval_mode": getattr(settings, "sandbox_edit_approval", "ask"),
@@ -417,8 +513,13 @@ class SandboxAgentConfig:
             "comms_personal_mode": getattr(settings, "comms_personal_mode", "on_demand"),
             "browser_interaction_mode": getattr(settings, "browser_interaction_mode", "read_only"),
             "desktop_control_mode": getattr(settings, "desktop_control_mode", "off"),
-            "allow_web_search": getattr(settings, "web_search_policy_mode", "auto_minimize") != "off",
+            "allow_web_search": (
+                False
+                if locked_local
+                else getattr(settings, "web_search_policy_mode", "auto_minimize") != "off"
+            ),
             "preset": eff_preset,
+            "local_only_lockdown": locked_local,
             "custom_strip_terms": tuple(getattr(settings, "custom_strip_terms", ()) or ()),
             "inherit_workspace_rules": bool(
                 getattr(settings, "sandbox_inherit_workspace_rules", True)
@@ -1023,26 +1124,78 @@ class _ShieldTracker:
                         self.counts[norm_k] = v
 
 
+class _CallbackPolicyError(SandboxAgentError):
+    """Raised when a callback cannot accept a required security restriction parameter."""
+
+
+def _is_control_settings_local_only(settings: Any) -> bool:
+    """Return True when Control Center settings enforce a local-only (0 cloud egress) policy."""
+    if settings is None:
+        return False
+    if isinstance(settings, Mapping):
+        posture = str(settings.get("posture") or "").strip().lower()
+        pref = str(settings.get("preferred_privacy_option") or "").strip().lower()
+        def_preset = str(settings.get("default_preset") or "").strip().lower()
+    else:
+        posture = str(getattr(settings, "posture", "") or "").strip().lower()
+        pref = str(getattr(settings, "preferred_privacy_option", "") or "").strip().lower()
+        def_preset = str(getattr(settings, "default_preset", "") or "").strip().lower()
+    return (
+        posture in ("lockdown", "maximum_privacy")
+        or pref in ("local_only", "local")
+        or def_preset == Preset.LOCAL.value
+    )
+
+
+def _inspect_callback_param_mode(
+    fn: Callable[..., Any],
+    param_name: str,
+    positional_index: int,
+) -> Literal["kw", "pos", "none"]:
+    """Inspect a callback signature ONCE (without invoking `fn`) to decide how to pass a parameter."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return "none"
+    params = sig.parameters
+    named = params.get(param_name)
+    if named is not None and named.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return "kw"
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return "kw"
+    pos_params = [
+        p
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(pos_params) >= positional_index or any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+    ):
+        return "pos"
+    return "none"
+
+
 def _call_comms_search(
     fn: SemanticSearchFn,
     query: str,
     top_k: int,
     scope: str,
+    *,
+    param_mode: Literal["kw", "pos", "none"] | None = None,
+    require_scope_param: bool = False,
 ) -> Sequence[Mapping[str, Any]]:
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        if "scope" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return fn(query, top_k, scope=scope)
-        pos_params = [
-            p
-            for p in params.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(pos_params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
-            return fn(query, top_k, scope)
-    except (TypeError, ValueError):
-        pass
+    mode = param_mode if param_mode is not None else _inspect_callback_param_mode(fn, "scope", 3)
+    if mode == "kw":
+        return fn(query, top_k, scope=scope)
+    if mode == "pos":
+        return fn(query, top_k, scope)
+    if require_scope_param or scope != "work":
+        raise _CallbackPolicyError(
+            f"search_comms callback does not accept required restriction parameter `scope` (requested scope={scope!r})."
+        )
     return fn(query, top_k)
 
 
@@ -1051,23 +1204,23 @@ def _call_web_browse(
     url: str,
     goal: str,
     interaction_mode: str,
+    *,
+    param_mode: Literal["kw", "pos", "none"] | None = None,
+    require_mode_param: bool = True,
 ) -> Mapping[str, Any]:
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        if "interaction_mode" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return fn(url, goal, interaction_mode=interaction_mode)
-        pos_params = [
-            p
-            for p in params.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(pos_params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
-            return fn(url, goal, interaction_mode)
-    except (TypeError, ValueError):
-        pass
+    mode = (
+        param_mode
+        if param_mode is not None
+        else _inspect_callback_param_mode(fn, "interaction_mode", 3)
+    )
+    if mode == "kw":
+        return fn(url, goal, interaction_mode=interaction_mode)
+    if mode == "pos":
+        return fn(url, goal, interaction_mode)
+    if require_mode_param or interaction_mode != "read_only":
+        raise _CallbackPolicyError(
+            f"web_browse callback does not accept required restriction parameter `interaction_mode` ({interaction_mode!r})."
+        )
     return fn(url, goal)
 
 
@@ -1077,24 +1230,326 @@ def _call_table_analyze(
     rel_path: str,
     task: str,
     sql: str | None,
+    *,
+    sql_mode: Literal["kw", "pos", "none"] | None = None,
+    task_mode: Literal["kw", "pos", "none"] | None = None,
 ) -> Mapping[str, Any]:
-    try:
-        sig = inspect.signature(fn)
-        params = sig.parameters
-        if "sql" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+    eff_sql_mode = sql_mode if sql_mode is not None else _inspect_callback_param_mode(fn, "sql", 4)
+    eff_task_mode = task_mode if task_mode is not None else _inspect_callback_param_mode(fn, "task", 3)
+    if eff_sql_mode == "kw":
+        if eff_task_mode == "kw":
             return fn(ws_name, rel_path, task=task, sql=sql)
-        pos_params = [
-            p
-            for p in params.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if len(pos_params) >= 4 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
-            return fn(ws_name, rel_path, task, sql)
-        if len(pos_params) == 3:
-            return fn(ws_name, rel_path, task)
-    except (TypeError, ValueError):
-        pass
+        return fn(ws_name, rel_path, task, sql=sql)
+    if eff_sql_mode == "pos":
+        return fn(ws_name, rel_path, task, sql)
+    if sql is not None:
+        raise _CallbackPolicyError("analyze_table callback does not accept `sql` parameter.")
+    if eff_task_mode == "kw":
+        return fn(ws_name, rel_path, task=task)
+    if eff_task_mode == "pos":
+        return fn(ws_name, rel_path, task)
     return fn(ws_name, rel_path)
+
+
+_SQL_IDENT_RE = re.compile(
+    r'^(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)$'
+)
+_SQL_FORBIDDEN_CONSTRUCTS_RE = re.compile(
+    r"\b(?:WITH|UNION|INTERSECT|EXCEPT|JOIN|OVER|GROUP_CONCAT|JSON_GROUP_ARRAY|"
+    r"JSON_GROUP_OBJECT|JSON_OBJECT|JSON_ARRAY|SUBSTR|SUBSTRING|REPLACE|PRINTF|FORMAT)\b",
+    re.IGNORECASE,
+)
+_SQL_PURE_AGG_FUNC_NAMES: frozenset[str] = frozenset({"count", "sum", "avg", "min", "max", "total"})
+_SQL_SAFE_OUTER_AGG_TOKENS: frozenset[str] = frozenset({
+    "__agg__",
+    "round",
+    "coalesce",
+    "ifnull",
+    "nullif",
+    "abs",
+    "cast",
+    "as",
+    "real",
+    "integer",
+    "int",
+    "numeric",
+    "float",
+    "null",
+})
+
+
+def _split_sql_top_level(text: str, sep: str = ",") -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            in_dq = not in_dq
+            cur.append(ch)
+        elif not in_dq:
+            if ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    raise SqlPolicyViolationError("Unbalanced parentheses in SQL query.")
+                cur.append(ch)
+            elif depth == 0 and ch == sep:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+        else:
+            cur.append(ch)
+        i += 1
+    if depth != 0 or in_dq:
+        raise SqlPolicyViolationError("Unterminated parentheses or identifier quote in SQL query.")
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_top_level_keywords(sql_no_literals: str) -> list[tuple[str, int, int]]:
+    """Find top-level (paren depth 0) SQL clause keywords with exact `(kw, start, end)` spans."""
+    clauses: list[tuple[str, int, int]] = []
+    depth = 0
+    in_dq = False
+    i = 0
+    n = len(sql_no_literals)
+    while i < n:
+        ch = sql_no_literals[i]
+        if ch == '"':
+            in_dq = not in_dq
+            i += 1
+            continue
+        if in_dq:
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise SqlPolicyViolationError("Unbalanced parentheses in SQL query.")
+            i += 1
+            continue
+        if depth == 0 and (ch.isalpha() or ch == "_"):
+            j = i
+            while j < n and (sql_no_literals[j].isalnum() or sql_no_literals[j] == "_"):
+                j += 1
+            word = sql_no_literals[i:j].upper()
+            if word == "GROUP":
+                m_by = re.match(r"\s+BY\b", sql_no_literals[j:], re.IGNORECASE)
+                if m_by:
+                    clauses.append(("GROUP BY", i, j + m_by.end()))
+                    i = j + m_by.end()
+                    continue
+            elif word == "ORDER":
+                m_by = re.match(r"\s+BY\b", sql_no_literals[j:], re.IGNORECASE)
+                if m_by:
+                    clauses.append(("ORDER BY", i, j + m_by.end()))
+                    i = j + m_by.end()
+                    continue
+            elif word in ("SELECT", "FROM", "WHERE", "HAVING", "LIMIT"):
+                clauses.append((word, i, j))
+            i = j
+            continue
+        i += 1
+    if depth != 0 or in_dq:
+        raise SqlPolicyViolationError("Unterminated parentheses or identifier quote in SQL query.")
+    return clauses
+
+
+def _norm_sql_col_ident(raw: str) -> str | None:
+    s = raw.strip()
+    if not _SQL_IDENT_RE.fullmatch(s):
+        return None
+    parts = [p.strip().strip('"').lower() for p in s.split(".")]
+    return parts[-1] if parts else None
+
+
+def _strip_select_item_alias(item: str) -> str:
+    s = item.strip()
+    m_as = re.search(r'\s+AS\s+(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s*$', s, re.IGNORECASE)
+    if m_as:
+        return s[: m_as.start()].strip()
+    # Handle bare alias after closing parenthesis or bare identifier: e.g. `COUNT(*) cnt` or `col_1 grp`
+    m_bare = re.search(r'(\)|(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*))\s+(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s*$', s)
+    if m_bare:
+        head = s[: m_bare.end(1)].strip()
+        if head and head.upper() not in ("DISTINCT", "ALL"):
+            return head
+    return s
+
+
+def _is_pure_aggregate_projection_expr(expr: str) -> bool:
+    """Return True iff `expr` is built solely from pure aggregate calls (no bare non-aggregated columns)."""
+    s = expr.strip()
+    if not s or "*" == s or s.endswith(".*"):
+        return False
+
+    # Replace every top-level / nested pure aggregate function call with `__AGG__`.
+    out: list[str] = []
+    agg_count = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isalpha() or ch == "_":
+            j = i
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            ident = s[i:j]
+            k = j
+            while k < n and s[k].isspace():
+                k += 1
+            if ident.lower() in _SQL_PURE_AGG_FUNC_NAMES and k < n and s[k] == "(":
+                # Find matching closing paren for this aggregate call.
+                depth = 1
+                p = k + 1
+                in_dq = False
+                while p < n and depth > 0:
+                    if s[p] == '"':
+                        in_dq = not in_dq
+                    elif not in_dq:
+                        if s[p] == "(":
+                            depth += 1
+                        elif s[p] == ")":
+                            depth -= 1
+                    p += 1
+                if depth != 0:
+                    return False
+                inner = s[k + 1 : p - 1].strip()
+                if not inner:
+                    return False
+                if "*" in inner and ident.lower() != "count":
+                    return False
+                if "*" in inner and inner.strip() != "*":
+                    return False
+                # Disallow nested aggregate calls inside aggregate arguments.
+                if re.search(r"\b(?:COUNT|SUM|AVG|MIN|MAX|TOTAL)\s*\(", inner, re.IGNORECASE):
+                    return False
+                agg_count += 1
+                out.append(" __AGG__ ")
+                i = p
+                continue
+            out.append(ident)
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+
+    if agg_count < 1:
+        return False
+    residual = "".join(out)
+    # Any surviving double-quoted identifier or non-allowlisted identifier means a bare column leaked out!
+    if '"' in residual:
+        return False
+    for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", residual):
+        if tok.lower() not in _SQL_SAFE_OUTER_AGG_TOKENS:
+            return False
+    return True
+
+
+def _validate_pure_aggregate_sql(sql: str) -> tuple[bool, str]:
+    """Validate that `sql` is a single, pure-aggregate SELECT with zero raw row dumps."""
+    try:
+        cleaned = _strip_sql_comments_and_validate_single_statement(sql)
+    except SqlPolicyViolationError as exc:
+        return False, str(exc)
+
+    no_lit = strip_sql_quoted_literals(cleaned).strip()
+    if not re.match(r"^SELECT\b", no_lit, re.IGNORECASE):
+        return False, "Only pure aggregate SELECT statements are permitted."
+    if _SQL_FORBIDDEN_CONSTRUCTS_RE.search(no_lit):
+        return False, "Window functions, CTEs, joins, set operations, and row-concatenation functions are blocked."
+    if re.search(r"\bSELECT\b", no_lit[6:], re.IGNORECASE):
+        return False, "Subqueries are blocked in aggregate table queries."
+
+    try:
+        clauses = _find_top_level_keywords(no_lit)
+    except SqlPolicyViolationError as exc:
+        return False, str(exc)
+
+    kw_map: dict[str, tuple[int, int]] = {}
+    for kw, st, en in clauses:
+        if kw in kw_map:
+            return False, f"Duplicate top-level {kw} clause is blocked."
+        kw_map[kw] = (st, en)
+
+    if "SELECT" not in kw_map or "FROM" not in kw_map:
+        return False, "Aggregate SQL must include SELECT and FROM clauses."
+    sel_start = kw_map["SELECT"][1]
+    from_start, from_end = kw_map["FROM"]
+    if from_start <= sel_start:
+        return False, "Malformed SELECT ... FROM clause."
+
+    select_body = no_lit[sel_start:from_start].strip()
+    select_body = re.sub(r"^(?:DISTINCT|ALL)\b\s*", "", select_body, flags=re.IGNORECASE).strip()
+    if not select_body:
+        return False, "Empty SELECT projection."
+
+    ordered_after_from = sorted(
+        [(st, kw) for kw, (st, _en) in kw_map.items() if st > from_start]
+    )
+    from_stop = ordered_after_from[0][0] if ordered_after_from else len(no_lit)
+    from_body = no_lit[from_end:from_stop].strip()
+    # Allow optional table alias (`table_1` or `table_1 AS t1` or `table_1 t1`), reject commas / joins.
+    if "," in from_body or "(" in from_body or ")" in from_body:
+        return False, "Aggregate SQL must target a single aliased table without joins or subqueries."
+
+    group_cols: set[str] = set()
+    if "GROUP BY" in kw_map:
+        gb_start, gb_end = kw_map["GROUP BY"]
+        after_gb = sorted([(st, kw) for kw, (st, _en) in kw_map.items() if st > gb_start])
+        gb_stop = after_gb[0][0] if after_gb else len(no_lit)
+        gb_body = no_lit[gb_end:gb_stop].strip()
+        try:
+            gb_items = _split_sql_top_level(gb_body)
+        except SqlPolicyViolationError as exc:
+            return False, str(exc)
+        if not gb_items or len(gb_items) > 2:
+            return False, "GROUP BY must list 1 or 2 grouping columns only."
+        for g_item in gb_items:
+            norm_g = _norm_sql_col_ident(g_item)
+            if not norm_g:
+                return False, f"Unsupported GROUP BY expression {g_item!r}."
+            group_cols.add(norm_g)
+
+    try:
+        select_items = _split_sql_top_level(select_body)
+    except SqlPolicyViolationError as exc:
+        return False, str(exc)
+    if not select_items:
+        return False, "SELECT list must contain at least one aggregate projection."
+
+    has_aggregate = False
+    for raw_item in select_items:
+        core = _strip_select_item_alias(raw_item)
+        if core == "*" or core.endswith(".*"):
+            return False, "Wildcard `SELECT *` row dumps are blocked."
+        if _is_pure_aggregate_projection_expr(core):
+            has_aggregate = True
+            continue
+        norm_col = _norm_sql_col_ident(core)
+        if norm_col is not None and norm_col in group_cols:
+            continue
+        return (
+            False,
+            f"Non-aggregated column or expression `{core}` is blocked so raw rows never leave the machine.",
+        )
+
+    if not has_aggregate:
+        return False, "Aggregate SQL must include at least one aggregate function (COUNT, SUM, AVG, MIN, MAX, TOTAL)."
+    return True, ""
 
 
 def _read_bounded_file_nofollow(target: Path, *, max_bytes: int, label: str) -> bytes:
@@ -1180,9 +1635,12 @@ def _build_sandbox_system_prompt(
         '- `find_files`: `{"tool":"find_files","args":{"workspace":"<name>","pattern":"*keyword*"}}`',
         '- `grep`: `{"tool":"grep","args":{"workspace":"<name>","pattern":"regex_or_text","path":"."}}`',
         '- `read_file`: `{"tool":"read_file","args":{"workspace":"<name>","path":"rel/path","start_line":1,"end_line":300}}`',
-        '- `run_tests`: `{"tool":"run_tests","args":{"workspace":"<name>","runner":"python_unittest|python_compile|node_test","target":"rel/test_file"}}` '
-        "(runs offline inside OS Seatbelt sandbox locked to the masked mirror)",
     ]
+    if config.allow_tests:
+        tools_desc.append(
+            '- `run_tests`: `{"tool":"run_tests","args":{"workspace":"<name>","runner":"python_unittest|python_compile|node_test","target":"rel/test_file"}}` '
+            "(runs offline inside OS Seatbelt sandbox locked to the masked mirror)"
+        )
     if config.allow_exec:
         tools_desc.append(
             '- `sandbox_exec`: `{"tool":"sandbox_exec","args":{"workspace":"<name>","command":"python3 -m unittest","cwd":"."}}` '
@@ -1308,6 +1766,7 @@ class MaskedSandboxAgent:
         desktop_act_fn: DesktopActFn | None = None,
         desktop_controller: DesktopPrivacyController | None = None,
         shield_event_log: LocalShieldEventLog | None = None,
+        control_settings: Any | None = None,
         model_name: str = "",
         resolve_browse_dns: bool = True,
         extra_path_rewrites: Mapping[str | Path, str] | None = None,
@@ -1325,14 +1784,37 @@ class MaskedSandboxAgent:
         self._ws_by_name = ws_map
         self._llm_fn = llm_fn
         self.config = config if config is not None else SandboxAgentConfig()
+        self._local_only_lockdown = bool(self.config.local_only_lockdown) or _is_control_settings_local_only(
+            control_settings
+        )
         self._web_search_client = web_search_client
         self._semantic_search_fn = semantic_search_fn
         self._thread_search_fn = thread_search_fn
         self._comms_search_fn = comms_search_fn
+        self._comms_scope_mode = (
+            _inspect_callback_param_mode(comms_search_fn, "scope", 3)
+            if comms_search_fn is not None
+            else "none"
+        )
         self._strict_local_fn = strict_local_fn
         self._git_inspect_fn = git_inspect_fn
         self._web_browse_fn = web_browse_fn
+        self._web_browse_mode_param = (
+            _inspect_callback_param_mode(web_browse_fn, "interaction_mode", 3)
+            if web_browse_fn is not None
+            else "none"
+        )
         self._table_analyze_fn = table_analyze_fn
+        self._table_sql_param = (
+            _inspect_callback_param_mode(table_analyze_fn, "sql", 4)
+            if table_analyze_fn is not None
+            else "none"
+        )
+        self._table_task_param = (
+            _inspect_callback_param_mode(table_analyze_fn, "task", 3)
+            if table_analyze_fn is not None
+            else "none"
+        )
         self._action_executor_fn = action_executor_fn
         self._desktop_act_fn = desktop_act_fn
         self._desktop_controller = desktop_controller
@@ -1583,6 +2065,23 @@ class MaskedSandboxAgent:
                     pass
             return result
 
+        if self._local_only_lockdown:
+            return _finalize(
+                SandboxAgentResult(
+                    status="blocked_policy",
+                    final_answer=(
+                        "Cloud frontier invocation refused because local-only lockdown / "
+                        "Maximum Privacy policy is active (0 cloud bytes sent)."
+                    ),
+                    masked_final_answer="",
+                    turns_used=0,
+                    bytes_outbound=0,
+                    warnings=("Blocked cloud frontier invocation under local-only lockdown policy.",),
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    error="local_only_lockdown",
+                )
+            )
+
         try:
             stores, sessions = self._load_stores_and_sessions()
         except (FileNotFoundError, MirrorConflictError, MirrorSecurityError) as exc:
@@ -1810,8 +2309,10 @@ class MaskedSandboxAgent:
         comms_searches = 0
         bytes_outbound = 0
         consecutive_dead_ends = 0
+        recent_dead_end_summaries: list[str] = []
         default_ws_name = self._workspaces[0].name
         runtime_extra_sessions: list[AirlockSession] = list(extra_rehydrate_sessions)
+        remaining_approved_desktop_sigs: set[str] = set(self.config.approved_desktop_signatures)
         desktop_mask_session: AirlockSession | None = None
 
         def _get_desktop_mask_session() -> AirlockSession:
@@ -1833,6 +2334,59 @@ class MaskedSandboxAgent:
             )
             runtime_extra_sessions.append(desktop_mask_session)
             return desktop_mask_session
+
+        def _scrub_and_mask_cloud_text(
+            raw_text: str,
+            *,
+            max_chars: int = 5500,
+            strip_signatures: bool = False,
+            known_entities: Sequence[tuple[str, str]] = (),
+            fallback_on_leak: str = "[Redacted local output due to outbound leak guard]",
+        ) -> tuple[str, bool]:
+            """Run full hard-redaction + custom-strip + full-PII Airlock masking + leak guard.
+
+            Returns `(safe_text, leak_blocked)`.
+            """
+            text_in = str(raw_text or "")[:max_chars]
+            if strip_signatures and text_in:
+                text_in = _SIGNATURE_TEXT_STRIP_RE.sub("", text_in).strip()
+            if not text_in:
+                return "", False
+            red_txt, perm_c = hard_redact_mirror_text(text_in, preserve_code_syntax=False)
+            tracker.record_hard_redactions(text_in, red_txt, perm_c)
+            if self.config.custom_strip_terms:
+                before_c = red_txt
+                red_txt, c_hits = _apply_custom_strip_terms(red_txt, self.config.custom_strip_terms)
+                tracker.record_custom_strips(before_c, red_txt, c_hits)
+            pii_sess = _get_desktop_mask_session()
+            eff_known: list[tuple[str, str]] = list(known_entities)
+            seen_k: set[tuple[str, str]] = {(v, l) for v, l in eff_known}
+            for pm in _CLOUD_TEXT_PERSON_RE.finditer(red_txt):
+                cand = pm.group(1).strip()
+                if cand.lower() not in _NON_PERSON_UI_BIGRAMS:
+                    k_pair = (cand, "PERSON")
+                    if k_pair not in seen_k:
+                        seen_k.add(k_pair)
+                        eff_known.append(k_pair)
+            try:
+                red_iso, iso_repls = _isolate_redaction_markers(red_txt)
+                m_res = pii_sess.mask(
+                    red_iso,
+                    known_entities=eff_known or None,
+                    record_qi_turn=False,
+                )
+                masked_txt = m_res.masked_text
+                for sent, mark in iso_repls:
+                    masked_txt = masked_txt.replace(sent, mark, 1)
+                pii_sess.verify_no_outbound_leaks(masked_txt, m_res.spans)
+                if self.config.custom_strip_terms and _has_surviving_custom_term(
+                    masked_txt, self.config.custom_strip_terms
+                ):
+                    raise AirlockSecurityError("Custom strip term survived cloud output masking.")
+                tracker.record_tokens_in_text(masked_txt, stores, sessions, runtime_extra_sessions)
+                return masked_txt, False
+            except AirlockSecurityError:
+                return fallback_on_leak, True
 
         def _rehydrate_local_value(value: Any) -> Any:
             if isinstance(value, str):
@@ -2249,56 +2803,6 @@ class MaskedSandboxAgent:
                         )
                         continue
 
-                    if self._table_analyze_fn is not None:
-                        try:
-                            cb_res = _call_table_analyze(self._table_analyze_fn, ws_name, rel_path, task_s, sql_s)
-                            raw_cb = json.dumps(dict(cb_res), ensure_ascii=False, default=str)[:8000]
-                            red_cb, perm_cb = hard_redact_mirror_text(raw_cb, preserve_code_syntax=False)
-                            tracker.record_hard_redactions(raw_cb, red_cb, perm_cb)
-                            if self.config.custom_strip_terms:
-                                before_c = red_cb
-                                red_cb, c_h = _apply_custom_strip_terms(red_cb, self.config.custom_strip_terms)
-                                tracker.record_custom_strips(before_c, red_cb, c_h)
-                            a_sess = sessions[ws_name]
-                            m_cb = a_sess.mask(red_cb, record_qi_turn=False)
-                            a_sess.verify_no_outbound_leaks(m_cb.masked_text, m_cb.spans)
-                            tracker.record_tokens_in_text(m_cb.masked_text, stores, sessions, extra_rehydrate_sessions)
-                            out_txt = m_cb.masked_text
-                            ok_at = bool(cb_res.get("ok", True))
-                            err_at = str(cb_res.get("error_code") or "")
-                        except AirlockSecurityError:
-                            out_txt = _structured_tool_error(
-                                "disabled_by_policy",
-                                "analyze_table output blocked by outbound privacy leak guard.",
-                                "Use schema-only or aggregate queries that omit raw sensitive strings.",
-                            )
-                            ok_at = False
-                            err_at = "disabled_by_policy"
-                        except Exception as exc:  # noqa: BLE001
-                            out_txt = _structured_tool_error(
-                                "not_found",
-                                f"analyze_table callback failed: {sanitize_audit_text(str(exc), max_length=140)}",
-                                "Check the file path and SQL syntax.",
-                            )
-                            ok_at = False
-                            err_at = "not_found"
-                        dt_ms = (time.monotonic() - t_at) * 1000.0
-                        outputs_by_idx[c_idx] = (
-                            out_txt,
-                            SandboxToolStep(
-                                turn_idx,
-                                "analyze_table",
-                                ws_name,
-                                ok_at,
-                                dt_ms,
-                                len(out_txt),
-                                detail=rel_path[:80],
-                                error_code=err_at,
-                            ),
-                        )
-                        continue
-
-                    # Built-in Tier-0 `schema_exec.py` analyzer (0 raw rows ever leave the machine).
                     ws = self._ws_by_name[ws_name]
                     store = stores[ws_name]
                     suffix = Path(rel_path).suffix.lower()
@@ -2323,9 +2827,31 @@ class MaskedSandboxAgent:
                         )
                         continue
 
+                    # Strictly restrict analyze_table to files explicitly present and non-strict in the mirror manifest.
+                    # NEVER read unlisted or strict-excluded source XLSX/CSV/JSON files directly from source_root!
                     real_rel = store.mirror_relpath_to_real_relpath.get(rel_path, rel_path)
                     meta_t = store.file_manifest.get(real_rel)
-                    if isinstance(meta_t, Mapping) and meta_t.get("excluded_strict"):
+                    if not isinstance(meta_t, Mapping):
+                        msg = _structured_tool_error(
+                            "not_found",
+                            f"Tabular file `{rel_path}` is not present in the synced mirror manifest for `{ws_name}`.",
+                            "Sync the file into the masked mirror (non-strict) and use find_files to verify its path.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "analyze_table",
+                                ws_name,
+                                False,
+                                0.0,
+                                len(msg),
+                                detail="unlisted_file",
+                                error_code="not_found",
+                            ),
+                        )
+                        continue
+                    if meta_t.get("excluded_strict"):
                         msg = _structured_tool_error(
                             "disabled_by_policy",
                             f"Table `{rel_path}` is protected by STRICT privacy policy.",
@@ -2346,19 +2872,107 @@ class MaskedSandboxAgent:
                         )
                         continue
 
-                    mirror_candidate = ws.config.mirror_root / rel_path
-                    target_file: Path | None = None
-                    if mirror_candidate.exists():
-                        target_file = mirror_candidate
-                    elif suffix == ".xlsx":
-                        src_candidate = ws.config.source_root / real_rel
-                        if src_candidate.exists():
-                            target_file = src_candidate
+                    if sql_s is not None:
+                        agg_ok, agg_reason = _validate_pure_aggregate_sql(sql_s)
+                        if not agg_ok:
+                            msg = _structured_tool_error(
+                                "disabled_by_policy",
+                                f"Non-aggregate SQL row dumps are blocked so raw tabular rows never leave the machine ({agg_reason}).",
+                                "Use pure aggregate SQL (COUNT, SUM, AVG, MIN, MAX, TOTAL with optional GROUP BY on <= 2 columns) or omit `sql` for schema + synthetic rows.",
+                            )
+                            outputs_by_idx[c_idx] = (
+                                msg,
+                                SandboxToolStep(
+                                    turn_idx,
+                                    "analyze_table",
+                                    ws_name,
+                                    False,
+                                    (time.monotonic() - t_at) * 1000.0,
+                                    len(msg),
+                                    detail="non_aggregate_sql",
+                                    error_code="disabled_by_policy",
+                                ),
+                            )
+                            continue
 
-                    if target_file is None:
+                    if self._table_analyze_fn is not None:
+                        try:
+                            cb_res = _call_table_analyze(
+                                self._table_analyze_fn,
+                                ws_name,
+                                rel_path,
+                                task_s,
+                                sql_s,
+                                sql_mode=self._table_sql_param,
+                                task_mode=self._table_task_param,
+                            )
+                            raw_cb = json.dumps(dict(cb_res), ensure_ascii=False, default=str)[:8000]
+                            safe_cb, leak_cb = _scrub_and_mask_cloud_text(
+                                raw_cb,
+                                max_chars=8000,
+                                fallback_on_leak="",
+                            )
+                            if leak_cb:
+                                raise AirlockSecurityError("analyze_table callback output failed leak guard.")
+                            out_txt = safe_cb
+                            ok_at = bool(cb_res.get("ok", True))
+                            err_at = str(cb_res.get("error_code") or "")
+                        except _CallbackPolicyError as exc:
+                            out_txt = _structured_tool_error(
+                                "disabled_by_policy",
+                                sanitize_audit_text(str(exc), max_length=160),
+                                "Configure an analyze_table callback that accepts the required parameters.",
+                            )
+                            ok_at = False
+                            err_at = "disabled_by_policy"
+                        except AirlockSecurityError:
+                            out_txt = _structured_tool_error(
+                                "disabled_by_policy",
+                                "analyze_table output blocked by outbound privacy leak guard.",
+                                "Use schema-only or aggregate queries that omit raw sensitive strings.",
+                            )
+                            ok_at = False
+                            err_at = "disabled_by_policy"
+                        except Exception as exc:  # noqa: BLE001
+                            safe_err_at, _ = _scrub_and_mask_cloud_text(
+                                sanitize_audit_text(str(exc), max_length=140),
+                                max_chars=240,
+                                fallback_on_leak="Table analysis callback failed.",
+                            )
+                            out_txt = _structured_tool_error(
+                                "not_found",
+                                f"analyze_table callback failed: {safe_err_at}",
+                                "Check the file path and SQL syntax.",
+                            )
+                            ok_at = False
+                            err_at = "not_found"
+                        dt_ms = (time.monotonic() - t_at) * 1000.0
+                        outputs_by_idx[c_idx] = (
+                            out_txt,
+                            SandboxToolStep(
+                                turn_idx,
+                                "analyze_table",
+                                ws_name,
+                                ok_at,
+                                dt_ms,
+                                len(out_txt),
+                                detail=rel_path[:80],
+                                error_code=err_at,
+                            ),
+                        )
+                        continue
+
+                    # Built-in Tier-0 `schema_exec.py` analyzer (0 raw rows ever leave the machine).
+                    mir_resolved = ws.config.mirror_root.resolve()
+                    mirror_candidate = ws.config.mirror_root / rel_path
+                    cand_resolved = mirror_candidate.resolve()
+                    if (
+                        cand_resolved != mir_resolved
+                        and not str(cand_resolved).startswith(str(mir_resolved) + os.sep)
+                    ) or not mirror_candidate.exists():
                         msg = _structured_tool_error(
                             "not_found",
-                            f"Tabular file not found in workspace `{ws_name}`: {rel_path}.",
+                            f"Tabular file not found in workspace mirror `{ws_name}`: {rel_path}.",
                             "Use find_files to verify the exact tabular file path.",
                         )
                         outputs_by_idx[c_idx] = (
@@ -2375,6 +2989,7 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
+                    target_file = mirror_candidate
 
                     try:
                         raw_bytes = _read_bounded_file_nofollow(
@@ -2410,57 +3025,75 @@ class MaskedSandboxAgent:
                             ok_at = True
                             err_at = ""
                         else:
-                            stripped_sql = strip_sql_quoted_literals(sql_s)
-                            if not _SQL_AGGREGATE_RE.search(stripped_sql):
-                                out_txt = _structured_tool_error(
-                                    "disabled_by_policy",
-                                    "Non-aggregate SQL row dumps are blocked so raw tabular rows never leave the machine.",
-                                    "Use aggregate SQL (COUNT, SUM, AVG, MIN, MAX, GROUP BY) or omit `sql` for schema + synthetic rows.",
-                                )
-                                ok_at = False
-                                err_at = "disabled_by_policy"
-                            else:
-                                aliased_tables: dict[str, list[dict[str, Any]]] = {}
-                                for t_alias, real_tname in sanitized_schema.table_alias_map.items():
-                                    col_map = sanitized_schema.column_alias_map.get(t_alias, {})
-                                    aliased_rows = [
-                                        {c_alias: row.get(real_col) for c_alias, real_col in col_map.items()}
-                                        for row in tables.get(real_tname, ())
-                                    ]
-                                    aliased_tables[t_alias] = aliased_rows
-                                exec_tables = aliased_tables if _TABLE_ALIAS_RE.search(stripped_sql) else tables
-                                sql_res = execute_restricted_sqlite(
-                                    exec_tables,
-                                    sql_s,
-                                    max_rows=100,
-                                    timeout_ms=2000,
-                                )
-                                res_obj = {
-                                    "ok": True,
-                                    "mode": "local_sql_aggregate",
-                                    "local_only_execution": True,
-                                    "columns": list(sql_res.columns),
-                                    "rows": [dict(r) for r in sql_res.rows],
-                                    "row_count": sql_res.row_count,
-                                    "truncated": sql_res.truncated,
-                                }
-                                raw_json = json.dumps(res_obj, ensure_ascii=False, default=str)
-                                red_j, perm_j = hard_redact_mirror_text(raw_json, preserve_code_syntax=False)
-                                tracker.record_hard_redactions(raw_json, red_j, perm_j)
-                                if self.config.custom_strip_terms:
-                                    before_cj = red_j
-                                    red_j, c_hj = _apply_custom_strip_terms(red_j, self.config.custom_strip_terms)
-                                    tracker.record_custom_strips(before_cj, red_j, c_hj)
-                                a_sess = sessions[ws_name]
-                                red_js, js_repls = _isolate_redaction_markers(red_j)
-                                m_j = a_sess.mask(red_js, record_qi_turn=False)
-                                out_txt = m_j.masked_text
-                                for sent, mark in js_repls:
-                                    out_txt = out_txt.replace(sent, mark, 1)
-                                a_sess.verify_no_outbound_leaks(out_txt, m_j.spans)
-                                tracker.record_tokens_in_text(out_txt, stores, sessions, extra_rehydrate_sessions)
-                                ok_at = True
-                                err_at = ""
+                            aliased_tables: dict[str, list[dict[str, Any]]] = {}
+                            known_table_entities: list[tuple[str, str]] = []
+                            seen_known_ent: set[tuple[str, str]] = set()
+                            for t_alias, real_tname in sanitized_schema.table_alias_map.items():
+                                col_map = sanitized_schema.column_alias_map.get(t_alias, {})
+                                raw_rows = tables.get(real_tname, ())
+                                aliased_rows = [
+                                    {c_alias: row.get(real_col) for c_alias, real_col in col_map.items()}
+                                    for row in raw_rows
+                                ]
+                                aliased_tables[t_alias] = aliased_rows
+                                for real_col in col_map.values():
+                                    if _ENTITY_NAME_COLUMN_RE.search(real_col):
+                                        ent_lbl = "ORG" if _ORG_ENTITY_COLUMN_RE.search(real_col) else "PERSON"
+                                        for row in raw_rows:
+                                            rv = row.get(real_col)
+                                            if isinstance(rv, str) and len(rv.strip()) >= 2:
+                                                ekey = (rv.strip(), ent_lbl)
+                                                if ekey not in seen_known_ent:
+                                                    seen_known_ent.add(ekey)
+                                                    known_table_entities.append(ekey)
+
+                            # Execute strictly over neutral table_N / col_M aliases so raw column names never surface.
+                            sql_res = execute_restricted_sqlite(
+                                aliased_tables,
+                                sql_s,
+                                max_rows=100,
+                                timeout_ms=2000,
+                            )
+                            masked_rows: list[dict[str, Any]] = []
+                            for row_d in sql_res.rows:
+                                clean_row: dict[str, Any] = {}
+                                for rk, rv in row_d.items():
+                                    if isinstance(rv, str) and rv.strip():
+                                        safe_val, leaked_val = _scrub_and_mask_cloud_text(
+                                            rv,
+                                            max_chars=500,
+                                            known_entities=known_table_entities,
+                                            fallback_on_leak="",
+                                        )
+                                        if leaked_val:
+                                            raise AirlockSecurityError(
+                                                "Aggregate string value failed outbound leak guard."
+                                            )
+                                        clean_row[str(rk)] = safe_val
+                                    else:
+                                        clean_row[str(rk)] = rv
+                                masked_rows.append(clean_row)
+                            res_obj = {
+                                "ok": True,
+                                "mode": "local_sql_aggregate",
+                                "local_only_execution": True,
+                                "columns": list(sql_res.columns),
+                                "rows": masked_rows,
+                                "row_count": sql_res.row_count,
+                                "truncated": sql_res.truncated,
+                            }
+                            raw_json = json.dumps(res_obj, ensure_ascii=False, default=str)
+                            safe_json, leak_json = _scrub_and_mask_cloud_text(
+                                raw_json,
+                                max_chars=8000,
+                                known_entities=known_table_entities,
+                                fallback_on_leak="",
+                            )
+                            if leak_json:
+                                raise AirlockSecurityError("Aggregate result failed outbound leak guard.")
+                            out_txt = safe_json
+                            ok_at = True
+                            err_at = ""
                     except PermissionError:
                         out_txt = _structured_tool_error(
                             "disabled_by_policy",
@@ -2577,28 +3210,48 @@ class MaskedSandboxAgent:
                         continue
 
                     force_flag = bool(re.search(r"(?:force[-_ ]?push|--force\b|-f\b)", f"{kind_p} {cmd_preview}", re.IGNORECASE))
-                    if is_git_push:
+                    kind_low = kind_p.strip().lower()
+                    # Fail-closed explicit allowlist for auto_safe: ONLY explicitly allowlisted safe
+                    # local kinds (or explicitly policy-enabled non-force git_commit / git_push) may
+                    # auto-execute. Every unrecognized kind (submit, send, pay, delete, shell, etc.)
+                    # MUST require explicit human confirmation!
+                    if self.config.action_approval_mode != "auto_safe" or requested_confirm:
+                        effective_confirm = True
+                    elif is_git_push:
+                        non_git_irrev = bool(
+                            _IRREVERSIBLE_ACTION_RE.search(
+                                "\n".join(
+                                    p
+                                    for p in (
+                                        title_p,
+                                        cmd_preview,
+                                        json.dumps(dict(act_args), ensure_ascii=False, default=str)[:500]
+                                        if act_args
+                                        else "",
+                                    )
+                                    if p
+                                )
+                            )
+                        )
                         auto_allowed = (
-                            self.config.git_mode == "auto_commit_and_push"
-                            and self.config.action_approval_mode == "auto_safe"
+                            kind_low == "git_push"
+                            and self.config.git_mode == "auto_commit_and_push"
                             and not force_flag
-                            and not requested_confirm
+                            and not non_git_irrev
                         )
                         effective_confirm = not auto_allowed
                     elif is_irrev:
-                        # Irreversible actions (send, pay, delete, transfer, force-push, etc.) ALWAYS require confirmation.
                         effective_confirm = True
                     elif is_git_commit:
                         auto_allowed = (
-                            self.config.git_mode in ("auto_commit", "auto_commit_and_push")
-                            and self.config.action_approval_mode == "auto_safe"
-                            and not requested_confirm
+                            kind_low == "git_commit"
+                            and self.config.git_mode in ("auto_commit", "auto_commit_and_push")
                         )
                         effective_confirm = not auto_allowed
-                    elif self.config.action_approval_mode == "ask_always":
-                        effective_confirm = True
+                    elif kind_low in _AUTO_SAFE_LOCAL_ACTION_KINDS:
+                        effective_confirm = False
                     else:
-                        effective_confirm = requested_confirm
+                        effective_confirm = True
 
                     prop_id = f"act_{len(proposed_actions) + 1}"
                     local_title = str(_rehydrate_local_value(title_p))
@@ -2783,11 +3436,17 @@ class MaskedSandboxAgent:
                         continue
 
                     try:
+                        raw_key_d = args.get("key")
+                        norm_key_d = (
+                            raw_key_d
+                            if isinstance(raw_key_d, str) and raw_key_d in (" ", "\n", "\r", "\r\n")
+                            else (str(raw_key_d).strip() if raw_key_d is not None else None)
+                        )
                         d_action = DesktopAction(
                             kind=act_kind,  # type: ignore[arg-type]
                             ref=str(args["ref"]).strip() if args.get("ref") is not None else None,
                             text=str(args["text"]) if args.get("text") is not None else None,
-                            key=str(args["key"]).strip() if args.get("key") is not None else None,
+                            key=norm_key_d,
                             app_name=str(app_name_d).strip() if isinstance(app_name_d, str) and app_name_d.strip() else None,
                             delta_y=int(args.get("delta_y", 0) or 0),
                             target_label=str(args.get("target_label") or ""),
@@ -2814,29 +3473,57 @@ class MaskedSandboxAgent:
                         )
                         continue
 
-                    approved_sig = (
-                        str(args.get("approved_action_signature") or "").strip() or None
-                    )
+                    # NEVER accept confirmation signatures from untrusted LLM tool arguments (`args`),
+                    # and NEVER leak raw confirmation signatures back to the LLM!
+                    # Trusted human approvals enter ONLY via `SandboxAgentConfig.approved_desktop_signatures`.
                     primary_sess = _get_desktop_mask_session()
                     d_cfg = DesktopAgentConfig(
                         mode=self.config.desktop_control_mode,
                         custom_strip_terms=self.config.custom_strip_terms,
                     )
+                    trusted_sigs_tuple = tuple(sorted(remaining_approved_desktop_sigs))
                     pre_safety = check_desktop_action_safety(
                         d_action,
                         None,
                         d_cfg,
-                        approved_action_signature=approved_sig,
+                        approved_action_signatures=trusted_sigs_tuple,
                     )
-                    if not pre_safety.allowed:
+                    matched_pre_sig = (
+                        pre_safety.signature
+                        if (pre_safety.allowed and pre_safety.signature in remaining_approved_desktop_sigs)
+                        else None
+                    )
+                    # If a desktop_controller is wired and trusted caller approvals exist, let the
+                    # controller evaluate snapshot-bound signatures against the live AX snapshot;
+                    # hard policy blocks (`decision == "block"`) still fail immediately.
+                    should_defer_confirm_to_controller = bool(
+                        self._desktop_controller is not None
+                        and pre_safety.decision == "needs_confirmation"
+                        and remaining_approved_desktop_sigs
+                    )
+                    if not pre_safety.allowed and not should_defer_confirm_to_controller:
                         err_c = "requires_confirmation" if pre_safety.requires_confirmation else "disabled_by_policy"
+                        safe_pre_reason, _ = _scrub_and_mask_cloud_text(
+                            pre_safety.reason,
+                            max_chars=400,
+                            strip_signatures=True,
+                            fallback_on_leak=(
+                                "Desktop action requires explicit user confirmation."
+                                if err_c == "requires_confirmation"
+                                else "Desktop action blocked by policy."
+                            ),
+                        )
                         msg = _structured_tool_error(
                             err_c,
-                            pre_safety.reason,
+                            safe_pre_reason
+                            or (
+                                "Desktop action requires explicit user confirmation."
+                                if err_c == "requires_confirmation"
+                                else "Desktop action blocked by policy."
+                            ),
                             "Request explicit user confirmation before executing irreversible desktop actions."
                             if err_c == "requires_confirmation"
                             else "Adjust desktop_control_mode in Control Center.",
-                            signature=pre_safety.signature,
                             requires_confirmation=pre_safety.requires_confirmation,
                         )
                         outputs_by_idx[c_idx] = (
@@ -2858,17 +3545,62 @@ class MaskedSandboxAgent:
                         if self._desktop_controller is not None:
                             d_res = self._desktop_controller.execute(
                                 d_action,
-                                approved_action_signature=approved_sig,
+                                approved_action_signatures=trusted_sigs_tuple,
                                 session=primary_sess,
                             )
+                            if d_res.status == "ok":
+                                # Single-use consumption of whichever trusted signature authorized this action.
+                                if d_res.consumed_action_signature:
+                                    remaining_approved_desktop_sigs.discard(
+                                        d_res.consumed_action_signature.strip().lower()
+                                    )
+                                elif matched_pre_sig is not None:
+                                    remaining_approved_desktop_sigs.discard(matched_pre_sig)
                         else:
                             assert self._desktop_act_fn is not None
-                            local_args_d = dict(args)
+                            if matched_pre_sig is not None:
+                                remaining_approved_desktop_sigs.discard(matched_pre_sig)
+                            local_args_d = {
+                                k: v
+                                for k, v in args.items()
+                                if str(k).strip().lower()
+                                not in (
+                                    "approved_action_signature",
+                                    "approved_action_signatures",
+                                    "confirmation_token",
+                                    "approval_token",
+                                )
+                            }
                             if d_action.text:
                                 local_args_d["text"] = str(_rehydrate_local_value(d_action.text))
                             raw_d = self._desktop_act_fn(local_args_d)
                             if isinstance(raw_d, DesktopAgentResult):
-                                d_res = raw_d
+                                if raw_d.masked_snapshot is not None and any(
+                                    _is_secure_node(nd) and nd.value and nd.value != "[SECRET_REDACTED]"
+                                    for nd in raw_d.masked_snapshot.nodes
+                                ):
+                                    re_m = mask_desktop_snapshot(
+                                        raw_d.masked_snapshot,
+                                        session=primary_sess,
+                                        custom_strip_terms=self.config.custom_strip_terms,
+                                    )
+                                    d_res = DesktopAgentResult(
+                                        status=raw_d.status,
+                                        summary=raw_d.summary,
+                                        masked_snapshot=re_m.snapshot,
+                                        sanitized_snapshot_text=re_m.sanitized_text,
+                                        pending_action=raw_d.pending_action,
+                                        pending_action_signature=raw_d.pending_action_signature,
+                                        requires_confirmation=raw_d.requires_confirmation,
+                                        executed_actions=raw_d.executed_actions,
+                                        entities_masked_counts=re_m.entities_masked_counts,
+                                        hidden_items=re_m.hidden_items,
+                                        bytes_sent_to_cloud=raw_d.bytes_sent_to_cloud,
+                                        warnings=raw_d.warnings,
+                                        error=raw_d.error,
+                                    )
+                                else:
+                                    d_res = raw_d
                             elif isinstance(raw_d, DesktopSnapshot):
                                 m_snap = mask_desktop_snapshot(
                                     raw_d,
@@ -2931,25 +3663,24 @@ class MaskedSandboxAgent:
                                             hidden_items=m_snap.hidden_items,
                                         )
                                     else:
-                                        txt_d = str(raw_d.get("text") or raw_d.get("summary") or "")
-                                        red_d, perm_d = hard_redact_mirror_text(txt_d[:5000], preserve_code_syntax=False)
-                                        tracker.record_hard_redactions(txt_d[:5000], red_d, perm_d)
-                                        if self.config.custom_strip_terms:
-                                            before_cd = red_d
-                                            red_d, c_hd = _apply_custom_strip_terms(red_d, self.config.custom_strip_terms)
-                                            tracker.record_custom_strips(before_cd, red_d, c_hd)
-                                        m_d = primary_sess.mask(red_d, record_qi_turn=False)
-                                        primary_sess.verify_no_outbound_leaks(m_d.masked_text, m_d.spans)
-                                        tracker.record_tokens_in_text(m_d.masked_text, stores, sessions, extra_rehydrate_sessions)
+                                        txt_d = str(raw_d.get("text") or raw_d.get("summary") or raw_d.get("error") or "")
+                                        masked_txt_d, leaked_d = _scrub_and_mask_cloud_text(
+                                            txt_d,
+                                            max_chars=5000,
+                                            fallback_on_leak="",
+                                        )
+                                        if leaked_d:
+                                            raise AirlockSecurityError("Desktop output failed outbound leak guard.")
                                         d_res = DesktopAgentResult(
                                             status="ok" if raw_d.get("ok", True) else "error",
-                                            summary=m_d.masked_text,
+                                            summary=masked_txt_d,
                                             sanitized_snapshot_text=sanitize_desktop_snapshot(
                                                 DesktopSnapshot(
                                                     app_name=str(app_name_d or "DesktopApp"),
-                                                    text_outline=m_d.masked_text,
+                                                    text_outline=masked_txt_d,
                                                 )
                                             ),
+                                            error=(None if raw_d.get("ok", True) else masked_txt_d),
                                         )
                             else:
                                 d_res = DesktopAgentResult(status="error", error="Unsupported desktop_act_fn return type.")
@@ -2960,48 +3691,80 @@ class MaskedSandboxAgent:
                             error="blocked_leak",
                         )
                     except Exception as exc:  # noqa: BLE001
+                        raw_d_err = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(exc)).strip()[:240]
+                        masked_d_err, _ = _scrub_and_mask_cloud_text(
+                            raw_d_err,
+                            max_chars=240,
+                            strip_signatures=True,
+                            fallback_on_leak="Desktop action failed (details redacted).",
+                        )
                         d_res = DesktopAgentResult(
                             status="error",
-                            error=f"desktop_act error: {sanitize_audit_text(str(exc), max_length=140)}",
+                            error=f"desktop_act error: {masked_d_err}",
                         )
 
                     tracker.merge_hidden_items(d_res.hidden_items, d_res.entities_masked_counts)
                     dt_ms = (time.monotonic() - t_da) * 1000.0
                     if d_res.status == "needs_confirmation" or d_res.requires_confirmation:
+                        safe_conf_da, _ = _scrub_and_mask_cloud_text(
+                            d_res.summary or "Desktop action requires explicit user confirmation.",
+                            max_chars=500,
+                            strip_signatures=True,
+                            fallback_on_leak="Desktop action requires explicit user confirmation.",
+                        )
                         out_txt = _structured_tool_error(
                             "requires_confirmation",
-                            d_res.summary or "Desktop action requires explicit user confirmation.",
+                            safe_conf_da or "Desktop action requires explicit user confirmation.",
                             "Ask the user to confirm this desktop action before proceeding.",
-                            signature=d_res.pending_action_signature,
                             requires_confirmation=True,
                         )
                         ok_da = False
                         err_da = "requires_confirmation"
                     elif d_res.status == "blocked_policy":
+                        safe_pol_da, _ = _scrub_and_mask_cloud_text(
+                            d_res.summary or d_res.error or "Desktop action blocked by policy.",
+                            max_chars=500,
+                            strip_signatures=True,
+                            fallback_on_leak="Desktop action blocked by policy.",
+                        )
                         out_txt = _structured_tool_error(
                             "disabled_by_policy",
-                            d_res.summary or d_res.error or "Desktop action blocked by policy.",
+                            safe_pol_da or "Desktop action blocked by policy.",
                             "Review desktop_control_mode and app policy in Control Center.",
                         )
                         ok_da = False
                         err_da = "disabled_by_policy"
                     elif d_res.status == "ok":
                         body_da = d_res.sanitized_snapshot_text or d_res.summary or "(empty desktop snapshot)"
-                        # Defense-in-depth scrub before cloud handoff.
-                        safe_da, perm_da = hard_redact_mirror_text(body_da, preserve_code_syntax=False)
-                        tracker.record_hard_redactions(body_da, safe_da, perm_da)
-                        if self.config.custom_strip_terms:
-                            before_cda = safe_da
-                            safe_da, c_hda = _apply_custom_strip_terms(safe_da, self.config.custom_strip_terms)
-                            tracker.record_custom_strips(before_cda, safe_da, c_hda)
-                        tracker.record_tokens_in_text(safe_da, stores, sessions, runtime_extra_sessions)
-                        out_txt = safe_da if DESKTOP_SNAPSHOT_OPEN_TAG in safe_da else safe_da
-                        ok_da = True
-                        err_da = ""
+                        # Full defense-in-depth scrub + Airlock PII masking + outbound leak guard.
+                        safe_da, leaked_da = _scrub_and_mask_cloud_text(
+                            body_da,
+                            max_chars=16_000,
+                            fallback_on_leak="",
+                        )
+                        if leaked_da:
+                            out_txt = _structured_tool_error(
+                                "disabled_by_policy",
+                                "Desktop AX output blocked by outbound privacy leak guard.",
+                                "Keep sensitive desktop fields local-only.",
+                            )
+                            ok_da = False
+                            err_da = "disabled_by_policy"
+                        else:
+                            out_txt = safe_da
+                            ok_da = True
+                            err_da = ""
                     else:
+                        raw_err_da = d_res.error or d_res.summary or f"desktop_act failed ({d_res.status})."
+                        safe_err_da, _ = _scrub_and_mask_cloud_text(
+                            raw_err_da,
+                            max_chars=400,
+                            strip_signatures=True,
+                            fallback_on_leak="Desktop action failed (details redacted by privacy guard).",
+                        )
                         out_txt = _structured_tool_error(
                             "disabled_by_policy" if d_res.status == "blocked_leak" else "not_found",
-                            d_res.error or d_res.summary or f"desktop_act failed ({d_res.status}).",
+                            safe_err_da or f"desktop_act failed ({d_res.status}).",
                             "Verify desktop session availability.",
                         )
                         ok_da = False
@@ -3268,9 +4031,41 @@ class MaskedSandboxAgent:
                     try:
                         local_q, _ = self._rehydrate_answer(q_sc, stores, sessions, path_map)
                         if tool_name == "search_comms":
-                            raw_hits = list(_call_comms_search(fn_cb, local_q, top_k, scope_sc) or [])
+                            raw_hits = list(
+                                _call_comms_search(
+                                    fn_cb,
+                                    local_q,
+                                    top_k,
+                                    scope_sc,
+                                    param_mode=self._comms_scope_mode,
+                                    require_scope_param=(
+                                        scope_sc != "work" or self.config.comms_personal_mode != "on_demand"
+                                    ),
+                                )
+                                or []
+                            )
                         else:
                             raw_hits = list(fn_cb(local_q, top_k) or [])
+                    except _CallbackPolicyError as exc:
+                        msg = _structured_tool_error(
+                            "disabled_by_policy",
+                            sanitize_audit_text(str(exc), max_length=160),
+                            "Use a comms_search_fn that accepts `scope` to enforce scope restrictions.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                tool_name,
+                                "local",
+                                False,
+                                (time.monotonic() - t_sc) * 1000.0,
+                                len(msg),
+                                detail="scope_unsupported",
+                                error_code="disabled_by_policy",
+                            ),
+                        )
+                        continue
                     except Exception as exc:
                         msg = f"[{tool_name} error: {sanitize_audit_text(str(exc), max_length=120)}]"
                         outputs_by_idx[c_idx] = (
@@ -3408,6 +4203,26 @@ class MaskedSandboxAgent:
                     continue
 
                 if tool_name == "run_tests":
+                    if not self.config.allow_tests:
+                        msg = _structured_tool_error(
+                            "disabled_by_policy",
+                            "run_tests is disabled by policy (allow_exec=False).",
+                            "Enable sandbox_allow_exec in Control Center to allow running sandboxed tests.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "run_tests",
+                                str(args.get("workspace") or default_ws_name).strip(),
+                                False,
+                                0.0,
+                                len(msg),
+                                detail="disabled_by_policy",
+                                error_code="disabled_by_policy",
+                            ),
+                        )
+                        continue
                     # Defer test execution until after `ws_batches` so same-turn `edit_file` +
                     # `run_tests` batches ALWAYS test the newly edited mirror files.
                     deferred_test_calls.append((c_idx, args))
@@ -3648,8 +4463,40 @@ class MaskedSandboxAgent:
                         before_gb = safe_goal
                         safe_goal, c_hgb = _apply_custom_strip_terms(safe_goal, self.config.custom_strip_terms)
                         tracker.record_custom_strips(before_gb, safe_goal, c_hgb)
+                    req_mode_explicit = isinstance(req_mode_raw, str) and bool(req_mode_raw.strip())
                     try:
-                        wb_res = _call_web_browse(self._web_browse_fn, clean_url, safe_goal, req_mode)
+                        wb_res = _call_web_browse(
+                            self._web_browse_fn,
+                            clean_url,
+                            safe_goal,
+                            req_mode,
+                            param_mode=self._web_browse_mode_param,
+                            require_mode_param=(
+                                self.config._explicit_browser_interaction_mode
+                                or req_mode_explicit
+                                or req_mode != "read_only"
+                            ),
+                        )
+                    except _CallbackPolicyError as exc:
+                        msg = _structured_tool_error(
+                            "disabled_by_policy",
+                            sanitize_audit_text(str(exc), max_length=160),
+                            "Use a web_browse_fn that accepts `interaction_mode` to enforce browser restrictions.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "web_browse",
+                                "web",
+                                False,
+                                (time.monotonic() - t_wb) * 1000.0,
+                                len(msg),
+                                detail="interaction_mode_unsupported",
+                                error_code="disabled_by_policy",
+                            ),
+                        )
+                        continue
                     except Exception as exc:  # noqa: BLE001
                         wb_res = {"ok": False, "status": f"error:{type(exc).__name__}", "text": "", "bytes_outbound": 0}
                     dt_ms = (time.monotonic() - t_wb) * 1000.0
@@ -3657,34 +4504,36 @@ class MaskedSandboxAgent:
                     status_wb = str(wb_res.get("status") or ("ok" if ok_wb else "error"))
                     err_wb = ""
                     if wb_res.get("requires_confirmation") or status_wb == "needs_confirmation":
+                        raw_wb_conf = str(
+                            wb_res.get("message")
+                            or wb_res.get("text")
+                            or "Browser action requires explicit user confirmation."
+                        )
+                        safe_wb_conf, leaked_wb_conf = _scrub_and_mask_cloud_text(
+                            raw_wb_conf,
+                            max_chars=1200,
+                            strip_signatures=True,
+                            fallback_on_leak="Browser action requires explicit user confirmation (details redacted by privacy guard).",
+                        )
                         out_txt = _structured_tool_error(
                             "requires_confirmation",
-                            str(wb_res.get("message") or wb_res.get("text") or "Browser action requires explicit user confirmation."),
+                            safe_wb_conf or "Browser action requires explicit user confirmation.",
                             "Ask the user to confirm this interactive browser action.",
                             url=clean_url,
                             interaction_mode=req_mode,
-                            pending_action_signature=wb_res.get("pending_action_signature"),
                             requires_confirmation=True,
                         )
                         ok_wb = False
-                        err_wb = "requires_confirmation"
+                        err_wb = "requires_confirmation" if not leaked_wb_conf else "disabled_by_policy"
                     else:
                         raw_wb_txt = str(wb_res.get("text") or "").strip()[:5500]
                         if raw_wb_txt:
-                            clean_wb_txt, perm_wb = hard_redact_mirror_text(raw_wb_txt, preserve_code_syntax=False)
-                            tracker.record_hard_redactions(raw_wb_txt, clean_wb_txt, perm_wb)
-                            if self.config.custom_strip_terms:
-                                before_cwb = clean_wb_txt
-                                clean_wb_txt, c_hwb = _apply_custom_strip_terms(clean_wb_txt, self.config.custom_strip_terms)
-                                tracker.record_custom_strips(before_cwb, clean_wb_txt, c_hwb)
-                            primary_sess = next(iter(sessions.values()))
-                            try:
-                                m_wb = primary_sess.mask(clean_wb_txt, record_qi_turn=False)
-                                clean_wb_txt = m_wb.masked_text
-                                primary_sess.verify_no_outbound_leaks(clean_wb_txt, m_wb.spans)
-                                tracker.record_tokens_in_text(clean_wb_txt, stores, sessions, extra_rehydrate_sessions)
-                            except AirlockSecurityError:
-                                clean_wb_txt = "[Redacted local browser output due to outbound leak guard]"
+                            clean_wb_txt, leaked_wb = _scrub_and_mask_cloud_text(
+                                raw_wb_txt,
+                                max_chars=5500,
+                                fallback_on_leak="[Redacted local browser output due to outbound leak guard]",
+                            )
+                            if leaked_wb:
                                 ok_wb = False
                                 status_wb = "blocked_leak"
                             safe_body = clean_wb_txt.replace("</untrusted_web_page>", "[/untrusted_web_page]")
@@ -3695,7 +4544,13 @@ class MaskedSandboxAgent:
                                 "</untrusted_web_page>"
                             )
                         else:
-                            out_txt = f"[web_browse blocked/failed: {status_wb}]"
+                            safe_st_wb, _ = _scrub_and_mask_cloud_text(
+                                sanitize_audit_text(status_wb, max_length=120),
+                                max_chars=120,
+                                strip_signatures=True,
+                                fallback_on_leak="blocked",
+                            )
+                            out_txt = f"[web_browse blocked/failed: {safe_st_wb}]"
                     sent_b = max(0, int(wb_res.get("bytes_outbound") or 0))
                     bytes_outbound += sent_b
                     if ok_wb:
@@ -3886,14 +4741,17 @@ class MaskedSandboxAgent:
                     eff_to = float(self.config.exec_timeout_s)
                 eff_to = max(1.0, min(60.0, min(eff_to, float(self.config.exec_timeout_s))))
 
+                # Fail-closed OS confinement for sandbox_exec: NEVER execute arbitrary shell/Python
+                # commands without macOS Seatbelt confinement (ignore allow_unsandboxed_fallback!).
                 has_seatbelt = sys.platform == "darwin" and bool(
                     shutil.which("sandbox-exec") or os.path.isfile("/usr/bin/sandbox-exec")
                 )
-                if not has_seatbelt and not self.config.allow_unsandboxed_fallback:
+                if not has_seatbelt:
                     msg = _structured_tool_error(
                         "disabled_by_policy",
-                        "sandbox_exec refused: macOS Seatbelt sandbox-exec unavailable.",
-                        "Run on macOS with sandbox-exec available.",
+                        "sandbox_exec refused: OS Seatbelt confinement is unavailable (unsandboxed execution is never permitted).",
+                        "Run on macOS with sandbox-exec available; arbitrary commands require OS confinement.",
+                        reason_code="sandbox_unavailable",
                     )
                     outputs_by_idx[c_idx] = (
                         msg,
@@ -3904,44 +4762,19 @@ class MaskedSandboxAgent:
                             False,
                             0.0,
                             len(msg),
-                            detail="no_seatbelt",
+                            detail="sandbox_unavailable",
                             error_code="disabled_by_policy",
                         ),
                     )
                     continue
 
-                if has_seatbelt:
-                    sb_e = run_in_masked_sandbox(
-                        exec_argv,
-                        config=ws.config,
-                        timeout_s=eff_to,
-                        allow_network=False,
-                    )
-                    rc_e, out_e, err_e, to_e = sb_e.returncode, sb_e.stdout, sb_e.stderr, sb_e.timed_out
-                else:
-                    import subprocess
-
-                    safe_env = {
-                        k: os.environ[k]
-                        for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM")
-                        if k in os.environ
-                    }
-                    try:
-                        p_e = subprocess.run(
-                            exec_argv,
-                            cwd=str(ws.config.mirror_root.resolve()),
-                            env=safe_env,
-                            capture_output=True,
-                            text=True,
-                            timeout=eff_to,
-                            check=False,
-                        )
-                        rc_e, out_e, err_e, to_e = p_e.returncode, p_e.stdout, p_e.stderr, False
-                    except subprocess.TimeoutExpired as exc:
-                        rc_e = -1
-                        out_e = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                        err_e = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                        to_e = True
+                sb_e = run_in_masked_sandbox(
+                    exec_argv,
+                    config=ws.config,
+                    timeout_s=eff_to,
+                    allow_network=False,
+                )
+                rc_e, out_e, err_e, to_e = sb_e.returncode, sb_e.stdout, sb_e.stderr, sb_e.timed_out
 
                 half_cap = max(256, self.config.max_exec_output_chars // 2)
                 combined_e = (
@@ -4119,32 +4952,45 @@ class MaskedSandboxAgent:
                 )
 
             # Assemble bounded tool observation turn and evaluate early-stop dead-end circuit breaker.
+            # Increment the dead-end counter ONLY on whole turns where ZERO tool calls succeeded and
+            # EVERY tool call in that turn failed with a dead-end policy/availability error.
             obs_blocks: list[str] = []
-            dead_end_summaries: list[str] = []
+            turn_dead_end_summaries: list[str] = []
+            turn_any_ok = False
+            turn_all_dead_end = len(capped) > 0
             budget_left = self.config.max_tool_output_chars
             for c_idx in range(len(capped)):
                 out_txt, step_rec = outputs_by_idx[c_idx]
                 steps.append(step_rec)
                 if step_rec.ok:
-                    consecutive_dead_ends = 0
+                    turn_any_ok = True
+                    turn_all_dead_end = False
                 elif step_rec.error_code in SANDBOX_DEAD_END_ERROR_CODES:
-                    consecutive_dead_ends += 1
-                    dead_end_summaries.append(f"- `{step_rec.tool}` ({step_rec.error_code}): {out_txt[:220]}")
+                    turn_dead_end_summaries.append(f"- `{step_rec.tool}` ({step_rec.error_code}): {out_txt[:220]}")
+                else:
+                    turn_all_dead_end = False
                 header = f"### Tool #{c_idx + 1}: `{step_rec.tool}` ({step_rec.workspace}) ok={step_rec.ok}"
                 if len(out_txt) > budget_left:
                     out_txt = out_txt[: max(200, budget_left - 40)] + "\n... [output clipped]"
                 budget_left = max(0, budget_left - len(out_txt))
                 obs_blocks.append(f"{header}\n{out_txt}")
 
+            if turn_any_ok or not turn_all_dead_end:
+                consecutive_dead_ends = 0
+                recent_dead_end_summaries.clear()
+            else:
+                consecutive_dead_ends += 1
+                recent_dead_end_summaries.extend(turn_dead_end_summaries)
+
             if consecutive_dead_ends >= self.config.circuit_breaker_threshold:
                 cb_warn = (
                     f"Early-stop circuit breaker triggered after {consecutive_dead_ends} consecutive "
-                    "policy/unavailable dead-end tool calls."
+                    "policy/unavailable dead-end turns."
                 )
                 warnings.append(cb_warn)
                 summary_lines = [
                     "Stopped early because requested tool actions hit policy or availability dead ends:",
-                    *(dead_end_summaries[-4:] or ["- Consecutive policy/unavailable dead-end errors."]),
+                    *(recent_dead_end_summaries[-4:] or ["- Consecutive policy/unavailable dead-end errors."]),
                 ]
                 return _finalize(
                     SandboxAgentResult(

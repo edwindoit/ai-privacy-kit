@@ -144,10 +144,55 @@ DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS: tuple[str, ...] = (
 _SECURE_NODE_ROLES: frozenset[str] = frozenset({
     "axsecuretextfield",
     "securetextfield",
+    "securefield",
     "secure_text",
     "password",
     "passwordfield",
 })
+
+_SECURE_FIELD_LABEL_RE = re.compile(
+    r"\b(?:"
+    r"password|passphrase|passwd|pwd|secret|api[ _-]?key|access[ _-]?key|"
+    r"private[ _-]?key|auth[ _-]?token|bearer[ _-]?token|token|otp|"
+    r"one[ -]?time[ -]?(?:code|passcode|password)|2fa|mfa|totp|pin[ _-]?code|"
+    r"cvv|cvc|security[ _-]?code|seed[ _-]?phrase|recovery[ _-]?key|master[ _-]?key"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ENTER_KEY_TOKENS: frozenset[str] = frozenset({
+    "enter",
+    "return",
+    "kp_enter",
+    "numpadenter",
+    "linefeed",
+    "cr",
+    "lf",
+})
+_SPACE_KEY_TOKENS: frozenset[str] = frozenset({
+    "space",
+    "spacebar",
+    "kp_space",
+})
+_BUTTON_OR_ACTIVATABLE_ROLE_TOKENS: tuple[str, ...] = (
+    "button",
+    "submit",
+    "menuitem",
+    "checkbox",
+    "radio",
+    "switch",
+    "link",
+)
+_TEXT_INPUT_ROLE_TOKENS: tuple[str, ...] = (
+    "textfield",
+    "textarea",
+    "text",
+    "edit",
+    "input",
+    "combobox",
+    "searchfield",
+    "secure",
+)
 
 DESKTOP_SNAPSHOT_OPEN_TAG = "<untrusted_desktop_snapshot>"
 DESKTOP_SNAPSHOT_CLOSE_TAG = "</untrusted_desktop_snapshot>"
@@ -323,7 +368,37 @@ def _is_secure_node(node: DesktopNode | None) -> bool:
     if node.sensitive:
         return True
     role_norm = re.sub(r"[^a-z0-9_]+", "", node.role.lower())
-    return role_norm in _SECURE_NODE_ROLES
+    if role_norm in _SECURE_NODE_ROLES or "secure" in role_norm or "password" in role_norm:
+        return True
+    label_blob = f"{node.title} {node.description}".strip()
+    if label_blob and _SECURE_FIELD_LABEL_RE.search(label_blob):
+        if node.value or any(tok in role_norm for tok in _TEXT_INPUT_ROLE_TOKENS):
+            return True
+    return False
+
+
+def _classify_desktop_activation_key(key: str | None) -> tuple[bool, bool]:
+    """Return `(is_enter_like, is_space_like)` for desktop keyboard activation checks."""
+    if not isinstance(key, str) or not key:
+        return False, False
+    if "\n" in key or "\r" in key:
+        return True, False
+    if key == " ":
+        return False, True
+    norm = key.strip().lower()
+    if not norm:
+        return False, False
+    parts = [p.strip() for p in re.split(r"[+\-\s]+", norm) if p.strip()]
+    if norm in _ENTER_KEY_TOKENS or (parts and parts[-1] in _ENTER_KEY_TOKENS):
+        return True, False
+    if norm in _SPACE_KEY_TOKENS or (parts and parts[-1] in _SPACE_KEY_TOKENS):
+        return False, True
+    return False, False
+
+
+def _is_activatable_button_node(node: DesktopNode) -> bool:
+    role_low = node.role.lower()
+    return any(tok in role_low for tok in _BUTTON_OR_ACTIVATABLE_ROLE_TOKENS)
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +577,7 @@ class DesktopAction:
             if not self.ref or not self.ref.strip():
                 raise ContractValidationError(f"DesktopAction(kind={self.kind!r}) requires non-empty ref.")
         elif self.kind == "press_key":
-            if not self.key or not self.key.strip():
+            if not self.key or (not self.key.strip() and self.key not in (" ", "\n", "\r", "\r\n")):
                 raise ContractValidationError("DesktopAction(kind='press_key') requires non-empty key.")
         elif self.kind == "focus_app":
             if not self.app_name or not self.app_name.strip():
@@ -613,6 +688,7 @@ class DesktopAgentResult:
     sanitized_snapshot_text: str = ""
     pending_action: DesktopAction | None = None
     pending_action_signature: str | None = None
+    consumed_action_signature: str | None = None
     requires_confirmation: bool = False
     executed_actions: tuple[DesktopAction, ...] = ()
     entities_masked_counts: dict[str, int] = field(default_factory=dict)
@@ -932,14 +1008,19 @@ def desktop_action_signature(
         "kind": action.kind,
         "ref": action.ref.strip() if isinstance(action.ref, str) else None,
         "text": action.text,
-        "key": action.key.strip() if isinstance(action.key, str) else None,
+        "key": (
+            action.key
+            if isinstance(action.key, str) and action.key in (" ", "\n", "\r", "\r\n")
+            else (action.key.strip() if isinstance(action.key, str) else None)
+        ),
         "app_name": action.app_name.strip().lower() if isinstance(action.app_name, str) else None,
         "delta_y": action.delta_y,
         "target_label": " ".join(action.target_label.strip().lower().split()),
     }
     if snapshot is not None:
         node = snapshot.find_node(action.ref) if action.ref else None
-        payload["context"] = {
+        focused_nodes = [n for n in snapshot.nodes if n.focused]
+        ctx: dict[str, Any] = {
             "app_name": snapshot.app_name.strip().lower(),
             "window_title": snapshot.window_title.strip().lower(),
             "node": (
@@ -954,8 +1035,33 @@ def desktop_action_signature(
                 else None
             ),
         }
+        if action.ref is None and focused_nodes:
+            ctx["focused_nodes"] = [
+                {
+                    "ref": fn.ref,
+                    "role": fn.role.lower(),
+                    "title": fn.title.strip().lower(),
+                    "sensitive": fn.sensitive,
+                }
+                for fn in focused_nodes[:4]
+            ]
+        payload["context"] = ctx
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _signature_matches_any(
+    expected_sig: str,
+    approved_action_signature: str | None = None,
+    approved_action_signatures: Sequence[str] = (),
+) -> bool:
+    candidates: list[str] = []
+    if isinstance(approved_action_signature, str) and approved_action_signature.strip():
+        candidates.append(approved_action_signature.strip().lower())
+    for item in approved_action_signatures or ():
+        if isinstance(item, str) and item.strip():
+            candidates.append(item.strip().lower())
+    return any(hmac.compare_digest(cand, expected_sig) for cand in candidates)
 
 
 def check_desktop_action_safety(
@@ -964,6 +1070,7 @@ def check_desktop_action_safety(
     config: DesktopAgentConfig,
     *,
     approved_action_signature: str | None = None,
+    approved_action_signatures: Sequence[str] = (),
 ) -> DesktopActionSafetyDecision:
     """Evaluate a proposed `DesktopAction` against mode, app policy, and irreversible gates."""
     if not isinstance(action, DesktopAction):
@@ -1043,7 +1150,8 @@ def check_desktop_action_safety(
             signature=sig,
         )
 
-    # Inspect irreversible keywords and secure/password fields.
+    # Inspect irreversible keywords, focused UI controls, keyboard activation, and secure/password fields.
+    focused_nodes = [n for n in snapshot.nodes if n.focused] if snapshot is not None else []
     fragments: list[str] = []
     for raw in (action.target_label, action.text, action.reason, action.key):
         if isinstance(raw, str) and raw.strip():
@@ -1052,22 +1160,71 @@ def check_desktop_action_safety(
         for raw in (matched_node.title, matched_node.description, matched_node.value, matched_node.role):
             if raw.strip():
                 fragments.append(raw.strip())
+    if action.kind == "press_key":
+        for fnode in focused_nodes:
+            for raw in (fnode.title, fnode.description, fnode.role):
+                if raw.strip():
+                    fragments.append(raw.strip())
     combined = "\n".join(fragments)
 
     triggers: list[str] = []
-    if _is_secure_node(matched_node):
+    if _is_secure_node(matched_node) or (
+        action.kind == "press_key" and any(_is_secure_node(fn) for fn in focused_nodes)
+    ):
         triggers.append("secure_field")
     for kw in config.irreversible_keywords:
         if _compile_word_boundary_pattern(kw).search(combined):
             triggers.append(f"keyword:{kw}")
+
+    # Keyboard submit/activation guard: Enter/Return/\n/\r (and Space on risky focused buttons)
+    # can submit forms or activate Send/Pay/Delete dialogs without explicit click confirmation.
+    is_enter_key, is_space_key = _classify_desktop_activation_key(
+        action.key if action.kind == "press_key" else None
+    )
+    has_submit_newline = action.kind == "type_ref" and bool(
+        isinstance(action.text, str) and ("\n" in action.text or "\r" in action.text)
+    )
+    if is_enter_key:
+        # Enter/Return in desktop apps can activate default Submit/Send/Pay/Delete buttons or dialogs.
+        triggers.append("key_submit:enter")
+    elif has_submit_newline:
+        triggers.append("key_submit:newline")
+    elif is_space_key:
+        window_has_risky_button = False
+        if snapshot is not None:
+            for nd in snapshot.nodes:
+                nd_blob = f"{nd.title}\n{nd.description}\n{nd.role}"
+                if _is_activatable_button_node(nd) and any(
+                    _compile_word_boundary_pattern(kw).search(nd_blob) for kw in config.irreversible_keywords
+                ):
+                    window_has_risky_button = True
+                    break
+        focused_is_risky_button = any(
+            _is_activatable_button_node(fn)
+            and (
+                _is_secure_node(fn)
+                or any(
+                    _compile_word_boundary_pattern(kw).search(f"{fn.title}\n{fn.description}\n{fn.role}")
+                    for kw in config.irreversible_keywords
+                )
+            )
+            for fn in focused_nodes
+        )
+        if (
+            focused_is_risky_button
+            or snapshot is None
+            or (not focused_nodes and window_has_risky_button)
+        ):
+            triggers.append("key_submit:space")
+
     if config.confirm_all_mutations and action.kind in MUTATING_DESKTOP_ACTION_KINDS and not triggers:
         triggers.append("confirm_all_mutations")
 
     if triggers:
-        if (
-            isinstance(approved_action_signature, str)
-            and approved_action_signature.strip()
-            and hmac.compare_digest(approved_action_signature.strip().lower(), sig)
+        if _signature_matches_any(
+            sig,
+            approved_action_signature=approved_action_signature,
+            approved_action_signatures=approved_action_signatures,
         ):
             return DesktopActionSafetyDecision(
                 allowed=True,
@@ -1149,7 +1306,7 @@ class DesktopPrivacyController:
             return DesktopAgentResult(
                 status="error",
                 summary="",
-                error=f"Failed to capture desktop snapshot: {exc}",
+                error=f"Failed to capture desktop snapshot: {sanitize_audit_text(str(exc), max_length=160)}",
             )
         if not isinstance(raw_snap, DesktopSnapshot):
             return DesktopAgentResult(
@@ -1204,6 +1361,7 @@ class DesktopPrivacyController:
         *,
         snapshot: DesktopSnapshot | None = None,
         approved_action_signature: str | None = None,
+        approved_action_signatures: Sequence[str] = (),
         session: AirlockSession | None = None,
     ) -> DesktopAgentResult:
         """Validate, focus-lock, execute one `DesktopAction`, and return a masked post-action snapshot."""
@@ -1229,7 +1387,7 @@ class DesktopPrivacyController:
                 return DesktopAgentResult(
                     status="error",
                     summary="",
-                    error=f"Failed to capture pre-action desktop snapshot: {exc}",
+                    error=f"Failed to capture pre-action desktop snapshot: {sanitize_audit_text(str(exc), max_length=160)}",
                 )
 
         safety = check_desktop_action_safety(
@@ -1237,6 +1395,7 @@ class DesktopPrivacyController:
             active_snap,
             self.config,
             approved_action_signature=approved_action_signature,
+            approved_action_signatures=approved_action_signatures,
         )
         if not safety.allowed:
             if safety.decision == "block":
@@ -1292,22 +1451,24 @@ class DesktopPrivacyController:
         except DesktopPolicyError as exc:
             return DesktopAgentResult(
                 status="blocked_policy",
-                summary=str(exc),
-                error=str(exc),
+                summary=sanitize_audit_text(str(exc), max_length=160),
+                error=sanitize_audit_text(str(exc), max_length=160),
             )
         except Exception as exc:  # noqa: BLE001
             return DesktopAgentResult(
                 status="error",
                 summary="",
-                error=f"Desktop driver execution failed: {exc}",
+                error=f"Desktop driver execution failed: {sanitize_audit_text(str(exc), max_length=160)}",
             )
 
+        consumed_sig = safety.signature if safety.matched_triggers else None
         # Capture and mask post-action snapshot so callers only see masked AX-tree data.
         post = self.inspect(app_name=action.app_name, session=session)
         if post.status != "ok":
             return DesktopAgentResult(
                 status=post.status,
                 summary=post.summary,
+                consumed_action_signature=consumed_sig,
                 executed_actions=(action,),
                 warnings=post.warnings,
                 error=post.error,
@@ -1317,6 +1478,7 @@ class DesktopPrivacyController:
             summary=f"Executed {action.kind} cleanly. {post.summary}",
             masked_snapshot=post.masked_snapshot,
             sanitized_snapshot_text=post.sanitized_snapshot_text,
+            consumed_action_signature=consumed_sig,
             executed_actions=(action,),
             entities_masked_counts=post.entities_masked_counts,
             hidden_items=post.hidden_items,

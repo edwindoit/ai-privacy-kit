@@ -287,6 +287,92 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
         with self.assertRaises(ContractValidationError):
             DesktopAgentConfig(mode="auto_all")  # type: ignore[arg-type]
 
+    def test_enter_return_newline_risky_space_and_labeled_secure_fields(self) -> None:
+        snap = DesktopSnapshot(
+            app_name="InvoiceDesk",
+            window_title="Confirm Transfer",
+            nodes=(
+                DesktopNode(
+                    ref="n1",
+                    role="AXTextField",
+                    title="Notes",
+                    value="draft",
+                    focused=False,
+                ),
+                DesktopNode(
+                    ref="n2",
+                    role="AXButton",
+                    title="Send & Submit Payment",
+                    focused=True,
+                ),
+                DesktopNode(
+                    ref="n3",
+                    role="AXTextField",
+                    title="Master Password",
+                    value="PlainPassphrase99!",
+                    sensitive=False,
+                ),
+                DesktopNode(
+                    ref="n4",
+                    role="AXTextField",
+                    title="API Token",
+                    value="custom-unprefixed-secret-val",
+                    sensitive=False,
+                ),
+            ),
+        )
+        cfg = DesktopAgentConfig(mode="interactive_confirm")
+
+        # 1. Enter/Return keys ALWAYS require confirmation
+        for key_name in ("Return", "Enter", "Cmd+Return", "Ctrl+Enter", "\n", "\r"):
+            dec = check_desktop_action_safety(DesktopAction(kind="press_key", key=key_name), snap, cfg)
+            self.assertFalse(dec.allowed, f"Expected {key_name!r} to require confirmation")
+            self.assertEqual(dec.decision, "needs_confirmation")
+            self.assertIn("key_submit:enter", dec.matched_triggers)
+
+        # 2. Embedded \n / \r in type_ref ALWAYS requires confirmation
+        for txt in ("note\n", "note\r"):
+            dec_nl = check_desktop_action_safety(
+                DesktopAction(kind="type_ref", ref="n1", text=txt), snap, cfg
+            )
+            self.assertFalse(dec_nl.allowed)
+            self.assertEqual(dec_nl.decision, "needs_confirmation")
+            self.assertIn("key_submit:newline", dec_nl.matched_triggers)
+
+        # 3. Space on focused risky button requires confirmation; Space on focused safe textbox is allowed
+        dec_sp_risky = check_desktop_action_safety(DesktopAction(kind="press_key", key="Space"), snap, cfg)
+        self.assertEqual(dec_sp_risky.decision, "needs_confirmation")
+        self.assertIn("key_submit:space", dec_sp_risky.matched_triggers)
+
+        snap_safe_focus = DesktopSnapshot(
+            app_name="NotesApp",
+            window_title="Scratchpad",
+            nodes=(
+                DesktopNode(ref="n1", role="AXTextField", title="Search", focused=True),
+                DesktopNode(ref="n2", role="AXButton", title="Next Tab", focused=False),
+            ),
+        )
+        self.assertTrue(
+            check_desktop_action_safety(DesktopAction(kind="press_key", key="Space"), snap_safe_focus, cfg).allowed
+        )
+
+        # 4. Secure fields labeled Password / API Token are stripped to [SECRET_REDACTED] even if role=AXTextField!
+        masked = mask_desktop_snapshot(snap)
+        self.assertNotIn("PlainPassphrase99!", masked.sanitized_text)
+        self.assertNotIn("custom-unprefixed-secret-val", masked.sanitized_text)
+        n3 = masked.snapshot.find_node("n3")
+        n4 = masked.snapshot.find_node("n4")
+        assert n3 is not None and n4 is not None
+        self.assertTrue(n3.sensitive)
+        self.assertTrue(n4.sensitive)
+        self.assertEqual(n3.value, "[SECRET_REDACTED]")
+        self.assertEqual(n4.value, "[SECRET_REDACTED]")
+        dec_sec = check_desktop_action_safety(
+            DesktopAction(kind="type_ref", ref="n3", text="abc"), snap, cfg
+        )
+        self.assertEqual(dec_sec.decision, "needs_confirmation")
+        self.assertIn("secure_field", dec_sec.matched_triggers)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -962,6 +962,65 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
     ]
 
 
+_EXPORT_STRIPPED_SECRET_KEYS: frozenset[str] = frozenset({
+    "control_token",
+    "bearer_token",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "x_api_key",
+    "authorization",
+    "secret",
+    "password",
+    "passphrase",
+    "private_key",
+})
+
+
+def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
+    """Recursively strip tokens, custom_strip_terms, and raw shield_events originals for shareable exports."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            k = str(raw_k)
+            k_low = k.strip().lower()
+            if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low == "shield_events":
+                continue
+            if k_low == "custom_strip_terms":
+                out[k] = []
+                continue
+            if k_low == "extra_system_prompt" and isinstance(raw_v, str):
+                out[k] = ""
+                continue
+            if k_low == "hidden_items" and isinstance(raw_v, Sequence) and not isinstance(raw_v, (str, bytes)):
+                cleaned_items: list[dict[str, Any]] = []
+                for it in raw_v:
+                    if isinstance(it, Mapping):
+                        cleaned_items.append(
+                            {
+                                str(ik): _sanitize_exported_value(iv, key_name=str(ik))
+                                for ik, iv in it.items()
+                                if str(ik).strip().lower() != "original"
+                                and str(ik).strip().lower() not in _EXPORT_STRIPPED_SECRET_KEYS
+                            }
+                        )
+                out[k] = cleaned_items
+                continue
+            out[k] = _sanitize_exported_value(raw_v, key_name=k_low)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_exported_value(item, key_name=key_name) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_exported_value(item, key_name=key_name) for item in value]
+    return value
+
+
+def _sanitize_exported_control_state(raw_state: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned = _sanitize_exported_value(dict(raw_state))
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
 def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
     """Shape local-only shield events for display; `None` means the gateway keeps no such log."""
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
@@ -976,6 +1035,19 @@ def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
             continue
         raw_items = event.get("hidden_items")
         items = raw_items if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)) else ()
+        norm_items: list[dict[str, str]] = []
+        for item in items[:MAX_SHIELD_ITEMS]:
+            if not isinstance(item, Mapping):
+                continue
+            entry: dict[str, str] = {
+                "label": _text(item.get("label"), 32),
+                "placeholder": _text(item.get("placeholder"), 80),
+                "action": "stripped" if item.get("action") == "stripped" else "masked",
+            }
+            orig_val = _text(item.get("original"), 200)
+            if orig_val:
+                entry["original"] = orig_val
+            norm_items.append(entry)
         events.append(
             {
                 "event_id": _text(event.get("event_id"), 64),
@@ -984,16 +1056,7 @@ def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
                 "summary": _text(event.get("summary"), 280),
                 "model": _text(event.get("model"), 64),
                 "bytes_outbound": _safe_int(event.get("bytes_outbound")),
-                "hidden_items": [
-                    {
-                        "label": _text(item.get("label"), 32),
-                        "original": _text(item.get("original"), 200),
-                        "placeholder": _text(item.get("placeholder"), 80),
-                        "action": "stripped" if item.get("action") == "stripped" else "masked",
-                    }
-                    for item in items[:MAX_SHIELD_ITEMS]
-                    if isinstance(item, Mapping)
-                ],
+                "hidden_items": norm_items,
             }
         )
     return events
@@ -1871,10 +1934,11 @@ _DASHBOARD_JS = r"""
 
   function renderSwap(item) {
     var stripped = item.action === "stripped";
-    var original = el("span", { class: "swap-original" + (blurred ? " blurred" : "") });
+    var hasOriginal = Boolean(item.original);
+    var original = el("span", { class: "swap-original" + (blurred && hasOriginal ? " blurred" : "") });
     // When blurred, the real text is not in the page at all, so it cannot be copied or guessed from its length.
-    original.textContent = blurred ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : String(item.original || "");
-    if (blurred) original.setAttribute("aria-label", "Hidden value");
+    original.textContent = hasOriginal ? (blurred ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : String(item.original)) : words(item.label);
+    if (blurred && hasOriginal) original.setAttribute("aria-label", "Hidden value");
     return el("li", { class: "swap", title: words(item.label) }, [
       original,
       el("span", { class: "swap-arrow", "aria-label": "became", text: "\u2192" }),
@@ -3011,6 +3075,10 @@ def render_dashboard_html(
         else _default_preview_control_state(analytics)
     )
     state_shield_events = eff_control_state.pop("shield_events", None)
+    if not safe_ctrl_token:
+        # Offline snapshots and shareable previews must never retain custom_strip_terms,
+        # embedded auth/control tokens, or raw shield_events originals.
+        eff_control_state = _sanitize_exported_control_state(eff_control_state)
     if is_demo:
         shown_shield_events = build_synthetic_shield_events()
         eff_control_state.setdefault(
@@ -3268,19 +3336,24 @@ def export_dashboard_html(
     if not isinstance(out_path, (Path, str)) or not str(out_path).strip():
         raise ContractValidationError("out_path must be a non-empty Path or string.")
     target = Path(out_path).expanduser()
-    if isinstance(control_state, Mapping):
-        # A file can be shared, so real before/after values never go into an export.
-        control_state = {k: v for k, v in control_state.items() if k != "shield_events"}
+    # Exported HTML snapshots can be shared, so NEVER embed auth/control tokens,
+    # custom_strip_terms, extra_system_prompt, or raw shield_events originals.
+    sanitized_state = (
+        _sanitize_exported_control_state(control_state)
+        if isinstance(control_state, Mapping)
+        else None
+    )
     html_text = render_dashboard_html(
         entries,
         title=title,
         subtitle=subtitle,
         live_api_path=live_api_path,
         control_api_base=control_api_base,
-        control_token=control_token,
-        control_state=control_state,
+        control_token=None,
+        control_state=sanitized_state,
         is_demo=is_demo,
         max_events=max_events,
+        shield_events=None,
     )
     analytics = compute_dashboard_analytics(entries, max_events=max_events)
     raw_bytes = html_text.encode("utf-8")

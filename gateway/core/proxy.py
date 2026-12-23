@@ -88,6 +88,7 @@ from .control_center import (
     apply_settings_custom_strip,
     build_privacy_advisor_payload,
     compute_recommendations,
+    is_local_only_lockdown,
     probe_local_endpoints,
     run_ab_comparison,
     run_privacy_sandbox,
@@ -1158,8 +1159,11 @@ class ProxyConfig:
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
+    expose_local_shield_originals: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.expose_local_shield_originals, bool):
+            raise ContractValidationError("expose_local_shield_originals must be a bool.")
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not (0 <= self.port <= 65535):
             raise ProxyBindError(f"Proxy port must be an integer in 0..65535, got {self.port!r}.")
         if isinstance(self.max_body_bytes, bool) or not isinstance(self.max_body_bytes, int) or self.max_body_bytes < 256:
@@ -1346,6 +1350,7 @@ class _ProxyRuntimeState:
     models_catalog: dict[str, list[str]] = field(default_factory=dict)
     last_model_health: dict[str, Any] = field(default_factory=dict)
     shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    expose_local_shield_originals: bool = False
     settings_modified: bool = False
 
 
@@ -1762,10 +1767,68 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _sync_runtime_from_control_store(self) -> ControlCenterSettings:
         settings = self._state.control_store.get()
-        self._state.active_default_preset = normalize_preset(settings.default_preset)
+        self._state.active_default_preset = (
+            Preset.LOCAL if is_local_only_lockdown(settings) else normalize_preset(settings.default_preset)
+        )
         self._state.sessions.update_config(settings.to_airlock_config(strict_outbound_leak_check=True))
         self._state.settings_modified = True
         return settings
+
+    def _is_local_loopback_request(self) -> bool:
+        """Return True only for direct local loopback requests without remote proxy/host indicators."""
+        addr = getattr(self, "client_address", None)
+        if not isinstance(addr, (tuple, list)) or not addr:
+            return False
+        raw_ip = str(addr[0] or "").strip()
+        if not raw_ip:
+            return False
+        if "%" in raw_ip:
+            raw_ip = raw_ip.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        check_ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+        if not check_ip.is_loopback:
+            return False
+
+        for hdr in ("X-Forwarded-For", "X-Real-IP"):
+            val = (self.headers.get(hdr) or "").strip()
+            if val:
+                first = val.split(",", 1)[0].strip()
+                if "%" in first:
+                    first = first.split("%", 1)[0]
+                try:
+                    fwd_ip = ipaddress.ip_address(first)
+                except ValueError:
+                    return False
+                fwd_check = (
+                    fwd_ip.ipv4_mapped
+                    if isinstance(fwd_ip, ipaddress.IPv6Address) and fwd_ip.ipv4_mapped is not None
+                    else fwd_ip
+                )
+                if not fwd_check.is_loopback:
+                    return False
+
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if host_hdr:
+            parsed_h = _parse_host_header(host_hdr)
+            if parsed_h is None:
+                return False
+            h_only = parsed_h[0]
+            if h_only not in ("localhost", "127.0.0.1", "::1"):
+                try:
+                    hip = ipaddress.ip_address(h_only)
+                except ValueError:
+                    return False
+                hip_check = (
+                    hip.ipv4_mapped
+                    if isinstance(hip, ipaddress.IPv6Address) and hip.ipv4_mapped is not None
+                    else hip
+                )
+                if not hip_check.is_loopback:
+                    return False
+        return True
 
     def _build_control_state_payload(self, *, entries: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
         eff_entries = (
@@ -1789,6 +1852,29 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             health_status=self._state.last_model_health or None,
             shadow_summary=shadow_summary,
         )
+        include_originals = (
+            self._state.expose_local_shield_originals or self._is_local_loopback_request()
+        )
+        raw_shield_events = self._state.shield_event_log.snapshot(
+            limit=DEFAULT_SHIELD_RING_MAX_EVENTS
+        )
+        if include_originals:
+            shield_events_out = raw_shield_events
+        else:
+            shield_events_out = []
+            for ev in raw_shield_events:
+                ev_copy = dict(ev)
+                raw_items = ev.get("hidden_items") or ()
+                ev_copy["hidden_items"] = [
+                    {
+                        "label": item.get("label", ""),
+                        "placeholder": item.get("placeholder", ""),
+                        "action": item.get("action", "masked"),
+                    }
+                    for item in raw_items
+                    if isinstance(item, Mapping)
+                ]
+                shield_events_out.append(ev_copy)
         return {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
@@ -1804,9 +1890,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "model_health": dict(self._state.last_model_health),
             "history_count": self._state.control_store.history_count(),
             "shadow_ab_summary": shadow_summary,
-            "shield_events": self._state.shield_event_log.snapshot(
-                limit=DEFAULT_SHIELD_RING_MAX_EVENTS
-            ),
+            "shield_events": shield_events_out,
         }
 
     def _dispatch_request(self) -> None:
@@ -2291,14 +2375,46 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         raw_model = payload.get("model")
         ctrl_settings = self._state.control_store.get()
+        header_preset_raw = self.headers.get("X-Privacy-Preset")
         try:
             preset, preferred_model = resolve_preset_and_model(
                 raw_model if isinstance(raw_model, str) else "",
-                self.headers.get("X-Privacy-Preset"),
+                header_preset_raw,
                 default_preset=self._state.active_default_preset,
             )
         except ContractValidationError as exc:
             raise _HttpRequestError(400, "invalid_request_error", "invalid_preset_or_model", str(exc)) from exc
+
+        # Enforce Maximum Privacy / local-only lockdown: NEVER permit per-request cloud preset overrides!
+        local_only_locked = is_local_only_lockdown(ctrl_settings)
+        if local_only_locked:
+            has_explicit_override = bool(
+                (isinstance(header_preset_raw, str) and header_preset_raw.strip())
+                or (
+                    isinstance(raw_model, str)
+                    and (
+                        _MODEL_COLON_PREFIX_RE.fullmatch(raw_model.strip())
+                        or _MODEL_SLASH_PREFIX_RE.fullmatch(raw_model.strip())
+                    )
+                )
+            )
+            if has_explicit_override and preset != Preset.LOCAL:
+                self._record_routing_failure(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    preset=Preset.LOCAL,
+                    sensitivity=self._parse_optional_sensitivity() or SensitivityLevel.HIGH,
+                    outcome="blocked_policy",
+                    error_code="local_only_lockdown",
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                )
+                raise _HttpRequestError(
+                    403,
+                    "privacy_policy_error",
+                    "local_only_lockdown",
+                    f"Cloud preset override {preset.value!r} is forbidden while local-only lockdown / Maximum Privacy is active.",
+                )
+            preset = Preset.LOCAL
 
         messages = _normalize_messages(payload.get("messages"))
         system_text: str | None = None
@@ -2380,6 +2496,25 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             raise _HttpRequestError(403, "privacy_policy_error", "egress_blocked", str(exc)) from exc
         except ContractValidationError as exc:
             raise _HttpRequestError(400, "invalid_request_error", "routing_validation_error", str(exc)) from exc
+
+        if local_only_locked and decision.tier != Tier.TIER_1_LOCAL:
+            if isinstance(decision.reservation, Reservation) and decision.reservation.status == "reserved":
+                decision.reservation.release()
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=Preset.LOCAL,
+                sensitivity=decision.detected_sensitivity,
+                outcome="blocked_policy",
+                error_code="local_only_lockdown",
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
+            raise _HttpRequestError(
+                403,
+                "privacy_policy_error",
+                "local_only_lockdown",
+                "Cloud routing is forbidden while local-only lockdown / Maximum Privacy is active.",
+            )
 
         reservation: Reservation | None = (
             decision.reservation if isinstance(decision.reservation, Reservation) else None
@@ -3282,10 +3417,18 @@ class PrivacyProxyServer:
         control_store: ControlCenterStore | None = None,
         models_catalog: Mapping[str, Sequence[str]] | None = None,
         shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
+        expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
             raise ContractValidationError("config must be a ProxyConfig instance or None.")
+        if expose_local_shield_originals is not None and not isinstance(expose_local_shield_originals, bool):
+            raise ContractValidationError("expose_local_shield_originals must be a bool or None.")
+        eff_expose_originals = (
+            expose_local_shield_originals
+            if expose_local_shield_originals is not None
+            else cfg.expose_local_shield_originals
+        )
 
         bind_host, bind_mode = validate_bind_host(
             cfg.host, allow_tailscale_bind=cfg.allow_tailscale_bind
@@ -3361,9 +3504,14 @@ class PrivacyProxyServer:
             ),
             control_store=resolved_ctrl_store,
             control_token=secrets.token_urlsafe(32),
-            active_default_preset=normalize_preset(loaded_ctrl.default_preset),
+            active_default_preset=(
+                Preset.LOCAL
+                if is_local_only_lockdown(loaded_ctrl)
+                else normalize_preset(loaded_ctrl.default_preset)
+            ),
             models_catalog=resolved_catalog,
             shadow_ab_summary_provider=shadow_ab_summary_provider,
+            expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None

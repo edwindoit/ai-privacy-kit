@@ -1539,6 +1539,74 @@ class InteractiveModesAndFocusLockTests(unittest.TestCase):
         self.assertEqual(res_err.status, "error")
         self.assertEqual(lock_log, ["enter:browser:click_ref", "exit:browser:click_ref"])
 
+    def test_enter_return_newline_and_risky_space_require_confirmation(self) -> None:
+        snap_risky = BrowserSnapshot(
+            url="https://portal.example/checkout",
+            title="Checkout",
+            viewport_width=1280,
+            viewport_height=720,
+            elements=(
+                {"ref": "e1", "role": "textbox", "name": "Note", "focused": False},
+                {"ref": "e2", "role": "button", "name": "Submit Payment", "focused": True},
+            ),
+            text_outline="Invoice checkout form.",
+        )
+        pol_auto = BrowserSafetyPolicy(
+            read_only=False,
+            interaction_mode="interactive_auto",
+            enable_shuffled_consistency_check=False,
+        )
+        pol_confirm = BrowserSafetyPolicy(
+            read_only=False,
+            interaction_mode="interactive_confirm",
+            enable_shuffled_consistency_check=False,
+        )
+
+        # 1. Enter/Return chords require confirmation even in interactive_auto!
+        for key_name in ("Enter", "Return", "Cmd+Enter", "Ctrl+Enter", "NumpadEnter", "\n", "\r"):
+            dec = check_action_safety(BrowserAction(kind="press", key=key_name), snap_risky, pol_auto)
+            self.assertFalse(dec.allowed, f"Expected Enter/Return key {key_name!r} to require confirmation")
+            self.assertEqual(dec.decision, "needs_confirmation")
+            self.assertIn("key_submit:enter", dec.matched_triggers)
+
+        # 2. Embedded \n or \r in fill_ref / type_ref requires confirmation!
+        for kind_name in ("fill_ref", "type_ref"):
+            for txt in ("hello\n", "hello\r", "line1\r\n"):
+                dec_nl = check_action_safety(
+                    BrowserAction(kind=kind_name, ref="e1", text=txt),  # type: ignore[arg-type]
+                    snap_risky,
+                    pol_auto,
+                )
+                self.assertFalse(dec_nl.allowed, f"Expected {kind_name} with newline {txt!r} to require confirmation")
+                self.assertEqual(dec_nl.decision, "needs_confirmation")
+                self.assertIn("key_submit:newline", dec_nl.matched_triggers)
+
+        # 3. Space on focused risky button requires confirmation in interactive_auto!
+        for sp_key in ("Space", " ", "Spacebar"):
+            dec_sp = check_action_safety(BrowserAction(kind="press", key=sp_key), snap_risky, pol_auto)
+            self.assertFalse(dec_sp.allowed, f"Expected Space key {sp_key!r} on focused Submit button to pause")
+            self.assertEqual(dec_sp.decision, "needs_confirmation")
+            self.assertIn("key_submit:space", dec_sp.matched_triggers)
+
+        # 4. Space on explicitly focused benign search input is allowed in interactive_auto,
+        #    but STILL requires confirmation in interactive_confirm!
+        snap_safe_focus = BrowserSnapshot(
+            url="https://portal.example/search",
+            title="Search",
+            viewport_width=1280,
+            viewport_height=720,
+            elements=(
+                {"ref": "e1", "role": "textbox", "name": "Search query", "focused": True},
+                {"ref": "e2", "role": "button", "name": "Filter results", "focused": False},
+            ),
+            text_outline="Read-only search filter.",
+        )
+        self.assertTrue(
+            check_action_safety(BrowserAction(kind="press", key="Space"), snap_safe_focus, pol_auto).allowed
+        )
+        dec_sp_ic = check_action_safety(BrowserAction(kind="press", key="Space"), snap_safe_focus, pol_confirm)
+        self.assertEqual(dec_sp_ic.decision, "needs_confirmation")
+
 
 if __name__ == "__main__":
     unittest.main()
