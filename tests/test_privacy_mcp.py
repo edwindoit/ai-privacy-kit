@@ -880,8 +880,28 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 ),
                 post_fn=fake_vlm_post,
             )
-            handlers = PrivacyMcpHandlers(
+            # Non-allowlisted STRICT IBAN OCR text fails closed (0 text and 0 pixels sent)!
+            handlers_default = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(image_policy_mode="balanced"),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+            r_strict_ocr = handlers_default.call_tool(
+                "read_image",
+                {"workspace": "docs", "path": "assets/receipt_clara_vance.png", "question": "Read totals"},
+            )
+            self.assertFalse(r_strict_ocr.ok)
+            self.assertEqual(r_strict_ocr.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", r_strict_ocr.text)
+            self.assertNotIn("Clara Vance", r_strict_ocr.text)
+            self.assertNotIn("NL91ABNA0417164300", r_strict_ocr.text)
+
+            # Explicitly allowlisted non-secret receipt masks PII, strips IBAN, and sends 0 raw pixels!
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_strict_allowlist=("assets/receipt_*.png",),
+                ),
                 workspaces=[cfg],
                 vision_reader=v_reader,
             )
@@ -2075,6 +2095,167 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             for j in range(1, 5)
         ]
         self.assertEqual(sorted(prop_ids), ["act_1", "act_2", "act_3", "act_4"])
+
+    def test_read_image_hardening_hidden_dirs_dutch_strict_hard_locked_secrets_and_strict_ocr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            for rel in (
+                ".claude/shot.png",
+                ".obsidian/shot.png",
+                "Persoonlijk/bloedonderzoek.png",
+                "Secrets/recovery.png",
+                "assets/.env.png",
+                "assets/lab_scan.png",
+                "assets/clean_chart.png",
+            ):
+                p = src / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(_TINY_PNG_BYTES)
+
+            cfg = ProjectMirrorConfig(
+                project_id="docs",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="vault",
+                exclude_strict=True,
+            )
+            sync_project_mirror(cfg)
+
+            vlm_calls: list[str] = []
+
+            def fake_vlm_post(url: str, payload: Mapping[str, Any], headers: Mapping[str, str], timeout: float) -> dict[str, Any]:
+                vlm_calls.append(url)
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Patient: Nora Lindqvist. HbA1c 6.7%, Ferritin 22 ng/mL, prednisone 15 mg."
+                                )
+                            }
+                        }
+                    ]
+                }
+
+            v_reader = LocalVisionReader(
+                VisionReaderConfig(
+                    policy_mode="balanced",
+                    endpoints=(VisionEndpointConfig(name="mock-vlm", base_url="http://127.0.0.1:8788", model="local-vlm"),),
+                    enable_ocr_fallback=False,
+                ),
+                post_fn=fake_vlm_post,
+            )
+            # Even with aggressive mirror_strict_allowlist trying to unlock Secrets/*, hard-locked secrets stay blocked!
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_strict_allowlist=("Secrets/*",),
+                ),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+
+            # 1. Hidden / skipped dirs (.claude, .obsidian, .env.png) blocked before touching Vision/OCR.
+            for blocked_hidden in (".claude/shot.png", ".obsidian/shot.png", "assets/.env.png"):
+                res_h = handlers.call_tool("read_image", {"workspace": "docs", "path": blocked_hidden})
+                self.assertEqual(res_h.error_code, "disabled_by_policy", blocked_hidden)
+                self.assertNotIn("data:image/", res_h.text)
+
+            # 2. Dutch medical/personal path Persoonlijk/bloedonderzoek.png blocked fail-closed.
+            res_nl = handlers.call_tool("read_image", {"workspace": "docs", "path": "Persoonlijk/bloedonderzoek.png"})
+            self.assertEqual(res_nl.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_nl.text)
+
+            # 3. Hard-locked secret Secrets/recovery.png stays blocked even with mirror_strict_allowlist=("Secrets/*",).
+            res_sec = handlers.call_tool("read_image", {"workspace": "docs", "path": "Secrets/recovery.png"})
+            self.assertEqual(res_sec.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_sec.text)
+            self.assertEqual(vlm_calls, [], "Blocked paths must NEVER invoke local Vision/OCR!")
+
+            # 4. Non-strict filename whose OCR text is STRICT (clinical blood panel) fails closed with 0 extracted text!
+            res_ocr = handlers.call_tool("read_image", {"workspace": "docs", "path": "assets/lab_scan.png"})
+            self.assertEqual(res_ocr.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", res_ocr.text)
+            self.assertNotIn("HbA1c", res_ocr.text)
+            self.assertNotIn("Ferritin", res_ocr.text)
+            self.assertNotIn("prednisone", res_ocr.text)
+            self.assertNotIn("Nora Lindqvist", res_ocr.text)
+
+            # 5. Case-insensitive .GIT / _LIVE / .AGENTS across ALL segments blocked in _normalize_relative_path!
+            for protected_rel in (
+                ".GIT/config.png",
+                "sub/.GIT/shot.png",
+                "_LIVE/snap.png",
+                "sub/_LIVE/snap.png",
+                "a/.AGENTS/diagram.png",
+            ):
+                res_p = handlers.call_tool("read_image", {"workspace": "docs", "path": protected_rel})
+                self.assertEqual(res_p.error_code, "invalid_params", f"Should reject {protected_rel}")
+
+    def test_sandbox_exec_expanded_denied_commands_and_post_exec_symlink_defense(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="code",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            seen: list[list[str]] = []
+
+            def fake_exec(ws: str, argv: list[str], to: float) -> dict[str, Any]:
+                seen.append(argv)
+                if argv == ["make-symlink"]:
+                    (mir / "post_exec_evil_link").symlink_to(src / "app.py")
+                return {"returncode": 0, "stdout": "OK\n", "stderr": ""}
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+                sandbox_exec_fn=fake_exec,
+            )
+
+            # 1. Every newly denied reconnaissance command is blocked fail-closed.
+            for cmd in (
+                "mdfind",
+                "mdls",
+                "ps",
+                "lsof",
+                "sysctl",
+                "sqlite3",
+                "dscacheutil",
+                "scutil",
+                "networksetup",
+                "system_profiler",
+            ):
+                res = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": [cmd]})
+                self.assertEqual(res.error_code, "invalid_params", f"Expected {cmd} to be blocked")
+            self.assertEqual(seen, [])
+
+            # 2. Defense-in-depth post-exec symlink check unlinks newly created symlink and fails closed!
+            res_sym = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": ["make-symlink"]})
+            self.assertFalse(res_sym.ok)
+            self.assertEqual(res_sym.error_code, "blocked_leak")
+            self.assertIn("symlink_created", res_sym.text)
+            self.assertFalse((mir / "post_exec_evil_link").is_symlink())
+            self.assertFalse((mir / "post_exec_evil_link").exists())
+
+            # 3. analyze_table also blocks .GIT / _LIVE / .AGENTS case-insensitively in any segment.
+            for bad_tbl in (".GIT/data.csv", "sub/.GIT/data.csv", "_LIVE/snap.csv", "sub/_LIVE/data.csv", "x/.AGENTS/d.csv"):
+                r_tbl = handlers.call_tool("analyze_table", {"workspace": "code", "path": bad_tbl})
+                self.assertEqual(r_tbl.error_code, "invalid_params", f"Should reject {bad_tbl}")
 
 
 if __name__ == "__main__":

@@ -105,6 +105,25 @@ VALID_DESKTOP_RUN_STATUSES: frozenset[str] = frozenset({
     "error",
 })
 
+DEFAULT_BLOCKED_DESKTOP_APPS: tuple[str, ...] = (
+    "terminal",
+    "iterm",
+    "iterm2",
+    "keychain access",
+    "bitwarden",
+    "1password",
+    "passwords",
+    "system settings",
+    "system preferences",
+    "obsidian",
+    "finder",
+    "t3",
+    "t3 code",
+    "activity monitor",
+    "console",
+    "disk utility",
+)
+
 DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS: tuple[str, ...] = (
     "pay",
     "payment",
@@ -396,6 +415,65 @@ def _classify_desktop_activation_key(key: str | None) -> tuple[bool, bool]:
     return False, False
 
 
+def _classify_sensitive_desktop_shortcut(key: str | None) -> str | None:
+    """Return a trigger string if `key` is a sensitive desktop shortcut chord requiring confirmation.
+
+    Gates: Cmd+V / Ctrl+V (paste), Cmd+O / Ctrl+O (open file), Cmd+Shift+G (Go to Folder),
+    Cmd+Space (Spotlight), Cmd+Tab (app switch), Cmd+Q (quit app), Cmd+W (close window).
+    """
+    if not isinstance(key, str) or not key.strip():
+        return None
+    raw = key.strip()
+    # Expand common macOS Unicode modifier glyphs into explicit tokens.
+    expanded = (
+        raw.replace("⌘", " cmd ")
+        .replace("⌃", " ctrl ")
+        .replace("⇧", " shift ")
+        .replace("⌥", " alt ")
+    )
+    parts = [p.strip().lower() for p in re.split(r"[+\-\s]+", expanded) if p.strip()]
+    if len(parts) < 2:
+        return None
+
+    mods: set[str] = set()
+    keys: list[str] = []
+    for tok in parts:
+        if tok in ("cmd", "command", "meta", "super", "win", "gui"):
+            mods.add("cmd")
+        elif tok in ("ctrl", "control", "ctl"):
+            mods.add("ctrl")
+        elif tok in ("shift",):
+            mods.add("shift")
+        elif tok in ("alt", "opt", "option"):
+            mods.add("alt")
+        else:
+            keys.append(tok)
+
+    if not keys or not (mods & {"cmd", "ctrl"}):
+        return None
+    main = keys[-1]
+    if main in _SPACE_KEY_TOKENS:
+        main = "space"
+    elif main in ("tab", "kp_tab"):
+        main = "tab"
+
+    if main == "v":
+        return "shortcut:paste"
+    if main == "o":
+        return "shortcut:open"
+    if main == "g" and "shift" in mods:
+        return "shortcut:go_to_folder"
+    if main == "space":
+        return "shortcut:spotlight"
+    if main == "tab":
+        return "shortcut:app_switch"
+    if main == "q":
+        return "shortcut:quit"
+    if main == "w":
+        return "shortcut:close_window"
+    return None
+
+
 def _is_activatable_button_node(node: DesktopNode) -> bool:
     role_low = node.role.lower()
     return any(tok in role_low for tok in _BUTTON_OR_ACTIVATABLE_ROLE_TOKENS)
@@ -640,7 +718,8 @@ class DesktopAgentConfig:
 
     mode: DesktopControlMode = "off"
     allowed_apps: tuple[str, ...] = ()
-    blocked_apps: tuple[str, ...] = ()
+    blocked_apps: tuple[str, ...] = DEFAULT_BLOCKED_DESKTOP_APPS
+    include_default_blocked_apps: bool = True
     irreversible_keywords: tuple[str, ...] = DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS
     confirm_all_mutations: bool = False
     max_steps: int = 8
@@ -655,8 +734,15 @@ class DesktopAgentConfig:
                 f"expected one of {sorted(VALID_DESKTOP_CONTROL_MODES)}."
             )
         object.__setattr__(self, "mode", self.mode.strip().lower())
+        _require_bool(self.include_default_blocked_apps, "include_default_blocked_apps")
         object.__setattr__(self, "allowed_apps", _normalize_app_names(self.allowed_apps, "allowed_apps"))
-        object.__setattr__(self, "blocked_apps", _normalize_app_names(self.blocked_apps, "blocked_apps"))
+        user_blocked = _normalize_app_names(self.blocked_apps, "blocked_apps")
+        merged_blocked = (
+            _normalize_app_names((*DEFAULT_BLOCKED_DESKTOP_APPS, *user_blocked), "blocked_apps")
+            if self.include_default_blocked_apps
+            else user_blocked
+        )
+        object.__setattr__(self, "blocked_apps", merged_blocked)
 
         if not isinstance(self.irreversible_keywords, (tuple, list)):
             raise ContractValidationError("irreversible_keywords must be a tuple or list of strings.")
@@ -999,9 +1085,10 @@ def validate_desktop_app(app_name: str, config: DesktopAgentConfig) -> str:
     if not isinstance(app_name, str) or not app_name.strip():
         raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
     norm = " ".join(app_name.strip().lower().split())
-    if norm in config.blocked_apps:
+    norm_base = norm[:-4].strip() if norm.endswith(".app") else norm
+    if norm in config.blocked_apps or norm_base in config.blocked_apps:
         raise DesktopPolicyError(f"Desktop application {app_name!r} is blocked by policy.blocked_apps.")
-    if config.allowed_apps and norm not in config.allowed_apps:
+    if config.allowed_apps and norm not in config.allowed_apps and norm_base not in config.allowed_apps:
         raise DesktopPolicyError(
             f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
         )
@@ -1187,6 +1274,13 @@ def check_desktop_action_safety(
     for kw in config.irreversible_keywords:
         if _compile_word_boundary_pattern(kw).search(combined):
             triggers.append(f"keyword:{kw}")
+
+    # Sensitive shortcut chord guard (paste, open, Go to Folder, Spotlight, app-switch, quit, close).
+    shortcut_trigger = _classify_sensitive_desktop_shortcut(
+        action.key if action.kind == "press_key" else None
+    )
+    if shortcut_trigger:
+        triggers.append(shortcut_trigger)
 
     # Keyboard submit/activation guard: Enter/Return/\n/\r (and Space on risky focused buttons)
     # can submit forms or activate Send/Pay/Delete dialogs without explicit click confirmation.
@@ -1502,6 +1596,7 @@ LocalDesktopAgent = DesktopPrivacyController
 
 
 __all__ = [
+    "DEFAULT_BLOCKED_DESKTOP_APPS",
     "DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS",
     "DESKTOP_SNAPSHOT_CLOSE_TAG",
     "DESKTOP_SNAPSHOT_OPEN_TAG",

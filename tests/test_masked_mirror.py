@@ -1638,26 +1638,47 @@ class SeatbeltSandboxTests(unittest.TestCase):
             for required_rule in (
                 "(deny appleevent-send)",
                 "(deny lsopen)",
-                "(deny mach-lookup",
-                '(global-name "com.apple.coreservices.appleevents")',
-                '(global-name "com.apple.coreservices.launchservicesd")',
-                '(global-name "com.apple.lsd.mapdb")',
-                '(global-name "com.apple.lsd.modifydb")',
-                '(global-name "com.apple.lsd.open")',
-                '(global-name "com.apple.lsd.openurl")',
-                '(global-name "com.apple.pasteboard.1")',
-                '(global-name "com.apple.SecurityServer")',
-                '(global-name "com.apple.securityd")',
-                '(global-name "com.apple.securityd.xpc")',
-                '(global-name "com.apple.secd")',
-                '(global-name "com.apple.TrustEvaluationAgent")',
+                "(deny mach-lookup)",
+                '(global-name "com.apple.system.logger")',
+                "(deny process-info*)",
+                "(allow process-info-pidinfo (target self))",
+                "(allow process-info-setcontrol (target self))",
+                '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+                "(deny ipc-posix-shm* ipc-sysv*)",
+                '(deny file-write-create (vnode-type SYMLINK))',
+                '(subpath "/opt/homebrew/etc")',
+                '(subpath "/opt/homebrew/var")',
             ):
                 self.assertIn(required_rule, profile)
+
+            for forbidden_rule in (
+                '(subpath "/private/etc")',
+                '(subpath "/Library/Preferences")',
+                '(subpath "/private/var/db")',
+                '(literal "/private/etc/resolv.conf")',
+                "com.apple.metadata.mds",
+                "com.apple.cfprefsd",
+                "com.apple.windowserver",
+            ):
+                self.assertNotIn(forbidden_rule, profile)
+
+            # /private/etc/resolv.conf is allowed ONLY when allow_network=True.
+            net_profile = build_seatbelt_sandbox_profile(
+                mir,
+                source_root=src,
+                deny_paths=(st,),
+                allow_network=True,
+            )
+            self.assertIn('(literal "/private/etc/resolv.conf")', net_profile)
+            # Symlink creation deny MUST appear AFTER mirror_root write-allow (last-rule-wins).
+            allow_mir_idx = profile.index(f'(allow file-read* file-write* (subpath "{os.path.realpath(str(mir))}"))')
+            deny_sym_idx = profile.index("(deny file-write-create (vnode-type SYMLINK))")
+            self.assertLess(allow_mir_idx, deny_sym_idx)
 
             if sys.platform != "darwin":
                 return
 
-            # 1. Normal Python execution inside Seatbelt succeeds.
+            # 1. Normal Python execution, unittest, and git status inside Seatbelt succeed offline.
             py_res = run_in_masked_sandbox(
                 [sys.executable, "-c", "print(2+2)"],
                 config=cfg,
@@ -1666,6 +1687,14 @@ class SeatbeltSandboxTests(unittest.TestCase):
             )
             self.assertEqual(py_res.returncode, 0, f"python3 failed under hardened Seatbelt: {py_res.stderr!r}")
             self.assertEqual(py_res.stdout.strip(), "4")
+
+            git_res = run_in_masked_sandbox(
+                ["git", "status", "--porcelain"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=15.0,
+            )
+            self.assertEqual(git_res.returncode, 0, f"git status failed under hardened Seatbelt: {git_res.stderr!r}")
 
             # 2. Pasteboard (pbpaste) is denied at the kernel level.
             pb_res = run_in_masked_sandbox(
@@ -1718,6 +1747,165 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 timeout_s=10.0,
             )
             self.assertNotEqual(open_res.returncode, 0, "open (LaunchServices) must be denied by macOS Seatbelt")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt live hardening regression test")
+    def test_seatbelt_hardening_symlink_mdfind_sysctl_cfprefs_hosts_and_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-seatbelt-hard-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "test_ok.py").write_text(
+                "import tempfile, unittest\n"
+                "class Demo(unittest.TestCase):\n"
+                "    def test_tmp(self):\n"
+                "        with tempfile.TemporaryDirectory() as d:\n"
+                "            self.assertTrue(bool(d))\n",
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="seatbelt-hardening",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            # 0. python3 -m unittest runs cleanly offline inside hardened Seatbelt.
+            ut_res = run_in_masked_sandbox(
+                [sys.executable, "-m", "unittest", "discover", "-s", "."],
+                config=cfg,
+                allow_network=False,
+                timeout_s=15.0,
+            )
+            self.assertEqual(ut_res.returncode, 0, f"unittest failed in hardened Seatbelt: {ut_res.stderr!r}")
+
+            # 1. os.symlink() inside mirror_root fails with PermissionError (EPERM) at kernel level.
+            sym_res = run_in_masked_sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    "import errno, os\n"
+                    "try:\n"
+                    "    os.symlink('/etc/passwd', 'evil_symlink')\n"
+                    "    raise SystemExit(0)\n"
+                    "except PermissionError as exc:\n"
+                    "    print('EPERM_OK', exc.errno == errno.EPERM)\n"
+                    "    raise SystemExit(42)\n",
+                ],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertEqual(sym_res.returncode, 42, f"Expected EPERM on symlink: out={sym_res.stdout!r} err={sym_res.stderr!r}")
+            self.assertIn("EPERM_OK True", sym_res.stdout)
+            self.assertFalse((mir / "evil_symlink").is_symlink())
+
+            # 2. Spotlight mdfind is blocked by default-deny mach-lookup (nonzero or 0 results leaked).
+            md_res = run_in_masked_sandbox(
+                ["mdfind", "kMDItemFSName == '*.py'"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertTrue(
+                md_res.returncode != 0 or md_res.stdout.strip() == "",
+                f"mdfind must fail or return 0 matches inside Seatbelt, got rc={md_res.returncode} out={md_res.stdout[:200]!r}",
+            )
+
+            # 3. sysctl KERN_PROCARGS2 on parent PID fails with -1 / EPERM inside Seatbelt.
+            sys_res = run_in_masked_sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import ctypes, errno\n"
+                    f"libc = ctypes.CDLL(None, use_errno=True)\n"
+                    f"mib = (ctypes.c_int * 3)(1, 49, {os.getpid()})\n"
+                    f"buf = ctypes.create_string_buffer(4096)\n"
+                    f"sz = ctypes.c_size_t(4096)\n"
+                    f"ret = libc.sysctl(mib, 3, buf, ctypes.byref(sz), None, 0)\n"
+                    f"print('RET', ret, 'ERRNO', ctypes.get_errno(), 'EPERM', errno.EPERM)\n"
+                    f"assert ret == -1 and ctypes.get_errno() == errno.EPERM\n",
+                ],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertEqual(sys_res.returncode, 0, f"sysctl KERN_PROCARGS2 was not kernel-denied: {sys_res.stdout!r} {sys_res.stderr!r}")
+
+            # 4. /etc/hosts, /Library/Preferences, and CFPreferencesCopyAppValue fail inside Seatbelt.
+            hosts_res = run_in_masked_sandbox(
+                [sys.executable, "-c", "open('/etc/hosts', 'r').read()"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(hosts_res.returncode, 0, "/etc/hosts read must be denied by Seatbelt")
+            self.assertIn("PermissionError", hosts_res.stderr)
+
+            prefs_dir_res = run_in_masked_sandbox(
+                [sys.executable, "-c", "import os; os.listdir('/Library/Preferences')"],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertNotEqual(prefs_dir_res.returncode, 0, "/Library/Preferences must be denied by Seatbelt")
+            self.assertIn("PermissionError", prefs_dir_res.stderr)
+
+            cfprefs_res = run_in_masked_sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    "import ctypes\n"
+                    "cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')\n"
+                    "cf.CFStringCreateWithCString.restype = ctypes.c_void_p\n"
+                    "cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]\n"
+                    "cf.CFPreferencesCopyAppValue.restype = ctypes.c_void_p\n"
+                    "cf.CFPreferencesCopyAppValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]\n"
+                    "k = cf.CFStringCreateWithCString(None, b'FXPreferredViewStyle', 0x08000100)\n"
+                    "a = cf.CFStringCreateWithCString(None, b'com.apple.finder', 0x08000100)\n"
+                    "v = cf.CFPreferencesCopyAppValue(k, a)\n"
+                    "assert v is None, f'Expected None, got {v}'\n"
+                    "print('CFPREFS_DENIED_OK')\n",
+                ],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertEqual(cfprefs_res.returncode, 0, f"CFPreferencesCopyAppValue leaked: {cfprefs_res.stdout!r} {cfprefs_res.stderr!r}")
+            self.assertIn("CFPREFS_DENIED_OK", cfprefs_res.stdout)
+
+            # 5. HOME and TMPDIR do NOT leak real host home or host per-user TMPDIR.
+            real_home = str(Path.home())
+            real_tmpdir = os.environ.get("TMPDIR", "")
+            env_res = run_in_masked_sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({"
+                    "'HOME': os.environ.get('HOME'), "
+                    "'TMPDIR': os.environ.get('TMPDIR'), "
+                    "'PYTHONNOUSERSITE': os.environ.get('PYTHONNOUSERSITE'), "
+                    "'PYTHONDONTWRITEBYTECODE': os.environ.get('PYTHONDONTWRITEBYTECODE')"
+                    "}))",
+                ],
+                config=cfg,
+                allow_network=False,
+                timeout_s=10.0,
+            )
+            self.assertEqual(env_res.returncode, 0, env_res.stderr)
+            seen_env = json.loads(env_res.stdout.strip())
+            self.assertEqual(seen_env["HOME"], "/var/empty")
+            self.assertNotEqual(seen_env["HOME"], real_home)
+            self.assertNotIn(real_home, seen_env["TMPDIR"] or "")
+            if real_tmpdir:
+                self.assertNotEqual(seen_env["TMPDIR"], real_tmpdir)
+            self.assertEqual(seen_env["PYTHONNOUSERSITE"], "1")
+            self.assertEqual(seen_env["PYTHONDONTWRITEBYTECODE"], "1")
+            # Ephemeral TMPDIR is cleaned up after sandbox execution completes.
+            self.assertFalse(Path(seen_env["TMPDIR"]).exists())
 
     def test_sync_preserves_source_mtime_with_atomic_0600_nofollow(self) -> None:
         with tempfile.TemporaryDirectory() as td:

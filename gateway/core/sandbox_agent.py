@@ -34,6 +34,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -84,9 +85,12 @@ from .masked_mirror import (
     _isolate_redaction_markers,
     _restore_wikilinks_from_mirror,
     _unmask_mirror_relpath,
+    cleanup_mirror_symlinks,
     hard_redact_mirror_text,
     inspect_mirror_diff,
+    list_mirror_symlinks,
     run_in_masked_sandbox,
+    validate_sandbox_exec_argv,
 )
 from .rules_inheritance import (
     DEFAULT_MAX_RULES_CHARS,
@@ -732,8 +736,8 @@ def _safe_rel(raw):
     if p != ROOT and not str(p).startswith(str(ROOT) + os.sep):
         raise ValueError("path escapes mirror_root")
     parts = Path(rel).parts
-    if any(part == ".git" for part in parts):
-        raise ValueError("access to .git is forbidden")
+    if any(part.lower() in (".git", ".agents") for part in parts):
+        raise ValueError("access to .git or .agents is forbidden")
     return rel
 
 def _run_list_dir(args):
@@ -744,7 +748,7 @@ def _run_list_dir(args):
     limit = max(1, min(200, int(args.get("max_entries", 120))))
     items = []
     for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower())):
-        if entry.name == ".git":
+        if entry.name.lower() in (".git", ".agents"):
             continue
         if entry.is_symlink():
             continue
@@ -772,7 +776,7 @@ def _run_find_files(args):
     is_glob = any(ch in pat for ch in "*?[")
     matches = []
     for cur, dirs, files in os.walk(base, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != ".git")
+        dirs[:] = sorted(d for d in dirs if d.lower() not in (".git", ".agents"))
         for fn in sorted(files):
             fp = Path(cur) / fn
             if fp.is_symlink():
@@ -826,7 +830,7 @@ def _run_grep(args):
         _scan_file(base)
     else:
         for cur, dirs, files in os.walk(base, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d != ".git")
+            dirs[:] = sorted(d for d in dirs if d.lower() not in (".git", ".agents"))
             for fn in sorted(files):
                 _scan_file(Path(cur) / fn)
                 if len(hits) >= limit:
@@ -867,7 +871,7 @@ def _run_edit_file(args, allow_edits):
     if not allow_edits:
         return {"ok": False, "error_code": "read_only_mode", "output": "edit_file is disabled in read-only sandbox mode"}
     rel = _safe_rel(args.get("path", ""))
-    if rel == "." or rel == "_live" or rel.startswith("_live/"):
+    if rel == "." or any(part.lower() in (".git", "_live", ".agents") for part in Path(rel).parts):
         return {"ok": False, "error_code": "read_only_mode", "output": f"Refusing edit to read-only path: {rel}"}
     fp = ROOT / rel
     if fp.is_symlink():
@@ -937,7 +941,7 @@ def _build_workspace_inventory(ws: SandboxWorkspace, *, max_top_entries: int = 3
     top_files: list[str] = []
     try:
         for entry in sorted(os.scandir(root), key=lambda e: e.name.lower()):
-            if entry.name == ".git" or entry.is_symlink():
+            if entry.name.lower() in (".git", ".agents") or entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
                 top_dirs.append(f"{entry.name}/")
@@ -1759,10 +1763,10 @@ def _build_sandbox_system_prompt(
             '- `run_tests`: `{"tool":"run_tests","args":{"workspace":"<name>","runner":"python_unittest|python_compile|node_test","target":"rel/test_file"}}` '
             "(runs offline inside OS Seatbelt sandbox locked to the masked mirror)"
         )
-    if config.allow_exec:
+    if config.allow_exec and config.allow_edits and config.edit_approval_mode != "read_only":
         tools_desc.append(
-            '- `sandbox_exec`: `{"tool":"sandbox_exec","args":{"workspace":"<name>","command":"python3 -m unittest","cwd":"."}}` '
-            "(runs shell/Python/build/test commands strictly inside the offline OS-locked masked mirror sandbox; output is scrubbed and masked)"
+            '- `sandbox_exec`: `{"tool":"sandbox_exec","args":{"workspace":"<name>","argv":["python3","-m","unittest"],"cwd":"."}}` '
+            "(runs validated build/test argv commands strictly inside the offline OS-locked masked mirror sandbox; output is scrubbed and masked)"
         )
     if config.prefer_deterministic_tables and has_table_analyze:
         tools_desc.append(
@@ -3255,6 +3259,27 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
+                    if not self.config.allow_edits or self.config.edit_approval_mode == "read_only":
+                        msg = _structured_tool_error(
+                            "read_only_mode",
+                            "sandbox_exec is refused in read-only mode so sandboxed commands cannot mutate mirror files.",
+                            "Enable allow_edits (set edit_approval_mode out of 'read_only') to run sandbox_exec.",
+                            reason_code="read_only_mode",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "sandbox_exec",
+                                str(args.get("workspace") or default_ws_name).strip(),
+                                False,
+                                0.0,
+                                len(msg),
+                                detail="read_only_mode",
+                                error_code="read_only_mode",
+                            ),
+                        )
+                        continue
                     deferred_exec_calls.append((c_idx, args))
                     continue
 
@@ -3306,7 +3331,10 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
-                    if not rel_path or ".." in Path(rel_path).parts or ".git" in Path(rel_path).parts:
+                    if not rel_path or any(
+                        part == ".." or part.lower() in (".git", "_live", ".agents")
+                        for part in Path(rel_path).parts
+                    ):
                         msg = _structured_tool_error(
                             "not_found",
                             f"Invalid or unsafe table path: {rel_path!r}.",
@@ -5299,17 +5327,49 @@ class MaskedSandboxAgent:
                 ws = self._ws_by_name[ws_name]
                 raw_cmd = args.get("command")
                 raw_argv = args.get("argv")
-                if isinstance(raw_argv, list) and raw_argv and all(isinstance(x, str) and x and "\x00" not in x for x in raw_argv):
-                    exec_argv = list(raw_argv)
-                    cmd_detail = " ".join(exec_argv)[:80]
-                elif isinstance(raw_cmd, str) and raw_cmd.strip() and "\x00" not in raw_cmd:
-                    exec_argv = ["/bin/sh", "-c", raw_cmd.strip()]
-                    cmd_detail = raw_cmd.strip()[:80]
+                parsed_argv: list[str] | None = None
+                parse_err = ""
+                if isinstance(raw_argv, list):
+                    parsed_argv = raw_argv
+                elif isinstance(raw_cmd, str) and raw_cmd.strip():
+                    cmd_s = raw_cmd.strip()
+                    if any(tok in cmd_s for tok in ("\x00", "\n", "\r", "`", "$(")):
+                        parse_err = "Shell metacharacters or control characters are forbidden in sandbox_exec."
+                    else:
+                        try:
+                            lex = shlex.shlex(cmd_s, posix=True, punctuation_chars=";&|<>")
+                            lex.whitespace_split = True
+                            lex_tokens = list(lex)
+                            if any(
+                                t in (";", ";;", "&", "&&", "|", "||", "<", "<<", ">", ">>")
+                                for t in lex_tokens
+                            ):
+                                parse_err = "Shell operators (;, |, &, <, >) are forbidden in sandbox_exec; pass a clean argv list."
+                            else:
+                                parsed_argv = shlex.split(cmd_s, posix=True)
+                        except ValueError:
+                            parse_err = "Malformed shell quoting in sandbox_exec command."
                 else:
+                    parse_err = "sandbox_exec requires a non-empty `argv` list or clean `command` string."
+
+                validated_argv: tuple[str, ...] | None = None
+                if not parse_err and parsed_argv is not None:
+                    validated_argv, parse_err = validate_sandbox_exec_argv(
+                        parsed_argv,
+                        mirror_root=ws.config.mirror_root,
+                        allow_current_python_executable=True,
+                    )
+                    if validated_argv is not None:
+                        exe_base = validated_argv[0].strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+                        if exe_base in ("sh", "bash", "zsh", "dash", "csh", "tcsh", "ksh", "fish"):
+                            validated_argv = None
+                            parse_err = f"Raw shell invocation ('{exe_base}') is forbidden in sandbox_exec."
+
+                if validated_argv is None:
                     msg = _structured_tool_error(
                         "disabled_by_policy",
-                        "sandbox_exec requires a non-empty `command` string or `argv` list.",
-                        "Provide a shell command string or argv array to run inside the offline sandbox.",
+                        parse_err or "Invalid sandbox_exec argv.",
+                        "Provide a validated argv list (no shell metacharacters, no protected/outside paths).",
                     )
                     outputs_by_idx[c_idx] = (
                         msg,
@@ -5326,6 +5386,9 @@ class MaskedSandboxAgent:
                     )
                     continue
 
+                exec_argv = list(validated_argv)
+                cmd_detail = " ".join(exec_argv)[:80]
+
                 rel_cwd = str(args.get("cwd") or ".").strip().replace("\\", "/")
                 if rel_cwd in ("", ".", "./"):
                     rel_cwd = "."
@@ -5334,8 +5397,10 @@ class MaskedSandboxAgent:
                     mir_resolved = ws.config.mirror_root.resolve()
                     cwd_target = (mir_resolved / rel_cwd).resolve()
                     if (
-                        ".." in Path(rel_cwd).parts
-                        or ".git" in Path(rel_cwd).parts
+                        any(
+                            part == ".." or part.lower() in (".git", "_live", ".agents")
+                            for part in Path(rel_cwd).parts
+                        )
                         or (cwd_target != mir_resolved and not str(cwd_target).startswith(str(mir_resolved) + os.sep))
                         or not cwd_target.is_dir()
                         or (ws.config.mirror_root / rel_cwd).is_symlink()
@@ -5402,12 +5467,51 @@ class MaskedSandboxAgent:
                     )
                     continue
 
+                # Defense-in-depth: explicitly deny sibling workspaces' source_root & state_dir.
+                ws_mir_real = Path(os.path.realpath(str(ws.config.mirror_root)))
+                sibling_deny_paths: list[Path] = []
+                for other_ws in self._ws_by_name.values():
+                    if other_ws.name == ws.name:
+                        continue
+                    for cand in (other_ws.config.source_root, other_ws.config.state_dir):
+                        cand_real = Path(os.path.realpath(str(cand)))
+                        try:
+                            cand_real.relative_to(ws_mir_real)
+                            continue
+                        except ValueError:
+                            if cand not in sibling_deny_paths:
+                                sibling_deny_paths.append(cand)
+
+                pre_symlinks = list_mirror_symlinks(ws.config.mirror_root)
                 sb_e = run_in_masked_sandbox(
                     exec_argv,
                     config=ws.config,
+                    deny_paths=tuple(sibling_deny_paths),
                     timeout_s=eff_to,
                     allow_network=False,
                 )
+                removed_symlinks = cleanup_mirror_symlinks(ws.config.mirror_root, ignore_relpaths=pre_symlinks)
+                if removed_symlinks:
+                    msg = _structured_tool_error(
+                        "disabled_by_policy",
+                        "sandbox_exec created symlink(s) inside the mirror; removed and blocked fail-closed.",
+                        "Do not create symlinks inside masked mirror workspaces.",
+                        reason_code="symlink_created",
+                    )
+                    outputs_by_idx[c_idx] = (
+                        msg,
+                        SandboxToolStep(
+                            turn_idx,
+                            "sandbox_exec",
+                            ws_name,
+                            False,
+                            (time.monotonic() - t_ex) * 1000.0,
+                            len(msg),
+                            detail="symlink_created",
+                            error_code="disabled_by_policy",
+                        ),
+                    )
+                    continue
                 rc_e, out_e, err_e, to_e = sb_e.returncode, sb_e.stdout, sb_e.stderr, sb_e.timed_out
 
                 half_cap = max(256, self.config.max_exec_output_chars // 2)

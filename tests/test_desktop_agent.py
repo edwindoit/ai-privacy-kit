@@ -18,6 +18,7 @@ from gateway.core import desktop_agent  # noqa: E402
 from gateway.core.airlock import AirlockConfig, AirlockSession  # noqa: E402
 from gateway.core.contracts import ContractValidationError  # noqa: E402
 from gateway.core.desktop_agent import (  # noqa: E402
+    DEFAULT_BLOCKED_DESKTOP_APPS,
     DESKTOP_SNAPSHOT_CLOSE_TAG,
     DESKTOP_SNAPSHOT_OPEN_TAG,
     DesktopAction,
@@ -372,6 +373,76 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
         )
         self.assertEqual(dec_sec.decision, "needs_confirmation")
         self.assertIn("secure_field", dec_sec.matched_triggers)
+
+    def test_default_blocked_apps_and_sensitive_shortcut_chords(self) -> None:
+        cfg_default = DesktopAgentConfig(mode="interactive_confirm")
+        for must_block in (
+            "Obsidian",
+            "Terminal",
+            "Terminal.app",
+            "iTerm2",
+            "Keychain Access",
+            "Bitwarden",
+            "1Password",
+            "Passwords",
+            "System Settings",
+            "System Preferences",
+            "Finder",
+            "T3",
+            "T3 Code",
+            "Activity Monitor",
+            "Console",
+            "Disk Utility",
+        ):
+            snap_b = DesktopSnapshot(app_name=must_block, window_title="Window")
+            dec_b = check_desktop_action_safety(
+                DesktopAction(kind="inspect"), snap_b, cfg_default
+            )
+            self.assertFalse(dec_b.allowed, f"Expected {must_block!r} to be blocked by default")
+            self.assertEqual(dec_b.decision, "block")
+            self.assertIn("app_policy", dec_b.matched_triggers)
+
+            dec_focus = check_desktop_action_safety(
+                DesktopAction(kind="focus_app", app_name=must_block), None, cfg_default
+            )
+            self.assertEqual(dec_focus.decision, "block")
+
+        # User-provided blocked_apps merges with DEFAULT_BLOCKED_DESKTOP_APPS by default.
+        cfg_merged = DesktopAgentConfig(mode="inspect", blocked_apps=("CustomPrivateApp",))
+        self.assertIn("obsidian", cfg_merged.blocked_apps)
+        self.assertIn("terminal", cfg_merged.blocked_apps)
+        self.assertIn("customprivateapp", cfg_merged.blocked_apps)
+        for app in DEFAULT_BLOCKED_DESKTOP_APPS:
+            self.assertIn(app, cfg_merged.blocked_apps)
+
+        # Sensitive shortcut chords ALWAYS require explicit confirmation (even on a safe app/textbox).
+        snap_safe = DesktopSnapshot(
+            app_name="NotesApp",
+            window_title="Scratchpad",
+            nodes=(
+                DesktopNode(ref="n1", role="AXTextField", title="Notes", focused=True),
+            ),
+        )
+        for chord, expected_trigger in (
+            ("Cmd+V", "shortcut:paste"),
+            ("Ctrl+V", "shortcut:paste"),
+            ("⌘V", "shortcut:paste"),
+            ("Cmd+O", "shortcut:open"),
+            ("Ctrl+O", "shortcut:open"),
+            ("Cmd+Shift+G", "shortcut:go_to_folder"),
+            ("⌘⇧G", "shortcut:go_to_folder"),
+            ("Cmd+Space", "shortcut:spotlight"),
+            ("Cmd+Tab", "shortcut:app_switch"),
+            ("Cmd+Q", "shortcut:quit"),
+            ("Cmd+W", "shortcut:close_window"),
+        ):
+            dec_ch = check_desktop_action_safety(
+                DesktopAction(kind="press_key", key=chord), snap_safe, cfg_default
+            )
+            self.assertFalse(dec_ch.allowed, f"Expected shortcut {chord!r} to require confirmation")
+            self.assertEqual(dec_ch.decision, "needs_confirmation")
+            self.assertTrue(dec_ch.requires_confirmation)
+            self.assertIn(expected_trigger, dec_ch.matched_triggers)
 
 
 if __name__ == "__main__":

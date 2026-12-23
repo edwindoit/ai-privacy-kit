@@ -1089,6 +1089,126 @@ class PolicyModeRunnerTests(unittest.TestCase):
         self.assertNotIn("nl91", res.minimized_query.lower())
         self.assertIn("vat rate", res.minimized_query.lower())
 
+    def test_fetch_public_page_pins_validated_ip_preventing_dns_rebinding_toctou(self) -> None:
+        import socket
+        import ssl
+        from unittest import mock
+
+        dns_calls: list[tuple[str, int]] = []
+        conn_records: list[dict[str, Any]] = []
+
+        def fake_getaddrinfo(host: str, port: int, *args: Any, **kwargs: Any) -> list[Any]:
+            dns_calls.append((host, int(port)))
+            if host == "rebind.example":
+                # Simulate DNS rebinding: first resolution is public, any second resolution would return loopback!
+                if len(dns_calls) == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+            if host == "hop2.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", int(port)))]
+            if host == "internal-rebind.example":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port)))]
+            raise OSError("unexpected host")
+
+        class _FakeResp:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+                self.status = status
+                self._headers = {k.lower(): v for k, v in headers.items()}
+                self._body = body
+
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                return self._headers.get(name.lower(), default)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+        class _FakePinnedHTTPSConnection:
+            def __init__(
+                self,
+                pinned_ip: str,
+                *,
+                server_hostname: str,
+                port: int = 443,
+                timeout: float = 10.0,
+                context: ssl.SSLContext | None = None,
+            ) -> None:
+                self.pinned_ip = pinned_ip
+                self.server_hostname = server_hostname
+                self.port = port
+                self.context = context
+                self.sent_headers: dict[str, str] = {}
+                self.target_path = ""
+                conn_records.append(
+                    {
+                        "pinned_ip": pinned_ip,
+                        "server_hostname": server_hostname,
+                        "port": port,
+                        "check_hostname": bool(context.check_hostname) if context else False,
+                        "verify_mode": context.verify_mode if context else None,
+                        "headers": self.sent_headers,
+                    }
+                )
+
+            def putrequest(self, method: str, target: str, **kwargs: Any) -> None:
+                self.target_path = target
+
+            def putheader(self, key: str, value: str) -> None:
+                self.sent_headers[key] = value
+
+            def endheaders(self) -> None:
+                return None
+
+            def getresponse(self) -> _FakeResp:
+                if self.target_path == "/redirect-public":
+                    return _FakeResp(302, {"Location": "https://hop2.example/final"}, b"")
+                if self.target_path == "/redirect-ssrf":
+                    return _FakeResp(302, {"Location": "https://internal-rebind.example/admin"}, b"")
+                return _FakeResp(
+                    200,
+                    {"Content-Type": "text/html"},
+                    b"<html><head><title>Pinned</title></head><body><p>Hello pinned IP</p></body></html>",
+                )
+
+            def close(self) -> None:
+                return None
+
+        client = PrivacyWebSearchClient(WebSearchConfig(policy_mode="auto_minimize"))
+
+        # 1. Single hop: getaddrinfo called ONCE; connection pinned to 93.184.216.34 with Host & SNI + cert verification.
+        with mock.patch("gateway.core.web_search.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            with mock.patch("gateway.core.web_search._PinnedHTTPSConnection", _FakePinnedHTTPSConnection):
+                res = client.fetch_public_page("https://rebind.example/page")
+
+        self.assertTrue(res["ok"], res)
+        self.assertIn("Hello pinned IP", res["text"])
+        self.assertEqual(len(dns_calls), 1, f"Expected exactly 1 DNS lookup, got {dns_calls}")
+        self.assertEqual(conn_records[0]["pinned_ip"], "93.184.216.34")
+        self.assertEqual(conn_records[0]["server_hostname"], "rebind.example")
+        self.assertEqual(conn_records[0]["headers"]["Host"], "rebind.example")
+        self.assertTrue(conn_records[0]["check_hostname"])
+        self.assertEqual(conn_records[0]["verify_mode"], ssl.CERT_REQUIRED)
+
+        # 2. Public redirect re-validates and re-pins the second hop (1 lookup per hop).
+        dns_calls.clear()
+        conn_records.clear()
+        with mock.patch("gateway.core.web_search.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            with mock.patch("gateway.core.web_search._PinnedHTTPSConnection", _FakePinnedHTTPSConnection):
+                res_redir = client.fetch_public_page("https://rebind.example/redirect-public")
+        self.assertTrue(res_redir["ok"], res_redir)
+        self.assertEqual([c[0] for c in dns_calls], ["rebind.example", "hop2.example"])
+        self.assertEqual([r["pinned_ip"] for r in conn_records], ["93.184.216.34", "93.184.216.35"])
+        self.assertEqual([r["server_hostname"] for r in conn_records], ["rebind.example", "hop2.example"])
+
+        # 3. Redirect to internal/private host is re-validated and blocked fail-closed before connecting!
+        dns_calls.clear()
+        conn_records.clear()
+        with mock.patch("gateway.core.web_search.socket.getaddrinfo", side_effect=fake_getaddrinfo):
+            with mock.patch("gateway.core.web_search._PinnedHTTPSConnection", _FakePinnedHTTPSConnection):
+                res_ssrf = client.fetch_public_page("https://rebind.example/redirect-ssrf")
+        self.assertFalse(res_ssrf["ok"])
+        self.assertEqual(res_ssrf["status"], "ssrf_blocked")
+        self.assertEqual(len(conn_records), 1, "Must NEVER open connection to private redirect target")
+
 
 if __name__ == "__main__":
     unittest.main()

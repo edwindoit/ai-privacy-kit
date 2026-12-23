@@ -63,6 +63,7 @@ from .contracts import (
     CoreGatewayError,
     SchemaExecutionError,
     SchemaLeakError,
+    SensitivityLevel,
     SqlPolicyViolationError,
 )
 from .control_center import (
@@ -88,9 +89,17 @@ from .masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
     ProjectPseudonymStore,
+    SANDBOX_EXEC_DENIED_COMMANDS,
     SandboxRunResult,
+    _ALWAYS_SKIP_DIRS,
+    _is_hard_locked_secret_file,
+    _matches_strict_allowlist,
+    classify_note_sensitivity,
+    cleanup_mirror_symlinks,
     hard_redact_mirror_text,
+    list_mirror_symlinks,
     run_in_masked_sandbox,
+    validate_sandbox_exec_argv,
 )
 from .schema_exec import (
     execute_restricted_sqlite,
@@ -216,21 +225,8 @@ _SANDBOX_FLAG_OUTSIDE_PATH_RE = re.compile(
 )
 _SANDBOX_TILDE_REF_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])~(?:[A-Za-z0-9._-]+)?(?:/|\\|$)")
 _SANDBOX_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])[A-Za-z]:[/\\]")
-_SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = frozenset({
-    "osascript",
-    "open",
-    "pbpaste",
-    "pbcopy",
-    "security",
-    "launchctl",
-    "defaults",
-    "plutil",
-    "curl",
-    "wget",
-    "nc",
-    "ssh",
-    "scp",
-})
+_SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = SANDBOX_EXEC_DENIED_COMMANDS
+_ALWAYS_SKIP_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in _ALWAYS_SKIP_DIRS)
 _REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED(?:_\d+)?\]")
 _SIGNATURE_TEXT_STRIP_RE = re.compile(
     r"(?:;\s*)?(?:explicit\s+)?(?:confirmation\s+required\s+)?for\s+(?:action\s+)?signature\s+[0-9a-f]{8,64}\.?",
@@ -300,6 +296,21 @@ _STRICT_PATH_TOKENS: frozenset[str] = frozenset({
     "secrets",
     "secret",
     "credentials",
+    "persoonlijk",
+    "bloed",
+    "bloedonderzoek",
+    "medisch",
+    "gezondheid",
+    "huisarts",
+    "ziekenhuis",
+    "belasting",
+    "fiscaal",
+    "paspoort",
+    "bsn",
+    "salaris",
+    "diagnose",
+    "recept",
+    "patient",
 })
 _CLOUD_TEXT_PERSON_RE = re.compile(
     r"\b(?:from|for|with|by|to|sender|recipient|user|client|customer|patient|contact|author|owner)[ \t]+"
@@ -764,15 +775,42 @@ def _normalize_relative_path(raw: Any) -> tuple[str | None, str]:
         parts.append(part)
     if not parts:
         return None, "path must reference a file inside the workspace."
-    if parts[0].lower() == ".git":
-        return None, "access to '.git' paths is not allowed."
+    for part in parts:
+        low_part = part.lower()
+        if low_part in (".git", "_live", ".agents"):
+            return None, f"access to protected '{low_part}' paths is not allowed."
     return "/".join(parts), ""
 
 
+def _has_hidden_or_skipped_segment(rel_path: str) -> bool:
+    """Return True if any path segment starts with '.' or matches `_ALWAYS_SKIP_DIRS`."""
+    for part in Path(rel_path).parts:
+        if not part:
+            continue
+        if part.startswith(".") or part.lower() in _ALWAYS_SKIP_DIRS_LOWER:
+            return True
+    return False
+
+
+def _matches_case_insensitive_allowlist(rel_path: str, allowlist: Sequence[str]) -> bool:
+    if not allowlist:
+        return False
+    if _matches_strict_allowlist(rel_path, allowlist):
+        return True
+    low_rel = rel_path.lower()
+    low_allow = tuple(str(p).lower() for p in allowlist if str(p).strip())
+    if _matches_strict_allowlist(low_rel, low_allow):
+        return True
+    return any(fnmatch.fnmatch(low_rel, pat) for pat in low_allow)
+
+
 def _is_strict_relpath(rel_path: str, *, allowlist: Sequence[str] = ()) -> bool:
-    for pat in allowlist:
-        if pat and fnmatch.fnmatch(rel_path.lower(), pat.lower()):
-            return False
+    if _is_hard_locked_secret_file(rel_path):
+        return True
+    if _matches_case_insensitive_allowlist(rel_path, allowlist):
+        return False
+    if classify_note_sensitivity(rel_path, "") == SensitivityLevel.STRICT:
+        return True
     parts = [p.lower() for p in rel_path.split("/") if p]
     for seg in parts[:-1]:
         tokens = set(re.findall(r"[a-z0-9]+", seg))
@@ -1256,89 +1294,7 @@ def _validate_sandbox_exec_argv(
     mirror_root: Path | None = None,
 ) -> tuple[tuple[str, ...] | None, str]:
     """Validate ``sandbox_exec`` argv strictly (never ``shell=True``, no protected/external paths)."""
-    if isinstance(raw_argv, (str, bytes, bytearray)):
-        return None, "argv must be a list of non-empty strings (shell command strings are forbidden)."
-    if not isinstance(raw_argv, (list, tuple)) or not raw_argv:
-        return None, "argv must be a non-empty list of strings."
-    if len(raw_argv) > MAX_SANDBOX_EXEC_ARGS:
-        return None, f"argv exceeds maximum argument count ({MAX_SANDBOX_EXEC_ARGS})."
-
-    argv: list[str] = []
-    total_chars = 0
-    mir_resolved = mirror_root.resolve() if mirror_root is not None else None
-
-    for idx, item in enumerate(raw_argv):
-        if not isinstance(item, str):
-            return None, "Every argv element must be a string."
-        if "\x00" in item:
-            return None, "argv must not contain NUL bytes."
-        if not item or not item.strip():
-            return None, "argv must not contain empty arguments."
-        if idx == 0:
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
-                return None, "argv[0] must not contain control characters."
-            if item.strip().startswith("-"):
-                return None, "argv[0] must be an executable name or relative script, not a flag."
-            exe_basename = item.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
-            if exe_basename in _SANDBOX_EXEC_DENIED_COMMANDS:
-                return None, f"argv[0] executable '{exe_basename}' is blocked by sandbox_exec security policy."
-
-        total_chars += len(item)
-        if total_chars > MAX_SANDBOX_EXEC_TOTAL_CHARS:
-            return None, f"argv exceeds maximum total character length ({MAX_SANDBOX_EXEC_TOTAL_CHARS})."
-
-        norm = item.replace("\\", "/")
-        unq = _unquote_deep(norm)
-        for variant in (item, norm, unq):
-            if _SANDBOX_PROTECTED_REF_RE.search(variant):
-                return None, "argv must not reference protected paths (.git, _live, or .agents)."
-            if _SANDBOX_PARENT_TRAVERSAL_RE.search(variant):
-                return None, "argv must not contain parent directory traversal ('..')."
-            stripped_v = variant.strip()
-            if (
-                stripped_v.startswith(("/", "\\", "~"))
-                or _SANDBOX_FLAG_OUTSIDE_PATH_RE.search(variant)
-                or _SANDBOX_TILDE_REF_RE.search(variant)
-                or _SANDBOX_WIN_DRIVE_RE.search(variant)
-                or _LOCAL_PATH_CHECK_RE.search(variant)
-            ):
-                return None, "argv must not pass absolute, home-relative, or outside-mirror paths."
-
-        # If a mirror is mounted and the arg (or flag RHS) looks like a relative path inside it,
-        # reject symlinks or resolved paths escaping the mirror.
-        if mirror_root is not None and mir_resolved is not None and len(item) <= 256:
-            path_cands: list[str] = []
-            if not item.startswith("-") and not any(ch.isspace() for ch in item):
-                path_cands.append(norm)
-            elif item.startswith("-") and "=" in item:
-                rhs = norm.split("=", 1)[1].strip()
-                if rhs and not any(ch.isspace() for ch in rhs):
-                    path_cands.append(rhs)
-            for cand_norm in path_cands:
-                parts = [p for p in cand_norm.split("/") if p and p != "."]
-                cur = mirror_root
-                for part in parts:
-                    cur = cur / part
-                    try:
-                        st = os.lstat(cur)
-                    except OSError:
-                        break
-                    if stat.S_ISLNK(st.st_mode):
-                        return None, "argv must not reference symlink paths inside the workspace."
-                try:
-                    cand_res = (mirror_root / cand_norm).resolve()
-                except OSError:
-                    cand_res = None
-                if (
-                    cand_res is not None
-                    and cand_res != mir_resolved
-                    and not str(cand_res).startswith(str(mir_resolved) + os.sep)
-                ):
-                    return None, "argv path escapes the mounted mirror."
-
-        argv.append(item)
-
-    return tuple(argv), ""
+    return validate_sandbox_exec_argv(raw_argv, mirror_root=mirror_root)
 
 
 def _normalize_workspaces(
@@ -4351,6 +4307,15 @@ class PrivacyMcpHandlers:
 
         ws: _WorkspaceEntry | None = None
         target_path: Path | None = None
+        real_rel = rel_path
+        if _has_hidden_or_skipped_segment(rel_path):
+            return self._safe_policy_error(
+                "read_image", "sandbox", "disabled_by_policy",
+                "Image resides in a hidden or skipped directory and cannot be read via cloud MCP (0 raw pixels sent).",
+                "Provide an image outside hidden dot-directories and build/agent metadata folders.",
+                settings=settings, collector=collector,
+                extra={"raw_pixels_sent": 0, "reason_code": "hidden_or_skipped_path"},
+            )
         if self._workspaces:
             ws, ws_err = self._resolve_workspace(args.get("workspace"))
             if ws is None:
@@ -4366,6 +4331,14 @@ class PrivacyMcpHandlers:
                 if store is not None
                 else rel_path
             )
+            if _has_hidden_or_skipped_segment(real_rel):
+                return self._safe_policy_error(
+                    "read_image", "sandbox", "disabled_by_policy",
+                    "Image resides in a hidden or skipped directory and cannot be read via cloud MCP (0 raw pixels sent).",
+                    "Provide an image outside hidden dot-directories and build/agent metadata folders.",
+                    settings=settings, collector=collector,
+                    extra={"raw_pixels_sent": 0, "reason_code": "hidden_or_skipped_path"},
+                )
             if store is not None:
                 meta = store.file_manifest.get(real_rel)
                 if isinstance(meta, Mapping) and meta.get("excluded_strict"):
@@ -4374,17 +4347,36 @@ class PrivacyMcpHandlers:
                         "Image is protected by STRICT privacy policy (0 raw pixels sent).",
                         "Keep STRICT images local-only.",
                         settings=settings, collector=collector,
+                        extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
                     )
-            if settings.mirror_exclude_strict and _is_strict_relpath(
-                real_rel, allowlist=settings.mirror_strict_allowlist
+
+        # Hard-locked secret/credential files MUST ALWAYS fail closed BEFORE mirror_strict_allowlist.
+        if _is_hard_locked_secret_file(real_rel) or _is_hard_locked_secret_file(rel_path):
+            return self._safe_policy_error(
+                "read_image", "sandbox", "disabled_by_policy",
+                "Image matches a hard-locked secret/credential path and can never be read via cloud MCP (0 raw pixels sent).",
+                "Keep secret/credential screenshots strictly local-only.",
+                settings=settings, collector=collector,
+                extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
+            )
+
+        is_allowlisted = _matches_case_insensitive_allowlist(
+            real_rel, settings.mirror_strict_allowlist
+        )
+        if settings.mirror_exclude_strict and not is_allowlisted:
+            if (
+                classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
+                or _is_strict_relpath(real_rel, allowlist=())
             ):
                 return self._safe_policy_error(
                     "read_image", "sandbox", "disabled_by_policy",
                     "Image is in a STRICT privacy folder and cannot be sent via cloud MCP (0 raw pixels sent).",
                     "Add an explicit allowlist entry or inspect the image locally.",
                     settings=settings, collector=collector,
+                    extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
                 )
 
+        if ws is not None:
             # Locate image safely inside mirror_root or source_root without following symlinks.
             for root_dir in (ws.mirror_root, ws.source_root):
                 if root_dir is None:
@@ -4433,7 +4425,9 @@ class PrivacyMcpHandlers:
                 )
 
             if isinstance(cb_res, ImageReadResult):
-                return self._finalize_image_read_result(cb_res, settings, collector)
+                return self._finalize_image_read_result(
+                    cb_res, settings, collector, real_rel=real_rel, is_allowlisted=is_allowlisted
+                )
             if isinstance(cb_res, Mapping):
                 st_img = str(cb_res.get("status") or ("local_vision" if cb_res.get("ok", True) else "error"))
                 if st_img == "blocked":
@@ -4458,9 +4452,26 @@ class PrivacyMcpHandlers:
                         "Start a local Vision/OCR model to inspect images.",
                         settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
                     )
+                extracted_check_txt = str(
+                    cb_res.get("extracted_text") or cb_res.get("text") or cb_res.get("masked_text") or ""
+                )
                 raw_txt = str(cb_res.get("masked_text") or cb_res.get("text") or "")
             else:
-                raw_txt = str(cb_res or "")
+                extracted_check_txt = str(cb_res or "")
+                raw_txt = extracted_check_txt
+
+            if _is_hard_locked_secret_file(real_rel, extracted_check_txt) or (
+                settings.mirror_exclude_strict
+                and not is_allowlisted
+                and classify_note_sensitivity(real_rel, extracted_check_txt) == SensitivityLevel.STRICT
+            ):
+                return self._safe_policy_error(
+                    "read_image", "sandbox", "disabled_by_policy",
+                    "Extracted image content classified as STRICT privacy data and blocked from cloud MCP (0 raw pixels and 0 text sent).",
+                    "Keep STRICT images local-only or explicitly allowlist non-secret files.",
+                    settings=settings, collector=collector,
+                    extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
+                )
 
             try:
                 masked_txt = self._scrub_and_mask_text(raw_txt, settings=settings, collector=collector)
@@ -4513,13 +4524,18 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
             )
 
-        return self._finalize_image_read_result(res, settings, collector)
+        return self._finalize_image_read_result(
+            res, settings, collector, real_rel=real_rel, is_allowlisted=is_allowlisted
+        )
 
     def _finalize_image_read_result(
         self,
         res: ImageReadResult,
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
+        *,
+        real_rel: str = "",
+        is_allowlisted: bool = False,
     ) -> McpToolResult:
         # Record permanently removed items from VisionReader.
         for lbl, cnt in (res.permanently_removed_counts or {}).items():
@@ -4527,6 +4543,20 @@ class PrivacyMcpHandlers:
                 collector.record_item(lbl, f"[image_{lbl.lower()}]", f"[{lbl}_REDACTED]", "stripped")
 
         if res.status in ("local_vision", "local_ocr"):
+            extracted_probe = res.extracted_text or res.masked_text or ""
+            rel_probe = real_rel or "attached_image.png"
+            if _is_hard_locked_secret_file(rel_probe, extracted_probe) or (
+                settings.mirror_exclude_strict
+                and not is_allowlisted
+                and classify_note_sensitivity(rel_probe, extracted_probe) == SensitivityLevel.STRICT
+            ):
+                return self._safe_policy_error(
+                    "read_image", "sandbox", "disabled_by_policy",
+                    "Extracted image content classified as STRICT privacy data and blocked from cloud MCP (0 raw pixels and 0 text sent).",
+                    "Keep STRICT images local-only or explicitly allowlist non-secret files.",
+                    settings=settings, collector=collector,
+                    extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
+                )
             md = extract_image_markdown_context([res])
             try:
                 safe_md = self._scrub_and_mask_text(md, settings=settings, collector=collector)
@@ -4742,6 +4772,7 @@ class PrivacyMcpHandlers:
             )
 
         merged_deny_paths = self._merge_sandbox_deny_paths(ws, extra_deny_paths)
+        pre_symlinks = list_mirror_symlinks(ws.mirror_root) if (ws is not None and ws.mirror_root.is_dir()) else frozenset()
 
         # 5. Execute either injected callback or built-in OS Seatbelt sandbox (fail-closed, NO unsandboxed fallback).
         started = time.monotonic()
@@ -4905,6 +4936,18 @@ class PrivacyMcpHandlers:
             raw_stderr = sb_res.stderr or ""
             timed_out = bool(sb_res.timed_out)
             elapsed_ms = float(sb_res.elapsed_ms)
+
+        # Defense-in-depth post-exec symlink sweep: reject and unlink any newly created symlink inside mirror_root.
+        if ws is not None and ws.mirror_root.is_dir():
+            removed_symlinks = cleanup_mirror_symlinks(ws.mirror_root, ignore_relpaths=pre_symlinks)
+            if removed_symlinks:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "blocked_leak",
+                    "sandbox_exec created symlink(s) inside the mirror; removed and blocked fail-closed.",
+                    "Do not create symlinks inside masked mirror workspaces.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "symlink_created"},
+                )
 
         # 6. Bound stdout & stderr (max 16 KiB each), strip Hard Safety Floor, mask PII, and leak-guard!
         stream_limit = min(

@@ -31,10 +31,12 @@ byte-identically into public repositories:
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import math
 import re
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -2362,7 +2364,8 @@ class PrivacyWebSearchClient:
         """
         if self.config.policy_mode == "off":
             return {"ok": False, "status": "disabled", "text": "", "bytes_outbound": 0, "error": "web_search_disabled"}
-        clean_url, err = _validate_public_page_url(url, resolve_dns=(resolve_dns and self._fetch_fn is None))
+        should_resolve = resolve_dns and self._fetch_fn is None
+        clean_url, err, pinned_ips = _validate_and_resolve_public_page_url(url, resolve_dns=should_resolve)
         if err is not None:
             return {"ok": False, "status": err, "text": "", "bytes_outbound": 0, "error": err}
         # Block any URL containing a configured Never-Send custom strip term (raw or percent-decoded).
@@ -2395,6 +2398,7 @@ class PrivacyWebSearchClient:
                     clean_url,
                     timeout_s=min(12.0, float(self.config.timeout_s)),
                     user_agent=DEFAULT_USER_AGENT,
+                    initial_pinned_ips=pinned_ips if should_resolve else None,
                 )
         except WebSearchSecurityError as exc:
             return {"ok": False, "status": "ssrf_blocked", "text": "", "bytes_outbound": 0, "error": str(exc)}
@@ -2461,16 +2465,21 @@ def _is_forbidden_public_ip(ip_str: str) -> bool:
     return False
 
 
-def _validate_public_page_url(raw_url: str, *, resolve_dns: bool = True) -> tuple[str, str | None]:
-    """Validate a public HTTP(S) page URL against SSRF, private/tailnet hosts, and URL leaks.
+def _validate_and_resolve_public_page_url(
+    raw_url: str,
+    *,
+    resolve_dns: bool = True,
+) -> tuple[str, str | None, tuple[str, ...]]:
+    """Validate a public HTTP(S) page URL and return ``(clean_url, error_code_or_none, pinned_ips)``.
 
-    Returns ``(clean_url, error_code_or_none)``.
+    When ``resolve_dns=True``, returns the validated public IP addresses resolved during validation
+    so callers connect directly to a pinned public IP without performing a second unpinned DNS lookup.
     """
     cleaned = (raw_url or "").strip()
     if not cleaned or len(cleaned) > 1024:
-        return "", "invalid_url"
+        return "", "invalid_url", ()
     if any(ch.isspace() for ch in cleaned):
-        return "", "invalid_url"
+        return "", "invalid_url", ()
     # Fail-closed leak guard on URL content BEFORE any DNS or HTTP request.
     if (
         TYPED_TOKEN_RE.search(cleaned)
@@ -2480,42 +2489,58 @@ def _validate_public_page_url(raw_url: str, *, resolve_dns: bool = True) -> tupl
         or _TILDE_PATH_RE.search(cleaned)
         or _detect_url_secret_spans(cleaned)
     ):
-        return "", "blocked_leak"
+        return "", "blocked_leak", ()
     try:
         parsed = urllib.parse.urlsplit(cleaned)
     except ValueError:
-        return "", "invalid_url"
+        return "", "invalid_url", ()
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        return "", "unsupported_scheme"
+        return "", "unsupported_scheme", ()
     if parsed.username or parsed.password:
-        return "", "blocked_leak"
+        return "", "blocked_leak", ()
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host or host == "localhost" or any(host.endswith(suf) for suf in _PRIVATE_HOST_SUFFIXES):
-        return "", "ssrf_blocked"
+        return "", "ssrf_blocked", ()
     port = parsed.port
     if port is not None and port not in (80, 443):
-        return "", "ssrf_blocked"
+        return "", "ssrf_blocked", ()
+
+    pinned_ips: list[str] = []
     # Direct IP literal check.
     try:
-        ipaddress.ip_address(host)
+        ip_obj = ipaddress.ip_address(host)
         if _is_forbidden_public_ip(host):
-            return "", "ssrf_blocked"
+            return "", "ssrf_blocked", ()
+        pinned_ips.append(str(ip_obj))
     except ValueError:
         if "." not in host:
-            return "", "ssrf_blocked"
+            return "", "ssrf_blocked", ()
         if resolve_dns:
             try:
-                infos = socket.getaddrinfo(host, port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(
+                    host, port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM
+                )
             except OSError:
-                return "", "dns_error"
+                return "", "dns_error", ()
             if not infos:
-                return "", "dns_error"
+                return "", "dns_error", ()
             for info in infos:
                 addr = str(info[4][0])
                 if _is_forbidden_public_ip(addr):
-                    return "", "ssrf_blocked"
-    return cleaned, None
+                    return "", "ssrf_blocked", ()
+                if addr not in pinned_ips:
+                    pinned_ips.append(addr)
+    return cleaned, None, tuple(pinned_ips)
+
+
+def _validate_public_page_url(raw_url: str, *, resolve_dns: bool = True) -> tuple[str, str | None]:
+    """Validate a public HTTP(S) page URL against SSRF, private/tailnet hosts, and URL leaks.
+
+    Returns ``(clean_url, error_code_or_none)``.
+    """
+    cleaned, err, _ips = _validate_and_resolve_public_page_url(raw_url, resolve_dns=resolve_dns)
+    return cleaned, err
 
 
 class _ReadableHtmlExtractor(HTMLParser):
@@ -2580,6 +2605,67 @@ def extract_readable_page_text(raw_html: str, *, max_chars: int = 5500) -> tuple
     return title, text[:max_chars]
 
 
+def _connect_pinned_tcp_socket(pinned_ip: str, port: int, timeout: float | None) -> socket.socket:
+    """Open a TCP socket directly to a validated IP literal with zero DNS resolution."""
+    ip_obj = ipaddress.ip_address(pinned_ip)
+    family = socket.AF_INET6 if isinstance(ip_obj, ipaddress.IPv6Address) else socket.AF_INET
+    addr = (str(ip_obj), int(port), 0, 0) if family == socket.AF_INET6 else (str(ip_obj), int(port))
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if timeout is not None:
+            sock.settimeout(timeout)
+        sock.connect(addr)
+    except Exception:
+        sock.close()
+        raise
+    return sock
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection pinned to a pre-validated public IP (prevents DNS rebinding TOCTOU)."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        *,
+        original_host: str,
+        port: int = 80,
+        timeout: float = 10.0,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._original_host = original_host
+        super().__init__(host=original_host, port=port, timeout=timeout)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_tcp_socket(self._pinned_ip, self.port, self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a pre-validated public IP with strict SNI & cert verification."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        *,
+        server_hostname: str,
+        port: int = 443,
+        timeout: float = 10.0,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        ssl_ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(host=server_hostname, port=port, timeout=timeout, context=ssl_ctx)
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_tcp_socket(self._pinned_ip, self.port, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
 def _default_public_page_fetch(
     url: str,
     *,
@@ -2587,38 +2673,103 @@ def _default_public_page_fetch(
     max_bytes: int = 250_000,
     user_agent: str = DEFAULT_USER_AGENT,
     max_redirects: int = 3,
+    initial_pinned_ips: Sequence[str] | None = None,
 ) -> tuple[int, str, bytes]:
-    """SSRF-proof public HTTP(S) GET validating every redirect hop (zero proxies)."""
+    """SSRF-proof public HTTP(S) GET pinning validated public IPs on every hop (zero proxies, zero DNS TOCTOU)."""
     cur_url = url
-    opener = build_safe_opener()
-    for _ in range(max_redirects + 1):
-        valid_url, err = _validate_public_page_url(cur_url, resolve_dns=True)
+    pre_pinned: tuple[str, ...] | None = tuple(initial_pinned_ips) if initial_pinned_ips else None
+    for hop in range(max_redirects + 1):
+        if hop == 0 and pre_pinned:
+            valid_url, err, _ = _validate_and_resolve_public_page_url(cur_url, resolve_dns=False)
+            pinned_ips = pre_pinned
+        else:
+            valid_url, err, pinned_ips = _validate_and_resolve_public_page_url(cur_url, resolve_dns=True)
         if err is not None:
             raise WebSearchSecurityError(f"Public page fetch blocked: {err}")
-        req = urllib.request.Request(
-            valid_url,
-            headers={
-                "User-Agent": user_agent,
-                "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
-                "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
-            },
-            method="GET",
-        )
+        if not pinned_ips:
+            raise WebSearchSecurityError("Public page fetch blocked: dns_error")
+
+        parsed = urllib.parse.urlsplit(valid_url)
+        scheme = (parsed.scheme or "").lower()
+        orig_host = (parsed.hostname or "").lower().rstrip(".")
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
         try:
-            with opener.open(req, timeout=timeout_s) as resp:
-                status = int(getattr(resp, "status", 200) or 200)
-                ctype = str(resp.headers.get("Content-Type") or "")
-                body = resp.read(max_bytes + 1)[:max_bytes]
-                return status, ctype, body
-        except urllib.error.HTTPError as exc:
-            code = int(getattr(exc, "code", 0) or 0)
-            if code in (301, 302, 303, 307, 308):
-                loc = exc.headers.get("Location") if exc.headers else None
-                if not loc:
-                    return code, "", b""
-                cur_url = urllib.parse.urljoin(valid_url, str(loc).strip())
+            ip_lit = ipaddress.ip_address(orig_host)
+            host_display = f"[{orig_host}]" if isinstance(ip_lit, ipaddress.IPv6Address) else orig_host
+        except ValueError:
+            host_display = orig_host
+        host_header = host_display if port == default_port else f"{host_display}:{port}"
+        target_path = parsed.path or "/"
+        if parsed.query:
+            target_path = f"{target_path}?{parsed.query}"
+
+        headers = {
+            "Host": host_header,
+            "User-Agent": user_agent,
+            "Accept": "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+            "Accept-Language": "en-US,en;q=0.9,nl;q=0.8",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+
+        last_os_err: Exception | None = None
+        resp_status: int | None = None
+        resp_ctype = ""
+        resp_loc: str | None = None
+        resp_body = b""
+
+        for pinned_ip in pinned_ips:
+            if _is_forbidden_public_ip(pinned_ip):
+                raise WebSearchSecurityError("Public page fetch blocked: ssrf_blocked")
+            conn: http.client.HTTPConnection
+            if scheme == "https":
+                conn = _PinnedHTTPSConnection(
+                    pinned_ip,
+                    server_hostname=orig_host,
+                    port=port,
+                    timeout=timeout_s,
+                    context=ssl.create_default_context(),
+                )
+            else:
+                conn = _PinnedHTTPConnection(
+                    pinned_ip,
+                    original_host=orig_host,
+                    port=port,
+                    timeout=timeout_s,
+                )
+            try:
+                conn.putrequest("GET", target_path, skip_host=True, skip_accept_encoding=True)
+                for hk, hv in headers.items():
+                    conn.putheader(hk, hv)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp_status = int(resp.status)
+                resp_ctype = str(resp.getheader("Content-Type") or "")
+                resp_loc = resp.getheader("Location")
+                if resp_status not in (301, 302, 303, 307, 308):
+                    resp_body = resp.read(max_bytes + 1)[:max_bytes]
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                last_os_err = exc
                 continue
-            return code, str(exc.headers.get("Content-Type") or "") if exc.headers else "", b""
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if resp_status is None:
+            if last_os_err is not None:
+                raise last_os_err
+            raise WebSearchSecurityError("Public page fetch blocked: connect_failed")
+
+        if resp_status in (301, 302, 303, 307, 308):
+            if not resp_loc:
+                return resp_status, "", b""
+            cur_url = urllib.parse.urljoin(valid_url, str(resp_loc).strip())
+            continue
+        return resp_status, resp_ctype, resp_body
     return 310, "", b""
 
 

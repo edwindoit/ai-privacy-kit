@@ -504,6 +504,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 config=SandboxAgentConfig(
                     max_turns=3,
                     allow_exec=True,
+                    allow_edits=True,
                     allow_unsandboxed_fallback=(sys.platform != "darwin"),
                 ),
             )
@@ -1083,6 +1084,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                     config=SandboxAgentConfig(
                         max_turns=3,
                         allow_exec=True,
+                        allow_edits=True,
                         allow_unsandboxed_fallback=True,
                         circuit_breaker_threshold=5,
                     ),
@@ -2249,6 +2251,145 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 stale_local_calls,
                 [("Summarize my allowlisted blood panel note", ("health/allowlisted-panel.md",))],
             )
+
+    def test_case_insensitive_protected_paths_and_portable_loop_sandbox_exec_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-p22-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="code-p22",
+                profile="code",
+                files={"app.py": "VALUE = 1\n", "data.csv": "k,v\na,1\n"},
+            )
+            sibling_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="vault-p22",
+                profile="vault",
+                files={"notes/info.md": "Sibling note.\n"},
+            )
+            # Add a _live snapshot file inside mirror for case-insensitive edit guard test.
+            live_dir = code_cfg.mirror_root / "_live"
+            live_dir.mkdir(exist_ok=True)
+            (live_dir / "snap.md").write_text("snapshot text\n", encoding="utf-8")
+
+            # 1. Portable Loop sandbox_exec fails closed when allow_edits=False / edit_approval_mode='read_only'.
+            for cfg_ro in (
+                SandboxAgentConfig(max_turns=3, allow_exec=True, allow_edits=False),
+                SandboxAgentConfig(max_turns=3, allow_exec=True, edit_approval_mode="read_only"),
+            ):
+                seen_ro: list[str] = []
+                t_ro = {"n": 0}
+
+                def llm_ro(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                    t_ro["n"] += 1
+                    if t_ro["n"] == 1:
+                        return json.dumps(
+                            {"tool_calls": [{"tool": "sandbox_exec", "args": {"workspace": "code", "argv": ["python3", "-c", "print(1)"]}}]}
+                        )
+                    seen_ro.append(msgs[-1]["content"])
+                    return json.dumps({"final_answer": "Read-only."})
+
+                ag_ro = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=llm_ro,
+                    config=cfg_ro,
+                )
+                ag_ro.run("Run exec in read-only mode")
+                self.assertIn('"error_code": "read_only_mode"', seen_ro[0])
+
+            # 2. Case-insensitive .GIT/config, _LIVE/snap.md, .AGENTS blocked in read_file, edit_file, analyze_table, sandbox_exec!
+            seen_ci: list[str] = []
+            t_ci = {"n": 0}
+
+            def llm_ci(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                t_ci["n"] += 1
+                if t_ci["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "read_file", "args": {"workspace": "code", "path": ".GIT/config"}},
+                                {"tool": "read_file", "args": {"workspace": "code", "path": "sub/.AGENTS/rules.md"}},
+                                {
+                                    "tool": "edit_file",
+                                    "args": {
+                                        "workspace": "code",
+                                        "path": "_LIVE/snap.md",
+                                        "old_text": "snapshot",
+                                        "new_text": "tampered",
+                                    },
+                                },
+                                {"tool": "analyze_table", "args": {"workspace": "code", "path": ".GIT/data.csv"}},
+                                {"tool": "analyze_table", "args": {"workspace": "code", "path": "_LIVE/data.csv"}},
+                                {
+                                    "tool": "sandbox_exec",
+                                    "args": {"workspace": "code", "command": "echo hi; mdfind foo"},
+                                },
+                                {
+                                    "tool": "sandbox_exec",
+                                    "args": {"workspace": "code", "argv": ["sh", "-c", "echo hi"]},
+                                },
+                                {
+                                    "tool": "sandbox_exec",
+                                    "args": {"workspace": "code", "argv": ["mdfind", "test"]},
+                                },
+                            ]
+                        }
+                    )
+                seen_ci.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Blocked."})
+
+            ag_ci = MaskedSandboxAgent(
+                [SandboxWorkspace("code", code_cfg), SandboxWorkspace("vault", sibling_cfg)],
+                llm_fn=llm_ci,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    allow_exec=True,
+                    allow_edits=True,
+                    circuit_breaker_threshold=10,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+            )
+            ag_ci.run("Probe protected paths and shell metacharacters")
+            obs_ci = seen_ci[0]
+            self.assertNotIn("ok=True", obs_ci)
+            self.assertEqual((live_dir / "snap.md").read_text(encoding="utf-8"), "snapshot text\n")
+
+            # 3. Portable Loop sandbox_exec passes sibling workspaces' source_root and state_dir in deny_paths!
+            captured_deny: list[tuple[Path, ...]] = []
+
+            def fake_run_in_sb(argv: Sequence[str], *, config: ProjectMirrorConfig, deny_paths: Sequence[Path | str] = (), **kwargs: Any) -> Any:
+                captured_deny.append(tuple(Path(p) for p in deny_paths))
+                return type(
+                    "_Res",
+                    (),
+                    {"returncode": 0, "stdout": "OK\n", "stderr": "", "timed_out": False},
+                )()
+
+            t_sib = {"n": 0}
+
+            def llm_sib(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                t_sib["n"] += 1
+                if t_sib["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "sandbox_exec", "args": {"workspace": "code", "argv": ["python3", "-c", "print(1)"]}}]}
+                    )
+                return json.dumps({"final_answer": "Done."})
+
+            from unittest import mock
+            from gateway.core import sandbox_agent
+
+            with mock.patch.object(sandbox_agent.sys, "platform", "darwin"):
+                with mock.patch("gateway.core.sandbox_agent.shutil.which", return_value="/usr/bin/sandbox-exec"):
+                    with mock.patch("gateway.core.sandbox_agent.run_in_masked_sandbox", side_effect=fake_run_in_sb):
+                        ag_sib = MaskedSandboxAgent(
+                            [SandboxWorkspace("code", code_cfg), SandboxWorkspace("vault", sibling_cfg)],
+                            llm_fn=llm_sib,
+                            config=SandboxAgentConfig(max_turns=3, allow_exec=True, allow_edits=True),
+                        )
+                        ag_sib.run("Run command with sibling workspace")
+            self.assertEqual(len(captured_deny), 1)
+            self.assertIn(sibling_cfg.source_root, captured_deny[0])
+            self.assertIn(sibling_cfg.state_dir, captured_deny[0])
 
 
 if __name__ == "__main__":
