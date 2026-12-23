@@ -681,24 +681,25 @@ COMPONENTS: list[dict[str, Any]] = [
         "summary": (
             "Portable stdlib-only Model Context Protocol (MCP 2024-11-05 & 2025-03-26) JSON-RPC 2.0 "
             "stdio server supporting both NDJSON and Content-Length framing. Bridges sandboxed native "
-            "agent harnesses to all 10 policy-gated privacy tools (`search_comms`, `get_calendar`, "
+            "agent harnesses to all 11 policy-gated privacy tools (`search_comms`, `get_calendar`, "
             "`search_threads`, `web_search`, `web_fetch`, `web_browse`, `desktop_act`, `analyze_table`, "
-            "`propose_action`, `read_image`) with local Airlock masking, fail-closed outbound leak guards, "
-            "bounded frames/outputs, and live `LocalShieldEventLog` emission."
+            "`propose_action`, `read_image`, `sandbox_exec`) with local Airlock masking, offline "
+            "macOS Seatbelt confinement, fail-closed outbound leak guards, bounded frames/outputs, "
+            "and live `LocalShieldEventLog` emission."
         ),
         "inputs": [
             "Stdio JSON-RPC 2.0 frames (NDJSON or Content-Length)",
-            "`ControlCenterSettings`, `AirlockSession`, and injectable host connector callbacks",
+            "`ControlCenterSettings`, `AirlockSession`, `extra_deny_paths`, and injectable host connector callbacks",
         ],
         "outputs": [
             "Masked, leak-checked MCP `tools/list` and `tools/call` responses",
-            "Structured policy errors (`disabled_by_policy`, `requires_confirmation`, `blocked_leak`, `invalid_params`)",
+            "Structured policy errors (`disabled_by_policy`, `read_only_mode`, `requires_confirmation`, `blocked_leak`, `invalid_params`)",
             "Vivid local-only shield events (`hidden_items` & `entities_masked_counts`)",
         ],
         "guarantees": [
             "Every tool output, confirmation prompt, and error passes Hard Safety Floor redaction, Airlock PII masking, and fail-closed outbound leak guards before stdout serialization",
-            "Ignores LLM-supplied desktop confirmation signatures, strips secure/password fields, restricts `analyze_table` to non-strict manifest aggregates (0 raw rows), enforces the 4-item `auto_safe` action allowlist, and keeps `read_image` at 0 raw pixels to cloud",
-            "Enforces 1 MiB frame bounds and 64 KiB tool output bounds with zero raw paths or stack traces leaked",
+            "Ignores LLM-supplied desktop confirmation signatures, strips secure/password fields, restricts `analyze_table` to non-strict manifest aggregates (0 raw rows), enforces the 4-item `auto_safe` action allowlist, keeps `read_image` at 0 raw pixels to cloud, and confines `sandbox_exec` inside offline macOS Seatbelt (`allow_network=False`, `shell=False`, `extra_deny_paths`, no unsandboxed fallback, refused in read-only mode)",
+            "Enforces 1 MiB frame bounds and 64 KiB tool output bounds (16 KiB per `sandbox_exec` stream) with zero raw paths or stack traces leaked",
         ],
         "caveats": ["Host-specific comms, calendar, browser, and desktop drivers are injected via callbacks outside `core/`"],
     },

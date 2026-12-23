@@ -17,9 +17,9 @@ Strict security & privacy invariants:
 - Every tool output, confirmation prompt, and error message passes through Hard
   Safety Floor redaction, custom Never-Send strip terms, ``AirlockSession`` PII
   masking, and a fail-closed outbound leak guard BEFORE serialization to stdout.
-- Structured policy errors (``disabled_by_policy``, ``requires_confirmation``,
-  ``blocked_leak``, ``invalid_params``) never leak raw paths, secrets,
-  confirmation signatures, or stack traces.
+- Structured policy errors (``disabled_by_policy``, ``read_only_mode``,
+  ``requires_confirmation``, ``blocked_leak``, ``invalid_params``) never leak
+  raw paths, secrets, confirmation signatures, or stack traces.
 - Bounded request frame size (default 1 MiB) and bounded tool output size
   (default 64 KiB) prevent OOM on malformed or huge payloads.
 - Emits vivid local-only ``hidden_items`` and ``entities_masked_counts`` to an
@@ -36,9 +36,11 @@ import html
 import inspect
 import io
 import json
+import math
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import threading
@@ -82,9 +84,12 @@ from .desktop_agent import (
     sanitize_desktop_snapshot,
 )
 from .masked_mirror import (
+    MirrorSecurityError,
     ProjectMirrorConfig,
     ProjectPseudonymStore,
+    SandboxRunResult,
     hard_redact_mirror_text,
+    run_in_masked_sandbox,
 )
 from .schema_exec import (
     execute_restricted_sqlite,
@@ -132,6 +137,12 @@ PRIVACY_MCP_SERVER_VERSION = "1.0.0"
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_MAX_TOOL_OUTPUT_BYTES = 64 * 1024  # 64 KiB
 DEFAULT_MAX_TABULAR_BYTES = 5 * 1024 * 1024  # 5 MiB
+DEFAULT_MAX_SANDBOX_STREAM_BYTES = 16 * 1024  # 16 KiB per stream (stdout/stderr)
+DEFAULT_SANDBOX_EXEC_TIMEOUT_S = 30.0
+MIN_SANDBOX_EXEC_TIMEOUT_S = 1.0
+MAX_SANDBOX_EXEC_TIMEOUT_S = 60.0
+MAX_SANDBOX_EXEC_ARGS = 32
+MAX_SANDBOX_EXEC_TOTAL_CHARS = 2048
 _MAX_HEADER_LINES = 32
 _MAX_HEADER_LINE_BYTES = 4096
 
@@ -153,10 +164,12 @@ PRIVACY_MCP_TOOL_NAMES: tuple[str, ...] = (
     "analyze_table",
     "propose_action",
     "read_image",
+    "sandbox_exec",
 )
 
 PolicyErrorCode = Literal[
     "disabled_by_policy",
+    "read_only_mode",
     "requires_confirmation",
     "blocked_leak",
     "invalid_params",
@@ -186,6 +199,20 @@ _BROWSER_INTERACTION_RANK: dict[str, int] = {
     "interactive_auto": 3,
 }
 _SAFE_ACTION_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_SAFE_WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SANDBOX_PROTECTED_REF_RE = re.compile(
+    r"(?:^|[\s/\\:=,'\"`(\[{])(?:\.git|_live|\.agents)(?:$|[\s/\\,'\"`)\]}:;*?])",
+    re.IGNORECASE,
+)
+_SANDBOX_PARENT_TRAVERSAL_RE = re.compile(
+    r"(?:^|[\s/\\:=,'\"`(\[{])\.\.(?:$|[\s/\\,'\"`)\]}:;*?])"
+)
+_SANDBOX_FLAG_OUTSIDE_PATH_RE = re.compile(
+    r"(?:^|[\s,'\"`(\[{])(?:--?[A-Za-z0-9_-]+=(?:/|\\|~|[A-Za-z]:[/\\]|file://)|-[A-Za-z](?:/|\\|~))",
+    re.IGNORECASE,
+)
+_SANDBOX_TILDE_REF_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])~(?:[A-Za-z0-9._-]+)?(?:/|\\|$)")
+_SANDBOX_WIN_DRIVE_RE = re.compile(r"(?:^|[\s:=,'\"`(\[{])[A-Za-z]:[/\\]")
 _REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED(?:_\d+)?\]")
 _SIGNATURE_TEXT_STRIP_RE = re.compile(
     r"(?:;\s*)?(?:explicit\s+)?(?:confirmation\s+required\s+)?for\s+(?:action\s+)?signature\s+[0-9a-f]{8,64}\.?",
@@ -468,6 +495,7 @@ class _WorkspaceEntry:
     mirror_root: Path
     state_dir: Path | None
     store: ProjectPseudonymStore | None
+    config: ProjectMirrorConfig | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1177,6 +1205,121 @@ def _structured_policy_error_json(
     return json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
 
+def _normalize_extra_deny_paths(raw_paths: Sequence[Path | str]) -> tuple[Path, ...]:
+    """Validate and deduplicate Seatbelt extra deny paths."""
+    if isinstance(raw_paths, (str, bytes, bytearray, Path)) or not isinstance(raw_paths, Sequence):
+        raise ContractValidationError("extra_deny_paths must be a sequence of Path or str values.")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        if not isinstance(item, (Path, str)):
+            raise ContractValidationError("extra_deny_paths entries must be Path or str values.")
+        raw_s = str(item).strip()
+        if not raw_s:
+            raise ContractValidationError("extra_deny_paths entries must be non-empty.")
+        if "\x00" in raw_s or "\n" in raw_s or "\r" in raw_s:
+            raise ContractValidationError("extra_deny_paths entries must not contain NUL or newline characters.")
+        if raw_s not in seen:
+            seen.add(raw_s)
+            out.append(Path(raw_s))
+    return tuple(out)
+
+
+def _is_seatbelt_available() -> bool:
+    """Return True only when macOS Seatbelt (`sandbox-exec`) is available."""
+    return sys.platform == "darwin" and bool(
+        shutil.which("sandbox-exec") or os.path.isfile("/usr/bin/sandbox-exec")
+    )
+
+
+def _validate_sandbox_exec_argv(
+    raw_argv: Any,
+    *,
+    mirror_root: Path | None = None,
+) -> tuple[tuple[str, ...] | None, str]:
+    """Validate ``sandbox_exec`` argv strictly (never ``shell=True``, no protected/external paths)."""
+    if isinstance(raw_argv, (str, bytes, bytearray)):
+        return None, "argv must be a list of non-empty strings (shell command strings are forbidden)."
+    if not isinstance(raw_argv, (list, tuple)) or not raw_argv:
+        return None, "argv must be a non-empty list of strings."
+    if len(raw_argv) > MAX_SANDBOX_EXEC_ARGS:
+        return None, f"argv exceeds maximum argument count ({MAX_SANDBOX_EXEC_ARGS})."
+
+    argv: list[str] = []
+    total_chars = 0
+    mir_resolved = mirror_root.resolve() if mirror_root is not None else None
+
+    for idx, item in enumerate(raw_argv):
+        if not isinstance(item, str):
+            return None, "Every argv element must be a string."
+        if "\x00" in item:
+            return None, "argv must not contain NUL bytes."
+        if not item or not item.strip():
+            return None, "argv must not contain empty arguments."
+        if idx == 0:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                return None, "argv[0] must not contain control characters."
+            if item.strip().startswith("-"):
+                return None, "argv[0] must be an executable name or relative script, not a flag."
+
+        total_chars += len(item)
+        if total_chars > MAX_SANDBOX_EXEC_TOTAL_CHARS:
+            return None, f"argv exceeds maximum total character length ({MAX_SANDBOX_EXEC_TOTAL_CHARS})."
+
+        norm = item.replace("\\", "/")
+        unq = _unquote_deep(norm)
+        for variant in (item, norm, unq):
+            if _SANDBOX_PROTECTED_REF_RE.search(variant):
+                return None, "argv must not reference protected paths (.git, _live, or .agents)."
+            if _SANDBOX_PARENT_TRAVERSAL_RE.search(variant):
+                return None, "argv must not contain parent directory traversal ('..')."
+            stripped_v = variant.strip()
+            if (
+                stripped_v.startswith(("/", "\\", "~"))
+                or _SANDBOX_FLAG_OUTSIDE_PATH_RE.search(variant)
+                or _SANDBOX_TILDE_REF_RE.search(variant)
+                or _SANDBOX_WIN_DRIVE_RE.search(variant)
+                or _LOCAL_PATH_CHECK_RE.search(variant)
+            ):
+                return None, "argv must not pass absolute, home-relative, or outside-mirror paths."
+
+        # If a mirror is mounted and the arg (or flag RHS) looks like a relative path inside it,
+        # reject symlinks or resolved paths escaping the mirror.
+        if mirror_root is not None and mir_resolved is not None and len(item) <= 256:
+            path_cands: list[str] = []
+            if not item.startswith("-") and not any(ch.isspace() for ch in item):
+                path_cands.append(norm)
+            elif item.startswith("-") and "=" in item:
+                rhs = norm.split("=", 1)[1].strip()
+                if rhs and not any(ch.isspace() for ch in rhs):
+                    path_cands.append(rhs)
+            for cand_norm in path_cands:
+                parts = [p for p in cand_norm.split("/") if p and p != "."]
+                cur = mirror_root
+                for part in parts:
+                    cur = cur / part
+                    try:
+                        st = os.lstat(cur)
+                    except OSError:
+                        break
+                    if stat.S_ISLNK(st.st_mode):
+                        return None, "argv must not reference symlink paths inside the workspace."
+                try:
+                    cand_res = (mirror_root / cand_norm).resolve()
+                except OSError:
+                    cand_res = None
+                if (
+                    cand_res is not None
+                    and cand_res != mir_resolved
+                    and not str(cand_res).startswith(str(mir_resolved) + os.sep)
+                ):
+                    return None, "argv path escapes the mounted mirror."
+
+        argv.append(item)
+
+    return tuple(argv), ""
+
+
 def _normalize_workspaces(
     workspaces: Sequence[Any] | Mapping[str, Any],
 ) -> dict[str, _WorkspaceEntry]:
@@ -1197,6 +1340,7 @@ def _normalize_workspaces(
                 mirror_root=item.mirror_root,
                 state_dir=item.state_dir,
                 store=None,
+                config=item,
             )
         elif hasattr(item, "config") and isinstance(getattr(item, "config"), ProjectMirrorConfig):
             cfg: ProjectMirrorConfig = getattr(item, "config")
@@ -1207,6 +1351,7 @@ def _normalize_workspaces(
                 mirror_root=cfg.mirror_root,
                 state_dir=cfg.state_dir,
                 store=None,
+                config=cfg,
             )
         elif isinstance(item, Mapping):
             raw_mir = item.get("mirror_root")
@@ -1216,12 +1361,14 @@ def _normalize_workspaces(
             src = Path(item["source_root"]) if item.get("source_root") else None
             st_dir = Path(item["state_dir"]) if item.get("state_dir") else None
             st_obj = item.get("store") if isinstance(item.get("store"), ProjectPseudonymStore) else None
+            cfg_obj = item.get("config") if isinstance(item.get("config"), ProjectMirrorConfig) else None
             result[name] = _WorkspaceEntry(
                 name=name,
                 source_root=src,
                 mirror_root=Path(raw_mir),
                 state_dir=st_dir,
                 store=st_obj,
+                config=cfg_obj,
             )
         else:
             raise ContractValidationError(
@@ -1296,12 +1443,17 @@ class PrivacyMcpHandlers:
         action_executor_fn: Callable[[McpProposedAction], Mapping[str, Any]] | None = None,
         vision_reader: LocalVisionReader | None = None,
         image_read_fn: Callable[..., Any] | None = None,
+        sandbox_exec_fn: Callable[[str, Sequence[str] | str, float], Mapping[str, Any]] | None = None,
+        extra_deny_paths: Sequence[Path | str] = (),
+        read_only: bool = False,
         max_tool_output_bytes: int = DEFAULT_MAX_TOOL_OUTPUT_BYTES,
         hide_unconfigured_tools: bool = False,
         resolve_public_dns: bool = True,
     ) -> None:
         if isinstance(max_tool_output_bytes, bool) or not isinstance(max_tool_output_bytes, int) or max_tool_output_bytes < 512:
             raise ContractValidationError("max_tool_output_bytes must be an integer >= 512.")
+        if not isinstance(read_only, bool):
+            raise ContractValidationError("read_only must be a bool.")
         self._static_settings = settings if settings is not None else ControlCenterSettings()
         self._settings_provider = settings_provider
         self._injected_session = airlock_session
@@ -1328,6 +1480,9 @@ class PrivacyMcpHandlers:
         self._action_executor_fn = action_executor_fn
         self._vision_reader = vision_reader
         self._image_read_fn = image_read_fn
+        self._sandbox_exec_fn = sandbox_exec_fn
+        self._extra_deny_paths = _normalize_extra_deny_paths(extra_deny_paths)
+        self._read_only = read_only
         self._max_tool_output_bytes = max_tool_output_bytes
         self._hide_unconfigured_tools = bool(hide_unconfigured_tools)
         self._resolve_public_dns = bool(resolve_public_dns)
@@ -1344,6 +1499,14 @@ class PrivacyMcpHandlers:
     def proposed_actions(self) -> tuple[McpProposedAction, ...]:
         with self._lock:
             return tuple(self._proposed_actions)
+
+    @property
+    def extra_deny_paths(self) -> tuple[Path, ...]:
+        return self._extra_deny_paths
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     def current_settings(self) -> ControlCenterSettings:
         if self._settings_provider is not None:
@@ -1584,6 +1747,7 @@ class PrivacyMcpHandlers:
         """Build a guaranteed leak-free, masked structured policy error result."""
         fallback_messages: dict[str, str] = {
             "disabled_by_policy": f"{tool_name} is disabled by privacy policy.",
+            "read_only_mode": f"{tool_name} is disabled in read-only sandbox mode.",
             "requires_confirmation": f"{tool_name} requires explicit user confirmation.",
             "blocked_leak": f"{tool_name} output blocked by outbound privacy leak guard.",
             "invalid_params": f"Invalid arguments for {tool_name}.",
@@ -1816,10 +1980,11 @@ class PrivacyMcpHandlers:
     # Dynamic MCP Tool Catalog (`tools/list`)
     # -----------------------------------------------------------------------
 
-    def list_tools(self) -> list[dict[str, Any]]:
+    def list_tools(self, *, read_only: bool = False) -> list[dict[str, Any]]:
         """Return MCP tool descriptors dynamically gated by ``ControlCenterSettings``."""
         s = self.current_settings()
         local_lockdown = is_local_only_lockdown(s)
+        eff_read_only = bool(self._read_only or read_only)
         tools: list[dict[str, Any]] = []
 
         # 1. search_comms
@@ -2115,13 +2280,71 @@ class PrivacyMcpHandlers:
                 }
             )
 
+        # 11. sandbox_exec (gated by sandbox_allow_exec, lockdown, and read-only mode)
+        if (
+            not local_lockdown
+            and s.sandbox_allow_exec
+            and not eff_read_only
+            and s.sandbox_edit_approval != "read_only"
+            and (
+                not self._hide_unconfigured_tools
+                or bool(self._workspaces)
+                or self._sandbox_exec_fn is not None
+            )
+        ):
+            tools.append(
+                {
+                    "name": "sandbox_exec",
+                    "description": (
+                        "Run a bounded command inside an offline macOS Seatbelt sandbox locked to a "
+                        "mounted masked mirror workspace (allow_network=False, shell=False; stdout/stderr "
+                        "bounded, redacted, PII-masked, and leak-guarded)."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workspace": {
+                                "type": "string",
+                                "description": "Mounted workspace name.",
+                            },
+                            "argv": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 1,
+                                "maxItems": MAX_SANDBOX_EXEC_ARGS,
+                                "description": (
+                                    "Command argument vector (non-empty strings, max 32 args, max 2048 chars total; "
+                                    "executed directly with shell=False)."
+                                ),
+                            },
+                            "timeout_s": {
+                                "type": "number",
+                                "minimum": MIN_SANDBOX_EXEC_TIMEOUT_S,
+                                "maximum": MAX_SANDBOX_EXEC_TIMEOUT_S,
+                                "default": DEFAULT_SANDBOX_EXEC_TIMEOUT_S,
+                                "description": "Optional timeout in seconds (clamped to 1.0-60.0; default 30.0).",
+                            },
+                        },
+                        "required": ["workspace", "argv"],
+                        "additionalProperties": False,
+                    },
+                }
+            )
+
         return tools
 
     # -----------------------------------------------------------------------
     # Unified Tool Dispatcher (`tools/call`)
     # -----------------------------------------------------------------------
 
-    def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> McpToolResult:
+    def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        extra_deny_paths: Sequence[Path | str] = (),
+        read_only: bool = False,
+    ) -> McpToolResult:
         """Execute one named privacy MCP tool with full policy gating, masking & leak guard."""
         if not isinstance(name, str) or name not in PRIVACY_MCP_TOOL_NAMES:
             raise ContractValidationError(f"Unknown MCP tool: {name!r}.")
@@ -2131,6 +2354,15 @@ class PrivacyMcpHandlers:
 
         settings = self.current_settings()
         collector = _CallShieldCollector()
+        if name == "sandbox_exec":
+            call_deny = _normalize_extra_deny_paths(extra_deny_paths) if extra_deny_paths else ()
+            return self._tool_sandbox_exec(
+                args,
+                settings,
+                collector,
+                extra_deny_paths=call_deny,
+                read_only=bool(self._read_only or read_only),
+            )
         dispatch_map: dict[str, Callable[[Mapping[str, Any], ControlCenterSettings, _CallShieldCollector], McpToolResult]] = {
             "search_comms": self._tool_search_comms,
             "get_calendar": self._tool_get_calendar,
@@ -4255,6 +4487,402 @@ class PrivacyMcpHandlers:
             settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
         )
 
+    # -----------------------------------------------------------------------
+    # Tool 11: sandbox_exec
+    # -----------------------------------------------------------------------
+
+    def _workspace_known_entities(self, ws: _WorkspaceEntry | None) -> list[tuple[str, str]]:
+        if ws is None:
+            return []
+        try:
+            store = self._load_workspace_store(ws)
+        except Exception:
+            store = None
+        if store is None:
+            return []
+        out: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for mask_tok, real_val in store.mask_to_real.items():
+            if not isinstance(real_val, str) or len(real_val.strip()) < 3:
+                continue
+            if not TYPED_TOKEN_RE.fullmatch(mask_tok):
+                continue
+            pair = (real_val.strip(), _token_label(mask_tok))
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+        return out
+
+    def _merge_sandbox_deny_paths(
+        self,
+        ws: _WorkspaceEntry | None,
+        call_extra_deny_paths: Sequence[Path] = (),
+    ) -> tuple[Path, ...]:
+        merged: list[Path] = []
+        seen: set[str] = set()
+
+        def _append_path(p: Path) -> None:
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                merged.append(p)
+
+        for p in self._extra_deny_paths:
+            _append_path(p)
+        for p in call_extra_deny_paths:
+            _append_path(p)
+
+        # Defense-in-depth: explicitly deny other mounted workspaces' source_root & state_dir too.
+        if ws is not None:
+            ws_mir_real = Path(os.path.realpath(str(ws.mirror_root)))
+            for other_ws in self._workspaces.values():
+                if other_ws.name == ws.name:
+                    continue
+                for candidate in (other_ws.source_root, other_ws.state_dir):
+                    if candidate is None:
+                        continue
+                    cand_real = Path(os.path.realpath(str(candidate)))
+                    try:
+                        cand_real.relative_to(ws_mir_real)
+                        continue
+                    except ValueError:
+                        _append_path(candidate)
+
+        return tuple(merged)
+
+    def _tool_sandbox_exec(
+        self,
+        args: Mapping[str, Any],
+        settings: ControlCenterSettings,
+        collector: _CallShieldCollector,
+        *,
+        extra_deny_paths: Sequence[Path] = (),
+        read_only: bool = False,
+    ) -> McpToolResult:
+        # 1. Fail-closed policy gates BEFORE validating arguments or touching any subprocess.
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "disabled_by_policy",
+                "sandbox_exec is disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable sandbox_exec.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_lockdown"},
+            )
+        if not settings.sandbox_allow_exec:
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "disabled_by_policy",
+                "sandbox_exec is disabled by privacy policy (sandbox_allow_exec=False).",
+                "Enable sandbox_allow_exec in Privacy Control Center.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "sandbox_exec_disabled"},
+            )
+        if read_only or settings.sandbox_edit_approval == "read_only":
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "read_only_mode",
+                "sandbox_exec is refused in read-only mode so sandboxed commands cannot mutate mirror files.",
+                "Switch sandbox_edit_approval out of 'read_only' (and disable server read_only) to enable sandbox_exec.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "read_only_mode"},
+            )
+
+        # Reject unexpected or unsafe override keys (e.g. command, shell, allow_network, deny_paths).
+        unexpected_keys = sorted(str(k) for k in args.keys() if str(k) not in ("workspace", "argv", "timeout_s"))
+        if unexpected_keys:
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "invalid_params",
+                "sandbox_exec accepts only 'workspace', 'argv', and optional 'timeout_s'.",
+                "Provide explicit 'workspace' and list 'argv' (shell strings and override flags are forbidden).",
+                settings=settings, collector=collector,
+            )
+
+        # 2. Explicit workspace validation.
+        raw_ws = args.get("workspace")
+        if not isinstance(raw_ws, str) or not raw_ws.strip():
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "invalid_params",
+                "sandbox_exec requires an explicit non-empty string 'workspace'.",
+                "Specify a mounted workspace name.",
+                settings=settings, collector=collector,
+            )
+        ws_name = raw_ws.strip()
+        if not _SAFE_WORKSPACE_NAME_RE.fullmatch(ws_name):
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "invalid_params",
+                "Invalid workspace identifier for sandbox_exec.",
+                "Use a valid mounted workspace name.",
+                settings=settings, collector=collector,
+            )
+
+        ws: _WorkspaceEntry | None = None
+        if self._workspaces:
+            ws = self._workspaces.get(ws_name)
+            if ws is None:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "invalid_params",
+                    f"Workspace '{ws_name}' is not mounted.",
+                    "Specify one of the mounted workspaces.",
+                    settings=settings, collector=collector,
+                )
+        elif self._sandbox_exec_fn is None:
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "disabled_by_policy",
+                "No workspace or sandbox_exec_fn is configured in this session.",
+                "Mount a masked mirror workspace or attach sandbox_exec_fn.",
+                settings=settings, collector=collector,
+            )
+
+        # 3. Validate and clamp timeout_s to [1.0, 60.0] (default 30.0).
+        raw_timeout = args.get("timeout_s")
+        if raw_timeout is None:
+            timeout_s = DEFAULT_SANDBOX_EXEC_TIMEOUT_S
+        elif (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or not math.isfinite(float(raw_timeout))
+        ):
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "invalid_params",
+                "timeout_s must be a finite number.",
+                "Pass a numeric timeout_s between 1.0 and 60.0 seconds.",
+                settings=settings, collector=collector,
+            )
+        else:
+            timeout_s = max(
+                MIN_SANDBOX_EXEC_TIMEOUT_S,
+                min(MAX_SANDBOX_EXEC_TIMEOUT_S, float(raw_timeout)),
+            )
+
+        # 4. Validate argv strictly (never shell=True; reject protected & outside-mirror paths).
+        argv, argv_err = _validate_sandbox_exec_argv(
+            args.get("argv"),
+            mirror_root=(ws.mirror_root if ws is not None else None),
+        )
+        if argv is None:
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "invalid_params",
+                f"Invalid sandbox_exec argv: {argv_err}",
+                "Pass a non-empty list of strings (max 32 args, max 2048 chars) referencing only files inside the mirror.",
+                settings=settings, collector=collector,
+            )
+
+        merged_deny_paths = self._merge_sandbox_deny_paths(ws, extra_deny_paths)
+
+        # 5. Execute either injected callback or built-in OS Seatbelt sandbox (fail-closed, NO unsandboxed fallback).
+        started = time.monotonic()
+        raw_rc: int
+        raw_stdout: str
+        raw_stderr: str
+        timed_out: bool
+        elapsed_ms: float
+
+        if self._sandbox_exec_fn is not None:
+            deny_mode = _inspect_callback_param_mode(self._sandbox_exec_fn, "deny_paths", 4)
+            extra_deny_mode = _inspect_callback_param_mode(self._sandbox_exec_fn, "extra_deny_paths", 4)
+            try:
+                if deny_mode == "kw":
+                    cb_res = self._sandbox_exec_fn(ws_name, list(argv), timeout_s, deny_paths=merged_deny_paths)  # type: ignore[call-arg]
+                elif extra_deny_mode == "kw":
+                    cb_res = self._sandbox_exec_fn(ws_name, list(argv), timeout_s, extra_deny_paths=merged_deny_paths)  # type: ignore[call-arg]
+                else:
+                    cb_res = self._sandbox_exec_fn(ws_name, list(argv), timeout_s)
+            except MirrorSecurityError as exc:
+                low_e = str(exc).lower()
+                rc_code = "sandbox_unavailable" if ("sandbox-exec" in low_e or "unavailable" in low_e) else "sandbox_security_error"
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    "sandbox_exec blocked by sandbox security policy.",
+                    "Verify Seatbelt confinement and workspace mirror configuration.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": rc_code},
+                )
+            except ContractValidationError:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "invalid_params",
+                    "Invalid sandbox_exec parameters.",
+                    "Verify workspace, argv, and timeout_s.",
+                    settings=settings, collector=collector,
+                )
+            except Exception as exc:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    f"sandbox_exec callback failed ({type(exc).__name__}).",
+                    "Inspect sandbox_exec runner locally.",
+                    settings=settings, collector=collector,
+                )
+
+            if isinstance(cb_res, SandboxRunResult):
+                raw_rc = int(cb_res.returncode)
+                raw_stdout = cb_res.stdout or ""
+                raw_stderr = cb_res.stderr or ""
+                timed_out = bool(cb_res.timed_out)
+                elapsed_ms = float(cb_res.elapsed_ms)
+            elif isinstance(cb_res, Mapping):
+                cb_err_code = str(cb_res.get("error_code") or "").strip()
+                cb_status = str(cb_res.get("status") or "").strip()
+                if cb_status == "sandbox_unavailable" or cb_res.get("reason_code") == "sandbox_unavailable":
+                    return self._safe_policy_error(
+                        "sandbox_exec", "sandbox", "disabled_by_policy",
+                        "sandbox_exec refused: OS Seatbelt confinement is unavailable.",
+                        "Run on macOS with sandbox-exec available; unsandboxed execution is never permitted.",
+                        settings=settings, collector=collector,
+                        extra={"reason_code": "sandbox_unavailable"},
+                    )
+                if cb_err_code in ("disabled_by_policy", "read_only_mode", "blocked_leak", "invalid_params"):
+                    return self._safe_policy_error(
+                        "sandbox_exec", "sandbox", cb_err_code,  # type: ignore[arg-type]
+                        str(cb_res.get("message") or cb_res.get("error") or f"sandbox_exec rejected ({cb_err_code})."),
+                        str(cb_res.get("remediation") or "Review Privacy Control Center settings."),
+                        settings=settings, collector=collector,
+                    )
+                raw_rc_val = cb_res.get("returncode", cb_res.get("exit_code", 0 if cb_res.get("ok", True) else 1))
+                raw_rc = int(raw_rc_val) if isinstance(raw_rc_val, int) and not isinstance(raw_rc_val, bool) else 1
+                raw_stdout = str(cb_res.get("stdout", cb_res.get("output", cb_res.get("text", ""))) or "")
+                raw_stderr = str(cb_res.get("stderr") or "")
+                timed_out = bool(cb_res.get("timed_out", False))
+                raw_elapsed = cb_res.get("elapsed_ms")
+                elapsed_ms = (
+                    float(raw_elapsed)
+                    if isinstance(raw_elapsed, (int, float)) and not isinstance(raw_elapsed, bool) and math.isfinite(float(raw_elapsed))
+                    else (time.monotonic() - started) * 1000.0
+                )
+            else:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    "Unsupported sandbox_exec callback response format.",
+                    "Return a SandboxRunResult or mapping with returncode/stdout/stderr.",
+                    settings=settings, collector=collector,
+                )
+        else:
+            # Built-in macOS Seatbelt confinement — FAIL CLOSED if Seatbelt is unavailable!
+            if not _is_seatbelt_available():
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    "sandbox_exec refused: macOS Seatbelt (sandbox-exec) is unavailable; unsandboxed execution is never permitted.",
+                    "Run on macOS with sandbox-exec available.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "sandbox_unavailable"},
+                )
+            assert ws is not None
+            ws_cfg = ws.config
+            if ws_cfg is None:
+                if ws.source_root is None or ws.state_dir is None:
+                    return self._safe_policy_error(
+                        "sandbox_exec", "sandbox", "disabled_by_policy",
+                        f"Workspace '{ws.name}' lacks a complete ProjectMirrorConfig (source_root and state_dir required for Seatbelt isolation).",
+                        "Mount workspaces using ProjectMirrorConfig or SandboxWorkspace.",
+                        settings=settings, collector=collector,
+                    )
+                try:
+                    ws_cfg = ProjectMirrorConfig(
+                        project_id=ws.name,
+                        source_root=ws.source_root,
+                        mirror_root=ws.mirror_root,
+                        state_dir=ws.state_dir,
+                    )
+                except (ContractValidationError, MirrorSecurityError):
+                    return self._safe_policy_error(
+                        "sandbox_exec", "sandbox", "disabled_by_policy",
+                        f"Workspace '{ws.name}' mirror configuration failed security validation.",
+                        "Verify disjoint, symlink-free source_root, mirror_root, and state_dir.",
+                        settings=settings, collector=collector,
+                    )
+
+            try:
+                sb_res = run_in_masked_sandbox(
+                    argv,
+                    config=ws_cfg,
+                    deny_paths=merged_deny_paths,
+                    allow_network=False,
+                    timeout_s=timeout_s,
+                )
+            except MirrorSecurityError as exc:
+                low_e = str(exc).lower()
+                is_unavail = "sandbox-exec" in low_e or "unavailable" in low_e
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    (
+                        "sandbox_exec refused: macOS Seatbelt (sandbox-exec) is unavailable; unsandboxed execution is never permitted."
+                        if is_unavail
+                        else "sandbox_exec refused by OS sandbox security policy."
+                    ),
+                    "Verify macOS Seatbelt availability and workspace mirror boundaries.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "sandbox_unavailable" if is_unavail else "sandbox_security_error"},
+                )
+            except ContractValidationError:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "invalid_params",
+                    "Invalid sandbox_exec command arguments.",
+                    "Provide valid non-empty argv strings and positive timeout_s.",
+                    settings=settings, collector=collector,
+                )
+            except Exception as exc:
+                return self._safe_policy_error(
+                    "sandbox_exec", "sandbox", "disabled_by_policy",
+                    f"sandbox_exec execution error ({type(exc).__name__}).",
+                    "Inspect sandbox configuration locally.",
+                    settings=settings, collector=collector,
+                )
+
+            raw_rc = int(sb_res.returncode)
+            raw_stdout = sb_res.stdout or ""
+            raw_stderr = sb_res.stderr or ""
+            timed_out = bool(sb_res.timed_out)
+            elapsed_ms = float(sb_res.elapsed_ms)
+
+        # 6. Bound stdout & stderr (max 16 KiB each), strip Hard Safety Floor, mask PII, and leak-guard!
+        stream_limit = min(
+            DEFAULT_MAX_SANDBOX_STREAM_BYTES,
+            max(512, (self._max_tool_output_bytes - 1024) // 2),
+        )
+        pre_char_cap = stream_limit * 4
+        stdout_pre_trunc = len(raw_stdout) > pre_char_cap
+        stderr_pre_trunc = len(raw_stderr) > pre_char_cap
+        raw_stdout_bounded = raw_stdout[:pre_char_cap] if stdout_pre_trunc else raw_stdout
+        raw_stderr_bounded = raw_stderr[:pre_char_cap] if stderr_pre_trunc else raw_stderr
+
+        known_entities = self._workspace_known_entities(ws)
+        try:
+            masked_stdout = self._scrub_and_mask_text(
+                raw_stdout_bounded,
+                settings=settings,
+                collector=collector,
+                known_entities=known_entities,
+                max_bytes=stream_limit,
+            )
+            masked_stderr = self._scrub_and_mask_text(
+                raw_stderr_bounded,
+                settings=settings,
+                collector=collector,
+                known_entities=known_entities,
+                max_bytes=stream_limit,
+            )
+        except AirlockSecurityError:
+            return self._safe_policy_error(
+                "sandbox_exec", "sandbox", "blocked_leak",
+                "sandbox_exec output blocked by outbound privacy leak guard.",
+                "Adjust the command so it does not print raw secrets or private data.",
+                settings=settings, collector=collector,
+            )
+
+        stdout_truncated = stdout_pre_trunc or masked_stdout.endswith("\n[truncated to output limit]")
+        stderr_truncated = stderr_pre_trunc or masked_stderr.endswith("\n[truncated to output limit]")
+        payload = {
+            "ok": (raw_rc == 0 and not timed_out),
+            "workspace": ws_name,
+            "returncode": raw_rc,
+            "timed_out": timed_out,
+            "stdout": masked_stdout,
+            "stderr": masked_stderr,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "elapsed_ms": round(max(0.0, elapsed_ms), 2),
+        }
+        raw_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        return self._safe_success_result(
+            "sandbox_exec", "sandbox", raw_json, collector=collector, settings=settings
+        )
+
 
 # ---------------------------------------------------------------------------
 # PrivacyMcpServer — JSON-RPC 2.0 Stdio Server (NDJSON & Content-Length)
@@ -4363,21 +4991,35 @@ class PrivacyMcpServer:
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
         server_name: str = PRIVACY_MCP_SERVER_NAME,
         server_version: str = PRIVACY_MCP_SERVER_VERSION,
+        extra_deny_paths: Sequence[Path | str] = (),
+        read_only: bool = False,
     ) -> None:
         if not isinstance(handlers, PrivacyMcpHandlers):
             raise ContractValidationError("handlers must be a PrivacyMcpHandlers instance.")
         if isinstance(max_frame_bytes, bool) or not isinstance(max_frame_bytes, int) or max_frame_bytes < 256:
             raise ContractValidationError("max_frame_bytes must be an integer >= 256.")
+        if not isinstance(read_only, bool):
+            raise ContractValidationError("read_only must be a bool.")
         self._handlers = handlers
         self._max_frame_bytes = max_frame_bytes
         self._server_name = server_name
         self._server_version = server_version
+        self._extra_deny_paths = _normalize_extra_deny_paths(extra_deny_paths)
+        self._read_only = read_only
         self._initialized = False
         self._negotiated_version: str = PRIVACY_MCP_PROTOCOL_VERSIONS[0]
 
     @property
     def handlers(self) -> PrivacyMcpHandlers:
         return self._handlers
+
+    @property
+    def extra_deny_paths(self) -> tuple[Path, ...]:
+        return self._extra_deny_paths
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     @property
     def initialized(self) -> bool:
@@ -4461,7 +5103,12 @@ class PrivacyMcpServer:
             return _jsonrpc_result(msg_id, {})
 
         if method == "tools/list":
-            return _jsonrpc_result(msg_id, {"tools": self._handlers.list_tools()})
+            tools_payload = (
+                self._handlers.list_tools(read_only=True)
+                if self._read_only
+                else self._handlers.list_tools()
+            )
+            return _jsonrpc_result(msg_id, {"tools": tools_payload})
 
         if method == "tools/call":
             tool_name = params_map.get("name")
@@ -4473,7 +5120,15 @@ class PrivacyMcpServer:
             if tool_name not in PRIVACY_MCP_TOOL_NAMES:
                 return _jsonrpc_error(msg_id, _JSONRPC_INVALID_PARAMS, "Unknown MCP tool requested.")
             try:
-                tool_res = self._handlers.call_tool(tool_name, tool_args or {})
+                if self._extra_deny_paths or self._read_only:
+                    tool_res = self._handlers.call_tool(
+                        tool_name,
+                        tool_args or {},
+                        extra_deny_paths=self._extra_deny_paths,
+                        read_only=self._read_only,
+                    )
+                else:
+                    tool_res = self._handlers.call_tool(tool_name, tool_args or {})
                 return _jsonrpc_result(msg_id, tool_res.to_mcp_result())
             except ContractValidationError:
                 return _jsonrpc_error(
@@ -4649,8 +5304,14 @@ class PrivacyMcpServer:
 __all__ = [
     "AUTO_SAFE_ACTION_KINDS",
     "DEFAULT_MAX_FRAME_BYTES",
+    "DEFAULT_MAX_SANDBOX_STREAM_BYTES",
     "DEFAULT_MAX_TABULAR_BYTES",
     "DEFAULT_MAX_TOOL_OUTPUT_BYTES",
+    "DEFAULT_SANDBOX_EXEC_TIMEOUT_S",
+    "MAX_SANDBOX_EXEC_ARGS",
+    "MAX_SANDBOX_EXEC_TIMEOUT_S",
+    "MAX_SANDBOX_EXEC_TOTAL_CHARS",
+    "MIN_SANDBOX_EXEC_TIMEOUT_S",
     "McpProposedAction",
     "McpToolResult",
     "PRIVACY_MCP_PROTOCOL_VERSIONS",

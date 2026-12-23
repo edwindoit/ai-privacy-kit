@@ -3,10 +3,10 @@
 
 Covers MCP 2024-11-05 & 2025-03-26 protocol lifecycle, dual NDJSON and
 Content-Length framing, oversized frame rejection, bounded output truncation,
-dynamic ControlCenterSettings tool gating, all 10 privacy tools, strict
-4-item auto_safe allowlist, LLM desktop signature rejection & secure-field
-stripping, outbound leak blocking, zero path/traceback leaks, and vivid
-LocalShieldEventLog / on_shield_event emission.
+dynamic ControlCenterSettings tool gating, all 11 privacy tools (including
+OS-confined sandbox_exec), strict 4-item auto_safe allowlist, LLM desktop
+signature rejection & secure-field stripping, outbound leak blocking, zero
+path/traceback leaks, and vivid LocalShieldEventLog / on_shield_event emission.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +45,7 @@ from gateway.core.desktop_agent import (  # noqa: E402
     desktop_action_signature,
 )
 from gateway.core.masked_mirror import ProjectMirrorConfig, sync_project_mirror  # noqa: E402
+from gateway.core import privacy_mcp as privacy_mcp_mod  # noqa: E402
 from gateway.core.telemetry import LocalShieldEventLog  # noqa: E402
 from gateway.core.vision_reader import (  # noqa: E402
     LocalVisionReader,
@@ -1199,7 +1201,441 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
     def test_core_exports_include_mcp_and_harness_mode_constants(self) -> None:
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 10)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 11)
+        self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
+
+    def test_sandbox_exec_policy_gating_lockdown_read_only_and_unavailable(self) -> None:
+        exec_calls: list[tuple[str, Any, float]] = []
+
+        def fake_exec(ws: str, argv: Any, timeout_s: float) -> dict[str, Any]:
+            exec_calls.append((ws, list(argv), timeout_s))
+            return {"returncode": 0, "stdout": "ok\n", "stderr": ""}
+
+        # 1. sandbox_allow_exec=False hides tool and returns disabled_by_policy
+        h_dis = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_exec=False),
+            sandbox_exec_fn=fake_exec,
+        )
+        self.assertNotIn("sandbox_exec", {t["name"] for t in h_dis.list_tools()})
+        r_dis = h_dis.call_tool("sandbox_exec", {"workspace": "demo", "argv": ["python3", "-c", "print(1)"]})
+        self.assertTrue(r_dis.is_error)
+        self.assertEqual(r_dis.error_code, "disabled_by_policy")
+        self.assertEqual(exec_calls, [])
+
+        # 2. Local-only lockdown (maximum_privacy AND default_preset='local' even if sandbox_allow_exec=True)
+        for lock_settings in (
+            ControlCenterSettings.default_for_preset("maximum_privacy"),
+            ControlCenterSettings(default_preset="local", sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+        ):
+            h_lock = PrivacyMcpHandlers(settings=lock_settings, sandbox_exec_fn=fake_exec)
+            self.assertNotIn("sandbox_exec", {t["name"] for t in h_lock.list_tools()})
+            r_lock = h_lock.call_tool("sandbox_exec", {"workspace": "demo", "argv": ["python3", "-c", "print(1)"]})
+            self.assertTrue(r_lock.is_error)
+            self.assertEqual(r_lock.error_code, "disabled_by_policy")
+        self.assertEqual(exec_calls, [])
+
+        # 3. sandbox_edit_approval="read_only" hides tool and refuses with read_only_mode
+        h_ro_setting = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="read_only"),
+            sandbox_exec_fn=fake_exec,
+        )
+        self.assertNotIn("sandbox_exec", {t["name"] for t in h_ro_setting.list_tools()})
+        r_ro_setting = h_ro_setting.call_tool(
+            "sandbox_exec", {"workspace": "demo", "argv": ["python3", "-c", "print(1)"]}
+        )
+        self.assertTrue(r_ro_setting.is_error)
+        self.assertEqual(r_ro_setting.error_code, "read_only_mode")
+        self.assertEqual(exec_calls, [])
+
+        # 4. Explicit read_only=True on PrivacyMcpServer hides tool & refuses with read_only_mode
+        h_writable = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+            sandbox_exec_fn=fake_exec,
+        )
+        self.assertIn("sandbox_exec", {t["name"] for t in h_writable.list_tools()})
+        ro_server = PrivacyMcpServer(h_writable, read_only=True)
+        list_resp = ro_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert list_resp is not None
+        self.assertNotIn("sandbox_exec", {t["name"] for t in list_resp["result"]["tools"]})
+        call_resp = ro_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "sandbox_exec", "arguments": {"workspace": "demo", "argv": ["python3", "-c", "print(1)"]}},
+            }
+        )
+        assert call_resp is not None
+        self.assertTrue(call_resp["result"]["isError"])
+        ro_body = json.loads(call_resp["result"]["content"][0]["text"])
+        self.assertEqual(ro_body["error_code"], "read_only_mode")
+        self.assertEqual(exec_calls, [])
+        # Handlers instance itself was not mutated by ro_server.
+        self.assertIn("sandbox_exec", {t["name"] for t in h_writable.list_tools()})
+
+        # 5. Built-in executor fails closed with sandbox_unavailable when Seatbelt is unavailable
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(project_id="code", source_root=src, mirror_root=mir, state_dir=st, profile="code")
+            sync_project_mirror(cfg)
+
+            h_builtin = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+            )
+            with (
+                mock.patch.object(privacy_mcp_mod, "_is_seatbelt_available", return_value=False),
+                mock.patch.object(privacy_mcp_mod, "run_in_masked_sandbox") as mock_sb,
+            ):
+                r_unavail = h_builtin.call_tool(
+                    "sandbox_exec", {"workspace": "code", "argv": ["python3", "-c", "print(2 + 2)"]}
+                )
+            self.assertTrue(r_unavail.is_error)
+            self.assertEqual(r_unavail.error_code, "disabled_by_policy")
+            unavail_body = json.loads(r_unavail.text)
+            self.assertEqual(unavail_body.get("reason_code"), "sandbox_unavailable")
+            mock_sb.assert_not_called()
+
+    def test_sandbox_exec_argv_validation_timeout_clamping_and_output_scrubbing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st = root / "state"
+            src.mkdir()
+            (src / "app.py").write_text("X = 1\n", encoding="utf-8")
+            outside = root / "outside_secret.py"
+            outside.write_text("SECRET = 1\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(project_id="code", source_root=src, mirror_root=mir, state_dir=st, profile="code")
+            sync_project_mirror(cfg)
+            (mir / "escape_link.py").symlink_to(outside)
+
+            seen_calls: list[tuple[str, list[str], float]] = []
+            shield_log = LocalShieldEventLog(max_events=20)
+            cb_events: list[dict[str, Any]] = []
+
+            def fake_exec(ws: str, argv: Any, timeout_s: float) -> dict[str, Any]:
+                seen_calls.append((ws, list(argv), timeout_s))
+                if argv[0] == "bigout":
+                    return {
+                        "returncode": 0,
+                        "stdout": "A" * 40_000,
+                        "stderr": "B" * 40_000,
+                    }
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        f"From Clara Vance (clara@acme-work.example), IBAN NL91ABNA0417164300, "
+                        f"key sk-proj-syntheticKey1234567890abcd, file {_FAKE_HOME}/secret.txt, CodenameZeta\n"
+                    ),
+                    "stderr": "WARN: Contact Jonas Mercer (jonas@acme-work.example)\n",
+                }
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    sandbox_allow_exec=True,
+                    sandbox_edit_approval="ask",
+                    custom_strip_terms=("CodenameZeta",),
+                ),
+                workspaces=[cfg],
+                sandbox_exec_fn=fake_exec,
+                on_shield_event=cb_events.append,
+                shield_event_log=shield_log,
+            )
+
+            # Invalid workspace cases
+            for bad_ws_args in (
+                {"argv": ["python3", "-c", "print(1)"]},
+                {"workspace": "", "argv": ["python3", "-c", "print(1)"]},
+                {"workspace": "not_mounted", "argv": ["python3", "-c", "print(1)"]},
+                {"workspace": "../escape", "argv": ["python3", "-c", "print(1)"]},
+            ):
+                res = handlers.call_tool("sandbox_exec", bad_ws_args)
+                self.assertEqual(res.error_code, "invalid_params", f"Should reject workspace args: {bad_ws_args}")
+
+            # Invalid argv cases (shell string, empty, NUL, too many, >2048 chars, protected refs, outside paths)
+            bad_argvs: list[Any] = [
+                "python3 -c 'print(1)'",
+                [],
+                [""],
+                ["   "],
+                ["python3", ""],
+                ["python3", "   "],
+                ["python3", 42],
+                ["python3", "-c", "print(1)\x00"],
+                ["-c", "print(1)"],
+                ["echo"] + ["x"] * 32,
+                ["python3", "-c", "x" * 2045],
+                ["cat", ".git/config"],
+                ["cat", ".git/hooks/pre-commit"],
+                ["cat", "sub/.GIT/HEAD"],
+                ["git", "--git-dir=.git", "status"],
+                ["ls", "_live"],
+                ["cat", "_live/daily.md"],
+                ["ls", ".agents"],
+                ["cat", ".agents/skills/guide.md"],
+                ["cat", "%2egit/config"],
+                ["cat", "../outside_secret.py"],
+                ["cat", "sub/../../outside_secret.py"],
+                ["cat", ".."],
+                ["cat", "/etc/passwd"],
+                ["/bin/sh", "-c", "echo hi"],
+                ["python3", "--config=/etc/hosts"],
+                ["cat", "~/secret.txt"],
+                ["cat", "~"],
+                ["python3", "-c", f"open('{_FAKE_HOME}/secret.txt').read()"],
+                ["python3", "escape_link.py"],
+            ]
+            for bad_argv in bad_argvs:
+                res = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": bad_argv})
+                self.assertEqual(res.error_code, "invalid_params", f"Should reject argv: {bad_argv!r}")
+
+            # Unexpected override keys rejected
+            for bad_extra in (
+                {"workspace": "code", "command": "echo hi"},
+                {"workspace": "code", "argv": ["echo", "hi"], "shell": True},
+                {"workspace": "code", "argv": ["echo", "hi"], "allow_network": True},
+            ):
+                res = handlers.call_tool("sandbox_exec", bad_extra)
+                self.assertEqual(res.error_code, "invalid_params", f"Should reject extra keys: {bad_extra}")
+
+            # Invalid timeout_s rejected
+            for bad_to in (True, "30", float("nan"), float("inf")):
+                res = handlers.call_tool(
+                    "sandbox_exec",
+                    {"workspace": "code", "argv": ["python3", "-c", "print(1)"], "timeout_s": bad_to},
+                )
+                self.assertEqual(res.error_code, "invalid_params", f"Should reject timeout_s={bad_to!r}")
+
+            self.assertEqual(seen_calls, [])
+
+            # Legitimate commands succeed, timeout_s defaults to 30.0 & clamps to [1.0, 60.0]
+            r_def = handlers.call_tool(
+                "sandbox_exec", {"workspace": "code", "argv": ["python3", "-m", "unittest", "discover", "-s", "tests"]}
+            )
+            self.assertTrue(r_def.ok)
+            self.assertEqual(seen_calls[-1][2], 30.0)
+
+            r_lo = handlers.call_tool(
+                "sandbox_exec", {"workspace": "code", "argv": ["git", "status"], "timeout_s": 0.1}
+            )
+            self.assertTrue(r_lo.ok)
+            self.assertEqual(seen_calls[-1][2], 1.0)
+
+            r_hi = handlers.call_tool(
+                "sandbox_exec", {"workspace": "code", "argv": ["python3", "tests/test_agents.py"], "timeout_s": 999}
+            )
+            self.assertTrue(r_hi.ok)
+            self.assertEqual(seen_calls[-1][2], 60.0)
+
+            # Verify PII / secrets / local paths / custom terms masked & stripped in stdout & stderr
+            for forbidden in (
+                "Clara Vance",
+                "clara@acme-work.example",
+                "Jonas Mercer",
+                "jonas@acme-work.example",
+                "NL91ABNA0417164300",
+                "sk-proj-syntheticKey1234567890abcd",
+                _FAKE_HOME,
+                "CodenameZeta",
+            ):
+                self.assertNotIn(forbidden, r_def.text)
+            parsed = json.loads(r_def.text)
+            self.assertTrue(parsed["ok"])
+            self.assertEqual(parsed["returncode"], 0)
+            self.assertIn("<<PERSON_", parsed["stdout"])
+            self.assertIn("<<EMAIL_", parsed["stdout"])
+            self.assertIn("[IBAN_REDACTED]", parsed["stdout"])
+            self.assertIn("[SECRET_REDACTED]", parsed["stdout"])
+            self.assertIn("[LOCAL_PATH_REDACTED]", parsed["stdout"])
+            self.assertIn("[CUSTOM_REDACTED", parsed["stdout"])
+            self.assertIn("<<PERSON_", parsed["stderr"])
+
+            # Verify shield events emitted to both callback and LocalShieldEventLog
+            self.assertGreaterEqual(len(cb_events), 1)
+            self.assertEqual(cb_events[0]["tool"], "sandbox_exec")
+            self.assertIn("PERSON", cb_events[0]["entities_masked_counts"])
+            self.assertIn("IBAN", cb_events[0]["entities_masked_counts"])
+            self.assertGreaterEqual(len(shield_log.snapshot()), 1)
+
+            # Verify stdout + stderr are bounded to <= 16 KiB each
+            r_big = handlers.call_tool("sandbox_exec", {"workspace": "code", "argv": ["bigout"]})
+            self.assertTrue(r_big.ok)
+            big_obj = json.loads(r_big.text)
+            self.assertTrue(big_obj["stdout_truncated"])
+            self.assertTrue(big_obj["stderr_truncated"])
+            self.assertLessEqual(len(big_obj["stdout"].encode("utf-8")), 16 * 1024)
+            self.assertLessEqual(len(big_obj["stderr"].encode("utf-8")), 16 * 1024)
+
+            # Verify fail-closed outbound leak guard blocks canary output from sandbox_exec
+            def _canary_guard(text: str) -> None:
+                if "SANDBOX_LEAK_CANARY" in text:
+                    raise AirlockSecurityError("Canary detected")
+
+            h_leak = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+                sandbox_exec_fn=lambda ws, argv, to: {"returncode": 0, "stdout": "SANDBOX_LEAK_CANARY\n", "stderr": ""},
+                leak_guard_fn=_canary_guard,
+            )
+            r_leak = h_leak.call_tool("sandbox_exec", {"workspace": "code", "argv": ["echo", "hi"]})
+            self.assertTrue(r_leak.is_error)
+            self.assertEqual(r_leak.error_code, "blocked_leak")
+            self.assertNotIn("SANDBOX_LEAK_CANARY", r_leak.text)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt sandbox-exec required")
+    def test_sandbox_exec_macos_seatbelt_confinement_deny_paths_network_git_and_pii_masking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st = root / "state"
+            native_sessions = root / "native-sessions"
+            src.mkdir()
+            native_sessions.mkdir()
+
+            token_map_file = native_sessions / "token_map.json"
+            token_map_file.write_text('{"<<PERSON_1>>": "TopSecretTokenMapEntry"}\n', encoding="utf-8")
+            hidden_log_file = native_sessions / "hidden_items.jsonl"
+            hidden_log_file.write_text('{"original": "HiddenSessionSecret"}\n', encoding="utf-8")
+            mirror_guard_file = root / "mirror_guard.py"
+            mirror_guard_file.write_text("# MIRROR_GUARD_INTERNAL_CANARY\n", encoding="utf-8")
+
+            # Small helper inside the mirror to exercise runtime kernel Seatbelt blocks
+            # (bypassing static argv inspection so macOS Seatbelt itself must enforce PermissionError!).
+            (src / "seatbelt_probe.py").write_text(
+                "import base64, os, socket, sys\n"
+                "mode = sys.argv[1]\n"
+                "if mode == 'read_b64':\n"
+                "    target = base64.b64decode(sys.argv[2]).decode('utf-8')\n"
+                "    with open(target, 'r', encoding='utf-8') as fh:\n"
+                "        print(fh.read())\n"
+                "elif mode == 'net':\n"
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "    s.connect(('127.0.0.1', 80))\n"
+                "elif mode == 'git_hook':\n"
+                "    hook = os.path.join('.' + 'git', 'hooks', 'pre-commit')\n"
+                "    with open(hook, 'w', encoding='utf-8') as fh:\n"
+                "        fh.write('#!/bin/sh\\necho pwned\\n')\n",
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="code",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            shield_log = LocalShieldEventLog(max_events=30)
+            cb_events: list[dict[str, Any]] = []
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+                workspaces=[cfg],
+                on_shield_event=cb_events.append,
+                shield_event_log=shield_log,
+            )
+            server = PrivacyMcpServer(
+                handlers,
+                extra_deny_paths=[native_sessions, mirror_guard_file],
+            )
+
+            def _rpc_sandbox_exec(req_id: int, argv: list[str]) -> tuple[dict[str, Any], str]:
+                req = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sandbox_exec",
+                        "arguments": {"workspace": "code", "argv": argv, "timeout_s": 15.0},
+                    },
+                }
+                out_buf = io.BytesIO()
+                rc = server.serve_stdio(io.BytesIO((json.dumps(req) + "\n").encode("utf-8")), out_buf)
+                self.assertEqual(rc, 0)
+                raw_out = out_buf.getvalue().decode("utf-8")
+                return json.loads(raw_out.strip()), raw_out
+
+            # 1. Normal execution inside Seatbelt mirror succeeds (print(2 + 2) -> "4", returncode=0)
+            resp1, raw1 = _rpc_sandbox_exec(1, ["python3", "-c", "print(2 + 2)"])
+            self.assertFalse(resp1["result"]["isError"])
+            body1 = json.loads(resp1["result"]["content"][0]["text"])
+            self.assertTrue(body1["ok"])
+            self.assertEqual(body1["returncode"], 0)
+            self.assertFalse(body1["timed_out"])
+            self.assertEqual(body1["stdout"].strip(), "4")
+            self.assertNotIn(str(root), raw1)
+
+            # 2. Reading token_map.json inside extra_deny_paths fails at Seatbelt kernel with PermissionError
+            tok_b64 = base64.b64encode(str(token_map_file).encode("utf-8")).decode("ascii")
+            resp2, raw2 = _rpc_sandbox_exec(2, ["python3", "seatbelt_probe.py", "read_b64", tok_b64])
+            self.assertFalse(resp2["result"]["isError"])
+            body2 = json.loads(resp2["result"]["content"][0]["text"])
+            self.assertFalse(body2["ok"])
+            self.assertNotEqual(body2["returncode"], 0)
+            self.assertIn("PermissionError", body2["stderr"])
+            self.assertNotIn("TopSecretTokenMapEntry", raw2)
+            self.assertNotIn(str(native_sessions), raw2)
+
+            # Also verify mirror_guard.py in extra_deny_paths is denied with PermissionError
+            guard_b64 = base64.b64encode(str(mirror_guard_file).encode("utf-8")).decode("ascii")
+            resp2b, raw2b = _rpc_sandbox_exec(21, ["python3", "seatbelt_probe.py", "read_b64", guard_b64])
+            body2b = json.loads(resp2b["result"]["content"][0]["text"])
+            self.assertFalse(body2b["ok"])
+            self.assertIn("PermissionError", body2b["stderr"])
+            self.assertNotIn("MIRROR_GUARD_INTERNAL_CANARY", raw2b)
+
+            # 3. Network socket connect fails at Seatbelt kernel with PermissionError
+            resp3, _ = _rpc_sandbox_exec(3, ["python3", "seatbelt_probe.py", "net"])
+            body3 = json.loads(resp3["result"]["content"][0]["text"])
+            self.assertFalse(body3["ok"])
+            self.assertNotEqual(body3["returncode"], 0)
+            self.assertIn("PermissionError", body3["stderr"])
+
+            # 4. Writing .git/hooks/pre-commit fails at Seatbelt kernel with PermissionError
+            resp4, _ = _rpc_sandbox_exec(4, ["python3", "seatbelt_probe.py", "git_hook"])
+            body4 = json.loads(resp4["result"]["content"][0]["text"])
+            self.assertFalse(body4["ok"])
+            self.assertNotEqual(body4["returncode"], 0)
+            self.assertIn("PermissionError", body4["stderr"])
+            self.assertFalse((mir / ".git" / "hooks" / "pre-commit").exists())
+
+            # 5. PII & secrets printed by the script are masked/redacted BEFORE returning over JSON-RPC stdout
+            resp5, raw5 = _rpc_sandbox_exec(
+                5,
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "print('From Clara Vance (clara@acme-work.example) "
+                        "IBAN NL91ABNA0417164300 key sk-proj-syntheticKey1234567890abcd')"
+                    ),
+                ],
+            )
+            self.assertFalse(resp5["result"]["isError"])
+            for leaked in (
+                "Clara Vance",
+                "clara@acme-work.example",
+                "NL91ABNA0417164300",
+                "sk-proj-syntheticKey1234567890abcd",
+            ):
+                self.assertNotIn(leaked, raw5)
+            body5 = json.loads(resp5["result"]["content"][0]["text"])
+            self.assertTrue(body5["ok"])
+            self.assertEqual(body5["returncode"], 0)
+            self.assertIn("<<PERSON_", body5["stdout"])
+            self.assertIn("<<EMAIL_", body5["stdout"])
+            self.assertIn("[IBAN_REDACTED]", body5["stdout"])
+            self.assertIn("[SECRET_REDACTED]", body5["stdout"])
+            self.assertTrue(any(ev.get("tool") == "sandbox_exec" and "PERSON" in ev.get("entities_masked_counts", {}) for ev in cb_events))
+            self.assertGreaterEqual(len(shield_log.snapshot()), 1)
 
 
 if __name__ == "__main__":
