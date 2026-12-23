@@ -1181,7 +1181,7 @@ def _atomic_write_nofollow(
                 raise MirrorSecurityError(f"Refusing non-regular target for {label}: {target}")
             existing_mode = stat.S_IMODE(dst_st.st_mode)
 
-        tmp_name = f".{target_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        tmp_name = f".tmp.{os.getpid()}.{secrets.token_hex(6)}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -2463,6 +2463,21 @@ def _mask_to_filename_safe(text: str) -> str:
     return safe or "masked_item"
 
 
+def _clamp_filename_bytes(stem: str, suffix: str, *, seed: str, max_bytes: int = 235) -> str:
+    """Keep masked path segments safely under POSIX 255-byte `NAME_MAX` even after token expansion."""
+    candidate = f"{stem}{suffix}"
+    if len(candidate.encode("utf-8")) <= max_bytes:
+        return candidate
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+    tail = f"-{digest}{suffix}"
+    tail_bytes = len(tail.encode("utf-8"))
+    budget = max(16, max_bytes - tail_bytes)
+    trimmed = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip(" ._-")
+    if not trimmed:
+        trimmed = "masked"
+    return f"{trimmed}{tail}"
+
+
 def _mask_vault_relpath(
     real_relpath: str,
     session: AirlockSession,
@@ -2512,9 +2527,9 @@ def _mask_vault_relpath(
         # If masking changed the stem, make it filename-safe. Otherwise keep exact original segment.
         if masked_stem != stem:
             safe_stem = _mask_to_filename_safe(masked_stem)
-            masked_parts.append(f"{safe_stem}{suffix}")
+            masked_parts.append(_clamp_filename_bytes(safe_stem, suffix, seed=real_relpath))
         else:
-            masked_parts.append(part)
+            masked_parts.append(_clamp_filename_bytes(stem, suffix, seed=real_relpath))
 
     candidate = "/".join(masked_parts)
     if candidate not in used_mirror_relpaths:

@@ -1578,6 +1578,39 @@ class SeatbeltSandboxTests(unittest.TestCase):
             ).stdout
             self.assertNotIn("Ferritin", git_log)
 
+    def test_long_vault_filename_expansion_never_raises_enametoolong(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-longname-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            (src / "notes").mkdir(parents=True)
+
+            # Near-255-byte filename whose entity tokens expand even further when masked.
+            long_name = (
+                "Notes comparing Amsterdam and Rotterdam and Utrecht and Eindhoven and Groningen "
+                "research summaries across multiple quarterly reviews with Elena Vance and Marcus "
+                "Vance on architecture planning and validation steps.md"
+            )
+            self.assertLessEqual(len(long_name.encode("utf-8")), 250)
+            (src / "notes" / long_name).write_text("Synthetic long-name note content.\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="long-name-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            res = sync_project_mirror(cfg)
+            self.assertEqual(res.synced_files, 1)
+            store = ProjectPseudonymStore.load(st, project_id="long-name-test")
+            mir_rel = store.file_manifest[f"notes/{long_name}"]["mirror_relpath"]
+            leaf = Path(mir_rel).name
+            self.assertLessEqual(len(leaf.encode("utf-8")), 240)
+            self.assertTrue(leaf.endswith(".md"))
+            self.assertTrue((mir / mir_rel).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
