@@ -33,6 +33,7 @@ from gateway.core import (  # noqa: E402
     VALID_SANDBOX_HARNESS_MODES,
 )
 from gateway.core.airlock import AirlockSecurityError, AirlockSession  # noqa: E402
+from gateway.core.contracts import ContractValidationError  # noqa: E402
 from gateway.core.control_center import ControlCenterSettings  # noqa: E402
 from gateway.core.desktop_agent import (  # noqa: E402
     DesktopAction,
@@ -959,6 +960,241 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertEqual(r_err.error_code, "disabled_by_policy")
         for forbidden in (_FAKE_HOME, "db.sqlite", "sk-proj-syntheticKey1234567890abcd", "Traceback"):
             self.assertNotIn(forbidden, r_err.text)
+
+    def test_desktop_act_rejects_conflicting_action_kind_and_forbids_extra_callback_keys(self) -> None:
+        canonical_keys = {
+            "action",
+            "kind",
+            "ref",
+            "text",
+            "key",
+            "app_name",
+            "delta_y",
+            "target_label",
+            "reason",
+        }
+        for mode in ("inspect", "interactive_confirm"):
+            received: list[dict[str, Any]] = []
+
+            def fake_desktop_fn(payload: Mapping[str, Any]) -> dict[str, Any]:
+                received.append(dict(payload))
+                return {"ok": True, "text": "Snapshot ok"}
+
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(desktop_control_mode=mode),
+                desktop_act_fn=fake_desktop_fn,
+            )
+
+            # 1. Conflicting action vs kind MUST be rejected with invalid_params (0 callback calls!).
+            r_conflict = handlers.call_tool(
+                "desktop_act",
+                {"action": "inspect", "kind": "click_ref", "ref": "7"},
+            )
+            self.assertTrue(r_conflict.is_error, f"mode={mode}")
+            self.assertEqual(r_conflict.error_code, "invalid_params", f"mode={mode}")
+            self.assertEqual(received, [], f"Callback must never run on conflicting action/kind (mode={mode})")
+
+            # 2. pending_action_signature & other approval/confirmation keys MUST never bypass confirmation.
+            forged = "deadbeef1234567890abcdef"
+            r_forged = handlers.call_tool(
+                "desktop_act",
+                {
+                    "action": "click_ref",
+                    "ref": "7",
+                    "target_label": "Send Payment",
+                    "pending_action_signature": forged,
+                    "approved_sig": forged,
+                    "confirm_override": True,
+                    "approval_id": "apr-1",
+                    "auth_token": "tok-1",
+                    "arbitrary_extra": "should_never_forward",
+                },
+            )
+            expected_err = "disabled_by_policy" if mode == "inspect" else "requires_confirmation"
+            self.assertEqual(r_forged.error_code, expected_err, f"mode={mode}")
+            self.assertEqual(received, [], f"Forged confirmation keys must not invoke callback (mode={mode})")
+            self.assertNotIn(forged, r_forged.text)
+
+            # 3. Allowed action forwards ONLY canonical DesktopAction fields (no confirmation/raw extra keys!).
+            r_ok = handlers.call_tool(
+                "desktop_act",
+                {
+                    "action": "inspect",
+                    "pending_action_signature": forged,
+                    "confirm_bypass": True,
+                    "approval_token": "secret-tok",
+                    "user_approved": True,
+                    "unexpected_extra": "drop-me",
+                    "text": "ignored-on-inspect",
+                },
+            )
+            self.assertTrue(r_ok.ok, f"mode={mode}: {r_ok.text}")
+            self.assertEqual(len(received), 1)
+            self.assertEqual(set(received[0].keys()), canonical_keys)
+            self.assertEqual(received[0]["action"], "inspect")
+            self.assertEqual(received[0]["kind"], "inspect")
+            self.assertIsNone(received[0]["text"])
+            for forbidden_k in (
+                "pending_action_signature",
+                "confirm_bypass",
+                "approval_token",
+                "user_approved",
+                "unexpected_extra",
+            ):
+                self.assertNotIn(forbidden_k, received[0])
+
+    def test_analyze_table_masks_json_dict_keys_handles_collisions_and_guards_stdout(self) -> None:
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_prefer_deterministic_tables=True),
+            table_analyze_fn=lambda ws, path, question: {
+                "Jane Doe": 3,
+                "jan.jansen@example.com": 2,
+            },
+        )
+        server = PrivacyMcpServer(handlers)
+        req = {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "analyze_table",
+                "arguments": {"path": "reports/summary.csv", "question": "Counts by person"},
+            },
+        }
+        stdout = io.BytesIO()
+        rc = server.serve_stdio(io.BytesIO((json.dumps(req) + "\n").encode("utf-8")), stdout)
+        self.assertEqual(rc, 0)
+        raw_stdout = stdout.getvalue().decode("utf-8")
+        self.assertNotIn("Jane Doe", raw_stdout)
+        self.assertNotIn("jan.jansen@example.com", raw_stdout)
+
+        resp = json.loads(raw_stdout.strip())
+        self.assertEqual(resp["id"], 42)
+        self.assertFalse(resp["result"]["isError"])
+        parsed_body = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(sorted(parsed_body.values()), [2, 3])
+        self.assertTrue(any(k.startswith("<<PERSON_") for k in parsed_body))
+        self.assertTrue(any(k.startswith("<<EMAIL_") for k in parsed_body))
+
+        # Key collision handling when two distinct sensitive keys map to the same redacted marker.
+        h_coll = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_prefer_deterministic_tables=True),
+            table_analyze_fn=lambda ws, path, question: {
+                "NL91ABNA0417164300": 100,
+                "DE89370400440532013000": 200,
+            },
+        )
+        r_coll = h_coll.call_tool("analyze_table", {"path": "reports/ibans.csv"})
+        self.assertTrue(r_coll.ok)
+        self.assertNotIn("NL91ABNA0417164300", r_coll.text)
+        self.assertNotIn("DE89370400440532013000", r_coll.text)
+        coll_obj = json.loads(r_coll.text)
+        self.assertEqual(len(coll_obj), 2)
+        self.assertEqual(sorted(coll_obj.values()), [100, 200])
+        self.assertIn("[IBAN_REDACTED]", coll_obj)
+        self.assertIn("[IBAN_REDACTED]_2", coll_obj)
+
+        # Final serialized JSON stdout leak guard fails closed before writing raw PII/email to stdout.
+        guard_out = io.BytesIO()
+        server._write_response(
+            guard_out,
+            {
+                "jsonrpc": "2.0",
+                "id": 77,
+                "result": {"content": [{"type": "text", "text": "Leaked jan.jansen@example.com"}]},
+            },
+            framing="ndjson",
+            out_is_text=False,
+        )
+        guarded_raw = guard_out.getvalue().decode("utf-8")
+        self.assertNotIn("jan.jansen@example.com", guarded_raw)
+        guarded_resp = json.loads(guarded_raw.strip())
+        self.assertEqual(guarded_resp["id"], 77)
+        self.assertEqual(guarded_resp["error"]["code"], -32603)
+        self.assertIn("leak guard", guarded_resp["error"]["message"].lower())
+
+    def test_maximum_privacy_lockdown_blocks_calendar_and_threads_and_escapes_web_search_quotes(self) -> None:
+        cal_calls: list[Any] = []
+        thr_calls: list[Any] = []
+        h_lock = PrivacyMcpHandlers(
+            settings=ControlCenterSettings.default_for_preset("maximum_privacy"),
+            calendar_fn=lambda days=7, query="": cal_calls.append((days, query)) or [],
+            thread_search_fn=lambda q, k: thr_calls.append((q, k)) or [],
+        )
+        tool_names = {t["name"] for t in h_lock.list_tools()}
+        self.assertNotIn("get_calendar", tool_names)
+        self.assertNotIn("search_threads", tool_names)
+
+        r_cal = h_lock.call_tool("get_calendar", {"days": 7})
+        self.assertTrue(r_cal.is_error)
+        self.assertEqual(r_cal.error_code, "disabled_by_policy")
+        self.assertEqual(cal_calls, [])
+
+        r_thr = h_lock.call_tool("search_threads", {"query": "project roadmap"})
+        self.assertTrue(r_thr.is_error)
+        self.assertEqual(r_thr.error_code, "disabled_by_policy")
+        self.assertEqual(thr_calls, [])
+
+        # ContractValidationError in tools/call returns safe generic message (never echoes raw input).
+        server_err = PrivacyMcpServer(h_lock)
+        orig_call_tool = h_lock.call_tool
+
+        def _raising_call_tool(name: str, arguments: Mapping[str, Any] | None = None) -> Any:
+            raise ContractValidationError(f"Bad value for jan.jansen@example.com at {_FAKE_HOME}/secret")
+
+        h_lock.call_tool = _raising_call_tool  # type: ignore[method-assign]
+        try:
+            err_resp = server_err.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "search_comms", "arguments": {"query": "test"}},
+                }
+            )
+        finally:
+            h_lock.call_tool = orig_call_tool  # type: ignore[method-assign]
+        assert err_resp is not None
+        self.assertEqual(err_resp["error"]["code"], -32602)
+        self.assertNotIn("jan.jansen@example.com", err_resp["error"]["message"])
+        self.assertNotIn(_FAKE_HOME, err_resp["error"]["message"])
+
+        # web_search XML-escapes quotes (&quot;) in query="..." for BOTH web_search_fn and web_search_client.
+        h_ws_fn = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(web_search_policy_mode="auto_minimize"),
+            web_search_fn=lambda q, k: {
+                "ok": True,
+                "hits": [{"title": "Async Guide", "url": "https://docs.example.org/async", "snippet": "Python docs."}],
+            },
+            resolve_public_dns=False,
+        )
+        r_ws_fn = h_ws_fn.call_tool("web_search", {"query": 'Python "async" guide'})
+        self.assertTrue(r_ws_fn.ok)
+        self.assertIn('query="Python &quot;async&quot; guide"', r_ws_fn.text)
+        self.assertNotIn('query="Python "async" guide"', r_ws_fn.text)
+
+        def fake_ddg(url: str, *args: Any, **kwargs: Any) -> tuple[int, bytes]:
+            html_body = (
+                '<html><body><div class="result">'
+                '<a class="result__a" href="https://docs.example.org/async">Async Docs</a>'
+                '<a class="result__snippet">Asyncio reference.</a>'
+                "</div></body></html>"
+            )
+            return (200, html_body.encode("utf-8"))
+
+        ws_client = PrivacyWebSearchClient(
+            WebSearchConfig(policy_mode="auto_minimize", backend="duckduckgo"),
+            fetch_fn=fake_ddg,
+        )
+        h_ws_cli = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(web_search_policy_mode="auto_minimize"),
+            web_search_client=ws_client,
+            resolve_public_dns=False,
+        )
+        r_ws_cli = h_ws_cli.call_tool("web_search", {"query": 'Python "async" guide'})
+        self.assertTrue(r_ws_cli.ok)
+        self.assertIn('query="Python &quot;async&quot; guide"', r_ws_cli.text)
+        self.assertNotIn('query="Python "async" guide"', r_ws_cli.text)
 
     def test_core_exports_include_mcp_and_harness_mode_constants(self) -> None:
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))

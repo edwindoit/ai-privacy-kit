@@ -583,6 +583,18 @@ class DesktopAction:
             if not self.app_name or not self.app_name.strip():
                 raise ContractValidationError("DesktopAction(kind='focus_app') requires non-empty app_name.")
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "ref": self.ref,
+            "text": self.text,
+            "key": self.key,
+            "app_name": self.app_name,
+            "delta_y": self.delta_y,
+            "target_label": self.target_label,
+            "reason": self.reason,
+        }
+
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "kind": self.kind,
