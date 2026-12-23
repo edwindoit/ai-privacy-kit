@@ -37,6 +37,7 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_ACTION_APPROVALS,
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
+    VALID_SANDBOX_HARNESS_MODES,
     VALID_STRICT_FILE_POLICIES,
 )
 from gateway.core.telemetry import (  # noqa: E402
@@ -58,6 +59,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertTrue(s.sandbox_allow_edits)
         self.assertEqual(s.sandbox_git_mode, "ask")
         self.assertEqual(s.sandbox_action_approval, "auto_safe")
+        self.assertEqual(s.sandbox_harness_mode, "portable")
         self.assertTrue(s.mirror_auto_onboard_projects)
         self.assertEqual(s.comms_personal_mode, "on_demand")
         self.assertEqual(s.browser_interaction_mode, "read_only")
@@ -74,6 +76,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(restored.sandbox_edit_approval, s.sandbox_edit_approval)
         self.assertEqual(restored.sandbox_git_mode, s.sandbox_git_mode)
         self.assertEqual(restored.sandbox_action_approval, s.sandbox_action_approval)
+        self.assertEqual(restored.sandbox_harness_mode, "portable")
         self.assertEqual(restored.mirror_auto_onboard_projects, s.mirror_auto_onboard_projects)
         self.assertEqual(restored.comms_personal_mode, s.comms_personal_mode)
         self.assertEqual(restored.browser_interaction_mode, s.browser_interaction_mode)
@@ -97,6 +100,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertTrue(loaded.sandbox_allow_exec)
         self.assertEqual(loaded.sandbox_git_mode, "ask")
         self.assertEqual(loaded.sandbox_action_approval, "auto_safe")
+        self.assertEqual(loaded.sandbox_harness_mode, "portable")
         self.assertTrue(loaded.mirror_auto_onboard_projects)
         self.assertEqual(loaded.comms_personal_mode, "on_demand")
         self.assertEqual(loaded.browser_interaction_mode, "read_only")
@@ -196,6 +200,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             {"sandbox_edit_approval": "yolo"},
             {"sandbox_git_mode": "force_push"},
             {"sandbox_action_approval": "allow_all"},
+            {"sandbox_harness_mode": "unsafe_direct"},
+            {"sandbox_harness_mode": 42},
             {"comms_personal_mode": "always"},
             {"browser_interaction_mode": "unrestricted"},
             {"desktop_control_mode": "full_root"},
@@ -213,6 +219,14 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             ControlCenterSettings.from_dict({"sandbox_git_mode": val})
         for val in VALID_SANDBOX_ACTION_APPROVALS:
             ControlCenterSettings.from_dict({"sandbox_action_approval": val})
+        for val in VALID_SANDBOX_HARNESS_MODES:
+            cfg_h = ControlCenterSettings.from_dict({"sandbox_harness_mode": val})
+            self.assertEqual(cfg_h.sandbox_harness_mode, val)
+        # Lockdown clamps native_antigravity / auto back to portable (0 cloud bytes)
+        locked_h = ControlCenterSettings.from_dict(
+            {"posture": "lockdown", "sandbox_harness_mode": "native_antigravity"}
+        )
+        self.assertEqual(locked_h.sandbox_harness_mode, "portable")
         for val in VALID_COMMS_PERSONAL_MODES:
             ControlCenterSettings.from_dict({"comms_personal_mode": val})
         for val in VALID_BROWSER_INTERACTION_MODES:
@@ -270,13 +284,21 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "settings.json"
             store = ControlCenterStore(p)
-            updated = store.update({"normie_preset": "full_assistant", "sandbox_git_mode": "auto_commit_and_push"})
+            updated = store.update(
+                {
+                    "normie_preset": "full_assistant",
+                    "sandbox_git_mode": "auto_commit_and_push",
+                    "sandbox_harness_mode": "auto",
+                }
+            )
             self.assertEqual(updated.sandbox_git_mode, "auto_commit_and_push")
+            self.assertEqual(updated.sandbox_harness_mode, "auto")
             self.assertEqual(updated.browser_interaction_mode, "interactive_confirm")
             self.assertEqual(stat.S_IMODE(os.lstat(p).st_mode), 0o600)
 
             reloaded = ControlCenterStore(p).get()
             self.assertEqual(reloaded.sandbox_git_mode, "auto_commit_and_push")
+            self.assertEqual(reloaded.sandbox_harness_mode, "auto")
             self.assertEqual(reloaded.desktop_control_mode, "interactive_confirm")
 
 

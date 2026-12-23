@@ -37,6 +37,9 @@ from gateway.core import (  # noqa: E402
     ModelPricing,
     NoRedirectHandler,
     Preset,
+    PRIVACY_MCP_PROTOCOL_VERSIONS,
+    PrivacyMcpHandlers,
+    PrivacyMcpServer,
     PrivacyRouter,
     RequestEnvelope,
     RoutingDecision,
@@ -54,6 +57,7 @@ from gateway.core import (  # noqa: E402
     USER_PRESETS,
     UnknownPricingError,
     VALID_PRESETS,
+    VALID_SANDBOX_HARNESS_MODES,
     build_safe_opener,
     classify_sensitivity,
     enforce_local_fallback_policy,
@@ -75,6 +79,7 @@ TRACK_A_MODULES = (
     "vault_index",
     "vault_gate",
     "masked_mirror",
+    "privacy_mcp",
     "rules_inheritance",
     "sandbox_agent",
     "vision_reader",
@@ -96,6 +101,17 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
             "masked_mirror": {"airlock", "contracts", "telemetry", "vault_index"},
+            "privacy_mcp": {
+                "airlock",
+                "contracts",
+                "control_center",
+                "desktop_agent",
+                "masked_mirror",
+                "schema_exec",
+                "telemetry",
+                "vision_reader",
+                "web_search",
+            },
             "rules_inheritance": {"airlock", "contracts", "masked_mirror", "telemetry"},
             "sandbox_agent": {
                 "airlock",
@@ -119,6 +135,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "desktop_agent",
                 "egress",
                 "masked_mirror",
+                "privacy_mcp",
                 "router",
                 "sandbox_agent",
                 "schema_exec",
@@ -165,6 +182,12 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 set(),
                 f"{mod_name}.py violated core DAG; unexpected internal imports: {sorted(unexpected)}",
             )
+
+    def test_core_exports_privacy_mcp_and_harness_modes(self) -> None:
+        self.assertTrue(callable(PrivacyMcpServer))
+        self.assertTrue(callable(PrivacyMcpHandlers))
+        self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
+        self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
 
     def test_core_modules_contain_zero_private_strings_or_paths(self) -> None:
         # Ensure `core/` is 100% generic and ready to mirror byte-for-byte to public repos.

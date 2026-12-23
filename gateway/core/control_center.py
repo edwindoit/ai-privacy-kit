@@ -111,6 +111,7 @@ VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "maske
 VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask", "auto_apply", "read_only")
 VALID_SANDBOX_GIT_MODES: tuple[str, ...] = ("off", "ask", "auto_commit", "auto_commit_and_push")
 VALID_SANDBOX_ACTION_APPROVALS: tuple[str, ...] = ("auto_safe", "ask_always", "off")
+VALID_SANDBOX_HARNESS_MODES: tuple[str, ...] = ("portable", "native_antigravity", "auto")
 VALID_COMMS_PERSONAL_MODES: tuple[str, ...] = ("off", "on_demand", "ask_first")
 VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
     "off",
@@ -441,6 +442,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_edit_approval": "read_only",
             "sandbox_git_mode": "off",
             "sandbox_action_approval": "ask_always",
+            "sandbox_harness_mode": "portable",
             "mirror_auto_onboard_projects": False,
             "strict_file_policy": "auto_local",
             "comms_personal_mode": "off",
@@ -764,6 +766,7 @@ class ControlCenterSettings:
     sandbox_prefer_deterministic_tables: bool = True
     sandbox_git_mode: str = "ask"
     sandbox_action_approval: str = "auto_safe"
+    sandbox_harness_mode: str = "portable"
     sandbox_preflight_approval: bool = False
     sandbox_max_turns: int = 8
     sandbox_max_wall_seconds: int = DEFAULT_SANDBOX_MAX_WALL_SECONDS
@@ -881,6 +884,16 @@ class ControlCenterSettings:
                 f"expected one of: {', '.join(VALID_SANDBOX_ACTION_APPROVALS)}."
             )
         object.__setattr__(self, "sandbox_action_approval", action_approval)
+
+        if not isinstance(self.sandbox_harness_mode, str):
+            raise ControlCenterValidationError("sandbox_harness_mode must be a string.")
+        harness_mode = self.sandbox_harness_mode.strip().lower()
+        if harness_mode not in VALID_SANDBOX_HARNESS_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid sandbox_harness_mode {self.sandbox_harness_mode!r}; "
+                f"expected one of: {', '.join(VALID_SANDBOX_HARNESS_MODES)}."
+            )
+        object.__setattr__(self, "sandbox_harness_mode", harness_mode)
 
         if not isinstance(self.comms_personal_mode, str):
             raise ControlCenterValidationError("comms_personal_mode must be a string.")
@@ -1068,6 +1081,7 @@ class ControlCenterSettings:
                 object.__setattr__(self, "sandbox_edit_approval", "ask")
             if self.sandbox_action_approval == "auto_safe":
                 object.__setattr__(self, "sandbox_action_approval", "ask_always")
+            object.__setattr__(self, "sandbox_harness_mode", "portable")
             object.__setattr__(self, "preferred_privacy_option", "local_only")
             object.__setattr__(self, "openweight_zdr_enabled", False)
             if self.strict_file_policy == "allow_masked":
@@ -1162,6 +1176,7 @@ class ControlCenterSettings:
             ),
             sandbox_git_mode=p.get("sandbox_git_mode", src.sandbox_git_mode),
             sandbox_action_approval=p.get("sandbox_action_approval", src.sandbox_action_approval),
+            sandbox_harness_mode="portable" if key == "lockdown" else src.sandbox_harness_mode,
             sandbox_preflight_approval=src.sandbox_preflight_approval,
             sandbox_max_turns=src.sandbox_max_turns,
             sandbox_max_wall_seconds=src.sandbox_max_wall_seconds,
@@ -1219,6 +1234,7 @@ class ControlCenterSettings:
             "sandbox_prefer_deterministic_tables": self.sandbox_prefer_deterministic_tables,
             "sandbox_git_mode": self.sandbox_git_mode,
             "sandbox_action_approval": self.sandbox_action_approval,
+            "sandbox_harness_mode": self.sandbox_harness_mode,
             "sandbox_preflight_approval": self.sandbox_preflight_approval,
             "sandbox_max_turns": self.sandbox_max_turns,
             "sandbox_max_wall_seconds": self.sandbox_max_wall_seconds,
@@ -1306,6 +1322,7 @@ class ControlCenterSettings:
             "sandbox_prefer_deterministic_tables",
             "sandbox_git_mode",
             "sandbox_action_approval",
+            "sandbox_harness_mode",
             "sandbox_preflight_approval",
             "sandbox_max_turns",
             "sandbox_max_wall_seconds",
@@ -2562,6 +2579,7 @@ __all__ = [
     "VALID_SANDBOX_ACTION_APPROVALS",
     "VALID_SANDBOX_EDIT_APPROVALS",
     "VALID_SANDBOX_GIT_MODES",
+    "VALID_SANDBOX_HARNESS_MODES",
     "VALID_STRICT_FILE_POLICIES",
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",

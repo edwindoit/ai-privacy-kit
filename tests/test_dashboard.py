@@ -245,6 +245,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_edit_approval": {"ask", "auto_apply", "read_only"},
         "sandbox_git_mode": {"off", "ask", "auto_commit", "auto_commit_and_push"},
         "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
+        "sandbox_harness_mode": {"portable", "native_antigravity", "auto"},
         "strict_file_policy": {"auto_local", "block_and_notify", "allow_masked"},
         "sandbox_max_wall_seconds": {90, 210, 300},
     }
@@ -1306,8 +1307,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertIn("health/annual-blood-panel.md", demo_payload["control_state"]["strict_excluded_files"])
         self.assertEqual(demo_payload["control_state"]["settings"]["strict_file_policy"], "auto_local")
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 210)
+        self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_harness_mode"], "portable")
         self.assertEqual(demo_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
         for label in (
+            "Agent Engine",
+            "Portable Loop",
+            "Native Antigravity (Fast)",
+            "Auto (Recommended)",
             "Sensitive / Health Files",
             "Answer locally on this Mac (Recommended)",
             "Hide & tell me",
@@ -1360,6 +1366,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     "strict_file_policy": "block_and_notify",
                     "mirror_strict_allowlist": ["health/annual-labs.md", "journal/*.md"],
                     "sandbox_max_wall_seconds": 300,
+                    "sandbox_harness_mode": "native_antigravity",
                 }
                 st_upd, _, body_upd = _http_call(
                     srv,
@@ -1376,6 +1383,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     ["health/annual-labs.md", "journal/*.md"],
                 )
                 self.assertEqual(upd_settings["sandbox_max_wall_seconds"], 300)
+                self.assertEqual(upd_settings["sandbox_harness_mode"], "native_antigravity")
 
                 # Invalid wall-clock / allowlist patch fails closed with 400
                 st_bad, _, _ = _http_call(

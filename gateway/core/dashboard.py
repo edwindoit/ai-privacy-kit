@@ -1495,7 +1495,7 @@ _DASHBOARD_JS = r"""
   // Lockdown is enforced by the gateway, so these controls cannot change while it is on.
   var LOCKED_IN_LOCKDOWN = [
     "web_search_policy_mode", "image_policy_mode", "comms_personal_mode", "browser_interaction_mode",
-    "desktop_control_mode", "sandbox_git_mode", "strict_file_policy"
+    "desktop_control_mode", "sandbox_git_mode", "sandbox_harness_mode", "strict_file_policy"
   ];
 
   // Each option lists the value the gateway validates first, then accepted spellings
@@ -1549,6 +1549,14 @@ _DASHBOARD_JS = r"""
   ];
 
   var SANDBOX_CARDS = [
+    {
+      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
+      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
+        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
+        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
+        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
+      ] }]
+    },
     {
       title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
       controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
@@ -1637,7 +1645,7 @@ _DASHBOARD_JS = r"""
         posture: "lockdown", default_preset: "local", preferred_privacy_option: "local_only",
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only",
-        sandbox_git_mode: "off", sandbox_action_approval: "ask_always", mirror_auto_onboard_projects: false,
+        sandbox_git_mode: "off", sandbox_action_approval: "ask_always", sandbox_harness_mode: "portable", mirror_auto_onboard_projects: false,
         strict_file_policy: "auto_local", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
         web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only"
       }
@@ -3075,6 +3083,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "sandbox_edit_approval": "ask",
             "sandbox_git_mode": "ask",
             "sandbox_action_approval": "auto_safe",
+            "sandbox_harness_mode": "portable",
             "comms_personal_mode": "on_demand",
             "browser_interaction_mode": "read_only",
             "desktop_control_mode": "off",
