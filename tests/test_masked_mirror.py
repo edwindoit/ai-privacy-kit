@@ -1412,6 +1412,172 @@ class SeatbeltSandboxTests(unittest.TestCase):
             sync_project_mirror(cfg, force_full=False)
             self.assertFalse(sentinel.exists(), "Host mirror git executed pre-commit hook!")
 
+    def test_strict_allowlist_masks_allowed_strict_notes_and_never_unstricts_secrets_or_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            mir = root / "mirror"
+            st = root / "state"
+            outside = root / "outside_secret.md"
+            outside.write_text("OUTSIDE_SECRET_CONTENT=999\n", encoding="utf-8")
+
+            (src / "health").mkdir(parents=True)
+            (src / "journal").mkdir(parents=True)
+            (src / "secrets").mkdir(parents=True)
+            (src / "credentials").mkdir(parents=True)
+            (src / "private").mkdir(parents=True)
+
+            # Synthetic STRICT health & journal notes
+            (src / "health" / "blood-panel.md").write_text(
+                "Patient Elena Lindqvist (elena.lindqvist@clinic.example, IBAN NL91ABNA0417164300)\n"
+                "Ferritin 42 ng/mL, HbA1c 6.4%.\n",
+                encoding="utf-8",
+            )
+            (src / "health" / "therapy-private.md").write_text(
+                "Private therapy reflection that must remain STRICT.\n",
+                encoding="utf-8",
+            )
+            (src / "journal" / "2026-10-summary.md").write_text(
+                "Contact: Marcus Vance (+31 6 12345678) about marathon prep.\n",
+                encoding="utf-8",
+            )
+            # Hard-locked secret/credential files that MUST NEVER be un-stricted
+            (src / ".env").write_text("API_KEY=sk-proj-syntheticEnvSecret1234567890\n", encoding="utf-8")
+            (src / ".env.local").write_text("TOKEN=ghp_SyntheticToken1234567890abcdef12\n", encoding="utf-8")
+            (src / "deploy.key").write_text("PRIVATE_KEY_MATERIAL\n", encoding="utf-8")
+            (src / "secrets" / "api-keys.md").write_text(
+                "Production service key list for internal ops.\n", encoding="utf-8"
+            )
+            (src / "credentials" / "cloud.md").write_text(
+                "Cloud console credentials notes.\n", encoding="utf-8"
+            )
+            (src / "private" / "passwords.md").write_text(
+                "Master account password hints.\n", encoding="utf-8"
+            )
+            (src / "health" / "key-file.md").write_text(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0000\n-----END RSA PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+            os.symlink(outside, src / "health" / "sym-link.md")
+
+            # Invalid allowlist entries fail closed in ProjectMirrorConfig
+            for bad_pat in ("../outside_secret.md", "/etc/passwd", ".git/config", "health/a\x00b.md"):
+                with self.assertRaises(MirrorSecurityError):
+                    ProjectMirrorConfig(
+                        project_id="bad-allow",
+                        source_root=src,
+                        mirror_root=mir,
+                        state_dir=st,
+                        strict_allowlist=(bad_pat,),
+                    )
+
+            cfg = ProjectMirrorConfig(
+                project_id="strict-allow-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=(
+                    "health/blood-panel.md",
+                    "journal/*.md",
+                    # Attempt to un-strict hard-locked secret files & symlinks (MUST all stay blocked!)
+                    ".env",
+                    ".env.local",
+                    "deploy.key",
+                    "secrets/*",
+                    "credentials/cloud.md",
+                    "private/passwords.md",
+                    "health/key-file.md",
+                    "health/sym-link.md",
+                ),
+            )
+            # Metadata-only to_dict does not leak raw allowlist names
+            cfg_dict = cfg.to_dict()
+            self.assertEqual(cfg_dict["strict_allowlist_count"], len(cfg.strict_allowlist))
+            self.assertNotIn("blood-panel.md", json.dumps(cfg_dict))
+
+            res = sync_project_mirror(cfg)
+            store = ProjectPseudonymStore.load(st, project_id="strict-allow-test")
+
+            # 1. Allowlisted health & journal notes were synced AND PII-masked (never raw PII/IBAN!)
+            bp_meta = store.file_manifest["health/blood-panel.md"]
+            self.assertFalse(bp_meta["excluded_strict"])
+            self.assertTrue(bp_meta["strict_allowlisted"])
+            bp_mir = (mir / bp_meta["mirror_relpath"]).read_text(encoding="utf-8")
+            self.assertIn("Ferritin 42 ng/mL", bp_mir)
+            self.assertNotIn("STRICT_EXCLUDED", bp_mir)
+            self.assertNotIn("Elena Lindqvist", bp_mir)
+            self.assertNotIn("elena.lindqvist@clinic.example", bp_mir)
+            self.assertNotIn("NL91ABNA0417164300", bp_mir)
+            self.assertIn("[IBAN_REDACTED]", bp_mir)
+
+            jr_meta = store.file_manifest["journal/2026-10-summary.md"]
+            self.assertFalse(jr_meta["excluded_strict"])
+            self.assertTrue(jr_meta["strict_allowlisted"])
+            jr_mir = (mir / jr_meta["mirror_relpath"]).read_text(encoding="utf-8")
+            self.assertIn("marathon prep", jr_mir)
+            self.assertNotIn("Marcus Vance", jr_mir)
+            self.assertNotIn("+31 6 12345678", jr_mir)
+
+            # 2. Non-allowlisted STRICT note stayed STRICT-excluded
+            th_meta = store.file_manifest["health/therapy-private.md"]
+            self.assertTrue(th_meta["excluded_strict"])
+            self.assertFalse(th_meta["strict_allowlisted"])
+            self.assertIn("STRICT_EXCLUDED", (mir / th_meta["mirror_relpath"]).read_text(encoding="utf-8"))
+
+            # 3. Hard-locked secret/credential files & symlinks stayed blocked/STRICT-excluded!
+            self.assertNotIn(".env", store.file_manifest)
+            self.assertNotIn(".env.local", store.file_manifest)
+            self.assertNotIn("deploy.key", store.file_manifest)
+            self.assertNotIn("health/sym-link.md", store.file_manifest)
+            self.assertFalse((mir / "health" / "sym-link.md").exists())
+
+            for hard_secret_rel in (
+                "secrets/api-keys.md",
+                "credentials/cloud.md",
+                "private/passwords.md",
+                "health/key-file.md",
+            ):
+                m_sec = store.file_manifest[hard_secret_rel]
+                self.assertTrue(m_sec["excluded_strict"], f"{hard_secret_rel} must remain STRICT-excluded")
+                self.assertFalse(m_sec["strict_allowlisted"], f"{hard_secret_rel} must NOT be strict_allowlisted")
+                sec_mir = (mir / m_sec["mirror_relpath"]).read_text(encoding="utf-8")
+                self.assertIn("STRICT_EXCLUDED", sec_mir)
+                self.assertNotIn("MIIEpAIBAAKCAQEA0000", sec_mir)
+
+            strict_list = store.strict_excluded_files()
+            self.assertIn("health/therapy-private.md", strict_list)
+            self.assertIn("secrets/api-keys.md", strict_list)
+            self.assertNotIn("health/blood-panel.md", strict_list)
+            self.assertEqual(res.strict_excluded_count, len(strict_list))
+
+            # 4. Revoking allowlist re-stricts the file AND purges prior mirror git history!
+            cfg_revoked = ProjectMirrorConfig(
+                project_id="strict-allow-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=(),
+            )
+            sync_project_mirror(cfg_revoked)
+            store2 = ProjectPseudonymStore.load(st, project_id="strict-allow-test")
+            self.assertTrue(store2.file_manifest["health/blood-panel.md"]["excluded_strict"])
+            bp_after = (mir / store2.file_manifest["health/blood-panel.md"]["mirror_relpath"]).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("STRICT_EXCLUDED", bp_after)
+            self.assertNotIn("Ferritin", bp_after)
+            git_log = subprocess.run(
+                ["git", "-C", str(mir), "log", "--all", "-p"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertNotIn("Ferritin", git_log)
+
 
 if __name__ == "__main__":
     unittest.main()

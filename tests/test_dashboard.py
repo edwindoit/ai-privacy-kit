@@ -245,6 +245,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_edit_approval": {"ask", "auto_apply", "read_only"},
         "sandbox_git_mode": {"off", "ask", "auto_commit", "auto_commit_and_push"},
         "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
+        "strict_file_policy": {"auto_local", "block_and_notify", "allow_masked"},
+        "sandbox_max_wall_seconds": {90, 210, 300},
     }
     EXPECTED_SWITCHES = {
         "enable_ocr_fallback",
@@ -302,9 +304,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             if 'type: "switch"' in chunk:
                 switches.add(key)
             else:
-                segments[key] = {
-                    v for group in re.findall(r"values: \[(.*?)\]", chunk) for v in re.findall(r'"(\w+)"', group)
-                }
+                vals: set[object] = set()
+                for group in re.findall(r"values: \[(.*?)\]", chunk):
+                    for tok in re.findall(r'"(\w+)"|(\d+)', group):
+                        vals.add(tok[0] if tok[0] else int(tok[1]))
+                segments[key] = vals
         self.assertEqual(segments, self.EXPECTED_SEGMENTS)
         self.assertEqual(switches, self.EXPECTED_SWITCHES)
 
@@ -314,7 +318,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             key = chunk[: chunk.index('"')]
             if key not in base.to_dict() or key in switches:
                 continue
-            for option in re.findall(r"\{ values: \[\"(\w+)\"[^{]*", chunk):
+            for m_opt in re.finditer(r'\{ values: \[(?:"(\w+)"|(\d+))', chunk):
+                option: object = m_opt.group(1) if m_opt.group(1) else int(m_opt.group(2))
                 if option == "redact_before_cloud":  # shown only when a gateway reports it
                     continue
                 self.assertEqual(base.apply_patch({key: option}).to_dict()[key], option)
@@ -1248,8 +1253,10 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 "settings": {
                     "posture": "balanced",
                     "custom_strip_terms": ["SecretClientAlpha", "SecretCodenameBeta"],
+                    "mirror_strict_allowlist": ["health/private-client-note.md", "journal/secret-diary.md"],
                     "extra_system_prompt": "Private user instruction for SecretClientAlpha",
                 },
+                "strict_excluded_files": ["health/private-blood-work.md", "tax/2026-return.md"],
                 "shield_events": [
                     {
                         "event_id": "e1",
@@ -1275,15 +1282,112 @@ class PrivacyControlCenterTests(unittest.TestCase):
             self.assertIsNone(exp_payload["control_token"])
             self.assertIsNone(exp_payload["shield_events"])
             self.assertEqual(exp_payload["control_state"]["settings"]["custom_strip_terms"], [])
+            self.assertEqual(exp_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
+            self.assertEqual(exp_payload["control_state"]["strict_excluded_files"], [])
             for forbidden in (
                 "SecretClientAlpha",
                 "SecretCodenameBeta",
+                "private-client-note.md",
+                "secret-diary.md",
+                "private-blood-work.md",
+                "2026-return.md",
                 "live-csrf-token-should-strip-123456",
                 "leaked-ctrl-token-999",
                 "leaked-bearer-token-888",
                 "Nora Lindqvist",
             ):
                 self.assertNotIn(forbidden, exp_text, f"Exported HTML leaked {forbidden}")
+
+    def test_admin_panel_strict_allowlist_wall_clock_controls_and_proxy_provider(self) -> None:
+        # 1. Static demo page exposes synthetic strict_excluded_files + Sandbox controls + strict CSP parity.
+        demo_html = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
+        demo_payload = _page_payload(demo_html)
+        self.assertGreaterEqual(len(demo_payload["control_state"]["strict_excluded_files"]), 2)
+        self.assertIn("health/annual-blood-panel.md", demo_payload["control_state"]["strict_excluded_files"])
+        self.assertEqual(demo_payload["control_state"]["settings"]["strict_file_policy"], "auto_local")
+        self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 210)
+        self.assertEqual(demo_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
+        for label in (
+            "Sensitive / Health Files",
+            "Answer locally on this Mac (Recommended)",
+            "Hide & tell me",
+            "Mask & allow cloud",
+            "Strict File Exceptions",
+            "Allow masked",
+            "Keep strict",
+            "Time Limit",
+            "Fast (90s)",
+            "Balanced (210s)",
+            "Deep (300s)",
+        ):
+            self.assertIn(label, _DASHBOARD_JS, f"Missing Sandbox UI control label: {label}")
+
+        # 2. Live PrivacyProxyServer supports strict_excluded_files_provider (sanitizing unsafe paths)
+        #    and persists strict_file_policy, mirror_strict_allowlist, and sandbox_max_wall_seconds.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv = PrivacyProxyServer(
+                ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    audit_ledger_path=root / "audit.v2.jsonl",
+                    control_settings_path=root / "control.json",
+                ),
+                strict_excluded_files_provider=lambda: [
+                    "health/annual-labs.md",
+                    "diary/2026-11.md",
+                    "../traversal-must-drop.md",
+                    "/etc/passwd",
+                    ".git/config",
+                    "health/bad\x00name.md",
+                ],
+            )
+            srv.start()
+            try:
+                st, _, body = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st, 200)
+                data = json.loads(body.decode("utf-8"))
+                self.assertEqual(
+                    data["strict_excluded_files"],
+                    ["diary/2026-11.md", "health/annual-labs.md"],
+                )
+
+                good_hdrs = {
+                    "Origin": f"http://{srv.host}:{srv.port}",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                patch = {
+                    "strict_file_policy": "block_and_notify",
+                    "mirror_strict_allowlist": ["health/annual-labs.md", "journal/*.md"],
+                    "sandbox_max_wall_seconds": 300,
+                }
+                st_upd, _, body_upd = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=good_hdrs,
+                    body=json.dumps(patch).encode("utf-8"),
+                )
+                self.assertEqual(st_upd, 200)
+                upd_settings = json.loads(body_upd.decode("utf-8"))["settings"]
+                self.assertEqual(upd_settings["strict_file_policy"], "block_and_notify")
+                self.assertEqual(
+                    upd_settings["mirror_strict_allowlist"],
+                    ["health/annual-labs.md", "journal/*.md"],
+                )
+                self.assertEqual(upd_settings["sandbox_max_wall_seconds"], 300)
+
+                # Invalid wall-clock / allowlist patch fails closed with 400
+                st_bad, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=good_hdrs,
+                    body=json.dumps({"mirror_strict_allowlist": ["../escape.md"]}).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400)
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":

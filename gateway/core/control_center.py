@@ -71,6 +71,10 @@ from .vault_gate import (
 CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"
 
 MAX_CUSTOM_STRIP_TERMS = 100
+MAX_MIRROR_STRICT_ALLOWLIST = 100
+MIN_SANDBOX_MAX_WALL_SECONDS = 30
+MAX_SANDBOX_MAX_WALL_SECONDS = 330
+DEFAULT_SANDBOX_MAX_WALL_SECONDS = 210
 MAX_EXTRA_SYSTEM_PROMPT_CHARS = 2000
 MAX_SANDBOX_TEXT_CHARS = 32_000
 MAX_HISTORY_SNAPSHOTS = 10
@@ -115,6 +119,7 @@ VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
     "interactive_auto",
 )
 VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
+VALID_STRICT_FILE_POLICIES: tuple[str, ...] = ("auto_local", "block_and_notify", "allow_masked")
 VALID_NORMIE_PRESETS: tuple[str, ...] = ("maximum_privacy", "balanced", "full_assistant")
 PRESET_POSTURE_ALIASES: dict[str, str] = {
     "maximum_privacy": "lockdown",
@@ -303,6 +308,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "off",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": False,
+        "strict_file_policy": "auto_local",
         "comms_personal_mode": "off",
         "browser_interaction_mode": "off",
         "desktop_control_mode": "off",
@@ -335,6 +341,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": True,
+        "strict_file_policy": "auto_local",
         "comms_personal_mode": "ask_first",
         "browser_interaction_mode": "read_only",
         "desktop_control_mode": "off",
@@ -367,6 +374,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
+        "strict_file_policy": "auto_local",
         "comms_personal_mode": "on_demand",
         "browser_interaction_mode": "read_only",
         "desktop_control_mode": "off",
@@ -399,6 +407,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "auto_commit",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
+        "strict_file_policy": "auto_local",
         "comms_personal_mode": "on_demand",
         "browser_interaction_mode": "interactive_confirm",
         "desktop_control_mode": "interactive_confirm",
@@ -433,6 +442,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_git_mode": "off",
             "sandbox_action_approval": "ask_always",
             "mirror_auto_onboard_projects": False,
+            "strict_file_policy": "auto_local",
             "comms_personal_mode": "off",
             "browser_interaction_mode": "off",
             "desktop_control_mode": "off",
@@ -460,6 +470,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_git_mode": "ask",
             "sandbox_action_approval": "auto_safe",
             "mirror_auto_onboard_projects": True,
+            "strict_file_policy": "auto_local",
             "comms_personal_mode": "on_demand",
             "browser_interaction_mode": "read_only",
             "desktop_control_mode": "off",
@@ -487,6 +498,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_git_mode": "auto_commit",
             "sandbox_action_approval": "auto_safe",
             "mirror_auto_onboard_projects": True,
+            "strict_file_policy": "auto_local",
             "comms_personal_mode": "on_demand",
             "browser_interaction_mode": "interactive_confirm",
             "desktop_control_mode": "interactive_confirm",
@@ -624,6 +636,68 @@ def _validate_extra_system_prompt(raw: Any) -> str:
     return cleaned
 
 
+def _validate_mirror_strict_allowlist(raw: Any) -> tuple[str, ...]:
+    """Validate bounded relative paths / fnmatch patterns for STRICT mirror exceptions."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        if any((ord(ch) < 32 and ch not in "\r\n") or ord(ch) == 127 for ch in raw):
+            raise ControlCenterValidationError(
+                "mirror_strict_allowlist must not contain control characters."
+            )
+        raw_items: list[str] = [seg.strip() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        raw_items = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ControlCenterValidationError("mirror_strict_allowlist entries must be strings.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ControlCenterValidationError(
+                    "mirror_strict_allowlist entries must not contain control characters."
+                )
+            cleaned = item.strip()
+            if cleaned:
+                raw_items.append(cleaned)
+    else:
+        raise ControlCenterValidationError("mirror_strict_allowlist must be a list of relative path patterns.")
+
+    if len(raw_items) > MAX_MIRROR_STRICT_ALLOWLIST:
+        raise ControlCenterValidationError(
+            f"mirror_strict_allowlist exceeds maximum limit of {MAX_MIRROR_STRICT_ALLOWLIST} entries."
+        )
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_items:
+        if len(entry) > 260:
+            raise ControlCenterValidationError("mirror_strict_allowlist entry exceeds 260 characters.")
+        if entry.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", entry):
+            raise ControlCenterValidationError(
+                f"Absolute path is not permitted in mirror_strict_allowlist: {entry!r}."
+            )
+        norm = entry.replace("\\", "/")
+        parts: list[str] = []
+        for part in norm.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ControlCenterValidationError(
+                    f"Parent traversal '..' is not permitted in mirror_strict_allowlist: {entry!r}."
+                )
+            parts.append(part)
+        if not parts:
+            raise ControlCenterValidationError(f"Invalid mirror_strict_allowlist entry: {entry!r}.")
+        if parts[0].lower() == ".git":
+            raise ControlCenterValidationError(
+                f"'.git' paths are not permitted in mirror_strict_allowlist: {entry!r}."
+            )
+        clean_pat = "/".join(parts)
+        if clean_pat not in seen:
+            seen.add(clean_pat)
+            out.append(clean_pat)
+    return tuple(out)
+
+
 def _validate_domain_allowlist(raw: Any) -> tuple[str, ...]:
     if raw is None:
         return ()
@@ -682,6 +756,8 @@ class ControlCenterSettings:
     mirror_mode: str = "persistent"
     mirror_exclude_strict: bool = True
     mirror_auto_onboard_projects: bool = True
+    mirror_strict_allowlist: tuple[str, ...] = ()
+    strict_file_policy: str = "auto_local"
     sandbox_allow_edits: bool = True
     sandbox_edit_approval: str = "ask"
     sandbox_allow_exec: bool = True
@@ -690,6 +766,7 @@ class ControlCenterSettings:
     sandbox_action_approval: str = "auto_safe"
     sandbox_preflight_approval: bool = False
     sandbox_max_turns: int = 8
+    sandbox_max_wall_seconds: int = DEFAULT_SANDBOX_MAX_WALL_SECONDS
     sandbox_inherit_workspace_rules: bool = True
     comms_personal_mode: str = "on_demand"
     image_policy_mode: str = "balanced"
@@ -840,6 +917,30 @@ class ControlCenterSettings:
             "sandbox_max_turns",
             _validate_int_range(self.sandbox_max_turns, "sandbox_max_turns", 2, 16),
         )
+        object.__setattr__(
+            self,
+            "sandbox_max_wall_seconds",
+            _validate_int_range(
+                self.sandbox_max_wall_seconds,
+                "sandbox_max_wall_seconds",
+                MIN_SANDBOX_MAX_WALL_SECONDS,
+                MAX_SANDBOX_MAX_WALL_SECONDS,
+            ),
+        )
+        if not isinstance(self.strict_file_policy, str):
+            raise ControlCenterValidationError("strict_file_policy must be a string.")
+        sf_policy = self.strict_file_policy.strip().lower()
+        if sf_policy not in VALID_STRICT_FILE_POLICIES:
+            raise ControlCenterValidationError(
+                f"Invalid strict_file_policy {self.strict_file_policy!r}; "
+                f"expected one of: {', '.join(VALID_STRICT_FILE_POLICIES)}."
+            )
+        object.__setattr__(self, "strict_file_policy", sf_policy)
+        object.__setattr__(
+            self,
+            "mirror_strict_allowlist",
+            _validate_mirror_strict_allowlist(self.mirror_strict_allowlist),
+        )
 
         object.__setattr__(
             self,
@@ -969,6 +1070,8 @@ class ControlCenterSettings:
                 object.__setattr__(self, "sandbox_action_approval", "ask_always")
             object.__setattr__(self, "preferred_privacy_option", "local_only")
             object.__setattr__(self, "openweight_zdr_enabled", False)
+            if self.strict_file_policy == "allow_masked":
+                object.__setattr__(self, "strict_file_policy", "auto_local")
 
     @property
     def normie_preset(self) -> str:
@@ -1049,6 +1152,8 @@ class ControlCenterSettings:
             mirror_mode=src.mirror_mode,
             mirror_exclude_strict=src.mirror_exclude_strict,
             mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
+            mirror_strict_allowlist=src.mirror_strict_allowlist,
+            strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
             sandbox_edit_approval=p.get("sandbox_edit_approval", src.sandbox_edit_approval),
             sandbox_allow_exec=p.get("sandbox_allow_exec", src.sandbox_allow_exec),
@@ -1059,6 +1164,7 @@ class ControlCenterSettings:
             sandbox_action_approval=p.get("sandbox_action_approval", src.sandbox_action_approval),
             sandbox_preflight_approval=src.sandbox_preflight_approval,
             sandbox_max_turns=src.sandbox_max_turns,
+            sandbox_max_wall_seconds=src.sandbox_max_wall_seconds,
             sandbox_inherit_workspace_rules=src.sandbox_inherit_workspace_rules,
             comms_personal_mode=p.get("comms_personal_mode", src.comms_personal_mode),
             image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
@@ -1105,6 +1211,8 @@ class ControlCenterSettings:
             "mirror_mode": self.mirror_mode,
             "mirror_exclude_strict": self.mirror_exclude_strict,
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
+            "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
+            "strict_file_policy": self.strict_file_policy,
             "sandbox_allow_edits": self.sandbox_allow_edits,
             "sandbox_edit_approval": self.sandbox_edit_approval,
             "sandbox_allow_exec": self.sandbox_allow_exec,
@@ -1113,6 +1221,7 @@ class ControlCenterSettings:
             "sandbox_action_approval": self.sandbox_action_approval,
             "sandbox_preflight_approval": self.sandbox_preflight_approval,
             "sandbox_max_turns": self.sandbox_max_turns,
+            "sandbox_max_wall_seconds": self.sandbox_max_wall_seconds,
             "sandbox_inherit_workspace_rules": self.sandbox_inherit_workspace_rules,
             "comms_personal_mode": self.comms_personal_mode,
             "image_policy_mode": self.image_policy_mode,
@@ -1189,6 +1298,8 @@ class ControlCenterSettings:
             "mirror_mode",
             "mirror_exclude_strict",
             "mirror_auto_onboard_projects",
+            "mirror_strict_allowlist",
+            "strict_file_policy",
             "sandbox_allow_edits",
             "sandbox_edit_approval",
             "sandbox_allow_exec",
@@ -1197,6 +1308,7 @@ class ControlCenterSettings:
             "sandbox_action_approval",
             "sandbox_preflight_approval",
             "sandbox_max_turns",
+            "sandbox_max_wall_seconds",
             "sandbox_inherit_workspace_rules",
             "comms_personal_mode",
             "image_policy_mode",
@@ -2419,6 +2531,7 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
+    "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
     "HARD_LOCKED_STRIP_ENTITIES",
     "LOCAL_SHIELD_SCHEMA_VERSION",
@@ -2429,7 +2542,10 @@ __all__ = [
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
+    "MAX_MIRROR_STRICT_ALLOWLIST",
+    "MAX_SANDBOX_MAX_WALL_SECONDS",
     "MAX_SANDBOX_TEXT_CHARS",
+    "MIN_SANDBOX_MAX_WALL_SECONDS",
     "NORMIE_PRESETS",
     "POSTURE_PRESETS",
     "PRESET_POSTURE_ALIASES",
@@ -2446,6 +2562,7 @@ __all__ = [
     "VALID_SANDBOX_ACTION_APPROVALS",
     "VALID_SANDBOX_EDIT_APPROVALS",
     "VALID_SANDBOX_GIT_MODES",
+    "VALID_STRICT_FILE_POLICIES",
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",
     "compute_recommendations",

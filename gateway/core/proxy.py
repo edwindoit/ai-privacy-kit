@@ -1350,6 +1350,7 @@ class _ProxyRuntimeState:
     models_catalog: dict[str, list[str]] = field(default_factory=dict)
     last_model_health: dict[str, Any] = field(default_factory=dict)
     shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None
+    strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None
     expose_local_shield_originals: bool = False
     settings_modified: bool = False
 
@@ -1846,6 +1847,37 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     shadow_summary = dict(raw_sh)
             except Exception:
                 shadow_summary = None
+        strict_excluded_files: list[str] = []
+        if self._state.strict_excluded_files_provider is not None:
+            try:
+                raw_strict_files = self._state.strict_excluded_files_provider()
+                if isinstance(raw_strict_files, Sequence) and not isinstance(raw_strict_files, (str, bytes, bytearray)):
+                    seen_sf: set[str] = set()
+                    for raw_item in raw_strict_files:
+                        if not isinstance(raw_item, str):
+                            continue
+                        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_item):
+                            continue
+                        cleaned_sf = raw_item.strip()
+                        if (
+                            not cleaned_sf
+                            or len(cleaned_sf) > 260
+                            or cleaned_sf.startswith(("/", "\\", "~"))
+                            or re.match(r"^[A-Za-z]:", cleaned_sf)
+                        ):
+                            continue
+                        parts_sf = [p for p in cleaned_sf.replace("\\", "/").split("/") if p not in ("", ".")]
+                        if not parts_sf or any(p == ".." for p in parts_sf) or parts_sf[0].lower() == ".git":
+                            continue
+                        norm_sf = "/".join(parts_sf)
+                        if norm_sf not in seen_sf:
+                            seen_sf.add(norm_sf)
+                            strict_excluded_files.append(norm_sf)
+                            if len(strict_excluded_files) >= 500:
+                                break
+                    strict_excluded_files.sort()
+            except Exception:
+                strict_excluded_files = []
         recs = compute_recommendations(
             analytics,
             settings,
@@ -1890,6 +1922,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "model_health": dict(self._state.last_model_health),
             "history_count": self._state.control_store.history_count(),
             "shadow_ab_summary": shadow_summary,
+            "strict_excluded_files": strict_excluded_files,
             "shield_events": shield_events_out,
         }
 
@@ -3417,6 +3450,7 @@ class PrivacyProxyServer:
         control_store: ControlCenterStore | None = None,
         models_catalog: Mapping[str, Sequence[str]] | None = None,
         shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
+        strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
         expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
@@ -3511,6 +3545,7 @@ class PrivacyProxyServer:
             ),
             models_catalog=resolved_catalog,
             shadow_ab_summary_provider=shadow_ab_summary_provider,
+            strict_excluded_files_provider=strict_excluded_files_provider,
             expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None

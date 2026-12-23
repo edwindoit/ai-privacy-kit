@@ -256,6 +256,71 @@ _STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
     "secret",
     "credentials",
 })
+# Hard-locked secret/credential file indicators that MUST NEVER be un-stricted via `strict_allowlist`.
+_HARD_LOCKED_SECRET_PATH_TOKENS: frozenset[str] = frozenset({
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    "password",
+    "passwords",
+    "passphrase",
+    "passphrases",
+    "passkey",
+    "passkeys",
+    "keystore",
+    "keychain",
+    "htpasswd",
+    "netrc",
+    "npmrc",
+    "pypirc",
+    "kubeconfig",
+    "dotenv",
+})
+_HARD_LOCKED_SECRET_BASENAMES: frozenset[str] = frozenset({
+    ".env",
+    ".envrc",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".htpasswd",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.toml",
+})
+_HARD_LOCKED_SECRET_EXTENSIONS: frozenset[str] = frozenset({
+    ".pem",
+    ".key",
+    ".p12",
+    ".p8",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".age",
+    ".gpg",
+    ".asc",
+})
+_HARD_LOCKED_SECRET_COMPOUND_RE = re.compile(
+    r"(?:^|[^a-z0-9])("
+    r"api[_-]?keys?"
+    r"|private[_-]?keys?"
+    r"|ssh[_-]?keys?"
+    r"|auth[_-]?tokens?"
+    r"|access[_-]?tokens?"
+    r"|seed[_-]?phrases?"
+    r"|recovery[_-]?codes?"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)"
+    r")(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+MAX_STRICT_ALLOWLIST_ENTRIES = 100
 _PATH_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -563,6 +628,7 @@ class ProjectMirrorConfig:
     mode: MirrorMode = "persistent"
     airlock_mode: AirlockMode = "typed_token"
     exclude_strict: bool = True
+    strict_allowlist: tuple[str, ...] = ()
     strict_stub_text: str = DEFAULT_STRICT_STUB_TEXT
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     custom_strip_terms: tuple[str, ...] = ()
@@ -610,6 +676,7 @@ class ProjectMirrorConfig:
         norm_globs = tuple(
             dict.fromkeys(str(g).strip() for g in self.extra_exclude_globs if str(g).strip())
         )
+        norm_strict_allow = _normalize_strict_allowlist(self.strict_allowlist)
         norm_disabled = tuple(
             sorted({str(x).strip().upper() for x in self.disabled_mask_labels if str(x).strip()})
         )
@@ -625,6 +692,7 @@ class ProjectMirrorConfig:
 
         object.__setattr__(self, "custom_strip_terms", norm_terms)
         object.__setattr__(self, "extra_exclude_globs", norm_globs)
+        object.__setattr__(self, "strict_allowlist", norm_strict_allow)
         object.__setattr__(self, "disabled_mask_labels", norm_disabled)
         object.__setattr__(self, "permanent_strip_labels", norm_perm)
 
@@ -636,6 +704,7 @@ class ProjectMirrorConfig:
             "mode": self.mode,
             "airlock_mode": self.airlock_mode,
             "exclude_strict": self.exclude_strict,
+            "strict_allowlist_count": len(self.strict_allowlist),
             "max_file_bytes": self.max_file_bytes,
             "custom_strip_terms_count": len(self.custom_strip_terms),
             "extra_exclude_globs": list(self.extra_exclude_globs),
@@ -815,6 +884,149 @@ class SandboxRunResult:
 # ---------------------------------------------------------------------------
 # Safe Filesystem & Path Validation Helpers (Zero `os.chmod`, Strict `O_NOFOLLOW`)
 # ---------------------------------------------------------------------------
+
+
+def _normalize_strict_allowlist(raw: Any) -> tuple[str, ...]:
+    """Validate and normalize `strict_allowlist` relative paths / fnmatch patterns."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        raise ContractValidationError("strict_allowlist must be a tuple or list of relative path patterns.")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ContractValidationError("strict_allowlist entries must be strings.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise MirrorSecurityError("Control characters in strict_allowlist are not permitted.")
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 260:
+            raise ContractValidationError("strict_allowlist entry exceeds 260 characters.")
+        if cleaned.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", cleaned):
+            raise MirrorSecurityError(f"Absolute path is not permitted in strict_allowlist: {cleaned!r}")
+        norm = cleaned.replace("\\", "/")
+        parts: list[str] = []
+        for part in norm.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise MirrorSecurityError(f"Parent traversal '..' in strict_allowlist is not permitted: {cleaned!r}")
+            parts.append(part)
+        if not parts:
+            raise ContractValidationError(f"Invalid strict_allowlist entry: {cleaned!r}")
+        if parts[0].lower() == ".git":
+            raise MirrorSecurityError(f"Refusing .git path in strict_allowlist: {cleaned!r}")
+        pat = "/".join(parts)
+        if pat not in seen:
+            seen.add(pat)
+            out.append(pat)
+    if len(out) > MAX_STRICT_ALLOWLIST_ENTRIES:
+        raise ContractValidationError(
+            f"strict_allowlist exceeds maximum of {MAX_STRICT_ALLOWLIST_ENTRIES} entries."
+        )
+    return tuple(out)
+
+
+def _is_hard_locked_secret_file(
+    relpath: str,
+    raw_text: str = "",
+    *,
+    src_path: Path | None = None,
+    source_root: Path | None = None,
+) -> bool:
+    """Return True if a file is a hard-locked secret/credential, symlink, or out-of-root file.
+
+    Hard-locked secret/credential files MUST NEVER be un-stricted via `strict_allowlist`.
+    """
+    try:
+        norm_rel = _validate_safe_relpath(relpath, label="strict_allowlist candidate")
+    except MirrorSecurityError:
+        return True
+
+    if src_path is not None:
+        try:
+            st = os.lstat(src_path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return True
+        except OSError:
+            return True
+        if source_root is not None:
+            try:
+                src_real = Path(os.path.realpath(str(src_path)))
+                root_real = Path(os.path.realpath(str(source_root)))
+                if not _is_subpath(src_real, root_real):
+                    return True
+            except OSError:
+                return True
+
+    path_obj = Path(norm_rel)
+    base_low = path_obj.name.lower()
+    ext_low = path_obj.suffix.lower()
+
+    if base_low in _HARD_LOCKED_SECRET_BASENAMES or base_low == ".env" or base_low.startswith(".env."):
+        return True
+    if ext_low in _HARD_LOCKED_SECRET_EXTENSIONS:
+        return True
+    if _HARD_LOCKED_SECRET_COMPOUND_RE.search(norm_rel.lower()):
+        return True
+
+    # Check every directory segment and filename stem token against hard-locked secret tokens.
+    path_tokens: set[str] = set()
+    for seg in path_obj.parts[:-1]:
+        low = seg.lower()
+        path_tokens.add(low)
+        for tok in _PATH_TOKEN_SPLIT_RE.split(low):
+            if tok:
+                path_tokens.add(tok)
+    if path_obj.stem:
+        low_stem = path_obj.stem.lower()
+        path_tokens.add(low_stem)
+        for tok in _PATH_TOKEN_SPLIT_RE.split(low_stem):
+            if tok:
+                path_tokens.add(tok)
+    if path_tokens & _HARD_LOCKED_SECRET_PATH_TOKENS:
+        return True
+
+    # Check frontmatter tags and embedded PEM private keys in file content.
+    if raw_text:
+        if _PEM_COMPLETE_RE.search(raw_text) or _PEM_TRUNCATED_RE.search(raw_text):
+            return True
+        fm, _ = parse_frontmatter(raw_text)
+        for tag in fm.get("tags") or ():
+            low_t = str(tag).strip().lower().lstrip("#")
+            if low_t in _HARD_LOCKED_SECRET_PATH_TOKENS:
+                return True
+            for tok in _PATH_TOKEN_SPLIT_RE.split(low_t):
+                if tok in _HARD_LOCKED_SECRET_PATH_TOKENS:
+                    return True
+    return False
+
+
+def _matches_strict_allowlist(relpath: str, allowlist: Sequence[str]) -> bool:
+    """Return True if a safe normalized `relpath` matches an entry in `strict_allowlist`."""
+    if not allowlist:
+        return False
+    try:
+        norm_rel = _validate_safe_relpath(relpath, label="relpath")
+    except MirrorSecurityError:
+        return False
+    basename = Path(norm_rel).name
+    for pat in allowlist:
+        if not pat:
+            continue
+        if norm_rel == pat:
+            return True
+        if "/" not in pat and (basename == pat or fnmatch.fnmatch(basename, pat)):
+            return True
+        if fnmatch.fnmatch(norm_rel, pat):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if norm_rel == prefix or norm_rel.startswith(prefix + "/"):
+                return True
+    return False
 
 
 def _validate_safe_relpath(relpath: str, *, label: str = "relative path") -> str:
@@ -1716,6 +1928,16 @@ class ProjectPseudonymStore:
     def mask_to_real(self) -> dict[str, str]:
         return dict(self._vault.mask_to_real)
 
+    def strict_excluded_files(self) -> tuple[str, ...]:
+        """Return sorted safe relative paths currently marked `excluded_strict` in this mirror."""
+        return tuple(
+            sorted(
+                rel
+                for rel, meta in self.file_manifest.items()
+                if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False))
+            )
+        )
+
     def _new_empty_vault(self) -> SessionVault:
         return SessionVault(
             self.session_id,
@@ -2031,6 +2253,7 @@ def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
         "profile": config.profile,
         "airlock_mode": config.airlock_mode,
         "exclude_strict": bool(config.exclude_strict),
+        "strict_allowlist": sorted(config.strict_allowlist),
         "strict_stub_text": config.strict_stub_text,
         "custom_strip_terms": sorted(config.custom_strip_terms),
         "disabled_mask_labels": sorted(config.disabled_mask_labels),
@@ -2901,28 +3124,42 @@ def sync_project_mirror(
         else:
             sensitivity = SensitivityLevel.MEDIUM
 
+        is_strict_allowlisted = False
         if config.profile == "vault" and sensitivity == SensitivityLevel.STRICT and config.exclude_strict:
-            strict_excluded_count += 1
-            if config.strict_stub_text:
-                _atomic_write_nofollow(
-                    mir_path,
-                    config.strict_stub_text.encode("utf-8"),
-                    file_mode=0o600,
-                    label=f"mirror stub {mir_rel}",
+            if (
+                config.strict_allowlist
+                and _matches_strict_allowlist(rel, config.strict_allowlist)
+                and not _is_hard_locked_secret_file(
+                    rel,
+                    raw_text,
+                    src_path=src_path,
+                    source_root=config.source_root,
                 )
-                active_mirror_paths.add(mir_rel)
+            ):
+                is_strict_allowlisted = True
             else:
-                _unlink_regular_file_nofollow(mir_path, stop_prune_at=config.mirror_root, label="strict mirror file")
-            store.file_manifest[rel] = {
-                "mtime_ns": st.st_mtime_ns,
-                "size": st.st_size,
-                "sha256": raw_sha256,
-                "mirror_relpath": mir_rel,
-                "sensitivity": sensitivity.value,
-                "excluded_strict": True,
-            }
-            synced_files += 1
-            continue
+                strict_excluded_count += 1
+                if config.strict_stub_text:
+                    _atomic_write_nofollow(
+                        mir_path,
+                        config.strict_stub_text.encode("utf-8"),
+                        file_mode=0o600,
+                        label=f"mirror stub {mir_rel}",
+                    )
+                    active_mirror_paths.add(mir_rel)
+                else:
+                    _unlink_regular_file_nofollow(mir_path, stop_prune_at=config.mirror_root, label="strict mirror file")
+                store.file_manifest[rel] = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "sha256": raw_sha256,
+                    "mirror_relpath": mir_rel,
+                    "sensitivity": sensitivity.value,
+                    "excluded_strict": True,
+                    "strict_allowlisted": False,
+                }
+                synced_files += 1
+                continue
 
         # Mask and run fail-closed outbound leak check BEFORE writing to mirror_root.
         try:
@@ -2958,6 +3195,7 @@ def sync_project_mirror(
             "mirror_relpath": mir_rel,
             "sensitivity": sensitivity.value,
             "excluded_strict": False,
+            "strict_allowlisted": is_strict_allowlisted,
         }
 
     # 4. Delete mirror files whose source files were removed.
@@ -4238,6 +4476,7 @@ def onboard_project_mirror(
     profile: MirrorProfile | Literal["auto"] = "auto",
     mode: MirrorMode = "persistent",
     exclude_strict: bool = True,
+    strict_allowlist: Sequence[str] = (),
     custom_strip_terms: Sequence[str] = (),
     disabled_mask_labels: Sequence[str] = (),
     permanent_strip_labels: Sequence[str] = (),
@@ -4266,6 +4505,7 @@ def onboard_project_mirror(
         profile=resolved_profile,
         mode=mode,
         exclude_strict=bool(exclude_strict),
+        strict_allowlist=tuple(strict_allowlist),
         custom_strip_terms=tuple(custom_strip_terms),
         disabled_mask_labels=tuple(disabled_mask_labels),
         permanent_strip_labels=tuple(permanent_strip_labels),

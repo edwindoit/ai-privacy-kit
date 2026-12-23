@@ -977,9 +977,16 @@ _EXPORT_STRIPPED_SECRET_KEYS: frozenset[str] = frozenset({
     "private_key",
 })
 
+SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
+    "health/annual-blood-panel.md",
+    "health/sleep-log-2026.md",
+    "journal/personal-reflections.md",
+    "tax/2026-draft-summary.md",
+)
+
 
 def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
-    """Recursively strip tokens, custom_strip_terms, and raw shield_events originals for shareable exports."""
+    """Recursively strip tokens, custom_strip_terms, strict allowlist/files, and raw shield originals for shareable exports."""
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
@@ -987,7 +994,7 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
             k_low = k.strip().lower()
             if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low == "shield_events":
                 continue
-            if k_low == "custom_strip_terms":
+            if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "strict_excluded_files"):
                 out[k] = []
                 continue
             if k_low == "extra_system_prompt" and isinstance(raw_v, str):
@@ -1377,6 +1384,13 @@ table.log td.nowrap { white-space: nowrap; }
 .word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .word-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px 3px 12px; border-radius: 999px; background: var(--marker); color: var(--marker-ink); font-size: 14px; }
 .word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 4px 6px; }
+.strict-list { display: grid; gap: 8px; margin-bottom: 14px; }
+.strict-row {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 10px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
+}
+.strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.strict-path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
 .save-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 0 4px; background: var(--surface); border-top: 1px solid var(--border); }
 .pre-box { background: var(--surface-2); border-radius: 10px; padding: 12px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
 .rec-card { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }
@@ -1481,7 +1495,7 @@ _DASHBOARD_JS = r"""
   // Lockdown is enforced by the gateway, so these controls cannot change while it is on.
   var LOCKED_IN_LOCKDOWN = [
     "web_search_policy_mode", "image_policy_mode", "comms_personal_mode", "browser_interaction_mode",
-    "desktop_control_mode", "sandbox_git_mode"
+    "desktop_control_mode", "sandbox_git_mode", "strict_file_policy"
   ];
 
   // Each option lists the value the gateway validates first, then accepted spellings
@@ -1553,6 +1567,22 @@ _DASHBOARD_JS = r"""
       ]
     },
     {
+      title: "Sensitive / Health Files", desc: "Decides what happens when a question matches a private, health, diary, or tax note.",
+      controls: [{ key: "strict_file_policy", label: "When a question matches a STRICT file", options: [
+        { values: ["auto_local"], label: "Answer locally on this Mac (Recommended)", hint: "Zero bytes leave this Mac. Matching strict notes are answered 100% on-device.", badges: ["device"] },
+        { values: ["block_and_notify"], label: "Hide & tell me", hint: "Stops immediately and tells you which files are strict so you can allowlist specific ones.", badges: ["device", "ask"] },
+        { values: ["allow_masked"], label: "Mask & allow cloud", hint: "Personal names, emails, and IDs are masked before cloud; secrets and keys always stay blocked.", badges: ["masked"] }
+      ] }]
+    },
+    {
+      title: "Time Limit", desc: "Stops long exploration early so your AI always finishes with a clean answer instead of timing out.",
+      controls: [{ key: "sandbox_max_wall_seconds", unit: "s", label: "Maximum time per sandbox task", options: [
+        { values: [90], label: "Fast (90s)", hint: "Wraps up quickly for short checks and quick edits.", badges: ["auto"] },
+        { values: [210], label: "Balanced (210s)", hint: "Recommended. Plenty of room for multi-file tasks while staying safely below client timeouts.", badges: ["auto"] },
+        { values: [300], label: "Deep (300s)", hint: "Extra time for deep multi-repo investigations.", badges: ["auto"] }
+      ] }]
+    },
+    {
       title: "Sandbox Freedom & File Edits", desc: "The sandbox is a sealed, offline work area for your AI.",
       controls: [
         { key: "sandbox_edit_approval", label: "When AI wants to change a file", legacy: "sandbox_allow_edits", options: [
@@ -1608,7 +1638,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only",
         sandbox_git_mode: "off", sandbox_action_approval: "ask_always", mirror_auto_onboard_projects: false,
-        comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
+        strict_file_policy: "auto_local", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
         web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only"
       }
     },
@@ -1621,7 +1651,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "ask",
         sandbox_git_mode: "ask", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
+        strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
       }
     },
@@ -1634,7 +1664,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: false, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "auto_apply",
         sandbox_git_mode: "auto_commit", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
+        strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
       }
     }
@@ -1820,7 +1850,7 @@ _DASHBOARD_JS = r"""
       Object.keys(dirty).forEach(function (k) { fresh[k] = draft[k]; });
       draft = fresh;
     }
-    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status"].forEach(function (k) {
+    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files"].forEach(function (k) {
       if (data[k] !== undefined && data[k] !== null) ctrl[k] = data[k];
     });
     if (data.analytics || data.dashboard) state.analytics = data.analytics || data.dashboard;
@@ -2082,14 +2112,14 @@ _DASHBOARD_JS = r"""
         b.disabled = Boolean(reason) || (legacyOnly() && o.values[0] === "auto_apply");
         b.setAttribute("aria-pressed", String(cur === o));
       });
-      hint.textContent = reason || (cur ? cur.hint : "");
+      hint.textContent = reason || (cur ? cur.hint : (supports(c.key) && ctrl.settings[c.key] !== undefined ? "Custom setting: " + String(ctrl.settings[c.key]) + (c.unit || "") : ""));
     });
     return {
       node: el("div", { class: "control", "data-setting": c.key }, [
         el("div", { class: "control-label", text: c.label }),
         el("div", { class: "seg", role: "group", "aria-label": c.label }, buttons), hint
       ]),
-      badges: function () { var cur = current(); return cur ? cur.badges : ["missing"]; }
+      badges: function () { var cur = current(); return cur ? cur.badges : (supports(c.key) ? ["auto"] : ["missing"]); }
     };
   }
 
@@ -2119,6 +2149,133 @@ _DASHBOARD_JS = r"""
         return (ctrl.settings[c.key] ? c.badgesOn : c.badgesOff) || [];
       }
     };
+  }
+
+  function buildStrictAllowlist() {
+    var host = byId("strict-allowlist-root");
+    if (!host) return;
+    var badgesEl = el("div", { class: "badges" });
+    var listEl = el("div", { class: "strict-list", id: "strict-files-list" });
+    var patInput = el("input", {
+      id: "strict-pattern-input",
+      type: "text",
+      class: "text-input",
+      "aria-label": "Add relative path or pattern",
+      placeholder: "e.g. health/summary.md or journal/2026-*.md",
+      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addPattern(); } }
+    });
+    var addBtn = el("button", { type: "button", class: "btn", text: "Add pattern", onclick: addPattern });
+    var helpEl = el("div", {
+      class: "control-hint",
+      text: "Personal names, emails, phones, and IDs are still masked before cloud. Secrets, .env files, keys, and symlinks always stay blocked."
+    });
+
+    function getList() {
+      return Array.isArray(ctrl.settings.mirror_strict_allowlist) ? ctrl.settings.mirror_strict_allowlist.slice() : [];
+    }
+
+    function normalizePattern(raw) {
+      var s = String(raw || "").trim().replace(/\\/g, "/");
+      if (!s) return "";
+      if (s.charAt(0) === "/" || s.charAt(0) === "~" || /^[A-Za-z]:/.test(s)) return null;
+      var parts = s.split("/").filter(function (p) { return p && p !== "."; });
+      if (!parts.length || parts.indexOf("..") !== -1 || parts[0].toLowerCase() === ".git") return null;
+      return parts.join("/");
+    }
+
+    function toggleEntry(relPath) {
+      var list = getList();
+      var idx = list.indexOf(relPath);
+      var adding = idx === -1;
+      if (adding) {
+        if (list.length >= 100) {
+          showToast("Limit reached (100 strict file exceptions max).", true);
+          return;
+        }
+        list.push(relPath);
+      } else {
+        list.splice(idx, 1);
+      }
+      save(
+        { mirror_strict_allowlist: list },
+        { message: adding ? ("Allowed masked: " + relPath) : ("Kept strict: " + relPath) }
+      );
+    }
+
+    function addPattern() {
+      var raw = patInput.value.trim();
+      if (!raw) return;
+      var norm = normalizePattern(raw);
+      if (!norm) {
+        showToast("Use a safe relative path or pattern (no '..' or absolute paths).", true);
+        return;
+      }
+      var list = getList();
+      if (list.indexOf(norm) !== -1) {
+        patInput.value = "";
+        showToast("Pattern is already in Strict File Exceptions.", false);
+        return;
+      }
+      if (list.length >= 100) {
+        showToast("Limit reached (100 strict file exceptions max).", true);
+        return;
+      }
+      list.push(norm);
+      patInput.value = "";
+      save({ mirror_strict_allowlist: list }, { message: "Added strict exception: " + norm });
+    }
+
+    host.appendChild(el("section", { class: "setting-card", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
+      el("div", null, [
+        el("h3", { text: "Strict File Exceptions" }),
+        el("p", {
+          class: "setting-desc",
+          text: "Allow specific STRICT notes to be synced with Airlock PII masking so cloud AI can help with them. Secrets, .env files, and keys always stay blocked."
+        }),
+        badgesEl
+      ]),
+      el("div", null, [
+        el("div", { class: "control-label", text: "STRICT-excluded files & allowlist patterns" }),
+        listEl,
+        el("div", { class: "inline-form" }, [patInput, addBtn]),
+        helpEl
+      ])
+    ]));
+
+    syncers.push(function () {
+      var supported = supports("mirror_strict_allowlist");
+      var allowlist = getList();
+      var strictFiles = Array.isArray(ctrl.strict_excluded_files) ? ctrl.strict_excluded_files : [];
+      var combined = [];
+      strictFiles.concat(allowlist).forEach(function (p) {
+        var s = String(p || "").trim();
+        if (s && combined.indexOf(s) === -1) combined.push(s);
+      });
+      patInput.disabled = !supported;
+      addBtn.disabled = !supported;
+      fill(badgesEl, !supported ? [badge("missing")] : (allowlist.length ? [badge("masked")] : [badge("device")]));
+      if (!combined.length) {
+        fill(listEl, el("div", { class: "card-hint", text: "No STRICT-excluded files reported right now. Add a relative path or wildcard pattern below if needed." }));
+        return;
+      }
+      fill(listEl, combined.map(function (relPath) {
+        var allowed = allowlist.indexOf(relPath) !== -1;
+        return el("div", { class: "strict-row", "data-strict-path": relPath }, [
+          el("div", { class: "strict-row-info" }, [
+            el("span", { class: "strict-path", text: relPath }),
+            el("span", { class: "badge " + (allowed ? "b-masked" : "b-device"), text: allowed ? "Allowed masked" : "Strict · Local only" })
+          ]),
+          el("button", {
+            type: "button",
+            class: allowed ? "btn" : "btn-primary",
+            disabled: !supported,
+            "aria-pressed": String(allowed),
+            text: allowed ? "Keep strict" : "Allow masked",
+            onclick: function () { toggleEntry(relPath); }
+          })
+        ]);
+      }));
+    });
   }
 
   function buildBrain() {
@@ -2723,6 +2880,7 @@ _DASHBOARD_JS = r"""
         el("div", null, [
           selectField("Masked project copies", "mirror_mode", [["persistent", "One copy for each project"], ["ephemeral", "New copy for each question"]]),
           rangeField("Most steps for each task", "sandbox_max_turns", 2, 16, 1),
+          rangeField("Time limit (seconds)", "sandbox_max_wall_seconds", 30, 330, 10, "Stops exploration early before 360s client timeouts."),
           checkField("Ask before the sandbox starts to explore", "sandbox_preflight_approval")
         ]),
         el("div", null, [
@@ -2831,6 +2989,7 @@ _DASHBOARD_JS = r"""
   buildSettingCards("connector-cards", CONNECTOR_CARDS);
   buildBrain();
   buildSettingCards("sandbox-cards", SANDBOX_CARDS);
+  buildStrictAllowlist();
   syncFilterChips();
   switchTab("home");
   renderAll();
@@ -2909,6 +3068,8 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "mirror_mode": "persistent",
             "mirror_exclude_strict": True,
             "mirror_auto_onboard_projects": True,
+            "mirror_strict_allowlist": [],
+            "strict_file_policy": "auto_local",
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_edit_approval": "ask",
@@ -2920,6 +3081,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "sandbox_allow_edits": True,
             "sandbox_preflight_approval": False,
             "sandbox_max_turns": 8,
+            "sandbox_max_wall_seconds": 210,
             "sandbox_inherit_workspace_rules": True,
             "image_policy_mode": "balanced",
             "enable_ocr_fallback": True,
@@ -3015,6 +3177,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             {"id": "metadata_only_audit", "label": "Zero-PII Metadata Audit Ledger (0600)", "status": "LOCKED · Metadata Only", "detail": "Audit receipts never persist raw prompts, replies, or PII."},
         ],
         "recommendations": recs,
+        "strict_excluded_files": [],
         "history_count": 0,
     }
 
@@ -3081,6 +3244,7 @@ def render_dashboard_html(
         eff_control_state = _sanitize_exported_control_state(eff_control_state)
     if is_demo:
         shown_shield_events = build_synthetic_shield_events()
+        eff_control_state["strict_excluded_files"] = list(SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES)
         eff_control_state.setdefault(
             "model_health",
             {
@@ -3222,6 +3386,7 @@ def render_dashboard_html(
         <div id="zdr-panel" class="zdr-panel" hidden></div>
       </section>
       <div id="sandbox-cards" class="setting-list"></div>
+      <div id="strict-allowlist-root" class="setting-list"></div>
     </div>
   </div>
 

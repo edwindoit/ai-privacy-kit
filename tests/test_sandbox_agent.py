@@ -1406,6 +1406,240 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertEqual(r_mixed.status, "ok")
             self.assertEqual(r_mixed.turns_used, 2)
 
+    def test_wall_clock_deadline_soft_and_hard_cutoffs_with_limits_reporting(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="apk-wall-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="wall-clock",
+                profile="code",
+                files={"alpha.py": "def alpha():\n    return 1\n", "beta.py": "def beta():\n    return 2\n"},
+            )
+
+            # 1. Soft deadline (>= 85% of max_wall_seconds, < 100%): stops tool exploration,
+            #    runs ONE concise final synthesis turn with tools closed, records wall_clock_limit.
+            fake_clock = {"t": 1000.0}
+
+            def fake_monotonic() -> float:
+                return fake_clock["t"]
+
+            llm_turns = {"n": 0}
+            seen_systems: list[str] = []
+
+            def llm_soft(sys_p: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                llm_turns["n"] += 1
+                seen_systems.append(sys_p)
+                if llm_turns["n"] == 1:
+                    # Simulate turn 1 taking 90s out of 100s budget (90% >= 85% soft deadline!)
+                    fake_clock["t"] += 90.0
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "code", "path": "alpha.py"}}]}
+                    )
+                return "Concise final synthesis: `alpha.py` returns 1."
+
+            with mock.patch("gateway.core.sandbox_agent.time.monotonic", side_effect=fake_monotonic):
+                ag_soft = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=llm_soft,
+                    config=SandboxAgentConfig(
+                        max_turns=6,
+                        max_wall_seconds=100.0,
+                        allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                    ),
+                )
+                r_soft = ag_soft.run("Inspect alpha.py and beta.py")
+
+            self.assertEqual(r_soft.status, "ok")
+            self.assertEqual(r_soft.turns_used, 2)
+            self.assertEqual(llm_turns["n"], 2)
+            self.assertIn("Tool execution is NOW CLOSED", seen_systems[1])
+            self.assertIn("wall_clock_limit", r_soft.limits_hit)
+            self.assertIn("Wall-clock safety time limit", r_soft.limits_summary)
+            self.assertIn("wall_clock_limit", r_soft.to_audit_dict()["limits_hit"])
+
+            # 2. Hard deadline (>= 100% of max_wall_seconds): stops BEFORE calling LLM again
+            #    and synthesizes a clean local partial summary!
+            fake_clock["t"] = 2000.0
+            llm_turns_hard = {"n": 0}
+
+            def llm_hard(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                llm_turns_hard["n"] += 1
+                if llm_turns_hard["n"] == 1:
+                    fake_clock["t"] += 115.0  # exceeds 100s hard deadline!
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "code", "path": "alpha.py"}}]}
+                    )
+                raise AssertionError("Must NOT call cloud LLM after hard wall-clock deadline!")
+
+            with mock.patch("gateway.core.sandbox_agent.time.monotonic", side_effect=fake_monotonic):
+                ag_hard = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=llm_hard,
+                    config=SandboxAgentConfig(
+                        max_turns=6,
+                        max_wall_seconds=100.0,
+                        allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                    ),
+                )
+                r_hard = ag_hard.run("Inspect alpha.py and beta.py")
+
+            self.assertEqual(r_hard.status, "ok")
+            self.assertEqual(llm_turns_hard["n"], 1)
+            self.assertIn("wall_clock_limit", r_hard.limits_hit)
+            self.assertIn("alpha.py", r_hard.final_answer)
+            self.assertIn("wall-clock safety limit", r_hard.final_answer.lower())
+            self.assertTrue(r_hard.limits_summary)
+
+    def test_strict_file_mid_loop_auto_local_fallback_block_and_notify_and_limits_tracking(self) -> None:
+        from gateway.core.control_center import ControlCenterSettings
+
+        with tempfile.TemporaryDirectory(prefix="apk-strict-pol-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="strict-pol-vault",
+                profile="vault",
+                files={
+                    "health/annual-labs.md": "Ferritin 41 ng/mL, TSH 2.1 mIU/L (raw secret local note).\n",
+                    "notes/general.md": "General project roadmap.\n",
+                },
+            )
+
+            # Verify SandboxAgentConfig.from_control_center propagates wall-clock & strict policy.
+            cc = ControlCenterSettings(sandbox_max_wall_seconds=180, strict_file_policy="block_and_notify")
+            sb_cfg = SandboxAgentConfig.from_control_center(cc)
+            self.assertEqual(sb_cfg.max_wall_seconds, 180.0)
+            self.assertEqual(sb_cfg.strict_file_policy, "block_and_notify")
+
+            # 1. Mid-loop read_file hitting a STRICT stub under strict_file_policy='auto_local':
+            #    invokes local_strict_fallback_fn(original_prompt, strict_hits) immediately,
+            #    stops burning cloud turns, and never sends strict content to cloud!
+            cloud_calls = {"n": 0}
+            local_invocations: list[tuple[str, tuple[str, ...]]] = []
+
+            def llm_reads_strict(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_calls["n"] += 1
+                if cloud_calls["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "vault", "path": "health/annual-labs.md"}}]}
+                    )
+                raise AssertionError("Must NOT burn extra cloud turns after auto_local STRICT fallback!")
+
+            def local_fallback(orig_prompt: str, strict_paths: Sequence[str]) -> dict[str, Any]:
+                local_invocations.append((orig_prompt, tuple(strict_paths)))
+                return {"ok": True, "final_answer": "On-device summary: Ferritin is 41 ng/mL."}
+
+            ag_auto = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_reads_strict,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                local_strict_fallback_fn=local_fallback,
+            )
+            r_auto = ag_auto.run("Check my annual labs")
+            self.assertEqual(r_auto.status, "ok")
+            self.assertEqual(cloud_calls["n"], 1)
+            self.assertEqual(r_auto.turns_used, 1)
+            self.assertEqual(r_auto.strict_hits, ("health/annual-labs.md",))
+            self.assertEqual(local_invocations, [("Check my annual labs", ("health/annual-labs.md",))])
+            self.assertIn("Ferritin is 41 ng/mL", r_auto.final_answer)
+            self.assertIn("auto_routed_local_for_strict", r_auto.limits_hit)
+            self.assertIn(
+                "Routed locally (100% on-device) because matching note(s) are marked STRICT",
+                r_auto.limits_hit,
+            )
+            self.assertIn("Routed locally (100% on-device)", r_auto.limits_summary)
+            # Audit dict stays strictly metadata-only (no raw filenames or raw clinical values)
+            audit_d = r_auto.to_audit_dict()
+            self.assertEqual(audit_d["strict_hits_count"], 1)
+            self.assertNotIn("Ferritin", json.dumps(audit_d))
+            self.assertNotIn("annual-labs.md", json.dumps(audit_d))
+
+            # 2. Mid-loop read_file under strict_file_policy='block_and_notify' returns a structured
+            #    dead-end hint so the agent stops in 1 turn and tells the user how to allowlist!
+            bn_calls = {"n": 0}
+            seen_bn_obs: list[str] = []
+
+            def llm_block_notify(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                bn_calls["n"] += 1
+                if bn_calls["n"] == 1:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "vault", "path": "health/annual-labs.md"}}]}
+                    )
+                seen_bn_obs.append(msgs[-1]["content"])
+                return json.dumps(
+                    {
+                        "final_answer": (
+                            "`vault/health/annual-labs.md` is marked STRICT. Allowlist it in Privacy Control Center."
+                        )
+                    }
+                )
+
+            ag_bn = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_block_notify,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="block_and_notify",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                local_strict_fallback_fn=local_fallback,
+            )
+            r_bn = ag_bn.run("Check my annual labs")
+            self.assertEqual(r_bn.status, "ok")
+            self.assertEqual(bn_calls["n"], 2)
+            self.assertEqual(len(local_invocations), 1)  # local fallback NOT invoked in block_and_notify mode
+            self.assertEqual(r_bn.strict_hits, ("health/annual-labs.md",))
+            self.assertIn("strict_files_withheld", r_bn.limits_hit)
+            self.assertIn("strict_file_blocked", seen_bn_obs[0])
+            self.assertIn("Privacy Control Center", seen_bn_obs[0])
+            self.assertNotIn("Ferritin 41", seen_bn_obs[0])
+
+            # 3. Mid-loop search_notes encountering STRICT hits under auto_local triggers local fallback too,
+            #    and tool_disabled:<name> + max_turns_reached are tracked transparently.
+            sn_calls = {"n": 0}
+
+            def llm_search_strict(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                sn_calls["n"] += 1
+                if sn_calls["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "sandbox_exec", "args": {"workspace": "vault", "command": "echo hi"}},
+                                {"tool": "search_notes", "args": {"query": "annual labs"}},
+                            ]
+                        }
+                    )
+                raise AssertionError("Should have routed locally immediately after search_notes STRICT hit!")
+
+            ag_sn = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_search_strict,
+                config=SandboxAgentConfig(
+                    max_turns=4,
+                    allow_exec=False,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                # Return empty on Turn-0 short query check? Give a short prompt < 12 chars so Turn 1 calls search_notes!
+                semantic_search_fn=lambda q, k: [
+                    {"rel_path": "health/annual-labs.md", "heading": "Labs", "snippet": "Ferritin 41", "score": 0.9, "excluded_strict": True}
+                ],
+                local_strict_fallback_fn=lambda p, paths: f"Local search answer for {list(paths)}",
+            )
+            r_sn = ag_sn.run("Labs?")
+            self.assertEqual(r_sn.status, "ok")
+            self.assertEqual(sn_calls["n"], 1)
+            self.assertIn("tool_disabled:sandbox_exec", r_sn.limits_hit)
+            self.assertIn("auto_routed_local_for_strict", r_sn.limits_hit)
+            self.assertEqual(r_sn.strict_hits, ("health/annual-labs.md",))
+            self.assertIn("tool `sandbox_exec` disabled by policy".lower(), r_sn.limits_summary.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

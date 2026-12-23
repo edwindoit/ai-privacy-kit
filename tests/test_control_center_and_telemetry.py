@@ -37,6 +37,7 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_ACTION_APPROVALS,
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
+    VALID_STRICT_FILE_POLICIES,
 )
 from gateway.core.telemetry import (  # noqa: E402
     AuditLedger,
@@ -61,6 +62,9 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(s.comms_personal_mode, "on_demand")
         self.assertEqual(s.browser_interaction_mode, "read_only")
         self.assertEqual(s.desktop_control_mode, "off")
+        self.assertEqual(s.sandbox_max_wall_seconds, 210)
+        self.assertEqual(s.strict_file_policy, "auto_local")
+        self.assertEqual(s.mirror_strict_allowlist, ())
         self.assertEqual(s.normie_preset, "balanced")
 
         d = s.to_dict()
@@ -74,6 +78,9 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(restored.comms_personal_mode, s.comms_personal_mode)
         self.assertEqual(restored.browser_interaction_mode, s.browser_interaction_mode)
         self.assertEqual(restored.desktop_control_mode, s.desktop_control_mode)
+        self.assertEqual(restored.sandbox_max_wall_seconds, 210)
+        self.assertEqual(restored.strict_file_policy, "auto_local")
+        self.assertEqual(restored.mirror_strict_allowlist, ())
 
     def test_backwards_compatibility_with_legacy_settings_json(self) -> None:
         legacy_payload = {
@@ -94,6 +101,58 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(loaded.comms_personal_mode, "on_demand")
         self.assertEqual(loaded.browser_interaction_mode, "read_only")
         self.assertEqual(loaded.desktop_control_mode, "off")
+        self.assertEqual(loaded.sandbox_max_wall_seconds, 210)
+        self.assertEqual(loaded.strict_file_policy, "auto_local")
+        self.assertEqual(loaded.mirror_strict_allowlist, ())
+
+    def test_wall_clock_strict_policy_and_allowlist_validation(self) -> None:
+        # Valid wall-clock limits [30, 330]
+        for valid_sec in (30, 90, 210, 300, 330):
+            cfg = ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": valid_sec})
+            self.assertEqual(cfg.sandbox_max_wall_seconds, valid_sec)
+        for bad_sec in (0, 29, 331, 360, True, "210", 210.5):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_sec!r}"):
+                ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": bad_sec})
+
+        # Valid strict_file_policy values
+        for pol in VALID_STRICT_FILE_POLICIES:
+            cfg = ControlCenterSettings.from_dict({"strict_file_policy": pol})
+            self.assertEqual(cfg.strict_file_policy, pol)
+        for bad_pol in ("send_raw", "", 42):
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"strict_file_policy": bad_pol})
+
+        # Lockdown clamps allow_masked -> auto_local
+        locked = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": "allow_masked"})
+        self.assertEqual(locked.strict_file_policy, "auto_local")
+
+        # Normie presets all default coherently to strict_file_policy="auto_local"
+        for preset_id in VALID_NORMIE_PRESETS:
+            p_cfg = ControlCenterSettings.default_for_preset(preset_id)
+            self.assertEqual(p_cfg.strict_file_policy, "auto_local", preset_id)
+
+        # Valid mirror_strict_allowlist normalization and deduplication
+        allow_cfg = ControlCenterSettings.from_dict(
+            {"mirror_strict_allowlist": ["./health/summary.md", "journal/2026-*.md", "health/summary.md"]}
+        )
+        self.assertEqual(allow_cfg.mirror_strict_allowlist, ("health/summary.md", "journal/2026-*.md"))
+
+        # Reject unsafe allowlist paths (traversal, absolute, tilde, drive, .git, control chars, >100 entries)
+        for bad_allow in (
+            ["../outside.md"],
+            ["health/../secrets.md"],
+            ["/etc/passwd"],
+            ["\\windows\\system.ini"],
+            ["~/private.md"],
+            ["C:/secret.txt"],
+            [".git/config"],
+            ["health/bad\x00file.md"],
+            ["health/bad\nfile.md"],
+            ["health/bad\x1bfile.md"],
+            [f"notes/f{i}.md" for i in range(101)],
+        ):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_allow!r}"):
+                ControlCenterSettings.from_dict({"mirror_strict_allowlist": bad_allow})
 
     def test_sandbox_edit_approval_and_allow_edits_coherence(self) -> None:
         # Direct construction coherence
