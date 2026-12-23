@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 from gateway.core.contracts import (  # noqa: E402
     AUDIT_SCHEMA_VERSION,
     FORCED_LOCAL_FALLBACK,
+    ModelPricing,
     Preset,
     RoutingDecision,
     SensitivityLevel,
@@ -47,9 +48,16 @@ from gateway.core.dashboard import (  # noqa: E402
     load_ledger_dashboard_entries,
     render_dashboard_html,
 )
-from gateway.core.proxy import PrivacyProxyServer, ProxyConfig  # noqa: E402
+from gateway.core.proxy import (  # noqa: E402
+    PrivacyProxyServer,
+    ProxyConfig,
+    UpstreamRequest,
+    UpstreamResult,
+)
+from gateway.core.router import TierAvailability  # noqa: E402
 from gateway.core.telemetry import (  # noqa: E402
     AuditLedger,
+    LocalHiddenItem,
     TelemetrySecurityError,
     build_audit_record,
 )
@@ -700,6 +708,357 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertGreaterEqual(len(lk_data["advisor"]["benchmarks"]), 6)
             finally:
                 srv.shutdown()
+
+    def test_shield_events_endpoints_nine_new_settings_and_normie_presets_e2e(self) -> None:
+        class _SyntheticAirlockDispatcher:
+            def __init__(self) -> None:
+                self.last_request: UpstreamRequest | None = None
+
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                self.last_request = request
+                return UpstreamResult(
+                    provider_id="synthetic-frontier",
+                    model=request.model,
+                    content=f"Reviewed: {request.messages[-1]['content']}",
+                    input_tokens=40,
+                    output_tokens=20,
+                    actual_cost_usd=0.0,
+                )
+
+        new_nine_keys = (
+            "sandbox_prefer_deterministic_tables",
+            "sandbox_allow_exec",
+            "sandbox_edit_approval",
+            "sandbox_git_mode",
+            "sandbox_action_approval",
+            "mirror_auto_onboard_projects",
+            "comms_personal_mode",
+            "browser_interaction_mode",
+            "desktop_control_mode",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger_path = root / "audit.v2.jsonl"
+            ctrl_path = root / "control-center.json"
+            dispatcher = _SyntheticAirlockDispatcher()
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+                control_settings_path=ctrl_path,
+            )
+            avail = TierAvailability(
+                local_available=True,
+                frontier_available=True,
+                airlock_model="frontier-airlock",
+                pricing={
+                    "frontier-airlock": ModelPricing(
+                        model="frontier-airlock",
+                        input_usd_per_1m=2.0,
+                        output_usd_per_1m=8.0,
+                        provider="frontier",
+                    )
+                },
+            )
+            srv = PrivacyProxyServer(cfg, availability=avail, dispatcher=dispatcher)
+            srv.start()
+            try:
+                tok = srv.control_token
+                origin = f"http://{srv.host}:{srv.port}"
+                good_hdrs = {
+                    "Origin": origin,
+                    "X-Privacy-Control-Token": tok,
+                }
+
+                # 1. /v1/control/state returns shield_events + all 9 new settings keys.
+                st, _, body = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st, 200)
+                state_data = json.loads(body.decode("utf-8"))
+                self.assertEqual(state_data["shield_events"], [])
+                self.assertEqual(
+                    set(state_data["normie_presets"].keys()),
+                    {"maximum_privacy", "balanced", "full_assistant"},
+                )
+                for key in new_nine_keys:
+                    self.assertIn(key, state_data["settings"], f"Missing setting {key} in /v1/control/state")
+
+                # 2. Live Airlock-masked request populates local shield_events while audit.jsonl stays zero-PII.
+                raw_name = "Elena Lindqvist"
+                raw_email = "elena@northstar.example"
+                raw_secret = "sk-proj-syntheticKey1234567890abcd"
+                chat_req = json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/frontier-airlock",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Please email {raw_name} ({raw_email}) about rotating key {raw_secret}."
+                                ),
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                st_chat, _, body_chat = _http_call(srv, "POST", "/v1/chat/completions", body=chat_req)
+                self.assertEqual(st_chat, 200)
+                chat_json = json.loads(body_chat.decode("utf-8"))
+                self.assertIn(raw_name, chat_json["choices"][0]["message"]["content"])
+                self.assertNotIn(raw_secret, chat_json["choices"][0]["message"]["content"])
+
+                # Verify audit.jsonl NEVER contains raw PII strings or hidden_items!
+                raw_audit = ledger_path.read_text(encoding="utf-8")
+                for forbidden in (raw_name, raw_email, raw_secret, "hidden_items"):
+                    self.assertNotIn(forbidden, raw_audit)
+
+                # Verify /v1/control/state exposes the vivid local-only shield_events.
+                st2, _, body2 = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st2, 200)
+                events = json.loads(body2.decode("utf-8"))["shield_events"]
+                self.assertEqual(len(events), 1)
+                hidden_by_orig = {item["original"]: item for item in events[0]["hidden_items"]}
+                self.assertIn(raw_name, hidden_by_orig)
+                self.assertEqual(hidden_by_orig[raw_name]["action"], "masked")
+                self.assertIn(raw_email, hidden_by_orig)
+                self.assertEqual(hidden_by_orig[raw_email]["action"], "masked")
+                self.assertIn(raw_secret, hidden_by_orig)
+                self.assertEqual(hidden_by_orig[raw_secret]["action"], "stripped")
+                self.assertEqual(hidden_by_orig[raw_secret]["placeholder"], "[SECRET_REDACTED]")
+
+                # Live /dashboard embeds shield_events for the authenticated local page.
+                st_dash, _, body_dash = _http_call(srv, "GET", "/dashboard")
+                self.assertEqual(st_dash, 200)
+                dash_payload = _page_payload(body_dash.decode("utf-8"))
+                self.assertEqual(len(dash_payload["shield_events"]), 1)
+
+                # 3. Clear shield_events enforces method/CSRF/origin guards and empties ring buffer.
+                st_get_clr, hdrs_get_clr, _ = _http_call(srv, "GET", "/v1/control/shield-events/clear")
+                self.assertEqual(st_get_clr, 405)
+                self.assertEqual(hdrs_get_clr.get("allow"), "POST")
+
+                st_no_tok, _, _ = _http_call(srv, "POST", "/v1/control/shield-events/clear", body=b"{}")
+                self.assertEqual(st_no_tok, 403)
+
+                st_bad_orig, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/shield-events/clear",
+                    headers={"Origin": "https://evil.example", "X-Privacy-Control-Token": tok},
+                    body=b"{}",
+                )
+                self.assertEqual(st_bad_orig, 403)
+
+                st_cs, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/shield-events/clear",
+                    headers={"Sec-Fetch-Site": "cross-site", "X-Privacy-Control-Token": tok},
+                    body=b"{}",
+                )
+                self.assertEqual(st_cs, 403)
+
+                st_clr, _, body_clr = _http_call(
+                    srv, "POST", "/v1/control/shield-events/clear", headers=good_hdrs, body=b"{}"
+                )
+                self.assertEqual(st_clr, 200)
+                self.assertEqual(json.loads(body_clr.decode("utf-8")), {"ok": True, "cleared": 1})
+
+                st_after_clr, _, body_after_clr = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st_after_clr, 200)
+                self.assertEqual(json.loads(body_after_clr.decode("utf-8"))["shield_events"], [])
+
+                # /api/shield-events/clear alias enforces the same guard and clears cleanly.
+                srv.shield_event_log.record(
+                    product="sandbox",
+                    summary="Protected synthetic person",
+                    model="frontier-airlock",
+                    bytes_outbound=64,
+                    hidden_items=(LocalHiddenItem("PERSON", "Clara Vance", "<<PERSON_1>>", "masked"),),
+                )
+                st_alias_no_tok, _, _ = _http_call(srv, "POST", "/api/shield-events/clear", body=b"{}")
+                self.assertEqual(st_alias_no_tok, 403)
+                st_alias_ok, _, body_alias_ok = _http_call(
+                    srv, "POST", "/api/shield-events/clear", headers=good_hdrs, body=b"{}"
+                )
+                self.assertEqual(st_alias_ok, 200)
+                self.assertEqual(json.loads(body_alias_ok.decode("utf-8")), {"ok": True, "cleared": 1})
+                st_empty, _, body_empty = _http_call(srv, "GET", "/v1/control/state")
+                self.assertEqual(st_empty, 200)
+                self.assertEqual(json.loads(body_empty.decode("utf-8"))["shield_events"], [])
+
+                # Re-verify audit.jsonl remained strictly sanitized throughout.
+                raw_audit_final = ledger_path.read_text(encoding="utf-8")
+                for forbidden in (raw_name, raw_email, raw_secret, "Clara Vance", "hidden_items"):
+                    self.assertNotIn(forbidden, raw_audit_final)
+
+                # 4. Applying maximum_privacy, balanced, full_assistant (+ strict, convenience) presets.
+                st_p_no_tok, _, _ = _http_call(
+                    srv, "POST", "/v1/control/presets", body=json.dumps({"preset": "maximum_privacy"}).encode("utf-8")
+                )
+                self.assertEqual(st_p_no_tok, 403)
+
+                st_p_max, _, body_p_max = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=good_hdrs,
+                    body=json.dumps({"preset": "maximum_privacy"}).encode("utf-8"),
+                )
+                self.assertEqual(st_p_max, 200)
+                s_max = json.loads(body_p_max.decode("utf-8"))["settings"]
+                self.assertEqual(s_max["posture"], "lockdown")
+                self.assertEqual(s_max["default_preset"], "local")
+                self.assertFalse(s_max["sandbox_allow_exec"])
+                self.assertFalse(s_max["sandbox_allow_edits"])
+                self.assertEqual(s_max["sandbox_edit_approval"], "read_only")
+                self.assertEqual(s_max["sandbox_git_mode"], "off")
+                self.assertEqual(s_max["sandbox_action_approval"], "ask_always")
+                self.assertFalse(s_max["mirror_auto_onboard_projects"])
+                self.assertEqual(s_max["comms_personal_mode"], "off")
+                self.assertEqual(s_max["browser_interaction_mode"], "off")
+                self.assertEqual(s_max["desktop_control_mode"], "off")
+                self.assertEqual(s_max["web_search_policy_mode"], "off")
+                self.assertEqual(s_max["image_policy_mode"], "strict")
+                self.assertEqual(s_max["preferred_privacy_option"], "local_only")
+
+                st_p_bal, _, body_p_bal = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=good_hdrs,
+                    body=json.dumps({"preset": "balanced"}).encode("utf-8"),
+                )
+                self.assertEqual(st_p_bal, 200)
+                s_bal = json.loads(body_p_bal.decode("utf-8"))["settings"]
+                self.assertEqual(s_bal["posture"], "balanced")
+                self.assertEqual(s_bal["default_preset"], "safe-frontier")
+                self.assertTrue(s_bal["sandbox_prefer_deterministic_tables"])
+                self.assertTrue(s_bal["sandbox_allow_exec"])
+                self.assertEqual(s_bal["sandbox_edit_approval"], "ask")
+                self.assertEqual(s_bal["sandbox_git_mode"], "ask")
+                self.assertEqual(s_bal["sandbox_action_approval"], "auto_safe")
+                self.assertTrue(s_bal["mirror_auto_onboard_projects"])
+                self.assertEqual(s_bal["comms_personal_mode"], "on_demand")
+                self.assertEqual(s_bal["browser_interaction_mode"], "read_only")
+                self.assertEqual(s_bal["desktop_control_mode"], "off")
+                self.assertEqual(s_bal["web_search_policy_mode"], "auto_minimize")
+                self.assertEqual(s_bal["image_policy_mode"], "balanced")
+                self.assertEqual(s_bal["preferred_privacy_option"], "masked_frontier")
+
+                st_p_full, _, body_p_full = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=good_hdrs,
+                    body=json.dumps({"preset": "full_assistant"}).encode("utf-8"),
+                )
+                self.assertEqual(st_p_full, 200)
+                s_full = json.loads(body_p_full.decode("utf-8"))["settings"]
+                self.assertEqual(s_full["posture"], "fast")
+                self.assertEqual(s_full["default_preset"], "auto")
+                self.assertTrue(s_full["sandbox_allow_exec"])
+                self.assertEqual(s_full["sandbox_edit_approval"], "auto_apply")
+                self.assertEqual(s_full["sandbox_git_mode"], "auto_commit")
+                self.assertEqual(s_full["sandbox_action_approval"], "auto_safe")
+                self.assertTrue(s_full["mirror_auto_onboard_projects"])
+                self.assertEqual(s_full["comms_personal_mode"], "on_demand")
+                self.assertEqual(s_full["browser_interaction_mode"], "interactive_confirm")
+                self.assertEqual(s_full["desktop_control_mode"], "interactive_confirm")
+
+                # Legacy aliases (strict, convenience) and /v1/control/settings round-trip cleanly.
+                st_strict, _, body_strict = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/posture",
+                    headers=good_hdrs,
+                    body=json.dumps({"posture": "strict"}).encode("utf-8"),
+                )
+                self.assertEqual(st_strict, 200)
+                s_strict = json.loads(body_strict.decode("utf-8"))["settings"]
+                self.assertEqual(s_strict["posture"], "strict")
+                self.assertEqual(s_strict["comms_personal_mode"], "ask_first")
+                self.assertFalse(s_strict["sandbox_allow_exec"])
+
+                st_conv, _, body_conv = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/preset",
+                    headers=good_hdrs,
+                    body=json.dumps({"preset": "convenience"}).encode("utf-8"),
+                )
+                self.assertEqual(st_conv, 200)
+                self.assertEqual(json.loads(body_conv.decode("utf-8"))["settings"]["posture"], "fast")
+
+                settings_patch = {
+                    "sandbox_prefer_deterministic_tables": False,
+                    "sandbox_allow_exec": False,
+                    "sandbox_edit_approval": "ask",
+                    "sandbox_git_mode": "auto_commit_and_push",
+                    "sandbox_action_approval": "off",
+                    "mirror_auto_onboard_projects": False,
+                    "comms_personal_mode": "ask_first",
+                    "browser_interaction_mode": "interactive_auto",
+                    "desktop_control_mode": "inspect",
+                }
+                st_set, _, body_set = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=good_hdrs,
+                    body=json.dumps(settings_patch).encode("utf-8"),
+                )
+                self.assertEqual(st_set, 200)
+                s_after = json.loads(body_set.decode("utf-8"))["settings"]
+                for key, expected in settings_patch.items():
+                    self.assertEqual(s_after[key], expected, key)
+
+                # Invalid preset fails closed with 400.
+                st_bad_p, _, _ = _http_call(
+                    srv,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=good_hdrs,
+                    body=json.dumps({"preset": "nonexistent_preset"}).encode("utf-8"),
+                )
+                self.assertEqual(st_bad_p, 400)
+            finally:
+                srv.shutdown()
+
+            # Bearer auth also guards /v1/control/shield-events/clear when configured.
+            bearer = "synthetic-shield-clear-bearer-token-9876543210-XyZ"
+            srv_auth = PrivacyProxyServer(
+                ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    bearer_token=bearer,
+                    audit_ledger_path=ledger_path,
+                )
+            )
+            srv_auth.start()
+            try:
+                st_401, _, _ = _http_call(
+                    srv_auth,
+                    "POST",
+                    "/v1/control/shield-events/clear",
+                    headers={"X-Privacy-Control-Token": srv_auth.control_token},
+                    body=b"{}",
+                )
+                self.assertEqual(st_401, 401)
+                st_200, _, body_200 = _http_call(
+                    srv_auth,
+                    "POST",
+                    "/v1/control/shield-events/clear",
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "X-Privacy-Control-Token": srv_auth.control_token,
+                    },
+                    body=b"{}",
+                )
+                self.assertEqual(st_200, 200)
+                self.assertEqual(json.loads(body_200.decode("utf-8")), {"ok": True, "cleared": 0})
+            finally:
+                srv_auth.shutdown()
 
 
 if __name__ == "__main__":

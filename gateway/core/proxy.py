@@ -82,6 +82,7 @@ from .control_center import (
     ControlCenterValidationError,
     HARD_LOCKED_STRIP_ENTITIES,
     LOCKED_SAFETY_INVARIANTS,
+    NORMIE_PRESETS,
     POSTURE_PRESETS,
     TUNABLE_ENTITY_LABELS,
     apply_settings_custom_strip,
@@ -101,6 +102,10 @@ from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
     AuditLedger,
     DEFAULT_RECENT_LIMIT,
+    DEFAULT_SHIELD_RING_MAX_EVENTS,
+    LocalHiddenItem,
+    LocalShieldEventLog,
+    MAX_HIDDEN_ITEMS_PER_EVENT,
     MAX_RECENT_LIMIT,
     build_audit_record,
     format_leaves_machine_summary,
@@ -1149,6 +1154,7 @@ class ProxyConfig:
     max_sessions: int = MAX_SESSIONS_IN_MEMORY
     audit_ledger_path: Path | str | None = None
     control_settings_path: Path | str | None = None
+    shield_events_path: Path | str | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
@@ -1332,6 +1338,7 @@ class _ProxyRuntimeState:
     availability: TierAvailability
     dispatcher: UpstreamDispatcher
     ledger: AuditLedger
+    shield_event_log: LocalShieldEventLog
     sessions: _SessionStore
     control_store: ControlCenterStore
     control_token: str
@@ -1691,6 +1698,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/chat/completions",
             "/v1/messages",
             "/v1/control/config",
+            "/v1/control/settings",
+            "/v1/control/presets",
+            "/v1/control/preset",
+            "/v1/control/posture",
+            "/api/presets",
+            "/v1/control/shield-events/clear",
+            "/api/shield-events/clear",
             "/v1/control/config/reset",
             "/v1/control/config/rollback",
             "/v1/control/sandbox",
@@ -1779,6 +1793,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
             "posture_presets": POSTURE_PRESETS,
+            "normie_presets": NORMIE_PRESETS,
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "locked_invariants": list(LOCKED_SAFETY_INVARIANTS),
@@ -1789,6 +1804,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "model_health": dict(self._state.last_model_health),
             "history_count": self._state.control_store.history_count(),
             "shadow_ab_summary": shadow_summary,
+            "shield_events": self._state.shield_event_log.snapshot(
+                limit=DEFAULT_SHIELD_RING_MAX_EVENTS
+            ),
         }
 
     def _dispatch_request(self) -> None:
@@ -1876,6 +1894,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/chat/completions",
                     "/v1/messages",
                     "/v1/control/config",
+                    "/v1/control/settings",
+                    "/v1/control/presets",
+                    "/v1/control/preset",
+                    "/v1/control/posture",
+                    "/api/presets",
+                    "/v1/control/shield-events/clear",
+                    "/api/shield-events/clear",
                     "/v1/control/config/reset",
                     "/v1/control/config/rollback",
                     "/v1/control/sandbox",
@@ -1905,7 +1930,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_inference_request("anthropic", payload)
                     return
 
-                if route_path == "/v1/control/config":
+                if route_path in ("/v1/control/config", "/v1/control/settings"):
                     self._enforce_control_write_guard()
                     payload = self._read_bounded_json_body()
                     body_consumed = True
@@ -1917,6 +1942,69 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             400, "invalid_request_error", "invalid_control_settings", str(exc)
                         ) from exc
                     self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path in (
+                    "/v1/control/presets",
+                    "/v1/control/preset",
+                    "/v1/control/posture",
+                    "/api/presets",
+                ):
+                    self._enforce_control_write_guard()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    allowed_preset_keys = {"preset", "normie_preset", "posture"}
+                    unknown_keys = [k for k in payload.keys() if k not in allowed_preset_keys]
+                    if unknown_keys:
+                        raise _HttpRequestError(
+                            400,
+                            "invalid_request_error",
+                            "invalid_control_preset",
+                            f"Unexpected field(s) in preset request: {', '.join(unknown_keys)}.",
+                        )
+                    chosen_values: list[str] = []
+                    for key in ("preset", "normie_preset", "posture"):
+                        if key in payload and payload[key] is not None:
+                            val = payload[key]
+                            if not isinstance(val, str) or not val.strip():
+                                raise _HttpRequestError(
+                                    400,
+                                    "invalid_request_error",
+                                    "invalid_control_preset",
+                                    f"Field {key!r} must be a non-empty string.",
+                                )
+                            chosen_values.append(val.strip().lower())
+                    if not chosen_values:
+                        raise _HttpRequestError(
+                            400,
+                            "invalid_request_error",
+                            "invalid_control_preset",
+                            "Field 'preset' (or 'posture') must be a non-empty string.",
+                        )
+                    if len(set(chosen_values)) > 1:
+                        raise _HttpRequestError(
+                            400,
+                            "invalid_request_error",
+                            "invalid_control_preset",
+                            "Conflicting preset/posture selectors in request body.",
+                        )
+                    try:
+                        self._state.control_store.update({"preset": chosen_values[0]})
+                        self._sync_runtime_from_control_store()
+                    except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_control_preset", str(exc)
+                        ) from exc
+                    self._send_json(200, self._build_control_state_payload())
+                    return
+
+                if route_path in ("/v1/control/shield-events/clear", "/api/shield-events/clear"):
+                    self._enforce_control_write_guard()
+                    if self._has_request_body_headers():
+                        _ = self._read_bounded_json_body()
+                    body_consumed = True
+                    cleared = self._state.shield_event_log.clear()
+                    self._send_json(200, {"ok": True, "cleared": cleared})
                     return
 
                 if route_path == "/v1/control/config/reset":
@@ -2299,6 +2387,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         entities_masked_counts: dict[str, int] = {}
         permanently_removed_counts: dict[str, int] = {}
         custom_strip_hits_total = 0
+        shield_hidden_items: list[LocalHiddenItem] = []
         warnings: list[str] = []
         airlock_session: AirlockSession | None = None
         session_lock: threading.Lock | None = None
@@ -2384,19 +2473,79 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                     if ctrl_settings.custom_strip_terms:
                         protected = tuple(airlock_session.vault.mask_to_real.keys())
+                        matched_custom_terms: list[str] = []
                         if outbound_system:
+                            before_sys = outbound_system
                             outbound_system, s_hits = apply_settings_custom_strip(
                                 outbound_system, ctrl_settings.custom_strip_terms, protected_tokens=protected
                             )
                             custom_strip_hits_total += s_hits
+                            if s_hits > 0:
+                                for term in ctrl_settings.custom_strip_terms:
+                                    if term.lower() in before_sys.lower() and term not in matched_custom_terms:
+                                        matched_custom_terms.append(term)
                         stripped_msgs: list[dict[str, str]] = []
                         for m in outbound_messages:
+                            before_msg = m["content"]
                             new_c, m_hits = apply_settings_custom_strip(
-                                m["content"], ctrl_settings.custom_strip_terms, protected_tokens=protected
+                                before_msg, ctrl_settings.custom_strip_terms, protected_tokens=protected
                             )
                             custom_strip_hits_total += m_hits
+                            if m_hits > 0:
+                                for term in ctrl_settings.custom_strip_terms:
+                                    if term.lower() in before_msg.lower() and term not in matched_custom_terms:
+                                        matched_custom_terms.append(term)
                             stripped_msgs.append({"role": m["role"], "content": new_c})
                         outbound_messages = stripped_msgs
+                    else:
+                        matched_custom_terms = []
+
+                    # Collect strictly local-only vivid shield items (NEVER sent to audit.jsonl).
+                    seen_hidden: set[tuple[str, str, str, str]] = set()
+                    r2m = airlock_session.vault.real_to_mask
+                    perm_labels = set(airlock_session.config.permanent_strip_labels)
+                    for sp in all_spans:
+                        if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                            break
+                        if sp.label == "SECRET" and airlock_session.config.hard_redact_secrets:
+                            item_key = ("SECRET", sp.text, "[SECRET_REDACTED]", "stripped")
+                        elif sp.label in perm_labels:
+                            item_key = (sp.label, sp.text, f"[{sp.label}_REDACTED]", "stripped")
+                        else:
+                            mapped_ph = r2m.get(sp.text)
+                            if not mapped_ph:
+                                continue
+                            item_key = (sp.label, sp.text, mapped_ph, "masked")
+                        if item_key not in seen_hidden:
+                            seen_hidden.add(item_key)
+                            try:
+                                shield_hidden_items.append(
+                                    LocalHiddenItem(
+                                        label=item_key[0],
+                                        original=item_key[1],
+                                        placeholder=item_key[2],
+                                        action=item_key[3],  # type: ignore[arg-type]
+                                    )
+                                )
+                            except ContractValidationError:
+                                continue
+                    for term in matched_custom_terms:
+                        if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                            break
+                        item_key = ("CUSTOM_REDACTED", term, "[CUSTOM_REDACTED]", "stripped")
+                        if item_key not in seen_hidden:
+                            seen_hidden.add(item_key)
+                            try:
+                                shield_hidden_items.append(
+                                    LocalHiddenItem(
+                                        label="CUSTOM_REDACTED",
+                                        original=term,
+                                        placeholder="[CUSTOM_REDACTED]",
+                                        action="stripped",
+                                    )
+                                )
+                            except ContractValidationError:
+                                continue
 
                     if request_clinical:
                         airlock_session._last_turn_clinical = True
@@ -2574,6 +2723,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "X-Privacy-Egress-Bytes": str(bytes_outbound),
             "X-Privacy-Entities-Masked": str(sum(entities_masked_counts.values())),
         }
+
+        if shield_hidden_items:
+            self._state.shield_event_log.record(
+                product="connector",
+                summary=(
+                    f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
+                ),
+                model=upstream_res.model or effective_model,
+                bytes_outbound=bytes_outbound,
+                hidden_items=tuple(shield_hidden_items),
+                event_id=trace_id,
+            )
 
         if stream:
             if protocol == "openai":
@@ -3117,6 +3278,7 @@ class PrivacyProxyServer:
         availability: TierAvailability | None = None,
         dispatcher: UpstreamDispatcher | None = None,
         ledger: AuditLedger | None = None,
+        shield_event_log: LocalShieldEventLog | None = None,
         control_store: ControlCenterStore | None = None,
         models_catalog: Mapping[str, Sequence[str]] | None = None,
         shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
@@ -3171,6 +3333,14 @@ class PrivacyProxyServer:
         else:
             airlock_cfg = loaded_ctrl.to_airlock_config(strict_outbound_leak_check=True)
 
+        resolved_shield_log = (
+            shield_event_log
+            if shield_event_log is not None
+            else LocalShieldEventLog(
+                max_events=DEFAULT_SHIELD_RING_MAX_EVENTS,
+                path=cfg.shield_events_path,
+            )
+        )
         resolved_catalog = {
             k: list(v) for k, v in (models_catalog or {}).items()
         }
@@ -3183,6 +3353,7 @@ class PrivacyProxyServer:
             availability=resolved_avail,
             dispatcher=dispatcher or HttpUpstreamDispatcher(),
             ledger=resolved_ledger,
+            shield_event_log=resolved_shield_log,
             sessions=_SessionStore(
                 airlock_config=airlock_cfg,
                 max_sessions=cfg.max_sessions,
@@ -3227,6 +3398,10 @@ class PrivacyProxyServer:
     @property
     def ledger(self) -> AuditLedger:
         return self._state.ledger
+
+    @property
+    def shield_event_log(self) -> LocalShieldEventLog:
+        return self._state.shield_event_log
 
     @property
     def base_url(self) -> str:

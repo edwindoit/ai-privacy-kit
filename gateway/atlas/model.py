@@ -585,12 +585,13 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "never leaves host",
         "summary": (
             "Aggregates metadata-only `gateway_audit.v2` records into blocked/stripped/masked/local-only "
-            "analytics and renders the self-contained, strict-CSP 5-tab Privacy Control Center HTML "
-            "(Shield & Log, Privacy Rules, Local Engine & Models, A/B Lab & Sandbox, Recommendations) "
+            "analytics and renders the self-contained, strict-CSP Privacy Control Center HTML "
+            "(Home presets & local-only Shield Activity feed, Connectors, Sandbox & AI Brain, Ops, "
+            "plus collapsible Advanced drawer with 0-byte Sandbox and 12-scenario A/B Lab) "
             "served live on `GET /dashboard` or exported via `python3 -m gateway.v2_cli dashboard`."
         ),
-        "inputs": ["Sanitized `gateway_audit.v2` entries and live Control Center state"],
-        "outputs": ["Structured `privacy_dashboard.v1` analytics", "CSP-hashed 5-tab Control Center HTML"],
+        "inputs": ["Sanitized `gateway_audit.v2` entries, live Control Center state, and local-only shield events"],
+        "outputs": ["Structured `privacy_dashboard.v1` analytics", "CSP-hashed Control Center HTML (Home/Connectors/Sandbox/Ops + Advanced)"],
         "guarantees": [
             "Zero external CDNs or network requests; strict SHA-256 CSP script hash",
             "Shows everything blocked, permanently stripped, Airlock-masked, or kept 100% local without storing raw prompts or PII",
