@@ -125,6 +125,7 @@ LocalStrictFallbackFn = Callable[[str, Sequence[str]], Mapping[str, Any] | str]
 
 DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_WALL_SECONDS = 210.0
+_WALL_SOFT_DEADLINE_RATIO = 0.78
 MAX_WALL_SECONDS_CAP = 330.0
 DEFAULT_MAX_TOOL_CALLS_PER_TURN = 8
 DEFAULT_MAX_TOOL_OUTPUT_CHARS = 26_000
@@ -2205,16 +2206,35 @@ class MaskedSandboxAgent:
         proposed_actions: list[ProposedAction] = []
         limits_hit: list[str] = []
         strict_hits: list[str] = []
+        strict_hit_scores: dict[str, float] = {}
 
         def _record_limit(tag: str) -> None:
             cleaned = str(tag or "").strip()
             if cleaned and cleaned not in limits_hit:
                 limits_hit.append(cleaned)
 
-        def _record_strict_hit(relpath: str) -> None:
+        def _record_strict_hit(relpath: str, *, score: float | None = None) -> None:
             cleaned = str(relpath or "").strip().replace("\\", "/").lstrip("/")
-            if cleaned and cleaned not in strict_hits:
-                strict_hits.append(cleaned)
+            if cleaned:
+                if cleaned not in strict_hits:
+                    strict_hits.append(cleaned)
+                if score is not None:
+                    prev_score = strict_hit_scores.get(cleaned)
+                    if prev_score is None or score > prev_score:
+                        strict_hit_scores[cleaned] = score
+
+        def _rank_strict_hits(explicit_reads: Sequence[str] = ()) -> list[str]:
+            ranked: list[str] = []
+            seen_r: set[str] = set()
+            for raw_p in explicit_reads:
+                cleaned = str(raw_p or "").strip().replace("\\", "/").lstrip("/")
+                if cleaned and cleaned not in seen_r:
+                    seen_r.add(cleaned)
+                    ranked.append(cleaned)
+            rest = [p for p in strict_hits if p not in seen_r]
+            rest.sort(key=lambda p: strict_hit_scores.get(p, -1.0), reverse=True)
+            ranked.extend(rest)
+            return ranked
 
         def _finalize(result: SandboxAgentResult) -> SandboxAgentResult:
             if self._shield_event_log is not None:
@@ -2283,24 +2303,36 @@ class MaskedSandboxAgent:
                 v_store = stores[vault_ws_pref.name]
                 v_sess = sessions[vault_ws_pref.name]
                 strict_pre = 0
+                non_strict_pre = 0
                 safe_hint_lines: list[str] = []
                 for h in pre_hits:
                     if not isinstance(h, Mapping):
                         continue
                     rel_r = str(h.get("rel_path") or "").strip()
+                    rel_r_norm = rel_r.replace("\\", "/").lstrip("/")
                     meta_r = v_store.file_manifest.get(rel_r)
-                    is_st = bool(h.get("excluded_strict")) or (
-                        isinstance(meta_r, Mapping) and bool(meta_r.get("excluded_strict"))
+                    if meta_r is None and rel_r_norm != rel_r:
+                        meta_r = v_store.file_manifest.get(rel_r_norm)
+                    is_st = (
+                        bool(meta_r.get("excluded_strict"))
+                        if isinstance(meta_r, Mapping)
+                        else bool(h.get("excluded_strict"))
                     )
                     if is_st:
                         strict_pre += 1
                         if rel_r:
-                            _record_strict_hit(rel_r)
+                            raw_sc_pre = h.get("score")
+                            sc_pre = float(raw_sc_pre) if isinstance(raw_sc_pre, (int, float)) else None
+                            _record_strict_hit(rel_r, score=sc_pre)
                         continue
+                    non_strict_pre += 1
                     score_h = float(h.get("score") or 0.0)
                     if score_h < 0.22:
                         continue
-                    mir_r = v_store.real_relpath_to_mirror_relpath.get(rel_r, rel_r)
+                    mir_r = v_store.real_relpath_to_mirror_relpath.get(
+                        rel_r,
+                        v_store.real_relpath_to_mirror_relpath.get(rel_r_norm, rel_r),
+                    )
                     head_h = str(h.get("heading") or "").strip()[:120]
                     raw_hint = f"- `{vault_ws_pref.name}/{mir_r}`" + (f" ({head_h})" if head_h else "") + f" [score={score_h:.2f}]"
                     try:
@@ -2316,12 +2348,13 @@ class MaskedSandboxAgent:
                         safe_hint_lines.append(h_txt)
                     except AirlockSecurityError:
                         continue
-                if strict_pre > 0 and not safe_hint_lines:
+                if strict_pre > 0 and non_strict_pre == 0:
                     # Fail-closed Auto-STRICT invariant: when all matching vault hits are
                     # STRICT-excluded, NEVER fall through to any cloud frontier turn!
+                    ranked_strict_pre = _rank_strict_hits()
                     if self.config.strict_file_policy == "auto_local":
                         local_ans, local_err = self._invoke_local_strict_fallback(
-                            prompt.strip(), strict_hits
+                            prompt.strip(), ranked_strict_pre
                         )
                         if local_ans:
                             _record_limit("auto_routed_local_for_strict")
@@ -2349,7 +2382,7 @@ class MaskedSandboxAgent:
                                         f"Routed 100% locally (0 cloud bytes) because {strict_pre} matching note(s) are STRICT-protected.",
                                     ),
                                     limits_hit=tuple(limits_hit),
-                                    strict_hits=tuple(strict_hits),
+                                    strict_hits=tuple(ranked_strict_pre),
                                     elapsed_ms=(time.monotonic() - started) * 1000.0,
                                 )
                             )
@@ -2357,7 +2390,7 @@ class MaskedSandboxAgent:
                         _record_limit("local_strict_fallback_unavailable")
                         fail_detail = f" ({local_err})" if local_err else ""
                         strict_list_txt = (
-                            f" ({', '.join(strict_hits[:5])})" if strict_hits else ""
+                            f" ({', '.join(ranked_strict_pre[:5])})" if ranked_strict_pre else ""
                         )
                         return _finalize(
                             SandboxAgentResult(
@@ -2386,13 +2419,15 @@ class MaskedSandboxAgent:
                                 bytes_outbound=0,
                                 warnings=("Blocked cloud fallback after STRICT local-only route failed or returned empty.",),
                                 limits_hit=tuple(limits_hit),
-                                strict_hits=tuple(strict_hits),
+                                strict_hits=tuple(ranked_strict_pre),
                                 elapsed_ms=(time.monotonic() - started) * 1000.0,
                                 error="strict_local_unavailable",
                             )
                         )
                     _record_limit("strict_files_withheld")
-                    strict_list_txt = ", ".join(strict_hits[:5]) if strict_hits else f"{strict_pre} STRICT file(s)"
+                    strict_list_txt = (
+                        ", ".join(ranked_strict_pre[:5]) if ranked_strict_pre else f"{strict_pre} STRICT file(s)"
+                    )
                     return _finalize(
                         SandboxAgentResult(
                             status="blocked_policy",
@@ -2419,20 +2454,21 @@ class MaskedSandboxAgent:
                             bytes_outbound=0,
                             warnings=(f"Withheld {strict_pre} STRICT-protected note(s) from cloud per policy '{self.config.strict_file_policy}'.",),
                             limits_hit=tuple(limits_hit),
-                            strict_hits=tuple(strict_hits),
+                            strict_hits=tuple(ranked_strict_pre),
                             elapsed_ms=(time.monotonic() - started) * 1000.0,
                             error="strict_file_blocked",
                         )
                     )
-                elif safe_hint_lines:
+                elif non_strict_pre > 0:
                     if strict_pre > 0:
                         _record_limit("strict_files_withheld")
-                    preload_hint_block = (
-                        "\n\n<local_vault_index_hints>\n"
-                        "Pre-matched non-STRICT vault files (already masked; you can `read_file` directly on Turn 1):\n"
-                        + "\n".join(safe_hint_lines[:5])
-                        + "\n</local_vault_index_hints>"
-                    )
+                    if safe_hint_lines:
+                        preload_hint_block = (
+                            "\n\n<local_vault_index_hints>\n"
+                            "Pre-matched non-STRICT vault files (already masked; you can `read_file` directly on Turn 1):\n"
+                            + "\n".join(safe_hint_lines[:5])
+                            + "\n</local_vault_index_hints>"
+                        )
 
         # Mask user prompt (and optional local-vision image descriptions & prior turns) fail-closed.
         combined_user_input = prompt.strip()
@@ -2680,8 +2716,9 @@ class MaskedSandboxAgent:
             return out_c, None
 
         wall_budget = float(self.config.max_wall_seconds)
-        wall_soft_deadline = wall_budget * 0.85
+        wall_soft_deadline = wall_budget * _WALL_SOFT_DEADLINE_RATIO
         strict_dead_end_final_turn = False
+        wall_soft_prompt_injected = False
 
         for turn_idx in range(1, self.config.max_turns + 1):
             if _is_cancelled():
@@ -2740,7 +2777,8 @@ class MaskedSandboxAgent:
             if wall_clock_final_turn:
                 _record_limit("wall_clock_limit")
                 warnings.append(
-                    f"Reached 85% wall-clock safety deadline ({elapsed_s:.1f}s / {wall_budget:.0f}s); "
+                    f"Reached {int(round(_WALL_SOFT_DEADLINE_RATIO * 100))}% wall-clock safety deadline "
+                    f"({elapsed_s:.1f}s / {wall_budget:.0f}s); "
                     "closing tool exploration for one concise final synthesis."
                 )
             hit_max_turns_cap = turn_idx == self.config.max_turns and (turn_idx > 1 or bool(steps))
@@ -2758,19 +2796,21 @@ class MaskedSandboxAgent:
                 eff_system = (
                     "You are an autonomous frontier assistant delivering your FINAL answer based on "
                     "the masked workspace files and evidence already gathered in the conversation.\n"
-                    "Tool execution is NOW CLOSED. Do NOT output JSON or `tool_calls`. "
-                    "Write a crisp, thorough, action-first Markdown answer directly for the user "
+                    "Tool execution is NOW CLOSED (synthesis-only turn). Do NOT output JSON or `tool_calls`. "
+                    "Write a crisp, clear, actionable Markdown answer directly for the user "
                     "(aim for ~400–900 words unless a full draft was requested): cite ONLY verified file paths, "
                     "line numbers, commit hashes, URLs, and figures actually observed in the tool results above "
-                    "(never fabricate unverified details; state any gap plainly). "
+                    "(never fabricate unverified details; state any gap plainly), and clearly propose any needed "
+                    "follow-up task or edit if further action is required. "
                     "Preserve EVERY `<<ENTITY_...>>` token and `[[wikilink]]` verbatim."
                     + workspace_rules_block
                 )
-                if not strict_dead_end_final_turn:
+                if not strict_dead_end_final_turn and not wall_soft_prompt_injected:
                     synth_prompt = (
-                        "Wall-clock safety time limit approaching — tool exploration is now closed. "
-                        "Write one concise final answer in clean Markdown now using the evidence already "
-                        "gathered above (no JSON, no tool_calls, preserve all `<<ENTITY_...>>` tokens verbatim)."
+                        "Wall-clock safety soft deadline reached — tools are NOW CLOSED (synthesis-only turn). "
+                        "Synthesize a crisp, clear, actionable final answer in clean Markdown now using the evidence "
+                        "already gathered above, and clearly propose any needed task or edit "
+                        "(no JSON, no tool_calls, preserve all `<<ENTITY_...>>` tokens verbatim)."
                         if wall_clock_final_turn
                         else (
                             "Tool phase complete. Write your complete, thorough final answer in clean "
@@ -2779,6 +2819,7 @@ class MaskedSandboxAgent:
                         )
                     )
                     conversation.append({"role": "user", "content": synth_prompt})
+            wall_soft_prompt_injected = False
 
             # Keep conversation bounded so late turns stay fast and within context budgets.
             total_conv_chars = sum(len(m["content"]) for m in conversation)
@@ -3091,7 +3132,9 @@ class MaskedSandboxAgent:
             deferred_test_calls: list[tuple[int, dict[str, Any]]] = []
             deferred_exec_calls: list[tuple[int, dict[str, Any]]] = []
             outputs_by_idx: dict[int, tuple[str, SandboxToolStep]] = {}
-            turn_strict_hits: list[str] = []
+            turn_explicit_strict_read_hits: list[str] = []
+            turn_search_only_strict_hits: list[str] = []
+            turn_search_had_usable_hits = False
 
             for c_idx, call in enumerate(capped):
                 tool_name = str(call.get("tool") or "").strip()
@@ -4254,25 +4297,41 @@ class MaskedSandboxAgent:
                     v_sess = sessions[vault_ws.name]
                     strict_hidden = 0
                     strict_mir_refs: list[str] = []
+                    search_strict_rels: list[str] = []
                     lines_out: list[str] = []
                     for hit in raw_hits:
                         if not isinstance(hit, Mapping):
                             continue
                         rel_real = str(hit.get("rel_path") or "").strip()
-                        mir_rel = v_store.real_relpath_to_mirror_relpath.get(rel_real, rel_real)
+                        rel_real_norm = rel_real.replace("\\", "/").lstrip("/")
+                        mir_rel = v_store.real_relpath_to_mirror_relpath.get(
+                            rel_real,
+                            v_store.real_relpath_to_mirror_relpath.get(rel_real_norm, rel_real),
+                        )
                         meta = v_store.file_manifest.get(rel_real)
-                        is_strict_hit = bool(hit.get("excluded_strict")) or (
-                            isinstance(meta, Mapping) and bool(meta.get("excluded_strict"))
+                        if meta is None and rel_real_norm != rel_real:
+                            meta = v_store.file_manifest.get(rel_real_norm)
+                        # Mirror manifest is authoritative when present so stale vault_index
+                        # flags never override non-strict or strict_allowlisted=True files.
+                        is_strict_hit = (
+                            bool(meta.get("excluded_strict"))
+                            if isinstance(meta, Mapping)
+                            else bool(hit.get("excluded_strict"))
                         )
                         if is_strict_hit:
                             strict_hidden += 1
                             if rel_real:
-                                _record_strict_hit(rel_real)
-                                if rel_real not in turn_strict_hits:
-                                    turn_strict_hits.append(rel_real)
+                                raw_sc = hit.get("score")
+                                sc_val = float(raw_sc) if isinstance(raw_sc, (int, float)) else None
+                                _record_strict_hit(rel_real, score=sc_val)
+                                if rel_real not in search_strict_rels:
+                                    search_strict_rels.append(rel_real)
                             if mir_rel:
                                 # Mask unmapped relpaths defensively before ever referencing them in cloud tool output.
-                                if rel_real in v_store.real_relpath_to_mirror_relpath:
+                                if (
+                                    rel_real in v_store.real_relpath_to_mirror_relpath
+                                    or rel_real_norm in v_store.real_relpath_to_mirror_relpath
+                                ):
                                     safe_mir_name = mir_rel
                                 else:
                                     safe_mir_name, _ = _scrub_and_mask_cloud_text(
@@ -4305,6 +4364,9 @@ class MaskedSandboxAgent:
                             continue
                     dt_ms = (time.monotonic() - t_sn) * 1000.0
                     if strict_hidden > 0 and not lines_out:
+                        for sr in search_strict_rels:
+                            if sr not in turn_search_only_strict_hits:
+                                turn_search_only_strict_hits.append(sr)
                         _record_limit("strict_files_withheld")
                         strict_disp = ", ".join(strict_mir_refs[:5]) if strict_mir_refs else f"{strict_hidden} STRICT note(s)"
                         out_txt = _structured_tool_error(
@@ -4332,6 +4394,8 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
+                    if lines_out:
+                        turn_search_had_usable_hits = True
                     if strict_hidden > 0:
                         _record_limit("strict_files_withheld")
                         strict_note_refs = f" ({', '.join(strict_mir_refs[:5])})" if strict_mir_refs else ""
@@ -5074,8 +5138,8 @@ class MaskedSandboxAgent:
                         )
                         if is_strict_read:
                             _record_strict_hit(real_rel_read)
-                            if real_rel_read not in turn_strict_hits:
-                                turn_strict_hits.append(real_rel_read)
+                            if real_rel_read not in turn_explicit_strict_read_hits:
+                                turn_explicit_strict_read_hits.append(real_rel_read)
                             _record_limit("strict_files_withheld")
                             safe_out = _structured_tool_error(
                                 "disabled_by_policy",
@@ -5479,13 +5543,25 @@ class MaskedSandboxAgent:
                 budget_left = max(0, budget_left - len(out_txt))
                 obs_blocks.append(f"{header}\n{out_txt}")
 
-            # Immediate local fallback when read_file / search_notes hit STRICT-excluded notes
-            # under strict_file_policy='auto_local' (0 cloud bytes for strict content; stop burning turns!).
-            if turn_strict_hits:
+            # Immediate local fallback under strict_file_policy='auto_local' ONLY when:
+            # (a) search_notes found STRICT hits with ZERO usable non-strict hits (and no non-strict
+            #     files have been read yet), OR
+            # (b) the agent explicitly called read_file on a STRICT stub.
+            # When non-strict hits ARE available in search_notes, withhold STRICT hits and stay in cloud mode!
+            should_auto_local_for_strict = bool(
+                turn_explicit_strict_read_hits
+                or (
+                    turn_search_only_strict_hits
+                    and not turn_search_had_usable_hits
+                    and not files_read
+                )
+            )
+            if should_auto_local_for_strict:
+                ranked_strict_hits = _rank_strict_hits(turn_explicit_strict_read_hits)
                 if self.config.strict_file_policy == "auto_local" and self._has_local_strict_fallback():
                     t_fb = time.monotonic()
                     local_ans, local_err = self._invoke_local_strict_fallback(
-                        prompt.strip(), strict_hits
+                        prompt.strip(), ranked_strict_hits
                     )
                     dt_fb_ms = (time.monotonic() - t_fb) * 1000.0
                     if local_ans:
@@ -5500,11 +5576,11 @@ class MaskedSandboxAgent:
                                 dt_fb_ms,
                                 len(local_ans),
                                 egress_bytes=0,
-                                detail=f"strict_hits={len(strict_hits)}",
+                                detail=f"strict_hits={len(ranked_strict_hits)}",
                             )
                         )
                         warnings.append(
-                            f"{_AUTO_LOCAL_LIMIT_NOTE} ({len(strict_hits)} file(s))."
+                            f"{_AUTO_LOCAL_LIMIT_NOTE} ({len(ranked_strict_hits)} file(s))."
                         )
                         return _finalize(
                             SandboxAgentResult(
@@ -5522,7 +5598,7 @@ class MaskedSandboxAgent:
                                 bytes_outbound=bytes_outbound,
                                 warnings=tuple(warnings),
                                 limits_hit=tuple(limits_hit),
-                                strict_hits=tuple(strict_hits),
+                                strict_hits=tuple(ranked_strict_hits),
                                 elapsed_ms=(time.monotonic() - started) * 1000.0,
                             )
                         )
@@ -5530,7 +5606,7 @@ class MaskedSandboxAgent:
                     warnings.append(
                         f"Local STRICT fallback unavailable ({local_err or 'empty'}); returning dead-end hint."
                     )
-                if not turn_any_ok:
+                if not turn_any_ok and not files_read:
                     strict_dead_end_final_turn = True
 
             if turn_any_ok or not turn_all_dead_end:
@@ -5574,17 +5650,39 @@ class MaskedSandboxAgent:
                 )
 
             turns_left = self.config.max_turns - turn_idx
+            elapsed_after_turn = time.monotonic() - started
+            wall_soft_next = (not strict_dead_end_final_turn) and (elapsed_after_turn >= wall_soft_deadline)
             if strict_dead_end_final_turn:
                 pace_note = (
                     "STRICT-FILE DEAD END REACHED (no more tools allowed) — reply NOW with a concise final_answer "
                     "listing the STRICT file(s) and explaining how to allowlist them in Privacy Control Center -> Sandbox -> Strict File Exceptions."
                 )
+                tail_instr = 'Finish immediately with `{"final_answer": "..."}`.'
+            elif wall_soft_next:
+                pace_note = (
+                    "WALL-CLOCK SOFT DEADLINE REACHED (tools are NOW CLOSED — synthesis-only turn): "
+                    "do NOT emit JSON or tool_calls. Synthesize a crisp, clear, actionable final answer "
+                    "in clean Markdown now using the evidence gathered above, and clearly propose any needed task or edit."
+                )
+                tail_instr = (
+                    "Write your final answer directly in clean Markdown prose now "
+                    "(no JSON, no tool_calls, preserve all `<<ENTITY_...>>` tokens verbatim)."
+                )
+                wall_soft_prompt_injected = True
             elif turns_left == 1:
                 pace_note = (
                     "NEXT TURN IS YOUR FINAL TURN (no more tools allowed) — synthesize your complete answer on the next turn!"
                 )
+                tail_instr = (
+                    "Write your final answer directly in clean Markdown prose now "
+                    "(no JSON, no tool_calls, preserve all `<<ENTITY_...>>` tokens verbatim)."
+                )
             else:
                 pace_note = f"Turn {turn_idx}/{self.config.max_turns} complete ({turns_left} turns remaining)."
+                tail_instr = (
+                    'Continue with `{"tool_calls": [...]}` if more files are needed, '
+                    'or finish with `{"final_answer": "..."}`.'
+                )
             conversation.append({"role": "assistant", "content": raw_reply[:2500]})
             conversation.append(
                 {
@@ -5593,14 +5691,7 @@ class MaskedSandboxAgent:
                         "Tool results from OS-sandboxed masked mirror:\n\n"
                         + "\n\n".join(obs_blocks)
                         + f"\n\n[{pace_note}] "
-                        + (
-                            'Finish immediately with `{"final_answer": "..."}`.'
-                            if strict_dead_end_final_turn
-                            else (
-                                'Continue with `{"tool_calls": [...]}` if more files are needed, '
-                                'or finish with `{"final_answer": "..."}`.'
-                            )
-                        )
+                        + tail_instr
                     ),
                 }
             )

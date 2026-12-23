@@ -44,6 +44,7 @@ def _init_synthetic_mirror(
     project_id: str,
     profile: str,
     files: Mapping[str, str],
+    strict_allowlist: tuple[str, ...] = (),
 ) -> ProjectMirrorConfig:
     src = tmp / f"src_{project_id}"
     mir = tmp / f"mir_{project_id}"
@@ -60,6 +61,7 @@ def _init_synthetic_mirror(
         state_dir=st,
         profile=profile,  # type: ignore[arg-type]
         exclude_strict=True,
+        strict_allowlist=strict_allowlist,
     )
     sync_project_mirror(cfg, force_full=False)
     return cfg
@@ -1639,6 +1641,408 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertIn("auto_routed_local_for_strict", r_sn.limits_hit)
             self.assertEqual(r_sn.strict_hits, ("health/annual-labs.md",))
             self.assertIn("tool `sandbox_exec` disabled by policy".lower(), r_sn.limits_summary.lower())
+
+    def test_manifest_authoritative_over_stale_search_notes_strict_flag(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-allowlist-manifest-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="allowlist-vault",
+                profile="vault",
+                files={
+                    "health/vitamin-check.md": (
+                        "Blood panel follow-up: Vitamin D is 48 ng/mL, magnesium is normal.\n"
+                    ),
+                    "notes/general.md": "Weekly team sync summary.\n",
+                },
+                strict_allowlist=("health/vitamin-check.md",),
+            )
+            store = ProjectPseudonymStore.load(v_cfg.state_dir, project_id=v_cfg.project_id)
+            meta = store.file_manifest["health/vitamin-check.md"]
+            self.assertFalse(meta["excluded_strict"])
+            self.assertTrue(meta["strict_allowlisted"])
+
+            local_calls = {"n": 0}
+
+            def must_not_hijack(_prompt: str, _paths: Sequence[str]) -> str:
+                local_calls["n"] += 1
+                return "unexpected local fallback"
+
+            cloud_turns = {"n": 0}
+            seen_search_obs: list[str] = []
+
+            def llm_allowlisted(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_turns["n"] += 1
+                if cloud_turns["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "vitamin"}}]})
+                if cloud_turns["n"] == 2:
+                    seen_search_obs.append(msgs[-1]["content"])
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "vault", "path": "health/vitamin-check.md"}}]}
+                    )
+                return json.dumps({"final_answer": "Vitamin D is 48 ng/mL per `vault/health/vitamin-check.md`."})
+
+            ag = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_allowlisted,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                # Stale vault_index hit still reports excluded_strict=True despite allowlisted manifest!
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "health/vitamin-check.md",
+                        "heading": "Vitamin Check",
+                        "snippet": "Vitamin D is 48 ng/mL",
+                        "score": 0.93,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=must_not_hijack,
+            )
+            res = ag.run("Summarize my allowlisted vitamin check note")
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(local_calls["n"], 0)
+            self.assertEqual(cloud_turns["n"], 3)
+            self.assertEqual(res.strict_hits, ())
+            self.assertNotIn("strict_files_withheld", res.limits_hit)
+            self.assertNotIn("auto_routed_local_for_strict", res.limits_hit)
+            self.assertIn("vault/health/vitamin-check.md", res.files_read)
+            self.assertIn("health/vitamin-check.md", seen_search_obs[0])
+            self.assertNotIn("strict_file_blocked", seen_search_obs[0])
+            self.assertIn("48 ng/mL", res.final_answer)
+
+            # Fallback check: when rel_path is NOT present in file_manifest (meta is None),
+            # excluded_strict=True from search_notes is still conservatively treated as STRICT.
+            fallback_invocations: list[tuple[str, tuple[str, ...]]] = []
+
+            def local_fb(p: str, paths: Sequence[str]) -> str:
+                fallback_invocations.append((p, tuple(paths)))
+                return "Handled unlisted strict hit locally."
+
+            ag_unlisted = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=lambda _s, _m: json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "unlisted"}}]}),
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "health/unlisted-record.md",
+                        "heading": "Unlisted",
+                        "snippet": "Private record",
+                        "score": 0.88,
+                        "excluded_strict": True,
+                    }
+                ],
+                local_strict_fallback_fn=local_fb,
+            )
+            res_unlisted = ag_unlisted.run("Unlisted?")
+            self.assertEqual(res_unlisted.status, "ok")
+            self.assertEqual(fallback_invocations, [("Unlisted?", ("health/unlisted-record.md",))])
+
+    def test_auto_local_does_not_hijack_on_incidental_strict_hit_alongside_non_strict_notes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-mixed-strict-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="mixed-strict-vault",
+                profile="vault",
+                files={
+                    "notes/project-roadmap.md": "Q3 roadmap milestone: ship latency reducer by week 4.\n",
+                    "notes/architecture.md": "Architecture note: async worker pool uses 4 bounded queues.\n",
+                    "health/private-labs.md": "Ferritin 39 ng/mL, TSH 2.0 mIU/L (raw strict clinical note).\n",
+                    "health/sleep-diary.md": "Medical sleep study: apnea index 2.1 (raw strict note).\n",
+                    "health/cardio-notes.md": "Blood panel cardiology note: LDL 92 mg/dL (raw strict note).\n",
+                },
+            )
+
+            # 1. Mixed search_notes result (2 non-strict + 1 incidental STRICT) under auto_local:
+            #    stays in cloud mode, reads both non-strict notes cleanly, withholds STRICT note,
+            #    and does NOT prematurely hijack into local_strict_fallback_fn!
+            local_calls = {"n": 0}
+
+            def must_not_hijack(_p: str, _paths: Sequence[str]) -> str:
+                local_calls["n"] += 1
+                return "Should not run local fallback when non-strict notes match!"
+
+            cloud_turns = {"n": 0}
+            seen_obs: list[str] = []
+
+            def llm_mixed(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_turns["n"] += 1
+                if cloud_turns["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "roadmap queues"}}]})
+                if cloud_turns["n"] == 2:
+                    seen_obs.append(msgs[-1]["content"])
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "read_file", "args": {"workspace": "vault", "path": "notes/project-roadmap.md"}},
+                                {"tool": "read_file", "args": {"workspace": "vault", "path": "notes/architecture.md"}},
+                            ]
+                        }
+                    )
+                seen_obs.append(msgs[-1]["content"])
+                return json.dumps(
+                    {
+                        "final_answer": (
+                            "Roadmap ships the latency reducer by week 4, backed by 4 bounded queues "
+                            "per `vault/notes/project-roadmap.md` and `vault/notes/architecture.md`."
+                        )
+                    }
+                )
+
+            ag_mixed = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_mixed,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {
+                        "rel_path": "notes/project-roadmap.md",
+                        "heading": "Roadmap",
+                        "snippet": "ship latency reducer by week 4",
+                        "score": 0.89,
+                        "excluded_strict": False,
+                    },
+                    {
+                        "rel_path": "notes/architecture.md",
+                        "heading": "Architecture",
+                        "snippet": "4 bounded queues",
+                        "score": 0.82,
+                        "excluded_strict": False,
+                    },
+                    {
+                        "rel_path": "health/private-labs.md",
+                        "heading": "Labs",
+                        "snippet": "Ferritin 39 ng/mL",
+                        "score": 0.41,
+                        "excluded_strict": True,
+                    },
+                ],
+                local_strict_fallback_fn=must_not_hijack,
+            )
+            res = ag_mixed.run("Summarize our Q3 roadmap and worker queue architecture")
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(local_calls["n"], 0)
+            self.assertEqual(cloud_turns["n"], 3)
+            self.assertNotIn("auto_routed_local_for_strict", res.limits_hit)
+            self.assertIn("strict_files_withheld", res.limits_hit)
+            self.assertIn("health/private-labs.md", res.strict_hits)
+            self.assertIn("vault/notes/project-roadmap.md", res.files_read)
+            self.assertIn("vault/notes/architecture.md", res.files_read)
+            self.assertIn("withheld by STRICT privacy policy", seen_obs[0])
+            self.assertNotIn("Ferritin 39", "\n".join(seen_obs))
+            self.assertIn("latency reducer", res.final_answer)
+            self.assertIn("4 bounded queues", res.final_answer)
+
+            # 2. If the agent later explicitly calls read_file on a STRICT stub after multiple
+            #    STRICT hits were recorded, auto_local routes locally and passes ALL recorded
+            #    strict hits ranked cleanly (explicit read_file target first, then score desc).
+            ranked_invocations: list[tuple[str, tuple[str, ...]]] = []
+            read_strict_turns = {"n": 0}
+
+            def llm_then_reads_strict(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                read_strict_turns["n"] += 1
+                if read_strict_turns["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "health roadmap"}}]})
+                if read_strict_turns["n"] == 2:
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "vault", "path": "health/sleep-diary.md"}}]}
+                    )
+                raise AssertionError("Must route locally immediately once read_file hits a STRICT stub!")
+
+            ag_explicit = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_then_reads_strict,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {"rel_path": "notes/project-roadmap.md", "heading": "Roadmap", "snippet": "week 4", "score": 0.90, "excluded_strict": False},
+                    {"rel_path": "health/private-labs.md", "heading": "Labs", "snippet": "Ferritin", "score": 0.45, "excluded_strict": True},
+                    {"rel_path": "health/cardio-notes.md", "heading": "Cardio", "snippet": "LDL", "score": 0.78, "excluded_strict": True},
+                    {"rel_path": "health/sleep-diary.md", "heading": "Sleep", "snippet": "apnea", "score": 0.62, "excluded_strict": True},
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    ranked_invocations.append((p, tuple(paths))) or f"Local answer over {list(paths)}"
+                ),
+            )
+            res_exp = ag_explicit.run("Check?")
+            self.assertEqual(res_exp.status, "ok")
+            self.assertEqual(read_strict_turns["n"], 2)
+            self.assertEqual(
+                ranked_invocations,
+                [("Check?", ("health/sleep-diary.md", "health/cardio-notes.md", "health/private-labs.md"))],
+            )
+            self.assertEqual(
+                res_exp.strict_hits,
+                ("health/sleep-diary.md", "health/cardio-notes.md", "health/private-labs.md"),
+            )
+            self.assertIn("auto_routed_local_for_strict", res_exp.limits_hit)
+
+    def test_auto_local_routes_cleanly_when_search_notes_returns_only_strict_hits(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-only-strict-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="only-strict-vault",
+                profile="vault",
+                files={
+                    "health/private-labs.md": "Blood panel: ferritin 41 ng/mL (raw strict).\n",
+                    "health/cardio-notes.md": "Cardiology panel: LDL 88 mg/dL (raw strict).\n",
+                    "notes/general.md": "Unrelated general note.\n",
+                },
+            )
+
+            # A. Mid-loop search_notes returning ONLY STRICT notes (0 non-strict hits):
+            #    routes immediately after Turn 1 to local_strict_fallback_fn with 0 extra cloud turns!
+            cloud_calls = {"n": 0}
+            fb_calls: list[tuple[str, tuple[str, ...]]] = []
+
+            def llm_only_strict(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                cloud_calls["n"] += 1
+                if cloud_calls["n"] == 1:
+                    return json.dumps({"tool_calls": [{"tool": "search_notes", "args": {"query": "labs cardio"}}]})
+                raise AssertionError("Must NOT spend any extra cloud turns after strict-only search_notes!")
+
+            ag_mid = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=llm_only_strict,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {"rel_path": "health/private-labs.md", "heading": "Labs", "snippet": "ferritin 41", "score": 0.65, "excluded_strict": True},
+                    {"rel_path": "health/cardio-notes.md", "heading": "Cardio", "snippet": "LDL 88", "score": 0.94, "excluded_strict": True},
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    fb_calls.append((p, tuple(paths))) or "On-device answer: LDL 88 mg/dL, ferritin 41 ng/mL."
+                ),
+            )
+            r_mid = ag_mid.run("Labs?")
+            self.assertEqual(r_mid.status, "ok")
+            self.assertEqual(cloud_calls["n"], 1)
+            self.assertEqual(r_mid.turns_used, 1)
+            self.assertEqual(fb_calls, [("Labs?", ("health/cardio-notes.md", "health/private-labs.md"))])
+            self.assertIn("auto_routed_local_for_strict", r_mid.limits_hit)
+            self.assertIn("LDL 88 mg/dL", r_mid.final_answer)
+
+            # B. Turn-0 pre-check returning ONLY STRICT notes: 0 cloud turns and 0 cloud bytes!
+            fb_turn0: list[tuple[str, tuple[str, ...]]] = []
+
+            def must_not_call_cloud(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                raise AssertionError("Cloud LLM must NOT be called when Turn-0 hits only STRICT notes!")
+
+            ag_t0 = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=must_not_call_cloud,
+                config=SandboxAgentConfig(
+                    max_turns=5,
+                    strict_file_policy="auto_local",
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                ),
+                semantic_search_fn=lambda q, k: [
+                    {"rel_path": "health/private-labs.md", "heading": "Labs", "snippet": "ferritin 41", "score": 0.72, "excluded_strict": True},
+                    {"rel_path": "health/cardio-notes.md", "heading": "Cardio", "snippet": "LDL 88", "score": 0.95, "excluded_strict": True},
+                ],
+                local_strict_fallback_fn=lambda p, paths: (
+                    fb_turn0.append((p, tuple(paths))) or "Zero-egress local summary: LDL 88, ferritin 41."
+                ),
+            )
+            r_t0 = ag_t0.run("Summarize my latest blood panel and cardio notes")
+            self.assertEqual(r_t0.status, "ok")
+            self.assertEqual(r_t0.turns_used, 0)
+            self.assertEqual(r_t0.bytes_outbound, 0)
+            self.assertEqual(
+                fb_turn0,
+                [("Summarize my latest blood panel and cardio notes", ("health/cardio-notes.md", "health/private-labs.md"))],
+            )
+            self.assertIn("auto_routed_local_for_strict", r_t0.limits_hit)
+
+    def test_soft_wall_clock_78_pct_forces_synthesis_turn_without_bare_cutoff(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="apk-wall-78-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="wall-78",
+                profile="code",
+                files={
+                    "alpha.py": "def alpha():\n    return 10\n",
+                    "beta.py": "def beta():\n    return 20\n",
+                },
+            )
+            fake_clock = {"t": 5000.0}
+
+            def fake_monotonic() -> float:
+                return fake_clock["t"]
+
+            llm_turns = {"n": 0}
+            seen_systems: list[str] = []
+            seen_last_user_msgs: list[str] = []
+
+            def llm_soft_78(sys_p: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                llm_turns["n"] += 1
+                seen_systems.append(sys_p)
+                seen_last_user_msgs.append(msgs[-1]["content"])
+                if llm_turns["n"] == 1:
+                    # 80s / 210s (38% < 78%): still plenty of wall-clock budget.
+                    fake_clock["t"] += 80.0
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "code", "path": "alpha.py"}}]}
+                    )
+                if llm_turns["n"] == 2:
+                    # +86s -> 166s / 210s (79.0% >= 78%, < 85%, ~44s headroom left!).
+                    fake_clock["t"] += 86.0
+                    return json.dumps(
+                        {"tool_calls": [{"tool": "read_file", "args": {"workspace": "code", "path": "beta.py"}}]}
+                    )
+                # Turn 3 MUST be synthesis-only (tools closed) instead of running more tools past 210s.
+                fake_clock["t"] += 18.0
+                return (
+                    "### Actionable Summary\n"
+                    "- `code/alpha.py` returns `10` and `code/beta.py` returns `20`.\n"
+                    "- Proposed follow-up edit: add a combined `total()` helper returning `alpha() + beta()`."
+                )
+
+            with mock.patch("gateway.core.sandbox_agent.time.monotonic", side_effect=fake_monotonic):
+                ag = MaskedSandboxAgent(
+                    [SandboxWorkspace("code", code_cfg)],
+                    llm_fn=llm_soft_78,
+                    config=SandboxAgentConfig(
+                        max_turns=6,
+                        max_wall_seconds=210.0,
+                        allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                    ),
+                )
+                res = ag.run("Inspect alpha.py and beta.py and propose any needed follow-up edit")
+
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(llm_turns["n"], 3)
+            self.assertEqual(res.turns_used, 3)
+            self.assertIn("Tool execution is NOW CLOSED", seen_systems[2])
+            self.assertIn("synthesis-only turn", seen_systems[2])
+            self.assertIn("WALL-CLOCK SOFT DEADLINE REACHED", seen_last_user_msgs[2])
+            self.assertNotIn('Continue with `{"tool_calls"', seen_last_user_msgs[2])
+            self.assertIn("wall_clock_limit", res.limits_hit)
+            self.assertNotIn("Stopped before starting another cloud turn", res.final_answer)
+            self.assertIn("Proposed follow-up edit", res.final_answer)
+            self.assertIn("alpha.py", res.final_answer)
+            self.assertIn("beta.py", res.final_answer)
 
 
 if __name__ == "__main__":
