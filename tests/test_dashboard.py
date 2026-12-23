@@ -35,10 +35,12 @@ from gateway.core.contracts import (  # noqa: E402
     Tier,
     TrustGuarantee,
 )
+from gateway.core import control_center  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     _DASHBOARD_JS,
     build_synthetic_demo_entries,
+    build_synthetic_shield_events,
     compute_dashboard_analytics,
     dashboard_csp_header,
     export_dashboard_html,
@@ -209,6 +211,210 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
             sym_dir.symlink_to(real_dir)
             with self.assertRaises(TelemetrySecurityError):
                 export_dashboard_html(entries, sym_dir / "out.html")
+
+
+def _page_payload(html_doc: str) -> dict:
+    match = re.search(r'<script id="dashboard-data" type="application/json">(.*?)</script>', html_doc, re.S)
+    assert match is not None
+    return json.loads(match.group(1))
+
+
+def _js_block(start: str, end: str) -> str:
+    begin = _DASHBOARD_JS.index(start)
+    return _DASHBOARD_JS[begin:_DASHBOARD_JS.index(end, begin)]
+
+
+class PrivacyShieldInterfaceTests(unittest.TestCase):
+    """Structure and contract of the Home / Connectors / Sandbox / Ops interface."""
+
+    # Every setting on the Connector and Sandbox tabs, with the values it offers.
+    EXPECTED_SEGMENTS = {
+        "comms_personal_mode": {"off", "on_demand", "ask_first"},
+        "web_search_policy_mode": {"off", "auto_minimize", "confirm_first", "always_ask"},
+        "browser_interaction_mode": {"off", "read_only", "interactive_confirm", "interactive_auto"},
+        "desktop_control_mode": {"off", "inspect", "interactive_confirm"},
+        "image_policy_mode": {"strict", "local_only", "balanced", "redact_before_cloud", "permissive"},
+        "sandbox_edit_approval": {"ask", "auto_apply", "read_only"},
+        "sandbox_git_mode": {"off", "ask", "auto_commit", "auto_commit_and_push"},
+        "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
+    }
+    EXPECTED_SWITCHES = {
+        "enable_ocr_fallback",
+        "sandbox_prefer_deterministic_tables",
+        "mirror_auto_onboard_projects",
+        "mirror_exclude_strict",
+        "sandbox_allow_exec",
+        "sandbox_inherit_workspace_rules",
+    }
+
+    def setUp(self) -> None:
+        self.demo = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
+
+    def test_four_sections_with_home_first_and_advanced_collapsed(self) -> None:
+        self.assertEqual(
+            re.findall(r'role="tab"[^>]*data-tab="([a-z]+)"', self.demo),
+            ["home", "connectors", "sandbox", "ops"],
+        )
+        panels = re.findall(r'<div class="tab-panel[^"]*"[^>]*data-panel="([a-z]+)"( hidden)?>', self.demo)
+        self.assertEqual(
+            panels, [("home", ""), ("connectors", " hidden"), ("sandbox", " hidden"), ("ops", " hidden")]
+        )
+        self.assertIn('<details id="advanced-drawer" class="advanced">', self.demo)
+        self.assertLess(self.demo.index('id="preset-root"'), self.demo.index('id="shield-feed"'))
+
+    def test_every_element_the_script_needs_exists_once(self) -> None:
+        markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
+        ids = re.findall(r'\bid="([^"]+)"', markup)
+        self.assertEqual(len(ids), len(set(ids)))
+        built_by_script = set(re.findall(r'\bid: "([^"]+)"', _DASHBOARD_JS)) | {"refresh-btn"}
+        for needed in set(re.findall(r'byId\("([^"]+)"\)', _DASHBOARD_JS)):
+            self.assertTrue(needed in ids or needed in built_by_script, needed)
+
+    def test_presets_use_only_values_the_gateway_accepts(self) -> None:
+        block = _js_block("var PRESETS = [", "// ---- Small helpers")
+        self.assertEqual(
+            re.findall(r'id: "([a-z_]+)"', block), ["maximum_privacy", "balanced", "full_assistant"]
+        )
+        self.assertIn("Balanced (Recommended)", block)
+        known = control_center.ControlCenterSettings().to_dict()
+        for raw in re.findall(r"patch: \{(.*?)\}", block, re.S):
+            patch = json.loads("{" + re.sub(r"(\w+): ", r'"\1": ', raw) + "}")
+            supported = {k: v for k, v in patch.items() if k in known}
+            saved = control_center.ControlCenterSettings().apply_patch(supported).to_dict()
+            for key, value in supported.items():
+                self.assertEqual(saved[key], value, key)
+
+    def test_connector_and_sandbox_controls_match_the_settings_contract(self) -> None:
+        cards = _js_block("var CONNECTOR_CARDS = [", "var BRAINS = [")
+        chunks = re.split(r'\{ key: "', cards)[1:]
+        segments: dict[str, set[str]] = {}
+        switches: set[str] = set()
+        for chunk in chunks:
+            key = chunk[: chunk.index('"')]
+            if 'type: "switch"' in chunk:
+                switches.add(key)
+            else:
+                segments[key] = {
+                    v for group in re.findall(r"values: \[(.*?)\]", chunk) for v in re.findall(r'"(\w+)"', group)
+                }
+        self.assertEqual(segments, self.EXPECTED_SEGMENTS)
+        self.assertEqual(switches, self.EXPECTED_SWITCHES)
+
+        # The value sent first must be one the gateway validates, for every key it already knows.
+        base = control_center.ControlCenterSettings()
+        for chunk in chunks:
+            key = chunk[: chunk.index('"')]
+            if key not in base.to_dict() or key in switches:
+                continue
+            for option in re.findall(r"\{ values: \[\"(\w+)\"[^{]*", chunk):
+                if option == "redact_before_cloud":  # shown only when a gateway reports it
+                    continue
+                self.assertEqual(base.apply_patch({key: option}).to_dict()[key], option)
+
+    def test_original_image_is_never_described_as_masked(self) -> None:
+        option = _js_block('values: ["permissive"]', "}")
+        self.assertIn('badges: ["rawImage"]', option)
+        self.assertIn("original picture is sent", option)
+
+    def test_ai_brain_offers_three_options_and_the_zero_retention_model(self) -> None:
+        brains = _js_block("var BRAINS = [", "var PRESETS = [")
+        self.assertEqual(
+            re.findall(r'\{ id: "(\w+)"', brains), ["local_only", "openweight_zdr", "masked_frontier"]
+        )
+        self.assertIn('alias: "local"', brains)
+        self.assertIn("save({ openweight_zdr_model:", _DASHBOARD_JS)
+        self.assertIn('key: "openweight_zdr_enabled"', _DASHBOARD_JS)
+
+    def test_advanced_drawer_keeps_every_technical_setting(self) -> None:
+        advanced = _js_block("// ---- Advanced settings ----", "// ---- Page ----")
+        services = _js_block("var SERVICES = [", "];")
+        for key in (
+            "posture", "default_preset", "airlock_mode", "require_confirmation_gate", "entity_policies",
+            "custom_strip_terms", "extra_system_prompt", "strict_chunk_prune_threshold", "reranker_noise_floor",
+            "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
+            "sandbox_max_turns", "sandbox_preflight_approval", "mirror_mode", "web_search_backend", "searxng_url",
+            "browser_canvas_handoff_mode", "browser_allowed_domains", "local_digest_model", "default_cloud_target",
+        ):
+            self.assertIn(f'"{key}"', advanced)
+        for key in ("local_chat", "local_embed", "local_rerank", "local_vision"):
+            self.assertIn(f'"{key}_url"', services)
+            self.assertIn(f'"{key}_model"', services)
+        for route in ("/sandbox", "/ab-test", "/config/reset", "/config/rollback"):
+            self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
+
+    def test_no_setting_is_unreachable(self) -> None:
+        for key in control_center.ControlCenterSettings().to_dict():
+            if key in ("schema_version", "updated_at"):
+                continue
+            self.assertIn(key, _DASHBOARD_JS, f"{key} has no control in the dashboard")
+
+    def test_demo_shield_feed_is_synthetic_with_blur_and_clear(self) -> None:
+        events = _page_payload(self.demo)["shield_events"]
+        self.assertEqual(events, build_synthetic_shield_events())
+        pairs = {(i["original"], i["placeholder"]) for e in events for i in e["hidden_items"]}
+        self.assertIn(("Alex Rivera", "[PERSON_1]"), pairs)
+        self.assertIn(("alex@example.com", "[EMAIL_1]"), pairs)
+        self.assertIn("Kept on your device (never sent to cloud):", _DASHBOARD_JS)
+        self.assertIn('id="blur-btn"', self.demo)
+        self.assertIn('id="clear-shield-btn"', self.demo)
+        self.assertIn('"/shield-events/clear"', _DASHBOARD_JS)
+        self.assertIn('"/api/shield-events/clear"', _DASHBOARD_JS)
+
+    def test_real_shield_values_reach_only_the_live_page(self) -> None:
+        real = [
+            {
+                "event_id": "e1",
+                "timestamp": "2026-12-22T10:00:00Z",
+                "product": "sandbox",
+                "summary": "Synthetic question",
+                "bytes_outbound": 12,
+                "hidden_items": [
+                    {"label": "PERSON", "original": "</script>Casey Sample", "placeholder": "[PERSON_1]", "action": "masked"},
+                    "not-an-item",
+                ],
+            },
+            "not-an-event",
+        ]
+        state = {"settings": {}, "shield_events": real}
+        live = render_dashboard_html(
+            [], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32, control_state=state
+        )
+        payload = _page_payload(live)
+        self.assertEqual(len(payload["shield_events"]), 1)
+        self.assertEqual(payload["shield_events"][0]["hidden_items"][0]["original"], "</script>Casey Sample")
+        self.assertNotIn("</script>Casey", live)
+        self.assertNotIn("shield_events", payload["control_state"])
+        self.assertIn("shield_events", state)
+
+        for snapshot in (
+            render_dashboard_html([], control_state=state),
+            render_dashboard_html([], shield_events=real),
+            render_dashboard_html([], control_state=state, is_demo=True),
+        ):
+            self.assertNotIn("Casey Sample", snapshot)
+        self.assertIsNone(_page_payload(render_dashboard_html([]))["shield_events"])
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td).resolve() / "export.html"
+            export_dashboard_html(
+                [], out, control_state=state, control_api_base="/v1/control", control_token="t" * 32
+            )
+            self.assertNotIn("Casey Sample", out.read_text(encoding="utf-8"))
+
+    def test_older_settings_without_new_keys_still_render(self) -> None:
+        payload = _page_payload(render_dashboard_html([], control_state={"settings": {"posture": "balanced"}}))
+        self.assertEqual(payload["control_state"]["settings"], {"posture": "balanced"})
+        self.assertIn("Your gateway version does not offer this yet.", _DASHBOARD_JS)
+
+    def test_published_demo_page_is_current(self) -> None:
+        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(html.escape(dashboard_csp_header(), quote=True), page)
+        self.assertIn(f"<script>{_DASHBOARD_JS}</script>", page)
+
+        def without_time(doc: str) -> str:
+            return re.sub(r'"generated_at":"[^"]*"', "", doc)
+
+        self.assertEqual(without_time(page), without_time(self.demo))
 
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
