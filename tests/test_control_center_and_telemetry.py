@@ -58,6 +58,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         s = ControlCenterSettings()
         self.assertTrue(s.sandbox_prefer_deterministic_tables)
         self.assertTrue(s.sandbox_allow_exec)
+        self.assertTrue(s.sandbox_allow_subagents)
+        self.assertEqual(s.sandbox_subagent_max_parallel, 3)
         self.assertEqual(s.sandbox_edit_approval, "ask")
         self.assertTrue(s.sandbox_allow_edits)
         self.assertEqual(s.sandbox_git_mode, "ask")
@@ -77,6 +79,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         restored = ControlCenterSettings.from_dict(d)
         self.assertEqual(restored.sandbox_prefer_deterministic_tables, s.sandbox_prefer_deterministic_tables)
         self.assertEqual(restored.sandbox_allow_exec, s.sandbox_allow_exec)
+        self.assertEqual(restored.sandbox_allow_subagents, s.sandbox_allow_subagents)
+        self.assertEqual(restored.sandbox_subagent_max_parallel, s.sandbox_subagent_max_parallel)
         self.assertEqual(restored.sandbox_edit_approval, s.sandbox_edit_approval)
         self.assertEqual(restored.sandbox_git_mode, s.sandbox_git_mode)
         self.assertEqual(restored.sandbox_action_approval, s.sandbox_action_approval)
@@ -305,6 +309,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(max_priv.normie_preset, "maximum_privacy")
         self.assertEqual(max_priv.default_preset, Preset.LOCAL.value)
         self.assertFalse(max_priv.sandbox_allow_exec)
+        self.assertFalse(max_priv.sandbox_allow_subagents)
         self.assertFalse(max_priv.sandbox_allow_edits)
         self.assertEqual(max_priv.sandbox_edit_approval, "read_only")
         self.assertEqual(max_priv.sandbox_git_mode, "off")
@@ -316,6 +321,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(bal.posture, "balanced")
         self.assertEqual(bal.normie_preset, "balanced")
         self.assertTrue(bal.sandbox_allow_exec)
+        self.assertTrue(bal.sandbox_allow_subagents)
+        self.assertEqual(bal.sandbox_subagent_max_parallel, 3)
         self.assertEqual(bal.sandbox_edit_approval, "ask")
         self.assertEqual(bal.sandbox_git_mode, "ask")
         self.assertEqual(bal.browser_interaction_mode, "read_only")
@@ -327,6 +334,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(conv.posture, "fast")
         self.assertEqual(full_a.normie_preset, "full_assistant")
         self.assertEqual(full_a.sandbox_edit_approval, "auto_apply")
+        self.assertTrue(full_a.sandbox_allow_subagents)
+        self.assertEqual(full_a.sandbox_subagent_max_parallel, 3)
         self.assertEqual(full_a.sandbox_git_mode, "auto_commit")
         self.assertEqual(full_a.browser_interaction_mode, "interactive_confirm")
         self.assertEqual(full_a.desktop_control_mode, "interactive_confirm")
@@ -362,6 +371,38 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             self.assertEqual(reloaded.sandbox_git_mode, "auto_commit_and_push")
             self.assertEqual(reloaded.sandbox_harness_mode, "auto")
             self.assertEqual(reloaded.desktop_control_mode, "interactive_confirm")
+
+    def test_subagent_policy_controls_validation_and_lockdown_clamping(self) -> None:
+        # Defaults & valid values 1..3
+        for max_p in (1, 2, 3):
+            cfg = ControlCenterSettings.from_dict(
+                {"sandbox_allow_subagents": True, "sandbox_subagent_max_parallel": max_p}
+            )
+            self.assertTrue(cfg.sandbox_allow_subagents)
+            self.assertEqual(cfg.sandbox_subagent_max_parallel, max_p)
+
+        cfg_off = ControlCenterSettings.from_dict({"sandbox_allow_subagents": False})
+        self.assertFalse(cfg_off.sandbox_allow_subagents)
+
+        # Reject non-bool sandbox_allow_subagents
+        for bad_bool in ("true", "false", 1, 0, None, []):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_bool!r}"):
+                ControlCenterSettings.from_dict({"sandbox_allow_subagents": bad_bool})
+
+        # Reject bools, non-ints, and out-of-range values for sandbox_subagent_max_parallel (1..3 hard cap)
+        for bad_max in (True, False, 0, -1, 4, 10, 2.5, "2", None):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_max!r}"):
+                ControlCenterSettings.from_dict({"sandbox_subagent_max_parallel": bad_max})
+
+        # Lockdown / maximum_privacy forces sandbox_allow_subagents=False even if form passes True
+        locked_override = ControlCenterSettings.from_dict(
+            {"posture": "lockdown", "sandbox_allow_subagents": True}
+        )
+        self.assertFalse(locked_override.sandbox_allow_subagents)
+        self.assertFalse(ControlCenterSettings.default_for_preset("maximum_privacy").sandbox_allow_subagents)
+        self.assertFalse(ControlCenterSettings.default_for_posture("lockdown").sandbox_allow_subagents)
+        self.assertTrue(ControlCenterSettings.default_for_preset("balanced").sandbox_allow_subagents)
+        self.assertTrue(ControlCenterSettings.default_for_preset("full_assistant").sandbox_allow_subagents)
 
 
 class LocalShieldEventLogTests(unittest.TestCase):

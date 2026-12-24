@@ -191,8 +191,9 @@ class CoreDagAndPurityTests(unittest.TestCase):
         self.assertTrue(callable(PrivacyMcpServer))
         self.assertTrue(callable(PrivacyMcpHandlers))
         self.assertEqual(PRIVACY_MCP_PROTOCOL_VERSIONS, ("2025-03-26", "2024-11-05"))
-        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 11)
+        self.assertEqual(len(PRIVACY_MCP_TOOL_NAMES), 12)
         self.assertIn("sandbox_exec", PRIVACY_MCP_TOOL_NAMES)
+        self.assertIn("spawn_subagent", PRIVACY_MCP_TOOL_NAMES)
         self.assertEqual(VALID_SANDBOX_HARNESS_MODES, ("portable", "native_antigravity", "auto"))
 
     def test_core_modules_contain_zero_private_strings_or_paths(self) -> None:

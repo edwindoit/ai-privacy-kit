@@ -734,11 +734,11 @@ COMPONENTS: list[dict[str, Any]] = [
         "summary": (
             "Portable stdlib-only Model Context Protocol (MCP 2024-11-05 & 2025-03-26) JSON-RPC 2.0 "
             "stdio server supporting both NDJSON and Content-Length framing. Bridges sandboxed native "
-            "agent harnesses to all 11 policy-gated privacy tools (`search_comms`, `get_calendar`, "
+            "agent harnesses to all 12 policy-gated privacy tools (`search_comms`, `get_calendar`, "
             "`search_threads`, `web_search`, `web_fetch`, `web_browse`, `desktop_act`, `analyze_table`, "
-            "`propose_action`, `read_image`, `sandbox_exec`) with local Airlock masking, offline "
-            "macOS Seatbelt confinement, fail-closed outbound leak guards, bounded frames/outputs, "
-            "and live `LocalShieldEventLog` emission."
+            "`propose_action`, `read_image`, `sandbox_exec`, `spawn_subagent`) with local Airlock masking, "
+            "offline macOS Seatbelt confinement, read-only depth-1 cross-model subagent fan-out, "
+            "fail-closed outbound leak guards, bounded frames/outputs, and live `LocalShieldEventLog` emission."
         ),
         "inputs": [
             "Stdio JSON-RPC 2.0 frames (NDJSON or Content-Length)",
