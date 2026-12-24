@@ -70,18 +70,18 @@ REVERSIBLE_MASK_LABELS: frozenset[str] = frozenset({
 })
 
 _BLOCK_REASON_LABELS: dict[str, str] = {
-    "outbound_leak_blocked": "Outbound Leak Guard Blocked",
+    "outbound_leak_blocked": "Leak Check Stopped It",
     "outbound_sha256_mismatch": "Manifest SHA-256 Mismatch Blocked",
     "local_only_policy": "Local-Only Preset Blocked Cloud",
     "sql_policy_violation": "Unsafe SQL Blocked Locally",
     "vault_security_error": "Symlink / Path Boundary Refused",
-    "upstream_egress_blocked": "Untrusted Egress Host Blocked",
-    "local_egress_blocked": "Local Egress Policy Blocked",
+    "upstream_egress_blocked": "Unknown Cloud Address Blocked",
+    "local_egress_blocked": "Blocked by Your Local-Only Rule",
     "private_chat_refused": "Private Chat Policy Refused",
     "budget_exceeded": "Spend Budget Cap Blocked",
-    "approval_not_found": "Expired / Unknown Airlock Approval",
+    "approval_not_found": "Approval Expired or Unknown",
     "invalid_vault_target_model": "Disallowed Target Model Blocked",
-    "strict_tier_blocked": "Strict Sensitivity Cloud Block",
+    "strict_tier_blocked": "Private File Kept from the Cloud",
 }
 
 
@@ -501,7 +501,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "strict",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": [],
             "entities_masked_counts": {},
             "bytes_outbound": 0,
@@ -509,11 +509,11 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 420.5,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; outbound leak guard blocked unmasked secret before dispatch.",
+            "leaves_machine_summary": "0 bytes left this computer. The leak check found a secret and stopped the request.",
             "status": "blocked_leak",
             "error_code": "outbound_leak_blocked",
             "leak_guard_passed": False,
-            "warnings": ["Blocked before any cloud bytes left this host."],
+            "warnings": ["Stopped before anything was sent."],
             "provider_calls_metadata": [
                 {
                     "product": "vault_airlock",
@@ -546,7 +546,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 2840.2,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only sanitized table schema and 3 synthetic sample rows sent; 0 real rows left this machine and SQL executed locally.",
+            "leaves_machine_summary": "Only the table layout and 3 made-up rows were sent. No real rows left, and the totals were worked out here.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -580,7 +580,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 18400.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 bytes left this machine; daily work digest summarized locally and personal chats dropped before inference.",
+            "leaves_machine_summary": "0 bytes left this computer. The daily summary was made here, without your personal chats.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -597,7 +597,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0004_airlock_staged",
+            "trace_id": "demo_0004_waits_for_review",
             "timestamp": _ts(1, 14, 12),
             "request_id": "req_demo_004",
             "pipeline_name": "privacy_proxy_v2",
@@ -605,7 +605,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "high",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": ["local-vault-gate"],
             "entities_masked_counts": {"PERSON": 7, "EMAIL": 4, "AMOUNT": 6, "DATE": 5, "LOC": 3},
             "bytes_outbound": 0,
@@ -613,7 +613,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 4120.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; Departure Manifest staged locally for user review.",
+            "leaves_machine_summary": "0 bytes left this computer. The masked text waits for your OK.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -630,7 +630,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0005_airlock_strip",
+            "trace_id": "demo_0005_word_strip",
             "timestamp": _ts(1, 14, 13),
             "request_id": "req_demo_005",
             "pipeline_name": "privacy_proxy_v2",
@@ -638,7 +638,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "high",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": ["local-vault-gate"],
             "entities_masked_counts": {"PERSON": 7, "EMAIL": 4, "AMOUNT": 6, "DATE": 5, "LOC": 3},
             "bytes_outbound": 0,
@@ -646,7 +646,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 28.4,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; custom strip terms applied locally before approval.",
+            "leaves_machine_summary": "0 bytes left this computer. Your Never-Send Words were removed before approval.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -664,7 +664,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0006_airlock_send",
+            "trace_id": "demo_0006_masked_send",
             "timestamp": _ts(1, 14, 14),
             "request_id": "req_demo_006",
             "pipeline_name": "privacy_proxy_v2",
@@ -680,7 +680,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 6210.5,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only user-approved hard-redacted and pseudonymized payload left this machine; re-hydrated locally.",
+            "leaves_machine_summary": "Only the masked text you approved was sent. Real details were put back on this computer.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -706,7 +706,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "strict",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-opus",
+            "selected_model": "masked-opus",
             "provider_ids": [],
             "entities_masked_counts": {},
             "bytes_outbound": 0,
@@ -714,7 +714,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 12.1,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; local-only preset refused cloud send command.",
+            "leaves_machine_summary": "0 bytes left this computer. Your local-only setting refused the cloud.",
             "status": "blocked_policy",
             "error_code": "local_only_policy",
             "leak_guard_passed": True,
@@ -746,7 +746,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 2110.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 real table rows left this machine; restricted SQLite guard blocked unsafe PRAGMA statement.",
+            "leaves_machine_summary": "No real rows left this computer. An unsafe table query was stopped.",
             "status": "blocked_policy",
             "error_code": "sql_policy_violation",
             "leak_guard_passed": True,
@@ -779,7 +779,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 14200.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 bytes left this machine; work messages queried locally and Airlock-pseudonymized for downstream cloud agent.",
+            "leaves_machine_summary": "0 bytes left this computer. Work messages were searched and masked here.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -812,7 +812,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 8410.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; user chose 'local' to answer strictly on-device.",
+            "leaves_machine_summary": "0 bytes left this computer. You chose an answer from your Local LLM.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -829,7 +829,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0011_airlock_cloud",
+            "trace_id": "demo_0011_masked_cloud",
             "timestamp": _ts(6, 13, 5),
             "request_id": "req_demo_011",
             "pipeline_name": "privacy_proxy_v2",
@@ -845,7 +845,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 5180.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only hard-redacted and pseudonymized text left this machine; 27 entities masked locally and restored on stream.",
+            "leaves_machine_summary": "Only masked text was sent. 27 hidden details were put back on this computer.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -878,7 +878,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 4.2,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; hard-excluded private chat query refused by Layer-1 policy.",
+            "leaves_machine_summary": "0 bytes left this computer. A question about a private chat was refused.",
             "status": "blocked_policy",
             "error_code": "private_chat_refused",
             "leak_guard_passed": True,
@@ -970,6 +970,9 @@ _EXPORT_STRIPPED_SECRET_KEYS: frozenset[str] = frozenset({
     "refresh_token",
     "api_key",
     "x_api_key",
+    "csrf_token",
+    "x_privacy_control_token",
+    "x-privacy-control-token",
     "authorization",
     "secret",
     "password",
@@ -988,6 +991,19 @@ _EXPORT_STRIPPED_LIVE_KEYS: frozenset[str] = frozenset({
     "review_result",
     "review_summary",
     "unified_diff",
+    "demo_lists",
+    "activity",
+    "threads",
+    "thread_details",
+    "thread_key",
+    "thread_id",
+    "session_id",
+    "turns",
+    "queries",
+    "original",
+    "originals",
+    "source_path",
+    "source_dir",
 })
 
 SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
@@ -996,6 +1012,96 @@ SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
     "journal/personal-reflections.md",
     "tax/2026-draft-summary.md",
 )
+
+
+
+def build_synthetic_demo_lists() -> dict[str, Any]:
+    """Return made-up folders, pending edits and note texts, so the public demo can show the full loop."""
+
+    def _file(relpath: str, diff: str, *, project_id: str, conflict: str = "") -> dict[str, Any]:
+        lines = diff.splitlines()
+        return {
+            "project_id": project_id,
+            "relpath": relpath,
+            "action": "modified",
+            "file_mode": 0o644,
+            "added_lines": sum(1 for line in lines if line.startswith("+") and not line.startswith("+++")),
+            "removed_lines": sum(1 for line in lines if line.startswith("-") and not line.startswith("---")),
+            "has_conflict": bool(conflict),
+            "conflict_reason": conflict,
+            "unified_diff": diff,
+        }
+
+    def _mirror(project_id: str, profile: str, tracked: int, locked: int, synced: str, **extra: Any) -> dict[str, Any]:
+        groups = extra.get("strict_groups") or {}
+        return {
+            "project_id": project_id,
+            "profile": profile,
+            "mode": "persistent",
+            "tracked_files": tracked,
+            "strict_excluded_count": sum(len(paths) for paths in groups.values()),
+            "locked_secret_files_count": locked,
+            "strict_groups": groups,
+            "pending_diffs": extra.get("pending_diffs", 0),
+            "last_sync_at": synced,
+            "status": extra.get("status", "ready"),
+        }
+
+    return {
+        "mirrors": [
+            _mirror(
+                "demo-notes",
+                "vault",
+                214,
+                1,
+                "2026-12-22T12:58:00Z",
+                pending_diffs=1,
+                strict_groups={
+                    "health": ["health/annual-blood-panel.md", "health/sleep-log-2026.md"],
+                    "tax_payroll": ["tax/2026-draft-summary.md"],
+                    "personal": ["journal/personal-reflections.md"],
+                },
+            ),
+            _mirror("demo-web-shop", "code", 96, 2, "2026-12-19T09:10:00Z", pending_diffs=1, status="stale"),
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop_demo0001",
+                "project_ids": ["demo-notes"],
+                "file_count": 1,
+                "created_at": "2026-12-22T13:06:00Z",
+                "expires_at": "2026-12-23T13:06:00Z",
+                "files": [
+                    _file(
+                        "projects/kitchen-plan.md",
+                        "--- a/projects/kitchen-plan.md\n+++ b/projects/kitchen-plan.md\n@@ -3,3 +3,4 @@\n # Kitchen plan\n"
+                        "-Delivery: not planned yet\n+Delivery: Tuesday morning\n+Contact: Alex Rivera\n",
+                        project_id="demo-notes",
+                    )
+                ],
+            },
+            {
+                "proposal_id": "prop_demo0002",
+                "project_ids": ["demo-web-shop"],
+                "file_count": 1,
+                "created_at": "2026-12-22T10:44:00Z",
+                "expires_at": "2026-12-23T10:44:00Z",
+                "files": [
+                    _file(
+                        "src/totals.py",
+                        "--- a/src/totals.py\n+++ b/src/totals.py\n@@ -8,3 +8,3 @@\n def total(rows):\n"
+                        "-    return sum(rows)\n+    return round(sum(rows), 2)\n",
+                        project_id="demo-web-shop",
+                        conflict="real_file_modified_since_sync",
+                    )
+                ],
+            },
+        ],
+        "notes": {
+            "health/annual-blood-panel.md": "# Annual blood panel\n\nThis is a made-up note for the demo.\n\n- Result A: normal\n- Result B: ask at the next visit\n",
+            "tax/2026-draft-summary.md": "# Tax draft 2026\n\nThis is a made-up note for the demo.\n",
+        },
+    }
 
 
 def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
@@ -1068,8 +1174,10 @@ def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
             if orig_val:
                 entry["original"] = orig_val
             norm_items.append(entry)
+        session_id = _text(event.get("session_id"), 128)
         events.append(
             {
+                **({"session_id": session_id} if session_id else {}),
                 "event_id": _text(event.get("event_id"), 64),
                 "timestamp": _text(event.get("timestamp"), 40),
                 "product": _text(event.get("product"), 32),
@@ -1096,413 +1204,453 @@ def _escape_json_for_script_tag(payload: Any) -> str:
 _DASHBOARD_CSS = """
 :root {
   color-scheme: light dark;
-  --bg: #eef3f1;
+  --bg: #ffffff;
   --surface: #ffffff;
-  --surface-2: #f5f8f7;
-  --border: #d8e2de;
+  --surface-2: #eef3f1;
+  --border: #cbd8d4;
   --text: #1d2b29;
-  --muted: #566a66;
+  --muted: #526661;
   --accent: #1c6b5a;
   --accent-ink: #ffffff;
-  --accent-soft: #dcefe8;
+  --accent-soft: #e3efeb;
   --marker: #ffe39a;
   --marker-ink: #4a3500;
-  --tape: #27393a;
-  --tape-ink: #e9f3f0;
+  --tape: #1d2b29;
+  --tape-ink: #ffffff;
   --good: #1c6b5a;
-  --good-soft: #dcefe8;
+  --good-soft: #dfeeea;
   --info: #2b5f8f;
   --info-soft: #e0ebf6;
-  --ask: #855300;
-  --ask-soft: #fbeccb;
+  --ask: #805000;
+  --ask-soft: #fbf0d8;
   --warn: #a33a2c;
-  --warn-soft: #fbe3de;
+  --warn-soft: #fbe7e3;
   --violet: #6a4fa3;
   --violet-soft: #ebe5f7;
-  --shadow: 0 1px 2px rgba(29, 43, 41, 0.05), 0 6px 20px rgba(29, 43, 41, 0.05);
+  --r: 10px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
-  --round: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #141c1d;
-    --surface: #1c2628;
+    --surface: #1a2325;
     --surface-2: #232f31;
-    --border: #324143;
+    --border: #3d4f51;
     --text: #e8efed;
-    --muted: #a0b2ae;
+    --muted: #a6b7b3;
     --accent: #7fd0b8;
     --accent-ink: #10231e;
-    --accent-soft: #21403a;
+    --accent-soft: #21383a;
     --marker: #5c4a17;
     --marker-ink: #ffe9b0;
-    --tape: #0d1314;
-    --tape-ink: #bfe3d8;
+    --tape: #e8efed;
+    --tape-ink: #141c1d;
     --good: #8bd6bf;
-    --good-soft: #21403a;
+    --good-soft: #213d38;
     --info: #9cc5ec;
     --info-soft: #20374b;
     --ask: #f0c675;
-    --ask-soft: #44371a;
+    --ask-soft: #3b3220;
     --warn: #f3a598;
-    --warn-soft: #4a2822;
+    --warn-soft: #452a26;
     --violet: #c5b2ee;
     --violet-soft: #372e4d;
-    --shadow: none;
   }
 }
-* { box-sizing: border-box; }
+* { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
+html { scroll-padding-top: 70px; }
 html, body {
   margin: 0; padding: 0; background: var(--bg); color: var(--text);
-  font-family: var(--sans); font-size: 16px; line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
+  font-family: var(--sans); font-size: 15px; line-height: 1.5; -webkit-font-smoothing: antialiased;
 }
-h1, h2, h3, h4, p { margin: 0; }
-h1, h2, h3 { font-family: var(--round); letter-spacing: -0.01em; text-wrap: balance; }
+h1, h2, h3, h4, h5, p, dl, dd { margin: 0; }
+h1, h2, h3, h4 { letter-spacing: -0.01em; line-height: 1.25; text-wrap: balance; }
+h3 { font-size: 16px; } h4 { font-size: 15px; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
-.wrap { max-width: 1080px; margin: 0 auto; padding: 20px 20px 56px; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 18px 20px 56px; }
 .muted { color: var(--muted); }
-.small { font-size: 14px; }
-.mono { font-family: var(--mono); font-size: 13px; }
-.stack > * + * { margin-top: 16px; }
+.small { font-size: 13.5px; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.stack > * + * { margin-top: 14px; }
+.i { flex: none; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
-header.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; }
-.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.shield-icon {
-  width: 44px; height: 44px; border-radius: 14px; flex: none; color: var(--accent);
-  background: var(--accent-soft); display: flex; align-items: center; justify-content: center;
-}
-h1 { font-size: 22px; line-height: 1.2; }
-.subtitle { color: var(--muted); font-size: 14px; }
+header.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
+.brand { display: flex; align-items: center; gap: 11px; }
+.brand .i { width: 30px; height: 30px; color: var(--accent); }
+h1 { font-size: 20px; }
+.subtitle { color: var(--muted); font-size: 13.5px; }
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pill {
-  display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
-  font-size: 13px; background: var(--surface); border: 1px solid var(--border); color: var(--muted);
-}
-.pill.live { color: var(--good); background: var(--good-soft); border-color: transparent; }
-.pill.demo { color: var(--ask); background: var(--ask-soft); border-color: transparent; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 99px; font-size: 13px; background: var(--surface-2); color: var(--muted); }
+.pill.live { color: var(--good); background: var(--good-soft); }
+.pill.demo { color: var(--ask); background: var(--ask-soft); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
+.preview-note { margin-top: 8px; font-size: 13.5px; color: var(--muted); }
 
-.btn, .btn-primary, .btn-quiet {
-  min-height: 40px; padding: 8px 15px; border-radius: 12px; font-size: 14px; font-weight: 600;
-  border: 1px solid var(--border); background: var(--surface); transition: background .18s, border-color .18s, color .18s;
+.btn, .btn-primary, .btn-quiet, .btn-warn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 38px; padding: 6px 14px; border-radius: var(--r);
+  font-size: 14px; font-weight: 600; white-space: nowrap; text-decoration: none; border: 1px solid var(--border); background: transparent; color: var(--text); transition: background .15s, border-color .15s;
 }
 .btn:hover:not(:disabled) { border-color: var(--accent); }
-.btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
 .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
-.btn-quiet { background: transparent; border-color: transparent; color: var(--accent); padding: 8px 10px; }
+.btn-quiet { border-color: transparent; color: var(--accent); padding: 6px 9px; }
 .btn-quiet:hover:not(:disabled) { background: var(--accent-soft); }
-.btn:disabled, .btn-primary:disabled, .btn-quiet:disabled { opacity: .5; }
+.btn-warn { border-color: currentColor; color: var(--warn); }
+.btn-warn:hover:not(:disabled) { background: var(--warn-soft); }
+.btn:disabled, .btn-primary:disabled, .btn-quiet:disabled, .btn-warn:disabled { opacity: .5; }
+.btn .i, .btn-primary .i { width: 16px; height: 16px; }
+[aria-disabled="true"] { opacity: .5; cursor: progress; }
+.link-btn { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 14px; text-align: left; }
+.link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
 
-.tab-nav {
-  position: sticky; top: 0; z-index: 10; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
-  margin: 18px 0 24px; padding: 5px; border-radius: 16px; background: var(--surface);
-  border: 1px solid var(--border); box-shadow: var(--shadow);
-}
-.tab-btn {
-  min-height: 46px; padding: 6px 8px; border: 0; border-radius: 12px; background: transparent; color: var(--muted);
-  font-family: var(--round); font-size: 16px; font-weight: 600; transition: background .2s, color .2s;
-}
+.tips { margin-top: 14px; padding: 10px 14px 12px; border-radius: var(--r); background: var(--surface-2); }
+.tips-head { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 650; }
+.tips-head .i { color: var(--accent); }
+.tips-head .link-btn { margin-left: auto; font-size: 13.5px; }
+.tip-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 0; margin: 8px 0 0; padding: 0; list-style: none; }
+.tip { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 0 34px 0 16px; border-left: 1px solid var(--border); font-size: 13.5px; }
+.tip:nth-child(3n+1) { padding-left: 0; border-left: 0; }
+.tip strong { display: flex; gap: 7px; font-size: 14px; line-height: 1.35; }
+.tip strong .dot { margin-top: 6px; }
+.tip p { color: var(--muted); line-height: 1.4; }
+.tip .link-btn { min-height: 26px; }
+.tip-x { position: absolute; top: -6px; right: 2px; width: 32px; height: 32px; border: 0; border-radius: 50%; background: none; color: var(--muted); font-size: 18px; line-height: 1; }
+.tip-x:hover { color: var(--text); background: var(--border); }
+
+.tab-nav { display: flex; gap: 4px; margin: 14px 0 18px; border-bottom: 1px solid var(--border); }
+.tab-btn { position: relative; min-height: 44px; padding: 6px 16px; border: 0; background: none; color: var(--muted); font-size: 15.5px; font-weight: 600; }
 .tab-btn:hover { color: var(--text); }
-.tab-btn[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
-.tab-panel { animation: rise .25s ease-out; }
-@keyframes rise { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
-.panel-head { margin-bottom: 18px; max-width: 64ch; }
-.panel-head h2 { font-size: 27px; line-height: 1.2; margin-bottom: 5px; }
-.panel-head p { color: var(--muted); }
-.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; }
-.section-head h2, .section-head h3 { font-size: 20px; }
-.section-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.tab-btn[aria-selected="true"] { color: var(--accent); }
+.tab-btn[aria-selected="true"]::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
+.tab-btn:focus-visible { outline-offset: -3px; }
+.tab-count { display: inline-block; min-width: 20px; margin-left: 6px; padding: 0 6px; border-radius: 99px; background: var(--ask-soft); color: var(--ask); font-size: 12.5px; line-height: 20px; }
 
-.banner-note { padding: 12px 16px; border-radius: 14px; background: var(--ask-soft); color: var(--ask); font-size: 14px; margin-bottom: 18px; }
-#control-toast {
-  position: fixed; left: 50%; bottom: 24px; z-index: 40; max-width: calc(100vw - 32px);
-  display: flex; align-items: center; gap: 12px; padding: 11px 18px; border-radius: 999px;
-  background: var(--tape); color: var(--tape-ink); font-size: 15px; box-shadow: 0 8px 30px rgba(0,0,0,.25);
-  opacity: 0; visibility: hidden; transform: translate(-50%, 14px); transition: opacity .22s, transform .22s, visibility .22s;
-}
-#control-toast.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
-#control-toast.err { background: var(--warn-soft); color: var(--warn); border-radius: 16px; }
-#control-toast button { border: 0; background: transparent; color: inherit; font-weight: 700; text-decoration: underline; padding: 4px; }
+/* ---- Configure: loop on the left, settings on the right ---- */
+.workbench { display: grid; grid-template-columns: minmax(0, 540px) minmax(0, 1fr); gap: 26px; align-items: start; }
+.loop { position: sticky; top: 12px; margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+.loop figcaption { padding: 7px 4px 0; font-size: 13.5px; color: var(--muted); min-height: 3em; }
+svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 150px); margin-inline: auto; font: 12.5px var(--sans); }
+.arch text { fill: var(--text); pointer-events: none; }
+.arch .h { font-weight: 650; font-size: 13px; } .arch .s, .arch .e { fill: var(--muted); }
+.arch .j { fill: var(--info); font-weight: 650; font-size: 13px; } .arch .x { fill: var(--warn); }
+.arch .n { fill: var(--accent-ink); font-weight: 700; font-size: 12px; } .arch .w8 { fill: var(--ask); font-weight: 650; }
+.arch .t-good { fill: var(--good); } .arch .t-ask { fill: var(--ask); } .arch .t-warn { fill: var(--warn); }
+.nb { fill: var(--accent); }
+.frame { fill: color-mix(in srgb, var(--surface-2) 55%, transparent); stroke: color-mix(in srgb, var(--accent) 60%, var(--border)); stroke-width: 1.75; }
+.tag { fill: color-mix(in srgb, var(--accent) 13%, var(--bg)); }
+.bx { fill: var(--surface); stroke: var(--border); stroke-width: 1.25; transition: stroke .15s, fill .15s; }
+.jail { fill: color-mix(in srgb, var(--info) 8%, transparent); stroke: var(--info); stroke-width: 2; stroke-dasharray: 7 4; }
+.sp { fill: color-mix(in srgb, var(--good) 13%, var(--bg)); stroke: color-mix(in srgb, var(--good) 45%, transparent); }
+.risk .sp { fill: color-mix(in srgb, var(--ask) 15%, var(--bg)); stroke: color-mix(in srgb, var(--ask) 55%, transparent); }
+.shut .sp { fill: color-mix(in srgb, var(--warn) 13%, var(--bg)); stroke: color-mix(in srgb, var(--warn) 55%, transparent); }
+.g { fill: none; stroke: var(--muted); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.g.m { stroke: var(--accent); } .g.a { stroke: var(--ask); } .g.r { stroke: var(--warn); } .g.b { stroke: var(--info); } .g.o { opacity: .28; } .g.w { stroke: var(--accent-ink); stroke-width: 2.4; }
+.ln { fill: none; stroke: var(--muted); stroke-width: 1.7; }
+.wire { pointer-events: none; }
+.wire.now .ln { stroke: var(--accent); stroke-width: 2.3; } .arch .wire.now .e { fill: var(--accent); }
+.node { cursor: pointer; outline: none; }
+.node:hover .bx { stroke: var(--accent); }
+.node:hover .frame { stroke: var(--accent); }
+.node.now .bx { stroke: var(--accent); stroke-width: 2; fill: color-mix(in srgb, var(--accent) 9%, var(--bg)); }
+.node.now .frame { stroke: var(--accent); stroke-width: 3; fill: color-mix(in srgb, var(--accent) 7%, var(--bg)); }
+.node.now .tag { fill: color-mix(in srgb, var(--accent) 24%, var(--bg)); }
+.node.now .jail { stroke-width: 3.25; fill: color-mix(in srgb, var(--info) 14%, transparent); }
+.node:focus-visible .bx, .node:focus-visible .frame, .node:focus-visible .jail { stroke: var(--accent); stroke-width: 3.5; }
+.status-strip { display: flex; flex-wrap: wrap; gap: 3px 16px; margin-top: 8px; padding: 9px 4px 0; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+.status-strip span { display: inline-flex; align-items: center; gap: 6px; }
+.is-good { color: var(--good); } .is-ask { color: var(--ask); } .is-warn { color: var(--warn); } .is-idle { color: var(--muted); }
 
-.preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-.preset-card {
-  display: flex; flex-direction: column; gap: 10px; text-align: left; padding: 18px; border-radius: 20px;
-  background: var(--surface); border: 2px solid var(--border); transition: border-color .2s, background .2s, transform .2s;
-}
-.preset-card:hover:not(:disabled) { border-color: var(--accent); transform: translateY(-2px); }
-.preset-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
-.preset-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 26px; }
-.preset-title { font-family: var(--round); font-size: 18px; font-weight: 700; }
-.preset-state { font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap; }
-.preset-desc { font-size: 15px; }
-.preset-trade { font-size: 14px; color: var(--muted); }
-.meters { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin-top: auto; padding-top: 4px; font-size: 13px; color: var(--muted); align-items: center; }
-.meter { display: flex; gap: 4px; }
-.meter i { width: 22px; height: 6px; border-radius: 3px; background: var(--border); }
-.meter i.on { background: var(--accent); }
+.stage-nav { position: sticky; top: 0; z-index: 8; display: grid; grid-template-columns: repeat(4, auto); gap: 4px; margin: 0 0 12px; padding: 8px 0; background: var(--bg); }
+.stage-nav button { min-height: 34px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 99px; background: var(--bg); color: var(--muted); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.stage-nav button:hover { color: var(--text); border-color: var(--accent); }
+.stage-nav button[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
+.stage-nav button.spy { color: var(--accent); border-color: var(--accent); }
+.stage-nav button:focus-visible { outline-offset: -3px; }
 
-.status-strip { display: grid; grid-template-columns: repeat(4, 1fr); border-radius: 16px; background: var(--surface); border: 1px solid var(--border); margin: 18px 0 30px; }
-.status-item { padding: 12px 16px; min-width: 0; }
-.status-item + .status-item { border-left: 1px solid var(--border); }
-.status-k { font-size: 13px; color: var(--muted); }
-.status-v { display: flex; align-items: center; gap: 7px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.is-good { color: var(--good); }
-.is-ask { color: var(--ask); }
-.is-warn { color: var(--warn); }
-.is-idle { color: var(--muted); }
+.stage { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px 20px 4px; }
+.stage, .stage h2, .stage h3 { scroll-margin-top: 100px; }
+.stage + .stage { margin-top: 18px; }
+.stage-head { display: grid; grid-template-columns: 28px 1fr; gap: 0 11px; margin-bottom: 14px; }
+.stage-head .num { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-size: 14px; font-weight: 700; }
+.stage-head h2 { font-size: 20px; line-height: 28px; }
+.stage-head h2:focus, .set h3:focus { outline: none; }
+.stage-head p { grid-column: 2; margin-top: 2px; font-size: 14px; color: var(--muted); }
+.set { padding: 16px 0; border-top: 1px solid var(--border); }
+.set-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
+.set-head > .btn, .set-head > .switch { margin-left: auto; }
+.set-desc { margin-top: 3px; font-size: 14px; color: var(--muted); max-width: 68ch; }
+.set .control { margin-top: 10px; }
+.set .control + .control { margin-top: 18px; }
+.control-label { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+.control-hint { margin-top: 7px; font-size: 13.5px; color: var(--muted); }
+.control-hint b { color: var(--text); font-weight: 600; }
+.trade { display: block; font-size: 13.5px; color: var(--muted); line-height: 1.42; }
 
-.feed { display: grid; gap: 12px; }
-.shield-event { padding: 18px 20px; border-radius: 20px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
-.shield-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; font-size: 13px; color: var(--muted); }
-.shield-summary { font-family: var(--round); font-size: 17px; font-weight: 600; margin: 3px 0 12px; }
-.kept-label { font-size: 14px; color: var(--good); font-weight: 600; margin-bottom: 8px; }
-.swap-list { display: flex; flex-wrap: wrap; gap: 8px 10px; list-style: none; margin: 0; padding: 0; }
-.swap {
-  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 7px; max-width: 100%;
-  padding: 5px 6px 5px 7px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
-}
-.swap-original {
-  background: var(--marker); color: var(--marker-ink); padding: 2px 8px; border-radius: 6px; font-weight: 600;
-  overflow-wrap: anywhere; transition: filter .25s, opacity .25s;
-}
-.swap-original.blurred { filter: blur(5px); opacity: .8; user-select: none; }
-.swap-arrow { color: var(--muted); }
-.swap-placeholder { font-family: var(--mono); font-size: 13px; background: var(--tape); color: var(--tape-ink); padding: 3px 8px; border-radius: 6px; overflow-wrap: anywhere; }
-.swap-placeholder.stripped { font-family: var(--sans); background: transparent; color: var(--warn); border: 1px dashed currentColor; padding: 2px 8px; }
-.shield-foot { margin-top: 13px; font-size: 14px; color: var(--muted); }
-.empty { padding: 28px 18px; border-radius: 20px; border: 1px dashed var(--border); color: var(--muted); text-align: center; }
+.cue { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font-size: 12.5px; color: var(--muted); }
+.cue > span { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.cue i { width: 7px; height: 7px; border-radius: 50%; border: 1.25px solid var(--muted); opacity: .55; }
+.cue i.on { background: var(--accent); border-color: var(--accent); opacity: 1; }
+.cue .conv i.on { background: var(--info); border-color: var(--info); }
+.cue em { margin-right: 3px; font-style: normal; }
 
-.setting-list { display: grid; gap: 14px; }
-.setting-card {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 14px 32px; padding: 20px 22px;
-  border-radius: 20px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
-}
-.setting-card h3, .brain-block h3 { font-size: 18px; margin-bottom: 3px; }
-.setting-desc { font-size: 15px; color: var(--muted); }
-.badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.badge { display: inline-block; white-space: nowrap; padding: 3px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.badge { display: inline-block; white-space: nowrap; padding: 1px 9px; border-radius: 99px; font-size: 12.5px; font-weight: 600; line-height: 1.6; }
 .b-device, .b-local { background: var(--good-soft); color: var(--good); }
 .b-masked, .b-cloud { background: var(--info-soft); color: var(--info); }
 .b-ask, .b-error { background: var(--ask-soft); color: var(--ask); }
 .b-auto, .b-schema { background: var(--violet-soft); color: var(--violet); }
 .b-warn, .b-blocked { background: var(--warn-soft); color: var(--warn); }
 .b-off { background: var(--surface-2); color: var(--muted); }
-.control + .control { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
-.control-label { font-size: 14px; font-weight: 600; margin-bottom: 7px; }
-.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 4px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--border); }
-.seg button {
-  min-height: 44px; padding: 7px 8px; border: 0; border-radius: 10px; background: transparent; color: var(--muted);
-  font-size: 14px; font-weight: 600; line-height: 1.25; transition: background .2s, color .2s;
-}
+
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; padding: 3px; border-radius: var(--r); background: var(--surface-2); }
+.seg button { min-height: 38px; padding: 5px 7px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 13.5px; font-weight: 600; line-height: 1.25; }
 .seg button:hover:not(:disabled) { color: var(--text); }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
-.seg button:disabled { opacity: .55; }
-.control-hint { margin-top: 8px; font-size: 14px; color: var(--muted); min-height: 21px; }
-.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.switch-row .control-label { margin: 0; font-size: 15px; }
-.switch { flex: none; position: relative; width: 54px; height: 32px; padding: 0; border: 0; border-radius: 999px; background: var(--muted); transition: background .2s; }
-.switch::after { content: ""; position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .2s ease; }
+.seg button:disabled { opacity: .5; }
+.seg.seg-s { flex: none; }
+.seg.seg-s button { min-height: 32px; padding: 3px 10px; font-size: 13px; white-space: nowrap; }
+.picks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 178px), 1fr)); gap: 8px; }
+.picks.two { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+.pick { display: grid; grid-template-columns: 18px 1fr 18px; grid-template-rows: auto 1fr auto; gap: 4px 9px; align-items: start; padding: 11px 12px; text-align: left; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+.pick:hover:not(:disabled) { border-color: var(--accent); }
+.pick .i { margin-top: 1px; color: var(--accent); }
+.pick b { font-size: 14px; font-weight: 650; line-height: 1.4; }
+.pick .trade, .pick .cue { grid-column: 1 / -1; }
+.pick .cue { margin-top: 3px; }
+.pick .radio { width: 17px; height: 17px; margin-top: 1px; border: 1.5px solid var(--muted); border-radius: 50%; }
+.pick[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--bg)); }
+.pick[aria-pressed="true"] .radio { border: 5px solid var(--accent); }
+.pick:disabled { opacity: .5; }
+.pick .badge { grid-column: 1 / -1; justify-self: start; }
+
+.switch-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.switch-row .control-label { margin: 0; }
+.switch-row .control-hint { margin-top: 2px; }
+.switch { flex: none; position: relative; width: 46px; height: 28px; padding: 0; border: 0; border-radius: 99px; background: var(--muted); transition: background .18s; }
+.switch::before { content: ""; position: absolute; inset: -8px; }
+.switch::after { content: ""; position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform .18s; }
 .switch[aria-checked="true"] { background: var(--accent); }
-.switch[aria-checked="true"]::after { transform: translateX(22px); }
+.switch[aria-checked="true"]::after { transform: translateX(18px); }
 .switch:disabled { opacity: .45; }
 
-.brain-block { padding: 20px 22px; border-radius: 20px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
-.brain-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 16px; }
-.brain-card { display: flex; flex-direction: column; gap: 9px; text-align: left; padding: 16px; border-radius: 16px; background: var(--surface-2); border: 2px solid var(--border); transition: border-color .2s, background .2s; }
-.brain-card:hover:not(:disabled) { border-color: var(--accent); }
-.brain-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
-.brain-title { font-family: var(--round); font-weight: 700; font-size: 16px; }
-.brain-card dl { margin: 0; font-size: 14px; display: grid; gap: 7px; }
-.brain-card dt { color: var(--muted); font-size: 13px; }
-.brain-card dd { margin: 0; }
-.zdr-panel { margin-top: 14px; padding: 16px; border-radius: 16px; background: var(--surface-2); display: grid; grid-template-columns: 1fr 1fr; gap: 16px 28px; align-items: end; }
+.soft { padding: 12px 14px; border-radius: var(--r); background: var(--surface-2); font-size: 14px; }
+.soft .set-head { font-weight: 650; } .soft .set-head .i { color: var(--accent); }
+.soft p { margin-top: 3px; color: var(--muted); font-size: 13.5px; }
+.soft.warn { background: var(--ask-soft); color: var(--ask); } .soft.warn p { color: inherit; }
+.set > .soft + * { margin-top: 12px; }
+.mask-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr)); gap: 12px 14px; margin-top: 12px; }
+.mask-cell .name { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; font-size: 14px; font-weight: 600; }
+.mask-cell .name .i { width: 16px; height: 16px; color: var(--muted); }
+.mask-cell .seg button { padding: 3px 6px; }
+.mask-cell .seg button[data-value="allow"][aria-pressed="true"] { background: var(--ask); color: var(--bg); }
+.legend-rows { display: grid; gap: 5px; margin-top: 12px; font-size: 13.5px; }
+.legend-rows > div { display: grid; grid-template-columns: 46px 1fr auto; gap: 2px 10px; align-items: baseline; }
+.legend-rows dt { font-weight: 650; } .legend-rows dd { color: var(--muted); }
 
-.card { padding: 18px 20px; border-radius: 18px; background: var(--surface); border: 1px solid var(--border); min-width: 0; }
-.card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; margin-bottom: 12px; }
-.card-title { font-size: 16px; }
-.card-hint, .field-help { font-size: 13px; color: var(--muted); }
-.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-.grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-#panel-ops .grid-2 { align-items: start; }
-.big-num { font-family: var(--round); font-size: 28px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.stat-pair { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 14px; border-bottom: 1px solid var(--border); }
-.stat-pair:last-child { border-bottom: 0; }
-.stat-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
-.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
-.legend span { display: inline-flex; align-items: center; gap: 6px; }
-.swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
-.c-local { background: var(--good); fill: var(--good); }
-.c-schema { background: var(--violet); fill: var(--violet); }
-.c-cloud { background: var(--info); fill: var(--info); }
-.c-blocked { background: var(--warn); fill: var(--warn); }
-.c-error { background: var(--ask); fill: var(--ask); }
-.c-track { fill: var(--surface-2); }
-.chart { width: 100%; height: auto; display: block; }
-.chart text { fill: var(--muted); font-size: 11px; font-family: var(--sans); }
-.chart line { stroke: var(--border); }
-.bar-row { display: grid; width: 100%; grid-template-columns: 140px 1fr 44px; align-items: center; gap: 10px; padding: 6px; border: 0; border-radius: 8px; background: transparent; text-align: left; font-size: 14px; }
-.bar-row:hover, .bar-row[aria-pressed="true"] { background: var(--accent-soft); }
-.bar-track { height: 9px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
-.bar-fill { height: 100%; border-radius: 999px; }
-.bar-num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
-.group-title { font-size: 13px; font-weight: 600; color: var(--muted); margin: 12px 0 5px; }
-.group-title:first-child { margin-top: 0; }
-.toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-.filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip { min-height: 34px; padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
-.chip:hover { color: var(--text); }
-.chip.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
-.table-wrap { overflow-x: auto; }
-table.log { width: 100%; border-collapse: collapse; font-size: 14px; }
-table.log th { text-align: left; padding: 8px 10px; font-size: 13px; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
-table.log td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-table.log td.nowrap { white-space: nowrap; }
-.link-btn { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; font-size: 14px; white-space: nowrap; text-align: left; }
-.tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.etag { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: var(--surface-2); white-space: nowrap; }
-.etag.perm { background: var(--warn-soft); color: var(--warn); }
-.etag.rev { background: var(--good-soft); color: var(--good); }
-.etag.local-data { background: var(--violet-soft); color: var(--violet); }
-.receipt { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 18px; margin: 0; font-size: 13px; }
-.receipt dt { color: var(--muted); }
-.receipt dd { margin: 0; overflow-wrap: anywhere; }
+.word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.word-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 1px 3px 1px 11px; border-radius: 99px; background: var(--marker); color: var(--marker-ink); font-size: 13.5px; overflow-wrap: anywhere; }
+.word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 6px 8px; }
+.care { margin-top: 9px; font-size: 13.5px; }
+.care summary, .plain summary { display: inline-block; padding: 3px 0; cursor: pointer; color: var(--accent); font-weight: 600; font-size: 13.5px; }
+.care dl { display: grid; grid-template-columns: 62px 1fr; gap: 4px 10px; margin-top: 4px; color: var(--muted); }
+.care dt { color: var(--text); font-weight: 600; }
+.steps { display: grid; gap: 12px; margin: 12px 0 0; padding: 0; list-style: none; counter-reset: n; }
+.steps > li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 0 10px; counter-increment: n; font-size: 14px; }
+.steps > li::before { content: counter(n); display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--surface-2); font-size: 12.5px; font-weight: 650; }
+.steps .filters { margin-top: 7px; }
+.ram { width: 100%; margin-top: 6px; border-collapse: collapse; font-size: 13.5px; line-height: 1.45; }
+.ram th, .ram td { padding: 6px 10px 6px 0; border-top: 1px solid var(--border); text-align: left; vertical-align: top; } .ram th { white-space: nowrap; } .ram td { color: var(--muted); } .ram b { display: block; color: var(--text); font-weight: 600; }
+.svc { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px 14px; margin-top: 12px; font-size: 13.5px; }
+.svc > div > span { display: flex; align-items: center; gap: 6px; }
 
-.advanced { margin-top: 40px; border-radius: 20px; background: var(--surface); border: 1px solid var(--border); scroll-margin-top: 80px; }
-.advanced > summary { padding: 18px 22px; cursor: pointer; font-family: var(--round); font-weight: 700; font-size: 17px; border-radius: 20px; }
-.advanced > summary span { display: block; font-family: var(--sans); font-weight: 400; font-size: 14px; color: var(--muted); }
-#advanced-root { padding: 0 22px 22px; }
-.adv-section { border-top: 1px solid var(--border); }
-.adv-section > summary { padding: 14px 2px; cursor: pointer; font-weight: 600; }
-.adv-body { padding: 2px 0 20px; }
-.field-row { margin-bottom: 16px; }
-.field-label { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; font-weight: 600; margin-bottom: 5px; }
-.text-input, .select-input, .textarea-input { width: 100%; min-height: 42px; padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); font-size: 15px; }
-.textarea-input { min-height: 100px; resize: vertical; font-size: 14px; line-height: 1.5; }
-.inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
-.inline-form .text-input, .inline-form .select-input { flex: 1 1 220px; width: auto; }
-.range-input { width: 100%; accent-color: var(--accent); }
-.check-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; font-size: 15px; cursor: pointer; }
-.check-row input { width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
-.policy-row { display: grid; grid-template-columns: 1fr minmax(0, 300px); align-items: center; gap: 12px; padding: 7px 0; font-size: 15px; }
-.policy-row .badge { justify-self: start; }
-.policy-row .seg button { min-height: 36px; font-size: 13px; }
-.word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.word-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px 3px 12px; border-radius: 999px; background: var(--marker); color: var(--marker-ink); font-size: 14px; }
-.word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 4px 6px; }
-.strict-list { display: grid; gap: 12px; margin-bottom: 14px; }
-.strict-row {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
-  padding: 10px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
-}
-.strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.strict-path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
-a.btn { display: inline-flex; align-items: center; color: var(--text); text-decoration: none; }
-[aria-disabled="true"] { opacity: .5; cursor: progress; }
-.btn-warn { min-height: 40px; padding: 8px 15px; border-radius: 12px; font-size: 14px; font-weight: 600; border: 1px solid currentColor; background: transparent; color: var(--warn); }
-.btn-warn:hover { background: var(--warn-soft); }
-.tab-count { display: inline-block; min-width: 22px; margin-left: 5px; padding: 0 6px; border-radius: 999px; background: var(--ask-soft); color: var(--ask); font-family: var(--sans); font-size: 13px; line-height: 22px; }
-.jump-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 26px; }
-.jump-nav a { display: inline-flex; align-items: center; text-decoration: none; }
-.block + .block { margin-top: 38px; }
-.block .setting-list { margin-top: 14px; }
-.block h3[tabindex] { scroll-margin-top: 84px; }
-.block .section-head h3 { font-size: 22px; }
-.setting-card.wide { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-.pending-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: -12px 0 30px; padding: 14px 18px; border-radius: 16px; background: var(--surface); border: 1px solid var(--border); }
-.pending-card.waiting { background: var(--ask-soft); border-color: transparent; }
-.pending-card.waiting strong { color: var(--ask); }
-.pending-card.waiting p { color: var(--text); }
-.row-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 18px 20px; border-radius: 18px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
-.row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.row-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
-.row-title h4 { font-family: var(--round); font-size: 17px; overflow-wrap: anywhere; }
-.facts { display: flex; flex-wrap: wrap; gap: 3px 20px; font-size: 14px; color: var(--muted); }
+.feed { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.empty { padding: 20px 16px; border-radius: var(--r); background: var(--surface-2); color: var(--muted); text-align: center; font-size: 14px; }
+.row-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 13px 14px; border-radius: var(--r); border: 1px solid var(--border); }
+.row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; }
+.row-title { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+.row-title h4 { overflow-wrap: anywhere; }
+.facts { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 13.5px; color: var(--muted); }
 .facts strong { color: var(--text); font-variant-numeric: tabular-nums; }
 .edit-files { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
-.edit-files li { padding: 10px 0; border-bottom: 1px solid var(--border); }
-.line-counts { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
-.line-counts .plus { color: var(--good); }
-.line-counts .minus { color: var(--warn); }
-.conflict-note { margin-top: 5px; font-size: 14px; color: var(--warn); }
-.diff-toggle > summary { display: inline-block; margin-top: 4px; padding: 5px 0; cursor: pointer; color: var(--accent); font-size: 14px; font-weight: 600; }
-.diff-box { max-height: 380px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.edit-files li { padding: 9px 0; border-bottom: 1px solid var(--border); }
+.line-counts { font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
+.line-counts .plus { color: var(--good); } .line-counts .minus { color: var(--warn); }
+.conflict-note { margin-top: 4px; font-size: 13.5px; color: var(--warn); }
+.diff-toggle > summary { display: inline-block; margin-top: 3px; padding: 4px 0; cursor: pointer; color: var(--accent); font-size: 13.5px; font-weight: 600; }
+.diff-box { max-height: 340px; overflow: auto; border-radius: 8px; background: var(--surface-2); font-family: var(--mono); font-size: 12.5px; line-height: 1.55; }
 .diff-lines { display: inline-block; min-width: 100%; padding: 8px 0; }
 .diff-lines span { display: block; min-height: 1.55em; padding: 0 12px; white-space: pre; }
-.diff-lines .add { background: var(--good-soft); color: var(--good); }
-.diff-lines .del { background: var(--warn-soft); color: var(--warn); }
-.diff-lines .hunk { color: var(--info); }
-.result-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 14px 16px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--warn); font-size: 14px; overflow-wrap: anywhere; }
-.result-box ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.result-box h5 { margin: 0; font-size: 15px; color: var(--warn); }
-.inline-note { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
-.inline-note.bad { color: var(--warn); }
-.stale-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 16px; border-radius: 14px; background: var(--ask-soft); color: var(--ask); font-size: 14px; }
-.strict-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
-.strict-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 6px 12px 6px 4px; }
-.strict-group-head .link-btn { font-size: 16px; min-height: 36px; }
-.strict-group-head .link-btn span { color: var(--muted); font-size: 13px; font-weight: 400; }
-.seg.seg-s { flex: none; grid-auto-flow: column; padding: 3px; border-radius: 12px; }
-.seg.seg-s button { min-height: 36px; padding: 4px 11px; font-size: 13px; text-align: center; white-space: nowrap; }
-.strict-group-head .seg { background: transparent; }
+.diff-lines .add { background: var(--good-soft); color: var(--good); } .diff-lines .del { background: var(--warn-soft); color: var(--warn); } .diff-lines .hunk { color: var(--info); }
+.result-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px 14px; border-radius: var(--r); border: 1px solid var(--warn); font-size: 14px; overflow-wrap: anywhere; }
+.result-box ul { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.result-box h5 { font-size: 14.5px; color: var(--warn); }
+.inline-note { font-size: 13.5px; color: var(--muted); overflow-wrap: anywhere; } .inline-note.bad { color: var(--warn); }
+.stale-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 9px 13px; border-radius: var(--r); background: var(--ask-soft); color: var(--ask); font-size: 14px; }
+.strict-list { display: grid; gap: 4px; margin: 10px 0 14px; }
+.strict-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
+.strict-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; padding: 5px 0; }
+.strict-group-head .link-btn { min-height: 32px; color: var(--text); } .strict-group-head .link-btn span { color: var(--muted); font-size: 13px; font-weight: 400; }
+.strict-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; padding: 5px 0 5px 16px; border-top: 1px solid var(--border); }
+.strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
+.strict-path { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
 button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--accent); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
-.mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 36px; }
-.mask-grid .policy-row { grid-template-columns: minmax(0, 1fr) minmax(0, 250px); }
-.locked-line { padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: var(--muted); }
-dialog.note-modal { width: min(660px, calc(100vw - 24px)); max-height: min(82vh, 760px); padding: 0; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 18px 60px rgba(0,0,0,.32); overflow: hidden; }
-dialog.note-modal[open] { display: flex; flex-direction: column; }
-dialog.note-modal::backdrop { background: rgba(10, 18, 18, .55); }
-.note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
-.note-head h2 { font-family: var(--mono); font-size: 15px; letter-spacing: 0; overflow-wrap: anywhere; }
-.note-body { flex: 1 1 auto; overflow-y: auto; padding: 16px 18px 22px; font-size: 15px; overflow-wrap: anywhere; }
-.note-body div { min-height: 1.5em; white-space: pre-wrap; }
-.note-body .n-head { margin-top: 6px; font-family: var(--round); font-size: 18px; font-weight: 700; }
-.note-body .n-item { padding-left: 1.2em; text-indent: -.9em; }
-.note-body .n-code { font-family: var(--mono); font-size: 13px; color: var(--muted); }
-.save-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 0 4px; background: var(--surface); border-top: 1px solid var(--border); }
-.pre-box { background: var(--surface-2); border-radius: 10px; padding: 12px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
-.rec-card { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }
-.rec-card:last-child { border-bottom: 0; }
-.rec-body { flex: 1 1 340px; }
-.rec-body h4 { font-size: 15px; margin: 6px 0 2px; }
 
-footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 20px; }
+.inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
+.inline-form .text-input, .inline-form .select-input { flex: 1 1 200px; width: auto; }
+.text-input, .select-input, .textarea-input { width: 100%; min-height: 40px; padding: 7px 11px; border-radius: var(--r); background: var(--bg); border: 1px solid var(--border); font-size: 14.5px; }
+.textarea-input { min-height: 96px; resize: vertical; line-height: 1.5; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 14px 22px; }
+.field-label { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; font-weight: 600; margin-bottom: 5px; }
+.field-help, .card-hint { font-size: 13px; color: var(--muted); } .field-help { margin-top: 5px; }
+.range-input { width: 100%; accent-color: var(--accent); }
+.code { position: relative; margin-top: 8px; }
+.code pre, .pre-box { margin: 0; padding: 12px 13px; border-radius: var(--r); background: var(--surface-2); font-family: var(--mono); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 330px; overflow-y: auto; }
+.code pre { padding-right: 84px; }
+.code .btn { position: absolute; top: 7px; right: 7px; min-height: 30px; padding: 2px 11px; background: var(--bg); font-size: 13px; }
+.plain { margin-top: 18px; } .plain .code { margin-bottom: 4px; }
 
-@media (max-width: 860px) {
-  .setting-card { grid-template-columns: 1fr; }
-  .preset-grid, .brain-grid, .grid-2, .grid-3, .zdr-panel, .mask-grid { grid-template-columns: minmax(0, 1fr); }
-  .grid-4, .status-strip { grid-template-columns: 1fr 1fr; }
-  .status-item:nth-child(3) { border-left: 0; }
-  .status-item:nth-child(n+3) { border-top: 1px solid var(--border); }
+/* Calm loading rows */
+.skel { display: grid; gap: 9px; padding: 13px 14px; border-radius: var(--r); border: 1px solid var(--border); }
+.skel i { display: block; height: 11px; border-radius: 6px; background: var(--surface-2); animation: breathe 1.6s ease-in-out infinite; }
+.skel i:nth-child(1) { width: 38%; } .skel i:nth-child(2) { width: 72%; }
+@keyframes breathe { 50% { opacity: .45; } }
+
+/* ---- Activity ---- */
+.page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 6px 20px; margin-bottom: 14px; }
+.page-head h2 { font-size: 22px; } .page-head p { color: var(--muted); font-size: 14px; }
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 26px; border: 1px solid var(--border); border-radius: 12px; }
+.kpi { padding: 13px 18px; } .kpi + .kpi { border-left: 1px solid var(--border); }
+.big-num { font-size: 25px; font-weight: 700; line-height: 1.25; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 10px; }
+.section-head h3 { font-size: 18px; }
+.section-tools, .filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.inspector { display: grid; grid-template-columns: minmax(0, 400px) minmax(0, 1fr); margin-bottom: 30px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.thread-side { display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.thread-tools { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid var(--border); }
+.thread-list { flex: 1 1 0; min-height: 440px; max-height: 620px; overflow-y: auto; }
+.thread { display: grid; grid-template-columns: 1fr auto; gap: 3px 10px; width: 100%; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--border); background: none; text-align: left; }
+.thread:hover { background: var(--surface-2); }
+.thread[aria-expanded="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.thread:focus-visible { outline-offset: -3px; }
+.thread b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 14px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.thread time { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.thread .meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; font-size: 13px; color: var(--muted); }
+.thread-detail { padding: 16px 18px 20px; overflow-wrap: anywhere; }
+.thread-detail > * + * { margin-top: 16px; }
+.thread-detail h3 { font-size: 17px; }
+.thread-detail h4 { margin-bottom: 7px; }
+.thread-list > .thread-detail { border-bottom: 1px solid var(--border); background: var(--surface); }
+.kept-label { font-size: 13.5px; color: var(--good); font-weight: 600; }
+.tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.etag { font-size: 12.5px; padding: 1px 8px; border-radius: 6px; background: var(--surface-2); white-space: nowrap; }
+.etag.perm { background: var(--warn-soft); color: var(--warn); } .etag.rev { background: var(--good-soft); color: var(--good); } .etag.local-data { background: var(--violet-soft); color: var(--violet); }
+.swap-list { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
+.swap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: 14px; }
+.swap-kind { flex: 0 0 118px; font-size: 13px; color: var(--muted); }
+.swap-original { background: var(--marker); color: var(--marker-ink); padding: 1px 8px; border: 0; border-radius: 5px; font-weight: 600; font-size: 13.5px; text-align: left; overflow-wrap: anywhere; }
+.swap-original.blurred { letter-spacing: 2px; }
+button.swap-original:hover { filter: brightness(.95); }
+.swap-arrow { color: var(--muted); }
+.swap-placeholder { font-family: var(--mono); font-size: 12.5px; background: var(--tape); color: var(--tape-ink); padding: 2px 7px; border-radius: 5px; overflow-wrap: anywhere; }
+.swap-placeholder.stripped { font-family: var(--sans); background: transparent; color: var(--warn); border: 1px dashed currentColor; padding: 1px 7px; }
+.table-wrap { overflow-x: auto; }
+table.log { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+table.log th { text-align: left; padding: 6px 10px 6px 0; font-size: 13px; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
+table.log td { padding: 8px 10px 8px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+table.log td.nowrap { white-space: nowrap; } table.log .link-btn { font-size: 13.5px; white-space: nowrap; }
+.receipt { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 9px 18px; font-size: 13px; }
+.receipt dt { color: var(--muted); } .receipt dd { overflow-wrap: anywhere; }
+.panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 26px 34px; margin-bottom: 28px; }
+.panels > section > h3, .panel-title { margin-bottom: 9px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 13px; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.c-local { background: var(--good); fill: var(--good); } .c-schema { background: var(--violet); fill: var(--violet); } .c-cloud { background: var(--info); fill: var(--info); }
+.c-blocked { background: var(--warn); fill: var(--warn); } .c-error { background: var(--ask); fill: var(--ask); } .c-track { fill: var(--surface-2); }
+.chart { width: 100%; height: auto; display: block; }
+.chart text { fill: var(--muted); font-size: 11px; font-family: var(--sans); } .chart line { stroke: var(--border); }
+.bar-row { display: grid; width: 100%; grid-template-columns: 140px 1fr 40px; align-items: center; gap: 10px; padding: 5px 6px 5px 0; border: 0; border-radius: 6px; background: transparent; text-align: left; font-size: 14px; }
+.bar-row:hover, .bar-row[aria-pressed="true"] { background: var(--accent-soft); }
+.bar-track { height: 8px; background: var(--surface-2); border-radius: 99px; overflow: hidden; } .bar-fill { height: 100%; border-radius: 99px; }
+.bar-num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.group-title { font-size: 13px; font-weight: 600; color: var(--muted); margin: 12px 0 4px; } .group-title:first-child { margin-top: 0; }
+.stat-pair { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; font-size: 14px; border-bottom: 1px solid var(--border); }
+.stat-pair:last-child { border-bottom: 0; } .stat-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.toolbar .inline-form { flex-wrap: nowrap; } .panels .card-hint { margin-bottom: 8px; }
+.toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.chip { min-height: 32px; padding: 3px 11px; border-radius: 99px; font-size: 13px; font-weight: 600; background: none; border: 1px solid var(--border); color: var(--muted); }
+.chip:hover { color: var(--text); border-color: var(--accent); }
+.chip.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; }
+
+/* ---- Advanced ---- */
+.adv-section { border-top: 1px solid var(--border); }
+.adv-section > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; padding: 13px 2px; cursor: pointer; font-weight: 650; font-size: 15.5px; list-style: none; }
+.adv-section > summary::-webkit-details-marker { display: none; }
+.adv-section > summary::before { content: ""; width: 7px; height: 7px; margin: 0 4px 2px 2px; border: solid var(--muted); border-width: 0 2px 2px 0; transform: rotate(-45deg); transition: transform .15s; }
+.adv-section[open] > summary::before { transform: rotate(45deg); }
+.adv-section > summary span { font-weight: 400; font-size: 13.5px; color: var(--muted); }
+.adv-section > summary:hover { color: var(--accent); }
+.adv-body { padding: 2px 0 22px 20px; } .adv-body > * + * { margin-top: 16px; }
+.danger { margin-top: 28px; border: 1px solid color-mix(in srgb, var(--warn) 55%, var(--border)); border-radius: 12px; padding: 16px 18px; }
+.danger h3 { color: var(--warn); }
+.danger-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 18px; padding: 13px 0; border-top: 1px solid var(--border); }
+.danger-row:first-of-type { margin-top: 12px; }
+.danger-row > div:first-child { flex: 1 1 300px; }
+.confirm { flex: 1 0 100%; padding: 12px 14px; border-radius: var(--r); background: var(--warn-soft); font-size: 14px; }
+.confirm ul { margin: 6px 0 0; padding-left: 18px; max-height: 190px; overflow-y: auto; } .confirm .filters { margin-top: 11px; }
+
+dialog { width: min(660px, calc(100vw - 24px)); max-height: min(84vh, 780px); padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); color: var(--text); box-shadow: 0 18px 60px rgba(0,0,0,.3); overflow: hidden; }
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgba(10, 18, 18, .55); }
+.note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 15px 18px 12px; border-bottom: 1px solid var(--border); }
+.note-head h2 { font-size: 17px; overflow-wrap: anywhere; } #note-title { font-family: var(--mono); font-size: 14px; letter-spacing: 0; }
+.note-body { flex: 1 1 auto; overflow-y: auto; padding: 15px 18px 20px; overflow-wrap: anywhere; }
+#note-body div { min-height: 1.5em; white-space: pre-wrap; }
+#note-body .n-head { margin-top: 6px; font-size: 17px; font-weight: 700; } #note-body .n-item { padding-left: 1.2em; text-indent: -.9em; } #note-body .n-code { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+#control-toast {
+  position: fixed; left: 50%; bottom: 22px; z-index: 40; max-width: calc(100vw - 32px); display: flex; align-items: center; gap: 12px; padding: 10px 17px; border-radius: 12px;
+  background: var(--tape); color: var(--tape-ink); font-size: 14.5px; box-shadow: 0 8px 30px rgba(0,0,0,.25);
+  opacity: 0; visibility: hidden; transform: translate(-50%, 12px); transition: opacity .2s, transform .2s, visibility .2s;
+}
+#control-toast.show { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+#control-toast.err { background: var(--warn-soft); color: var(--warn); }
+#control-toast button { border: 0; background: transparent; color: inherit; font-weight: 700; text-decoration: underline; padding: 4px; }
+footer.foot { margin-top: 30px; color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 20px; }
+
+@media (max-width: 1179px) { .workbench { grid-template-columns: 360px minmax(0, 1fr); gap: 20px; } }
+@media (max-width: 899px) {
+  .workbench { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .loop { position: static; } svg.arch { max-width: 600px; max-height: none; } .loop figcaption { min-height: 0; }
+  .tip-list { grid-template-columns: minmax(0, 1fr); } .tip, .tip:nth-child(3n+1) { padding: 0 34px 0 0; border-left: 0; }
+  .tip + .tip { padding-top: 9px; border-top: 1px solid var(--border); } .tip + .tip .tip-x { top: 3px; }
+  .panels, .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .kpis { grid-template-columns: 1fr 1fr; } .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
+  .inspector { grid-template-columns: minmax(0, 1fr); } .thread-side { border-right: 0; } .thread-list { flex: none; min-height: 0; max-height: none; overflow: visible; } .inspector > .thread-detail { display: none; }
 }
 @media (max-width: 560px) {
   .wrap { padding: 14px 16px 48px; }
-  .panel-head h2 { font-size: 23px; }
-  .tab-btn { position: relative; font-size: 14px; padding: 6px 2px; }
-  .tab-count { position: absolute; top: 0; right: 2px; min-width: 18px; padding: 0 5px; font-size: 12px; line-height: 18px; }
-  .setting-card, .brain-block, .shield-event { padding: 16px; }
-  .setting-card .seg { grid-auto-flow: row; }
-  .setting-card .seg button { text-align: left; padding: 9px 12px; }
-  .status-item { padding: 10px 12px; }
-  .status-v { font-size: 15px; }
-  .policy-row, .mask-grid .policy-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .setting-card .seg.seg-s { grid-auto-flow: column; }
-  .setting-card .seg.seg-s button { padding: 4px 9px; text-align: center; }
-  .row-card { padding: 16px; }
+  .header-actions .btn { min-height: 36px; padding: 5px 9px; font-size: 13px; }
+  .tab-btn { flex: 1 1 auto; padding: 6px 4px; font-size: 14.5px; }
+  .loop { padding: 6px; }
+  .stage-nav button { padding: 4px 5px; font-size: 12px; line-height: 1.2; white-space: normal; }
+  .stage { padding: 15px 14px 2px; }
+  .kpi { padding: 11px 12px; } .big-num { font-size: 21px; }
+  .set .seg:not(.seg-s) { grid-auto-flow: row; } .set .seg:not(.seg-s) button { text-align: left; padding: 8px 11px; }
   .strict-row .seg { width: 100%; }
-  .bar-row { grid-template-columns: 104px 1fr 40px; }
-  #advanced-root { padding: 0 16px 16px; }
+  .legend-rows > div { grid-template-columns: 46px 1fr; } .legend-rows .cue { grid-column: 2; }
+  .bar-row { grid-template-columns: 112px 1fr 36px; }
+  .danger-row .seg { width: 100%; grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
+  .thread-detail { padding: 14px; } .swap-kind { flex-basis: 100%; margin-bottom: -2px; }
+  .adv-body { padding-left: 0; }
 }
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
-}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 """
 
 _DASHBOARD_JS = r"""
@@ -1516,23 +1664,23 @@ _DASHBOARD_JS = r"""
   var controlApiBase = state.control_api_base || "";
   var controlToken = state.control_token || "";
   var liveWritable = Boolean(controlApiBase && controlToken);
+  var demoLists = !controlApiBase && state.is_demo && state.demo_lists ? state.demo_lists : null;
   var usesApiBase = controlApiBase === "/api";
   var STATE_URL = controlApiBase + (usesApiBase ? "/dashboard" : "/state");
   var SETTINGS_URL = controlApiBase + (usesApiBase ? "/settings" : "/config");
 
-  var draft = clone(ctrl.settings);
-  var dirty = {};
   var syncers = [];
-  var openSections = {};
   var missingRoutes = {};
   var saveQueue = Promise.resolve();
   var pendingSaves = 0;
-  var showAllEvents = false;
-  var blurred = readPref("privacy-shield-blur") === "1";
+  var stage = 0;
+  var activeTab = "configure";
+  var revealed = false;
   var filterVerdict = "all";
   var filterEntity = "";
   var filterSearch = "";
   var expandedTrace = "";
+  var logLimit = 50;
   var lastSimResult = null;
   var lastAbResult = ctrl.initial_ab_preview || null;
   var simText = "Please check invoice INV-4821 for Claire Vermeulen (claire@northstar.example) totaling EUR 14,500 due 2026-11-30 to IBAN DE89370400440532013000. Draft a polite payment reminder.";
@@ -1547,11 +1695,21 @@ _DASHBOARD_JS = r"""
 
   var VERDICT_META = {
     blocked: { label: "Stopped", cls: "b-blocked" },
-    kept_local: { label: "Stayed here", cls: "b-local" },
+    kept_local: { label: "Kept local", cls: "b-local" },
     schema_sql: { label: "Table layout only", cls: "b-schema" },
-    airlock_cloud: { label: "Sent masked", cls: "b-cloud" },
+    airlock_cloud: { label: "Sent (masked)", cls: "b-cloud" },
     error: { label: "Error", cls: "b-error" }
   };
+
+  // Plain words for internal values. The audit log and other server text can still use the internal names.
+  var TIER_WORDS = { tier0_schema_exec: "Table layout only", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
+  var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Private (STRICT)" };
+  var PROMISE_WORDS = { local_zero_egress: "0 bytes sent", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
+  var STEP_WORDS = { staged: "waits for your OK", strip: "words removed", send: "sent after your OK", local: "answered here", cancel: "cancelled" };
+  var PLAIN_TERMS = [
+    [/\bAirlock-pseudonymized\b/g, "masked"], [/\b(?:Local )?Airlock\b/g, "Privacy Shield"], [/\bControl Center\b/g, "Privacy Shield"],
+    [/\blocal reconciler review\b/gi, "Local review"], [/\bstaged proposal\b/gi, "pending changes"], [/\bre-hydrated\b/gi, "restored"]
+  ];
 
   var LABEL_WORDS = {
     PERSON: "Names", EMAIL: "Email addresses", PHONE: "Phone numbers", ORG: "Companies", LOC: "Places",
@@ -1559,6 +1717,7 @@ _DASHBOARD_JS = r"""
     NATIONAL_ID: "ID numbers", CARD: "Card numbers", LOCAL_PATH: "File locations",
     CUSTOM_REDACTED: "Your own words", AUTH: "Sign-in tokens"
   };
+  var LABEL_ICONS = { PERSON: "user", EMAIL: "mail", PHONE: "phone", ORG: "org", LOC: "pin", DATE: "cal", AMOUNT: "coin" };
 
   var BADGES = {
     device: { text: "Stays on device", cls: "b-device" },
@@ -1574,213 +1733,277 @@ _DASHBOARD_JS = r"""
     sync: { text: "Sync needed", cls: "b-ask" }
   };
 
-  // Lockdown is enforced by the gateway, so these controls cannot change while it is on.
-  var LOCKED_IN_LOCKDOWN = [
-    "web_search_policy_mode", "image_policy_mode", "comms_personal_mode", "browser_interaction_mode",
-    "desktop_control_mode", "sandbox_git_mode", "sandbox_harness_mode", "strict_file_policy"
+  // The seven stages of the loop. The numbers are the same as on the /setup page.
+  var STAGES = [
+    null,
+    { short: "Entity Masker", chip: "Masker", cap: "The outer frame is Privacy Shield, on your own device. Stage 1 sets what it masks, strips or allows, and shows what is Always Blocked." },
+    { short: "Projects & Private Files", chip: "Projects", cap: "Your AI gets a masked copy of these folders, never the originals. Private Files stay out." },
+    { short: "Masked Mirror & Sandbox", chip: "Sandbox", cap: "The AI works on the Masked Mirror in a closed Sandbox: no internet and no other files." },
+    { short: "Safe Tools & Local LLM", chip: "Safe Tools", cap: "Safe Tools bring in private data too. Their results are masked before they enter the Sandbox." },
+    { short: "Privacy Shield: final checks", chip: "Final checks", cap: "Privacy Shield masks and leak-checks everything that goes to the cloud. Here you choose what happens with Private Files." },
+    { short: "AI Apps & Subagents", chip: "Apps", cap: "Your AI app works through Privacy Shield. It sees placeholders for everything you mask." },
+    { short: "Review & Apply", chip: "Review & Apply", cap: "Edits come back here. Real details are restored, and your files change only by the rule you choose." }
   ];
 
-  // Each option lists the value the gateway validates first, then accepted spellings
-  // from other gateway versions. `gated` options appear only when the gateway reports them.
-  var CONNECTOR_CARDS = [
-    {
-      title: "Personal Chats", desc: "Lets your AI look things up in WhatsApp and Telegram.",
-      controls: [{ key: "comms_personal_mode", label: "When may AI read personal chats?", options: [
-        { values: ["off"], label: "Never", hint: "Personal chats are never opened.", badges: ["off"] },
-        { values: ["on_demand"], label: "Only when I ask", hint: "Recommended. Opened only for your question, and masked first.", badges: ["masked"] },
-        { values: ["ask_first"], label: "Ask me first", hint: "You approve each look before it happens.", badges: ["ask", "masked"] }
-      ] }]
-    },
-    {
-      title: "Web Search", desc: "Lets your AI look up public facts on the internet.",
-      controls: [{ key: "web_search_policy_mode", label: "How should web search work?", options: [
-        { values: ["off"], label: "Off", hint: "Your AI never searches the web.", badges: ["off"] },
-        { values: ["auto_minimize"], label: "Search privately", hint: "Private details are removed from the search words first.", badges: ["masked", "auto"] },
-        { values: ["confirm_first", "always_ask"], label: "Ask me first", hint: "Asks before a search that draws on your private information.", badges: ["ask", "masked"] }
-      ] }]
-    },
-    {
-      title: "Private Web Browser", desc: "Lets your AI open websites for you, for example to compare or fill in a form.",
-      controls: [{ key: "browser_interaction_mode", label: "What may it do on websites?", options: [
-        { values: ["off"], label: "Off", hint: "Your AI cannot open websites.", badges: ["off"] },
-        { values: ["read_only"], label: "Read pages only", hint: "It can look, but never clicks or types.", badges: ["masked", "auto"] },
-        { values: ["interactive_confirm"], label: "Click & fill, ask first", hint: "It asks you before sending or paying.", badges: ["ask"] },
-        { values: ["interactive_auto"], label: "Auto click & fill", hint: "It works on its own, and still asks before payments and sends.", badges: ["auto", "ask"] }
-      ] }]
-    },
-    {
-      title: "Desktop Control", tag: "driver", desc: "Lets your AI see and use the apps on this computer. It works only after you add a desktop driver to your setup.",
-      controls: [{ key: "desktop_control_mode", label: "What may it do in your apps?", options: [
-        { values: ["off"], label: "Off", hint: "Your AI cannot see or use your apps.", badges: ["off"] },
-        { values: ["inspect"], label: "View screens only", hint: "It can read what is on screen, but never clicks or types.", badges: ["masked"] },
-        { values: ["interactive_confirm"], label: "Click & type with approval", hint: "You approve before it acts.", badges: ["ask"] }
-      ] }]
-    },
-    {
-      title: "Images & Screenshots", desc: "Decides what happens when you share a photo or screenshot.",
-      controls: [
-        { key: "image_policy_mode", label: "Where are images read?", options: [
-          { values: ["strict", "local_only"], label: "On this computer only", hint: "The picture itself never leaves this computer.", badges: ["device"] },
-          { values: ["balanced"], label: "Here first, then ask", hint: "Read on this computer. Asks you before the original picture is sent.", badges: ["device", "ask"] },
-          { values: ["redact_before_cloud"], label: "Hide details, then send", hint: "Private details are covered before the picture is sent.", badges: ["masked"], gated: true },
-          { values: ["permissive"], label: "Send if needed", hint: "If this computer cannot read it, the original picture is sent without asking.", badges: ["rawImage"] }
-        ] },
-        { key: "enable_ocr_fallback", type: "switch", label: "Backup text reader", on: "Reads text in images on this computer when the image model is off.", off: "Images are skipped when the image model is off." }
-      ]
-    }
-  ];
+  // Lockdown is enforced by the gateway, so these choices cannot change while it is on.
+  // `true` locks the full control. A list locks only those values.
+  var LOCKED_IN_LOCKDOWN = {
+    web_search_policy_mode: true, image_policy_mode: true, comms_personal_mode: true, browser_interaction_mode: true,
+    desktop_control_mode: true, sandbox_git_mode: true, sandbox_harness_mode: true, browser_canvas_handoff_mode: true,
+    default_preset: true, preferred_privacy_option: true, require_confirmation_gate: true, openweight_zdr_enabled: true, sandbox_allow_subagents: true,
+    strict_file_policy: ["route_zdr", "ask_case_by_case", "allow_masked"],
+    sandbox_edit_approval: ["auto_apply"], sandbox_action_approval: ["auto_safe"]
+  };
 
-  var REVIEW_CARDS = [
-    {
-      title: "Local Review Agent", desc: "Local Reconciler Review: a model on this device can check AI edits before they reach your real files. It sends 0 bytes to the cloud.",
-      controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", options: [
-        { values: ["auto"], label: "Auto", hint: "Recommended. Checks edits that are risky, large or in conflict.", badges: ["device", "auto"] },
-        { values: ["always"], label: "Always", hint: "Checks every edit before it is applied.", badges: ["device"] },
-        { values: ["off"], label: "Off", hint: "No local check. Conflict, secret and STRICT protection stay on.", badges: ["off"] }
-      ] }]
-    }
-  ];
+  // Each option lists the value the gateway validates first, then accepted spellings from other gateway versions.
+  // `p` and `c` are the Privacy and Convenience dots (1 to 3). `trade` is the cost of that choice.
+  // `gated` options appear only when the gateway reports them. `rare` options appear only when they are already on.
+  var CARDS = {
+    folders: [
+      {
+        title: "New folders and Private Files",
+        controls: [
+          { key: "mirror_auto_onboard_projects", type: "switch", label: "Set up new projects automatically",
+            on: "A masked copy is made for any project folder you ask about. Trade-off: less setup, but you do not pick each folder yourself.",
+            off: "You add each project folder yourself. Trade-off: full control, with one more step for each folder." },
+          { key: "mirror_exclude_strict", type: "switch", label: "Keep Private Files out of the masked copy",
+            on: "Health, tax, legal and diary notes (STRICT) are left out. Trade-off: your AI cannot use them until you allow one.",
+            off: "Every Private File is in the masked copy. Trade-off: names are masked, but the facts in the notes can reach the cloud AI." }
+        ]
+      }
+    ],
+    mirror: [
+      {
+        title: "Edit approval", desc: "What happens when your AI changes a file in its masked copy.",
+        controls: [{ key: "sandbox_edit_approval", label: "Edit approval", view: "picks", legacy: "sandbox_allow_edits", options: [
+          { values: ["ask"], label: "Ask", icon: "ask", trade: "You see each change first. It waits for your OK.", p: 3, c: 2, also: { sandbox_allow_edits: true } },
+          { values: ["auto_apply"], label: "Auto-apply", icon: "bolt", trade: "Safe edits go to your files at once. You read them later.", p: 2, c: 3, also: { sandbox_allow_edits: true } },
+          { values: ["read_only"], label: "Read-only", icon: "book", trade: "Your files never change. You copy the work over yourself.", p: 3, c: 1, also: { sandbox_allow_edits: false } }
+        ] }]
+      },
+      {
+        title: "Code and tests",
+        controls: [{ key: "sandbox_allow_exec", type: "switch", label: "Let AI run code and tests",
+          on: "Scripts run in the closed Sandbox only. Trade-off: better results, with local code execution that has no internet.",
+          off: "No code runs. Trade-off: safest, but your AI cannot test its own work." }]
+      },
+      {
+        title: "Work limits", desc: "Your AI always finishes with an answer when it reaches a limit.",
+        controls: [
+          { key: "sandbox_max_wall_seconds", unit: " seconds", label: "Time for each task", options: [
+            { values: [120], label: "Fast (120s)", trade: "For short checks. Large tasks can stop early." },
+            { values: [300], label: "Standard (300s)", trade: "Room for work in several files." },
+            { values: [900], label: "Generous (900s \u00b7 Recommended)", trade: "Up to 15 minutes for deep work. You can wait longer for an answer." }
+          ] },
+          { key: "sandbox_max_turns", unit: " turns", label: "Turns for each task", options: [
+            { values: [4], label: "4 turns", trade: "Quick answers. Less depth." },
+            { values: [8], label: "8 turns", trade: "A good balance for most tasks." },
+            { values: [16], label: "16 turns", trade: "The most depth. Uses more tokens." }
+          ] }
+        ]
+      }
+    ],
+    connectors: [
+      {
+        title: "Personal Chats", icon: "chat", desc: "WhatsApp, Telegram and other messages.",
+        controls: [{ key: "comms_personal_mode", label: "When may AI read personal chats?", options: [
+          { values: ["off"], label: "Never", trade: "Chats are never opened. Your AI cannot help with them.", p: 3, c: 1 },
+          { values: ["on_demand"], label: "Only when I ask", trade: "Opened for your question only, then masked. Masked text can reach the cloud.", p: 2, c: 3 },
+          { values: ["ask_first"], label: "Ask me first", trade: "You approve each look. One more click each time.", p: 3, c: 2 }
+        ] }],
+        care: { setup: "Link your chat app once, on this computer.", keep: "A phone can sign a linked device out after some weeks. Link it again when chats stop coming in.", limit: "Your AI reads messages. It never sends one by itself." }
+      },
+      {
+        title: "Web Search", icon: "find", desc: "Public facts from the internet.",
+        controls: [{ key: "web_search_policy_mode", label: "How should web search work?", options: [
+          { values: ["off"], label: "Off", trade: "No search words leave. Answers can be out of date.", p: 3, c: 1 },
+          { values: ["auto_minimize"], label: "Search privately", trade: "Private details are removed first. The search service still sees the topic.", p: 2, c: 3 },
+          { values: ["confirm_first", "always_ask"], label: "Ask me first", trade: "You approve a search that draws on private data. A little slower.", p: 3, c: 2 }
+        ] }],
+        care: { setup: "DuckDuckGo works at once. For your own SearXNG, add its address in Advanced.", keep: "No care needed.", limit: "Only the search words are cleaned. The pages it finds are public text." }
+      },
+      {
+        title: "Private Web Browser", icon: "web", desc: "Opens websites for you, also pages where you are signed in.",
+        controls: [{ key: "browser_interaction_mode", label: "What may it do on websites?", options: [
+          { values: ["off"], label: "Off", trade: "No websites are opened.", p: 3, c: 1 },
+          { values: ["read_only"], label: "Read only", trade: "It looks, but never clicks or types.", p: 3, c: 2 },
+          { values: ["interactive_confirm"], label: "Click, ask first", trade: "It fills in forms, and asks before it sends or pays.", p: 2, c: 3 },
+          { values: ["interactive_auto"], label: "Click, auto", trade: "Works alone, and still asks before payments and sends. Mistakes are possible.", p: 1, c: 3 }
+        ] }],
+        care: { setup: "Sign in once to the sites you want it to use.", keep: "Sign in again when a site ends your session. Update the browser when it asks.", limit: "In Advanced you can limit it to a list of websites." }
+      },
+      {
+        title: "Desktop Control", icon: "desk", tag: "driver", desc: "Sees and uses the apps on this computer. It works only after you add a desktop driver.",
+        controls: [{ key: "desktop_control_mode", label: "What may it do in your apps?", options: [
+          { values: ["off"], label: "Off", trade: "Your AI cannot see your apps.", p: 3, c: 1 },
+          { values: ["inspect"], label: "View only", trade: "It reads the screen, but never clicks or types.", p: 2, c: 2 },
+          { values: ["interactive_confirm"], label: "Use, with approval", trade: "You approve before it acts. It can see open windows.", p: 1, c: 3 }
+        ] }],
+        care: { setup: "Add a desktop driver, then allow Screen Recording and Accessibility in your system settings.", keep: "A system update can remove these permissions. Allow them again when it stops.", limit: "Without a driver this choice has no effect." }
+      },
+      {
+        title: "Spreadsheets & Data", icon: "table", desc: "Questions about your tables.",
+        controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
+          on: "Totals and filters run here, so raw rows never leave. Trade-off: exact answers, less free text about rows.",
+          off: "Your AI may read masked rows. Trade-off: richer answers, but masked rows leave this computer." }]
+      },
+      {
+        title: "Built-in actions", icon: "act", desc: "Four safe actions your AI can start without a shell.", tags: ["run_tests", "run_verify", "create_task", "update_task"],
+        controls: [{ key: "sandbox_action_approval", label: "Built-in actions", view: "picks", options: [
+          { values: ["ask_always"], label: "Ask every time", icon: "ask", trade: "You approve each action. More clicks.", p: 3, c: 2 },
+          { values: ["auto_safe"], label: "Permit automatically", icon: "bolt", trade: "These four run at once. Risky actions still ask.", p: 2, c: 3 },
+          { values: ["off"], label: "Off", icon: "stop", trade: "Your AI tells you what to run, and you do it.", p: 3, c: 1 }
+        ] }]
+      }
+    ],
+    gateway: [
+      {
+        title: "Questions about Private Files", desc: "What happens when a question matches a health, diary, legal, tax or other private note (STRICT).",
+        controls: [{ key: "strict_file_policy", label: "Questions about Private Files", view: "picks", two: true, options: [
+          { values: ["auto_local"], label: "Local LLM", icon: "chip", trade: "0 cloud bytes. Weaker answers than a frontier model.", p: 3, c: 2 },
+          { values: ["route_zdr"], label: "Zero-Data-Retention API", icon: "zdr", trade: "Stronger answers, but names may be sent. The provider promises not to keep them.", p: 1, c: 3 },
+          { values: ["ask_case_by_case"], label: "Approve case by case", icon: "ask", trade: "Work stops until you allow that one note.", p: 2, c: 1 },
+          { values: ["block_and_notify"], label: "Block Private Files", icon: "stop", trade: "Nothing leaves. You see which notes matched, and get no answer from them.", p: 3, c: 1 },
+          { values: ["allow_masked"], label: "Mask and send to cloud", icon: "cloud", rare: true, trade: "Names are masked, but the facts in Private Files reach the cloud AI.", p: 1, c: 3 }
+        ] }]
+      }
+    ],
+    zdr: [
+      {
+        title: "Zero-Data-Retention provider", desc: "A cloud provider that promises not to keep or train on your text. You trust that promise.",
+        controls: [{ key: "openweight_zdr_enabled", type: "switch", label: "Allow this provider",
+          on: "It may receive text without passwords and ID numbers. Names can still be in it.",
+          off: "It receives nothing." }]
+      }
+    ],
+    gate: [
+      {
+        title: "Final check before the cloud",
+        controls: [{ key: "require_confirmation_gate", type: "switch", label: "Show me what leaves before it is sent",
+          on: "You see the masked text and approve it. Trade-off: one more step for each cloud question.",
+          off: "Masked text goes out without a preview. The leak check still runs. Trade-off: faster, but you do not see the text first." }]
+      }
+    ],
+    apps: [
+      {
+        title: "Subagents", desc: "Helper models that read parts of the masked copy at the same time.",
+        controls: [
+          { key: "sandbox_allow_subagents", type: "switch", label: "Allow read-only subagents",
+            on: "Helpers read the same masked copy. Trade-off: faster on large tasks, and more masked text is sent.",
+            off: "One model does all the work. Trade-off: less text is sent, but large tasks are slower." },
+          { key: "sandbox_subagent_max_parallel", label: "Most subagents at the same time", needs: "sandbox_allow_subagents", options: [
+            { values: [1], label: "1", trade: "The least text is sent." },
+            { values: [2], label: "2", trade: "Faster, with more text sent." },
+            { values: [3], label: "3", trade: "Fastest. Uses the most tokens." }
+          ] }
+        ]
+      }
+    ],
+    review: [
+      {
+        title: "Local Review Agent", desc: "A model on this device checks AI edits before Review & Apply changes your real files. It sends 0 bytes to the cloud.",
+        controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", view: "picks", options: [
+          { values: ["auto"], label: "Auto", icon: "bot", trade: "Checks edits that are risky, large or in conflict. Small edits go faster.", p: 2, c: 3 },
+          { values: ["always"], label: "Always", icon: "shield", trade: "Checks each edit. You wait a little longer.", p: 3, c: 2 },
+          { values: ["off"], label: "Off", icon: "stop", trade: "No model check. Conflict, secret and Private File protection stay on.", p: 1, c: 3 }
+        ] }]
+      },
+      {
+        title: "Git", desc: "Saves versions of the edits you apply.",
+        controls: [{ key: "sandbox_git_mode", label: "Saving versions with git", options: [
+          { values: ["off"], label: "Off", trade: "Your AI never uses git.", p: 3, c: 1 },
+          { values: ["ask"], label: "Ask first", trade: "You approve each commit.", p: 3, c: 2 },
+          { values: ["auto_commit"], label: "Commit", trade: "Versions are saved on this computer. An upload still needs you.", p: 2, c: 3 },
+          { values: ["auto_commit_and_push"], label: "Commit & push", trade: "Versions are also uploaded to your git server without asking.", p: 1, c: 3 }
+        ] }]
+      }
+    ],
+    images: [
+      {
+        title: "Images & Screenshots", desc: "What happens when you share a photo or screenshot.",
+        controls: [
+          { key: "image_policy_mode", label: "Where are images read?", view: "picks", two: true, options: [
+            { values: ["strict", "local_only"], label: "On this computer only", icon: "chip", trade: "The picture never leaves. Small text can be missed.", p: 3, c: 1 },
+            { values: ["balanced"], label: "Here first, then ask", icon: "ask", trade: "Asks you before the original picture is sent.", p: 2, c: 2 },
+            { values: ["redact_before_cloud"], label: "Hide details, then send", icon: "image", trade: "Private details are covered before the picture is sent.", p: 2, c: 3, gated: true },
+            { values: ["permissive"], label: "Send if needed", icon: "cloud", trade: "If this computer cannot read it, the original picture is sent without asking.", p: 1, c: 3, badges: ["rawImage"] }
+          ] },
+          { key: "enable_ocr_fallback", type: "switch", label: "Backup text reader", on: "Reads text in images on this computer when the image model is off.", off: "Images are skipped when the image model is off." }
+        ]
+      }
+    ],
+    engine: [
+      {
+        title: "Agent Engine", desc: "How the Sandbox agent runs. Both engines see masked files only.",
+        controls: [
+          { key: "sandbox_harness_mode", label: "Agent Engine", view: "picks", options: [
+            { values: ["portable"], label: "Portable Loop", icon: "shield", trade: "Inspects each message on the wire. Slower.", p: 3, c: 1 },
+            { values: ["native_antigravity"], label: "Native Antigravity (Fast)", icon: "bolt", trade: "Live streaming, caching and 30+ tool turns on masked files.", p: 2, c: 3 },
+            { values: ["auto"], label: "Auto (Recommended)", icon: "loop", trade: "Native when it is available on Gemini models, else Portable.", p: 2, c: 3 }
+          ] },
+          { key: "sandbox_preflight_approval", type: "switch", label: "Ask before the Sandbox starts to explore", on: "You approve the plan first.", off: "It starts at once." },
+          { key: "sandbox_inherit_workspace_rules", type: "switch", label: "Share my project rules and style", on: "Your project rules are shared after private details are removed.", off: "Your AI does not see your project rules." }
+        ]
+      }
+    ]
+  };
 
-  var FOLDER_CARDS = [
-    {
-      title: "Local Projects Access", desc: "Gives your AI a masked copy of your project folders, never the originals.",
-      controls: [
-        { key: "mirror_auto_onboard_projects", type: "switch", label: "Set up new projects automatically",
-          on: "A masked copy is made for any project folder you ask about.",
-          off: "You add each project folder yourself.", badgesOn: ["masked", "auto"], badgesOff: ["masked"] },
-        { key: "mirror_exclude_strict", type: "switch", label: "Keep top-secret files hidden",
-          on: "Your strictest files are left out completely.",
-          off: "Your strictest files are included, with private details masked." }
-      ]
-    },
-    {
-      title: "Sensitive / Health Files", desc: "Decides what happens when a question matches a private, health, diary, or tax note.",
-      controls: [{ key: "strict_file_policy", label: "When a question matches a STRICT file", options: [
-        { values: ["auto_local"], label: "Answer locally on this Mac (Recommended)", hint: "Zero bytes leave this Mac. Matching strict notes are answered 100% on-device.", badges: ["device"] },
-        { values: ["block_and_notify"], label: "Hide & tell me", hint: "Stops immediately and tells you which files are strict so you can allowlist specific ones.", badges: ["device", "ask"] },
-        { values: ["route_zdr"], label: "Route STRICT to ZDR API", hint: "Explicit opt-in: sends matching STRICT files to your configured Zero-Data-Retention API when enabled; fails closed if ZDR is off.", badges: ["namesSent"] },
-        { values: ["ask_case_by_case"], label: "Ask case by case", hint: "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send.", badges: ["ask", "masked"] },
-        { values: ["allow_masked"], label: "Mask & allow cloud", hint: "Personal names, emails, and IDs are masked before cloud; secrets and keys always stay blocked.", badges: ["masked"] }
-      ] }]
-    }
-  ];
-
-  var SANDBOX_CARDS = [
-    {
-      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
-      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
-        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
-        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
-        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
-      ] }]
-    },
-    {
-      title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
-      controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
-        on: "Totals and filters run here, so your raw rows never leave this computer.",
-        off: "Your AI may read masked rows to answer.", badgesOn: ["device"], badgesOff: ["masked"] }]
-    },
-    {
-      title: "Time Limit", desc: "Stops long exploration early so your AI always finishes with a clean answer instead of timing out.",
-      controls: [{ key: "sandbox_max_wall_seconds", unit: "s", label: "Maximum time per sandbox task", options: [
-        { values: [120], label: "Fast (120s)", hint: "Wraps up quickly for short checks and quick edits.", badges: ["auto"] },
-        { values: [300], label: "Standard (300s)", hint: "Room for multi-file tasks and medium investigations.", badges: ["auto"] },
-        { values: [900], label: "Generous (900s · Recommended)", hint: "Up to 15 minutes for deep multi-repo investigations and long tasks.", badges: ["auto"] }
-      ] }]
-    },
-    {
-      title: "Sandbox Freedom & File Edits", desc: "The sandbox is a sealed, offline work area for your AI.",
-      controls: [
-        { key: "sandbox_edit_approval", label: "When AI wants to change a file", legacy: "sandbox_allow_edits", options: [
-          { values: ["ask"], label: "Review first", hint: "You see every change before it is applied.", badges: ["ask"], also: { sandbox_allow_edits: true } },
-          { values: ["auto_apply"], label: "Apply automatically", hint: "Safe edits are applied to your files without asking.", badges: ["auto"], also: { sandbox_allow_edits: true } },
-          { values: ["read_only"], label: "View only", hint: "Your AI can read, but never change a file.", badges: ["off"], also: { sandbox_allow_edits: false } }
-        ] },
-        { key: "sandbox_allow_exec", type: "switch", label: "Let AI run code and tests",
-          on: "Scripts run inside the offline sandbox only.", off: "Your AI cannot run any code." }
-      ]
-    },
-    {
-      title: "Git & Safe Actions", desc: "Decides which finishing steps your AI may take by itself.",
-      controls: [
-        { key: "sandbox_git_mode", label: "Saving versions with git", options: [
-          { values: ["off"], label: "Off", hint: "Your AI never uses git.", badges: ["off"] },
-          { values: ["ask"], label: "Ask first", hint: "You approve every commit.", badges: ["ask"] },
-          { values: ["auto_commit"], label: "Commit automatically", hint: "Versions are saved on this computer. Uploading still needs you.", badges: ["auto"] },
-          { values: ["auto_commit_and_push"], label: "Commit & push", hint: "Versions are also uploaded to your git server without asking.", badges: ["upload"] }
-        ] },
-        { key: "sandbox_action_approval", label: "Actions, such as adding a task", options: [
-          { values: ["auto_safe"], label: "Run safe ones", hint: "Safe actions run by themselves. Risky ones still ask.", badges: ["auto"] },
-          { values: ["ask_always"], label: "Ask every time", hint: "You approve every action.", badges: ["ask"] },
-          { values: ["off"], label: "Off", hint: "Your AI cannot take actions.", badges: ["off"] }
-        ] }
-      ]
-    },
-    {
-      title: "Project Rules & Style", desc: "Helps your AI write and code the way you do.",
-      controls: [{ key: "sandbox_inherit_workspace_rules", type: "switch", label: "Share my project conventions",
-        on: "Your project rules are shared after private details are removed.",
-        off: "Your AI does not see your project rules.", badgesOn: ["masked"], badgesOff: ["off"] }]
-    }
-  ];
-
-  var BRAINS = [
-    { id: "local_only", alias: "local", title: "100% Local", sees: "Nothing. Everything runs on this computer.", good: "Personal, health and money questions.", cost: "Simpler answers. Web, personal chats and app control are off.", badges: ["device"],
-      patch: { preferred_privacy_option: "local_only", posture: "lockdown", openweight_zdr_enabled: false } },
-    { id: "openweight_zdr", title: "Private Zero-Retention Cloud", sees: "Your text without passwords and ID numbers. Names can still be in it.", good: "Quick writing and simple questions.", cost: "You trust the provider's promise not to keep your data.", badges: ["namesSent"],
-      patch: { preferred_privacy_option: "openweight_zdr", posture: "balanced", openweight_zdr_enabled: true } },
-    { id: "masked_frontier", title: "Masked Frontier AI", sees: "Stand-ins such as [PERSON_1] instead of your private details.", good: "Difficult work: projects, code, long documents.", cost: "A little slower. Real names return on this computer.", badges: ["masked"],
-      patch: { preferred_privacy_option: "masked_frontier", posture: "balanced", openweight_zdr_enabled: false } }
-  ];
-
-  // These match the presets that the gateway itself enforces.
+  // These match the presets that the gateway itself enforces. They live in the Danger Zone, because each one changes many settings.
   var PRESETS = [
-    {
-      id: "maximum_privacy", title: "Maximum Privacy", privacy: 3, help: 1,
-      desc: "Keeps your work on this computer. Cloud AI, web search, personal chats and app control are off.",
-      trade: "Trade-off: simpler answers, and your AI cannot change files.",
-      patch: {
-        posture: "lockdown", default_preset: "local", preferred_privacy_option: "local_only",
-        require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_allow_subagents: false, sandbox_edit_approval: "read_only",
-        sandbox_git_mode: "off", sandbox_action_approval: "ask_always", sandbox_harness_mode: "portable", mirror_auto_onboard_projects: false,
-        strict_file_policy: "block_and_notify", reconciler_review_mode: "always", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
-        web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only"
-      }
-    },
-    {
-      id: "balanced", title: "Balanced (Recommended)", privacy: 2, help: 2,
-      desc: "Smart cloud AI helps you, but it sees only stand-ins for names and private details.",
-      trade: "Trade-off: you still approve changes to your files.",
-      patch: {
-        posture: "balanced", default_preset: "safe-frontier", preferred_privacy_option: "masked_frontier",
-        require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_allow_subagents: true, sandbox_edit_approval: "ask",
-        sandbox_git_mode: "ask", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        strict_file_policy: "auto_local", reconciler_review_mode: "auto", comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
-        web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
-      }
-    },
-    {
-      id: "full_assistant", title: "Full Assistant", privacy: 1, help: 3,
-      desc: "Edits files, saves versions, and uses websites and apps for you. It asks before sending or paying.",
-      trade: "Trade-off: cloud AI can see company names, places, dates and amounts. Names of people stay hidden.",
-      patch: {
-        posture: "fast", default_preset: "auto", preferred_privacy_option: "masked_frontier",
-        require_confirmation_gate: false, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_allow_subagents: true, sandbox_edit_approval: "auto_apply",
-        sandbox_git_mode: "auto_commit", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        strict_file_policy: "auto_local", reconciler_review_mode: "auto", comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
-        web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
-      }
-    }
+    { id: "maximum_privacy", title: "Maximum Privacy", posture: "lockdown", desc: "Everything stays on this computer.",
+      effects: ["Cloud AI, web search, personal chats, browser, desktop control, git and subagents go off.", "Your AI cannot change files or run code.", "Private Files are blocked."] },
+    { id: "balanced", title: "Balanced (Recommended)", posture: "balanced", desc: "Cloud AI helps you, and sees only stand-ins.",
+      effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "Questions about Private Files stay with your Local LLM."] },
+    { id: "full_assistant", title: "Full Assistant", posture: "fast", desc: "Does the most for you.",
+      effects: ["Cloud AI can read company names, places, dates and amounts.", "Safe edits and commits happen without asking.", "It may click in websites and apps, with your approval."] },
+    { id: "strict", title: "Strict", posture: "strict", desc: "You confirm each cloud message.",
+      effects: ["Email addresses and phone numbers are stripped for good.", "You approve each message before it goes to the cloud."] }
   ];
+
+  var ICONS = {
+    shield: "M12 3l7.5 3v5.5c0 4.6-3.2 8-7.5 9.5-4.3-1.5-7.5-4.9-7.5-9.5V6zM8.8 12l2.2 2.2 4.2-4.4",
+    folder: "M3 18.5V6a1.5 1.5 0 011.5-1.5H9l2.2 2.5h8.3A1.5 1.5 0 0121 8.5v10a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18.5z",
+    mirror: "M5 4h7a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-7a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM17.5 7H19a2 2 0 012 2v9a2 2 0 01-2 2h-7M6.5 9h4M6.5 13h4",
+    plug: "M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0zM12 17v4",
+    gate: "M4 21V7l8-4 8 4v14M4 11h16M9 21v-6h6v6",
+    loop: "M20 11.5A8 8 0 006 6.6L3.5 9M3.5 4v5h5M4 12.5a8 8 0 0014 4.9l2.5-2.4M20.5 20v-5h-5",
+    lock: "M7 11h10a2 2 0 0 1 2 2v5.5a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-5.5a2 2 0 0 1 2 -2zM8 11V7.5a4 4 0 018 0V11M12 15v2",
+    user: "M8 8a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M4.5 20.5a7.5 7.5 0 0115 0",
+    mail: "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM3.5 7l8.5 6 8.5-6",
+    phone: "M6 3.5h3l1.7 4.3-2.2 1.7a12 12 0 006 6l1.7-2.2 4.3 1.7v3a2 2 0 01-2.2 2A16.5 16.5 0 014 5.7a2 2 0 012-2.2z",
+    org: "M4 21V5a1.5 1.5 0 011.5-1.5h7A1.5 1.5 0 0114 5v16M14 9.5h4.5A1.5 1.5 0 0120 11v10M2.5 21h19M7.5 8h3M7.5 12h3M7.5 16h3M17 13.5v0M17 17v0",
+    pin: "M12 21.5s-7-6-7-11.5a7 7 0 0114 0c0 5.5-7 11.5-7 11.5zM9.5 10a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
+    cal: "M5.5 5h13a2 2 0 0 1 2 2v11.5a2 2 0 0 1 -2 2h-13a2 2 0 0 1 -2 -2v-11.5a2 2 0 0 1 2 -2zM3.5 10h17M8 3v4M16 3v4",
+    coin: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0M15.5 8.5a4.5 4.5 0 100 7M7 11h6M7 13.5h5",
+    box: "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9",
+    table: "M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM3 9.5h18M3 14.5h18M9.5 4.5v15",
+    term: "M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM7 9.5l3 2.7-3 2.8M12.5 15.5H17",
+    image: "M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM6.8 9.5a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0M4 17.5l5-4.5 3 2.5 4-4 4.5 4",
+    find: "M4 10.5a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0M15.5 15.5L21 21M4 10.5h13M10.5 4c2.7 3.5 2.7 9.5 0 13",
+    web: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2zM3 9h18M6.5 6.5h.01M9.5 6.5h.01M10.5 13a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0M9 17.5a3 3 0 016 0",
+    desk: "M5 4h14a2 2 0 0 1 2 2v8.5a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-8.5a2 2 0 0 1 2 -2zM8.5 20.5h7M12 16.5v4M10 7.5l5 2.5-2.2.8-.8 2.2z",
+    chat: "M5 4.5h14A1.5 1.5 0 0120.5 6v9a1.5 1.5 0 01-1.5 1.5h-7L7 20.5v-4H5A1.5 1.5 0 013.5 15V6A1.5 1.5 0 015 4.5zM8 9h8M8 12.5h5",
+    act: "M3.5 6a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M3.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M15.5 9a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M6 8.5v7M18 11.5c0 3.5-6 2-10.5 4.5",
+    chip: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2zM10 10h4v4h-4zM9.5 3v3M14.5 3v3M9.5 18v3M14.5 18v3M3 9.5h3M3 14.5h3M18 9.5h3M18 14.5h3",
+    cloud: "M7 18.5a4.5 4.5 0 01-.5-9 6 6 0 0111.5 1.2 4 4 0 01-.5 7.8z",
+    zdr: "M7 17.5a4.3 4.3 0 01-.5-8.5A6 6 0 0118 10.2a3.8 3.8 0 012.5 4M12 14.5l5.5 6M17.5 14.5l-5.5 6",
+    ask: "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM9.2 12a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0",
+    stop: "M8.3 3h7.4L21 8.3v7.4L15.7 21H8.3L3 15.7V8.3zM9 9l6 6M15 9l-6 6",
+    bolt: "M13 3L5 13.5h6L10.5 21 19 10.5h-6z",
+    book: "M12 6.5C10 5 7 4.5 3.5 4.5v13.5c3.5 0 6.5.5 8.5 2 2-1.5 5-2 8.5-2V4.5C17 4.5 14 5 12 6.5zM12 6.5V20",
+    git: "M4.2 5.5a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0 -4.6 0M4.2 18.5a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0 -4.6 0M15.2 8.5a2.3 2.3 0 1 0 4.6 0a2.3 2.3 0 1 0 -4.6 0M6.5 7.8v8.4M17.5 10.8c0 3.2-4.5 3.2-8.8 6",
+    push: "M12 15.5V4M7.5 8.5L12 4l4.5 4.5M4.5 15v3.5A1.5 1.5 0 006 20h12a1.5 1.5 0 001.5-1.5V15",
+    note: "M6 3h8l5 5v11.5a1.5 1.5 0 01-1.5 1.5h-11.5A1.5 1.5 0 014.5 19.5v-15A1.5 1.5 0 016 3zM14 3v5h5M8 13h8M8 17h5",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    sync: "M20 12a8 8 0 01-14 5.3M4 12a8 8 0 0114-5.3M18 3v4h-4M6 21v-4h4"
+  };
 
   // ---- Small helpers ----
 
   function clone(v) { return JSON.parse(JSON.stringify(v || {})); }
   function byId(id) { return document.getElementById(id); }
   function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key); }
+  function all(sel, root) { return [].slice.call((root || document).querySelectorAll(sel)); }
 
   function readPref(key) {
     try { return window.localStorage.getItem(key); } catch (e) { return null; }
@@ -1793,6 +2016,7 @@ _DASHBOARD_JS = r"""
     var node = document.createElement(tag);
     Object.keys(attrs || {}).forEach(function (k) {
       var v = attrs[k];
+      if (v === null || v === undefined) return;
       if (k === "class") node.className = v;
       else if (k === "text") node.textContent = v;
       else if (k === "value") node.value = v;
@@ -1807,13 +2031,36 @@ _DASHBOARD_JS = r"""
     return node;
   }
 
-  // Leaves the page alone when nothing changed, so a refresh never steals focus.
+  function svgEl(tag, attrs, text) {
+    var n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, attrs[k]); });
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function icon(name) {
+    var s = svgEl("svg", { viewBox: "0 0 24 24", class: "i", "aria-hidden": "true" });
+    s.appendChild(svgEl("path", { d: ICONS[name] || ICONS.note }));
+    return s;
+  }
+
+  // Leaves the page alone when nothing changed, so a refresh never steals focus or closes an open part.
   function fill(node, children, always) {
     var next = document.createElement("div");
     [].concat(children).forEach(function (c) { if (c) next.appendChild(c); });
-    if (!always && next.innerHTML === node.innerHTML) return;
+    if (!always && node.childNodes.length === next.childNodes.length &&
+      [].every.call(next.childNodes, function (n, i) { return n.isEqualNode(node.childNodes[i]); })) return;
     node.textContent = "";
     while (next.firstChild) node.appendChild(next.firstChild);
+  }
+
+  // Keeps the keyboard focus on the same control when its list is drawn again.
+  function fillKeep(node, children) {
+    var active = document.activeElement;
+    var key = active && node.contains(active) ? active.getAttribute("data-k") : null;
+    fill(node, children);
+    if (!key || node.contains(document.activeElement)) return;
+    var same = all("[data-k]", node).filter(function (n) { return n.getAttribute("data-k") === key; })[0];
+    if (same) same.focus({ preventScroll: true });
   }
 
   function fmtBytes(b) {
@@ -1823,7 +2070,7 @@ _DASHBOARD_JS = r"""
     return (n / 1048576).toFixed(2) + " MB";
   }
   function fmtNum(n) { return Number(n || 0).toLocaleString(); }
-  function plural(n, one, many) { return fmtNum(n) + " " + (n === 1 ? one : many); }
+  function plural(n, one, many) { return fmtNum(n) + " " + (Number(n) === 1 ? one : many); }
   function fmtTime(iso) { return iso ? String(iso).replace("T", " ").slice(0, 16) : "-"; }
   function friendlyTime(iso) {
     var d = new Date(iso);
@@ -1832,6 +2079,44 @@ _DASHBOARD_JS = r"""
   }
   function words(label) { return LABEL_WORDS[label] || String(label || "").replace(/_/g, " ").toLowerCase(); }
   function badge(id) { return el("span", { class: "badge " + BADGES[id].cls, text: BADGES[id].text }); }
+  function plain(text) { return PLAIN_TERMS.reduce(function (t, p) { return t.replace(p[0], p[1]); }, String(text || "")); }
+  function product(id) { return PRODUCT_WORDS[id] || String(id || "Request").replace(/_/g, " "); }
+  function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, n - 1) + "\u2026" : text; }
+  function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
+  function sum(map) { return Object.keys(map || {}).reduce(function (n, k) { return n + Number(map[k] || 0); }, 0); }
+  function sentText(bytes) { return Number(bytes) ? "Sent with details hidden" : "0 bytes sent"; }
+
+  // Privacy and Convenience dots, with the same meaning in text for screen readers.
+  function cue(p, c) {
+    if (!p || !c) return null;
+    function dots(name, n, cls) {
+      return el("span", { class: cls }, [el("em", { text: name })].concat([1, 2, 3].map(function (i) { return el("i", { class: i <= n ? "on" : "" }); })));
+    }
+    return el("span", { class: "cue", role: "img", "aria-label": "Privacy " + p + " out of 3, convenience " + c + " out of 3" }, [dots("Privacy", p, "priv"), dots("Convenience", c, "conv")]);
+  }
+
+  function copyBox(text, label) {
+    var pre = el("pre", { text: text });
+    var btn = el("button", { type: "button", class: "btn", "aria-label": "Copy: " + label, text: "Copy", onclick: function () {
+      copyText(text, pre).then(function (ok) {
+        btn.textContent = ok ? "Copied" : "Selected";
+        if (!ok) showToast("The text is selected. Press Cmd+C or Ctrl+C to copy it.", false);
+        setTimeout(function () { btn.textContent = "Copy"; }, 1800);
+      });
+    } });
+    return el("div", { class: "code" }, [pre, btn]);
+  }
+  function copyText(text, node) {
+    function select() {
+      var range = document.createRange(), sel = window.getSelection();
+      range.selectNodeContents(node);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      try { return document.execCommand("copy"); } catch (e) { return false; }
+    }
+    if (!navigator.clipboard || !window.isSecureContext) return Promise.resolve(select());
+    return navigator.clipboard.writeText(text).then(function () { return true; }, select);
+  }
 
   // ---- Feedback, network and saving ----
 
@@ -1847,10 +2132,11 @@ _DASHBOARD_JS = r"""
   // `guarded` adds the control token to a read, for lists that hold local paths and file text.
   function request(url, body, guarded) {
     var opts = { credentials: "same-origin" };
-    if (guarded) opts.headers = { "X-Privacy-Control-Token": controlToken };
+    if (demoLists) return demoAnswer(url, body);
+    if (guarded && liveWritable) opts.headers = { "X-Privacy-Control-Token": controlToken };
     if (body !== undefined) {
       if (!liveWritable) {
-        return Promise.reject(new Error("This page is a preview. Open the dashboard on your own gateway to do this."));
+        return Promise.reject(new Error("This page is a preview. Open the dashboard in your own Privacy Shield to do this."));
       }
       opts.method = "POST";
       opts.headers = { "Content-Type": "application/json", "X-Privacy-Control-Token": controlToken };
@@ -1859,13 +2145,13 @@ _DASHBOARD_JS = r"""
     return fetch(url, opts).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
         if (resp.ok) return data;
-        var err = new Error((data && data.error && data.error.message) || ("The gateway answered with error " + resp.status + "."));
+        var err = new Error(plain(data && data.error && data.error.message) || ("Privacy Shield answered with error " + resp.status + "."));
         err.status = resp.status;
         err.data = data;
         throw err;
       });
     }, function () {
-      throw new Error("Cannot reach your local gateway. Check that it is running.");
+      throw new Error("Cannot reach Privacy Shield. Check that it is running.");
     });
   }
 
@@ -1873,7 +2159,7 @@ _DASHBOARD_JS = r"""
   function postFirst(urls, body) {
     var url = urls.filter(function (u, i) { return !missingRoutes[u] && urls.indexOf(u) === i; })[0];
     if (!url) {
-      var none = new Error("Your gateway version does not support this yet.");
+      var none = new Error("Your Privacy Shield version does not support this yet.");
       none.status = 404;
       return Promise.reject(none);
     }
@@ -1901,12 +2187,11 @@ _DASHBOARD_JS = r"""
   }
 
   // Shows the change at once, saves it in order, and goes back if the gateway refuses it.
+  // Every control sends only its own setting. Only the Danger Zone changes more than one thing.
   function save(patch, opts) {
     opts = opts || {};
     if (!liveWritable) {
-      // A real gateway forces these values in lockdown, so the preview does the same.
-      Object.assign(ctrl.settings, patch.posture === "lockdown" ? supportedPatch(PRESETS[0].patch) : {}, clone(patch));
-      resetDraft();
+      Object.assign(ctrl.settings, clone(patch));
       renderAll();
       showToast("Preview only. This change is not saved.", false);
       return Promise.resolve();
@@ -1922,18 +2207,17 @@ _DASHBOARD_JS = r"""
       });
     }).then(function (data) {
       pendingSaves -= 1;
-      // The newest choice wins over an older unsaved change to the same setting in Advanced.
-      Object.keys(patch).forEach(function (k) { delete dirty[k]; });
       applyState(data);
       var kept = Object.keys(patch).filter(function (k) {
         return typeof patch[k] !== "object" && has(data.settings, k) && !sameValue(k, data.settings[k], patch[k]);
       });
-      if (kept.length && !pendingSaves) showToast("Saved, but your gateway kept a stricter choice for one or more settings.", false, undoLast);
+      if (kept.length && !pendingSaves) showToast("Saved, but Privacy Shield kept a stricter choice for one or more settings.", false, undoLast);
       else showToast(opts.message || "Saved", false, undoLast);
     }, function (err) {
       pendingSaves -= 1;
       ctrl.settings = before;
       syncControls();
+      renderAdvancedLab();
       showToast("Not saved. " + err.message, true);
     });
     saveQueue = job;
@@ -1941,263 +2225,56 @@ _DASHBOARD_JS = r"""
   }
 
   function undoLast() {
-    request(controlApiBase + "/config/rollback", {}).then(function (data) {
-      resetDraft();
+    return request(controlApiBase + "/config/rollback", {}).then(function (data) {
       applyState(data);
       showToast("Change undone", false);
     }).catch(showError);
   }
 
-  function resetDraft() {
-    dirty = {};
-    draft = clone(ctrl.settings);
-  }
-
-  function applyState(data, isPoll) {
+  function applyState(data) {
     if (!data) return;
-    if (data.settings && !pendingSaves) {
-      ctrl.settings = data.settings;
-      var fresh = clone(data.settings);
-      Object.keys(dirty).forEach(function (k) { fresh[k] = draft[k]; });
-      draft = fresh;
-    }
+    if (data.settings && !pendingSaves) ctrl.settings = data.settings;
     ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files", "capabilities"].forEach(function (k) {
       if (data[k] !== undefined && data[k] !== null) ctrl[k] = data[k];
     });
     if (data.analytics || data.dashboard) state.analytics = data.analytics || data.dashboard;
     if (Array.isArray(data.shield_events)) state.shield_events = data.shield_events;
-    renderAll(isPoll);
+    renderAll();
   }
 
-  // ---- Home ----
+  // ---- Setting controls ----
 
-  function presetPatch(preset) {
-    var base = (ctrl.posture_presets || {})[preset.patch.posture] || {};
-    var patch = {};
-    Object.keys(base).forEach(function (k) { if (k !== "title" && k !== "tagline") patch[k] = base[k]; });
-    return supportedPatch(Object.assign(patch, preset.patch));
-  }
-
-  function presetMatches(preset) {
-    var patch = presetPatch(preset);
-    return Object.keys(patch).every(function (k) {
-      var cur = ctrl.settings[k];
-      if (k === "entity_policies") {
-        return Object.keys(patch[k]).every(function (lbl) { return (cur || {})[lbl] === patch[k][lbl]; });
-      }
-      // "auto" and "safe-frontier" both mask first, so only local routing makes a difference here.
-      if (k === "default_preset") return (cur === "local") === (patch[k] === "local");
-      return sameValue(k, cur, patch[k]);
-    });
-  }
-
-  function choosePreset(preset) {
-    var message = preset.title + " is on";
-    if (Object.keys(preset.patch).some(function (k) { return !supports(k); })) {
-      message += ". Some parts need a newer gateway.";
+  function lockReason(key) {
+    if (!supports(key)) return "Your Privacy Shield version does not offer this yet.";
+    if (ctrl.settings.posture === "lockdown" && LOCKED_IN_LOCKDOWN[key] === true) {
+      return "Locked by Maximum Privacy. Choose another protection level in Advanced, Danger Zone to change it.";
     }
-    if (!liveWritable) { save(presetPatch(preset)); return; }
-    postFirst([controlApiBase + "/presets", "/api/presets"], { preset: preset.id }).then(function (data) {
-      if (!data.settings) return refreshLive().then(function () { showToast(message, false, undoLast); });
-      applyState(data);
-      showToast(message, false, undoLast);
-    }).catch(function (err) {
-      if (err.status === 404) return save(presetPatch(preset), { message: message });
-      showError(err);
-    });
+    return "";
   }
-
-  function buildPresets() {
-    var root = byId("preset-root");
-    PRESETS.forEach(function (p) {
-      function meter(n) {
-        return el("span", { class: "meter", role: "img", "aria-label": n + " out of 3" }, [1, 2, 3].map(function (i) {
-          return el("i", { class: i <= n ? "on" : "" });
-        }));
-      }
-      var stateEl = el("span", { class: "preset-state" });
-      var btn = el("button", { type: "button", class: "preset-card", "data-preset": p.id, onclick: function () { choosePreset(p); } }, [
-        el("span", { class: "preset-top" }, [el("span", { class: "preset-title", text: p.title }), stateEl]),
-        el("span", { class: "preset-desc", text: p.desc }),
-        el("span", { class: "preset-trade", text: p.trade }),
-        el("span", { class: "meters" }, [el("span", { text: "Privacy" }), meter(p.privacy), el("span", { text: "Does for you" }), meter(p.help)])
-      ]);
-      root.appendChild(btn);
-      syncers.push(function () {
-        var on = presetMatches(p);
-        btn.setAttribute("aria-pressed", String(on));
-        stateEl.textContent = on ? "\u2713 On" : "";
-      });
-    });
-    syncers.push(function () { byId("custom-mix").hidden = PRESETS.some(presetMatches); });
+  function valueLocked(key, value) {
+    var list = LOCKED_IN_LOCKDOWN[key];
+    return ctrl.settings.posture === "lockdown" && Array.isArray(list) && list.indexOf(value) !== -1;
   }
-
-  function activeBrain() {
-    var id = ctrl.settings.posture === "lockdown" ? "local_only" : ctrl.settings.preferred_privacy_option;
-    return BRAINS.filter(function (b) { return b.id === id || b.alias === id; })[0] || BRAINS[2];
-  }
-
-  var SERVICES = [
-    { key: "local_chat", name: "Main local model", url: "local_chat_url", model: "local_chat_model" },
-    { key: "local_embed", name: "Search helper", url: "local_embed_url", model: "local_embed_model" },
-    { key: "local_rerank", name: "Result sorter", url: "local_rerank_url", model: "local_rerank_model" },
-    { key: "local_vision", name: "Image reader", url: "local_vision_url", model: "local_vision_model" }
-  ];
-
-  function renderStatus() {
-    var health = ctrl.model_health || {};
-    var known = SERVICES.filter(function (s) { return health[s.key] && health[s.key].status !== "unconfigured"; });
-    var online = known.filter(function (s) { return health[s.key].status === "online"; }).length;
-    var a = state.analytics || {};
-    var series = (a.daily_series || []).filter(function (d) { return d.day !== "unknown"; });
-    var today = state.is_demo && series.length ? series[series.length - 1].day : new Date().toISOString().slice(0, 10);
-    var hidden = series.reduce(function (n, d) { return d.day === today ? n + d.items_protected : n; }, 0);
-    var leaks = (a.recent_events || []).filter(function (ev) { return !ev.leak_guard_passed && ev.bytes_outbound > 0; }).length;
-    var stopped = ((a.kpis || {}).leak_guard_failures || 0) - leaks;
-
-    function item(key, value, cls, title) {
-      return el("div", { class: "status-item", title: title || "" }, [
-        el("div", { class: "status-k", text: key }),
-        el("div", { class: "status-v " + cls }, [el("span", { class: "dot" }), el("span", { text: value })])
-      ]);
-    }
-    fill(byId("status-strip"), [
-      item("Local models", known.length ? (online ? online + " of " + known.length + " online" : "Offline") : "Not checked yet",
-        !known.length ? "is-idle" : (online === known.length ? "is-good" : (online ? "is-ask" : "is-warn"))),
-      item("Hidden today", plural(hidden, "item", "items"), hidden ? "is-good" : "is-idle"),
-      item("Leak check", leaks ? plural(leaks, "leak", "leaks") : "0 leaks", leaks ? "is-warn" : "is-good",
-        stopped > 0 ? plural(stopped, "risky request was", "risky requests were") + " stopped before anything left." : "No recorded request left with a failed check."),
-      item("AI Brain", activeBrain().title, "is-good")
-    ]);
-  }
-
-  var PRODUCT_WORDS = { sandbox: "Notes, code & files", connector: "Messages, web & apps", ops: "Background work" };
-
-  function renderSwap(item) {
-    var stripped = item.action === "stripped";
-    var hasOriginal = Boolean(item.original);
-    var original = el("span", { class: "swap-original" + (blurred && hasOriginal ? " blurred" : "") });
-    // When blurred, the real text is not in the page at all, so it cannot be copied or guessed from its length.
-    original.textContent = hasOriginal ? (blurred ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : String(item.original)) : words(item.label);
-    if (blurred && hasOriginal) original.setAttribute("aria-label", "Hidden value");
-    return el("li", { class: "swap", title: words(item.label) }, [
-      original,
-      el("span", { class: "swap-arrow", "aria-label": "became", text: "\u2192" }),
-      el("span", { class: "swap-placeholder" + (stripped ? " stripped" : ""), text: stripped ? "[Stripped]" : String(item.placeholder || "[Masked]") })
-    ]);
-  }
-
-  function sentLine(bytes, model) {
-    if (!Number(bytes)) return "Nothing left this computer.";
-    return "Sent to " + (model || "the cloud model") + ": " + fmtBytes(bytes) + " of text without these details.";
-  }
-
-  function renderCountEvent(ev) {
-    var items = [];
-    [["permanently_removed", true], ["reversibly_masked", false]].forEach(function (pair) {
-      Object.keys(ev[pair[0]] || {}).forEach(function (label) {
-        items.push(el("li", { class: "swap" }, [
-          el("span", { class: "swap-original", text: words(label) + ": " + fmtNum(ev[pair[0]][label]) }),
-          el("span", { class: "swap-arrow", "aria-label": "became", text: "\u2192" }),
-          el("span", { class: "swap-placeholder" + (pair[1] ? " stripped" : ""), text: pair[1] ? "[Stripped]" : "[" + label + "]" })
-        ]));
-      });
-    });
-    return shieldCard(ev.timestamp, String(ev.product || "").replace(/_/g, " "), ev.summary, items, sentLine(ev.bytes_outbound, ev.selected_model));
-  }
-
-  function shieldCard(ts, source, summary, items, foot) {
-    return el("article", { class: "shield-event" }, [
-      el("div", { class: "shield-meta" }, [el("span", { text: source }), el("time", { datetime: ts || "", text: friendlyTime(ts) })]),
-      el("h3", { class: "shield-summary", text: summary || "Request checked" }),
-      items.length ? el("div", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : null,
-      items.length ? el("ul", { class: "swap-list" }, items) : el("p", { class: "small muted", text: "No private details were found in this request." }),
-      el("div", { class: "shield-foot", text: foot })
-    ]);
-  }
-
-  function renderFeed() {
-    var vivid = Array.isArray(state.shield_events);
-    var events = vivid ? state.shield_events : ((state.analytics || {}).recent_events || []).filter(function (ev) { return ev.items_protected > 0; });
-    var limit = showAllEvents ? events.length : 4;
-    byId("feed-note").textContent = vivid
-      ? "This list is kept only on this computer."
-      : "This view has counts only, so it cannot show the real values.";
-    byId("blur-btn").hidden = !vivid || !events.length;
-    byId("clear-shield-btn").hidden = !vivid || !events.length;
-    var nodes = events.slice(0, limit).map(function (ev) {
-      if (!vivid) return renderCountEvent(ev);
-      return shieldCard(ev.timestamp, PRODUCT_WORDS[ev.product] || String(ev.product || ""), ev.summary,
-        (ev.hidden_items || []).map(renderSwap), sentLine(ev.bytes_outbound, ev.model));
-    });
-    if (!nodes.length) {
-      nodes = [el("div", { class: "empty", text: "Nothing hidden yet. Ask your AI something that contains a name or an email address, and you will see here what stayed private." })];
-    }
-    if (events.length > 4) {
-      nodes.push(el("button", {
-        type: "button", class: "btn-quiet", text: showAllEvents ? "Show fewer" : "Show all " + events.length,
-        onclick: function () { showAllEvents = !showAllEvents; renderFeed(); }
-      }));
-    }
-    fill(byId("shield-feed"), nodes);
-    var blurBtn = byId("blur-btn");
-    blurBtn.setAttribute("aria-pressed", String(blurred));
-    byId("blur-label").textContent = blurred ? "Show sensitive values" : "Blur sensitive values";
-  }
-
-  function clearShieldLog() {
-    if (!liveWritable) {
-      state.shield_events = [];
-      renderFeed();
-      showToast("Examples cleared. Reload the page to see them again.", false);
-      return;
-    }
-    postFirst([controlApiBase + "/shield-events/clear", "/api/shield-events/clear"], {}).then(function () {
-      state.shield_events = [];
-      renderFeed();
-      showToast("Local log cleared", false);
-    }).catch(function (err) { showToast("Log not cleared. " + err.message, true); });
-  }
-
-  // ---- Connector and Sandbox cards ----
 
   function buildSettingCards(rootId, cards) {
     var root = byId(rootId);
     cards.forEach(function (card) {
-      var badges = el("div", { class: "badges" });
-      var readers = [];
-      var controls = card.controls.map(function (c) {
-        var built = c.type === "switch" ? buildSwitch(c) : buildSegment(c);
-        readers.push(built.badges);
-        return built.node;
-      });
-      root.appendChild(el("section", { class: "setting-card", "aria-label": card.title }, [
-        el("div", null, [
-          el("h3", null, [card.title, card.tag ? " " : null, card.tag ? badge(card.tag) : null]),
-          el("p", { class: "setting-desc", text: card.desc }), badges
-        ]),
-        el("div", null, controls)
-      ]));
-      syncers.push(function () {
-        var ids = [];
-        readers.forEach(function (read) {
-          read().forEach(function (id) { if (ids.indexOf(id) === -1) ids.push(id); });
-        });
-        fill(badges, ids.map(badge));
-      });
+      root.appendChild(el("section", { class: "set", "aria-label": card.title }, [
+        el("div", { class: "set-head" }, [card.icon ? icon(card.icon) : null, el("h3", { text: card.title }), card.tag ? badge(card.tag) : null]),
+        card.desc ? el("p", { class: "set-desc", text: card.desc }) : null,
+        card.tags ? el("div", { class: "tags", style: "margin-top:7px" }, card.tags.map(function (t) { return el("span", { class: "etag mono", text: t }); })) : null
+      ].concat(card.controls.map(function (c) { return c.type === "switch" ? buildSwitch(c) : buildChoice(c, card); }), card.care ? careNote(card.care) : null)));
     });
   }
-
-  function lockReason(key) {
-    if (!supports(key)) return "Your gateway version does not offer this yet.";
-    if (ctrl.settings.posture === "lockdown" && LOCKED_IN_LOCKDOWN.indexOf(key) !== -1) {
-      return "Locked while everything stays on this computer. Choose another preset on Home to change it.";
-    }
-    return "";
+  function careNote(care) {
+    return el("details", { class: "care" }, [el("summary", { text: "Setup and care" }), el("dl", null, [
+      el("dt", { text: "Set up" }), el("dd", { text: care.setup }), el("dt", { text: "Care" }), el("dd", { text: care.keep }), el("dt", { text: "Good to know" }), el("dd", { text: care.limit })
+    ])]);
   }
 
-  function buildSegment(c) {
-    var hint = el("div", { class: "control-hint" });
+  // One choice from a short list: large picks with their trade-off, or a compact row with the trade-off of the current choice.
+  function buildChoice(c, card) {
+    var hint = el("div", { class: "control-hint" }), picks = c.view === "picks";
     function legacyOnly() { return !supports(c.key) && c.legacy && supports(c.legacy); }
     function current() {
       var val = legacyOnly() ? (ctrl.settings[c.legacy] ? "ask" : "read_only") : ctrl.settings[c.key];
@@ -2205,36 +2282,38 @@ _DASHBOARD_JS = r"""
     }
     var buttons = c.options.map(function (o) {
       return el("button", {
-        type: "button", "data-value": o.values[0], text: o.label,
+        type: "button", class: picks ? "pick" : "", "data-value": o.values[0],
         onclick: function () {
           if (current() === o) return;
           var patch = {}, alt = null;
           patch[c.key] = o.values[0];
           Object.assign(patch, o.also || {});
           if (o.values[1]) { alt = Object.assign({}, patch); alt[c.key] = o.values[1]; }
-          save(supportedPatch(patch), { altPatch: alt });
+          save(supportedPatch(patch), { altPatch: alt, message: card.title + ": " + o.label });
         }
-      });
+      }, picks ? [
+        icon(o.icon), el("b", { text: o.label }), el("span", { class: "radio", "aria-hidden": "true" }),
+        el("span", { class: "trade", text: o.trade }), cue(o.p, o.c)
+      ].concat((o.badges || []).map(badge)) : [o.label]);
     });
     syncers.push(function () {
-      var cur = current();
-      var reason = legacyOnly() ? "" : lockReason(c.key);
+      var cur = current(), reason = legacyOnly() ? "" : lockReason(c.key), partly = false;
       buttons.forEach(function (b, i) {
-        var o = c.options[i];
-        var offered = (((ctrl.setting_choices || {})[c.key]) || []).indexOf(o.values[0]) !== -1;
-        b.hidden = Boolean(o.gated) && cur !== o && !offered;
-        b.disabled = Boolean(reason) || (legacyOnly() && o.values[0] === "auto_apply");
+        var o = c.options[i], offered = (((ctrl.setting_choices || {})[c.key]) || []).indexOf(o.values[0]) !== -1, locked = valueLocked(c.key, o.values[0]);
+        partly = partly || (locked && !b.hidden);
+        b.hidden = Boolean(o.gated || o.rare) && cur !== o && !offered;
+        b.disabled = Boolean(reason) || locked || (legacyOnly() && o.values[0] === "auto_apply") || Boolean(c.needs && !ctrl.settings[c.needs]);
         b.setAttribute("aria-pressed", String(cur === o));
       });
-      hint.textContent = reason || (cur ? cur.hint : (supports(c.key) && ctrl.settings[c.key] !== undefined ? "Custom setting: " + String(ctrl.settings[c.key]) + (c.unit || "") : ""));
+      if (!reason && partly) reason = "Maximum Privacy locks some of these choices.";
+      if (!reason && !cur && supports(c.key)) reason = "Custom value: " + String(ctrl.settings[c.key]) + (c.unit || "") + ".";
+      fill(hint, reason ? el("span", { text: reason }) : (picks || !cur ? null : [el("span", { class: "trade" }, [el("b", { text: "Trade-off: " }), cur.trade]), cue(cur.p, cur.c)]));
+      hint.hidden = !hint.firstChild;
     });
-    return {
-      node: el("div", { class: "control", "data-setting": c.key }, [
-        el("div", { class: "control-label", text: c.label }),
-        el("div", { class: "seg", role: "group", "aria-label": c.label }, buttons), hint
-      ]),
-      badges: function () { var cur = current(); return cur ? cur.badges : (supports(c.key) ? ["auto"] : ["missing"]); }
-    };
+    return el("div", { class: "control", "data-setting": c.key }, [
+      c.label === card.title ? null : el("div", { class: "control-label", text: c.label }),
+      el("div", { class: picks ? "picks" + (c.two ? " two" : "") : "seg", role: "group", "aria-label": c.label }, buttons), hint
+    ]);
   }
 
   function buildSwitch(c) {
@@ -2244,25 +2323,31 @@ _DASHBOARD_JS = r"""
       onclick: function () {
         var patch = {};
         patch[c.key] = !ctrl.settings[c.key];
-        save(patch);
+        save(patch, { message: c.label + ": " + (patch[c.key] ? "on" : "off") });
       }
     });
     syncers.push(function () {
-      var on = ctrl.settings[c.key] === true;
-      var reason = lockReason(c.key);
+      var on = ctrl.settings[c.key] === true, reason = lockReason(c.key);
       btn.disabled = Boolean(reason);
       btn.setAttribute("aria-checked", String(on));
       hint.textContent = reason || (on ? c.on : c.off);
     });
-    return {
-      node: el("div", { class: "control", "data-setting": c.key }, [
-        el("div", { class: "switch-row" }, [el("div", { class: "control-label", text: c.label }), btn]), hint
-      ]),
-      badges: function () {
-        if (!supports(c.key)) return ["missing"];
-        return (ctrl.settings[c.key] ? c.badgesOn : c.badgesOff) || [];
-      }
-    };
+    return el("div", { class: "control", "data-setting": c.key }, el("div", { class: "switch-row" }, [
+      el("div", null, [el("div", { class: "control-label", text: c.label }), hint]), btn
+    ]));
+  }
+
+  // A danger button that asks once more in place. A browser confirm box would block the page.
+  function askTwice(btn, question, run) {
+    var label = btn.textContent, timer = 0;
+    function calm() { clearTimeout(timer); btn.textContent = label; btn.removeAttribute("data-armed"); }
+    btn.addEventListener("click", function () {
+      if (btn.getAttribute("data-armed")) { calm(); run(); return; }
+      btn.setAttribute("data-armed", "1");
+      btn.textContent = question;
+      timer = setTimeout(calm, 5000);
+    });
+    btn.addEventListener("blur", calm);
   }
 
   // ---- Live lists: masked folders and pending edits ----
@@ -2273,6 +2358,7 @@ _DASHBOARD_JS = r"""
 
   function newList() {
     var first = "loading";
+    if (demoLists) return { state: "ready", items: [], error: "", busy: false, version: 0 };
     if (!liveWritable) first = "preview";
     else if (usesApiBase && !ctrl.capabilities) first = "unsupported";
     else if (!ON_THIS_COMPUTER) first = "remote";
@@ -2302,32 +2388,24 @@ _DASHBOARD_JS = r"""
       else if (code === "loopback_only") list.state = "remote";
       else {
         list.state = "error";
-        list.error = err.status === 403 ? "Your gateway restarted. Reload this page to connect again." : err.message;
+        list.error = err.status === 403 ? "Privacy Shield restarted. Reload this page to connect again." : err.message;
       }
       renderLists();
     });
   }
   function loadLists() { loadList("mirrors"); loadList("proposals"); }
   function reloadList(kind) { live[kind].version += 1; return loadList(kind); }
-  function renderLists() { renderPending(); renderFolders(); syncStrictFiles(); }
+  function renderLists() { renderPending(); renderFolders(); syncStrictFiles(); renderTips(); drawLoop(); }
 
-  // Keeps the keyboard focus on the same control when its list is drawn again.
-  function fillKeep(node, children) {
-    var active = document.activeElement;
-    var key = active && node.contains(active) ? active.getAttribute("data-k") : null;
-    fill(node, children);
-    if (!key || node.contains(document.activeElement)) return;
-    var same = [].filter.call(node.querySelectorAll("[data-k]"), function (n) { return n.getAttribute("data-k") === key; })[0];
-    if (same) same.focus({ preventScroll: true });
-  }
+  function skeleton() { return el("div", { class: "skel", role: "status", "aria-label": "Loading" }, [el("i"), el("i")]); }
 
   function emptyBox(text) { return el("div", { class: "empty", text: text }); }
   function listMessage(list, what) {
     return {
-      preview: "Open the dashboard on your own gateway to see " + what + " here.",
-      remote: "For your safety, " + what + " show only on the computer that runs your gateway.",
-      unsupported: "Your gateway version does not show " + what + " yet.",
-      off: "This gateway has no storage set for " + what + ".",
+      preview: "Open the dashboard in your own Privacy Shield to see " + what + " here.",
+      remote: "For your safety, " + what + " show only on the computer that runs Privacy Shield.",
+      unsupported: "Your Privacy Shield version does not show " + what + " yet.",
+      off: "Privacy Shield has no storage set for " + what + ".",
       loading: "Loading\u2026",
       error: list.error
     }[list.state] || "";
@@ -2337,7 +2415,7 @@ _DASHBOARD_JS = r"""
 
   var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
   var CONFLICT_WORDS = {
-    strict_excluded_file: "This file is STRICT. The sandbox can never change it.",
+    strict_excluded_file: "This is a Private File. The Sandbox can never change it.",
     real_file_modified_since_sync: "Your real file changed after the last sync.",
     real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
     real_file_modified_since_staging: "Your real file changed after your AI made this edit.",
@@ -2345,7 +2423,7 @@ _DASHBOARD_JS = r"""
     real_file_created_since_staging: "A real file with this name was made after your AI made this edit.",
     real_file_already_exists: "A real file with this name already exists.",
     ambiguous_redacted_region_edited: "The edit touches a removed secret.",
-    unresolved_placeholders: "A stand-in could not be changed back to the real value."
+    unresolved_placeholders: "The real details could not be put back for a stand-in."
   };
 
   function editState(id) { return editUi[id] || (editUi[id] = { open: Object.create(null), busy: "", result: null }); }
@@ -2392,8 +2470,6 @@ _DASHBOARD_JS = r"""
     ]);
   }
 
-  function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
-
   function plainWarning(text) {
     var code = Object.keys(CONFLICT_WORDS).filter(function (k) { return text.indexOf(k) !== -1; })[0];
     return code ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
@@ -2434,7 +2510,7 @@ _DASHBOARD_JS = r"""
         ]);
       })) : null,
       res.conflicts.length ? el("p", { text: "In conflict: " + res.conflicts.join(", ") }) : null,
-      res.strict.length ? el("p", { text: "STRICT, never changed: " + res.strict.join(", ") }) : null,
+      res.strict.length ? el("p", { text: "Private Files, never changed: " + res.strict.join(", ") }) : null,
       res.notes.length ? el("ul", { class: "muted" }, res.notes.map(function (n) { return el("li", { text: n }); })) : null,
       res.canForce ? el("div", { class: "row-head" }, [
         el("span", { class: "muted", text: "Force writes these edits despite review findings or file conflicts. Your own later changes can be lost." }),
@@ -2521,6 +2597,7 @@ _DASHBOARD_JS = r"""
     if (n) nodes = nodes.concat(list.items.map(renderEdit));
     else if (list.state === "ready") nodes.push(emptyBox("0 pending edits. When your AI changes a file, you see the change here first."));
     else if (list.state === "preview") nodes.push(emptyBox("0 pending edits. " + listMessage(list, "edits from your AI")));
+    else if (list.state === "loading") nodes.push(skeleton());
     else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "pending edits")));
     fillKeep(byId("pending-root"), nodes);
 
@@ -2528,19 +2605,8 @@ _DASHBOARD_JS = r"""
     count.hidden = !n;
     count.textContent = n ? String(n) : "";
     if (n) count.setAttribute("aria-label", plural(n, "pending edit", "pending edits"));
-
-    var home = byId("pending-summary"), fileCount = list.items.reduce(function (sum, p) { return sum + Number(p.file_count || 0); }, 0);
-    var known = n || list.state === "ready" || list.state === "preview";
-    home.className = "pending-card" + (n ? " waiting" : "");
-    fillKeep(home, [
-      el("div", null, [
-        el("strong", { text: known ? plural(n, "pending edit", "pending edits") : "Pending edits" }),
-        el("p", { class: "small muted", text: n
-          ? "Your AI wants to change " + plural(fileCount, "file", "files") + ". Nothing changes until you apply."
-          : (list.state === "ready" ? "No AI edits wait for your review." : listMessage(list, "pending edits")) })
-      ]),
-      el("button", { type: "button", class: n ? "btn-primary" : "btn", "data-k": "open-pending", text: n ? "Review edits" : "Open Pending Edits", onclick: function () { goTo("pending-title"); } })
-    ]);
+    byId("pending-count").hidden = !n;
+    byId("pending-count").textContent = plural(n, "waiting", "waiting");
   }
 
   // ---- Folders ----
@@ -2553,7 +2619,8 @@ _DASHBOARD_JS = r"""
   }
   var firstChoices = maskingChoices();
   var syncedChoices = Object.create(null);
-  function needsSync(id) { return (syncedChoices[id] || firstChoices) !== maskingChoices(); }
+  function choicesChanged(id) { return (syncedChoices[id] || firstChoices) !== maskingChoices(); }
+  function needsSync(m) { return choicesChanged(m.project_id) || !m.last_sync_at || /stale|outdated|needs_sync/.test(String(m.status || "")); }
 
   function syncFolders(id) {
     var ids = id ? [id] : live.mirrors.items.map(function (m) { return m.project_id; });
@@ -2601,8 +2668,8 @@ _DASHBOARD_JS = r"""
       el("div", { class: "row-head" }, [
         el("div", { class: "row-title" }, [
           el("h4", { text: id }), el("span", { class: "badge b-off", text: m.profile === "vault" ? "Notes" : "Code" }),
-          needsSync(id) ? badge("sync") : null,
-          m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn", "data-k": "pending:" + id, text: plural(m.pending_diffs, "pending file edit", "pending file edits"), onclick: function () { goTo("pending-title"); } }) : null
+          needsSync(m) ? badge("sync") : null,
+          m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn", "data-k": "pending:" + id, text: plural(m.pending_diffs, "pending file edit", "pending file edits"), onclick: function () { goTo(7, "pending-title"); } }) : null
         ]),
         el("div", { class: "filters" }, [
           el("button", { type: "button", class: "btn", "data-k": "sync:" + id, "data-action": "sync", "aria-disabled": String(Boolean(ui.busy)), "aria-label": "Sync Mirror: " + id, text: ui.busy === "sync" ? "Syncing\u2026" : "Sync Mirror", onclick: function () { syncFolders(id); } }),
@@ -2611,24 +2678,26 @@ _DASHBOARD_JS = r"""
       ]),
       el("div", { class: "facts" }, [
         fact(m.tracked_files, "file tracked", "files tracked"), fact(m.locked_secret_files_count, "secret file locked", "secret files locked"),
-        fact(m.strict_excluded_count, "STRICT file left out", "STRICT files left out"),
+        fact(m.strict_excluded_count, "Private File left out", "Private Files left out"),
         el("span", { text: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet" })
       ]),
-      ui.note ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
+      ui.note && (ui.bad || ui.busy || !choicesChanged(id)) ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
     ]);
   }
 
   function renderFolders() {
     var list = live.mirrors, nodes = [];
     if (list.state === "error") nodes.push(el("p", { class: "inline-note bad", role: "alert", text: list.error }));
-    if (list.items.some(function (m) { return needsSync(m.project_id); })) {
+    var stale = list.items.filter(needsSync);
+    if (stale.length > 1 || stale.some(function (m) { return choicesChanged(m.project_id); })) {
       nodes.push(el("div", { class: "stale-bar" }, [
-        el("span", { text: "Your masked copies still use the old choices. Sync them to use the new ones." }),
+        el("span", { text: "Your masked copies still use older choices or files. Sync them to use the new ones." }),
         el("button", { type: "button", class: "btn", "data-k": "sync-all", text: "Sync all folders", onclick: function () { syncFolders(""); } })
       ]));
     }
     if (list.items.length) nodes = nodes.concat(list.items.map(renderFolder));
     else if (list.state === "ready") nodes.push(emptyBox("No folders yet. Add your first folder below."));
+    else if (list.state === "loading") nodes.push(skeleton());
     else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "your folders")));
     fillKeep(byId("folders-root"), nodes);
     syncFolderForm();
@@ -2656,7 +2725,7 @@ _DASHBOARD_JS = r"""
       busy = true;
       button.textContent = "Adding\u2026";
       button.setAttribute("aria-disabled", "true");
-      say("The gateway makes a masked copy. A large folder can take a minute.");
+      say("Privacy Shield makes a masked copy. A large folder can take a minute.");
       saveQueue.then(function () {
         var choices = maskingChoices();
         return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: kind.value }).then(function (data) {
@@ -2673,7 +2742,8 @@ _DASHBOARD_JS = r"""
         button.removeAttribute("aria-disabled");
       });
     }
-    byId("folder-form-root").appendChild(el("div", { class: "row-card", style: "margin-top:12px" }, [
+    byId("folder-form-root").appendChild(el("div", { class: "set" }, [
+      el("div", { class: "control-label", text: "Add a folder" }),
       el("div", { class: "inline-form" }, [input, kind, button]), note
     ]));
     syncFolderForm = function () {
@@ -2772,7 +2842,7 @@ _DASHBOARD_JS = r"""
         if (left) showToast("A pattern still allows " + plural(left, "file", "files") + ". Remove the pattern to lock them.", false);
         return;
       }
-      saveList(list, (allow ? "Allowed masked: " : "Kept strict: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
+      saveList(list, (allow ? "Allowed masked: " : "Kept private: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
     }
 
     function addPattern() {
@@ -2787,21 +2857,21 @@ _DASHBOARD_JS = r"""
         showToast("This pattern is already on your list.", false);
         return;
       }
-      if (saveList(list.concat(norm), "Added strict exception: " + norm)) patInput.value = "";
+      if (saveList(list.concat(norm), "Allowed masked: " + norm)) patInput.value = "";
     }
 
-    host.appendChild(el("section", { class: "setting-card wide", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
-      el("div", null, [
-        el("h3", { text: "Strict File Exceptions" }),
-        el("p", { class: "setting-desc", text: "STRICT notes stay out of the masked copy. You can allow a note, with names and contact details masked. The facts in it can then reach the cloud AI." })
+    var foundEl = el("span", { class: "badge b-off" });
+    host.appendChild(el("section", { class: "set", "aria-label": "Private Files found", "data-setting": "mirror_strict_allowlist" }, [
+      el("div", { class: "soft", "data-floor": "files" }, [
+        el("div", { class: "set-head" }, [icon("lock"), "Always Blocked"]),
+        el("p", { text: "Passwords, .env files, keys, certificates and symlinks never enter a masked copy. You cannot allow them here." })
       ]),
+      el("div", { class: "set-head" }, [icon("note"), el("h3", { text: "Private Files found" }), el("span", { class: "etag mono", text: "STRICT" }), foundEl]),
+      el("p", { class: "set-desc", text: "Private Files stay out of the masked copy. Trade-off: allow a note and your AI can use it with names masked, but the facts in it can reach the cloud." }),
       listEl,
-      el("div", null, [
-        el("div", { class: "control-label", text: "Paths and wildcard patterns" }),
-        el("div", { class: "inline-form" }, [patInput, addBtn]),
-        chipsEl,
-        el("div", { class: "control-hint", text: "Secrets, .env files, keys and symlinks always stay blocked. You cannot allow them here." })
-      ])
+      el("div", { class: "control-label", text: "Allow by path or wildcard" }),
+      el("div", { class: "inline-form" }, [patInput, addBtn]),
+      chipsEl
     ]));
 
     function collect(allowed) {
@@ -2833,8 +2903,8 @@ _DASHBOARD_JS = r"""
     }
 
     function choice(key, label, strictOn, allowOn, onpick, lockedBy) {
-      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep strict or allow masked: " + label }, [
-        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep STRICT", onclick: function () { onpick(false); } }),
+      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep private or allow masked: " + label }, [
+        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep private", onclick: function () { onpick(false); } }),
         el("button", { type: "button", "data-k": "allow:" + key, "data-value": "allow", "aria-pressed": String(allowOn), disabled: !supports("mirror_strict_allowlist"), text: "Allow masked", onclick: function () { onpick(true); } })
       ]);
     }
@@ -2856,16 +2926,17 @@ _DASHBOARD_JS = r"""
 
     syncStrictFiles = function () {
       var list = getList(), rows = collect(list), nodes = [];
+      foundEl.textContent = plural(rows.length, "note", "notes");
       patInput.disabled = addBtn.disabled = !supports("mirror_strict_allowlist");
       if (ctrl.settings.mirror_exclude_strict === false) {
-        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep top-secret files hidden\u201d is off, so every STRICT note is now in the masked copy." }));
+        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep Private Files out\u201d is off, so every Private File is now in the masked copy." }));
       }
       STRICT_GROUPS.forEach(function (g) {
         var inGroup = rows.filter(function (r) { return r.group === g.id; });
         if (!inGroup.length) return;
         var paths = inGroup.map(function (r) { return r.path; });
         var allowed = paths.filter(function (p) { return list.indexOf(p) !== -1 || coveredBy(p, list); }).length;
-        var open = openGroups[g.id] === undefined ? inGroup.length <= 8 : openGroups[g.id];
+        var open = openGroups[g.id] === undefined ? rows.length <= 6 : openGroups[g.id];
         nodes.push(el("section", { class: "strict-group", "data-strict-group": g.id, "aria-label": g.title }, [
           el("div", { class: "strict-group-head" }, [
             el("button", { type: "button", class: "link-btn", "data-k": "group:" + g.id, "aria-expanded": String(open), onclick: function () { openGroups[g.id] = !open; syncStrictFiles(); } }, [
@@ -2876,12 +2947,12 @@ _DASHBOARD_JS = r"""
           open ? inGroup.map(function (r) { return fileRow(r, list); }) : null
         ].reduce(function (all, part) { return all.concat(part); }, [])));
       });
-      if (!rows.length) nodes.push(el("p", { class: "card-hint", text: "No STRICT notes found in your folders." }));
+      if (!rows.length) nodes.push(live.mirrors.state === "loading" ? skeleton() : el("p", { class: "card-hint", text: "No Private Files found in your folders." }));
       fillKeep(listEl, nodes);
       fillKeep(chipsEl, list.filter(isPattern).map(function (entry) {
         return el("span", { class: "word-chip" }, [el("span", { class: "mono", text: entry }), el("button", {
           type: "button", "data-k": "pattern:" + entry, "aria-label": "Remove pattern " + entry, text: "\u00d7",
-          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept strict: " + entry); }
+          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept private: " + entry); }
         })]);
       }));
     };
@@ -2913,13 +2984,13 @@ _DASHBOARD_JS = r"""
     box.textContent = "Loading\u2026";
     if (!byId("note-modal").open) byId("note-modal").showModal();
     byId("note-close").focus();
-    if (!liveWritable || !folder) {
-      box.textContent = "This is a preview page, so there is no note to read. On your own gateway, the text of the note shows here.";
+    if ((!liveWritable && !demoLists) || !folder) {
+      box.textContent = "This is a preview page, so there is no note to read. In your own Privacy Shield, the text of the note shows here.";
       return;
     }
     request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path), undefined, true).then(function (data) {
       if (ticket !== noteTicket) return;
-      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "STRICT: this note stays out of the masked copy." : "Not STRICT: this note is in the masked copy.")) +
+      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "Private File (STRICT): this note stays out of the masked copy." : "Not a Private File: this note is in the masked copy.")) +
         (data.truncated ? " Only the first 32 KB is shown." : "");
       fill(box, data.content ? noteLines(String(data.content)) : el("p", { class: "muted", text: "This note is empty." }), true);
       box.scrollTop = 0;
@@ -2936,12 +3007,14 @@ _DASHBOARD_JS = r"""
     modal.addEventListener("close", function () { noteTicket += 1; byId("note-body").textContent = ""; });
   }
 
-  // ---- Masking ----
+  // ---- Stage 1: Entity Masker ----
 
   function tunableLabels() { return ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"]; }
+  var MASK_CHOICES = [["mask", "Mask"], ["strip", "Strip"], ["allow", "Allow"]];
+  var MASK_HELP = { mask: "PERSON_1", strip: "removed", allow: "real value" };
 
   function buildMasking() {
-    var rowsEl = el("div", { class: "mask-grid" }), lockedEl = el("p", { class: "locked-line" }), warnEl = el("div", { class: "badges" });
+    var rowsEl = el("div", { class: "mask-grid" }), floorEl = el("div", { class: "tags" }), warnEl = el("span", { class: "badge b-warn" });
     var chipsEl = el("div", { class: "word-chips" }), countEl = el("div", { class: "control-hint" });
     var input = el("input", {
       type: "text", class: "text-input", id: "strip-term-input", autocomplete: "off", "aria-label": "Word to never send", placeholder: "For example: Project Falcon",
@@ -2965,44 +3038,53 @@ _DASHBOARD_JS = r"""
       input.value = "";
       save({ custom_strip_terms: list }, { message: plural(list.length - before, "word is", "words are") + " now never sent" });
     }
+    function legend(name, text, p, c) {
+      return el("div", null, [el("dt", { text: name }), el("dd", { text: text }), cue(p, c)]);
+    }
 
-    byId("masking-root").appendChild(el("section", { class: "setting-card", "aria-label": "Never-Send Words", "data-setting": "custom_strip_terms" }, [
-      el("div", null, [
-        el("h3", { text: "Never-Send Words" }),
-        el("p", { class: "setting-desc", text: "Client names, project names or other words that must never leave this computer. They are removed from every question." })
-      ]),
-      el("div", null, [el("div", { class: "inline-form" }, [input, addBtn]), chipsEl, countEl])
+    var root = byId("masking-root");
+    root.appendChild(el("section", { class: "set", "aria-label": "Always Blocked" }, el("div", { class: "soft", "data-floor": "values" }, [
+      el("div", { class: "set-head" }, [icon("lock"), "Always Blocked"]), el("p", { text: "These are removed for good before anything leaves. No setting can change this." }), el("div", { style: "height:8px" }), floorEl
+    ])));
+    root.appendChild(el("section", { class: "set", "aria-label": "Never-Send Words", "data-setting": "custom_strip_terms" }, [
+      el("h3", { id: "words-title", tabindex: "-1", text: "Never-Send Words" }),
+      el("p", { class: "set-desc", text: "Client names, project names or other words that must never leave this computer. Trade-off: your AI cannot read or repeat them." }),
+      el("div", { class: "control" }, [el("div", { class: "inline-form" }, [input, addBtn]), chipsEl, countEl])
     ]));
-    byId("masking-root").appendChild(el("section", { class: "setting-card wide", "aria-label": "What Gets Masked", "data-setting": "entity_policies" }, [
-      el("div", null, [
-        el("h3", { text: "What Gets Masked" }),
-        el("p", { class: "setting-desc", text: "Remove: gone for good. Mask: the AI sees a stand-in, and the real value returns on this computer. Allow: the cloud AI reads the real value." }),
-        warnEl
+    root.appendChild(el("section", { class: "set", "aria-label": "Entity Masker", "data-setting": "entity_policies" }, [
+      el("div", { class: "set-head" }, [el("h3", { text: "Entity Masker" }), warnEl]),
+      el("dl", { class: "legend-rows" }, [
+        legend("Mask", "The AI sees a stand-in. The real value returns on this computer.", 2, 3),
+        legend("Strip", "Gone for good. The AI cannot use it.", 3, 1),
+        legend("Allow", "The cloud AI reads the real value.", 1, 3)
       ]),
-      rowsEl, lockedEl
+      rowsEl
     ]));
 
     syncers.push(function () {
       var policies = ctrl.settings.entity_policies || {}, canMask = supports("entity_policies"), canStrip = supports("custom_strip_terms"), list = getWords();
       fillKeep(rowsEl, tunableLabels().map(function (lbl) {
         var cur = policies[lbl] || "mask";
-        return el("div", { class: "policy-row", "data-entity": lbl }, [el("span", { text: words(lbl) }), el("div", { class: "seg seg-s", role: "group", "aria-label": words(lbl) },
-          [["strip", "Remove"], ["mask", "Mask"], ["allow", "Allow"]].map(function (o) {
-            return el("button", { type: "button", "data-k": lbl + ":" + o[0], "data-value": o[0], "aria-pressed": String(cur === o[0]), disabled: !canMask, text: o[1], onclick: function () {
+        return el("div", { class: "mask-cell", "data-entity": lbl }, [
+          el("div", { class: "name" }, [icon(LABEL_ICONS[lbl] || "user"), words(lbl)]),
+          el("div", { class: "seg seg-s", role: "group", "aria-label": words(lbl) }, MASK_CHOICES.map(function (o) {
+            return el("button", { type: "button", "data-k": lbl + ":" + o[0], "data-value": o[0], title: words(lbl) + ": " + MASK_HELP[o[0]], "aria-pressed": String(cur === o[0]), disabled: !canMask, text: o[1], onclick: function () {
               var next = Object.assign({}, ctrl.settings.entity_policies);
               if (next[lbl] === o[0]) return;
               next[lbl] = o[0];
               save({ entity_policies: next }, { message: words(lbl) + ": " + o[1].toLowerCase() });
             } });
-          }))]);
+          }))
+        ]);
       }));
       var open = tunableLabels().filter(function (lbl) { return policies[lbl] === "allow"; });
-      fill(warnEl, !canMask ? badge("missing") : (open.length ? el("span", { class: "badge b-warn", text: "Cloud AI can read: " + open.map(words).join(", ").toLowerCase() }) : badge("masked")));
-      lockedEl.textContent = "Always removed, and you cannot change this: " + (ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"]).map(words).join(", ").toLowerCase() + ".";
+      warnEl.hidden = canMask && !open.length;
+      warnEl.textContent = !canMask ? BADGES.missing.text : "Cloud AI can read " + plural(open.length, "type", "types");
+      fill(floorEl, (ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"]).map(function (lbl) { return el("span", { class: "etag perm", text: words(lbl) }); }));
       input.disabled = addBtn.disabled = !canStrip;
       fillKeep(chipsEl, list.map(function (term) {
         return el("span", { class: "word-chip" }, [el("span", { text: term }), el("button", {
-          type: "button", "data-k": "word:" + term, "aria-label": "Stop removing " + term, text: "\u00d7",
+          type: "button", "data-k": "word:" + term, "aria-label": "Stop stripping " + term, text: "\u00d7",
           onclick: function () { save({ custom_strip_terms: getWords().filter(function (t) { return t !== term; }) }, { message: "Word removed from your list" }); }
         })]);
       }));
@@ -3010,162 +3092,649 @@ _DASHBOARD_JS = r"""
     });
   }
 
+  // ---- Stage 4: Local LLM ----
 
-  function buildBrain() {
-    var grid = byId("brain-grid");
-    BRAINS.forEach(function (b) {
-      var btn = el("button", {
-        type: "button", class: "brain-card", "data-brain": b.id,
-        onclick: function () {
-          if (activeBrain() === b) return;
-          var server = ((ctrl.advisor || {}).options || []).filter(function (o) { return o.id === b.id; })[0];
-          var patch = Object.assign({}, b.patch, (server && server.settings_patch) || {});
-          patch.default_preset = b.id === "local_only" ? "local" : "safe-frontier";
-          var alt = b.alias ? Object.assign({}, patch, { preferred_privacy_option: b.alias }) : null;
-          save(supportedPatch(patch), { altPatch: alt, message: b.title + " is on" });
-        }
-      }, [
-        el("span", { class: "brain-title", text: b.title }),
-        el("span", { class: "badges" }, b.badges.map(badge)),
-        el("dl", null, [
-          el("div", null, [el("dt", { text: "What the cloud sees" }), el("dd", { text: b.sees })]),
-          el("div", null, [el("dt", { text: "Good for" }), el("dd", { text: b.good })]),
-          el("div", null, [el("dt", { text: "Trade-off" }), el("dd", { text: b.cost })])
-        ])
-      ]);
-      grid.appendChild(btn);
-      syncers.push(function () { btn.setAttribute("aria-pressed", String(activeBrain() === b)); });
-    });
+  var SERVICES = [
+    { key: "local_chat", name: "Local LLM", url: "local_chat_url", model: "local_chat_model" },
+    { key: "local_embed", name: "Search helper", url: "local_embed_url", model: "local_embed_model" },
+    { key: "local_rerank", name: "Result sorter", url: "local_rerank_url", model: "local_rerank_model" },
+    { key: "local_vision", name: "Image reader", url: "local_vision_url", model: "local_vision_model" }
+  ];
+  var HEALTH_WORDS = {
+    online: ["Online", "is-good"], degraded: ["Slow or partly working", "is-ask"], loading: ["Starting", "is-ask"], offline: ["Offline", "is-warn"],
+    blocked: ["Address not allowed", "is-warn"], unconfigured: ["Not set up", "is-idle"], checking: ["Checking\u2026", "is-idle"]
+  };
+  var LOCAL_APPS = [["Ollama", "http://127.0.0.1:11434"], ["LM Studio", "http://127.0.0.1:1234"], ["llama.cpp", "http://127.0.0.1:8080"]];
+  var RAM_ROWS = [["8 to 16 GB", "Qwen 3 8B (Q4)", "Or Gemma 4 12B (Q4) with 16 GB"], ["24 GB", "Gemma 4 27B (Q4)", ""], ["32 GB or more", "Muse Glimmer 1.5 30B (INT4)", "Or Qwen 4 35B-A3B (Q4)"]];
+  var probing = false;
 
-    var enabled = buildSwitch({ key: "openweight_zdr_enabled", label: "Private cloud allowed", on: "This provider may receive your questions.", off: "This provider receives nothing." });
-    var input = el("input", {
-      id: "zdr-model", type: "text", class: "text-input", list: "zdr-models",
-      onchange: function () { if (input.value.trim()) save({ openweight_zdr_model: input.value.trim() }); }
+  function healthOf(key) {
+    var h = (ctrl.model_health || {})[key] || {};
+    var w = HEALTH_WORDS[probing ? "checking" : h.status] || ["Not checked yet", "is-idle"];
+    return { status: h.status || "", text: w[0] + (!probing && h.status === "online" && h.latency_ms != null ? ", " + Math.round(h.latency_ms) + " ms" : ""), cls: w[1], detail: probing ? "" : String(h.detail || "") };
+  }
+  function healthLine(key) {
+    var h = healthOf(key);
+    return el("span", { class: h.cls }, [el("span", { class: "dot" }), el("span", { text: h.text })]);
+  }
+
+  function probeModels(quiet) {
+    if (!controlApiBase) {
+      if (!quiet) showToast(state.is_demo ? "Preview only. These are example results." : "Open the dashboard in your own Privacy Shield to test this.", false);
+      return Promise.resolve();
+    }
+    probing = true;
+    renderHealth();
+    // An address you just typed must be saved before the test uses it.
+    return saveQueue.then(function () { return request(controlApiBase + "/models/probe"); }).then(function (data) {
+      probing = false;
+      ctrl.model_health = data;
+      var h = healthOf("local_chat");
+      if (!quiet) showToast(h.status === "online" ? "Local LLM answers. " + h.text + "." : "Local LLM: " + h.text.toLowerCase() + ".", h.status !== "online");
+    }, function (err) { probing = false; if (!quiet) showError(err); }).then(function () { renderHealth(); renderTips(); drawLoop(); });
+  }
+
+  function renderHealth() {
+    var chat = healthOf("local_chat"), checked = (ctrl.model_health || {}).checked_at;
+    fill(byId("llm-status"), [healthLine("local_chat"), el("span", { class: "small muted", text: checked ? "Checked " + friendlyTime(checked) : "" })]);
+    byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
+      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network." }[chat.status] || "Start your model app, then test again. Until then questions about Private Files stop, with 0 bytes sent.");
+    byId("probe-btn").setAttribute("aria-disabled", String(probing));
+    if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1).map(function (s) {
+      return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
+    }));
+    renderStatus();
+  }
+
+  function buildLocalLlm() {
+    var url = liveText("Address", "local_chat_url", "Only this computer or your private network is accepted.");
+    var model = liveText("Model ID", "local_chat_model", "The name your model app shows.", function () {
+      return (((ctrl.model_health || {}).local_chat || {}).models || []).concat((ctrl.models_catalog || {}).local_chat_models || []);
     });
-    var list = el("datalist", { id: "zdr-models" });
-    fill(byId("zdr-panel"), [
-      el("div", null, [el("label", { class: "control-label", for: "zdr-model", text: "Model" }), input, list]),
-      enabled.node
-    ]);
+    var setup = el("details", { class: "care", id: "llm-setup" }, [el("summary", { text: "Set up in 3 steps" }), el("ol", { class: "steps" }, [
+      el("li", null, el("div", null, ["Pick a model that fits your memory.", el("table", { class: "ram" }, RAM_ROWS.map(function (r) {
+        return el("tr", null, [el("th", { scope: "row", text: r[0] }), el("td", null, [el("b", { text: r[1] }), r[2]])]);
+      }))])),
+      el("li", null, el("div", null, ["Start it in your model app. Select the app to fill in its usual address.", el("div", { class: "filters" }, LOCAL_APPS.map(function (a) {
+        return el("button", { type: "button", class: "chip", text: a[0], onclick: function () { save({ local_chat_url: a[1] }, { message: a[0] + " address saved" }); } });
+      }))])),
+      el("li", null, el("div", null, ["Write the model ID below, then press Test Connection."]))
+    ])]);
+    byId("local-llm-root").appendChild(el("div", null, [setup, el("div", { class: "fields control" }, [url, model])]));
+    if (healthOf("local_chat").status && healthOf("local_chat").status !== "online") setup.open = true;
+  }
+
+  // ---- Stage 5: Gateway ----
+
+  function buildGateway() {
+    buildSettingCards("gateway-cards", CARDS.gateway);
+    var warn = el("div", { class: "soft warn", id: "zdr-warning" });
+    byId("gateway-cards").appendChild(warn);
+    buildSettingCards("zdr-cards", CARDS.zdr);
+    byId("zdr-cards").lastChild.appendChild(el("div", { class: "control" }, liveText("Model", "openweight_zdr_model", "", function () { return (ctrl.models_catalog || {}).openweight_zdr_models || []; })));
+    buildSettingCards("gate-cards", CARDS.gate);
     syncers.push(function () {
-      byId("zdr-panel").hidden = activeBrain().id !== "openweight_zdr";
-      input.disabled = !supports("openweight_zdr_model");
-      if (document.activeElement !== input) input.value = ctrl.settings.openweight_zdr_model || "";
-      fill(list, ((ctrl.models_catalog || {}).openweight_zdr_models || [ctrl.settings.openweight_zdr_model || ""]).map(function (m) { return el("option", { value: m }); }));
+      var s = ctrl.settings, llm = healthOf("local_chat").status, off = s.strict_file_policy === "route_zdr" && s.openweight_zdr_enabled === false;
+      var noLlm = s.strict_file_policy === "auto_local" && llm && llm !== "online" && llm !== "loading";
+      fill(warn, off ? [el("p", { text: "Questions about Private Files are blocked now, because the Zero-Data-Retention provider is off. Allow it below to use this route." })]
+        : (noLlm ? [el("p", { text: "Your Local LLM does not answer. Questions about Private Files stop with 0 bytes sent until it runs." })] : []));
+      warn.hidden = !off && !noLlm;
     });
   }
 
-  // ---- Ops ----
+  // ---- Stage 6: AI apps ----
+
+  var MCP_JSON = JSON.stringify({ mcpServers: { "ai-privacy-kit": { command: "privacy-gateway-v2", args: ["mcp"] } } }, null, 2);
+  var APPS = [
+    { id: "claude", name: "Claude Code", where: "Add this to .mcp.json in your project folder.", text: MCP_JSON },
+    { id: "codex", name: "Codex", where: "Add this to ~/.codex/config.toml.", text: "[mcp_servers.ai-privacy-kit]\ncommand = \"privacy-gateway-v2\"\nargs = [\"mcp\"]" },
+    { id: "opencode", name: "OpenCode", where: "Add this to opencode.json.", text: JSON.stringify({ mcp: { "ai-privacy-kit": { type: "local", command: ["privacy-gateway-v2", "mcp"], enabled: true } } }, null, 2) },
+    { id: "t3", name: "T3 Code", where: "Add this in the MCP settings of T3 Code.", text: MCP_JSON }
+  ];
+
+  function buildApps() {
+    var box = el("div"), current = APPS[0];
+    var buttons = APPS.map(function (a) { return el("button", { type: "button", "data-app": a.id, text: a.name, onclick: function () { current = a; show(); } }); });
+    function show() {
+      buttons.forEach(function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-app") === current.id)); });
+      fill(box, [el("p", { class: "control-hint", text: current.where }), copyBox(current.text, current.name + " config")], true);
+    }
+    byId("apps-root").appendChild(el("section", { class: "set", "aria-label": "Connect your AI app" }, [
+      el("h3", { text: "Connect your AI app" }),
+      el("p", { class: "set-desc", text: "Your app then works through Privacy Shield. Turn off the app\u2019s own file and shell tools, or it can still read your real files." }),
+      el("div", { class: "control" }, [el("div", { class: "seg", role: "group", "aria-label": "AI app" }, buttons), box])
+    ]));
+    show();
+    buildSettingCards("apps-root", CARDS.apps);
+  }
+
+  var AGENT_COMMANDS = [
+    "# Change my Privacy Shield settings with this tool.", "# Read the schema first. Change only what I ask. Show me the result.", "",
+    "privacy-gateway-v2 config schema", "privacy-gateway-v2 config show", "privacy-gateway-v2 config set sandbox_edit_approval=ask", "privacy-gateway-v2 config set entity_policies.ORG=strip",
+    "privacy-gateway-v2 config strip add \"Project Falcon\"", "privacy-gateway-v2 config strict list", "privacy-gateway-v2 config strict allow \"notes/public-*.md\""
+  ].join("\n");
+
+  function buildAgentHelp() {
+    var modal = byId("agent-modal");
+    byId("agent-copy-root").appendChild(copyBox(AGENT_COMMANDS, "commands for your AI agent"));
+    byId("agent-btn").addEventListener("click", function () { modal.showModal(); });
+    byId("agent-close").addEventListener("click", function () { modal.close(); });
+    modal.addEventListener("click", function (e) { if (e.target === modal) modal.close(); });
+  }
+
+  // ---- Loop diagram ----
+  // The same places and edges as on the /setup page, with your live settings in it.
+
+  var WIDE = { w: 560, h: 606, dev: [11, 11, 538, 465], ttl: [28, 34], prot: [330, 19, 206, 23],
+    proj: [24, 54, 248, 66], con: [288, 54, 248, 66], ico: function (i) { return [300 + i * 28, 90, 18]; },
+    rec: [24, 150, 176, 84], jail: [24, 256, 512, 108], jt: [84, 277], jx: [252, 277], mir: [36, 288, 240, 64], res: [292, 288, 232, 64],
+    you: [24, 402, 104, 56], gw: [196, 410, 340, 86], pill: [208, 446, 316, 38], ag: [196, 544, 340, 54], out: [24, 500],
+    e: { copy: ["M232 120V285", [250, 178, "masked copy"], [232, 174, "shield"]], conn: ["M440 120V285", [458, 178, "masked"], [440, 174, "shield"]],
+      ret: ["M60 288V237", [69, 249, "edits"]], home: ["M60 150V123", [69, 140, "real names back"]],
+      ask: ["M128 425H193", [158, 407, "prompt", "middle"], [155, 425, "shield"]], reply: ["M196 449H131", [161, 470, "reply", "middle"], [167, 449, "loop"]],
+      work: ["M236 407V355", [246, 391, "edits"], null, 1], call: ["M440 407V355", [450, 391, "calls tools"], null, 1], cloud: ["M366 499V541", [378, 525, "placeholders only"], null, 1] } };
+  var SLIM = { w: 344, h: 668, dev: [11, 11, 322, 514], ttl: [26, 33], prot: [24, 41, 206, 23],
+    proj: [20, 74, 164, 78], con: [196, 74, 128, 78], ico: function (i) { return [207 + (i % 4) * 28, 105 + (i >> 2) * 22, 17]; },
+    rec: [20, 182, 140, 84], jail: [20, 284, 304, 108], jt: [54, 305], jx: [212, 305], mir: [30, 316, 154, 66], res: [192, 316, 122, 66],
+    you: [20, 436, 80, 60], gw: [148, 440, 176, 112], pill: [157, 496, 158, 46], ag: [20, 602, 304, 56], out: [20, 552],
+    e: { copy: ["M173 152V313", [189, 192, "masked copy"], [173, 188, "shield"]], conn: ["M292 152V313", [276, 236, "masked", "end"], [292, 232, "shield"]],
+      ret: ["M42 316V269", [51, 279, "edits"]], home: ["M42 182V155", [51, 172, "real names back"]],
+      ask: ["M100 461H145", [120, 430, "prompt", "middle"], [119, 461, "shield"]], reply: ["M148 486H103", [124, 509, "reply", "middle"], [128, 486, "loop"]],
+      work: ["M162 437V385", [171, 421, "edits"], null, 1], call: ["M268 437V385", [277, 421, "tools"], null, 1], cloud: ["M250 555V599", [239, 582, "placeholders only", "end"], null, 1] } };
+  var EDGE_STAGE = { copy: 3, conn: 4, ask: 5, work: 6, call: 6, cloud: 6, ret: 7, home: 7, reply: 7 };
+  // What the Gateway does with STRICT work: icon, title, note, look.
+  var ROUTES = {
+    auto_local: ["chip", "Local LLM", "0 cloud bytes", ""], route_zdr: ["zdr", "ZDR API", "leaves device", "risk"], ask_case_by_case: ["ask", "Case by case", "0 bytes until OK", "risk"],
+    block_and_notify: ["stop", "Blocked", "0 bytes", "shut"], allow_masked: ["cloud", "Masked to cloud", "leaves device", "risk"]
+  };
+  var drawnLoop = "";
+  var spyStage = 1;
+
+  function localOnly() { return ctrl.settings.posture === "lockdown" || ctrl.settings.default_preset === "local" || sameValue("preferred_privacy_option", ctrl.settings.preferred_privacy_option, "local_only"); }
+  function on(key) { return supports(key) && ctrl.settings[key] !== "off" && ctrl.settings[key] !== false; }
+
+  function loopFacts(small) {
+    var s = ctrl.settings, names = live.mirrors.items.map(function (m) { return String(m.project_id || ""); });
+    if (!names.length && live.mirrors.state !== "ready") names = ((ctrl.mirror_status || {}).projects || []).map(function (p) { return String(p.name || p.project_id || "Folder"); });
+    var max = small ? 20 : 32, waiting = live.proposals.items.length, strict = live.mirrors.items.reduce(function (n, m) { return n + Number(m.strict_excluded_count || 0); }, 0);
+    var stale = live.mirrors.items.filter(needsSync).length, person = (s.entity_policies || {}).PERSON || "mask", route = s.strict_file_policy || "auto_local";
+    // The gateway blocks a cloud route when everything must stay local, or when the provider is off.
+    if (route !== "auto_local" && (localOnly() || (route === "route_zdr" && s.openweight_zdr_enabled === false))) route = "block_and_notify";
+    return {
+      small: small,
+      folders: !names.length ? [live.mirrors.state === "loading" ? "loading\u2026" : "no folders yet"] : (names.length > 2 ? [clip(names[0], max), "+ " + (names.length - 1) + " more"] : names.map(function (n) { return clip(n, max); })),
+      stale: stale,
+      mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], s.mirror_exclude_strict === false ? "Private Files included" : (strict ? plural(strict, "Private File", "Private Files") + " out" : "Private Files left out")],
+      tools: [on("sandbox_prefer_deterministic_tables"), on("sandbox_allow_exec"), on("image_policy_mode"), on("web_search_policy_mode"), on("browser_interaction_mode"), on("desktop_control_mode"), on("comms_personal_mode"), on("sandbox_action_approval")],
+      route: route, llm: healthOf("local_chat").status, local: localOnly(),
+      agent: on("sandbox_allow_subagents") ? (small ? "+ up to " + (s.sandbox_subagent_max_parallel || 1) + " read-only subagents" : "works in your Sandbox, + up to " + (s.sandbox_subagent_max_parallel || 1) + " subagents") : (small ? "works in your Sandbox" : "thinks in the cloud, works in your Sandbox"),
+      edit: s.sandbox_edit_approval || (s.sandbox_allow_edits === false ? "read_only" : "ask"), waiting: waiting, review: on("reconciler_review_mode"),
+      words: textList(s.custom_strip_terms).length
+    };
+  }
+
+  function drawLoop() {
+    var host = byId("loop-svg"), width = host.clientWidth;
+    if (!width && drawnLoop) return;
+    var small = width > 0 && width < 460, L = small ? SLIM : WIDE, f = loopFacts(small), key = JSON.stringify(f);
+    if (key === drawnLoop) { markLoop(); return; }
+    drawnLoop = key;
+    var focused = document.activeElement && host.contains(document.activeElement) ? document.activeElement.getAttribute("data-stage") : "";
+
+    function rect(r, cls, rx) { return svgEl("rect", { class: cls, x: r[0], y: r[1], width: r[2], height: r[3], rx: rx || 8 }); }
+    function txt(x, y, cls, text, anchor) { var a = { x: x, y: y, class: cls }; if (anchor) a["text-anchor"] = anchor; return svgEl("text", a, text); }
+    function glyph(name, x, y, size, cls) { return svgEl("path", { d: ICONS[name], class: "g " + (cls || ""), transform: "translate(" + x + " " + y + ") scale(" + size / 24 + ")" }); }
+    function num(n, r) { return [svgEl("circle", { class: "nb", cx: r[0] + 1, cy: r[1] + 1, r: 9.5 }), txt(r[0] + 1, r[1] + 5.2, "n", String(n), "middle")]; }
+    function box(r, ico, title, lines, n) {
+      return [rect(r, "bx"), glyph(ico, r[0] + 9, r[1] + 10, 15, "m"), txt(r[0] + 28, r[1] + 22, "h", title)].concat(lines.map(function (t, i) {
+        return txt(r[0] + 12, r[1] + 41 + i * 16, Array.isArray(t) ? t[1] : "s", Array.isArray(t) ? t[0] : t);
+      }), n ? num(n, r) : []);
+    }
+    function node(n, label, parts) {
+      var g = svgEl("g", { class: "node", role: "button", tabindex: "0", "data-stage": n, "aria-label": "Stage " + n + ", " + STAGES[n].short + ". " + label });
+      parts.forEach(function (p) { g.appendChild(p); });
+      g.addEventListener("click", function (e) { e.stopPropagation(); selectStage(stage === n ? 0 : n, true); });
+      g.addEventListener("keydown", function (e) {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        selectStage(stage === n ? 0 : n, true);
+      });
+      return g;
+    }
+
+    var svg = svgEl("svg", { class: "arch", viewBox: "0 0 " + L.w + " " + L.h, role: "group", "aria-label": "Privacy Shield loop with seven stages" }), defs = svgEl("defs");
+    [["loop-dim", "--muted"], ["loop-now", "--accent"]].forEach(function (m) {
+      var mk = svgEl("marker", { id: m[0], viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 9, markerHeight: 9, markerUnits: "userSpaceOnUse", orient: "auto-start-reverse" });
+      mk.appendChild(svgEl("path", { d: "M0 0L10 5L0 10z", style: "fill:var(" + m[1] + ")" }));
+      defs.appendChild(mk);
+    });
+    svg.appendChild(defs);
+
+    svg.appendChild(node(1, "Always Blocked, Never-Send Words and Entity Masker", [
+      rect(L.dev, "frame", 14), glyph("shield", L.ttl[0], L.ttl[1] - 14, 18, "m"), txt(L.ttl[0] + 24, L.ttl[1], "h", "Privacy Shield \u00b7 on your device"),
+      rect(L.prot, "tag", 11), glyph("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m"), txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always Blocked: " + (f.words ? "keys, " + plural(f.words, "word", "words") : "keys, IDs"))
+    ].concat(num(1, L.dev))));
+    svg.appendChild(node(2, "Folders: " + f.folders.join(", ") + (f.stale ? ". Sync needed" : ""), box(L.proj, "folder", "Your folders", f.folders, 2).concat(f.stale ? [txt(L.proj[0] + L.proj[2] - 11, L.proj[1] + (small ? 71 : 22), "w8", small ? "sync" : "sync needed", "end")] : [])));
+    svg.appendChild(node(3, "Masked Mirror in a closed Sandbox", [
+      rect(L.jail, "jail", 12), glyph("box", L.jt[0], L.jt[1] - 13, 16, "b"), txt(L.jt[0] + 21, L.jt[1], "j", "Sandbox"), txt(L.jx[0], L.jx[1], "x", small ? "\u2715 internet" : "\u2715 internet\u00a0\u00a0 \u2715 other files")
+    ].concat(num(3, L.jail), box(L.mir, "mirror", "Masked Mirror", f.mirror))));
+    svg.appendChild(node(4, "Safe Tools, built-in actions and Local LLM", box(L.con, "plug", "Safe Tools", [], 4).concat(
+      ["table", "term", "image", "find", "web", "desk", "chat", "act"].map(function (name, i) { var p = L.ico(i); return glyph(name, p[0], p[1], p[2], f.tools[i] ? "" : "o"); }),
+      box(L.res, "plug", small ? "Results" : "Safe Tools results", small ? ["live data,", "masked"] : ["live data, masked the same way"]))));
+
+    var r = ROUTES[f.route] || ROUTES.auto_local, p = L.pill, mid = p[1] + p[3] / 2;
+    var down = f.route === "auto_local" && f.llm && f.llm !== "online" && f.llm !== "loading";
+    if (down) r = ["chip", "Local LLM", "offline", "risk"];
+    var tone = { risk: "a", shut: "r" }[r[3]] || "m", pill = svgEl("g", { class: r[3] });
+    pill.appendChild(rect(p, "sp", 10));
+    pill.appendChild(glyph(r[0], p[0] + 9, mid - 8, 16, tone));
+    (small ? [txt(p[0] + 32, mid - 4, "s", "Private Files"), txt(p[0] + 32, mid + 13, "h", r[1] + (down ? " offline" : ""))]
+      : [txt(p[0] + 32, mid + 4, "s", "Private Files"), txt(p[0] + 108, mid + 4, "h", r[1]), txt(p[0] + p[2] - 11, mid + 4, "s", r[2], "end")]).forEach(function (t) { pill.appendChild(t); });
+    svg.appendChild(node(5, "Private Files: " + r[1] + ", " + r[2], box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill])));
+    svg.appendChild(node(6, "Your AI app and the cloud agent", box(L.you, "user", "You", ["your app"]).concat(f.local
+      ? box(L.ag, "cloud", "Cloud agent not used", ["0 bytes leave this computer"], 6) : box(L.ag, "cloud", "Cloud Frontier Agent", [f.agent], 6))));
+    svg.appendChild(node(7, f.waiting ? plural(f.waiting, "edit waits", "edits wait") + " for you" : "No edits wait", box(L.rec, "loop", "Review & Apply", [
+      f.waiting ? [plural(f.waiting, "edit", "edits") + " waiting", "w8"] : (f.edit === "read_only" ? "read-only, replies only" : "restores real details"),
+      f.review ? "local review on" : "local review off"
+    ], 7)));
+    svg.appendChild(txt(L.out[0], L.out[1], "s", "Outside your device"));
+
+    Object.keys(L.e).forEach(function (k) {
+      if ((k === "cloud" && f.local) || ((k === "ret" || k === "home") && f.edit === "read_only")) return;
+      var e = L.e[k], t = e[1], b = e[2], g = svgEl("g", { class: "wire", "data-wire": EDGE_STAGE[k] }), line = { class: "ln", d: e[0], "marker-end": "url(#loop-dim)" };
+      if (e[3]) line["marker-start"] = "url(#loop-dim)";
+      g.appendChild(svgEl("path", line));
+      g.appendChild(txt(t[0], t[1], "e", k === "work" && f.edit === "read_only" ? "reads" : t[2], t[3]));
+      if (b) { g.appendChild(svgEl("circle", { class: "nb", cx: b[0], cy: b[1], r: 10 })); g.appendChild(glyph(b[2], b[0] - 6.5, b[1] - 6.5, 13, "w")); }
+      svg.appendChild(g);
+    });
+    host.textContent = "";
+    host.appendChild(svg);
+    markLoop();
+    if (focused) { var same = host.querySelector('.node[data-stage="' + focused + '"]'); if (same) same.focus({ preventScroll: true }); }
+  }
+
+  function markLoop() {
+    var now = stage || spyStage;
+    all("#loop-svg .node").forEach(function (g) {
+      var n = Number(g.getAttribute("data-stage"));
+      g.classList.toggle("now", n === now);
+      g.setAttribute("aria-pressed", String(n === stage));
+    });
+    all("#loop-svg .wire").forEach(function (g) {
+      var hot = Number(g.getAttribute("data-wire")) === now, line = g.querySelector(".ln"), ref = "url(#" + (hot ? "loop-now" : "loop-dim") + ")";
+      g.classList.toggle("now", hot);
+      line.setAttribute("marker-end", ref);
+      if (line.hasAttribute("marker-start")) line.setAttribute("marker-start", ref);
+    });
+    all("#stage-nav button").forEach(function (b) {
+      var n = Number(b.getAttribute("data-stage"));
+      b.setAttribute("aria-pressed", String(n === stage));
+      b.classList.toggle("spy", !stage && n === spyStage);
+    });
+    byId("loop-caption").textContent = stage ? STAGES[stage].cap + " Select it again to see all stages." : "Select a part of the loop to see only its settings.";
+  }
+
+  function smooth() { return window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"; }
+
+  // Shows one stage, or all of them with 0, and brings it into view.
+  function selectStage(n, scroll) {
+    stage = n;
+    all(".stage").forEach(function (s) { s.hidden = Boolean(n) && Number(s.getAttribute("data-stage")) !== n; });
+    markLoop();
+    setHash(n ? "stage-" + n : "");
+    if (!scroll) return;
+    var top = byId("stages").getBoundingClientRect().top;
+    if (top < 0 || top > window.innerHeight * 0.55) byId("stages").scrollIntoView({ block: "start", behavior: smooth() });
+  }
+
+  function spy() {
+    if (stage || activeTab !== "configure") return;
+    var found = 1;
+    all(".stage").forEach(function (s) { if (s.getBoundingClientRect().top < window.innerHeight * 0.35) found = Number(s.getAttribute("data-stage")); });
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = 7;
+    if (found !== spyStage) { spyStage = found; markLoop(); }
+  }
+
+  function renderStatus() {
+    var a = state.analytics || {}, series = (a.daily_series || []).filter(function (d) { return d.day !== "unknown"; });
+    var today = state.is_demo && series.length ? series[series.length - 1].day : new Date().toISOString().slice(0, 10);
+    var hidden = series.reduce(function (n, d) { return d.day === today ? n + d.items_protected : n; }, 0);
+    var leaks = (a.recent_events || []).filter(function (ev) { return !ev.leak_guard_passed && ev.bytes_outbound > 0; }).length;
+    function item(name, text, cls) { return el("span", { class: cls }, [el("span", { class: "dot" }), el("span", { text: name + ": " + text })]); }
+    var chat = healthOf("local_chat");
+    fill(byId("status-strip"), [
+      item("Local LLM", chat.text.toLowerCase(), chat.cls), item("Hidden today", plural(hidden, "item", "items"), hidden ? "is-good" : "is-idle"),
+      item("Leak check", leaks ? plural(leaks, "leak", "leaks") : "0 leaks", leaks ? "is-warn" : "is-good")
+    ]);
+  }
+
+  // ---- Tips & Optimizations ----
+
+  // A tip may only change its own small setting. It can never switch a protection level or replace a list you made.
+  var UNSAFE_TIP_KEYS = ["posture", "default_preset", "preset", "preferred_privacy_option", "custom_strip_terms", "mirror_strict_allowlist", "extra_system_prompt", "browser_allowed_domains"];
+  var showAllTips = false;
+
+  function hiddenTips() { try { return JSON.parse(readPref("privacy-shield-tips") || "{}") || {}; } catch (e) { return {}; } }
+
+  function safePatch(patch) {
+    var keys = Object.keys(patch || {});
+    if (!keys.length || keys.some(function (k) { return UNSAFE_TIP_KEYS.indexOf(k) !== -1 || !supports(k); })) return null;
+    var out = clone(patch);
+    if (out.entity_policies) out.entity_policies = Object.assign({}, ctrl.settings.entity_policies, out.entity_policies);
+    return out;
+  }
+
+  function computeTips() {
+    var tips = [], s = ctrl.settings, edits = live.proposals.items.length;
+    function add(id, tone, title, text, label, run, sig) { tips.push({ id: id, tone: tone, title: title, text: text, label: label, run: run, sig: String(sig === undefined ? title : sig) }); }
+
+    if (edits) add("edits", "is-ask", plural(edits, "pending edit", "pending edits") + " waiting in Review & Apply", "Your real files change only after you apply them.", "Review edits", function () { goTo(7, "pending-title"); }, live.proposals.items.map(function (p) { return p.proposal_id; }).join());
+
+    var stale = live.mirrors.items.filter(needsSync).map(function (m) { return m.project_id; });
+    if (stale.length) {
+      add("sync", "is-ask", "Sync needed on " + plural(stale.length, "folder", "folders"), stale.length === 1 ? clip(stale[0], 40) + " still uses an older masked copy." : "These folders still use older masked copies.",
+        "Sync now", function () { goTo(2, "folders-title"); if (stale.length === 1) syncFolders(stale[0]); else syncFolders(""); }, stale.join());
+    }
+    var llm = healthOf("local_chat").status;
+    if (llm === "offline" || llm === "blocked" || llm === "degraded") {
+      add("llm", "is-warn", "Local LLM offline \u2014 fallback active", s.strict_file_policy === "auto_local" || !s.strict_file_policy ? "Questions about Private Files stop safely with 0 bytes sent. Other work continues, masked." : "Work that needs your Local LLM stops safely with 0 bytes sent.",
+        "Fix connection", function () { goTo(4, "local-llm-title"); }, llm);
+    }
+    if (s.strict_file_policy === "route_zdr" && s.openweight_zdr_enabled === false) {
+      add("zdr", "is-ask", "Questions about Private Files are blocked", "You chose a Zero-Data-Retention API, but that provider is off.", "Open Private Files route", function () { goTo(5, "stage-5-title"); }, "off");
+    }
+    (ctrl.recommendations || []).forEach(function (rec) {
+      var id = String(rec.id || "");
+      if (/^check_local_chat|^strict_route_zdr|^all_checks|^open_live/.test(id)) return;
+      var patch = safePatch(rec.patch), tone = rec.severity === "high" ? "is-warn" : (rec.severity === "medium" ? "is-ask" : "is-good"), title = plain(rec.title || "Suggestion").replace(/\(s\)/g, /^1\b/.test(rec.title) ? "" : "s"), text = plain(rec.impact || rec.detail);
+      if (patch) add(id, tone, title, text, String(rec.action_label || "Apply"), function () { save(safePatch(rec.patch), { message: title }); });
+      else if (id === "review_leak_blocks") add(id, tone, title, "Look at what was stopped. Nothing left this computer.", "See stopped requests", showStopped);
+      else if (id === "add_custom_strip_terms") add(id, tone, title, text, "Add words", function () { goTo(1, "words-title"); });
+      else if (/^check_local/.test(id)) add(id, tone, title, text, "Open model settings", function () { openAdvanced("models"); });
+      else if (/^shadow/.test(id)) add(id, tone, title, text, "See answer quality", function () { openAdvanced("quality"); });
+      else add(id, tone, title, text, "Open settings", function () { openAdvanced("routing"); });
+    });
+    if (s.posture === "lockdown") add("lockdown", "is-good", "Maximum Privacy is on", "Cloud AI and most Safe Tools are off, and some choices are locked.", "Change protection level", function () { openAdvanced("danger"); }, "on");
+    return tips;
+  }
+
+  function renderTips() {
+    var dismissed = hiddenTips(), tips = computeTips(), open = tips.filter(function (t) { return dismissed[t.id] !== t.sig; }), hiddenCount = tips.length - open.length;
+    var most = narrow() ? 2 : 3, shown = showAllTips ? open : open.slice(0, most);
+    var link = open.length > most ? el("button", { type: "button", class: "link-btn", "data-k": "tips-all", text: showAllTips ? "Show fewer" : "Show all " + open.length, onclick: function () { showAllTips = !showAllTips; renderTips(); } })
+      : (hiddenCount ? el("button", { type: "button", class: "link-btn", "data-k": "tips-back", text: "Show " + plural(hiddenCount, "hidden tip", "hidden tips"), onclick: function () { writePref("privacy-shield-tips", "{}"); renderTips(); } }) : null);
+    fillKeep(byId("tips"), [
+      el("div", { class: "tips-head" }, [icon(open.length ? "bolt" : "check"), el("h2", { style: "font-size:inherit", text: open.length ? "Tips & Optimizations" : "Tips & Optimizations: all good, no open tips" }), link]),
+      shown.length ? el("ul", { class: "tip-list" }, shown.map(function (t) {
+        return el("li", { class: "tip", "data-tip": t.id }, [
+          el("strong", null, [el("span", { class: "dot " + t.tone }), el("span", { text: t.title })]), el("p", { text: t.text }),
+          el("button", { type: "button", class: "link-btn", "data-k": "tip:" + t.id, text: t.label, onclick: t.run }),
+          el("button", { type: "button", class: "tip-x", "data-k": "hide:" + t.id, "aria-label": "Hide tip: " + t.title, text: "\u00d7", onclick: function () {
+            var d = hiddenTips();
+            d[t.id] = t.sig;
+            writePref("privacy-shield-tips", JSON.stringify(d));
+            renderTips();
+          } })
+        ]);
+      })) : null
+    ]);
+  }
+
+  // ---- Activity: threads ----
+
+  var ACTIVITY_ROUTE = "/activity?limit=50";
+  var SAME_THREAD_MS = 10 * 60 * 1000;
+  var activity = { state: liveWritable ? "loading" : "embedded", threads: null, busy: false };
+  var threadFilter = "all";
+  var threadSearch = "";
+  var selectedThread = "";
+  var threadLimit = 30;
+  var PRODUCT_WORDS = {
+    sandbox: "Notes, code and files", connector: "Messages, web and apps", ops: "Background work", vault_airlock: "Notes", airlock_proxy: "Questions from your AI apps", private_connector: "Private messages",
+    private_ops: "Background work", schema_sql: "Tables"
+  };
+
+  // Newer gateways group the log themselves. Older ones answer "not found", and the page then groups its own copy.
+  function loadActivity() {
+    if (!liveWritable || activity.busy || activity.state === "embedded") return Promise.resolve();
+    activity.busy = true;
+    return request(controlApiBase + ACTIVITY_ROUTE, undefined, true).then(function (data) {
+      activity.busy = false;
+      activity.state = Array.isArray(data.threads) ? "ready" : "embedded";
+      activity.threads = Array.isArray(data.threads) ? data.threads : null;
+      activity.events = (data.analytics || {}).recent_events || [];
+      if (Array.isArray(data.shield_events)) state.shield_events = data.shield_events;
+      renderActivity();
+    }, function (err) {
+      activity.busy = false;
+      // Not found, or only for the gateway's own computer: the embedded copy always works.
+      activity.state = err.status === 404 || err.status === 403 ? "embedded" : (activity.threads ? "ready" : "retry");
+      renderActivity();
+    });
+  }
+
+  function countItems(items, action) {
+    return items.reduce(function (out, it) { if ((it.action === "stripped") === (action === "stripped")) out[it.label] = (out[it.label] || 0) + 1; return out; }, {});
+  }
+  function hiddenList(raw) {
+    return (Array.isArray(raw) ? raw : []).filter(function (it) { return it && typeof it === "object"; }).map(function (it) {
+      return { label: String(it.label || ""), original: typeof it.original === "string" ? it.original : "", placeholder: String(it.placeholder || ""), action: it.action === "stripped" ? "stripped" : "masked" };
+    });
+  }
+  function firstOf(obj, keys) { for (var i = 0; i < keys.length; i += 1) if (obj[keys[i]] !== undefined && obj[keys[i]] !== null && obj[keys[i]] !== "") return obj[keys[i]]; }
+
+  // One request in one shape, from the audit log, the local shield log, or the gateway's own threads.
+  function normalizeTurn(ev, facts) {
+    var hidden = hiddenList(ev.hidden_items), perm = ev.permanently_removed, rev = ev.reversibly_masked, more = facts[ev.trace_id] || {};
+    if (!perm || typeof perm !== "object") perm = countItems(hidden, "stripped");
+    if (!rev || typeof rev !== "object") rev = countItems(hidden, "masked");
+    var bytes = Number(firstOf(ev, ["bytes_outbound", "bytes"]) || 0), latency = firstOf(ev, ["latency_ms"]);
+    if (latency === undefined) latency = more.latency_ms;
+    return {
+      trace: String(firstOf(ev, ["trace_id", "event_id"]) || ""), time: String(firstOf(ev, ["timestamp", "created_at"]) || ""), model: String(firstOf(ev, ["model", "selected_model"]) || more.selected_model || ""),
+      verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: plain(ev.summary || ev.status),
+      question: String(ev.question || ""), code: String(ev.error_code || more.error_code || ""), leakOk: ev.leak_guard_passed !== false, perm: perm, rev: rev, hidden: hidden, group: String(firstOf(ev, ["thread_key", "thread_id", "session_id"]) || "")
+    };
+  }
+
+  function threadFrom(turns, given) {
+    given = given || {};
+    turns.sort(function (a, b) { return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
+    var last = turns[turns.length - 1] || {}, perm = {}, rev = {}, models = [], leakOk = true, bytes = 0;
+    turns.forEach(function (t) {
+      Object.keys(t.perm).forEach(function (k) { perm[k] = (perm[k] || 0) + Number(t.perm[k] || 0); });
+      Object.keys(t.rev).forEach(function (k) { rev[k] = (rev[k] || 0) + Number(t.rev[k] || 0); });
+      if (t.model && models.indexOf(t.model) === -1) models.push(t.model);
+      if (!t.leakOk) leakOk = false;
+      bytes += t.bytes;
+    });
+    if (given.permanently_removed) perm = given.permanently_removed;
+    if (given.reversibly_masked) rev = given.reversibly_masked;
+    // The local log knows your question. The audit log has only a fixed sentence, so those threads get a short name instead.
+    var asked = turns.filter(function (t) { return t.question; }).pop(), title = String(firstOf(given, ["label", "title"]) || "");
+    if (asked) title = asked.question;
+    else if (!title || turns.some(function (t) { return t.summary === title; })) {
+      title = product(last.product) + (last.code ? ": " + last.code.replace(/_/g, " ") : (last.model ? " with " + last.model : ""));
+    }
+    return {
+      key: String(firstOf(given, ["thread_key", "thread_id"]) || (turns[0] || {}).group || (turns[0] || {}).trace || "thread"),
+      label: title,
+      start: String(given.started_at || (turns[0] || {}).time || ""), last: String(given.last_at || last.time || ""), count: Number(firstOf(given, ["request_count", "turn_count"]) || turns.length),
+      bytes: Number(firstOf(given, ["total_bytes_outbound"]) || bytes), perm: perm, rev: rev, items: Number(given.total_items_protected || 0) || sum(perm) + sum(rev),
+      models: textList(given.models).length ? textList(given.models) : models, product: last.product || "", leakOk: given.leak_guard_passed === undefined ? leakOk : given.leak_guard_passed !== false, turns: turns
+    };
+  }
+
+  function buildThreads() {
+    var audit = ((state.analytics || {}).recent_events || []), facts = Object.create(null), questions = Object.create(null), out = [];
+    audit.concat(activity.events || []).forEach(function (ev) { facts[ev.trace_id] = ev; });
+    (state.shield_events || []).forEach(function (ev) { questions[ev.event_id] = ev.summary; });
+    function turn(ev) { return normalizeTurn(Object.assign({}, ev, { question: questions[ev.trace_id || ev.event_id] }), facts); }
+    if (activity.threads) {
+      out = activity.threads.filter(function (t) { return t && typeof t === "object"; }).map(function (t) {
+        return threadFrom((firstOf(t, ["events", "turns", "queries"]) || []).map(turn), t);
+      });
+    } else {
+      var shield = Object.create(null), used = Object.create(null), groups = [], byKey = Object.create(null);
+      (state.shield_events || []).forEach(function (ev) { shield[ev.event_id] = ev; });
+      var turns = audit.map(function (ev) {
+        var match = shield[ev.trace_id];
+        if (match) used[ev.trace_id] = true;
+        return turn(match ? Object.assign({}, ev, { hidden_items: match.hidden_items }) : ev);
+      }).concat((state.shield_events || []).filter(function (ev) { return !used[ev.event_id]; }).map(turn));
+      turns.sort(function (a, b) { return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
+      turns.forEach(function (t) {
+        var key = t.group || "", at = new Date(t.time).getTime(), group = key ? byKey[key] : null;
+        if (!key) group = groups.filter(function (g) { return !g.key && g.product === t.product && at - g.at <= SAME_THREAD_MS; }).pop();
+        if (!group) { group = { key: key, product: t.product, turns: [] }; groups.push(group); if (key) byKey[key] = group; }
+        group.at = at;
+        group.turns.push(t);
+      });
+      out = groups.map(function (g) { return threadFrom(g.turns); });
+    }
+    return out.sort(function (a, b) { return a.last < b.last ? 1 : (a.last > b.last ? -1 : 0); });
+  }
+
+  function threadRoute(t) {
+    if (t.turns.length && t.turns.every(function (x) { return x.verdict === "blocked"; })) return "blocked";
+    if (t.bytes) return t.turns.length && t.turns.every(function (x) { return x.verdict === "schema_sql" || !x.bytes; }) ? "schema_sql" : "airlock_cloud";
+    return "kept_local";
+  }
+  function threadMatches(t) {
+    if (threadFilter === "hidden" && !t.items) return false;
+    if (threadFilter === "sent" && !t.bytes) return false;
+    if (threadFilter === "local" && t.bytes) return false;
+    if (threadFilter === "stopped" && !t.turns.some(function (x) { return x.verdict === "blocked" || !x.leakOk; })) return false;
+    if (!threadSearch) return true;
+    return [t.label, t.key, t.models.join(" "), PRODUCT_WORDS[t.product] || t.product, Object.keys(t.perm).concat(Object.keys(t.rev)).map(function (k) { return k + " " + words(k); }).join(" "),
+      t.turns.map(function (x) { return x.summary + " " + x.trace + " " + x.hidden.map(function (h) { return h.placeholder; }).join(" "); }).join(" ")
+    ].join(" ").toLowerCase().indexOf(threadSearch.toLowerCase()) !== -1;
+  }
+
+  function verdictBadge(v) { var m = VERDICT_META[v] || VERDICT_META.kept_local; return el("span", { class: "badge " + m.cls, text: m.label }); }
+  function routeBadge(v) { var m = VERDICT_META[v]; return el("span", { class: "badge " + m.cls, text: { airlock_cloud: "Sent", kept_local: "Local", schema_sql: "Layout" }[v] || m.label }); }
+  function leakBadge(t) {
+    return t.leakOk ? el("span", { class: "is-good", text: "\u2713 leak check" })
+      : el("span", { class: "is-warn", text: t.bytes ? "leak check failed" : "leak stopped" });
+  }
+  function countTags(map, cls) {
+    return Object.keys(map).filter(function (k) { return Number(map[k]) > 0; }).map(function (k) { return el("span", { class: "etag " + cls, title: k, text: words(k) + " " + fmtNum(map[k]) }); });
+  }
+
+  function swapRow(it) {
+    var stripped = it.action === "stripped", original;
+    // While hidden, the real text is not in the page at all, so it cannot be copied or guessed from its length.
+    if (!it.original) original = null;
+    else if (revealed) original = el("span", { class: "swap-original", text: it.original });
+    else original = el("span", { class: "swap-original blurred", "aria-label": "Hidden value", text: "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" });
+    return el("li", { class: "swap" }, [
+      el("span", { class: "swap-kind", text: words(it.label) }), original, original ? el("span", { class: "swap-arrow", "aria-label": "became", text: "\u2192" }) : null,
+      el("span", { class: "swap-placeholder" + (stripped ? " stripped" : ""), text: stripped ? "stripped" : (it.placeholder || "masked") })
+    ]);
+  }
+  function uniqueItems(t, action) {
+    var seen = Object.create(null), out = [];
+    t.turns.forEach(function (x) {
+      x.hidden.forEach(function (it) {
+        var key = it.label + "|" + it.placeholder + "|" + it.original;
+        if (it.action !== action || seen[key]) return;
+        seen[key] = true;
+        out.push(it);
+      });
+    });
+    return out;
+  }
+
+  function threadDetail(t) {
+    if (!t) return [el("p", { class: "muted", text: "Select a thread to see what was hidden in it." })];
+    var gone = uniqueItems(t, "stripped"), masked = uniqueItems(t, "masked"), nPerm = sum(t.perm), nRev = sum(t.rev);
+    return [
+      el("div", null, [
+        el("h3", { id: "thread-title", tabindex: "-1", text: t.label }),
+        el("div", { class: "facts" }, [
+          el("span", { text: friendlyTime(t.start) + (t.count > 1 && t.start !== t.last ? " to " + friendlyTime(t.last) : "") }), el("span", { text: plural(t.count, "turn", "turns") }),
+          el("span", { text: product(t.product) }), el("span", null, el("strong", { text: sentText(t.bytes) })), leakBadge(t)
+        ])
+      ]),
+      nPerm || nRev ? el("p", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : el("p", { class: "muted small", text: "No private details were found in this thread." }),
+      !t.turns.some(function (x) { return x.question; }) && t.turns.length ? el("p", { class: "small", text: t.turns[t.turns.length - 1].summary }) : null,
+      nPerm ? el("div", { "data-part": "stripped" }, [
+        el("h4", { text: plural(nPerm, "item", "items") + " stripped for good" }), el("div", { class: "tags" }, countTags(t.perm, "perm")),
+        gone.length ? el("ul", { class: "swap-list", style: "margin-top:9px" }, gone.map(swapRow)) : null
+      ]) : null,
+      nRev ? el("div", { "data-part": "masked" }, [
+        el("h4", { text: plural(nRev, "item", "items") + " masked, then put back here" }), el("div", { class: "tags" }, countTags(t.rev, "rev")),
+        masked.length ? el("ul", { class: "swap-list", style: "margin-top:9px" }, masked.map(swapRow)) : null
+      ]) : null,
+      nPerm + nRev && !gone.length && !masked.length ? el("p", { class: "small muted", text: "Only counts are stored for this thread. Privacy Shield keeps the values in memory for recent questions only." }) : null,
+      el("div", null, [el("h4", { text: t.count > 1 ? "Turns" : "Request" }), el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
+        el("thead", null, el("tr", null, ["Time", "Model", "Result", "Hidden details", "Latency"].map(function (h) { return el("th", { text: h }); }))),
+        el("tbody", null, t.turns.map(function (x) {
+          return el("tr", { title: x.trace }, [
+            el("td", { class: "nowrap", text: friendlyTime(x.time) }), el("td", { text: x.model || "none" }), el("td", null, verdictBadge(x.verdict)),
+            el("td", { class: "nowrap", text: fmtNum(sum(x.perm) + sum(x.rev)) }), el("td", { class: "nowrap", text: x.latency == null ? "-" : fmtNum(Math.round(x.latency)) + " ms" })
+          ]);
+        }))
+      ]))])
+    ];
+  }
+
+  function narrow() { return window.matchMedia("(max-width: 899px)").matches; }
+
+  function renderThreads() {
+    var list = byId("thread-list"), pane = byId("thread-detail"), threads = buildThreads(), shown = threads.filter(threadMatches), slim = narrow();
+    var any = threads.some(function (t) { return t.turns.some(function (x) { return x.hidden.some(function (h) { return h.original; }); }); });
+    byId("blur-btn").hidden = !any;
+    byId("blur-btn").setAttribute("aria-pressed", String(revealed));
+    byId("blur-label").textContent = revealed ? "Hide real values" : "Reveal real values";
+    byId("clear-shield-btn").hidden = !(Array.isArray(state.shield_events) && state.shield_events.length);
+    byId("thread-count").textContent = shown.length === threads.length ? plural(threads.length, "thread", "threads") : shown.length + " of " + plural(threads.length, "thread", "threads");
+    byId("thread-note").textContent = (activity.threads ? "Privacy Shield groups these by conversation." : "Grouped by app and time, because this log holds no conversation IDs.") +
+      (any ? " Real values stay on this computer." : "");
+    all("[data-thread-filter]").forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-thread-filter") === threadFilter); b.setAttribute("aria-pressed", String(b.getAttribute("data-thread-filter") === threadFilter)); });
+
+    var picked = shown.filter(function (t) { return t.key === selectedThread; })[0];
+    if (!picked && !slim) picked = shown.filter(function (t) { return t.items; })[0] || shown[0];
+    var nodes = [], at = list.scrollTop;
+    if (activity.state === "loading" && !threads.length) nodes = [skeleton(), skeleton()];
+    shown.slice(0, threadLimit).forEach(function (t) {
+      var now = picked === t;
+      nodes.push(el("button", {
+        type: "button", class: "thread", "data-k": "thread:" + t.key, "data-thread": t.key, "aria-expanded": String(now), "aria-controls": "thread-detail",
+        onclick: function () { selectedThread = now && narrow() ? "" : t.key; renderThreads(); }
+      }, [
+        el("b", { text: clip(t.label, 110) }), el("time", { datetime: t.last, text: friendlyTime(t.last) }),
+        el("span", { class: "meta" }, [routeBadge(threadRoute(t)), el("span", { text: plural(t.items, "item", "items") + " hidden" }), t.count > 1 ? el("span", { text: plural(t.count, "turn", "turns") }) : null, leakBadge(t)])
+      ]));
+      if (slim && now) nodes.push(el("div", { class: "thread-detail" }, threadDetail(t)));
+    });
+    if (shown.length > threadLimit) nodes.push(el("button", { type: "button", class: "btn-quiet", "data-k": "threads-more", text: "Show more", onclick: function () { threadLimit += 30; renderThreads(); } }));
+    if (!nodes.length) nodes.push(el("div", { class: "empty", text: threads.length ? "No threads match this search." : "Nothing yet. Ask your AI something that contains a name or an email address, and you see here what stayed private." }));
+    fillKeep(list, nodes);
+    list.scrollTop = at;
+    fill(pane, slim ? null : threadDetail(picked));
+  }
+
+  function clearShieldLog() {
+    function cleared(text) {
+      state.shield_events = [];
+      if (activity.threads) activity.threads.forEach(function (t) { (t.events || []).forEach(function (ev) { ev.hidden_items = []; }); });
+      renderActivity();
+      showToast(text, false);
+    }
+    if (!liveWritable) { cleared("Examples cleared. Reload the page to see them again."); return; }
+    postFirst([controlApiBase + "/shield-events/clear", "/api/shield-events/clear"], {}).then(function () { cleared("Hidden values cleared from this computer\u2019s memory"); loadActivity(); })
+      .catch(function (err) { showToast("Log not cleared. " + err.message, true); });
+  }
+
+  // ---- Activity: numbers, charts and the full log ----
 
   function statPair(k, v) {
     return el("div", { class: "stat-pair" }, [el("span", { class: "muted", text: k }), el("span", { class: "stat-v", text: v })]);
   }
-  function bigCard(label, value, sub) {
-    return el("div", { class: "card" }, [
-      el("div", { class: "card-hint", text: label }), el("div", { class: "big-num", text: value }), el("div", { class: "card-hint", text: sub })
-    ]);
-  }
-
-  function probeModels(quiet) {
-    if (!controlApiBase) return Promise.resolve();
-    return request(controlApiBase + "/models/probe").then(function (data) {
-      ctrl.model_health = data;
-      renderStatus();
-      renderHealth();
-      if (!quiet) showToast("Local models checked", false);
-    }).catch(function (err) { if (!quiet) showError(err); });
-  }
-
-  function renderHealth() {
-    var health = ctrl.model_health || {};
-    var wordsFor = { online: ["Online", "is-good"], degraded: ["Slow or partly working", "is-ask"], loading: ["Starting", "is-ask"], offline: ["Offline", "is-warn"], blocked: ["Address not allowed", "is-warn"], unconfigured: ["Not set up", "is-idle"] };
-    fill(byId("health-grid"), SERVICES.map(function (s) {
-      var h = health[s.key] || {};
-      var w = wordsFor[h.status] || ["Not checked yet", "is-idle"];
-      return el("div", { class: "card" }, [
-        el("h3", { class: "card-title", text: s.name }),
-        el("div", { class: "status-v " + w[1] }, [el("span", { class: "dot" }), el("span", { text: w[0] + (h.latency_ms != null ? ", " + h.latency_ms + " ms" : "") })]),
-        el("div", { class: "card-hint", text: ctrl.settings[s.model] || "No model chosen" })
-      ]);
-    }));
-    byId("health-time").textContent = health.checked_at ? "Checked " + friendlyTime(health.checked_at) : "";
-  }
-
-  function renderMirrors() {
-    var m = ctrl.mirror_status;
-    var nodes = [
-      statPair("New projects", ctrl.settings.mirror_auto_onboard_projects === undefined ? "Not reported" : (ctrl.settings.mirror_auto_onboard_projects ? "Added automatically" : "Added by you")),
-      statPair("Top-secret files", ctrl.settings.mirror_exclude_strict === false ? "Included, masked" : "Left out"),
-      statPair("Copy type", ctrl.settings.mirror_mode === "ephemeral" ? "New copy for each question" : "One copy for each project")
-    ];
-    if (m && typeof m === "object") {
-      if (m.last_sync_at) nodes.push(statPair("Last sync", friendlyTime(m.last_sync_at)));
-      (Array.isArray(m.projects) ? m.projects : []).slice(0, 20).forEach(function (p) {
-        nodes.push(statPair(String(p.name || "Project"), String(p.status || "ready") + (p.files != null ? ", " + plural(Number(p.files), "file", "files") : "")));
-      });
-    } else {
-      nodes.push(el("p", { class: "card-hint", text: "This gateway does not report sync times." }));
-    }
-    fill(byId("mirror-box"), nodes);
-  }
-
-  function renderQuality() {
-    var sh = ctrl.shadow_ab_summary;
-    var box = byId("quality-box");
-    if (!sh || !(sh.total_runs > 0)) {
-      fill(box, el("p", { class: "muted", text: "No background quality runs yet. When they run, you see here how masked answers compare with direct answers." }));
-    } else {
-      fill(box, el("div", { class: "grid-3" }, [
-        bigCard("Notes found", sh.mean_vault_recall_pct != null ? sh.mean_vault_recall_pct + "%" : "-", plural(sh.total_runs, "run", "runs") + " compared"),
-        bigCard("Complete / accurate", (sh.mean_completeness != null ? sh.mean_completeness : "-") + " / " + (sh.mean_accuracy != null ? sh.mean_accuracy : "-"), "Out of 10, against a direct answer"),
-        bigCard("Names not restored", String(sh.unrestored_placeholder_runs || 0), "Runs that still showed a stand-in")
-      ]));
-    }
-    var rows = (ctrl.advisor || {}).benchmarks || [];
-    byId("bench-details").hidden = !rows.length;
-    fill(byId("bench-body"), rows.map(function (r) {
-      return el("tr", null, [
-        el("td", { text: r.surface || "" }), el("td", { text: r.local || "-" }), el("td", { text: r.openweight_zdr || "-" }),
-        el("td", { text: r.masked_frontier || "-" }),
-        el("td", null, [el("strong", { text: r.winner_label || r.winner || "" }), el("div", { class: "card-hint", text: r.guidance || "" })])
-      ]);
-    }));
-  }
-
-  function renderRecommendations() {
-    var recs = ctrl.recommendations || [];
-    if (!recs.length) {
-      fill(byId("recs-root"), el("p", { class: "muted", text: "No suggestions right now." }));
-      return;
-    }
-    fill(byId("recs-root"), recs.map(function (rec) {
-      var sev = rec.severity || "info";
-      var actions = rec.patch && rec.action_label ? el("div", { class: "filters" }, [
-        el("button", {
-          type: "button", class: "btn-primary", disabled: !liveWritable, text: rec.action_label,
-          onclick: function () {
-            request(controlApiBase + "/recommendations/apply", { recommendation_id: rec.id, patch: rec.patch }).then(function (data) {
-              applyState(data);
-              showToast("Saved", false, undoLast);
-            }).catch(showError);
-          }
-        }),
-        el("button", { type: "button", class: "btn", disabled: !liveWritable, text: "Compare first", onclick: function () { runAb({ candidate_patch: rec.patch, label_b: rec.action_label }); openAdvanced("ab"); } })
-      ]) : null;
-      return el("div", { class: "rec-card" }, [
-        el("div", { class: "rec-body" }, [
-          el("span", { class: "badge " + (sev === "high" ? "b-warn" : (sev === "medium" ? "b-ask" : "b-masked")), text: sev === "high" ? "Important" : (sev === "medium" ? "Worth a look" : "Tip") }),
-          el("h4", { text: rec.title }), el("p", { class: "small muted", text: rec.detail }), el("p", { class: "small", text: rec.impact || "" })
-        ]), actions
-      ]);
-    }));
-  }
-
-  function svgEl(tag, attrs, text) {
-    var n = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    Object.keys(attrs || {}).forEach(function (k) { n.setAttribute(k, attrs[k]); });
-    if (text !== undefined) n.textContent = text;
-    return n;
+  function kpi(label, value, sub) {
+    return el("div", { class: "kpi" }, [el("div", { class: "small", text: label }), el("div", { class: "big-num", text: value }), el("div", { class: "card-hint", text: sub })]);
   }
 
   function renderTimeline(series) {
@@ -3183,7 +3752,7 @@ _DASHBOARD_JS = r"""
     var step = plotW / days.length, barW = Math.max(12, Math.min(38, step * 0.58));
     days.forEach(function (d, i) {
       var x = L + i * step + (step - barW) / 2, y = base, g = svgEl("g");
-      g.appendChild(svgEl("title", {}, d.day + ": " + d.total + " requests, " + d.blocked + " stopped, " + d.kept_local + " stayed here, " + d.airlock_cloud + " sent masked, " + d.schema_sql + " table layout only, " + d.items_protected + " items hidden"));
+      g.appendChild(svgEl("title", {}, d.day + ": " + d.total + " requests, " + d.blocked + " stopped, " + d.kept_local + " kept local, " + d.airlock_cloud + " sent (masked), " + d.schema_sql + " table layout only, " + d.items_protected + " items hidden"));
       [["kept_local", "c-local"], ["schema_sql", "c-schema"], ["airlock_cloud", "c-cloud"], ["blocked", "c-blocked"], ["error", "c-error"]].forEach(function (st) {
         if (!d[st[0]]) return;
         var h = (d[st[0]] / max) * plotH;
@@ -3198,7 +3767,7 @@ _DASHBOARD_JS = r"""
 
   function renderEntityBars() {
     var a = state.analytics || {}, nodes = [];
-    var groups = [["Removed for good", a.permanently_removed_by_type || {}, "c-blocked"], ["Replaced, then restored on this computer", a.reversibly_masked_by_type || {}, "c-local"]];
+    var groups = [["Stripped for good", a.permanently_removed_by_type || {}, "c-blocked"], ["Masked, then put back on this computer", a.reversibly_masked_by_type || {}, "c-local"]];
     var max = 1;
     groups.forEach(function (g) { Object.keys(g[1]).forEach(function (k) { max = Math.max(max, g[1][k]); }); });
     groups.forEach(function (g) {
@@ -3207,7 +3776,7 @@ _DASHBOARD_JS = r"""
       if (!keys.length) nodes.push(el("div", { class: "card-hint", text: "Nothing yet." }));
       keys.forEach(function (k) {
         nodes.push(el("button", {
-          type: "button", class: "bar-row", "aria-pressed": String(filterEntity === k), title: k,
+          type: "button", class: "bar-row", "data-k": "bar:" + k, "aria-pressed": String(filterEntity === k), title: k,
           onclick: function () { filterEntity = filterEntity === k ? "" : k; renderEntityBars(); renderLog(); }
         }, [
           el("span", { text: words(k) }),
@@ -3216,7 +3785,7 @@ _DASHBOARD_JS = r"""
         ]));
       });
     });
-    fill(byId("entity-bars"), nodes);
+    fillKeep(byId("entity-bars"), nodes);
   }
 
   function renderBreakdowns() {
@@ -3231,9 +3800,8 @@ _DASHBOARD_JS = r"""
       ]);
     }) : el("p", { class: "muted small", text: "Nothing was stopped." }));
 
-    var tiers = { tier0_schema_exec: "Table layout only", tier1_local: "On this computer", tier3a_airlock: "Masked cloud" };
     var nodes = [];
-    [["", a.by_tier, tiers], ["By product", a.by_product, {}], ["By sensitivity", a.by_sensitivity, {}], ["By provider", a.by_provider, {}]].forEach(function (g) {
+    [["", a.by_tier, TIER_WORDS], ["By product", a.by_product, PRODUCT_WORDS], ["By sensitivity", a.by_sensitivity, LEVEL_WORDS], ["By provider", a.by_provider, {}]].forEach(function (g) {
       var keys = Object.keys(g[1] || {});
       if (!keys.length) return;
       if (g[0]) nodes.push(el("div", { class: "group-title", text: g[0] }));
@@ -3243,10 +3811,10 @@ _DASHBOARD_JS = r"""
 
     var k = a.kpis || {};
     fill(byId("kpi-grid"), [
-      bigCard("Private items hidden", fmtNum(k.total_items_protected), fmtNum(k.permanently_removed_total) + " removed, " + fmtNum(k.reversibly_masked_total) + " replaced"),
-      bigCard("Stayed on this computer", fmtNum(k.zero_egress_requests), "Of " + fmtNum(k.total_requests) + " requests (" + (k.local_protection_pct || 0) + "%)"),
-      bigCard("Risky requests stopped", fmtNum(k.hard_blocked_requests), (k.leak_guard_pass_pct == null ? 100 : k.leak_guard_pass_pct) + "% passed the leak check"),
-      bigCard("Rows and messages kept", fmtNum((k.table_rows_kept_local || 0) + (k.private_messages_filtered || 0)), fmtBytes(k.total_bytes_outbound) + " of masked text sent in total")
+      kpi("Private items hidden", fmtNum(k.total_items_protected), fmtNum(k.permanently_removed_total) + " stripped, " + fmtNum(k.reversibly_masked_total) + " masked"),
+      kpi("Kept local", fmtNum(k.zero_egress_requests) + " of " + fmtNum(k.total_requests), "requests with 0 bytes sent"),
+      kpi("Sent to the cloud", fmtNum(Number(k.total_requests || 0) - Number(k.zero_egress_requests || 0)) + " of " + fmtNum(k.total_requests), "requests with private details hidden"),
+      kpi("Stopped", fmtNum(k.hard_blocked_requests), (k.leak_guard_pass_pct == null ? 100 : k.leak_guard_pass_pct) + "% passed the leak check")
     ]);
   }
 
@@ -3268,9 +3836,9 @@ _DASHBOARD_JS = r"""
   function renderLog() {
     var events = (state.analytics || {}).recent_events || [];
     var shown = events.filter(eventMatches);
-    byId("log-count").textContent = shown.length + " of " + events.length + " requests" + (filterEntity ? ", only with " + words(filterEntity).toLowerCase() : "");
+    byId("log-count").textContent = shown.length + " of " + plural(events.length, "request", "requests") + (filterEntity ? ", only with " + words(filterEntity).toLowerCase() : "");
     var rows = [];
-    shown.forEach(function (ev) {
+    shown.slice(0, logLimit).forEach(function (ev) {
       var vm = VERDICT_META[ev.verdict] || VERDICT_META.kept_local;
       var tags = [];
       function add(map, cls) {
@@ -3284,156 +3852,156 @@ _DASHBOARD_JS = r"""
       var open = expandedTrace === ev.trace_id;
       rows.push(el("tr", null, [
         el("td", null, el("button", {
-          type: "button", class: "link-btn", "aria-expanded": String(open), text: fmtTime(ev.timestamp),
+          type: "button", class: "link-btn", "data-k": "log:" + ev.trace_id, "aria-expanded": String(open), text: fmtTime(ev.timestamp),
           onclick: function () { expandedTrace = open ? "" : ev.trace_id; renderLog(); }
         })),
         el("td", null, el("span", { class: "badge " + vm.cls, text: vm.label })),
         el("td", null, el("div", { class: "tags" }, tags)),
-        el("td", { class: "nowrap", text: fmtBytes(ev.bytes_outbound) }),
-        el("td", { text: ev.summary || ev.status })
+        el("td", { text: plain(ev.summary || ev.status) })
       ]));
       if (open) {
-        rows.push(el("tr", null, el("td", { colspan: "5" }, el("dl", { class: "receipt" }, [
-          ["Trace ID", ev.trace_id], ["Sensitivity", ev.sensitivity], ["Route and guarantee", ev.tier + ", " + (ev.trust_guarantee || "none")],
+        rows.push(el("tr", null, el("td", { colspan: "4" }, el("dl", { class: "receipt" }, [
+          ["Trace ID", ev.trace_id], ["Sensitivity", LEVEL_WORDS[ev.sensitivity] || ev.sensitivity], ["Route and guarantee", (TIER_WORDS[ev.tier] || ev.tier) + ", " + (PROMISE_WORDS[ev.trust_guarantee] || ev.trust_guarantee || "none")],
           ["Model and providers", (ev.selected_model || "none") + ", " + ((ev.providers || []).join(", ") || "none")],
-          ["Product and step", ev.product + (ev.gate_action ? ", " + ev.gate_action : "")], ["Time taken", Math.round(ev.latency_ms || 0) + " ms"],
+          ["Product and step", product(ev.product) + (ev.gate_action ? ", " + (STEP_WORDS[ev.gate_action] || ev.gate_action) : "")], ["Text sent", fmtBytes(ev.bytes_outbound)], ["Time taken", Math.round(ev.latency_ms || 0) + " ms"],
           ["Stop code", ev.error_code || "none"], ["Leak check", ev.leak_guard_passed ? "Passed" : "Failed, request stopped"],
-          ["Notes", ((ev.warnings || []).join("; ") || "none") + (Object.keys(ev.blocked_tiers || {}).length ? " " + JSON.stringify(ev.blocked_tiers) : "")]
+          ["Notes", [].concat((ev.warnings || []).map(plain), Object.keys(ev.blocked_tiers || {}).map(function (k) { return (TIER_WORDS[k] || k) + ": " + String(ev.blocked_tiers[k]).replace(/_/g, " "); })).join("; ") || "none"]
         ].map(function (p) { return el("div", null, [el("dt", { text: p[0] }), el("dd", { text: String(p[1] || "-") })]); })))));
       }
     });
-    if (!rows.length) rows.push(el("tr", null, el("td", { colspan: "5", class: "muted", text: "No requests match these filters." })));
-    fill(byId("log-body"), rows);
+    if (!rows.length) rows.push(el("tr", null, el("td", { colspan: "4", class: "muted", text: "No requests match these filters." })));
+    fillKeep(byId("log-body"), rows);
+    byId("log-more").hidden = shown.length <= logLimit;
   }
 
   function syncFilterChips() {
-    document.querySelectorAll(".chip[data-filter]").forEach(function (n) {
-      n.classList.toggle("active", n.getAttribute("data-filter") === filterVerdict);
+    all(".chip[data-filter]").forEach(function (n) {
+      var now = n.getAttribute("data-filter") === filterVerdict;
+      n.classList.toggle("active", now);
+      n.setAttribute("aria-pressed", String(now));
     });
   }
 
+  function showStopped() {
+    filterVerdict = "blocked";
+    syncFilterChips();
+    switchTab("activity");
+    byId("log-title").scrollIntoView({ block: "start", behavior: smooth() });
+    byId("log-title").focus({ preventScroll: true });
+  }
+
+  // This tab is drawn only while it is open.
+  function renderActivity() {
+    if (activeTab !== "activity") return;
+    renderThreads();
+    renderBreakdowns();
+    renderTimeline((state.analytics || {}).daily_series);
+    renderEntityBars();
+    renderLog();
+    byId("generated-at").textContent = (state.analytics || {}).generated_at ? "Updated " + friendlyTime(state.analytics.generated_at) : "";
+  }
+
   // ---- Advanced settings ----
-
-  function setDraft(key, val) {
-    draft[key] = val;
-    dirty[key] = true;
-    syncSaveBar();
-  }
-
-  function syncSaveBar() {
-    var n = Object.keys(dirty).length, btn = byId("advanced-save");
-    if (!btn) return;
-    btn.disabled = !liveWritable || !n;
-    byId("advanced-note").textContent = !liveWritable ? "Preview only. Changes here are not saved." : (n ? "You have unsaved changes." : "Everything is saved.");
-  }
+  // Every control here saves at once, like the rest of the page.
 
   function field(label, control, help, valueEl) {
-    return el("div", { class: "field-row" }, [
+    return el("div", null, [
       el("label", null, [el("span", { class: "field-label" }, [el("span", { text: label }), valueEl || null]), control]),
       help ? el("div", { class: "field-help", text: help }) : null
     ]);
   }
-  function selectField(label, key, options, help) {
-    var sel = el("select", { class: "select-input", "data-advanced": key, disabled: !supports(key), onchange: function () { setDraft(key, sel.value); } },
+  function onChange(key, value) {
+    var patch = {};
+    patch[key] = value;
+    if (JSON.stringify(value) !== JSON.stringify(ctrl.settings[key])) save(patch);
+  }
+  // Follows the saved value, but never while you are typing in it.
+  function follow(node, key, show) {
+    syncers.push(function () {
+      node.disabled = Boolean(lockReason(key));
+      node.title = lockReason(key);
+      if (document.activeElement !== node) show(ctrl.settings[key]);
+    });
+  }
+  function liveSelect(label, key, options, help) {
+    var sel = el("select", { class: "select-input", "data-advanced": key, onchange: function () { onChange(key, sel.value); } },
       options.map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
-    sel.value = draft[key];
+    follow(sel, key, function (v) { sel.value = (options.filter(function (o) { return sameValue(key, o[0], v); })[0] || [""])[0]; });
     return field(label, sel, help);
   }
-  function checkField(label, key) {
-    var box = el("input", { type: "checkbox", "data-advanced": key, checked: draft[key] === true, disabled: !supports(key), onchange: function () { setDraft(key, box.checked); } });
-    return el("label", { class: "check-row" }, [box, el("span", { text: label })]);
-  }
-  function rangeField(label, key, min, max, step, help) {
-    var out = el("span", { class: "mono", text: String(draft[key]) });
-    var input = el("input", { type: "range", class: "range-input", "data-advanced": key, min: min, max: max, step: step, disabled: !supports(key), oninput: function () {
-      setDraft(key, Number(input.value));
-      out.textContent = input.value;
-    } });
-    input.value = draft[key];
+  function liveRange(label, key, min, max, step, help, unit) {
+    var out = el("span", { class: "mono" });
+    var input = el("input", { type: "range", class: "range-input", "data-advanced": key, min: min, max: max, step: step,
+      oninput: function () { out.textContent = input.value + (unit || ""); }, onchange: function () { onChange(key, Number(input.value)); } });
+    syncers.push(function () {
+      input.disabled = Boolean(lockReason(key));
+      input.value = ctrl.settings[key];
+      out.textContent = (ctrl.settings[key] === undefined ? "-" : ctrl.settings[key]) + (unit || "");
+    });
     return field(label, input, help, out);
   }
-  function textField(label, key, help, options) {
-    var isList = Array.isArray(draft[key]);
-    var input = el("input", { type: "text", class: "text-input", "data-advanced": key, disabled: !supports(key), value: isList ? draft[key].join(", ") : (draft[key] || ""), oninput: function () {
-      setDraft(key, isList ? input.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : input.value.trim());
+  function liveText(label, key, help, options) {
+    var isList = Array.isArray(ctrl.settings[key]);
+    var input = el("input", { type: "text", class: "text-input", "data-advanced": key, autocomplete: "off", spellcheck: "false", onchange: function () {
+      onChange(key, isList ? input.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : input.value.trim());
     } });
+    follow(input, key, function (v) { input.value = isList ? textList(v).join(", ") : (v || ""); });
     var node = field(label, input, help);
-    if (options && options.length) {
+    if (options) {
+      var list = el("datalist", { id: "dl-" + key });
       input.setAttribute("list", "dl-" + key);
-      node.appendChild(el("datalist", { id: "dl-" + key }, options.map(function (m) { return el("option", { value: m }); })));
+      node.appendChild(list);
+      syncers.push(function () {
+        fill(list, options().filter(function (m, i, whole) { return typeof m === "string" && m && whole.indexOf(m) === i; }).map(function (m) { return el("option", { value: m }); }));
+      });
     }
     return node;
   }
-  function section(id, title, children) {
-    var d = el("details", { class: "adv-section", "data-section": id, open: Boolean(openSections[id]), ontoggle: function () { openSections[id] = d.open; } }, [
-      el("summary", { text: title }), el("div", { class: "adv-body" }, children)
-    ]);
-    return d;
+  function liveCheck(label, key, onText, offText) { return buildSwitch({ key: key, label: label, on: onText, off: offText }); }
+
+  function section(id, title, note, children) {
+    return el("details", { class: "adv-section", id: "adv-" + id, "data-section": id }, [el("summary", null, [title, el("span", { text: note })]), el("div", { class: "adv-body" }, children)]);
   }
 
-  function applyPosture(key) {
-    var p = (ctrl.posture_presets || {})[key];
-    if (!p) return;
-    Object.keys(p).forEach(function (k) {
-      if (k === "title" || k === "tagline") return;
-      setDraft(k, k === "entity_policies" ? Object.assign({}, draft.entity_policies, p[k]) : p[k]);
-    });
-    setDraft("posture", key);
-    renderAdvanced();
-  }
-
-  function policySection() {
-    var policies = draft.entity_policies || {}, count = { strip: 0, mask: 0, allow: 0 };
-    tunableLabels().forEach(function (lbl) { count[policies[lbl] || "mask"] += 1; });
-    function pointer(key, title, text, target) {
-      return el("div", { "data-advanced": key }, [
-        el("h4", { text: title }), el("p", { class: "field-help", text: text }),
-        el("button", { type: "button", class: "btn-quiet", text: "Open in Sandbox", onclick: function () { goTo(target); } })
-      ]);
-    }
-    return section("policies", "What gets hidden", el("div", { class: "grid-2" }, [
-      pointer("entity_policies", "What Gets Masked", count.strip + " removed, " + count.mask + " masked, " + count.allow + " allowed.", "masking-title"),
-      pointer("custom_strip_terms", "Never-Send Words", plural((draft.custom_strip_terms || []).length, "word", "words") + " on your list.", "masking-title")
-    ]));
-  }
-
-  function promptSection() {
-    var count = el("span", { class: "mono", text: (draft.extra_system_prompt || "").length + " / 2000" });
-    var area = el("textarea", { class: "textarea-input", maxlength: "2000", "data-advanced": "extra_system_prompt", value: draft.extra_system_prompt || "", oninput: function () {
-      setDraft("extra_system_prompt", area.value);
-      count.textContent = area.value.length + " / 2000";
-    } });
+  function promptField() {
+    var count = el("span", { class: "mono" }), key = "extra_system_prompt";
+    var area = el("textarea", { class: "textarea-input", maxlength: "2000", "data-advanced": "extra_system_prompt",
+      oninput: function () { count.textContent = area.value.length + " / 2000"; }, onchange: function () { onChange(key, area.value.trim()); } });
+    follow(area, key, function (v) { area.value = v || ""; count.textContent = area.value.length + " / 2000"; });
     var snippets = [
       ["Keep health and legal here", "Never summarize personal health, medical, or legal disputes for cloud models; keep those details local."],
       ["Short, direct answers", "Keep replies concise, direct, and structured with clear next actions."],
       ["Never guess hidden values", "Preserve every <<...>> placeholder and [REDACTED] marker verbatim without guessing original values."]
     ];
-    return section("prompt", "Extra instruction for your AI", [
-      field("Instruction", area, "This can make privacy stricter. It can never switch off the leak check.", count),
+    return [
+      field("Instruction", area, "This can make privacy stricter. It can never switch off the leak check. It is saved when you leave the box.", count),
       el("div", { class: "filters" }, snippets.map(function (s) {
         return el("button", { type: "button", class: "chip", text: "+ " + s[0], onclick: function () {
-          setDraft("extra_system_prompt", ((draft.extra_system_prompt || "").trim() + "\n" + s[1]).trim());
-          renderAdvanced();
+          if (area.value.indexOf(s[1]) !== -1 || lockReason(key)) return;
+          onChange(key, (area.value.trim() + "\n" + s[1]).trim().slice(0, 2000));
         } });
       }))
-    ]);
+    ];
   }
 
-  function modelSection() {
-    var cat = ctrl.models_catalog || {}, health = ctrl.model_health || {};
-    var groups = SERVICES.map(function (s) {
-      var known = ((health[s.key] || {}).models || []).concat(cat[s.key + "_models"] || []);
-      return el("div", null, [textField(s.name + " address", s.url), textField(s.name + " ID", s.model, "", known)]);
-    });
-    groups.push(textField("Daily summary model ID", "local_digest_model", "", cat.local_chat_models));
-    groups.push(textField("Cloud model", "default_cloud_target", "Receives masked text only.", cat.cloud_targets));
-    return section("models", "Local model addresses", [
-      el("p", { class: "field-help", text: "Only addresses on this computer or your private Tailscale network are accepted." }),
-      el("div", { class: "grid-2" }, groups)
-    ]);
+  function renderQuality() {
+    var sh = ctrl.shadow_ab_summary, rows = (ctrl.advisor || {}).benchmarks || [];
+    fill(byId("quality-box"), !sh || !(sh.total_runs > 0)
+      ? el("p", { class: "muted small", text: "No background quality runs yet. When they run, you see here how masked answers compare with direct answers." })
+      : [
+        statPair("Notes found", (sh.mean_vault_recall_pct != null ? sh.mean_vault_recall_pct + "%" : "-") + " in " + plural(sh.total_runs, "run", "runs")),
+        statPair("Complete / accurate, out of 10", (sh.mean_completeness != null ? sh.mean_completeness : "-") + " / " + (sh.mean_accuracy != null ? sh.mean_accuracy : "-")),
+        statPair("Runs that still showed a stand-in", String(sh.unrestored_placeholder_runs || 0))
+      ]);
+    fill(byId("bench-body"), rows.map(function (r) {
+      return el("tr", null, [
+        el("td", { text: r.surface || "" }), el("td", { text: r.local || "-" }), el("td", { text: r.openweight_zdr || "-" }), el("td", { text: r.masked_frontier || "-" }),
+        el("td", null, [el("strong", { text: r.winner_label || r.winner || "" }), el("div", { class: "card-hint", text: plain(r.guidance) })])
+      ]);
+    }));
   }
 
-  function simulatorSection() {
+  function simulatorView() {
     var area = el("textarea", { class: "textarea-input", "aria-label": "Text to test", value: simText, oninput: function () { simText = area.value; } });
     var route = el("select", { class: "select-input", "aria-label": "Route", onchange: function () { simPreset = route.value; } }, [
       el("option", { value: "", text: "Use my route" }), el("option", { value: "local", text: "This computer only" }),
@@ -3442,12 +4010,10 @@ _DASHBOARD_JS = r"""
     route.value = simPreset;
     var r = lastSimResult, result = null;
     if (r) {
-      var counts = [];
-      Object.keys(r.permanently_removed_counts || {}).forEach(function (k) { counts.push(el("span", { class: "etag perm", text: words(k) + " " + r.permanently_removed_counts[k] })); });
-      Object.keys(r.reversibly_masked_counts || {}).forEach(function (k) { counts.push(el("span", { class: "etag rev", text: words(k) + " " + r.reversibly_masked_counts[k] })); });
+      var counts = countTags(r.permanently_removed_counts || {}, "perm").concat(countTags(r.reversibly_masked_counts || {}, "rev"));
       if (r.clinical_guard_triggered) counts.push(el("span", { class: "etag local-data", text: "Health values protected" }));
       result = el("div", { class: "stack" }, [
-        el("div", null, [statPair("Route", r.routed_tier || "-"), statPair("Sensitivity", r.detected_sensitivity || "-"), statPair("Would be sent", fmtBytes(r.outbound_bytes))]),
+        el("div", null, [statPair("Route", TIER_WORDS[r.routed_tier] || r.routed_tier || "-"), statPair("Sensitivity", LEVEL_WORDS[r.detected_sensitivity] || r.detected_sensitivity || "-"), statPair("Would be sent (masked)", fmtBytes(r.outbound_bytes))]),
         el("div", { class: "tags" }, counts),
         el("div", { class: "grid-2" }, [
           el("div", null, [el("h4", { text: "What would leave this computer" }), el("div", { class: "pre-box", text: r.masked_outbound_preview || "Nothing" })]),
@@ -3455,32 +4021,32 @@ _DASHBOARD_JS = r"""
         ])
       ]);
     }
-    return section("simulator", "Privacy simulator", el("div", { class: "stack" }, [
-      el("p", { class: "field-help", text: "Test any text with your current choices, including unsaved ones. Nothing is sent to the cloud." }),
+    return [
+      el("p", { class: "field-help", text: "Test any text with your current settings. The test itself sends 0 bytes to the cloud." }),
       el("div", { class: "filters" }, Object.keys(SIM_SAMPLES).map(function (name) {
         return el("button", { type: "button", class: "chip", text: name, onclick: function () { simText = area.value = SIM_SAMPLES[name]; } });
       })),
       area,
       el("div", { class: "inline-form" }, [route, el("button", { type: "button", class: "btn-primary", disabled: !liveWritable, text: "Test this text", onclick: function () {
-        request(controlApiBase + "/sandbox", { text: simText, preset: simPreset || null, draft_settings: draft }).then(function (data) {
+        request(controlApiBase + "/sandbox", { text: simText, preset: simPreset || null, draft_settings: ctrl.settings }).then(function (data) {
           lastSimResult = data;
-          renderAdvanced();
+          renderAdvancedLab();
         }).catch(showError);
       } })]),
       result
-    ]));
+    ];
   }
 
   function runAb(body) {
     return request(controlApiBase + "/ab-test", body).then(function (data) {
       lastAbResult = data;
-      renderAdvanced();
+      renderAdvancedLab();
     }).catch(showError);
   }
 
   function abChart(a, b) {
     var svg = svgEl("svg", { viewBox: "0 0 540 150", class: "chart", role: "img", "aria-label": "Comparison of current and candidate settings" });
-    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Strict kept here %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
+    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Private kept here %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
       var y = 10 + i * 35;
       svg.appendChild(svgEl("text", { x: 126, y: y + 14, "text-anchor": "end" }, m[0]));
       [[a, "c-cloud", 0], [b, "c-local", 12]].forEach(function (s) {
@@ -3493,16 +4059,16 @@ _DASHBOARD_JS = r"""
     return svg;
   }
 
-  function abSection() {
+  function abView() {
     var sel = el("select", { class: "select-input", "aria-label": "Compare with", onchange: function () { abChoice = sel.value; } }, [
-      ["strict", "Strict"], ["lockdown", "Lockdown"], ["balanced", "Balanced"], ["fast", "Fast"], ["surrogate", "Realistic fake names"], ["draft", "My unsaved changes"]
+      ["strict", "Strict"], ["lockdown", "Lockdown"], ["balanced", "Balanced"], ["fast", "Fast"], ["surrogate", "Realistic fake names"]
     ].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
     sel.value = abChoice;
     var ab = lastAbResult, result = null;
     if (ab && ab.a && ab.b) {
       var d = ab.delta || {};
       result = el("div", { class: "stack" }, [
-        el("p", null, [el("strong", { text: ab.verdict || "" })]),
+        el("p", null, [el("strong", { text: plain(ab.verdict) })]),
         el("div", { class: "legend" }, [el("span", null, [el("i", { class: "swatch c-cloud" }), ab.label_a || "Current"]), el("span", null, [el("i", { class: "swatch c-local" }), ab.label_b || "Candidate"])]),
         el("div", { class: "grid-2" }, [abChart(ab.a, ab.b), el("div", null, [
           statPair("Privacy change", String(d.privacy_score || 0)), statPair("Usefulness change", String(d.utility_score || 0)),
@@ -3512,104 +4078,216 @@ _DASHBOARD_JS = r"""
         el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
           el("thead", null, el("tr", null, ["Example", "Current route", "Candidate route", "Current privacy / use", "Candidate privacy / use"].map(function (t) { return el("th", { text: t }); }))),
           el("tbody", null, (ab.diffs || []).map(function (row) {
-            return el("tr", null, [el("td", { text: row.title }), el("td", { text: row.a.tier + ", " + fmtBytes(row.a.outbound_bytes) }), el("td", { text: row.b.tier + ", " + fmtBytes(row.b.outbound_bytes) }),
+            return el("tr", null, [el("td", { text: row.title }), el("td", { text: (TIER_WORDS[row.a.tier] || row.a.tier) + ", " + fmtBytes(row.a.outbound_bytes) }), el("td", { text: (TIER_WORDS[row.b.tier] || row.b.tier) + ", " + fmtBytes(row.b.outbound_bytes) }),
               el("td", { text: row.a.privacy_score + " / " + row.a.utility_score }), el("td", { text: row.b.privacy_score + " / " + row.b.utility_score })]);
           }))
         ]))
       ]);
     }
-    return section("ab", "A/B lab", el("div", { class: "stack" }, [
+    return [
       el("p", { class: "field-help", text: "Compare your settings with another set on 12 made-up examples. Runs on this computer." }),
       el("div", { class: "inline-form" }, [sel, el("button", { type: "button", class: "btn-primary", disabled: !liveWritable, text: "Compare", onclick: function () {
-        if (abChoice === "draft") runAb({ candidate_settings: draft, label_b: "Unsaved changes (B)" });
-        else if (abChoice === "surrogate") runAb({ candidate_patch: { airlock_mode: "plausible_surrogate" }, label_b: "Realistic fake names (B)" });
+        if (abChoice === "surrogate") runAb({ candidate_patch: { airlock_mode: "plausible_surrogate" }, label_b: "Realistic fake names (B)" });
         else runAb({ candidate_posture: abChoice, label_b: sel.options[sel.selectedIndex].text + " (B)" });
       } })]),
       result
-    ]));
+    ];
   }
 
-  function renderAdvanced() {
-    var postures = ctrl.posture_presets || {};
-    var saveBar = el("div", { class: "save-bar" }, [
-      el("span", { id: "advanced-note", class: "small muted", role: "status" }),
-      el("div", { class: "filters" }, [
-        el("button", { type: "button", class: "btn", disabled: !liveWritable || !(ctrl.history_count > 0), text: "Undo last save", onclick: undoLast }),
-        el("button", { type: "button", class: "btn", disabled: !liveWritable, text: "Reset to safe defaults", onclick: function () {
-          request(controlApiBase + "/config/reset", {}).then(function (data) {
-            resetDraft();
-            applyState(data);
-            showToast("Safe defaults are back", false, undoLast);
-          }).catch(showError);
-        } }),
-        el("button", { type: "button", class: "btn-primary", id: "advanced-save", text: "Save advanced settings", onclick: function () {
-          var patch = {};
-          Object.keys(dirty).forEach(function (k) { patch[k] = draft[k]; });
-          request(SETTINGS_URL, patch).then(function (data) {
-            resetDraft();
-            applyState(data);
-            showToast("Saved", false, undoLast);
-          }).catch(function (err) { showToast("Not saved. " + err.message, true); });
-        } })
-      ])
-    ]);
-    fill(byId("advanced-root"), [
-      section("posture", "Protection level and routing", [
-        el("div", { class: "field-row" }, [
-          el("div", { class: "field-label", text: "Protection level" }),
-          el("div", { class: "seg", role: "group", "aria-label": "Protection level", "data-advanced": "posture" }, ["lockdown", "strict", "balanced", "fast"].filter(function (k) { return postures[k]; }).map(function (k) {
-            return el("button", { type: "button", "aria-pressed": String(draft.posture === k), title: postures[k].tagline, text: k.charAt(0).toUpperCase() + k.slice(1), onclick: function () { applyPosture(k); } });
-          })),
-          el("div", { class: "field-help", text: (postures[draft.posture] || {}).tagline || "" })
+  // The simulator and the A/B lab are drawn again only for a new result, so your test text stays in place.
+  function renderAdvancedLab() {
+    if (!advancedBuilt) return;
+    fill(byId("sim-root"), simulatorView(), true);
+    fill(byId("ab-root"), abView(), true);
+  }
+
+  var advancedBuilt = false;
+  function buildAdvanced() {
+    if (advancedBuilt) return;
+    advancedBuilt = true;
+    var chat = ctrl.models_catalog || {};
+    function known(service) { return function () { return (((ctrl.model_health || {})[service] || {}).models || []).concat(chat[service + "_models"] || []); }; }
+    byId("advanced-root").appendChild(el("div", null, [
+      section("routing", "Cloud route and stand-ins", "Where questions go, and what replaces a private detail", [
+        el("div", { class: "fields" }, [
+          liveSelect("Where questions go", "default_preset", [["local", "This computer only"], ["safe-frontier", "Masked cloud"], ["auto", "Automatic, by sensitivity"]], "Trade-off: this computer sends 0 bytes, the cloud gives stronger answers."),
+          liveSelect("Preferred AI", "preferred_privacy_option", [["local_only", "Local LLM"], ["openweight_zdr", "Zero-Data-Retention cloud"], ["masked_frontier", "Masked frontier AI"]], "Local LLM keeps all work here, and 0 bytes go to the cloud. The other two set what the advice prefers."),
+          liveText("Cloud model", "default_cloud_target", "Receives masked text only.", function () { return chat.cloud_targets || []; }),
+          liveSelect("Route for Private Files, all choices", "strict_file_policy", [["auto_local", "Local LLM"], ["route_zdr", "Zero-Data-Retention API"], ["ask_case_by_case", "Approve case by case"], ["block_and_notify", "Block Private Files"], ["allow_masked", "Mask and send to cloud"]], "The last choice sends the facts in Private Files to the cloud, with names masked."),
+          liveSelect("Style of stand-ins", "airlock_mode", [["typed_token", "Labels, such as <<PERSON_1>>"], ["plausible_surrogate", "Realistic fake names"]], "Trade-off: labels are the safest, fake names read more naturally.")
         ]),
-        el("div", { class: "grid-2" }, [
-          selectField("Where questions go", "default_preset", [["local", "This computer only"], ["safe-frontier", "Masked cloud"], ["auto", "Automatic, by sensitivity"]]),
-          selectField("Style of stand-ins", "airlock_mode", [["typed_token", "Labels, such as <<PERSON_1>>"], ["plausible_surrogate", "Realistic fake names"]])
-        ]),
-        checkField("Show me what leaves before it is sent to the cloud", "require_confirmation_gate"),
-        checkField("Shift dates (never for medical results)", "enable_date_perturbation"),
-        checkField("Scale amounts (never for doses or lab values)", "enable_numeric_perturbation")
+        liveCheck("Shift dates", "enable_date_perturbation", "Dates move a little before they leave. Medical results never change.", "Dates are masked by your Entity Masker choice only."),
+        liveCheck("Scale amounts", "enable_numeric_perturbation", "Amounts change a little before they leave. Doses and lab values never change.", "Amounts are masked by your Entity Masker choice only.")
       ]),
-      policySection(),
-      section("limits", "Detection limits", el("div", { class: "grid-2" }, [
-        rangeField("Strict note cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related strict notes."),
-        rangeField("Search noise floor", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
-        rangeField("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, "Small clues together can identify a person."),
-        rangeField("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, "Must be higher than the warning number.")
+      section("prompt", "Extra instruction for your AI", "Added to each question", promptField()),
+      section("limits", "Detection limits", "When a text counts as too personal", el("div", { class: "fields" }, [
+        liveRange("Private File cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related Private Files."),
+        liveRange("Search match cutoff", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
+        liveRange("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, "Small clues together can identify a person."),
+        liveRange("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, "Must be higher than the warning number.")
       ])),
-      promptSection(),
-      section("workspace", "Sandbox, search and browser details", el("div", { class: "grid-2" }, [
-        el("div", null, [
-          selectField("Masked project copies", "mirror_mode", [["persistent", "One copy for each project"], ["ephemeral", "New copy for each question"]]),
-          rangeField("Most steps for each task", "sandbox_max_turns", 2, 16, 1),
-          rangeField("Time limit (seconds)", "sandbox_max_wall_seconds", 30, 900, 30, "Stops long exploration early so your AI wraps up cleanly (up to 15 min)."),
-          checkField("Ask before the sandbox starts to explore", "sandbox_preflight_approval"),
-          checkField("Allow read-only cross-model subagents", "sandbox_allow_subagents"),
-          rangeField("Maximum parallel subagents", "sandbox_subagent_max_parallel", 1, 3, 1, "Caps concurrent read-only depth-1 subagents per call (1 to 3).")
-        ]),
-        el("div", null, [
-          selectField("Search service", "web_search_backend", [["duckduckgo", "DuckDuckGo"], ["searxng", "Your own SearXNG"], ["brave", "Brave Search"]]),
-          textField("SearXNG address", "searxng_url"),
-          selectField("Visual pages, such as Google Docs and Miro", "browser_canvas_handoff_mode", [["ask_cloud_handoff", "Ask before cloud help"], ["local_only", "This computer only"], ["allow_frontier", "Allow cloud help"]]),
-          textField("Only allow these websites", "browser_allowed_domains", "Separate with commas. Leave empty to allow all public websites.")
+      section("engine", "Sandbox engine", "How the agent runs, and exact limits", [
+        el("div", { id: "engine-cards" }),
+        el("div", { class: "fields" }, [
+          liveSelect("Masked project copies", "mirror_mode", [["persistent", "One copy for each project"], ["ephemeral", "New copy for each question"]]),
+          liveRange("Exact number of turns", "sandbox_max_turns", 2, 16, 1),
+          liveRange("Exact time limit", "sandbox_max_wall_seconds", 30, 900, 30, "Your AI stops cleanly at this limit.", " s")
         ])
+      ]),
+      section("web", "Search and browser details", "Search service, websites and visual pages", el("div", { class: "fields" }, [
+        liveSelect("Search service", "web_search_backend", [["duckduckgo", "DuckDuckGo"], ["searxng", "Your own SearXNG"], ["brave", "Brave Search"]]),
+        liveText("SearXNG address", "searxng_url"),
+        liveSelect("Visual pages, such as Google Docs and Miro", "browser_canvas_handoff_mode", [["ask_cloud_handoff", "Ask before cloud help"], ["local_only", "This computer only"], ["allow_frontier", "Allow cloud help"]]),
+        liveText("Only allow these websites", "browser_allowed_domains", "Separate with commas. Leave empty to allow all public websites.")
       ])),
-      modelSection(), simulatorSection(), abSection(),
-      section("floor", "Protections that are always on", (ctrl.locked_invariants || []).map(function (inv) {
-        return el("div", { class: "field-row" }, [el("strong", { text: inv.label }), el("div", { class: "field-help", text: inv.detail })]);
+      section("images", "Images and screenshots", "Where pictures are read", el("div", { id: "image-cards" })),
+      section("models", "Other local models", "Search, sorting, images and daily summary", [
+        el("div", { id: "health-grid", class: "svc" }),
+        el("div", { class: "fields" }, SERVICES.slice(1).reduce(function (list, s) {
+          return list.concat([liveText(s.name + " address", s.url), liveText(s.name + " model", s.model, "", known(s.key))]);
+        }, []).concat(liveText("Daily summary model", "local_digest_model", "", known("local_chat")))),
+        el("p", { class: "field-help", text: "Only addresses on this computer or your private network are accepted. The Local LLM itself is in stage 4." })
+      ]),
+      section("quality", "Answer quality", "Masked answers compared with direct answers", [
+        el("div", { id: "quality-box" }),
+        el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
+          el("thead", null, el("tr", null, ["Task", "Local LLM", "Private cloud", "Masked frontier", "Best choice"].map(function (t) { return el("th", { text: t }); }))), el("tbody", { id: "bench-body" })
+        ]))
+      ]),
+      section("simulator", "Privacy simulator", "See what would leave, with 0 bytes sent", el("div", { id: "sim-root", class: "stack" })),
+      section("ab", "A/B lab", "Compare settings on 12 made-up examples", el("div", { id: "ab-root", class: "stack" })),
+      section("floor", "Protections that are always on", "No setting can change these", (ctrl.locked_invariants || []).map(function (inv) {
+        return el("div", null, [el("strong", { text: plain(inv.label) }), el("div", { class: "field-help", text: plain(inv.detail) })]);
       })),
-      saveBar
-    ], true);
-    syncSaveBar();
+      section("rollback", "Rollback", "Go back up to 10 saved changes", rollbackView())
+    ]));
+    buildSettingCards("engine-cards", CARDS.engine);
+    buildSettingCards("image-cards", CARDS.images);
+    buildDanger();
+    renderAdvancedLab();
   }
 
-  function openAdvanced(sectionId) {
-    if (sectionId) openSections[sectionId] = true;
-    var d = byId("advanced-drawer");
-    d.open = true;
-    renderAdvanced();
-    d.scrollIntoView({ block: "start" });
-    d.querySelector("summary").focus({ preventScroll: true });
+  function rollbackView() {
+    var text = el("p", { class: "small" }), btn = el("button", { type: "button", class: "btn", id: "rollback-btn", text: "Undo the last change", onclick: undoLast });
+    syncers.push(function () {
+      var n = Math.min(10, Number(ctrl.history_count || 0));
+      text.textContent = n ? "You can go back " + plural(n, "change", "changes") + ", one at a time." : "No saved changes to undo yet.";
+      btn.disabled = !liveWritable || !n;
+    });
+    return [text, btn];
+  }
+
+  // ---- Danger Zone ----
+  // The only place that changes many settings at once. Nothing happens before you confirm.
+
+  function choosePreset(preset) {
+    var message = preset.title + " is on";
+    if (!liveWritable) { save(previewPreset(preset)); return Promise.resolve(); }
+    return postFirst([controlApiBase + "/presets", "/api/presets"], { preset: preset.id }).then(function (data) {
+      if (!data.settings) return refreshLive();
+      applyState(data);
+    }).then(function () { showToast(message, false, undoLast); }).catch(function (err) {
+      if (err.status === 404) return save({ posture: preset.posture }, { message: message });
+      showError(err);
+    });
+  }
+  // A real gateway sets these itself. The preview shows the main effects.
+  function previewPreset(preset) {
+    var base = (ctrl.posture_presets || {})[preset.posture] || {}, patch = {};
+    Object.keys(base).forEach(function (k) { if (k !== "title" && k !== "tagline") patch[k] = base[k]; });
+    patch.posture = preset.posture;
+    patch.entity_policies = Object.assign({}, ctrl.settings.entity_policies, base.entity_policies);
+    if (preset.id === "maximum_privacy") {
+      Object.assign(patch, { preferred_privacy_option: "local_only", openweight_zdr_enabled: false, sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only", sandbox_allow_subagents: false,
+        sandbox_git_mode: "off", sandbox_action_approval: "ask_always", strict_file_policy: "block_and_notify", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
+        web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only" });
+    }
+    return supportedPatch(patch);
+  }
+  function resetDefaults() {
+    if (!liveWritable) { showToast("Preview only. Nothing was reset.", false); return Promise.resolve(); }
+    return request(controlApiBase + "/config/reset", {}).then(function (data) {
+      applyState(data);
+      showToast("Safe defaults are back", false, undoLast);
+    }).catch(showError);
+  }
+
+  function buildDanger() {
+    var levels = el("div", { class: "seg seg-s", role: "group", "aria-label": "Protection level", "data-advanced": "posture" }), box = el("div", { class: "confirm", role: "group", "aria-label": "Confirm", hidden: true });
+    var resetRow = el("div", { class: "danger-row", id: "danger-reset" }), levelRow = el("div", { class: "danger-row" });
+    function confirmIn(row, title, effects, yes, run, back) {
+      row.appendChild(box);
+      fill(box, [
+        el("strong", { text: title }), el("ul", null, effects.map(function (t) { return el("li", { text: t }); })),
+        el("div", { class: "filters" }, [
+          el("button", { type: "button", class: "btn-warn", id: "danger-yes", text: yes, onclick: function () { box.hidden = true; back.focus(); run(); } }),
+          el("button", { type: "button", class: "btn", id: "danger-no", text: "Cancel", onclick: function () { box.hidden = true; back.focus(); } })
+        ])
+      ], true);
+      box.hidden = false;
+      byId("danger-no").focus();
+    }
+    var buttons = PRESETS.map(function (p) {
+      var b = el("button", { type: "button", "data-preset": p.id, text: p.title.replace(" (Recommended)", ""), onclick: function () {
+        confirmIn(levelRow, "Change many settings to " + p.title + "?", [p.desc].concat(p.effects, "Your Never-Send Words and folders stay. You can undo this in Rollback."), "Yes, use " + p.title.replace(" (Recommended)", ""), function () { choosePreset(p); }, b);
+      } });
+      levels.appendChild(b);
+      return b;
+    });
+    var reset = el("button", { type: "button", class: "btn-warn", id: "reset-btn", text: "Reset defaults", onclick: function () {
+      var s = ctrl.settings, effects = ["Every setting on this page goes back to its safe default."];
+      if (textList(s.custom_strip_terms).length) effects.push(plural(textList(s.custom_strip_terms).length, "Never-Send Word is", "Never-Send Words are") + " removed from your list.");
+      if (textList(s.mirror_strict_allowlist).length) effects.push(plural(textList(s.mirror_strict_allowlist).length, "allowed Private File or pattern is", "allowed Private Files or patterns are") + " locked again.");
+      if (s.extra_system_prompt) effects.push("Your extra instruction is removed.");
+      confirmIn(resetRow, "Reset all settings?", effects.concat("Your folders, files, pending edits and log do not change. You can undo this in Rollback."), "Yes, reset all settings", resetDefaults, reset);
+    } });
+    [[resetRow, "Reset defaults", "Sets every setting back to the safe default.", reset], [levelRow, "Protection level", "Replaces many of your settings in one step.", levels]].forEach(function (r) {
+      r[0].appendChild(el("div", null, [el("h4", { text: r[1] }), el("p", { class: "small muted", text: r[2] })]));
+      r[0].appendChild(r[3]);
+      byId("danger-root").appendChild(r[0]);
+    });
+    syncers.push(function () { buttons.forEach(function (b, i) { b.setAttribute("aria-pressed", String(ctrl.settings.posture === PRESETS[i].posture)); }); });
+  }
+
+  function openAdvanced(id) {
+    switchTab("advanced");
+    var target = id === "danger" ? byId("danger-title") : byId("advanced-root").querySelector('[data-section="' + id + '"]');
+    if (target.tagName === "DETAILS") target.open = true;
+    target.scrollIntoView({ block: "start", behavior: smooth() });
+    (target.querySelector("summary") || target).focus({ preventScroll: true });
+  }
+
+  // ---- Demo data ----
+  // The published demo has no gateway. These made-up lists let you try folders and pending edits.
+
+  function demoAnswer(url, body) {
+    var path = url.split("?")[0], list = demoLists;
+    function fail(status, message, data) { var e = new Error(message); e.status = status; e.data = data || {}; return Promise.reject(e); }
+    function ok(data) { return new Promise(function (done) { setTimeout(function () { done(clone(data)); }, 220); }); }
+    if (path === "/mirrors") return ok({ configured: true, mirrors: list.mirrors });
+    if (path === "/proposals") return ok({ configured: true, proposals: list.proposals });
+    if (path === "/mirrors/preview") {
+      var file = decodeURIComponent((/[?&]path=([^&]*)/.exec(url) || [])[1] || "");
+      return ok({ content: (list.notes || {})[file] || "# Example note\n\nThis is made-up text for the demo.", is_strict: true, is_allowlisted: textList(ctrl.settings.mirror_strict_allowlist).indexOf(file) !== -1 });
+    }
+    if (path === "/mirrors/sync") {
+      var hit = list.mirrors.filter(function (m) { return body.all || m.project_id === body.project_id; }), now = new Date().toISOString();
+      hit.forEach(function (m) { m.last_sync_at = now; m.status = "ready"; });
+      var done = hit.map(function (m) { return { project_id: m.project_id, synced_files: 3, unchanged_files: m.tracked_files - 3 }; });
+      return ok(body.all ? { results: done } : done[0]);
+    }
+    if (path === "/mirrors/remove") {
+      list.mirrors = list.mirrors.filter(function (m) { return m.project_id !== body.project_id; });
+      return ok({});
+    }
+    var edit = /^\/proposals\/([^/]+)\/(apply|reject)$/.exec(path), item = edit && list.proposals.filter(function (p) { return p.proposal_id === decodeURIComponent(edit[1]); })[0];
+    if (item) {
+      var clash = item.files.filter(function (f) { return f.has_conflict; }).map(function (f) { return f.relpath; });
+      if (edit[2] === "apply" && clash.length && !body.force) return fail(409, "Your real file changed.", { conflict_files: clash, warnings: ["real_file_modified_since_sync"] });
+      list.proposals = list.proposals.filter(function (p) { return p !== item; });
+      return ok({ applied_files: edit[2] === "apply" ? item.files.map(function (f) { return f.relpath; }) : [], proposal_deleted: true });
+    }
+    return fail(400, "This is a demo. Open the dashboard in your own Privacy Shield to do this.");
   }
 
   // ---- Page ----
@@ -3617,115 +4295,151 @@ _DASHBOARD_JS = r"""
   function syncControls() {
     syncers.forEach(function (fn) { fn(); });
     renderStatus();
+    drawLoop();
   }
 
-  function renderAll(isPoll) {
-    var a = state.analytics || {};
+  function renderAll() {
     syncControls();
-    renderFeed();
-    renderHealth();
-    renderMirrors();
     renderPending();
     renderFolders();
-    renderQuality();
-    renderRecommendations();
-    renderBreakdowns();
-    renderTimeline(a.daily_series);
-    renderEntityBars();
-    renderLog();
-    // A background refresh must not rebuild a form that is open.
-    if (!isPoll || !byId("advanced-drawer").open) renderAdvanced();
-    byId("generated-at").textContent = a.generated_at ? "Updated " + friendlyTime(a.generated_at) : "";
+    renderTips();
+    renderActivity();
+    renderHealth();
+    if (advancedBuilt) renderQuality();
+    renderRaw();
+  }
+
+  function renderRaw() {
+    if (byId("raw-config").open) byId("raw-json").textContent = JSON.stringify(ctrl.settings, null, 2);
+  }
+
+  function setHash(name) {
+    try { window.history.replaceState(null, "", name ? "#" + name : window.location.pathname + window.location.search); } catch (e) { /* a saved file may not allow it */ }
   }
 
   function switchTab(id, focus) {
-    document.querySelectorAll(".tab-btn[data-tab]").forEach(function (btn) {
-      var on = btn.getAttribute("data-tab") === id;
-      btn.setAttribute("aria-selected", String(on));
-      btn.tabIndex = on ? 0 : -1;
-      if (on && focus) btn.focus();
+    activeTab = id;
+    if (id === "advanced" && !advancedBuilt) { buildAdvanced(); renderAll(); }
+    all(".tab-btn[data-tab]").forEach(function (btn) {
+      var now = btn.getAttribute("data-tab") === id;
+      btn.setAttribute("aria-selected", String(now));
+      btn.tabIndex = now ? 0 : -1;
+      if (now && focus) btn.focus();
     });
-    document.querySelectorAll(".tab-panel[data-panel]").forEach(function (p) { p.hidden = p.getAttribute("data-panel") !== id; });
+    all(".tab-panel[data-panel]").forEach(function (p) { p.hidden = p.getAttribute("data-panel") !== id; });
+    setHash(id === "configure" ? (stage ? "stage-" + stage : "") : id);
+    if (id === "activity") { renderActivity(); loadActivity(); }
+    if (id === "configure") drawLoop();
   }
 
-  function goTo(id) {
-    switchTab("sandbox");
-    byId(id).scrollIntoView({ block: "start" });
+  // Opens a stage from another place, and puts the focus on the right heading.
+  function goTo(n, id) {
+    if (activeTab !== "configure") switchTab("configure");
+    if (stage !== n) selectStage(n, false);
+    byId(id).scrollIntoView({ block: "start", behavior: smooth() });
     byId(id).focus({ preventScroll: true });
   }
 
   function refreshLive() {
-    return request(controlApiBase ? STATE_URL : state.live_api_path + "?limit=500").then(function (data) { applyState(data, true); });
+    return request(controlApiBase ? STATE_URL : state.live_api_path + "?limit=500").then(function (data) { applyState(data); });
   }
 
-  var tabs = [].slice.call(document.querySelectorAll(".tab-btn[data-tab]"));
-  tabs.forEach(function (btn, i) {
-    btn.addEventListener("click", function () { switchTab(btn.getAttribute("data-tab")); });
-    btn.addEventListener("keydown", function (e) {
-      var move = e.key === "ArrowRight" ? 1 : (e.key === "ArrowLeft" ? -1 : 0);
-      if (!move) return;
-      e.preventDefault();
-      switchTab(tabs[(i + move + tabs.length) % tabs.length].getAttribute("data-tab"), true);
+  function buildPage() {
+    var nav = byId("stage-nav");
+    STAGES.forEach(function (s, n) {
+      nav.appendChild(el("button", { type: "button", "data-stage": n, "aria-pressed": "false", title: n ? s.short : "", text: n ? n + " " + s.chip : "All stages", onclick: function () { selectStage(n, true); } }));
     });
-  });
-  document.querySelectorAll(".chip[data-filter]").forEach(function (chip) {
-    chip.addEventListener("click", function () { filterVerdict = chip.getAttribute("data-filter"); syncFilterChips(); renderLog(); });
-  });
-  byId("search-input").addEventListener("input", function (e) { filterSearch = e.target.value.trim(); renderLog(); });
-  byId("clear-filters").addEventListener("click", function () {
-    filterVerdict = "all"; filterEntity = ""; filterSearch = "";
-    byId("search-input").value = "";
-    syncFilterChips(); renderEntityBars(); renderLog();
-  });
-  byId("blur-btn").addEventListener("click", function () {
-    blurred = !blurred;
-    writePref("privacy-shield-blur", blurred ? "1" : "0");
-    renderFeed();
-  });
-  byId("clear-shield-btn").addEventListener("click", clearShieldLog);
-  byId("advanced-btn").addEventListener("click", function () { openAdvanced(); });
-  byId("probe-btn").disabled = !controlApiBase;
-  byId("probe-btn").addEventListener("click", function () { probeModels(false); });
+    var tabs = all(".tab-btn[data-tab]");
+    tabs.forEach(function (btn, i) {
+      btn.addEventListener("click", function () { switchTab(btn.getAttribute("data-tab")); });
+      btn.addEventListener("keydown", function (e) {
+        var move = e.key === "ArrowRight" ? 1 : (e.key === "ArrowLeft" ? -1 : 0);
+        if (!move) return;
+        e.preventDefault();
+        switchTab(tabs[(i + move + tabs.length) % tabs.length].getAttribute("data-tab"), true);
+      });
+    });
+    buildMasking();
+    buildFolderForm();
+    buildStrictAllowlist();
+    buildSettingCards("folder-cards", CARDS.folders);
+    buildSettingCards("mirror-cards", CARDS.mirror);
+    buildSettingCards("connector-cards", CARDS.connectors);
+    buildLocalLlm();
+    buildGateway();
+    buildApps();
+    buildSettingCards("review-cards", CARDS.review);
+    buildNoteModal();
+    buildAgentHelp();
+  }
 
-  var refreshBtn = byId("refresh-btn");
-  if (refreshBtn) {
+  function wirePage() {
+    all(".chip[data-filter]").forEach(function (chip) {
+      chip.addEventListener("click", function () { filterVerdict = chip.getAttribute("data-filter"); logLimit = 50; syncFilterChips(); renderLog(); });
+    });
+    all("[data-thread-filter]").forEach(function (chip) {
+      chip.addEventListener("click", function () { threadFilter = chip.getAttribute("data-thread-filter"); renderThreads(); });
+    });
+    byId("thread-search").addEventListener("input", function (e) { threadSearch = e.target.value.trim(); renderThreads(); });
+    byId("search-input").addEventListener("input", function (e) { filterSearch = e.target.value.trim(); renderLog(); });
+    byId("log-more").addEventListener("click", function () { logLimit += 50; renderLog(); });
+    byId("clear-filters").addEventListener("click", function () {
+      filterVerdict = "all"; filterEntity = ""; filterSearch = "";
+      byId("search-input").value = "";
+      syncFilterChips(); renderEntityBars(); renderLog();
+    });
+    byId("blur-btn").addEventListener("click", function () { revealed = !revealed; renderThreads(); });
+    askTwice(byId("clear-shield-btn"), "Clear all hidden values?", clearShieldLog);
+    byId("raw-config").addEventListener("toggle", renderRaw);
+    byId("probe-btn").addEventListener("click", function () { if (!probing) probeModels(false); });
+    byId("open-connector-details").addEventListener("click", function () { openAdvanced("web"); });
+    byId("open-image-details").addEventListener("click", function () { openAdvanced("images"); });
+    byId("pending-refresh").addEventListener("click", function () {
+      loadList("proposals").then(function () {
+        if (live.proposals.state === "ready") showToast(plural(live.proposals.items.length, "pending edit", "pending edits"), false);
+      });
+    });
+    var waiting = 0;
+    window.addEventListener("scroll", function () { if (!waiting) waiting = requestAnimationFrame(function () { waiting = 0; spy(); }); }, { passive: true });
+    var wasNarrow = narrow();
+    window.addEventListener("resize", function () {
+      drawLoop();
+      if (wasNarrow !== narrow()) { wasNarrow = narrow(); renderActivity(); renderTips(); }
+    });
+    var refreshBtn = byId("refresh-btn");
+    if (!refreshBtn) return;
     refreshBtn.addEventListener("click", function () {
       loadLists();
+      if (activeTab === "activity") loadActivity();
       refreshLive().then(function () { showToast("Up to date", false); }).catch(showError);
     });
     setInterval(function () {
       if (document.hidden || pendingSaves) return;
       loadLists();
+      if (activeTab === "activity") loadActivity();
       refreshLive().catch(function () { /* the next refresh tries again */ });
     }, 15000);
   }
 
-  buildPresets();
-  buildSettingCards("connector-cards", CONNECTOR_CARDS);
-  buildBrain();
-  buildSettingCards("review-cards", REVIEW_CARDS);
-  buildSettingCards("folder-cards", FOLDER_CARDS);
-  buildSettingCards("sandbox-cards", SANDBOX_CARDS);
-  buildFolderForm();
-  buildStrictAllowlist();
-  buildMasking();
-  buildNoteModal();
-  byId("pending-refresh").addEventListener("click", function () {
-    loadList("proposals").then(function () {
-      if (live.proposals.state === "ready") showToast(plural(live.proposals.items.length, "pending edit", "pending edits"), false);
-    });
-  });
+  // First paint uses only the data in this page. The slower lists come after it.
+  buildPage();
+  wirePage();
   syncFilterChips();
-  switchTab("home");
+  var start = /^#(?:(activity|advanced)|stage-([1-7]))$/.exec(window.location.hash) || [];
+  switchTab(start[1] || "configure");
   renderAll();
-  loadLists();
-  if (liveWritable && !(ctrl.model_health || {}).checked_at) probeModels(true);
+  selectStage(Number(start[2] || 0), false);
+  if (start[1]) setHash(start[1]);
+  setTimeout(function () {
+    loadLists();
+    if (liveWritable && !(ctrl.model_health || {}).checked_at) probeModels(true);
+  }, 0);
 })();
 """
 
 
 def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, Any]:
-    """Static read-only Control Center preview metadata used when rendering offline exports."""
+    """Static read-only dashboard preview metadata used when rendering offline exports."""
     kpis = analytics.get("kpis") if isinstance(analytics.get("kpis"), Mapping) else {}
     recs: list[dict[str, Any]] = []
     if int(kpis.get("hard_blocked_requests") or 0) > 0:
@@ -3735,7 +4449,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                 "severity": "medium",
                 "category": "audit",
                 "title": f"{int(kpis.get('hard_blocked_requests') or 0)} risky request(s) were stopped",
-                "detail": "Look at the stopped requests in the Ops log. Add project or client names that return often to your words to always remove.",
+                "detail": "Look at the stopped requests in the audit log. Add project or client names that return often to your words to always remove.",
                 "impact": "Fewer interruptions, with the same protection.",
                 "action_label": None,
                 "patch": None,
@@ -3746,8 +4460,8 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "id": "open_live_control_center",
             "severity": "info",
             "category": "setup",
-            "title": "Open the dashboard on your own gateway to save changes",
-            "detail": "Start the local gateway and open /dashboard. There you can save settings, check local models and test text.",
+            "title": "Open the dashboard in your own Privacy Shield to save changes",
+            "detail": "Start Privacy Shield and open /dashboard. There you can save settings, check local models and test text.",
             "impact": "All controls work, and everything stays on your computer.",
             "action_label": None,
             "patch": None,
@@ -3828,7 +4542,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "active_option": "masked_frontier",
             "summary_headline": (
                 "Choose the highest-privacy option that still meets your quality bar: "
-                "Local 0 B for STRICT notes & connectors, Masked Frontier for complex multi-file coding & vault synthesis, "
+                "Local 0 B for Private Files & Safe Tools, Masked Frontier for complex multi-file coding & vault synthesis, "
                 "and Open-Weight ZDR for fast budget text tasks."
             ),
             "options": [
@@ -3840,12 +4554,12 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                     "privacy_grade": "Maximum (10/10)",
                     "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
                     "best_for": [
-                        "STRICT personal, health, finance & HR notes",
+                        "Private Files: personal, health, finance & HR notes",
                         "Web Search synthesis & PII-scrubbed fact lookup",
                         "Vision/OCR document reading (0 raw pixels out)",
                         "Interactive Web Browse & AX+SoM Desktop UI control",
                     ],
-                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.",
+                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for Safe Tools and private records.",
                     "settings_patch": {"preferred_privacy_option": "local_only", "posture": "lockdown", "openweight_zdr_enabled": False},
                     "active": False,
                 },
@@ -3855,7 +4569,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                     "title": "Option 2 · Private Open-Weight (ZDR)",
                     "badge": "ZDR · No Training",
                     "privacy_grade": "Strong (7.5/10)",
-                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
+                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero Private Files, unless you choose that route) sent to Zero-Data-Retention open-weight inference.",
                     "best_for": [
                         "Fast self-contained prose, editing & launch copy",
                         "Low-cost quick queries without placeholder masking friction",
@@ -3868,24 +4582,24 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                 {
                     "id": "masked_frontier",
                     "rank": 3,
-                    "title": "Option 3 · Masked Frontier Sandbox",
-                    "badge": "Airlock + Seatbelt",
+                    "title": "Option 3 · Masked Frontier",
+                    "badge": "Privacy Shield + Sandbox",
                     "privacy_grade": "High (8.8/10)",
-                    "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
+                    "leaves_machine": "Only masked text from the Masked Mirror leaves (0 raw secrets, 0 raw pixels, 0 Private Files); real details are restored locally.",
                     "best_for": [
                         "Complex multi-repo coding, debugging & architecture reviews",
                         "Cross-note knowledge vault synthesis & project planning",
                         "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
                     ],
-                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).",
+                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Private Files go to Option 1 Local (0 B).",
                     "settings_patch": {"preferred_privacy_option": "masked_frontier", "posture": "balanced", "openweight_zdr_enabled": False},
                     "active": True,
                 },
             ],
             "benchmarks": [
-                {"surface": "STRICT Personal / Health Notes", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)", "masked_frontier": "Auto-routed -> Local 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled."},
+                {"surface": "Private Files (health, tax, diary)", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Goes to your Local LLM, 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default Private Files stay on this computer or are blocked. They go to a Zero-Data-Retention API only when you choose that route."},
                 {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
-                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},
+                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints beat direct open-weight while masking all personal identifiers."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
                 {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Optional canvas handoff", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
                 {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Vision ZDR · raw pixels out", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
@@ -3895,14 +4609,14 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
         "posture_presets": {
             "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
             "strict": {"title": "Strict (Review Before Send)", "tagline": "Confirm every cloud payload, strip contact details, mask names/dates/amounts.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.10, "reranker_noise_floor": 0.008, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "balanced": {"title": "Balanced (Recommended Airlock)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
             "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "require_confirmation_gate": False, "strict_chunk_prune_threshold": 0.05, "reranker_noise_floor": 0.005, "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
         },
         "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
         "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],
         "locked_invariants": [
             {"id": "hard_secret_redaction", "label": "Secrets, IBANs, National IDs, Cards & Local Paths", "status": "LOCKED · Always Strip", "detail": "Permanently removed before any cloud handoff."},
-            {"id": "outbound_leak_guard", "label": "Fail-Closed Outbound Leak Guard", "status": "LOCKED · Always On", "detail": "Independent scanner blocks outbound requests if any raw secret survives."},
+            {"id": "outbound_leak_guard", "label": "Leak check before every send", "status": "LOCKED · Always On", "detail": "A second scan stops the request with 0 bytes sent if a secret is still in it."},
             {"id": "local_only_no_fallback", "label": "Zero Cloud Fallback on Local-Only Calls", "status": "LOCKED · fallback=none", "detail": "Local-only tiers never silently escalate to cloud."},
             {"id": "metadata_only_audit", "label": "Zero-PII Metadata Audit Ledger (0600)", "status": "LOCKED · Metadata Only", "detail": "Audit receipts never persist raw prompts, replies, or PII."},
         ],
@@ -3942,7 +4656,7 @@ def render_dashboard_html(
     shield_events: Sequence[Mapping[str, Any]] | None = None,
     analytics: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render the self-contained, CSP-hardened Control Center (Home, Connectors, Sandbox, Ops).
+    """Render the self-contained, CSP-hardened dashboard (Configure, Activity, Advanced).
 
     `shield_events` (or `control_state["shield_events"]`) holds real before/after values, so it is
     embedded only in the live page. Snapshots get counts, and demos get synthetic examples.
@@ -3973,6 +4687,7 @@ def render_dashboard_html(
         else _default_preview_control_state(eff_analytics)
     )
     state_shield_events = eff_control_state.pop("shield_events", None)
+    eff_control_state.pop("analytics", None)  # already in the payload once
     if not safe_ctrl_token:
         # Offline snapshots and shareable previews must never retain custom_strip_terms,
         # embedded auth/control tokens, or raw shield_events originals.
@@ -4015,6 +4730,8 @@ def render_dashboard_html(
         "shield_events": shown_shield_events,
         "is_demo": bool(is_demo),
     }
+    if is_demo and not safe_ctrl_token:
+        payload["demo_lists"] = build_synthetic_demo_lists()
     csp = dashboard_csp_header()
     safe_title = html.escape(title, quote=True)
     safe_sub = html.escape(subtitle, quote=True)
@@ -4028,14 +4745,14 @@ def render_dashboard_html(
         mode_pill = '<span class="pill"><span class="dot"></span>Saved copy</span>'
     # The live gateway serves the wizard at /setup. The published demo sits next to it as a file.
     setup_href = "/setup" if safe_live_path or safe_ctrl_base else ("architecture-guide.html" if is_demo else "")
-    setup_link = f'<a id="setup-link" class="btn" href="{setup_href}">Setup Wizard</a>' if setup_href else ""
+    setup_link = f'<a id="setup-link" class="btn" href="{setup_href}">Setup Wizard (/setup)</a>' if setup_href else ""
     refresh_button = '<button id="refresh-btn" class="btn" type="button">Refresh</button>' if safe_live_path else ""
     preview_note = (
         ""
         if safe_ctrl_token
         else (
-            '<p class="banner-note">This is a preview with example settings. You can try every control, '
-            "but nothing is saved. Open the dashboard on your own gateway to make real changes.</p>"
+            '<p class="preview-note">This is a preview with example settings. You can try every control, '
+            "but nothing is saved. Open the dashboard in your own Privacy Shield to make real changes.</p>"
         )
     )
 
@@ -4053,12 +4770,7 @@ def render_dashboard_html(
 <div class="wrap">
   <header class="top">
     <div class="brand">
-      <div class="shield-icon" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-          <path d="m9 12 2 2 4-4"></path>
-        </svg>
-      </div>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.500 3v5.500c0 4.600-3.200 8-7.500 9.500-4.300-1.500-7.500-4.900-7.500-9.500V6z"></path><path d="M8.800 12l2.200 2.200 4.200-4.400"></path></svg>
       <div>
         <h1>{safe_title}</h1>
         <div class="subtitle">{safe_sub}</div>
@@ -4066,173 +4778,160 @@ def render_dashboard_html(
     </div>
     <div class="header-actions">
       {mode_pill}
+      <button id="agent-btn" class="btn" type="button">Let your AI agent edit this</button>
       {setup_link}
       {refresh_button}
-      <button id="advanced-btn" class="btn" type="button">Advanced</button>
     </div>
   </header>
-
-  <nav class="tab-nav" role="tablist" aria-label="Privacy Shield sections">
-    <button class="tab-btn" id="tab-home" role="tab" aria-controls="panel-home" aria-selected="true" data-tab="home" type="button">Home</button>
-    <button class="tab-btn" id="tab-connectors" role="tab" aria-controls="panel-connectors" aria-selected="false" data-tab="connectors" type="button">Connectors</button>
-    <button class="tab-btn" id="tab-sandbox" role="tab" aria-controls="panel-sandbox" aria-selected="false" data-tab="sandbox" type="button">Sandbox<span id="tab-pending" class="tab-count" hidden></span></button>
-    <button class="tab-btn" id="tab-ops" role="tab" aria-controls="panel-ops" aria-selected="false" data-tab="ops" type="button">Ops</button>
-  </nav>
-
   {preview_note}
 
-  <main>
-  <div class="tab-panel" id="panel-home" role="tabpanel" aria-labelledby="tab-home" data-panel="home">
-    <div class="panel-head">
-      <h2>How private should your AI be?</h2>
-      <p>Choose one. You can change it at any time. <span id="custom-mix" hidden>You now use your own mix of settings.</span></p>
-    </div>
-    <div id="preset-root" class="preset-grid"></div>
-    <div id="status-strip" class="status-strip" role="group" aria-label="Live status"></div>
-    <div id="pending-summary" class="pending-card" role="group" aria-label="Pending edits"></div>
+  <section id="tips" class="tips" aria-label="Tips and optimizations"></section>
 
-    <section aria-labelledby="feed-title">
+  <nav class="tab-nav" role="tablist" aria-label="Privacy Shield sections">
+    <button class="tab-btn" id="tab-configure" role="tab" aria-controls="panel-configure" aria-selected="true" data-tab="configure" type="button">Configure<span id="tab-pending" class="tab-count" hidden></span></button>
+    <button class="tab-btn" id="tab-activity" role="tab" aria-controls="panel-activity" aria-selected="false" data-tab="activity" type="button">Activity &amp; Hidden Data</button>
+    <button class="tab-btn" id="tab-advanced" role="tab" aria-controls="panel-advanced" aria-selected="false" data-tab="advanced" type="button">Advanced</button>
+  </nav>
+
+  <main>
+  <div class="tab-panel" id="panel-configure" role="tabpanel" aria-labelledby="tab-configure" data-panel="configure">
+    <div class="workbench">
+      <figure class="loop">
+        <div id="loop-svg"></div>
+        <figcaption id="loop-caption" aria-live="polite"></figcaption>
+        <div id="status-strip" class="status-strip" role="group" aria-label="Live status"></div>
+      </figure>
+
+      <div id="stages">
+        <div id="stage-nav" class="stage-nav" role="group" aria-label="Choose a stage"></div>
+
+        <section class="stage" data-stage="1" aria-labelledby="stage-1-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">1</span><h2 id="stage-1-title" tabindex="-1">Entity Masker &amp; Always Blocked</h2><p>What the cloud AI sees in place of your private details.</p></div>
+          <div id="masking-root"></div>
+        </section>
+
+        <section class="stage" data-stage="2" aria-labelledby="stage-2-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">2</span><h2 id="stage-2-title" tabindex="-1">Projects &amp; Private Files</h2><p>Your AI works in a masked copy of each folder, never in the original.</p></div>
+          <div class="set">
+            <div class="set-head"><h3 id="folders-title" tabindex="-1">Protected folders</h3></div>
+            <div id="folders-root" class="feed control"></div>
+          </div>
+          <div id="folder-form-root"></div>
+          <div id="strict-allowlist-root"></div>
+          <div id="folder-cards"></div>
+        </section>
+
+        <section class="stage" data-stage="3" aria-labelledby="stage-3-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">3</span><h2 id="stage-3-title" tabindex="-1">Masked Mirror &amp; Sandbox</h2><p>A closed work area with no internet and no access to your other files.</p></div>
+          <div class="set"><div class="soft">
+            <div class="set-head">A fresh copy for every turn <span class="badge b-device">Copy-on-write</span></div>
+            <p>Each turn starts from a clean copy of the Masked Mirror. A failed or bad run leaves nothing behind.</p>
+          </div></div>
+          <div id="mirror-cards"></div>
+        </section>
+
+        <section class="stage" data-stage="4" aria-labelledby="stage-4-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Safe Tools &amp; Local LLM</h2><p>What your AI may look at outside your files. All results are masked first.</p></div>
+          <div class="set" aria-label="Local LLM">
+            <div class="set-head"><h3 id="local-llm-title" tabindex="-1">Local LLM</h3><button id="probe-btn" class="btn" type="button">Test Connection</button></div>
+            <p class="set-desc">Answers questions about Private Files on this computer. Trade-off: 0 bytes sent, but weaker answers than a frontier model.</p>
+            <div id="llm-status" class="status-strip" style="border:0;padding:0" role="status"></div>
+            <p id="llm-help" class="inline-note"></p>
+            <div id="local-llm-root"></div>
+          </div>
+          <div id="connector-cards"></div>
+          <div class="set filters"><span class="small muted">More detail in Advanced:</span><button id="open-connector-details" class="link-btn" type="button">search service and allowed websites</button><button id="open-image-details" class="link-btn" type="button">images and screenshots</button></div>
+        </section>
+
+        <section class="stage" data-stage="5" aria-labelledby="stage-5-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">5</span><h2 id="stage-5-title" tabindex="-1">Privacy Shield: final checks</h2><p>The last check before the cloud. The leak check always runs, and a failed check sends 0 bytes.</p></div>
+          <div id="gateway-cards"></div>
+          <div id="zdr-cards"></div>
+          <div id="gate-cards"></div>
+        </section>
+
+        <section class="stage" data-stage="6" aria-labelledby="stage-6-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">6</span><h2 id="stage-6-title" tabindex="-1">AI Apps &amp; Subagents</h2><p>Use the AI app you already have. It sees placeholders for everything you mask.</p></div>
+          <div id="apps-root"></div>
+        </section>
+
+        <section class="stage" data-stage="7" aria-labelledby="stage-7-title">
+          <div class="stage-head"><span class="num" aria-hidden="true">7</span><h2 id="stage-7-title" tabindex="-1">Review &amp; Apply</h2><p>Puts real details back on this computer, checks for conflicts, and updates your files.</p></div>
+          <div class="set">
+            <div class="set-head"><h3 id="pending-title" tabindex="-1">Pending Edits</h3><span id="pending-count" class="badge b-ask" hidden></span><button id="pending-refresh" class="btn" type="button">Check for edits</button></div>
+            <p class="set-desc">Edits your AI made in a masked copy. Your real files change only when you apply them.</p>
+            <div id="pending-root" class="feed control"></div>
+          </div>
+          <div id="review-cards"></div>
+        </section>
+
+        <details id="raw-config" class="plain"><summary>View raw config JSON (optional)</summary><pre id="raw-json" class="pre-box" tabindex="0" aria-label="Raw config JSON"></pre></details>
+      </div>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" data-panel="activity" hidden>
+    <div class="page-head">
+      <div><h2>Activity &amp; Hidden Data</h2><p>What your AI asked, what stayed here, and what was hidden.</p></div>
+      <span id="generated-at" class="small muted"></span>
+    </div>
+    <div id="kpi-grid" class="kpis"></div>
+
+    <section aria-labelledby="threads-title">
       <div class="section-head">
-        <div>
-          <h2 id="feed-title">What Privacy Shield Hid</h2>
-          <p id="feed-note" class="small muted"></p>
-        </div>
+        <div><h3 id="threads-title">Threads and queries</h3><p id="thread-note" class="small muted"></p></div>
         <div class="section-tools">
-          <button id="blur-btn" class="btn" type="button" aria-pressed="false"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="vertical-align:-3px"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg> <span id="blur-label">Blur sensitive values</span></button>
+          <button id="blur-btn" class="btn" type="button" aria-pressed="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg><span id="blur-label">Reveal real values</span></button>
           <button id="clear-shield-btn" class="btn" type="button">Clear local log</button>
         </div>
       </div>
-      <div id="shield-feed" class="feed"></div>
-    </section>
-  </div>
-
-  <div class="tab-panel" id="panel-connectors" role="tabpanel" aria-labelledby="tab-connectors" data-panel="connectors" hidden>
-    <div class="panel-head">
-      <h2>Messages, Calendar, Web &amp; Apps</h2>
-      <p>Choose what your AI may look at outside your files. Each change is saved at once.</p>
-    </div>
-    <div id="connector-cards" class="setting-list"></div>
-  </div>
-
-  <div class="tab-panel" id="panel-sandbox" role="tabpanel" aria-labelledby="tab-sandbox" data-panel="sandbox" hidden>
-    <div class="panel-head">
-      <h2>Notes, Code, Spreadsheets &amp; AI Brain</h2>
-      <p>Choose which AI thinks for you, and what it may do with your files.</p>
-    </div>
-    <nav class="jump-nav" aria-label="In this section">
-      <a class="chip" href="#pending-title">Pending edits</a>
-      <a class="chip" href="#folders-title">Folders &amp; STRICT notes</a>
-      <a class="chip" href="#masking-title">Masking</a>
-      <a class="chip" href="#work-title">AI brain &amp; work rules</a>
-    </nav>
-
-    <section class="block" aria-labelledby="pending-title">
-      <div class="section-head">
-        <div>
-          <h3 id="pending-title" tabindex="-1">Pending Edits (Local Reconciler)</h3>
-          <p class="small muted">Edits your AI made in a masked copy. Your real files change only when you apply them.</p>
+      <div class="inspector">
+        <div class="thread-side">
+          <div class="thread-tools">
+            <input id="thread-search" class="text-input" type="search" aria-label="Search threads" placeholder="Search threads, models or PERSON_1">
+            <div class="filters">
+              <button class="chip" data-thread-filter="all" type="button">All</button>
+              <button class="chip" data-thread-filter="hidden" type="button">Hidden items</button>
+              <button class="chip" data-thread-filter="sent" type="button">Sent</button>
+              <button class="chip" data-thread-filter="local" type="button">Kept local</button>
+              <button class="chip" data-thread-filter="stopped" type="button">Stopped</button>
+              <span id="thread-count" class="small muted" role="status"></span>
+            </div>
+          </div>
+          <div id="thread-list" class="thread-list" role="group" aria-label="Threads"></div>
         </div>
-        <button id="pending-refresh" class="btn" type="button">Refresh</button>
+        <div id="thread-detail" class="thread-detail" role="region" aria-label="Thread details"></div>
       </div>
-      <div id="pending-root" class="feed"></div>
-      <div id="review-cards" class="setting-list"></div>
     </section>
 
-    <section class="block" aria-labelledby="folders-title">
-      <div class="section-head">
-        <div>
-          <h3 id="folders-title" tabindex="-1">Folders &amp; STRICT Notes</h3>
-          <p class="small muted">Your AI works in a masked copy of each folder, never in the original.</p>
-        </div>
-      </div>
-      <div id="folders-root" class="feed"></div>
-      <div id="folder-form-root"></div>
-      <div id="strict-allowlist-root" class="setting-list"></div>
-      <div id="folder-cards" class="setting-list"></div>
-    </section>
-
-    <section class="block" aria-labelledby="masking-title">
-      <div class="section-head">
-        <div>
-          <h3 id="masking-title" tabindex="-1">Masking</h3>
-          <p class="small muted">What the cloud AI sees in place of your private details.</p>
-        </div>
-      </div>
-      <div id="masking-root" class="setting-list"></div>
-    </section>
-
-    <section class="block" aria-labelledby="work-title">
-      <div class="section-head"><h3 id="work-title" tabindex="-1">AI Brain &amp; Work Rules</h3></div>
-      <div class="setting-list">
-        <section class="brain-block" aria-label="AI Brain Mode">
-          <h3>AI Brain Mode</h3>
-          <p class="setting-desc">Where your questions are answered.</p>
-          <div id="brain-grid" class="brain-grid"></div>
-          <div id="zdr-panel" class="zdr-panel" hidden></div>
-        </section>
-        <div id="sandbox-cards" class="setting-list"></div>
-      </div>
-    </section>
-  </div>
-
-  <div class="tab-panel stack" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" data-panel="ops" hidden>
-    <div class="panel-head">
-      <h2>Health &amp; activity</h2>
-      <p>Background work, quality and the full log. You do not need this page for daily use.</p>
-    </div>
-    <section>
-      <div class="section-head">
-        <h3>Local models</h3>
-        <div class="section-tools"><span id="health-time" class="small muted"></span><button id="probe-btn" class="btn" type="button">Check now</button></div>
-      </div>
-      <div id="health-grid" class="grid-4"></div>
-    </section>
-    <div class="grid-2">
-      <section class="card"><div class="card-head"><h3 class="card-title">Masked project copies</h3></div><div id="mirror-box"></div></section>
-      <section class="card"><div class="card-head"><h3 class="card-title">Suggestions</h3></div><div id="recs-root"></div></section>
-    </div>
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">Answer quality</h3><span class="card-hint">Masked answers compared with direct answers</span></div>
-      <div id="quality-box"></div>
-      <details id="bench-details" class="adv-section" style="margin-top:14px">
-        <summary>Compare the three AI brains by task</summary>
-        <div class="table-wrap"><table class="log">
-          <thead><tr><th>Task</th><th>100% Local</th><th>Private cloud</th><th>Masked Frontier</th><th>Best choice</th></tr></thead>
-          <tbody id="bench-body"></tbody>
-        </table></div>
-      </details>
-    </section>
-    <section>
-      <div class="section-head"><h3>Privacy log summary</h3><span id="generated-at" class="small muted"></span></div>
-      <div id="kpi-grid" class="grid-4"></div>
-    </section>
-    <div class="grid-2">
-      <section class="card">
-        <div class="card-head"><h3 class="card-title">Requests by day</h3></div>
+    <div class="panels">
+      <section>
+        <h3>Last 14 days</h3>
         <div class="legend">
-          <span><i class="swatch c-local"></i>Stayed here</span>
+          <span><i class="swatch c-local"></i>Kept local</span>
           <span><i class="swatch c-schema"></i>Table layout only</span>
-          <span><i class="swatch c-cloud"></i>Sent masked</span>
+          <span><i class="swatch c-cloud"></i>Sent (masked)</span>
           <span><i class="swatch c-blocked"></i>Stopped</span>
           <span><i class="swatch c-error"></i>Error</span>
         </div>
         <div id="timeline-box"></div>
       </section>
-      <section class="card"><div class="card-head"><h3 class="card-title">What was hidden</h3><span class="card-hint">Select a type to filter the log</span></div><div id="entity-bars"></div></section>
-      <section class="card"><div class="card-head"><h3 class="card-title">Why requests were stopped</h3></div><div id="block-reasons"></div></section>
-      <section class="card"><div class="card-head"><h3 class="card-title">Where requests went</h3></div><div id="tier-breakdown"></div></section>
+      <section><h3>Why requests were stopped</h3><div id="block-reasons"></div></section>
+      <section><h3>What was hidden</h3><p class="card-hint">Select a type to filter the log below.</p><div id="entity-bars"></div></section>
+      <section><h3>Where requests went</h3><div id="tier-breakdown"></div></section>
     </div>
-    <section class="card">
-      <div class="card-head"><h3 class="card-title">All requests</h3><span id="log-count" class="card-hint"></span></div>
+
+    <section aria-labelledby="log-title">
+      <div class="section-head"><h3 id="log-title" tabindex="-1">Audit log</h3><span id="log-count" class="card-hint"></span></div>
       <div class="toolbar">
         <div class="filters">
           <button class="chip" data-filter="all" type="button">All</button>
           <button class="chip" data-filter="blocked" type="button">Stopped</button>
-          <button class="chip" data-filter="kept_local" type="button">Stayed here</button>
-          <button class="chip" data-filter="perm_stripped" type="button">Removed for good</button>
-          <button class="chip" data-filter="airlock_cloud" type="button">Sent masked</button>
+          <button class="chip" data-filter="kept_local" type="button">Kept local</button>
+          <button class="chip" data-filter="perm_stripped" type="button">Stripped for good</button>
+          <button class="chip" data-filter="airlock_cloud" type="button">Sent (masked)</button>
           <button class="chip" data-filter="schema_sql" type="button">Table layout only</button>
-          <button class="chip" data-filter="strict" type="button">Strict</button>
+          <button class="chip" data-filter="strict" type="button">Private (STRICT)</button>
         </div>
         <div class="inline-form">
           <input id="search-input" class="text-input" type="search" aria-label="Search the log" placeholder="Search the log">
@@ -4241,25 +4940,31 @@ def render_dashboard_html(
       </div>
       <div class="table-wrap">
         <table class="log">
-          <thead><tr><th>Time (UTC)</th><th>Result</th><th>Hidden</th><th>Sent</th><th>What left this computer</th></tr></thead>
+          <thead><tr><th>Time (UTC)</th><th>Result</th><th>Hidden details</th><th>What left this computer</th></tr></thead>
           <tbody id="log-body"></tbody>
         </table>
       </div>
+      <button id="log-more" class="btn-quiet" type="button" hidden>Show more</button>
+    </section>
+  </div>
+
+  <div class="tab-panel" id="panel-advanced" role="tabpanel" aria-labelledby="tab-advanced" data-panel="advanced" hidden>
+    <div class="page-head"><div><h2>Advanced</h2><p>Fine control for experts. The standard choices are safe for most people. Each change is saved at once.</p></div></div>
+    <div id="advanced-root"></div>
+    <section class="danger" aria-labelledby="danger-title">
+      <h3 id="danger-title" tabindex="-1">Danger Zone</h3>
+      <p class="small muted">These actions change many settings at once. You always confirm first.</p>
+      <div id="danger-root"></div>
     </section>
   </div>
   </main>
-
-  <details id="advanced-drawer" class="advanced">
-    <summary>Advanced Settings<span>Fine control for experts. The standard choices are safe for most people.</span></summary>
-    <div id="advanced-root"></div>
-  </details>
 
   <footer class="foot">
     <span>AI Privacy Kit ({DASHBOARD_SCHEMA_VERSION})</span>
     <span>This page loads nothing from the internet.</span>
   </footer>
 </div>
-<dialog id="note-modal" class="note-modal" aria-labelledby="note-title">
+<dialog id="note-modal" aria-labelledby="note-title">
   <div class="note-head">
     <div>
       <h2 id="note-title"></h2>
@@ -4268,6 +4973,14 @@ def render_dashboard_html(
     <button id="note-close" class="btn" type="button">Close</button>
   </div>
   <div id="note-body" class="note-body" tabindex="0" role="region" aria-label="Note text"></div>
+</dialog>
+<dialog id="agent-modal" aria-labelledby="agent-title">
+  <div class="note-head"><h2 id="agent-title">Let your AI agent edit this</h2><button id="agent-close" class="btn" type="button">Close</button></div>
+  <div class="note-body">
+    <p>Paste this in your AI app and say what you want to change. The same safety rules apply: what is Always Blocked stays blocked.</p>
+    <div id="agent-copy-root"></div>
+    <p class="field-help">Press Refresh on this page to see the change. Undo is in Advanced, Rollback.</p>
+  </div>
 </dialog>
 <div id="control-toast" role="status" aria-live="polite"></div>
 

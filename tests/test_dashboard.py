@@ -184,6 +184,15 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, html_doc)
 
+    def test_render_uses_precomputed_analytics_when_given(self) -> None:
+        entries = build_synthetic_demo_entries()
+        ready = compute_dashboard_analytics(entries, max_events=2)
+        page = render_dashboard_html(entries, live_api_path="/v1/audit/recent", analytics=ready)
+        self.assertEqual(
+            page, render_dashboard_html(entries, live_api_path="/v1/audit/recent", max_events=2)
+        )
+        self.assertNotEqual(page, render_dashboard_html(entries, live_api_path="/v1/audit/recent"))
+
     def test_csp_sha256_hash_matches_inline_script_and_zero_external_urls(self) -> None:
         entries = build_synthetic_demo_entries()
         html_doc = render_dashboard_html(entries, live_api_path="/v1/audit/recent")
@@ -237,9 +246,9 @@ def _js_block(start: str, end: str) -> str:
 
 
 class PrivacyShieldInterfaceTests(unittest.TestCase):
-    """Structure and contract of the Home / Connectors / Sandbox / Ops interface."""
+    """Structure and contract of the Configure / Activity / Advanced interface."""
 
-    # Every setting on the Connector and Sandbox tabs, with the values it offers.
+    # Every choice control, with the values it offers.
     EXPECTED_SEGMENTS = {
         "comms_personal_mode": {"off", "on_demand", "ask_first"},
         "web_search_policy_mode": {"off", "auto_minimize", "confirm_first", "always_ask"},
@@ -253,6 +262,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "strict_file_policy": {"auto_local", "block_and_notify", "route_zdr", "ask_case_by_case", "allow_masked"},
         "reconciler_review_mode": {"auto", "always", "off"},
         "sandbox_max_wall_seconds": {120, 300, 900},
+        "sandbox_max_turns": {4, 8, 16},
+        "sandbox_subagent_max_parallel": {1, 2, 3},
     }
     EXPECTED_SWITCHES = {
         "enable_ocr_fallback",
@@ -261,22 +272,71 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "mirror_exclude_strict",
         "sandbox_allow_exec",
         "sandbox_inherit_workspace_rules",
+        "sandbox_preflight_approval",
+        "sandbox_allow_subagents",
+        "openweight_zdr_enabled",
+        "require_confirmation_gate",
     }
 
     def setUp(self) -> None:
         self.demo = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
 
-    def test_four_sections_with_home_first_and_advanced_collapsed(self) -> None:
+    def test_two_main_tabs_and_advanced_with_the_loop_first(self) -> None:
         self.assertEqual(
-            re.findall(r'role="tab"[^>]*data-tab="([a-z]+)"', self.demo),
-            ["home", "connectors", "sandbox", "ops"],
+            re.findall(r'role="tab"[^>]*data-tab="([a-z]+)"', self.demo), ["configure", "activity", "advanced"]
         )
         panels = re.findall(r'<div class="tab-panel[^"]*"[^>]*data-panel="([a-z]+)"( hidden)?>', self.demo)
+        self.assertEqual(panels, [("configure", ""), ("activity", " hidden"), ("advanced", " hidden")])
+        order = ['id="tips"', 'role="tablist"', 'id="loop-svg"', 'id="stage-nav"', 'data-stage="1"', 'id="panel-activity"']
+        places = [self.demo.index(part) for part in order]
+        self.assertEqual(places, sorted(places))
+        self.assertIn('<details id="raw-config" class="plain"><summary>View raw config JSON (optional)</summary>', self.demo)
+        self.assertIn('id="agent-btn" class="btn" type="button">Let your AI agent edit this</button>', self.demo)
+
+    def test_loop_has_the_seven_stages_and_each_opens_its_settings(self) -> None:
+        self.assertEqual(re.findall(r'<section class="stage" data-stage="(\d)"', self.demo), list("1234567"))
+        stages = _js_block("var STAGES = [", "];")
         self.assertEqual(
-            panels, [("home", ""), ("connectors", " hidden"), ("sandbox", " hidden"), ("ops", " hidden")]
+            re.findall(r'\{ short: "([^"]+)"', stages),
+            [
+                "Entity Masker", "Projects & Private Files", "Masked Mirror & Sandbox", "Safe Tools & Local LLM",
+                "Privacy Shield: final checks", "AI Apps & Subagents", "Review & Apply",
+            ],
         )
-        self.assertIn('<details id="advanced-drawer" class="advanced">', self.demo)
-        self.assertLess(self.demo.index('id="preset-root"'), self.demo.index('id="shield-feed"'))
+        loop = _js_block("function drawLoop() {", "function markLoop() {")
+        for number in range(1, 8):
+            self.assertIn(f"svg.appendChild(node({number}, ", loop)
+        self.assertIn('role: "button", tabindex: "0"', loop)
+        self.assertIn('"keydown"', loop)
+        self.assertIn('"All stages"', _DASHBOARD_JS)
+
+    def test_page_uses_the_same_plain_terms_as_setup(self) -> None:
+        markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
+        markup = re.sub(r"<style>.*?</style>", "", markup, flags=re.S)
+        visible = html.unescape(re.sub(r"<[^>]+>", " ", markup))
+        # Text the script writes: string literals with a space or a capital letter, not keys or class names.
+        code = re.sub(r"^\s*//.*$", "", _DASHBOARD_JS, flags=re.M)
+        code = code.replace(_js_block("var PLAIN_TERMS = [", "];"), "")
+        spoken = [t for t in re.findall(r'"((?:[^"\\\n]|\\.)*)"', code) if re.search(r"[A-Z ]", t)]
+        payload = _page_payload(self.demo)
+        spoken += [ev["summary"] for ev in payload["analytics"]["recent_events"]]
+        spoken += [ev["selected_model"] for ev in payload["analytics"]["recent_events"]]
+        spoken += [reason["label"] for reason in payload["analytics"]["block_reasons"]]
+        spoken += [rec[key] for rec in payload["control_state"]["recommendations"] for key in ("title", "detail", "impact")]
+        retired = re.compile(
+            r"airlock|control center|reconciler|hard safety floor|always stripped|name scorer|clean room|masked sandbox|"
+            r"privacy mcp|sidecar|mirror diff|staged proposal|egress|re-?hydrat|\b(?:your|the|this|own) gateway\b|"
+            r"STRICT (?:notes?|work|routing|files?)", re.I
+        )
+        for text in [visible, *spoken]:
+            self.assertNotRegex(text, retired)
+        for term in ("Privacy Shield", "Masked Mirror", "Sandbox", "Safe Tools", "Review & Apply", "Entity Masker", "Always Blocked", "Private Files"):
+            self.assertIn(term, visible)
+
+    def test_stage_buttons_use_two_rows_so_none_is_cut_off(self) -> None:
+        rule = re.search(r"\.stage-nav \{([^}]*)\}", self.demo).group(1)
+        self.assertIn("grid-template-columns: repeat(4, auto)", rule)
+        self.assertNotIn("overflow", rule)
 
     def test_every_element_the_script_needs_exists_once(self) -> None:
         markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
@@ -286,22 +346,66 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for needed in set(re.findall(r'byId\("([^"]+)"\)', _DASHBOARD_JS)):
             self.assertTrue(needed in ids or needed in built_by_script, needed)
 
-    def test_presets_use_only_values_the_gateway_accepts(self) -> None:
-        block = _js_block("var PRESETS = [", "// ---- Small helpers")
+    def test_presets_exist_only_in_the_danger_zone_and_ask_first(self) -> None:
+        block = _js_block("var PRESETS = [", "var ICONS = {")
+        presets = dict(re.findall(r'id: "([a-z_]+)", title: "[^"]+", posture: "([a-z]+)"', block))
         self.assertEqual(
-            re.findall(r'id: "([a-z_]+)"', block), ["maximum_privacy", "balanced", "full_assistant"]
+            presets,
+            {"maximum_privacy": "lockdown", "balanced": "balanced", "full_assistant": "fast", "strict": "strict"},
         )
-        self.assertIn("Balanced (Recommended)", block)
-        known = control_center.ControlCenterSettings().to_dict()
-        for raw in re.findall(r"patch: \{(.*?)\}", block, re.S):
-            patch = json.loads("{" + re.sub(r"(\w+): ", r'"\1": ', raw) + "}")
-            supported = {k: v for k, v in patch.items() if k in known}
-            saved = control_center.ControlCenterSettings().apply_patch(supported).to_dict()
-            for key, value in supported.items():
-                self.assertEqual(saved[key], value, key)
+        for name, posture in presets.items():
+            self.assertIn(posture, control_center.POSTURE_PRESETS)
+            self.assertTrue(name in control_center.NORMIE_PRESETS or name in control_center.POSTURE_PRESETS, name)
+
+        self.assertNotIn("How private should your AI be?", self.demo)
+        configure = self.demo[self.demo.index('id="panel-configure"'): self.demo.index('id="panel-activity"')]
+        self.assertNotIn("preset", configure.lower())
+        self.assertGreater(self.demo.index('id="danger-root"'), self.demo.index('id="panel-advanced"'))
+
+        # Both actions run only from the confirm panel, and the reset has one single call.
+        danger = _js_block("function buildDanger() {", "function openAdvanced(")
+        self.assertIn('"Yes, reset all settings", resetDefaults, reset)', danger)
+        self.assertIn("function () { choosePreset(p); }, b)", danger)
+        self.assertEqual(_DASHBOARD_JS.count("choosePreset("), 2)
+        self.assertEqual(_DASHBOARD_JS.count("resetDefaults"), 2)
+        self.assertEqual(_DASHBOARD_JS.count('"/config/reset"'), 1)
+        self.assertIn('text: "Reset defaults"', danger)
+        self.assertNotRegex(_DASHBOARD_JS, r"\b(?:confirm|alert|prompt)\(")
+
+    def test_tips_never_change_a_protection_level_or_replace_a_list(self) -> None:
+        tips = _js_block("// ---- Tips & Optimizations ----", "// ---- Activity: threads ----")
+        unsafe = set(re.findall(r'"(\w+)"', tips[tips.index("var UNSAFE_TIP_KEYS"): tips.index("];")]))
+        self.assertLessEqual(
+            {"posture", "default_preset", "preset", "custom_strip_terms", "mirror_strict_allowlist", "extra_system_prompt"},
+            unsafe,
+        )
+        self.assertNotIn("/recommendations/apply", _DASHBOARD_JS)
+        # The patch is made at the click, so an old tip cannot bring back old masking choices.
+        self.assertIn("save(safePatch(rec.patch)", tips)
+        self.assertIn("Object.assign({}, ctrl.settings.entity_policies, out.entity_policies)", tips)
+        for text in ("waiting in Review & Apply", "Sync needed on ", "Local LLM offline \\u2014 fallback active"):
+            self.assertIn(text, tips)
+
+    def test_each_choice_shows_its_trade_off(self) -> None:
+        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        options = re.findall(r"\{ values: \[.*?\}(?=,?\n)", cards)
+        self.assertGreater(len(options), 40)
+        for option in options:
+            self.assertIn("trade: ", option)
+        for key in (
+            "strict_file_policy", "sandbox_edit_approval", "sandbox_action_approval", "comms_personal_mode",
+            "web_search_policy_mode", "browser_interaction_mode", "desktop_control_mode", "reconciler_review_mode",
+        ):
+            chunk = cards[cards.index(f'key: "{key}"'):]
+            chunk = chunk[: chunk.index("] }")]
+            count = len(re.findall(r"\{ values: ", chunk))
+            self.assertGreaterEqual(count, 3, key)
+            self.assertEqual(len(re.findall(r"p: [1-3], c: [1-3]", chunk)), count, key)
+        for name in ("run_tests", "run_verify", "create_task", "update_task"):
+            self.assertIn(f'"{name}"', cards)
 
     def test_connector_and_sandbox_controls_match_the_settings_contract(self) -> None:
-        cards = _js_block("var CONNECTOR_CARDS = [", "var BRAINS = [")
+        cards = _js_block("var CARDS = {", "var PRESETS = [")
         chunks = re.split(r'\{ key: "', cards)[1:]
         segments: dict[str, set[str]] = {}
         switches: set[str] = set()
@@ -335,23 +439,29 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('badges: ["rawImage"]', option)
         self.assertIn("original picture is sent", option)
 
-    def test_ai_brain_offers_three_options_and_the_zero_retention_model(self) -> None:
-        brains = _js_block("var BRAINS = [", "var PRESETS = [")
+    def test_strict_routing_and_the_zero_retention_model(self) -> None:
+        gateway = _js_block("    gateway: [", "    zdr: [")
         self.assertEqual(
-            re.findall(r'\{ id: "(\w+)"', brains), ["local_only", "openweight_zdr", "masked_frontier"]
+            re.findall(r'values: \["(\w+)"\], label: "([^"]+)"', gateway)[:4],
+            [
+                ("auto_local", "Local LLM"), ("route_zdr", "Zero-Data-Retention API"),
+                ("ask_case_by_case", "Approve case by case"), ("block_and_notify", "Block Private Files"),
+            ],
         )
-        self.assertIn('alias: "local"', brains)
-        self.assertIn("save({ openweight_zdr_model:", _DASHBOARD_JS)
+        # Sending Private Files to the cloud is shown here only when it is already on.
+        self.assertRegex(gateway, r'values: \["allow_masked"\][^\n]*rare: true')
+        self.assertIn('liveText("Model", "openweight_zdr_model"', _DASHBOARD_JS)
         self.assertIn('key: "openweight_zdr_enabled"', _DASHBOARD_JS)
+        self.assertIn('["openweight_zdr", "Zero-Data-Retention cloud"], ["masked_frontier"', _DASHBOARD_JS)
 
-    def test_advanced_drawer_keeps_every_technical_setting(self) -> None:
-        advanced = _js_block("// ---- Advanced settings ----", "// ---- Page ----")
+    def test_advanced_tab_keeps_every_technical_setting(self) -> None:
+        advanced = _js_block("// ---- Advanced settings ----", "// ---- Demo data ----")
         services = _js_block("var SERVICES = [", "];")
         for key in (
-            "posture", "default_preset", "airlock_mode", "require_confirmation_gate", "entity_policies",
-            "custom_strip_terms", "extra_system_prompt", "strict_chunk_prune_threshold", "reranker_noise_floor",
+            "posture", "default_preset", "preferred_privacy_option", "airlock_mode", "strict_file_policy",
+            "extra_system_prompt", "strict_chunk_prune_threshold", "reranker_noise_floor",
             "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
-            "sandbox_max_turns", "sandbox_preflight_approval", "mirror_mode", "web_search_backend", "searxng_url",
+            "sandbox_max_turns", "sandbox_max_wall_seconds", "mirror_mode", "web_search_backend", "searxng_url",
             "browser_canvas_handoff_mode", "browser_allowed_domains", "local_digest_model", "default_cloud_target",
         ):
             self.assertIn(f'"{key}"', advanced)
@@ -374,6 +484,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn(("Alex Rivera", "[PERSON_1]"), pairs)
         self.assertIn(("alex@example.com", "[EMAIL_1]"), pairs)
         self.assertIn("Kept on your device (never sent to cloud):", _DASHBOARD_JS)
+        # Real values start hidden on every visit, and while hidden they are not in the page at all.
+        self.assertIn("var revealed = false;", _DASHBOARD_JS)
+        self.assertIn("else if (revealed) original = ", _DASHBOARD_JS)
         self.assertIn('id="blur-btn"', self.demo)
         self.assertIn('id="clear-shield-btn"', self.demo)
         self.assertIn('"/shield-events/clear"', _DASHBOARD_JS)
@@ -423,34 +536,42 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_older_settings_without_new_keys_still_render(self) -> None:
         payload = _page_payload(render_dashboard_html([], control_state={"settings": {"posture": "balanced"}}))
         self.assertEqual(payload["control_state"]["settings"], {"posture": "balanced"})
-        self.assertIn("Your gateway version does not offer this yet.", _DASHBOARD_JS)
+        self.assertIn("Your Privacy Shield version does not offer this yet.", _DASHBOARD_JS)
 
     def test_setup_wizard_link_follows_the_page_kind(self) -> None:
         live = render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32)
-        self.assertIn('href="/setup">Setup Wizard</a>', live)
+        self.assertIn('href="/setup">Setup Wizard (/setup)</a>', live)
         # The published demo has no gateway behind it, so it links to the guide file next to it.
-        self.assertIn('href="architecture-guide.html">Setup Wizard</a>', self.demo)
+        self.assertIn('href="architecture-guide.html">Setup Wizard (/setup)</a>', self.demo)
         self.assertTrue((REPO_ROOT / "docs" / "architecture-guide.html").is_file())
         self.assertNotIn("Setup Wizard", render_dashboard_html([]))
 
-    def test_masking_words_and_review_agent_are_primary_cards(self) -> None:
-        primary = _js_block("function buildMasking() {", "function buildBrain() {")
-        self.assertIn('"data-setting": "custom_strip_terms"', primary)
-        self.assertIn('"data-setting": "entity_policies"', primary)
-        self.assertIn('[["strip", "Remove"], ["mask", "Mask"], ["allow", "Allow"]]', primary)
-        self.assertIn("save({ entity_policies: next }", primary)
-        self.assertIn("save({ custom_strip_terms: list }", primary)
-        self.assertIn("Local Review Agent", _js_block("var REVIEW_CARDS = [", "var FOLDER_CARDS = ["))
-        self.assertIn('title: "Desktop Control", tag: "driver"', _DASHBOARD_JS)
+    def test_each_stage_holds_its_own_settings(self) -> None:
+        masker = _js_block("function buildMasking() {", "// ---- Stage 4: Local LLM ----")
+        self.assertIn('"data-setting": "custom_strip_terms"', masker)
+        self.assertIn('"data-setting": "entity_policies"', masker)
+        self.assertIn('[["mask", "Mask"], ["strip", "Strip"], ["allow", "Allow"]]', _DASHBOARD_JS)
+        self.assertNotIn('el("select"', masker)
+        self.assertIn("save({ entity_policies: next }", masker)
+        self.assertIn("save({ custom_strip_terms: list }", masker)
+        self.assertIn('title: "Desktop Control", icon: "desk", tag: "driver"', _DASHBOARD_JS)
         self.assertIn('driver: { text: "Optional driver"', _DASHBOARD_JS)
+        for client in ("Claude Code", "Codex", "OpenCode", "T3 Code"):
+            self.assertIn(f'name: "{client}"', _DASHBOARD_JS)
+        for command in ("show", "set ", "strip ", "strict ", "schema"):
+            self.assertIn(f"privacy-gateway-v2 config {command}", _DASHBOARD_JS)
 
-        sandbox = self.demo[self.demo.index('id="panel-sandbox"'): self.demo.index('id="panel-ops"')]
-        for root in (
-            "pending-root", "review-cards", "folders-root", "folder-form-root", "strict-allowlist-root",
-            "folder-cards", "masking-root", "brain-grid", "sandbox-cards",
+        starts = [self.demo.index(f'<section class="stage" data-stage="{n}"') for n in range(1, 8)]
+        starts.append(self.demo.index('id="raw-config"'))
+        for number, roots in enumerate(
+            (
+                ("masking-root",), ("folders-root", "folder-form-root", "strict-allowlist-root", "folder-cards"), ("mirror-cards",),
+                ("probe-btn", "local-llm-root", "connector-cards"), ("gateway-cards", "zdr-cards", "gate-cards"), ("apps-root",),
+                ("pending-root", "review-cards"),
+            )
         ):
-            self.assertIn(f'id="{root}"', sandbox)
-        self.assertLess(self.demo.index('id="pending-summary"'), self.demo.index('id="panel-connectors"'))
+            for root in roots:
+                self.assertIn(f'id="{root}"', self.demo[starts[number]: starts[number + 1]])
 
     def test_pending_edits_ask_before_they_force(self) -> None:
         block = _js_block("// ---- Pending edits ----", "// ---- Folders ----")
@@ -468,11 +589,39 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertRegex(_DASHBOARD_JS, r'/mirrors/preview\?project=.*undefined, true\)')
         for route in ("/mirrors/onboard", "/mirrors/sync", "/mirrors/remove"):
             self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
-        self.assertIn('{ "X-Privacy-Control-Token": controlToken }', _DASHBOARD_JS)
+        self.assertIn('if (guarded && liveWritable) opts.headers = { "X-Privacy-Control-Token": controlToken };', _DASHBOARD_JS)
+
+    def test_activity_uses_the_gateway_threads_or_groups_its_own_log(self) -> None:
+        threads = _js_block("// ---- Activity: threads ----", "// ---- Activity: numbers")
+        self.assertIn('var ACTIVITY_ROUTE = "/activity?limit=50";', threads)
+        self.assertIn("request(controlApiBase + ACTIVITY_ROUTE, undefined, true)", threads)
+        self.assertIn('err.status === 404 || err.status === 403 ? "embedded"', threads)
+        self.assertIn("if (activity.threads) {", threads)
+        self.assertIn('["thread_key", "thread_id", "session_id"]', threads)
+        self.assertIn('"Sent with details hidden" : "0 bytes sent"', _DASHBOARD_JS)
+        self.assertNotIn("masked egress", self.demo.lower())
+        for part in ("thread-search", "thread-list", "thread-detail", "timeline-box", "block-reasons", "log-body"):
+            self.assertIn(f'id="{part}"', self.demo)
+
+    def test_first_paint_does_not_wait_for_the_gateway(self) -> None:
+        start = _DASHBOARD_JS[_DASHBOARD_JS.index("  // First paint uses only the data in this page."):]
+        self.assertLess(start.index("renderAll();"), start.index("setTimeout(function () {"))
+        self.assertGreater(start.index("loadLists();"), start.index("setTimeout(function () {"))
+        self.assertNotIn("request(", start)
+
+    def test_demo_lists_are_made_up_and_only_in_the_demo(self) -> None:
+        lists = _page_payload(self.demo)["demo_lists"]
+        self.assertTrue(all(m["project_id"].startswith("demo-") for m in lists["mirrors"]))
+        self.assertTrue(all(p["proposal_id"].startswith("prop_demo") for p in lists["proposals"]))
+        self.assertNotIn("demo_lists", _page_payload(render_dashboard_html([])))
+        live = render_dashboard_html(
+            [], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32, is_demo=True
+        )
+        self.assertNotIn("demo_lists", _page_payload(live))
 
     def test_script_never_writes_markup(self) -> None:
-        self.assertNotRegex(_DASHBOARD_JS, r"\.(?:innerHTML|outerHTML)\s*\+?=(?!=)")
-        for sink in ("insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "srcdoc", "eval("):
+        self.assertNotRegex(self.demo[: self.demo.index('<script id="dashboard-data"')], r"<[^>]*\son[a-z]+\s*=")
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "srcdoc", "eval("):
             self.assertNotIn(sink, _DASHBOARD_JS)
 
     def test_strict_groups_match_the_gateway(self) -> None:
@@ -491,7 +640,14 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "mirrors": [{"project_id": "private-repo-beta", "strict_groups": {"health": ["health/private-beta.md"]}}],
             "strict_groups": {"tax_payroll": ["tax/private-beta.md"]},
             "proposals": [{"proposal_id": "prop_0badbeta", "files": [{"unified_diff": "+private-beta-line"}]}],
-            "nested": {"Proposal_Reviews": {"prop_0badbeta": {"summary": "private-beta-summary"}}},
+            "nested": {
+                "Proposal_Reviews": {"prop_0badbeta": {"summary": "private-beta-summary"}},
+                "activity": {"threads": [{"thread_key": "private-beta-thread", "label": "private-beta question"}]},
+            },
+            "threads": [{"thread_key": "private-beta-thread", "events": [{"hidden_items": [{"original": "private-beta"}]}]}],
+            "detail": {"thread_key": "private-beta-key", "originals": ["private-beta"], "source_path": "/private-beta"},
+            "csrf_token": "private-beta-token",
+            "demo_lists": {"notes": {"a.md": "private-beta"}},
         }
         pages = [render_dashboard_html([], control_state=state), render_dashboard_html([], control_state=state, is_demo=True)]
         with tempfile.TemporaryDirectory() as td:
@@ -1397,22 +1553,21 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Portable Loop",
             "Native Antigravity (Fast)",
             "Auto (Recommended)",
-            "Sensitive / Health Files",
-            "Answer locally on this Mac (Recommended)",
-            "Hide & tell me",
-            "Route STRICT to ZDR API",
-            "Ask case by case",
-            "Mask & allow cloud",
-            "Local Reconciler Review",
+            "Questions about Private Files",
+            "Zero-Data-Retention API",
+            "Approve case by case",
+            "Block Private Files",
+            "Mask and send to cloud",
+            "Review & Apply",
             "Local Review Agent",
-            "Keep STRICT",
-            "Strict File Exceptions",
+            "Private Files found",
+            "Always Blocked",
+            "Keep private",
             "Allow masked",
-            "Keep strict",
-            "Time Limit",
+            "Time for each task",
             "Fast (120s)",
             "Standard (300s)",
-            "Generous (900s · Recommended)",
+            "Generous (900s \\u00b7 Recommended)",
         ):
             self.assertIn(label, _DASHBOARD_JS, f"Missing Sandbox UI control label: {label}")
 
