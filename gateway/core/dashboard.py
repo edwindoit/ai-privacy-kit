@@ -1644,7 +1644,7 @@ _DASHBOARD_JS = r"""
       patch: {
         posture: "lockdown", default_preset: "local", preferred_privacy_option: "local_only",
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only",
+        sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_allow_subagents: false, sandbox_edit_approval: "read_only",
         sandbox_git_mode: "off", sandbox_action_approval: "ask_always", sandbox_harness_mode: "portable", mirror_auto_onboard_projects: false,
         strict_file_policy: "auto_local", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
         web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only"
@@ -1657,7 +1657,7 @@ _DASHBOARD_JS = r"""
       patch: {
         posture: "balanced", default_preset: "safe-frontier", preferred_privacy_option: "masked_frontier",
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "ask",
+        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_allow_subagents: true, sandbox_edit_approval: "ask",
         sandbox_git_mode: "ask", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
         strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
@@ -1670,7 +1670,7 @@ _DASHBOARD_JS = r"""
       patch: {
         posture: "fast", default_preset: "auto", preferred_privacy_option: "masked_frontier",
         require_confirmation_gate: false, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
-        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "auto_apply",
+        sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_allow_subagents: true, sandbox_edit_approval: "auto_apply",
         sandbox_git_mode: "auto_commit", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
         strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
@@ -2889,7 +2889,9 @@ _DASHBOARD_JS = r"""
           selectField("Masked project copies", "mirror_mode", [["persistent", "One copy for each project"], ["ephemeral", "New copy for each question"]]),
           rangeField("Most steps for each task", "sandbox_max_turns", 2, 16, 1),
           rangeField("Time limit (seconds)", "sandbox_max_wall_seconds", 30, 900, 30, "Stops long exploration early so your AI wraps up cleanly (up to 15 min)."),
-          checkField("Ask before the sandbox starts to explore", "sandbox_preflight_approval")
+          checkField("Ask before the sandbox starts to explore", "sandbox_preflight_approval"),
+          checkField("Allow read-only cross-model subagents", "sandbox_allow_subagents"),
+          rangeField("Maximum parallel subagents", "sandbox_subagent_max_parallel", 1, 3, 1, "Caps concurrent read-only depth-1 subagents per call (1 to 3).")
         ]),
         el("div", null, [
           selectField("Search service", "web_search_backend", [["duckduckgo", "DuckDuckGo"], ["searxng", "Your own SearXNG"], ["brave", "Brave Search"]]),
@@ -3080,6 +3082,8 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "strict_file_policy": "auto_local",
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
+            "sandbox_allow_subagents": True,
+            "sandbox_subagent_max_parallel": 3,
             "sandbox_edit_approval": "ask",
             "sandbox_git_mode": "ask",
             "sandbox_action_approval": "auto_safe",

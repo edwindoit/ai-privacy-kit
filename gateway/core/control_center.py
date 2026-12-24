@@ -75,6 +75,9 @@ MAX_MIRROR_STRICT_ALLOWLIST = 100
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
+MIN_SANDBOX_SUBAGENT_MAX_PARALLEL = 1
+MAX_SANDBOX_SUBAGENT_MAX_PARALLEL = 3
+DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL = 3
 MAX_EXTRA_SYSTEM_PROMPT_CHARS = 2000
 MAX_SANDBOX_TEXT_CHARS = 32_000
 MAX_HISTORY_SNAPSHOTS = 10
@@ -305,6 +308,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": False,
         "sandbox_allow_edits": False,
+        "sandbox_allow_subagents": False,
         "sandbox_edit_approval": "read_only",
         "sandbox_git_mode": "off",
         "sandbox_action_approval": "ask_always",
@@ -338,6 +342,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": False,
         "sandbox_allow_edits": True,
+        "sandbox_allow_subagents": True,
         "sandbox_edit_approval": "ask",
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "ask_always",
@@ -371,6 +376,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": True,
         "sandbox_allow_edits": True,
+        "sandbox_allow_subagents": True,
         "sandbox_edit_approval": "ask",
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "auto_safe",
@@ -404,6 +410,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": True,
         "sandbox_allow_edits": True,
+        "sandbox_allow_subagents": True,
         "sandbox_edit_approval": "auto_apply",
         "sandbox_git_mode": "auto_commit",
         "sandbox_action_approval": "auto_safe",
@@ -439,6 +446,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": False,
             "sandbox_allow_edits": False,
+            "sandbox_allow_subagents": False,
             "sandbox_edit_approval": "read_only",
             "sandbox_git_mode": "off",
             "sandbox_action_approval": "ask_always",
@@ -468,6 +476,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_allow_edits": True,
+            "sandbox_allow_subagents": True,
             "sandbox_edit_approval": "ask",
             "sandbox_git_mode": "ask",
             "sandbox_action_approval": "auto_safe",
@@ -496,6 +505,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_allow_edits": True,
+            "sandbox_allow_subagents": True,
             "sandbox_edit_approval": "auto_apply",
             "sandbox_git_mode": "auto_commit",
             "sandbox_action_approval": "auto_safe",
@@ -763,6 +773,8 @@ class ControlCenterSettings:
     sandbox_allow_edits: bool = True
     sandbox_edit_approval: str = "ask"
     sandbox_allow_exec: bool = True
+    sandbox_allow_subagents: bool = True
+    sandbox_subagent_max_parallel: int = DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL
     sandbox_prefer_deterministic_tables: bool = True
     sandbox_git_mode: str = "ask"
     sandbox_action_approval: str = "auto_safe"
@@ -840,6 +852,7 @@ class ControlCenterSettings:
             "mirror_auto_onboard_projects",
             "sandbox_allow_edits",
             "sandbox_allow_exec",
+            "sandbox_allow_subagents",
             "sandbox_prefer_deterministic_tables",
             "sandbox_preflight_approval",
             "sandbox_inherit_workspace_rules",
@@ -925,6 +938,16 @@ class ControlCenterSettings:
             )
         object.__setattr__(self, "desktop_control_mode", desk_mode)
 
+        object.__setattr__(
+            self,
+            "sandbox_subagent_max_parallel",
+            _validate_int_range(
+                self.sandbox_subagent_max_parallel,
+                "sandbox_subagent_max_parallel",
+                MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
+                MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
+            ),
+        )
         object.__setattr__(
             self,
             "sandbox_max_turns",
@@ -1082,6 +1105,7 @@ class ControlCenterSettings:
             if self.sandbox_action_approval == "auto_safe":
                 object.__setattr__(self, "sandbox_action_approval", "ask_always")
             object.__setattr__(self, "sandbox_harness_mode", "portable")
+            object.__setattr__(self, "sandbox_allow_subagents", False)
             object.__setattr__(self, "preferred_privacy_option", "local_only")
             object.__setattr__(self, "openweight_zdr_enabled", False)
             if self.strict_file_policy == "allow_masked":
@@ -1171,6 +1195,8 @@ class ControlCenterSettings:
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
             sandbox_edit_approval=p.get("sandbox_edit_approval", src.sandbox_edit_approval),
             sandbox_allow_exec=p.get("sandbox_allow_exec", src.sandbox_allow_exec),
+            sandbox_allow_subagents=p.get("sandbox_allow_subagents", src.sandbox_allow_subagents),
+            sandbox_subagent_max_parallel=src.sandbox_subagent_max_parallel,
             sandbox_prefer_deterministic_tables=p.get(
                 "sandbox_prefer_deterministic_tables", src.sandbox_prefer_deterministic_tables
             ),
@@ -1231,6 +1257,8 @@ class ControlCenterSettings:
             "sandbox_allow_edits": self.sandbox_allow_edits,
             "sandbox_edit_approval": self.sandbox_edit_approval,
             "sandbox_allow_exec": self.sandbox_allow_exec,
+            "sandbox_allow_subagents": self.sandbox_allow_subagents,
+            "sandbox_subagent_max_parallel": self.sandbox_subagent_max_parallel,
             "sandbox_prefer_deterministic_tables": self.sandbox_prefer_deterministic_tables,
             "sandbox_git_mode": self.sandbox_git_mode,
             "sandbox_action_approval": self.sandbox_action_approval,
@@ -1319,6 +1347,8 @@ class ControlCenterSettings:
             "sandbox_allow_edits",
             "sandbox_edit_approval",
             "sandbox_allow_exec",
+            "sandbox_allow_subagents",
+            "sandbox_subagent_max_parallel",
             "sandbox_prefer_deterministic_tables",
             "sandbox_git_mode",
             "sandbox_action_approval",
@@ -2549,6 +2579,7 @@ __all__ = [
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
+    "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
     "HARD_LOCKED_STRIP_ENTITIES",
     "LOCAL_SHIELD_SCHEMA_VERSION",
@@ -2561,8 +2592,10 @@ __all__ = [
     "MAX_HISTORY_SNAPSHOTS",
     "MAX_MIRROR_STRICT_ALLOWLIST",
     "MAX_SANDBOX_MAX_WALL_SECONDS",
+    "MAX_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "MAX_SANDBOX_TEXT_CHARS",
     "MIN_SANDBOX_MAX_WALL_SECONDS",
+    "MIN_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "NORMIE_PRESETS",
     "POSTURE_PRESETS",
     "PRESET_POSTURE_ALIASES",
