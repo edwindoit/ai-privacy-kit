@@ -466,6 +466,12 @@ _STRONG_PARTICLES_1: frozenset[str] = frozenset({
     "delle", "dal", "dalla", "dos", "das", "do",
 })
 
+# Single-word particles that may appear capitalized in Italian/Romance/Dutch surnames
+# (`Chiara De Luca`, `Leonardo Da Vinci`, `Sanne Van Dijk`, `Jean La Fontaine`).
+_CAP_PARTICLES_1: frozenset[str] = frozenset({
+    "de", "di", "da", "van", "la", "le", "del", "della",
+})
+
 # Honorifics / titles across EN/NL/DE/FR/ES/IT/PT (lowercased without trailing dot).
 # Leading honorifics are ALWAYS stripped from emitted person spans.
 _HONORIFICS: frozenset[str] = frozenset({
@@ -785,7 +791,7 @@ _ORG_OR_PRODUCT_TAILS: frozenset[str] = frozenset({
     "client", "session", "settings", "engine", "kit", "sdk", "cli", "api",
     "project", "platform", "framework", "library", "protocol", "database",
     "street", "road", "avenue", "boulevard", "drive", "square",
-    "law", "laws", "theorem", "algorithm", "protocol",
+    "law", "laws", "theorem", "algorithm",
 })
 
 _DERIVATIONAL_SUFFIXES: tuple[str, ...] = (
@@ -796,8 +802,8 @@ _DERIVATIONAL_SUFFIXES: tuple[str, ...] = (
     # NL / DE / FR / ES / IT / PT common abstract-noun suffixes
     "heid", "heden", "schap", "lijk", "lijke", "atie", "ties", "ering", "ingen",
     "keit", "heit", "schaft", "ung", "ungen", "ität", "itaet",
-    "tion", "ment", "tude", "isme", "ique",
-    "ción", "cion", "sión", "sion", "miento", "dad", "tad",
+    "tude", "isme", "ique",
+    "ción", "cion", "sión", "miento", "dad", "tad",
     "zione", "zioni", "mento", "menti", "tà",
     "ção", "cao", "ções", "coes", "dade",
 )
@@ -934,8 +940,13 @@ def _is_title_cap(word: str) -> bool:
     return any(c.islower() for c in word)
 
 
+_URL_SCHEMES: tuple[str, ...] = ("https://", "http://", "ftp://", "file://", "mailto:")
+_URL_SCHEME_FIRST: frozenset[str] = frozenset("hHfFmM")
+_URL_STOP_CHARS: frozenset[str] = frozenset(" \t\r\n\u00a0]>\"'`")
+
+
 def _compute_code_and_heading_masks(text: str) -> tuple[bytearray, bytearray]:
-    """Single-pass O(N) scanner marking fenced code blocks, inline backticks, and `#` headings."""
+    """Single-pass O(N) scanner marking fenced code blocks, inline backticks, URLs, and `#` headings."""
     n = len(text)
     in_code = bytearray(n)
     in_heading = bytearray(n)
@@ -961,12 +972,9 @@ def _compute_code_and_heading_masks(text: str) -> tuple[bytearray, bytearray]:
                 j += 1
             if j + 2 < n and text[j : j + 3] == "```":
                 in_fence = not in_fence
-                for k in range(i, min(n, j + 3)):
-                    in_code[k] = 1
                 nl = text.find("\n", j + 3)
                 end_line = n if nl == -1 else nl
-                for k in range(j + 3, end_line):
-                    in_code[k] = 1
+                in_code[i:end_line] = b"\x01" * (end_line - i)
                 i = end_line
                 line_start = False
                 continue
@@ -989,6 +997,35 @@ def _compute_code_and_heading_masks(text: str) -> tuple[bytearray, bytearray]:
             i += 1
             continue
 
+        if not in_inline and ch in _URL_SCHEME_FIRST:
+            if i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
+                prefix = text[i : i + 8].lower()
+                scheme_len = 0
+                for sch in _URL_SCHEMES:
+                    if prefix.startswith(sch):
+                        scheme_len = len(sch)
+                        break
+                if scheme_len:
+                    u = i + scheme_len
+                    paren_depth = 0
+                    while u < n:
+                        uc = text[u]
+                        if uc in _URL_STOP_CHARS:
+                            break
+                        if uc == "(":
+                            paren_depth += 1
+                        elif uc == ")":
+                            if paren_depth == 0:
+                                break
+                            paren_depth -= 1
+                        u += 1
+                    span_len = u - i
+                    in_code[i:u] = b"\x01" * span_len
+                    if cur_heading:
+                        in_heading[i:u] = b"\x01" * span_len
+                    i = u
+                    continue
+
         if in_inline:
             in_code[i] = 1
         if cur_heading:
@@ -996,6 +1033,14 @@ def _compute_code_and_heading_masks(text: str) -> tuple[bytearray, bytearray]:
         i += 1
 
     return in_code, in_heading
+
+
+def compute_code_mask(text: str) -> bytearray:
+    """Return a per-character ``bytearray`` marking fenced code blocks, inline backticks, and URLs."""
+    if not text:
+        return bytearray()
+    in_code, _ = _compute_code_and_heading_masks(text)
+    return in_code
 
 
 def _tokenize(text: str) -> list[_Token]:
@@ -1104,13 +1149,13 @@ def _tokenize(text: str) -> list[_Token]:
         if kind == "WORD":
             if "_" in seg or any(c.isdigit() for c in seg):
                 has_code_adj = True
-            elif prev_ch in ("/", "\\", "$", "@", "~", "#"):
+            elif prev_ch in ("/", "\\", "$", "@", "~", "#", "=", "?", "&"):
                 has_code_adj = True
             elif prev_ch == "." and s >= 2 and (text[s - 2].isalnum() or text[s - 2] in "_)]"):
                 has_code_adj = True
             elif prev_ch == "-" and s >= 2 and text[s - 2] == "-":
                 has_code_adj = True
-            elif next_ch in ("(", "=", "/", "\\", "{", "[", "@"):
+            elif next_ch in ("(", "=", "/", "\\", "{", "[", "@", "&"):
                 has_code_adj = True
             elif next_ch == ":" and e + 1 < n and text[e + 1] == ":":
                 has_code_adj = True
@@ -1478,8 +1523,13 @@ def _compute_layer1(
                 )
             )
             prev_w_idx = _prev_word_idx(tokens, i, max_punct=0)
+            next_w_idx = _next_word_idx(tokens, i, max_punct=0)
+            near_month_day = (
+                (prev_w_idx is not None and tokens[prev_w_idx].low in _MONTHS_AND_DAYS)
+                or (next_w_idx is not None and tokens[next_w_idx].low in _MONTHS_AND_DAYS)
+            )
             after_month_prep = prev_w_idx is not None and tokens[prev_w_idx].low in _MONTH_PREPS
-            if near_num or after_month_prep or low not in AMBIGUOUS_GIVEN_NAMES:
+            if near_num or near_month_day or after_month_prep or low not in AMBIGUOUS_GIVEN_NAMES:
                 s.anti_penalty -= 5.0
                 s.is_hard_blocked = True
                 continue
@@ -1690,23 +1740,39 @@ def _is_particle_word(tok: _Token) -> bool:
     return tok.kind == "WORD" and not tok.in_code and not tok.has_code_adj and tok.low in _PARTICLES_1
 
 
-def _build_extra_name_index(extra_known_names: Collection[str]) -> dict[str, tuple[tuple[str, ...], ...]]:
+def _build_extra_name_index(
+    extra_known_names: Collection[str],
+) -> dict[str, tuple[int, tuple[tuple[str, ...], ...]]]:
     """Build O(1) first-token prefix index over caller-supplied known names."""
     if not extra_known_names:
         return {}
     buckets: dict[str, list[tuple[str, ...]]] = {}
+    single_stopwords = _COMMON_WORDS | _COORD_CONJS | _PRE_MEDIUM_CUES | _FOLLOWING_AUX_VERBS
     for raw_name in extra_known_names:
         cleaned = (raw_name or "").strip()
         if len(cleaned) < 2:
             continue
         parts = tuple(t.low for t in _tokenize(cleaned) if t.kind == "WORD")
-        if not parts:
+        if not parts or len(parts) > 8:
             continue
+        if any(not any(ch.isalpha() for ch in p) for p in parts):
+            continue
+        if len(parts) == 1:
+            p0 = parts[0]
+            if len(p0) < 2 or p0 in _PARTICLES_1:
+                continue
+            if (
+                p0 in single_stopwords
+                and p0 not in AMBIGUOUS_GIVEN_NAMES
+                and p0 not in AMBIGUOUS_SURNAMES
+            ):
+                continue
         buckets.setdefault(parts[0], []).append(parts)
-    return {
-        k: tuple(sorted(set(v), key=len, reverse=True))
-        for k, v in buckets.items()
-    }
+    result: dict[str, tuple[int, tuple[tuple[str, ...], ...]]] = {}
+    for k, v in buckets.items():
+        ordered = tuple(sorted(set(v), key=len, reverse=True))
+        result[k] = (len(ordered[0]), ordered)
+    return result
 
 
 def _score_candidates(
@@ -1716,7 +1782,7 @@ def _score_candidates(
     threshold: float,
     *,
     preserve_code_syntax: bool = False,
-    extra_index: dict[str, tuple[tuple[str, ...], ...]] | None = None,
+    extra_index: dict[str, tuple[int, tuple[tuple[str, ...], ...]]] | None = None,
 ) -> list[_CandidateSpan]:
     n = len(tokens)
     cands: list[_CandidateSpan] = []
@@ -1726,17 +1792,18 @@ def _score_candidates(
         for i, t0 in enumerate(tokens):
             if t0.kind != "WORD" or t0.in_code or t0.has_code_adj:
                 continue
-            patterns = extra_index.get(t0.low)
-            if not patterns:
+            entry = extra_index.get(t0.low)
+            if not entry:
                 continue
-            chain = _collect_word_chain(tokens, i, max_words=max(len(p) for p in patterns))
+            max_plen, patterns = entry
+            chain = _collect_word_chain(tokens, i, max_words=max_plen)
             chain_lows = [tokens[ci].low for ci in chain]
             for pat in patterns:
                 plen = len(pat)
                 if plen <= len(chain_lows) and tuple(chain_lows[:plen]) == pat:
-                    last_i = chain[plen - 1]
-                    if tokens[last_i].in_code or tokens[last_i].has_code_adj:
+                    if any(tokens[ci].in_code or tokens[ci].has_code_adj for ci in chain[:plen]):
                         continue
+                    last_i = chain[plen - 1]
                     cands.append(
                         _CandidateSpan(
                             i,
@@ -1809,7 +1876,25 @@ def _score_candidates(
                 or s0.is_signoff_target
             )
             if has_lex or has_strong_slot:
-                sc1 = s0.solo_score + s0.pre_cue + s0.post_cue + s0.anti_penalty
+                coord_post1 = 0.0
+                if s0.is_known_first and s0.post_cue < 1.5 and i + 2 < n:
+                    sep = tokens[i + 1]
+                    w_next_p1: int | None = None
+                    if sep.kind == "PUNCT" and sep.text == "&" and sep.space_before and sep.space_after:
+                        if tokens[i + 2].kind == "WORD":
+                            w_next_p1 = i + 2
+                    elif sep.kind == "WORD" and not sep.is_cap and sep.low in _COORD_CONJS:
+                        w_next_p1 = _next_word_idx(tokens, i + 1, max_punct=0)
+                    if (
+                        w_next_p1 is not None
+                        and tokens[w_next_p1].is_cap
+                        and not sigs[w_next_p1].is_hard_blocked
+                    ):
+                        c2_1 = _collect_word_chain(tokens, w_next_p1, max_words=4)
+                        if any(sigs[ci].post_cue >= 1.8 for ci in c2_1):
+                            coord_post1 = 1.6
+
+                sc1 = s0.solo_score + s0.pre_cue + max(s0.post_cue, coord_post1) + s0.anti_penalty
                 if s0.is_known_first and not t0.at_sent_start and not t0.in_heading and not preserve_code_syntax:
                     sc1 += 1.2 if len(t0.low) >= 4 else 0.9
                 if s0.is_known_sur and not s0.is_known_first and not s0.is_amb_first:
@@ -1825,8 +1910,13 @@ def _score_candidates(
         if len(chain) >= 2:
             i1 = chain[1]
             t1, s1 = tokens[i1], sigs[i1]
-            if t1.is_cap and not s1.is_hard_blocked and not t1.is_initial:
-                is_cap_particle = t0.low in ("de", "van", "den", "ter", "ten", "von", "di", "da", "du", "del", "le", "la")
+            if (
+                t1.is_cap
+                and not s1.is_hard_blocked
+                and not t1.is_initial
+                and t1.low not in _PARTICLES_1
+            ):
+                is_cap_particle = t0.low in ("de", "van", "den", "ter", "ten", "von", "di", "da", "du", "del", "della", "le", "la")
                 if is_cap_particle:
                     if (s0.is_honorific_target or s0.pre_cue >= 1.1) and (s1.is_known_sur or s1.is_amb_sur):
                         sc2 = 2.8 + s0.pre_cue + s1.sur_score + s1.post_cue + s1.anti_penalty
@@ -1835,14 +1925,20 @@ def _score_candidates(
                 else:
                     # Coordination lookahead (`Zoran Kovacevic and Yael Ben-David presented ...`)
                     coord_post = 0.0
-                    if s1.post_cue < 1.5:
-                        w_after = _next_word_idx(tokens, i1, max_punct=0)
-                        if w_after is not None and not tokens[w_after].is_cap and tokens[w_after].low in _COORD_CONJS:
-                            w_next_p = _next_word_idx(tokens, w_after, max_punct=0)
-                            if w_next_p is not None and tokens[w_next_p].is_cap and not sigs[w_next_p].is_hard_blocked:
-                                c2 = _collect_word_chain(tokens, w_next_p, max_words=4)
-                                if len(c2) >= 2 and any(sigs[ci].post_cue >= 1.8 for ci in c2[1:]):
-                                    coord_post = 1.6
+                    if s1.post_cue < 1.5 and i1 + 2 < n:
+                        w_next_p: int | None = None
+                        sep2 = tokens[i1 + 1]
+                        if sep2.kind == "PUNCT" and sep2.text == "&" and sep2.space_before and sep2.space_after:
+                            if tokens[i1 + 2].kind == "WORD":
+                                w_next_p = i1 + 2
+                        else:
+                            w_after = _next_word_idx(tokens, i1, max_punct=0)
+                            if w_after is not None and not tokens[w_after].is_cap and tokens[w_after].low in _COORD_CONJS:
+                                w_next_p = _next_word_idx(tokens, w_after, max_punct=0)
+                        if w_next_p is not None and tokens[w_next_p].is_cap and not sigs[w_next_p].is_hard_blocked:
+                            c2 = _collect_word_chain(tokens, w_next_p, max_words=4)
+                            if len(c2) >= 2 and any(sigs[ci].post_cue >= 1.8 for ci in c2[1:]):
+                                coord_post = 1.6
 
                     pair_synergy = 0.0
                     if t0.is_initial and (s1.is_known_sur or s1.is_amb_sur or (s1.is_plausible_name_tok and s0.pre_cue > 0)):
@@ -1891,10 +1987,11 @@ def _score_candidates(
             t1, t2 = tokens[i1], tokens[i2]
             s1, s2 = sigs[i1], sigs[i2]
 
-            # Case 3a: 1-word particle (`Sanne de Vries`, `Joost ten Cate`, `Giulia di Marco`, `João dos Santos`)
+            # Case 3a: 1-word particle (`Sanne de Vries`, `Joost ten Cate`, `Giulia di Marco`,
+            # `João dos Santos`, or capitalized Romance/Dutch `Chiara De Luca`, `Leonardo Da Vinci`)
             if (
                 _is_particle_word(t1)
-                and not t1.is_cap
+                and (not t1.is_cap or t1.low in _CAP_PARTICLES_1)
                 and t2.is_cap
                 and not s2.is_hard_blocked
                 and not t2.is_initial
@@ -2057,7 +2154,10 @@ def _score_candidates(
     return cands
 
 
-def _resolve_non_overlapping(cands: list[_CandidateSpan]) -> list[_CandidateSpan]:
+def _resolve_non_overlapping(
+    cands: list[_CandidateSpan],
+    num_tokens: int,
+) -> tuple[list[_CandidateSpan], bytearray]:
     ordered = sorted(
         cands,
         key=lambda c: (
@@ -2067,13 +2167,15 @@ def _resolve_non_overlapping(cands: list[_CandidateSpan]) -> list[_CandidateSpan
         ),
         reverse=True,
     )
+    occupied = bytearray(num_tokens)
     accepted: list[_CandidateSpan] = []
     for c in ordered:
-        if any(not (c.char_end <= ex.char_start or c.char_start >= ex.char_end) for ex in accepted):
+        if any(occupied[c.tok_start : c.tok_end + 1]):
             continue
+        occupied[c.tok_start : c.tok_end + 1] = b"\x01" * (c.tok_end - c.tok_start + 1)
         accepted.append(c)
     accepted.sort(key=lambda c: c.char_start)
-    return accepted
+    return accepted, occupied
 
 
 def _calibrate(score: float, threshold: float) -> float:
@@ -2130,7 +2232,7 @@ class MultiLangPersonScorer:
             preserve_code_syntax=preserve_code_syntax,
             extra_index=extra_idx,
         )
-        accepted = _resolve_non_overlapping(cands)
+        accepted, occupied = _resolve_non_overlapping(cands, len(tokens))
 
         # Linear Pass-2: same-document coreference for unambiguous first names
         # already confirmed inside a multi-token full name (`Pieter van der Berg` -> `Pieter`).
@@ -2155,8 +2257,9 @@ class MultiLangPersonScorer:
                     if tok.kind != "WORD" or not tok.is_cap or sigs[i].is_hard_blocked:
                         continue
                     if tok.low in known_first_lows:
-                        if any(not (tok.end <= ex.char_start or tok.start >= ex.char_end) for ex in accepted):
+                        if occupied[i]:
                             continue
+                        occupied[i] = 1
                         extra.append(
                             _CandidateSpan(
                                 tok_start=i,
@@ -2168,7 +2271,8 @@ class MultiLangPersonScorer:
                             )
                         )
                 if extra:
-                    accepted = _resolve_non_overlapping([*accepted, *extra])
+                    accepted.extend(extra)
+                    accepted.sort(key=lambda c: c.char_start)
 
         return [
             (sp.char_start, sp.char_end, sp.text, _calibrate(sp.score, self.threshold))
@@ -2200,5 +2304,6 @@ __all__ = [
     "SUPPORTED_LANGUAGES",
     "UNAMBIGUOUS_GIVEN_NAMES",
     "UNAMBIGUOUS_SURNAMES",
+    "compute_code_mask",
     "score_person_spans",
 ]

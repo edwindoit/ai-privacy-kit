@@ -14,7 +14,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from gateway.core.airlock import (  # noqa: E402
     AirlockConfig,
+    AirlockSecurityError,
     AirlockSession,
+    CompositeEntityDetector,
+    EntitySpan,
     HeuristicEntityDetector,
     StreamRehydrator,
 )
@@ -25,6 +28,7 @@ from gateway.core.person_scorer import (  # noqa: E402
     SUPPORTED_LANGUAGES,
     UNAMBIGUOUS_GIVEN_NAMES,
     UNAMBIGUOUS_SURNAMES,
+    compute_code_mask,
     score_person_spans,
 )
 
@@ -207,6 +211,85 @@ class MultiLangPersonScorerTests(unittest.TestCase):
         self.assertEqual(len(spans2), 1)
         self.assertGreater(spans2[0][0], code_text.index("email"))
 
+        # Malformed, 1-char punctuation-wrapped, stopword, and overlong entries are ignored.
+        junk_text = "A simple test with a letter (a) and the word in plain prose."
+        self.assertEqual(
+            _texts(
+                junk_text,
+                extra_known_names=[".*(+", "a.", "(a)", "the", "__", "one two three four five six seven eight nine"],
+            ),
+            [],
+        )
+
+        # Multi-word extra names spanning inline backticks or intermediate code-adjacent tokens are skipped.
+        self.assertEqual(
+            _texts(
+                "See Qyron `van` Vaelor, `Qyron van Vaelor`, and Qyron van_der Vaelor.",
+                extra_known_names=("Qyron van Vaelor", "Qyron van_der Vaelor"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            _texts("Please email Qyron van Vaelor today.", extra_known_names=("Qyron van Vaelor",)),
+            ["Qyron van Vaelor"],
+        )
+
+    def test_url_query_fragment_protection_and_ampersand_prose(self) -> None:
+        self.assertEqual(
+            _texts("Visit https://example.com/users?name=Pieter&reviewer=Anna for details."),
+            [],
+        )
+        self.assertEqual(
+            _texts("[Click here](https://example.com?user=Pieter&team=Anna)"),
+            [],
+        )
+        self.assertEqual(
+            _texts("Links: http://example.invalid/Pieter ftp://host.invalid/Anna file:///tmp/Pieter mailto:Anna@example.invalid"),
+            [],
+        )
+        self.assertEqual(
+            _texts("Query params ?name=Pieter&reviewer=Anna should not be masked."),
+            [],
+        )
+        # Real prose with spaced `&` MUST still detect both names.
+        self.assertEqual(_texts("Anna & Pieter met today."), ["Anna", "Pieter"])
+
+        # Public compute_code_mask marks both inline backticks and full URLs.
+        sample = "See `Pieter` and https://example.com?user=Anna today."
+        mask = compute_code_mask(sample)
+        self.assertEqual(len(mask), len(sample))
+        self.assertTrue(all(mask[sample.index("Pieter") : sample.index("Pieter") + len("Pieter")]))
+        self.assertTrue(all(mask[sample.index("Anna") : sample.index("Anna") + len("Anna")]))
+        self.assertFalse(any(mask[sample.index("today") : sample.index("today") + len("today")]))
+
+    def test_consecutive_month_lists_and_capitalized_particles(self) -> None:
+        self.assertEqual(_texts("January February March April May June"), [])
+        self.assertEqual(_texts("Januari Februari Maart April Mei Juni"), [])
+        # Genuine month-homograph names still work when not adjacent to another month/day.
+        self.assertEqual(_texts("May Chen and April Bakker joined the call."), ["May Chen", "April Bakker"])
+
+        # Capitalized Romance/Dutch particles in 3-token spans and rejection of trailing bare particles.
+        self.assertEqual(_texts("Sig.ra Chiara De Luca hanno chiamato."), ["Chiara De Luca"])
+        self.assertEqual(_texts("Chiara De Luca called today."), ["Chiara De Luca"])
+        self.assertEqual(_texts("Contact Pieter De about the report."), ["Pieter"])
+        self.assertEqual(_texts("Sig.ra Chiara De about the report."), ["Chiara"])
+
+    def test_linear_scaling_100kb_stress(self) -> None:
+        big_text = "Pieter Bakker " * 7200
+        t0 = time.perf_counter()
+        spans = score_person_spans(big_text)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(len(spans), 7200)
+        self.assertLess(elapsed, 0.5, f"100KB stress test took {elapsed:.3f}s (expected < 0.5s)")
+
+        # Pass-2 coreference must also scale linearly (no O(N*K) scan over accepted).
+        coref_text = "Pieter Bakker called. " + "Pieter. " * 7200
+        t1 = time.perf_counter()
+        coref_spans = score_person_spans(coref_text)
+        elapsed_coref = time.perf_counter() - t1
+        self.assertEqual(len(coref_spans), 7201)
+        self.assertLess(elapsed_coref, 0.5, f"Pass-2 coref stress test took {elapsed_coref:.3f}s")
+
 
 class AirlockPersonScorerIntegrationTests(unittest.TestCase):
     def test_name_particles_fix_in_regex_detector(self) -> None:
@@ -273,6 +356,67 @@ class AirlockPersonScorerIntegrationTests(unittest.TestCase):
         self.assertIn(("ORG", "Northbridge Holdings B.V."), org_spans)
         self.assertIn(("ORG", "Cedarline Logistics Inc."), org_spans)
         self.assertIn(("PERSON", "Clara Lindstrom"), org_spans)
+
+        # Caller-supplied known_entities ORG spans must also outrank person_scorer.
+        known_org_spans = [
+            (sp.label, sp.text)
+            for sp in det.detect(
+                "Pieter Bakker signed a contract with Anna Vermeer.",
+                known_entities={"Pieter Bakker": "ORG"},
+            )
+        ]
+        self.assertEqual(known_org_spans, [("ORG", "Pieter Bakker"), ("PERSON", "Anna Vermeer")])
+
+    def test_composite_forwarding_and_preserve_code_syntax_propagation(self) -> None:
+        comp = CompositeEntityDetector([HeuristicEntityDetector()])
+        self.assertEqual(
+            comp.detect(
+                "hey pieter can you ask sanne to send the invoice?",
+                preserve_code_syntax=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            [sp.text for sp in comp.detect("hey pieter can you ask sanne to send the invoice?", preserve_code_syntax=False)],
+            ["pieter", "sanne"],
+        )
+        self.assertEqual(
+            comp.detect("Pieter Bakker called Anna Vermeer.", enable_person_detection=False),
+            [],
+        )
+
+        # AirlockSession with preserve_code_syntax=True must not propagate PERSON into inline backticks.
+        sess = AirlockSession(
+            "ps-code-prop-1",
+            config=AirlockConfig(mode="typed_token", preserve_code_syntax=True),
+        )
+        res = sess.mask("Pieter Bakker called about `Pieter Bakker` in code.")
+        self.assertIn("`Pieter Bakker`", res.masked_text)
+        self.assertTrue(res.masked_text.startswith("<<PERSON_"))
+
+        # CompositeEntityDetector inside AirlockSession forwards preserve_code_syntax and disabled PERSON.
+        sess_comp = AirlockSession(
+            "ps-code-prop-2",
+            detector=CompositeEntityDetector([HeuristicEntityDetector()]),
+            config=AirlockConfig(mode="typed_token", preserve_code_syntax=True),
+        )
+        res_comp = sess_comp.mask("hey pieter can you ask sanne about `Pieter Bakker`?")
+        self.assertEqual(res_comp.masked_text, "hey pieter can you ask sanne about `Pieter Bakker`?")
+
+        # Outbound leak guard must still fail closed if a PERSON leaks OUTSIDE code syntax.
+        with self.assertRaises(AirlockSecurityError):
+            sess.verify_no_outbound_leaks(
+                "Pieter Bakker leaked outside `Pieter Bakker`.",
+                [EntitySpan(0, 13, "PERSON", "Pieter Bakker")],
+            )
+
+        # Hard-locked SECRET literals are STILL masked inside backticks even with preserve_code_syntax=True.
+        sess_sec = AirlockSession(
+            "ps-code-prop-sec",
+            config=AirlockConfig(mode="typed_token", preserve_code_syntax=True),
+        )
+        res_sec = sess_sec.mask("password: SuperSecretValue99 and `SuperSecretValue99`")
+        self.assertNotIn("SuperSecretValue99", res_sec.masked_text)
 
     def test_end_to_end_airlock_session_and_stream_rehydrator_roundtrip(self) -> None:
         prompt = (

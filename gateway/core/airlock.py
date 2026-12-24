@@ -57,7 +57,7 @@ from ..redactor import (
     is_valid_luhn,
     redact_pii_and_secrets,
 )
-from .person_scorer import MultiLangPersonScorer
+from .person_scorer import MultiLangPersonScorer, compute_code_mask
 
 
 AirlockMode = Literal["typed_token", "plausible_surrogate"]
@@ -1214,8 +1214,8 @@ class HeuristicEntityDetector:
                         continue
                     spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
 
-        # 8. Heuristic ORG spans.
-        org_spans: list[EntitySpan] = []
+        # 8. Heuristic ORG spans (also protect caller-supplied known_entities ORG spans).
+        org_spans: list[EntitySpan] = [sp for sp in spans if sp.label == "ORG"]
         for pattern in (_ORG_SUFFIX_RE, _ORG_CLINIC_RE, _ORG_LABELED_RE, _ORG_PROJECT_RE):
             for m in pattern.finditer(text):
                 cand = m.group(1).strip()
@@ -1414,18 +1414,33 @@ class CompositeEntityDetector:
         clinical_context: bool = False,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
+        preserve_code_syntax: bool = False,
+        enable_person_detection: bool = True,
     ) -> list[EntitySpan]:
         all_spans: list[EntitySpan] = []
         for det in self.detectors:
-            all_spans.extend(
-                det.detect(
-                    text,
-                    known_entities=known_entities,
-                    clinical_context=clinical_context,
-                    enable_date_detection=enable_date_detection,
-                    enable_amount_detection=enable_amount_detection,
+            if isinstance(det, (HeuristicEntityDetector, CompositeEntityDetector)):
+                all_spans.extend(
+                    det.detect(
+                        text,
+                        known_entities=known_entities,
+                        clinical_context=clinical_context,
+                        enable_date_detection=enable_date_detection,
+                        enable_amount_detection=enable_amount_detection,
+                        preserve_code_syntax=preserve_code_syntax,
+                        enable_person_detection=enable_person_detection,
+                    )
                 )
-            )
+            else:
+                all_spans.extend(
+                    det.detect(
+                        text,
+                        known_entities=known_entities,
+                        clinical_context=clinical_context,
+                        enable_date_detection=enable_date_detection,
+                        enable_amount_detection=enable_amount_detection,
+                    )
+                )
         return _resolve_overlapping_spans(all_spans)
 
 
@@ -2654,7 +2669,7 @@ class AirlockSession:
         allow_amounts = self.config.enable_numeric_perturbation and not clinical
 
         disabled_labels = set(self.config.disabled_mask_labels)
-        if isinstance(self.detector, HeuristicEntityDetector):
+        if isinstance(self.detector, (HeuristicEntityDetector, CompositeEntityDetector)):
             detected = self.detector.detect(
                 text,
                 known_entities=known_entities,
@@ -2678,6 +2693,7 @@ class AirlockSession:
         # Propagate newly detected entities across all occurrences within the same text
         # so an entity detected once via context (e.g. "from Utrecht") is also masked
         # in later unanchored mentions (e.g. "Utrecht apartment").
+        code_mask = compute_code_mask(text) if self.config.preserve_code_syntax else None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
         for sp in merged:
@@ -2692,6 +2708,12 @@ class AirlockSession:
             else:
                 pat = re.compile(re.escape(sp.text))
             for m in pat.finditer(text):
+                if (
+                    code_mask is not None
+                    and sp.label in {"PERSON", "ORG", "LOC"}
+                    and any(code_mask[m.start() : m.end()])
+                ):
+                    continue
                 propagated.append(
                     EntitySpan(
                         start=m.start(),
@@ -2889,6 +2911,7 @@ class AirlockSession:
         #    word-bounded entities (PERSON/ORG/LOC and bare digit-only PHONE) use word boundaries
         #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
         #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
+        code_mask = compute_code_mask(masked_text) if self.config.preserve_code_syntax else None
         for sp in masked_spans:
             if len(sp.text) < 4:
                 continue
@@ -2903,8 +2926,24 @@ class AirlockSession:
                 and sp.text[0].isalnum()
                 and sp.text[-1].isalnum()
             ):
-                if not re.search(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text):
+                matches = list(re.finditer(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text))
+                if not matches:
                     continue
+                if (
+                    code_mask is not None
+                    and sp.label in {"PERSON", "ORG", "LOC"}
+                    and all(any(code_mask[m.start() : m.end()]) for m in matches)
+                ):
+                    continue
+            elif (
+                code_mask is not None
+                and sp.label in {"PERSON", "ORG", "LOC"}
+                and all(
+                    any(code_mask[m.start() : m.end()])
+                    for m in re.finditer(re.escape(sp.text), masked_text)
+                )
+            ):
+                continue
             if sp.label == "SECRET" and sp.text.isdigit() and len(sp.text) <= 8:
                 if not re.search(rf"(?<!\d){re.escape(sp.text)}(?!\d)", masked_text):
                     continue
