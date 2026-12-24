@@ -2276,8 +2276,19 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertEqual(st_m, 200)
             self.assertEqual(json.loads(raw_m.decode("utf-8")), {"configured": False, "mirrors": [], "project_count": 0})
 
-            st_p, _, raw_p = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
+            # GET /v1/control/proposals requires valid control token (403 without token)
+            st_p_unauth, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
+            self.assertEqual(st_p_unauth, 403)
+
+            st_p, hdrs_p, raw_p = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/proposals",
+                headers={"X-Control-Token": srv.control_token},
+            )
             self.assertEqual(st_p, 200)
+            self.assertEqual(hdrs_p.get("cache-control"), "no-store")
             self.assertEqual(json.loads(raw_p.decode("utf-8")), {"configured": False, "proposals": [], "proposal_count": 0})
 
             # POST on GET-only capabilities returns 405 Allow: GET
@@ -2389,6 +2400,16 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 "/",
                 "/etc",
                 "/private/etc",
+                "/private/var",
+                "/private/var/tmp",
+                "/private/var/spool",
+                "/private/var/folders",
+                "/private/tmp",
+                "/var",
+                "/var/tmp",
+                "/var/spool",
+                "/var/folders",
+                "/tmp",
                 "/System",
                 "/Library",
                 "/private",
@@ -2396,6 +2417,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 "~/.gnupg",
                 "~/.aws",
                 str(Path.home()),
+                str(Path.home().parent),
                 str(symlink_dir),
                 str(self.mirrors_root),
                 f"{vault_dir}/../client-vault",
@@ -2549,6 +2571,13 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
         outside_file = self.root / "outside.md"
         outside_file.write_text("OUTSIDE SECRET", encoding="utf-8")
         os.symlink(outside_file, vault_dir / "health" / "symlink-escape.md")
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        (outside_dir / "note.md").write_text("OUTSIDE DIR SECRET", encoding="utf-8")
+        os.symlink(outside_dir, vault_dir / "sublink")
+        has_fifo = hasattr(os, "mkfifo")
+        if has_fifo:
+            os.mkfifo(vault_dir / "work" / "pipe.md")
 
         cfg = ProxyConfig(
             host="127.0.0.1",
@@ -2595,8 +2624,8 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 400, f"Expected 400 for bad_rel={bad_rel!r}, got {st}")
 
-            # 4. Secret files, symlinks, non-markdown binaries, NUL-byte files, embedded PEM -> 403
-            for blocked_rel in (
+            # 4. Secret files, symlinks (file & intermediate dir), FIFO, non-markdown binaries, NUL-byte files, embedded PEM -> 403
+            blocked_cases = [
                 ".env",
                 "creds/service.pem",
                 "creds/token.key",
@@ -2606,7 +2635,11 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 "work/image.png",
                 "work/binary-nul.md",
                 "health/symlink-escape.md",
-            ):
+                "sublink/note.md",
+            ]
+            if has_fifo:
+                blocked_cases.append("work/pipe.md")
+            for blocked_rel in blocked_cases:
                 st, _, raw = _http_raw_request(
                     "127.0.0.1",
                     srv.port,
@@ -2616,6 +2649,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 )
                 self.assertEqual(st, 403, f"Expected 403 for blocked_rel={blocked_rel!r}, got {st}: {raw!r}")
                 self.assertNotIn("OUTSIDE SECRET", raw.decode("utf-8"))
+                self.assertNotIn("OUTSIDE DIR SECRET", raw.decode("utf-8"))
                 self.assertNotIn("sk-proj-", raw.decode("utf-8"))
 
             # 5. Valid regular STRICT .md note succeeds with Cache-Control: no-store
@@ -2796,9 +2830,38 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             )
             store.save(p_reject)
 
-            # 1. GET /v1/control/proposals lists all 3 active proposals with bounded diffs
-            st_list, _, raw_list = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
+            # 1. GET /v1/control/proposals enforces control-token + Fetch-Metadata + loopback guards
+            st_no_tok, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
+            self.assertEqual(st_no_tok, 403)
+
+            st_cross, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/proposals",
+                headers={"X-Control-Token": srv.control_token, "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(st_cross, 403)
+
+            st_remote, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/proposals",
+                headers={"X-Control-Token": srv.control_token, "X-Forwarded-For": "203.0.113.9"},
+            )
+            self.assertEqual(st_remote, 403)
+
+            # Valid authenticated GET /v1/control/proposals lists all 3 active proposals with Cache-Control: no-store
+            st_list, hdrs_list, raw_list = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/proposals",
+                headers=hdrs,
+            )
             self.assertEqual(st_list, 200)
+            self.assertEqual(hdrs_list.get("cache-control"), "no-store")
             pdata = json.loads(raw_list.decode("utf-8"))
             self.assertTrue(pdata["configured"])
             self.assertEqual(pdata["proposal_count"], 3)
@@ -2901,6 +2964,338 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             )
             self.assertEqual(st_rej2, 200)
             self.assertEqual(json.loads(raw_rej2.decode("utf-8")), {"ok": True, "proposal_id": "prop_cafebabe", "deleted": False})
+
+    def test_onboard_macos_case_insensitive_confinement_space_path_scrubbing_and_registry_errors(self) -> None:
+        from unittest import mock
+        import gateway.core.proxy as proxy_mod
+        from gateway.core.masked_mirror import (
+            MirrorProjectRegistry,
+            MirrorSecurityError,
+            StagedProposal,
+            StagedProposalFile,
+            StagedProposalStore,
+        )
+
+        # 1. Space-containing path scrubbing in _scrub_mirror_warning
+        space_vault = self.root / "My Space Vault" / "Sub Folder"
+        space_vault.mkdir(parents=True, exist_ok=True)
+        home_str = str(Path.home())
+        msg = f"Failed to inspect '{space_vault}/secret note.md' under '{home_str}/My Docs/file.md'"
+        scrubbed = proxy_mod._scrub_mirror_warning(msg, known_roots=(space_vault,))
+        self.assertNotIn(str(space_vault), scrubbed)
+        self.assertNotIn(home_str, scrubbed)
+        self.assertIn("[LOCAL_PATH_REDACTED]", scrubbed)
+
+        # 2. Mixed-case forbidden roots on macOS (darwin) fail closed with 403
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.audit_path,
+            mirrors_root=self.mirrors_root,
+            proposals_dir=self.proposals_dir,
+        )
+        with mock.patch.object(proxy_mod.sys, "platform", "darwin"):
+            with PrivacyProxyServer(cfg) as srv:
+                hdrs = {"X-Control-Token": srv.control_token}
+                home_parent_mixed = str(Path.home().parent).lower()
+                for mixed_bad in (
+                    "/library",
+                    "~/.SSH",
+                    "/Private/etc",
+                    "/Private/Var/Tmp",
+                    "/Private/Var/Spool",
+                    home_parent_mixed,
+                    str(self.mirrors_root).upper(),
+                    str(self.proposals_dir).upper(),
+                ):
+                    st, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        body=json.dumps({"source_path": mixed_bad}).encode("utf-8"),
+                        headers=hdrs,
+                    )
+                    self.assertEqual(st, 403, f"Expected 403 for mixed-case darwin path {mixed_bad!r}, got {st}")
+
+        # 3. Registry load failure in preview and proposal apply returns scrubbed 500 JSON
+        store = StagedProposalStore(self.proposals_dir)
+        store.save(
+            StagedProposal(
+                proposal_id="prop_51515151",
+                created_at="2026-12-24T10:00:00Z",
+                project_ids=("demo-code",),
+                files=(
+                    StagedProposalFile(
+                        project_id="demo-code",
+                        real_relpath="README.md",
+                        mirror_relpath="README.md",
+                        action="added",
+                        status="ready",
+                        added_lines=1,
+                        removed_lines=0,
+                        file_mode=0o644,
+                        diff_preview="+hi\n",
+                        restored_content="hi\n",
+                        masked_content="hi\n",
+                        base_source_sha256=None,
+                    ),
+                ),
+            )
+        )
+        with PrivacyProxyServer(cfg) as srv:
+            hdrs = {"X-Control-Token": srv.control_token}
+            err_msg = f"Corrupt registry inside {self.mirrors_root}/My Registry Dir/registry.json"
+            with mock.patch.object(
+                MirrorProjectRegistry,
+                "load_or_create",
+                side_effect=MirrorSecurityError(err_msg),
+            ):
+                st_prev, _, raw_prev = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/preview?project=demo-code&path=README.md",
+                    headers=hdrs,
+                )
+                self.assertEqual(st_prev, 500)
+                prev_err = json.loads(raw_prev.decode("utf-8"))
+                self.assertEqual(prev_err["error"]["code"], "mirror_registry_error")
+                self.assertNotIn(str(self.mirrors_root), prev_err["error"]["message"])
+
+                st_app, _, raw_app = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/proposals/prop_51515151/apply",
+                    body=b"{}",
+                    headers=hdrs,
+                )
+                self.assertEqual(st_app, 500)
+                app_err = json.loads(raw_app.decode("utf-8"))
+                self.assertEqual(app_err["error"]["code"], "mirror_registry_error")
+                self.assertNotIn(str(self.mirrors_root), app_err["error"]["message"])
+
+    def test_proposal_apply_fail_closed_review_errors_egress_and_selected_paths_parity(self) -> None:
+        from unittest import mock
+        from gateway.core.contracts import EgressBlockedError
+        from gateway.core.masked_mirror import (
+            StagedProposal,
+            StagedProposalFile,
+            StagedProposalStore,
+        )
+        from gateway.core.reconciler_review import LocalReconcilerReviewer
+
+        repo_dir = self.root / "review-code"
+        (repo_dir / "scripts").mkdir(parents=True, exist_ok=True)
+        (repo_dir / "README.md").write_text("# Review Code\n", encoding="utf-8")
+
+        review_behavior = ["malformed"]
+
+        def _dynamic_review_llm(*args: Any, **kwargs: Any) -> str:
+            mode_b = review_behavior[0]
+            if mode_b == "malformed":
+                return "THIS IS NOT VALID JSON AT ALL"
+            if mode_b == "egress":
+                raise EgressBlockedError("Blocked non-local review egress target")
+            if mode_b == "blockers":
+                return json.dumps(
+                    {
+                        "verdict": "blockers",
+                        "summary": "Blocked risky deploy script.",
+                        "findings": [
+                            {
+                                "severity": "blocker",
+                                "path": "scripts/deploy.sh",
+                                "summary": "Unsafe command.",
+                                "suggestion": "Inspect manually.",
+                            }
+                        ],
+                        "conflict_resolutions": [],
+                    }
+                )
+            return json.dumps(
+                {
+                    "verdict": "clean",
+                    "summary": "Safe.",
+                    "findings": [],
+                    "conflict_resolutions": [],
+                }
+            )
+
+        reviewer = LocalReconcilerReviewer(
+            base_url="http://127.0.0.1:8080",
+            model="local-review",
+            llm_fn=_dynamic_review_llm,
+        )
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.audit_path,
+            mirrors_root=self.mirrors_root,
+            proposals_dir=self.proposals_dir,
+        )
+        with PrivacyProxyServer(cfg, reconciler_reviewer=reviewer) as srv:
+            hdrs = {"X-Control-Token": srv.control_token}
+            st_onb, _, raw_onb = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/mirrors/onboard",
+                body=json.dumps({"source_path": str(repo_dir), "project_id": "review-code", "profile": "code"}).encode("utf-8"),
+                headers=hdrs,
+            )
+            self.assertEqual(st_onb, 200, raw_onb.decode("utf-8"))
+
+            store = StagedProposalStore(self.proposals_dir)
+
+            def _save_script_proposal(pid: str) -> None:
+                store.save(
+                    StagedProposal(
+                        proposal_id=pid,
+                        created_at="2026-12-24T10:00:00Z",
+                        project_ids=("review-code",),
+                        files=(
+                            StagedProposalFile(
+                                project_id="review-code",
+                                real_relpath="scripts/deploy.sh",
+                                mirror_relpath="scripts/masked_deploy.sh",
+                                action="added",
+                                status="ready",
+                                added_lines=2,
+                                removed_lines=0,
+                                file_mode=0o755,
+                                diff_preview="+echo hi\n",
+                                restored_content="#!/bin/sh\necho hi\n",
+                                masked_content="#!/bin/sh\necho hi\n",
+                                base_source_sha256=None,
+                            ),
+                        ),
+                    )
+                )
+
+            # 1. Malformed local review output -> status="error", verdict="skipped" -> 409 fail-closed
+            _save_script_proposal("prop_e1111111")
+            review_behavior[0] = "malformed"
+            st_err, _, raw_err = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/proposals/prop_e1111111/apply",
+                body=b"{}",
+                headers=hdrs,
+            )
+            self.assertEqual(st_err, 409, raw_err.decode("utf-8"))
+            err_body = json.loads(raw_err.decode("utf-8"))
+            self.assertFalse(err_body["ok"])
+            self.assertTrue(err_body["blocked_by_review"])
+            self.assertFalse(err_body["proposal_deleted"])
+            self.assertEqual(err_body["review_result"]["status"], "error")
+            self.assertEqual(err_body["review_result"]["verdict"], "skipped")
+            self.assertEqual(err_body["review_result"]["bytes_sent_to_cloud"], 0)
+            self.assertFalse((repo_dir / "scripts" / "deploy.sh").exists())
+            self.assertIsNotNone(store.load("prop_e1111111"))
+
+            # 2. EgressBlockedError from reviewer -> fail-closed 409 with status="error" & 0 cloud bytes
+            review_behavior[0] = "egress"
+            st_eg, _, raw_eg = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/proposals/prop_e1111111/apply",
+                body=b"{}",
+                headers=hdrs,
+            )
+            self.assertEqual(st_eg, 409, raw_eg.decode("utf-8"))
+            eg_body = json.loads(raw_eg.decode("utf-8"))
+            self.assertFalse(eg_body["ok"])
+            self.assertTrue(eg_body["blocked_by_review"])
+            self.assertEqual(eg_body["review_result"]["status"], "error")
+            self.assertEqual(eg_body["review_result"]["bytes_sent_to_cloud"], 0)
+            self.assertFalse((repo_dir / "scripts" / "deploy.sh").exists())
+            self.assertIsNotNone(store.load("prop_e1111111"))
+
+            # 3. selected_paths normalization (./, \, mirror_relpath, project/mirror_relpath) CANNOT bypass review
+            review_behavior[0] = "blockers"
+            for sel in (
+                ["./scripts/deploy.sh"],
+                ["scripts\\deploy.sh"],
+                ["scripts/masked_deploy.sh"],
+                ["review-code/scripts/masked_deploy.sh"],
+            ):
+                st_sel, _, raw_sel = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/proposals/prop_e1111111/apply",
+                    body=json.dumps({"selected_paths": sel}).encode("utf-8"),
+                    headers=hdrs,
+                )
+                self.assertEqual(st_sel, 409, f"Expected 409 for selected_paths={sel!r}, got {st_sel}: {raw_sel!r}")
+                sel_body = json.loads(raw_sel.decode("utf-8"))
+                self.assertTrue(sel_body["blocked_by_review"], f"Review was bypassed for selected_paths={sel!r}")
+                self.assertFalse((repo_dir / "scripts" / "deploy.sh").exists())
+
+            # 4. force=True overrides malformed/error review, writes file, and deletes proposal
+            review_behavior[0] = "malformed"
+            st_force, _, raw_force = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/proposals/prop_e1111111/apply",
+                body=json.dumps({"force": True}).encode("utf-8"),
+                headers=hdrs,
+            )
+            self.assertEqual(st_force, 200, raw_force.decode("utf-8"))
+            force_body = json.loads(raw_force.decode("utf-8"))
+            self.assertTrue(force_body["ok"])
+            self.assertTrue(force_body["proposal_deleted"])
+            self.assertTrue((repo_dir / "scripts" / "deploy.sh").is_file())
+            self.assertIsNone(store.load("prop_e1111111"))
+
+            # 5. Also verify EgressBlockedError raised during default LocalReconcilerReviewer construction fails closed
+            _save_script_proposal("prop_e2222222")
+            (repo_dir / "scripts" / "deploy.sh").unlink()
+            with mock.patch.object(srv._state, "reconciler_reviewer", None):
+                with mock.patch(
+                    "gateway.core.proxy.LocalReconcilerReviewer",
+                    side_effect=EgressBlockedError("Blocked cloud review URL"),
+                ):
+                    st_ctor, _, raw_ctor = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/proposals/prop_e2222222/apply",
+                        body=b"{}",
+                        headers=hdrs,
+                    )
+                    self.assertEqual(st_ctor, 409, raw_ctor.decode("utf-8"))
+                    ctor_body = json.loads(raw_ctor.decode("utf-8"))
+                    self.assertTrue(ctor_body["blocked_by_review"])
+                    self.assertEqual(ctor_body["review_result"]["status"], "error")
+                    self.assertEqual(ctor_body["review_result"]["bytes_sent_to_cloud"], 0)
+                    self.assertFalse((repo_dir / "scripts" / "deploy.sh").exists())
+
+            # 6. Verify _build_control_state_payload calls _list_live_mirrors only once (S1)
+            import gateway.core.proxy as proxy_mod
+
+            orig_list = proxy_mod._PrivacyProxyRequestHandler._list_live_mirrors
+            call_count = [0]
+
+            def _counting_list(handler_self: Any) -> list[dict[str, Any]]:
+                call_count[0] += 1
+                return orig_list(handler_self)
+
+            with mock.patch.object(
+                proxy_mod._PrivacyProxyRequestHandler,
+                "_list_live_mirrors",
+                new=_counting_list,
+            ):
+                st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                self.assertEqual(st_state, 200)
+                state_obj = json.loads(raw_state.decode("utf-8"))
+                self.assertEqual(call_count[0], 1)
+                self.assertEqual(state_obj["mirror_status"]["project_count"], 1)
 
 
 if __name__ == "__main__":
