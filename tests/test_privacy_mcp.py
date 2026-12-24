@@ -4064,6 +4064,32 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         )
         self.assertNotIn("read_image", {t["name"] for t in h_off.list_tools()})
 
+        # 4. Under local_lockdown: fetcher-only hides read_image, and workspace/vision_reader
+        # omits attachment_id from schema and restores required=["path"].
+        lockdown_settings = ControlCenterSettings.default_for_preset("maximum_privacy")
+        h_lock_fetcher_only = PrivacyMcpHandlers(
+            settings=lockdown_settings,
+            comms_attachment_fetcher_fn=lambda att_id: (_TINY_PNG_BYTES, "photo.png"),
+            hide_unconfigured_tools=True,
+        )
+        self.assertNotIn("read_image", {t["name"] for t in h_lock_fetcher_only.list_tools()})
+
+        h_lock_vr = PrivacyMcpHandlers(
+            settings=lockdown_settings,
+            vision_reader=v_reader,
+            comms_attachment_fetcher_fn=lambda att_id: (_TINY_PNG_BYTES, "photo.png"),
+            hide_unconfigured_tools=True,
+        )
+        lock_tools = {t["name"]: t for t in h_lock_vr.list_tools()}
+        self.assertIn("read_image", lock_tools)
+        lock_schema = lock_tools["read_image"]["inputSchema"]
+        self.assertNotIn("attachment_id", lock_schema["properties"])
+        self.assertEqual(lock_schema.get("required"), ["path"])
+        self.assertIn("path", lock_schema["properties"])
+        self.assertIn("workspace", lock_schema["properties"])
+        self.assertIn("question", lock_schema["properties"])
+        self.assertNotIn("attachment_id", lock_tools["read_image"]["description"])
+
     def test_read_image_comms_attachment_happy_path_shared_session_and_tag_escaping(self) -> None:
         vlm_calls: list[dict[str, Any]] = []
         v_reader = self._make_vision_reader(
@@ -4175,6 +4201,15 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         self.assertTrue(r_both.is_error)
         self.assertEqual(r_both.error_code, "invalid_params")
 
+        # workspace combined with attachment_id -> fail closed invalid_params
+        for bad_ws in ("docs", ""):
+            r_ws_att = handlers.call_tool(
+                "read_image",
+                {"workspace": bad_ws, "attachment_id": "comms_att_1"},
+            )
+            self.assertTrue(r_ws_att.is_error, f"Should reject workspace={bad_ws!r} with attachment_id")
+            self.assertEqual(r_ws_att.error_code, "invalid_params")
+
         # Invalid attachment_id values
         invalid_ids: list[Any] = [
             "",
@@ -4253,22 +4288,37 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             "att_disabled": {
                 "ok": False,
                 "error_code": "disabled_by_policy",
-                "message": "Personal attachment blocked by policy.",
+                "message": "Personal attachment blocked by policy for clara_vance_passport.png.",
             },
             "att_confirm": {
                 "ok": False,
                 "error_code": "requires_confirmation",
-                "message": "Confirm personal attachment download.",
+                "message": "Confirm download of ../attachments/clara_vance_passport.png.",
             },
             "att_not_found": {
                 "ok": False,
                 "error_code": "not_found",
-                "message": f"Cache miss at {_FAKE_HOME}/Library/Caches/att_1.png",
+                "message": "Missing ../attachments/clara_vance_passport.png",
+            },
+            "att_not_found_srv": {
+                "ok": False,
+                "error_code": "not_found",
+                "message": "Cache miss at /srv/omni/cache/clara_vance.png",
+            },
+            "att_blocked_leak": {
+                "ok": False,
+                "error_code": "blocked_leak",
+                "message": "Blocked clara_vance_tax_2025.png",
             },
             "att_bad_params": {
                 "ok": False,
                 "error_code": "invalid_params",
-                "message": "Unknown attachment handle.",
+                "message": "Bad handle for /srv/omni/cache/clara_vance.png",
+            },
+            "att_unknown_code": {
+                "ok": False,
+                "error_code": "weird_backend_code",
+                "message": "Internal failure reading ../attachments/clara_vance_passport.png",
             },
             "att_malformed": {"unexpected": 123},
         }
@@ -4280,10 +4330,12 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 )
             return payloads[att_id]
 
+        shield_log = LocalShieldEventLog(max_events=50)
         h_script = PrivacyMcpHandlers(
             settings=ControlCenterSettings(image_policy_mode="balanced"),
             comms_attachment_fetcher_fn=scripted_fetcher,
             vision_reader=v_reader,
+            shield_event_log=shield_log,
         )
 
         self.assertEqual(h_script.call_tool("read_image", {"attachment_id": "att_empty"}).error_code, "invalid_params")
@@ -4293,7 +4345,9 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             "disabled_by_policy",
         )
         self.assertEqual(h_script.call_tool("read_image", {"attachment_id": "att_badmagic"}).error_code, "blocked_leak")
-        self.assertEqual(h_script.call_tool("read_image", {"attachment_id": "att_disabled"}).error_code, "disabled_by_policy")
+
+        r_dis = h_script.call_tool("read_image", {"attachment_id": "att_disabled"})
+        self.assertEqual(r_dis.error_code, "disabled_by_policy")
 
         r_conf = h_script.call_tool("read_image", {"attachment_id": "att_confirm"})
         self.assertEqual(r_conf.error_code, "requires_confirmation")
@@ -4302,18 +4356,45 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         r_nf = h_script.call_tool("read_image", {"attachment_id": "att_not_found"})
         self.assertEqual(r_nf.error_code, "invalid_params")
         self.assertEqual(json.loads(r_nf.text)["reason_code"], "not_found")
-        self.assertNotIn(_FAKE_HOME, r_nf.text)
-        self.assertNotIn("Caches", r_nf.text)
+
+        r_nf_srv = h_script.call_tool("read_image", {"attachment_id": "att_not_found_srv"})
+        self.assertEqual(r_nf_srv.error_code, "invalid_params")
+        self.assertEqual(json.loads(r_nf_srv.text)["reason_code"], "not_found")
+
+        r_blk = h_script.call_tool("read_image", {"attachment_id": "att_blocked_leak"})
+        self.assertEqual(r_blk.error_code, "blocked_leak")
 
         r_none = h_script.call_tool("read_image", {"attachment_id": "att_none"})
         self.assertEqual(r_none.error_code, "invalid_params")
         self.assertEqual(json.loads(r_none.text)["reason_code"], "not_found")
 
-        self.assertEqual(h_script.call_tool("read_image", {"attachment_id": "att_bad_params"}).error_code, "invalid_params")
+        r_bp = h_script.call_tool("read_image", {"attachment_id": "att_bad_params"})
+        self.assertEqual(r_bp.error_code, "invalid_params")
+
+        r_unk = h_script.call_tool("read_image", {"attachment_id": "att_unknown_code"})
+        self.assertEqual(r_unk.error_code, "disabled_by_policy")
+
         self.assertEqual(
             h_script.call_tool("read_image", {"attachment_id": "att_malformed"}).error_code,
             "disabled_by_policy",
         )
+
+        # Untrusted fetcher["message"] strings must NEVER be echoed in tool errors or audit events.
+        hostile_fragments = (
+            "../attachments/clara_vance_passport.png",
+            "clara_vance_passport.png",
+            "/srv/omni/cache/clara_vance.png",
+            "clara_vance.png",
+            "clara_vance_tax_2025.png",
+            "Cache miss at",
+            "Internal failure reading",
+        )
+        for err_res in (r_dis, r_conf, r_nf, r_nf_srv, r_blk, r_bp, r_unk):
+            for frag in hostile_fragments:
+                self.assertNotIn(frag, err_res.text)
+        audit_blob = json.dumps(shield_log.snapshot())
+        for frag in hostile_fragments:
+            self.assertNotIn(frag, audit_blob)
 
         r_crash = h_script.call_tool("read_image", {"attachment_id": "att_crash"})
         self.assertEqual(r_crash.error_code, "disabled_by_policy")
@@ -4369,6 +4450,44 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                     ],
                 },
                 {
+                    "title": "Receipt attachments",
+                    "snippet": "Attached receipts.",
+                    "attachments": [
+                        # Punctuation-bounded filenames, relative paths, and parenthesized suffixes
+                        # MUST omit hint fail-closed!
+                        {
+                            "attachment_id": "comms_att_4",
+                            "kind": "image",
+                            "mime_type": "image/png",
+                            "hint": "See clara_vance_receipt.png.",
+                        },
+                        {
+                            "attachment_id": "comms_att_5",
+                            "kind": "image",
+                            "mime_type": "image/png",
+                            "hint": "folder/clara_vance_receipt.png!",
+                        },
+                        {
+                            "attachment_id": "comms_att_6",
+                            "kind": "image",
+                            "mime_type": "image/jpeg",
+                            "hint": "sub/dir/secret_photo.jpg?",
+                        },
+                        {
+                            "attachment_id": "comms_att_7",
+                            "kind": "image",
+                            "mime_type": "image/png",
+                            "hint": "clara_vance_photo (1).png",
+                        },
+                        {
+                            "attachment_id": "comms_att_8",
+                            "kind": "document",
+                            "mime_type": "application/pdf",
+                            "hint": "receipt (copy).pdf",
+                        },
+                    ],
+                },
+                {
                     # Image-only message with empty snippet MUST still appear!
                     "title": "Photo message",
                     "snippet": "",
@@ -4391,6 +4510,11 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         self.assertIn("[image attachment: attachment_id=comms_att_1, mime_type=image/png, hint=", res.text)
         self.assertIn("[image attachment: attachment_id=comms_att_2, mime_type=image/jpeg]", res.text)
         self.assertIn("[attachment: attachment_id=comms_att_3]", res.text)
+        self.assertIn("[image attachment: attachment_id=comms_att_4, mime_type=image/png]", res.text)
+        self.assertIn("[image attachment: attachment_id=comms_att_5, mime_type=image/png]", res.text)
+        self.assertIn("[image attachment: attachment_id=comms_att_6, mime_type=image/jpeg]", res.text)
+        self.assertIn("[image attachment: attachment_id=comms_att_7, mime_type=image/png]", res.text)
+        self.assertIn("[document attachment: attachment_id=comms_att_8, mime_type=application/pdf]", res.text)
         self.assertIn("[image attachment: attachment_id=comms_att_photo_only, mime_type=image/webp]", res.text)
 
         # Zero raw PII, raw paths, raw filenames, or hostile attachment_ids!
@@ -4400,6 +4524,12 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             _FAKE_HOME,
             "clara_vance_secret.jpg",
             "clara_vance_receipt.png",
+            "secret_photo.jpg",
+            "clara_vance_photo",
+            "receipt (copy)",
+            "folder/",
+            "sub/dir/",
+            "hint=See",
             "../etc/passwd",
             "/tmp/evil.png",
             "bad id with spaces",

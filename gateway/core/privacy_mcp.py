@@ -242,20 +242,55 @@ _SAFE_COMMS_ATTACHMENT_KINDS: frozenset[str] = frozenset({
 })
 _SAFE_MIME_TYPE_RE = re.compile(r"\A[a-z0-9][a-z0-9.+-]{0,31}/[a-z0-9][a-z0-9.+-]{0,63}\Z")
 _RAW_FILENAME_TOKEN_RE = re.compile(
-    r"(?:^|(?<=[\s(\"'`:/\\]))[A-Za-z0-9_.-]+\."
+    r"(?:^|(?<=[\s(\"'`:/\\]))[A-Za-z0-9_.-]+"
+    r"(?:\s{0,4}\([A-Za-z0-9_.\s-]{1,32}\))?"
+    r"\."
     r"(?:png|jpe?g|webp|gif|heic|heif|bmp|tiff?|svg|pdf|docx?|xlsx?|csv|txt|zip|tar|gz|mp4|mov|mp3|m4a|wav|eml|msg)"
-    r"(?=$|[\s)\"'`,;:\]])",
+    r"(?=$|[\s)\"'`,;:\].!?])",
     re.IGNORECASE,
 )
 _REL_PATH_FRAGMENT_RE = re.compile(
     r"(?:^|(?<=[\s(\"'`,;:]))"
     r"(?:"
     r"\.\.?[/\\][^\s\"'`,;\])]+"
-    r"|[/\\][A-Za-z0-9_.-]+(?:[/\\][^\s\"'`,;\])]+)+"
+    r"|[/\\][A-Za-z0-9_.-]+(?:[/\\][^\s\"'`,;\])/\\]+)+"
     r"|[A-Za-z0-9_.-]+(?:[/\\][A-Za-z0-9_.-]+)+"
     r")"
-    r"(?=$|[\s)\"'`,;:\]])"
+    r"(?=$|[\s)\"'`,;:\].!?])"
 )
+_COMMS_ATTACHMENT_FETCHER_ERROR_DEFAULT: tuple[PolicyErrorCode, str, str, dict[str, Any]] = (
+    "disabled_by_policy",
+    "Comms image attachment access is disabled by policy (0 raw pixels sent).",
+    "Review comms and image privacy settings in Privacy Control Center.",
+    {"raw_pixels_sent": 0},
+)
+_COMMS_ATTACHMENT_FETCHER_ERRORS: dict[str, tuple[PolicyErrorCode, str, str, dict[str, Any]]] = {
+    "disabled_by_policy": _COMMS_ATTACHMENT_FETCHER_ERROR_DEFAULT,
+    "requires_confirmation": (
+        "requires_confirmation",
+        "Reading this comms image attachment requires explicit user confirmation (0 raw pixels sent).",
+        "Ask the user to confirm access to this attachment.",
+        {"requires_confirmation": True, "raw_pixels_sent": 0},
+    ),
+    "invalid_params": (
+        "invalid_params",
+        "Invalid comms image attachment request (0 raw pixels sent).",
+        "Provide a valid session attachment_id from search_comms.",
+        {"raw_pixels_sent": 0},
+    ),
+    "blocked_leak": (
+        "blocked_leak",
+        "Comms image attachment blocked by privacy guard (0 raw pixels sent).",
+        "Keep sensitive image attachments local-only.",
+        {"raw_pixels_sent": 0},
+    ),
+    "not_found": (
+        "invalid_params",
+        "Comms image attachment not found or expired in this session (0 raw pixels sent).",
+        "Re-run search_comms to obtain a valid session attachment_id.",
+        {"reason_code": "not_found", "raw_pixels_sent": 0},
+    ),
+}
 _SANDBOX_EXEC_DENIED_COMMANDS: frozenset[str] = SANDBOX_EXEC_DENIED_COMMANDS
 _ALWAYS_SKIP_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in _ALWAYS_SKIP_DIRS)
 _REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED(?:_\d+)?\]")
@@ -2699,46 +2734,68 @@ class PrivacyMcpHandlers:
 
         # 10. read_image
         raw_img_mode = str(getattr(s, "image_policy_mode", "balanced") or "balanced").strip().lower()
+        allow_comms_attachment_read = not local_lockdown
         if raw_img_mode != "off" and (
             not self._hide_unconfigured_tools
             or bool(self._workspaces)
             or self._image_read_fn is not None
             or self._vision_reader is not None
-            or self._comms_attachment_fetcher_fn is not None
+            or (allow_comms_attachment_read and self._comms_attachment_fetcher_fn is not None)
         ):
+            read_image_props: dict[str, Any] = {
+                "workspace": {
+                    "type": "string",
+                    "description": (
+                        "Mounted workspace name (used with 'path')."
+                        if allow_comms_attachment_read
+                        else "Mounted workspace name."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Relative workspace image path (mutually exclusive with 'attachment_id')."
+                        if allow_comms_attachment_read
+                        else "Relative workspace image path."
+                    ),
+                },
+            }
+            if allow_comms_attachment_read:
+                read_image_props["attachment_id"] = {
+                    "type": "string",
+                    "description": (
+                        "Opaque session attachment handle returned by search_comms when a "
+                        "message includes an image (mutually exclusive with 'path')."
+                    ),
+                }
+            read_image_props["question"] = {
+                "type": "string",
+                "description": "Optional question or focus for on-device Vision/OCR.",
+            }
+            read_image_schema: dict[str, Any] = {
+                "type": "object",
+                "properties": read_image_props,
+                "additionalProperties": False,
+            }
+            if not allow_comms_attachment_read:
+                read_image_schema["required"] = ["path"]
+            read_image_desc = (
+                (
+                    "On-device Vision/OCR reader for workspace images ('path') or chat image "
+                    "attachments ('attachment_id', opaque handle from search_comms) "
+                    f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
+                )
+                if allow_comms_attachment_read
+                else (
+                    "On-device Vision/OCR reader for workspace images ('path') "
+                    f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
+                )
+            )
             tools.append(
                 {
                     "name": "read_image",
-                    "description": (
-                        "On-device Vision/OCR reader for workspace images ('path') or chat image "
-                        "attachments ('attachment_id', opaque handle from search_comms) "
-                        f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "workspace": {
-                                "type": "string",
-                                "description": "Mounted workspace name (used with 'path').",
-                            },
-                            "path": {
-                                "type": "string",
-                                "description": "Relative workspace image path (mutually exclusive with 'attachment_id').",
-                            },
-                            "attachment_id": {
-                                "type": "string",
-                                "description": (
-                                    "Opaque session attachment handle returned by search_comms when a "
-                                    "message includes an image (mutually exclusive with 'path')."
-                                ),
-                            },
-                            "question": {
-                                "type": "string",
-                                "description": "Optional question or focus for on-device Vision/OCR.",
-                            },
-                        },
-                        "additionalProperties": False,
-                    },
+                    "description": read_image_desc,
+                    "inputSchema": read_image_schema,
                 }
             )
 
@@ -3259,28 +3316,37 @@ class PrivacyMcpHandlers:
 
             raw_hint = att.get("hint")
             if isinstance(raw_hint, str) and raw_hint.strip():
-                flat_hint = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", raw_hint).strip()[:160]
-                if flat_hint:
+                norm_hint = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", raw_hint).strip()[:512]
+                flat_hint = norm_hint[:160].strip()
+                # Fail-closed: omit hint entirely whenever a local path, relative path,
+                # or raw filename pattern is detected.
+                if (
+                    flat_hint
+                    and not _has_local_path(norm_hint)
+                    and not _REL_PATH_FRAGMENT_RE.search(norm_hint)
+                    and not _RAW_FILENAME_TOKEN_RE.search(norm_hint)
+                ):
                     masked_hint = self._mask_json_scalar_str(
                         flat_hint,
                         settings=settings,
                         collector=collector,
                         max_bytes=256,
                     )
-                    # Strip any remaining relative path fragments or raw filename tokens so
-                    # filenames/paths never leak even when not prefixed by a POSIX root.
                     iso_hint, iso_marks = _isolate_redaction_markers(masked_hint)
-                    iso_hint = _REL_PATH_FRAGMENT_RE.sub("", iso_hint)
-                    iso_hint = _RAW_FILENAME_TOKEN_RE.sub("", iso_hint)
-                    # Neutralize stray brackets outside redaction markers to prevent directive spoofing.
-                    iso_hint = iso_hint.replace("[", "(").replace("]", ")")
-                    for sent, mark in iso_marks:
-                        iso_hint = iso_hint.replace(sent, mark, 1)
-                    clean_hint = re.sub(r"\s{2,}", " ", iso_hint).strip(" ,;:-")
-                    # Omit hint cleanly if nothing meaningful survives beyond redaction markers.
-                    probe_non_redacted = _REDACTION_MARKER_RE.sub("", clean_hint)
-                    if re.search(r"[A-Za-z0-9]", probe_non_redacted):
-                        parts.append(f"hint={clean_hint}")
+                    if (
+                        not _has_local_path(iso_hint)
+                        and not _REL_PATH_FRAGMENT_RE.search(iso_hint)
+                        and not _RAW_FILENAME_TOKEN_RE.search(iso_hint)
+                    ):
+                        # Neutralize stray brackets outside redaction markers to prevent directive spoofing.
+                        iso_hint = iso_hint.replace("[", "(").replace("]", ")")
+                        for sent, mark in iso_marks:
+                            iso_hint = iso_hint.replace(sent, mark, 1)
+                        clean_hint = re.sub(r"\s{2,}", " ", iso_hint).strip(" ,;:-")
+                        # Omit hint cleanly if nothing meaningful survives beyond redaction markers.
+                        probe_non_redacted = _REDACTION_MARKER_RE.sub("", clean_hint)
+                        if re.search(r"[A-Za-z0-9]", probe_non_redacted):
+                            parts.append(f"hint={clean_hint}")
 
             label = "attachment" if safe_kind == "attachment" else f"{safe_kind} attachment"
             lines.append(f"[{label}: {', '.join(parts)}]")
@@ -5219,50 +5285,15 @@ class PrivacyMcpHandlers:
             ok_flag = fetched.get("ok")
             if ok_flag is False:
                 raw_code = str(fetched.get("error_code") or "").strip().lower()
-                raw_msg = fetched.get("message")
-                safe_msg_in = (
-                    raw_msg.strip()[:300]
-                    if isinstance(raw_msg, str) and raw_msg.strip() and not _has_local_path(raw_msg)
-                    else ""
+                policy_code, canned_msg, remediation, extra = _COMMS_ATTACHMENT_FETCHER_ERRORS.get(
+                    raw_code, _COMMS_ATTACHMENT_FETCHER_ERROR_DEFAULT
                 )
-                if raw_code == "not_found":
-                    return self._safe_policy_error(
-                        "read_image", "connector", "invalid_params",
-                        safe_msg_in or "Comms image attachment not found or expired in this session (0 raw pixels sent).",
-                        "Re-run search_comms to obtain a valid session attachment_id.",
-                        settings=settings, collector=collector,
-                        extra={"reason_code": "not_found", "raw_pixels_sent": 0},
-                    )
-                if raw_code == "requires_confirmation":
-                    return self._safe_policy_error(
-                        "read_image", "connector", "requires_confirmation",
-                        safe_msg_in or "Reading this comms image attachment requires explicit user confirmation (0 raw pixels sent).",
-                        "Ask the user to confirm access to this attachment.",
-                        settings=settings, collector=collector,
-                        extra={"requires_confirmation": True, "raw_pixels_sent": 0},
-                    )
-                if raw_code == "invalid_params":
-                    return self._safe_policy_error(
-                        "read_image", "connector", "invalid_params",
-                        safe_msg_in or "Invalid comms image attachment request (0 raw pixels sent).",
-                        "Provide a valid session attachment_id from search_comms.",
-                        settings=settings, collector=collector,
-                        extra={"raw_pixels_sent": 0},
-                    )
-                if raw_code == "blocked_leak":
-                    return self._safe_policy_error(
-                        "read_image", "connector", "blocked_leak",
-                        safe_msg_in or "Comms image attachment blocked by privacy guard (0 raw pixels sent).",
-                        "Keep sensitive image attachments local-only.",
-                        settings=settings, collector=collector,
-                        extra={"raw_pixels_sent": 0},
-                    )
                 return self._safe_policy_error(
-                    "read_image", "connector", "disabled_by_policy",
-                    safe_msg_in or "Comms image attachment access is disabled by policy (0 raw pixels sent).",
-                    "Review comms and image privacy settings in Privacy Control Center.",
+                    "read_image", "connector", policy_code,
+                    canned_msg,
+                    remediation,
                     settings=settings, collector=collector,
-                    extra={"raw_pixels_sent": 0},
+                    extra=dict(extra),
                 )
             if ok_flag is True:
                 raw_bytes = fetched.get("data")
@@ -5360,6 +5391,13 @@ class PrivacyMcpHandlers:
                 "read_image", "sandbox", "invalid_params",
                 "read_image requires either 'path' or 'attachment_id'.",
                 "Provide 'path' for a workspace image or 'attachment_id' from search_comms.",
+                settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+            )
+        if has_attachment_id and args.get("workspace") is not None:
+            return self._safe_policy_error(
+                "read_image", "connector", "invalid_params",
+                "read_image does not accept 'workspace' when 'attachment_id' is provided.",
+                "Omit 'workspace' when reading a comms image attachment by 'attachment_id'.",
                 settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
             )
 
