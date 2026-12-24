@@ -768,6 +768,48 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
         self.assertEqual(without_time(page), without_time(self.demo))
 
+    def test_v21_polish_csp_parity_tip_now_stripping_thread_arrays_and_gpt_oss(self) -> None:
+        # 1. docs/dashboard.html inline <script> SHA-256 matches dashboard_csp_header() verbatim.
+        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', page)
+        self.assertEqual(len(scripts), 1)
+        script_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
+        csp = dashboard_csp_header()
+        self.assertIn(f"script-src 'sha256-{script_hash}'", csp)
+        self.assertIn(html.escape(csp, quote=True), page)
+
+        # 2. computeTips() fallback splits "Now: ... ->/→ With this upgrade: ..." and strips leading "Now:".
+        tips = _js_block("function computeTips() {", "function renderTips() {")
+        split_m = re.search(r"var split = /(.*)/i\.exec\(rawNow\);", tips)
+        self.assertIsNotNone(split_m)
+        assert split_m is not None
+        split_re = re.compile(split_m.group(1).replace(r"\u2192", "\u2192"), re.I)
+        for arrow in ("->", "\u2192"):
+            m = split_re.match(f"Now: Unmasked drafts go out. {arrow} With this upgrade: Drafts stay local.")
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertEqual(m.group(1).strip(), "Unmasked drafts go out.")
+            self.assertEqual(m.group(2).strip(), "Drafts stay local.")
+        self.assertIn(r'.replace(/^\s*Now:\s*/i, "")', tips)
+        self.assertEqual(re.sub(r"^\s*Now:\s*", "", "Now: Plain fallback sentence.", flags=re.I), "Plain fallback sentence.")
+
+        # 3. threadFrom() honors thread-level given.products and given.sensitivities arrays.
+        thread_fn = _js_block("function threadFrom(", "function buildThreads() {")
+        self.assertIn("textList(given.products)[0]", thread_fn)
+        self.assertIn("textList(given.sensitivities)", thread_fn)
+        self.assertIn('["strict", "high", "medium", "low"]', thread_fn)
+
+        # 4. keptBox() cloud-model regex does not misclassify local gpt-oss models as cloud.
+        kept_fn = _js_block("function keptBox(", "function noDetails(")
+        cloud_m = re.search(r"!/([^/]+)/i\.test\(x\.model\)", kept_fn)
+        self.assertIsNotNone(cloud_m)
+        assert cloud_m is not None
+        cloud_re = re.compile(cloud_m.group(1), re.I)
+        for local_model in ("gpt-oss", "gpt-oss:20b", "gpt-oss-20b", "gpt-oss_20b", "ollama/gpt-oss:20b", "qwen3:8b"):
+            self.assertIsNone(cloud_re.search(local_model), local_model)
+        for cloud_model in ("gpt-4o", "gpt-5.4", "openai/gpt-5", "claude-sonnet-4", "gemini-2.5-pro", "none"):
+            self.assertIsNotNone(cloud_re.search(cloud_model), cloud_model)
+
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
     def test_live_proxy_serves_dashboard_html_and_recent_analytics_with_auth_guard(self) -> None:

@@ -3526,7 +3526,10 @@ _DASHBOARD_JS = r"""
     recs.forEach(function (rec) {
       var id = String(rec.id || ""), known = TIP_WORDS[id], patch = safePatch(rec.patch), tone = rec.severity === "high" ? "is-warn" : (rec.severity === "medium" ? "is-ask" : "is-good");
       var title = known ? known[0] : plain(rec.title || "Suggestion").replace(/\(s\)/g, /^1\b/.test(rec.title) ? "" : "s"), label = known ? known[3] : plain(rec.action_label || "Open settings");
-      var now = known ? known[1] : firstSentence(plain(firstOf(rec, ["now", "current", "detail"]) || "")), then = known ? known[2] : plain(firstOf(rec, ["upgrade", "with_upgrade", "impact"]) || "");
+      var rawNow = plain(firstOf(rec, ["now", "current", "detail"]) || "").trim();
+      var split = /^(?:Now:\s*)?([\s\S]*?)\s*(?:->|\u2192)\s*With this upgrade:\s*([\s\S]*)$/i.exec(rawNow);
+      var now = known ? known[1] : (split ? split[1] : firstSentence(rawNow)).replace(/^\s*Now:\s*/i, "").trim();
+      var then = known ? known[2] : plain(firstOf(rec, ["upgrade", "with_upgrade"]) || (split && split[2].trim()) || rec.impact || "").replace(/^\s*(?:(?:->|\u2192)\s*)?With this upgrade:\s*/i, "").trim();
       var place = TIP_PLACES.filter(function (p) { return p[0].test(id + " " + (known ? "" : rec.title)); })[0];
       if (zdrOff && /zdr/i.test(id)) return;
       if (patch) add(id, tone, title, now, then, label, function () { save(safePatch(rec.patch), { message: title }); });
@@ -3653,19 +3656,22 @@ _DASHBOARD_JS = r"""
     });
     perm = firstOf(given, ["permanently_removed", "permanently_removed_counts"]) || perm;
     rev = firstOf(given, ["reversibly_masked", "reversibly_masked_counts"]) || rev;
+    var prod = last.product || textList(given.products)[0] || "";
+    var sens = textList(given.sensitivities).map(function (v) { return v.toLowerCase(); });
+    var level = ["strict", "high", "medium", "low"].filter(function (l) { return sens.indexOf(l) !== -1; })[0] || (has(LEVEL_WORDS, given.sensitivity) ? given.sensitivity : "");
     // The local log knows your question. The audit log has only a fixed sentence, so those threads get a short name instead.
     var asked = turns.filter(function (t) { return t.question; }).pop(), title = plain(firstOf(given, ["label", "title"]));
     if (asked) title = asked.question;
     else if (!title || turns.some(function (t) { return t.summary === title; })) {
-      title = product(last.product) + (last.code ? ": " + last.code.replace(/_/g, " ") : (last.model ? " with " + last.model : ""));
+      title = product(prod) + (last.code ? ": " + last.code.replace(/_/g, " ") : (last.model ? " with " + last.model : ""));
     }
     return {
       key: String(firstOf(given, ["thread_key", "thread_id"]) || (turns[0] || {}).group || (turns[0] || {}).trace || "thread"),
       label: title,
       start: String(given.started_at || (turns[0] || {}).time || ""), last: String(given.last_at || last.time || ""), count: Number(firstOf(given, ["request_count", "turn_count"]) || turns.length),
       bytes: Number(firstOf(given, ["total_bytes_outbound"]) || bytes), perm: perm, rev: rev, items: Number(given.total_items_protected || 0) || Math.max(items, sum(perm) + sum(rev)),
-      rows: Number(given.table_rows_kept_local || 0) || rows, messages: Number(given.private_messages_filtered || 0) || messages, level: has(LEVEL_WORDS, given.sensitivity) ? given.sensitivity : "",
-      models: textList(given.models).length ? textList(given.models) : models, product: last.product || "", leakOk: given.leak_guard_passed === undefined ? leakOk : given.leak_guard_passed !== false, turns: turns
+      rows: Number(given.table_rows_kept_local || 0) || rows, messages: Number(given.private_messages_filtered || 0) || messages, level: level,
+      models: textList(given.models).length ? textList(given.models) : models, product: prod, leakOk: given.leak_guard_passed === undefined ? leakOk : given.leak_guard_passed !== false, turns: turns
     };
   }
 
@@ -3794,7 +3800,7 @@ _DASHBOARD_JS = r"""
     var last = t.turns[t.turns.length - 1] || { product: t.product, summary: "", model: "", gate: "", level: t.level, verdict: "kept_local" }, tool = t.turns.some(toolOf);
     var levels = ["strict", "high", "medium", "low"].filter(function (l) { return t.level === l || t.turns.some(function (x) { return x.level === l; }); });
     // Only a model that really ran here counts. A waiting request names the cloud model that was not called.
-    var ran = unique(t.turns.filter(function (x) { return !waits(x) && !toolOf(x) && x.verdict !== "blocked" && x.verdict !== "error" && !/^none$|claude|sonnet|opus|haiku|gpt|gemini|frontier|neon/i.test(x.model); }).map(function (x) { return x.model === "local" ? "Local LLM" : x.model; }));
+    var ran = unique(t.turns.filter(function (x) { return !waits(x) && !toolOf(x) && x.verdict !== "blocked" && x.verdict !== "error" && !/^none$|claude|sonnet|opus|haiku|gpt(?!-oss(?:\b|_))|gemini|frontier|neon/i.test(x.model); }).map(function (x) { return x.model === "local" ? "Local LLM" : x.model; }));
     var facts = [
       ["What it was", unique(t.turns.map(sourceOf)).join(", ") || product(t.product)],
       ["Handled by", ran.length ? ran.join(", ") : (tool ? "Privacy Shield tools on this computer" : "Privacy Shield, no AI model was called")],
