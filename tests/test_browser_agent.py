@@ -1938,6 +1938,74 @@ class LocalBrowserDiscoveryAndBrowseCliTests(unittest.TestCase):
         res_blocked = browse_fn("https://docs.example/ok", "Read", interaction_mode="read_only")
         self.assertFalse(res_blocked["ok"])
 
+    def test_discover_local_browser_driver_version_probing_and_sanitization(self) -> None:
+        # Backward compatibility: default version is "" and invalid types fail closed
+        default_info = LocalBrowserDriverInfo(available=False, driver_kind="none")
+        self.assertEqual(default_info.version, "")
+        self.assertEqual(default_info.to_dict()["version"], "")
+        with self.assertRaises(ContractValidationError):
+            LocalBrowserDriverInfo(available=True, driver_kind="opencode_browse", version=123)  # type: ignore[arg-type]
+
+        def _write_script(path: Path, body: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+
+            # 1. Clean browse version
+            b_ok = root / "bin_ok" / "browse"
+            _write_script(b_ok, 'printf "0.4.2\\n"')
+            info_ok = discover_local_browser_driver(path_env=str(b_ok.parent), home_dir=fake_home)
+            self.assertTrue(info_ok.available)
+            self.assertEqual(info_ok.driver_kind, "opencode_browse")
+            self.assertEqual(info_ok.version, "0.4.2")
+            self.assertEqual(info_ok.to_dict()["version"], "0.4.2")
+
+            # 2. Clean playwright version
+            pw_ok = root / "pw_ok" / "playwright"
+            _write_script(pw_ok, 'printf "Version 1.49.0\\n"')
+            info_pw = discover_local_browser_driver(path_env=str(pw_ok.parent), home_dir=fake_home)
+            self.assertTrue(info_pw.available)
+            self.assertEqual(info_pw.driver_kind, "playwright_cli")
+            self.assertEqual(info_pw.version, "Version 1.49.0")
+
+            # 3. Path-leaking version output is rejected fail-closed (zero path leaks)
+            b_leak = root / "bin_leak" / "browse"
+            _write_script(b_leak, 'printf "/opt/local/profile/user/.local/bin/browse 1.0.0\\n"')
+            info_leak = discover_local_browser_driver(path_env=str(b_leak.parent), home_dir=fake_home)
+            self.assertTrue(info_leak.available)
+            self.assertEqual(info_leak.version, "")
+
+            # 4. Disallowed characters or non-zero exit code fail silently to ""
+            b_bad = root / "bin_bad" / "browse"
+            _write_script(b_bad, 'printf "1.0.0; evil\\n"')
+            info_bad = discover_local_browser_driver(path_env=str(b_bad.parent), home_dir=fake_home)
+            self.assertEqual(info_bad.version, "")
+
+            b_rc = root / "bin_rc" / "browse"
+            _write_script(b_rc, 'printf "1.2.3\\n"; exit 1')
+            info_rc = discover_local_browser_driver(path_env=str(b_rc.parent), home_dir=fake_home)
+            self.assertEqual(info_rc.version, "")
+
+            # 5. Hanging binary times out <= 1.5s and fails silently to ""
+            import time as _time
+            b_slow = root / "bin_slow" / "browse"
+            _write_script(b_slow, "sleep 5")
+            t0 = _time.monotonic()
+            info_slow = discover_local_browser_driver(path_env=str(b_slow.parent), home_dir=fake_home)
+            elapsed = _time.monotonic() - t0
+            self.assertTrue(info_slow.available)
+            self.assertEqual(info_slow.version, "")
+            self.assertLess(elapsed, 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

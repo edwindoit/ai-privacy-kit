@@ -32,6 +32,7 @@ import math
 import os
 import random
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -2721,6 +2722,9 @@ class LocalBrowserAgent:
 DEFAULT_BROWSE_CLI_TIMEOUT_S = 20.0
 DEFAULT_BROWSE_CLI_MAX_OUTPUT_BYTES = 256 * 1024
 DEFAULT_BROWSE_CLI_MAX_PNG_BYTES = 8 * 1024 * 1024
+DEFAULT_DRIVER_VERSION_TIMEOUT_S = 1.5
+DEFAULT_DRIVER_VERSION_MAX_BYTES = 1024
+_SAFE_DRIVER_VERSION_RE = re.compile(r"^[0-9A-Za-z._ -]{1,40}$")
 _PNG_MAGIC_HEADER = b"\x89PNG\r\n\x1a\n"
 _BROWSE_OUTLINE_REF_RE = re.compile(
     r'^\s*[-*]\s+(?P<role>[A-Za-z][A-Za-z0-9_-]*)(?:\s+"(?P<name>[^"]*)")?[^\n]*?\[ref=(?P<ref>[A-Za-z0-9_-]+)\b'
@@ -2736,6 +2740,7 @@ class LocalBrowserDriverInfo:
     driver_kind: str
     binary_path: str | None = None
     summary: str = ""
+    version: str = ""
 
     def __post_init__(self) -> None:
         _require_bool(self.available, "LocalBrowserDriverInfo.available")
@@ -2745,6 +2750,8 @@ class LocalBrowserDriverInfo:
             raise ContractValidationError("LocalBrowserDriverInfo.binary_path must be a string or None.")
         if not isinstance(self.summary, str):
             raise ContractValidationError("LocalBrowserDriverInfo.summary must be a string.")
+        if not isinstance(self.version, str):
+            raise ContractValidationError("LocalBrowserDriverInfo.version must be a string.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2752,7 +2759,127 @@ class LocalBrowserDriverInfo:
             "driver_kind": self.driver_kind,
             "binary_path": self.binary_path,
             "summary": self.summary,
+            "version": self.version,
         }
+
+
+def _sanitize_driver_version_output(raw_bytes: bytes) -> str:
+    """Extract a bounded, path-free version token matching ``^[0-9A-Za-z._ -]{1,40}$``."""
+    if not raw_bytes:
+        return ""
+    text = raw_bytes[:DEFAULT_DRIVER_VERSION_MAX_BYTES].decode("utf-8", errors="ignore")
+    first_line = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    if not first_line:
+        return ""
+    # Reject any filesystem path fragments, home markers, or drive/scheme colons.
+    if any(ch in first_line for ch in ("/", "\\", "~", ":")) or ".." in first_line:
+        return ""
+    normalized = " ".join(first_line.split())
+    if not _SAFE_DRIVER_VERSION_RE.fullmatch(normalized):
+        return ""
+    return normalized
+
+
+def _probe_browser_driver_version(
+    binary_path: str,
+    *,
+    timeout_s: float = DEFAULT_DRIVER_VERSION_TIMEOUT_S,
+) -> str:
+    """Run ``[binary_path, '--version']`` safely with bounded output & timeout, failing silently to ''."""
+    if not _is_regular_executable(binary_path):
+        return ""
+    eff_timeout = min(max(0.05, float(timeout_s)), DEFAULT_DRIVER_VERSION_TIMEOUT_S)
+    proc: subprocess.Popen[bytes] | None = None
+    sel: selectors.BaseSelector | None = None
+    buf = bytearray()
+    timed_out = False
+    try:
+        proc = subprocess.Popen(
+            [binary_path, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            shell=False,
+        )
+        stdout = proc.stdout
+        if stdout is None:
+            proc.wait(timeout=eff_timeout)
+            return ""
+        fd = stdout.fileno()
+        try:
+            os.set_blocking(fd, False)
+        except OSError:
+            pass
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        deadline = time.monotonic() + eff_timeout
+        while len(buf) < DEFAULT_DRIVER_VERSION_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                break
+            events = sel.select(timeout=remaining)
+            if not events:
+                timed_out = True
+                break
+            try:
+                chunk = os.read(fd, DEFAULT_DRIVER_VERSION_MAX_BYTES - len(buf))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if timed_out:
+            proc.kill()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            return ""
+        rem_wait = max(0.05, deadline - time.monotonic())
+        if len(buf) >= DEFAULT_DRIVER_VERSION_MAX_BYTES and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            return _sanitize_driver_version_output(bytes(buf))
+        try:
+            rc = proc.wait(timeout=rem_wait)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            return ""
+        if rc != 0:
+            return ""
+        return _sanitize_driver_version_output(bytes(buf))
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+        return ""
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
 
 
 def _is_within_dir(child: Path, parent: Path) -> bool:
@@ -2843,6 +2970,7 @@ def discover_local_browser_driver(
                     driver_kind="opencode_browse",
                     binary_path=safe_home_bin,
                     summary="OpenCode Browse CLI detected for local read-only web_browse.",
+                    version=_probe_browser_driver_version(safe_home_bin),
                 )
         elif _is_regular_executable(which_browse):
             return LocalBrowserDriverInfo(
@@ -2850,6 +2978,7 @@ def discover_local_browser_driver(
                 driver_kind="opencode_browse",
                 binary_path=which_browse,
                 summary="OpenCode Browse CLI detected for local read-only web_browse.",
+                version=_probe_browser_driver_version(which_browse),
             )
 
     safe_home_bin = _validate_home_local_browse(eff_home)
@@ -2859,6 +2988,7 @@ def discover_local_browser_driver(
             driver_kind="opencode_browse",
             binary_path=safe_home_bin,
             summary="OpenCode Browse CLI detected for local read-only web_browse.",
+            version=_probe_browser_driver_version(safe_home_bin),
         )
 
     which_playwright = shutil.which("playwright", path=path_env)
@@ -2868,6 +2998,7 @@ def discover_local_browser_driver(
             driver_kind="playwright_cli",
             binary_path=which_playwright,
             summary="Playwright CLI detected (interactive driver optional).",
+            version=_probe_browser_driver_version(which_playwright),
         )
 
     return LocalBrowserDriverInfo(

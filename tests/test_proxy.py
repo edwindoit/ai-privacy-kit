@@ -245,6 +245,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
             "control_center": {"airlock", "contracts", "egress", "router", "telemetry", "vault_gate"},
             "proxy": {
                 "airlock",
+                "browser_agent",
                 "contracts",
                 "control_center",
                 "dashboard",
@@ -4696,6 +4697,441 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(len(cap_t["reversibly_masked_counts"]), 64)
             finally:
                 srv.shutdown()
+
+    def test_capabilities_v22_rich_metadata_scrubbing_and_loopback_guard(self) -> None:
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+        from gateway.core.control_center import ControlCenterSettings, ControlCenterStore
+
+        # Direct unit check: _scrub_local_model_url strips userinfo, path, query, keys & rejects file://
+        self.assertEqual(
+            proxy_mod._scrub_local_model_url(
+                "http://user:secretpass@127.0.0.1:8080/v1/chat?api_key=sk-proj-syntheticKey1234567890"
+            ),
+            "http://127.0.0.1:8080",
+        )
+        self.assertEqual(proxy_mod._scrub_local_model_url("file:///opt/private/profile/user/model.gguf"), "")
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "cap_v22.jsonl",
+        )
+        ctrl_store = ControlCenterStore(
+            defaults=ControlCenterSettings(
+                web_search_backend="searxng",
+                local_chat_url="http://127.0.0.1:8080/v1/chat?api_key=sk-proj-syntheticKey1234567890",
+                local_chat_model="local-qwen-35b",
+                local_vision_url="http://127.0.0.1:8788/v1?token=secretTok987654321",
+                local_vision_model="local-vlm-4b",
+            )
+        )
+        with PrivacyProxyServer(
+            cfg,
+            control_store=ctrl_store,
+            browser_driver_available=lambda: LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                binary_path="/opt/private/profile/user/.local/bin/browse",
+                summary="OpenCode Browse",
+                version="0.4.0",
+            ),
+            desktop_driver_info_provider=lambda: {
+                "available": True,
+                "name": "macOS Accessibility + Local Vision",
+                "permissions_hint": "Permissions granted",
+                "secret_path": "/opt/private/profile/user/secret.db",
+            },
+            gliner_status_provider=lambda: {
+                "installed": True,
+                "scheduled": True,
+                "last_run_at": "2026-05-01T10:00:00Z",
+                "learned_count": 42,
+                "can_run_now": True,
+                "status": "ready",
+                "entity_names": ["Elena Lindqvist", "Jonas Mercer"],
+                "model_path": "/opt/private/profile/user/models/gliner",
+                "stderr": "raw stderr trace",
+            },
+        ) as srv:
+            # Loopback-only guard rejects forwarded non-loopback requests
+            st_fwd, _, raw_fwd = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/capabilities",
+                headers={"X-Forwarded-For": "100.64.0.25"},
+            )
+            self.assertEqual(st_fwd, 403)
+            self.assertEqual(json.loads(raw_fwd.decode("utf-8"))["error"]["code"], "loopback_only")
+
+            st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st, 200)
+            raw_text = raw.decode("utf-8")
+            caps = json.loads(raw_text)
+
+            # Browser driver metadata (zero local binary path!)
+            self.assertTrue(caps["browser_driver_available"])
+            bd = caps["browser_driver"]
+            self.assertEqual(bd["available"], True)
+            self.assertEqual(bd["name"], "OpenCode Browse")
+            self.assertEqual(bd["version"], "0.4.0")
+            self.assertIsInstance(bd["install_command"], str)
+            self.assertNotIn("binary_path", bd)
+
+            # Desktop driver metadata (allowlisted keys only)
+            dd = caps["desktop_driver"]
+            self.assertEqual(set(dd.keys()), {"available", "name", "permissions_hint"})
+            self.assertTrue(dd["available"])
+            self.assertEqual(dd["name"], "macOS Accessibility + Local Vision")
+
+            # Web search metadata
+            self.assertEqual(
+                caps["web_search"],
+                {"backend": "searxng", "backends": ["duckduckgo", "searxng", "brave"]},
+            )
+
+            # Local models scrubbed to host-only URLs (zero userinfo, path, query, or keys)
+            lm = caps["local_models"]
+            self.assertEqual(lm["chat_url"], "http://127.0.0.1:8080")
+            self.assertEqual(lm["chat_model"], "local-qwen-35b")
+            self.assertEqual(lm["vision_url"], "http://127.0.0.1:8788")
+            self.assertEqual(lm["vision_model"], "local-vlm-4b")
+
+            # GLiNER learner sanitized metadata (allowlisted keys only; zero names/paths/stderr)
+            gl = caps["gliner_learner"]
+            self.assertEqual(gl["installed"], True)
+            self.assertEqual(gl["scheduled"], True)
+            self.assertEqual(gl["last_run_at"], "2026-05-01T10:00:00Z")
+            self.assertEqual(gl["learned_count"], 42)
+            self.assertEqual(gl["can_run_now"], True)
+            self.assertEqual(gl["status"], "ready")
+            self.assertNotIn("entity_names", gl)
+            self.assertNotIn("model_path", gl)
+            self.assertNotIn("stderr", gl)
+
+            for forbidden in (
+                "/opt/private/profile",
+                "secretpass",
+                "sk-proj-syntheticKey",
+                "secretTok987654321",
+                "Elena Lindqvist",
+                "Jonas Mercer",
+                "raw stderr trace",
+                "secret.db",
+            ):
+                self.assertNotIn(forbidden, raw_text)
+
+    def test_post_gliner_run_csrf_501_200_409_and_sanitization(self) -> None:
+        # 1. Unconfigured gliner_run_fn returns 501 + enforces CSRF/loopback/method guards
+        cfg_none = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "gl_none.jsonl")
+        with PrivacyProxyServer(cfg_none) as srv:
+            # GET returns 405 Allow: POST
+            st_get, hdrs_get, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/gliner/run")
+            self.assertEqual(st_get, 405)
+            self.assertEqual(hdrs_get.get("allow"), "POST")
+
+            # Missing control token -> 403
+            st_no_tok, _, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/control/gliner/run",
+                headers={"Content-Type": "application/json"}, body=b"{}",
+            )
+            self.assertEqual(st_no_tok, 403)
+
+            # Cross-site Sec-Fetch-Site -> 403
+            st_xsite, _, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/control/gliner/run",
+                headers={
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            self.assertEqual(st_xsite, 403)
+
+            # Non-loopback X-Forwarded-For -> 403
+            st_nonlo, _, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/control/gliner/run",
+                headers={
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "X-Forwarded-For": "100.64.0.99",
+                },
+            )
+            self.assertEqual(st_nonlo, 403)
+
+            # Valid guarded POST without gliner_run_fn -> 501 gliner_not_configured
+            st_501, _, raw_501 = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/control/gliner/run",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_501, 501)
+            self.assertEqual(json.loads(raw_501.decode("utf-8")), {"ok": False, "error": "gliner_not_configured"})
+
+        # 2. Configured gliner_run_fn: sanitized 200 response + single-flight 409 already_running
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_gliner_run() -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5.0)
+            return {
+                "ok": True,
+                "status": "completed",
+                "learned_count": 128,
+                "new_names_added": 7,
+                "files_scanned": 55,
+                "last_run_at": "2026-05-01T12:34:56Z",
+                "new_names": ["Elena Lindqvist", "Clara Vance"],
+                "vault_path": "/opt/private/profile/user/vault",
+                "stderr": "debug stderr with /opt/private/profile/user",
+            }
+
+        cfg_live = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "gl_live.jsonl")
+        with PrivacyProxyServer(
+            cfg_live,
+            gliner_status_provider=lambda: {
+                "installed": True,
+                "scheduled": False,
+                "last_run_at": "2026-05-01T12:00:00Z",
+                "learned_count": 121,
+                "can_run_now": True,
+            },
+            gliner_run_fn=_slow_gliner_run,
+        ) as srv_live:
+            first_result: list[tuple[int, str]] = []
+
+            def _worker() -> None:
+                st1, _, raw1 = _http_raw_request(
+                    "127.0.0.1",
+                    srv_live.port,
+                    "POST",
+                    "/v1/control/gliner/run",
+                    headers={
+                        "X-Privacy-Control-Token": srv_live.control_token,
+                        "Content-Type": "application/json",
+                    },
+                    body=b"{}",
+                )
+                first_result.append((st1, raw1.decode("utf-8")))
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            # While running: capabilities reports can_run_now=False and concurrent POST returns 409
+            st_cap, _, raw_cap = _http_raw_request("127.0.0.1", srv_live.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st_cap, 200)
+            self.assertFalse(json.loads(raw_cap.decode("utf-8"))["gliner_learner"]["can_run_now"])
+
+            st_409, _, raw_409 = _http_raw_request(
+                "127.0.0.1",
+                srv_live.port,
+                "POST",
+                "/v1/control/gliner/run",
+                headers={"X-Privacy-Control-Token": srv_live.control_token},
+            )
+            self.assertEqual(st_409, 409)
+            self.assertEqual(json.loads(raw_409.decode("utf-8")), {"ok": False, "error": "already_running"})
+
+            release.set()
+            t.join(timeout=5.0)
+            self.assertEqual(len(first_result), 1)
+            st1, body1 = first_result[0]
+            self.assertEqual(st1, 200)
+            parsed1 = json.loads(body1)
+            self.assertEqual(
+                parsed1,
+                {
+                    "ok": True,
+                    "status": "completed",
+                    "learned_count": 128,
+                    "new_names_added": 7,
+                    "files_scanned": 55,
+                    "last_run_at": "2026-05-01T12:34:56Z",
+                },
+            )
+            for forbidden in ("Elena Lindqvist", "Clara Vance", "/opt/private/profile", "debug stderr"):
+                self.assertNotIn(forbidden, body1)
+
+    def test_activity_threads_attach_sanitized_capped_tool_calls(self) -> None:
+        from gateway.core.airlock import AirlockSession
+        from gateway.core.contracts import AUDIT_SCHEMA_VERSION
+        from gateway.core.control_center import ControlCenterSettings
+        from gateway.core.privacy_mcp import PrivacyMcpHandlers
+        from gateway.core.telemetry import LocalShieldEventLog
+
+        audit_path = self.root / "act_tool_calls.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+
+        class _FakeToolShieldLog(LocalShieldEventLog):
+            """Extends LocalShieldEventLog to also inject synthetic product='safe_tool' dicts."""
+
+            def __init__(self, extra_events: list[dict[str, Any]]) -> None:
+                super().__init__(max_events=200)
+                self._extra = extra_events
+
+            def snapshot(self, *, limit: int | None = None, product: Any = None) -> list[dict[str, Any]]:
+                combined = list(self._extra) + super().snapshot(limit=None, product=product)
+                if limit is not None:
+                    return combined[:limit]
+                return combined
+
+        extra_tool_events: list[dict[str, Any]] = [
+            # 1. Explicit product="safe_tool" matched by session_id (with path/bad counts to verify scrubbing)
+            {
+                "event_id": "tc_explicit_1",
+                "timestamp": "2026-05-01T10:00:05Z",
+                "product": "safe_tool",
+                "session_id": "sess_tool_match_01",
+                "tool_name": "analyze_table",
+                "status": "ok",
+                "kept_local_summary": "Ran calculation locally on /opt/private/profile/user/sales.csv (12 real rows kept on-device)",
+                "hidden_counts": {"PERSON": 2, "/bad/path": 9, "NEG": -1},
+                "bytes_outbound": 128,
+                "blocked": False,
+                "model_used": "",
+            },
+            # 2. Matched by time window fallback (no session_id, within 300s of sess_tool_match_01)
+            {
+                "event_id": "tc_time_window_1",
+                "timestamp": "2026-05-01T10:00:30Z",
+                "product": "safe_tool",
+                "tool_name": "read_image",
+                "status": "ok",
+                "kept_local_summary": "Read image locally on-device (0 raw pixels sent)",
+                "hidden_counts": {"EMAIL": 1},
+                "bytes_outbound": 0,
+                "blocked": False,
+                "model_used": "local-vlm-4b",
+            },
+        ]
+        # 3. 60 safe_tool events on sess_tool_cap_02 to verify 50-per-thread cap!
+        for i in range(60):
+            extra_tool_events.append(
+                {
+                    "event_id": f"tc_cap_{i:02d}",
+                    "timestamp": f"2026-05-01T11:00:{i % 60:02d}Z",
+                    "product": "safe_tool",
+                    "session_id": "sess_tool_cap_02",
+                    "tool_name": "web_search",
+                    "status": "ok",
+                    "kept_local_summary": f"Cleaned query locally before cookie-free public search #{i}",
+                    "hidden_counts": {},
+                    "bytes_outbound": 64,
+                    "blocked": False,
+                    "model_used": "",
+                }
+            )
+        # Reversed so newest-first just like LocalShieldEventLog.snapshot()
+        extra_tool_events.reverse()
+        fake_log = _FakeToolShieldLog(extra_tool_events)
+
+        # Also record a real PrivacyMcpHandlers tool call directly into fake_log (zero schema break!)
+        mcp_handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(),
+            airlock_session=AirlockSession("sess_tool_match_01"),
+            shield_event_log=fake_log,
+            web_search_fn=lambda q, max_results=5: [
+                {"title": "Docs", "url": "https://docs.example/a", "snippet": "Public info"}
+            ],
+            resolve_public_dns=False,
+        )
+        res_ws = mcp_handlers.call_tool("web_search", {"query": "privacy architecture"})
+        self.assertTrue(res_ws.ok, res_ws.text)
+
+        # Seed two audit ledger threads matching sess_tool_match_01 and sess_tool_cap_02
+        audit_entries = [
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "timestamp": "2026-05-01T10:00:00Z",
+                "request_id": "req_tool_1",
+                "trace_id": "tr_tool_1",
+                "session_id": "sess_tool_match_01",
+                "outcome": "ok",
+                "tier": "tier3a_airlock",
+                "preset": "safe-frontier",
+                "sensitivity": "medium",
+                "selected_model": "frontier-airlock",
+                "egress_bytes": 512,
+                "leak_guard_passed": True,
+                "leaves_machine_summary": "Masked cloud turn.",
+                "entities_masked_counts": {"PERSON": 1},
+                "provider_calls_metadata": [{"session_id": "sess_tool_match_01", "product": "sandbox"}],
+            },
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "timestamp": "2026-05-01T11:00:00Z",
+                "request_id": "req_tool_2",
+                "trace_id": "tr_tool_2",
+                "session_id": "sess_tool_cap_02",
+                "outcome": "ok",
+                "tier": "tier1_local",
+                "preset": "local",
+                "sensitivity": "low",
+                "selected_model": "local-reader",
+                "egress_bytes": 0,
+                "leak_guard_passed": True,
+                "leaves_machine_summary": "Local turn.",
+                "entities_masked_counts": {},
+                "provider_calls_metadata": [{"session_id": "sess_tool_cap_02", "product": "sandbox"}],
+            },
+        ]
+        audit_path.write_text(
+            "\n".join(json.dumps(e) for e in audit_entries) + "\n",
+            encoding="utf-8",
+        )
+        fd = os.open(str(audit_path), os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+        with PrivacyProxyServer(cfg, shield_event_log=fake_log) as srv:
+            st, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/activity",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st, 200)
+            raw_text = raw.decode("utf-8")
+            self.assertNotIn("/opt/private/profile", raw_text)
+            act = json.loads(raw_text)
+            by_key = {t["thread_key"]: t for t in act["threads"]}
+
+            # Thread 1 matched 3 tool calls: explicit session_id + time-window fallback + live PrivacyMcpHandlers call
+            t1_calls = by_key["sess_tool_match_01"]["tool_calls"]
+            self.assertEqual(len(t1_calls), 3)
+            tool_names_t1 = {c["tool_name"] for c in t1_calls}
+            self.assertEqual(tool_names_t1, {"analyze_table", "read_image", "web_search"})
+            tc_table = next(c for c in t1_calls if c["tool_name"] == "analyze_table")
+            self.assertEqual(tc_table["hidden_counts"], {"PERSON": 2})
+            self.assertIn("[LOCAL_PATH_REDACTED]", tc_table["kept_local_summary"])
+            self.assertEqual(tc_table["bytes_outbound"], 128)
+            self.assertFalse(tc_table["blocked"])
+            tc_img = next(c for c in t1_calls if c["tool_name"] == "read_image")
+            self.assertEqual(tc_img["model_used"], "local-vlm-4b")
+            self.assertEqual(tc_img["hidden_counts"], {"EMAIL": 1})
+            tc_mcp = next(c for c in t1_calls if c["tool_name"] == "web_search")
+            self.assertEqual(tc_mcp["kept_local_summary"], "Cleaned query locally before cookie-free public search")
+
+            # Thread 2 capped strictly at 50 tool calls!
+            t2_calls = by_key["sess_tool_cap_02"]["tool_calls"]
+            self.assertEqual(len(t2_calls), 50)
+            for tc in t2_calls:
+                self.assertEqual(
+                    set(tc.keys()),
+                    {
+                        "timestamp",
+                        "tool_name",
+                        "status",
+                        "kept_local_summary",
+                        "hidden_counts",
+                        "bytes_outbound",
+                        "blocked",
+                        "model_used",
+                    },
+                )
 
 
 if __name__ == "__main__":

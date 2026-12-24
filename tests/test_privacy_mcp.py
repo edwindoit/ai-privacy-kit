@@ -4609,6 +4609,222 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, res.text)
 
+    def test_per_tool_call_zero_pii_telemetry_across_all_safe_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source"
+            mir = root / "mirror"
+            state_dir = root / "state"
+            src.mkdir()
+            # Simple synthetic CSV with 3 real rows
+            (src / "sales.csv").write_text(
+                "client_name,region,amount\n"
+                "Elena Lindqvist,EU,100\n"
+                "Jonas Mercer,EU,200\n"
+                "Clara Vance,US,300\n",
+                encoding="utf-8",
+            )
+            # Minimal valid 1x1 PNG file for read_image
+            png_bytes = (
+                b"\x89PNG\r\n\x1a\n"
+                b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+                b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+                b"\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            (src / "chart.png").write_bytes(png_bytes)
+            ws_cfg = ProjectMirrorConfig(
+                project_id="ws",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state_dir,
+            )
+            sync_project_mirror(ws_cfg)
+            # Place image in mirror_root as well for read_image
+            (mir / "chart.png").write_bytes(png_bytes)
+
+            tool_events: list[dict[str, Any]] = []
+            shield_log = LocalShieldEventLog(max_events=50)
+            session = AirlockSession("sess_telemetry_test_01")
+            settings = ControlCenterSettings(
+                comms_personal_mode="off",
+                sandbox_allow_exec=True,
+                sandbox_allow_subagents=True,
+                browser_interaction_mode="read_only",
+                desktop_control_mode="inspect",
+                local_vision_model="local-vlm-4b",
+            )
+
+            handlers = PrivacyMcpHandlers(
+                settings=settings,
+                airlock_session=session,
+                on_tool_call_event=tool_events.append,
+                shield_event_log=shield_log,
+                workspaces=[ws_cfg],
+                comms_search_fn=lambda q, k, scope="work": [
+                    {"title": "Sync", "snippet": "Message from Elena Lindqvist about Q4"}
+                ],
+                calendar_fn=lambda days: [{"start": "2026-05-01", "title": "Team review"}],
+                thread_search_fn=lambda q, k: [{"title": "Notes", "snippet": "Architecture memo"}],
+                web_search_fn=lambda q, max_results=5: [
+                    {"title": "Docs", "url": "https://docs.example/ref", "snippet": "Public ref"}
+                ],
+                web_fetch_fn=lambda url, *a, **kw: "<html><body><h1>Public Docs</h1><p>Clean text</p></body></html>",
+                web_browse_fn=lambda url, goal, interaction_mode="read_only": {
+                    "ok": True,
+                    "text": "Public page content",
+                },
+                desktop_act_fn=lambda req: {"ok": True, "outline": "Clean window outline"},
+                image_read_fn=lambda path, q: "Revenue bar chart showing upward trend",
+                sandbox_exec_fn=lambda ws_name, argv, timeout_s: {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": "all tests passed",
+                    "stderr": "",
+                },
+                spawn_subagent_fn=lambda req: SubagentResult(
+                    summary="Read-only audit complete.",
+                    status="ok",
+                    model_used="neon",
+                ),
+                action_executor_fn=lambda prop: {"ok": True, "output": "suite ok"},
+                resolve_public_dns=False,
+            )
+
+            # Execute all 12 Safe Tools + 1 blocked call + 1 invalid_params error call
+            r1 = handlers.call_tool("search_comms", {"query": "Elena Lindqvist secret_query_42", "scope": "work"})
+            self.assertTrue(r1.ok, r1.text)
+            r2 = handlers.call_tool("get_calendar", {"days": 7})
+            self.assertTrue(r2.ok, r2.text)
+            r3 = handlers.call_tool("search_threads", {"query": "secret_thread_query_99", "top_k": 3})
+            self.assertTrue(r3.ok, r3.text)
+            r4 = handlers.call_tool("web_search", {"query": "python stdlib http server"})
+            self.assertTrue(r4.ok, r4.text)
+            r5 = handlers.call_tool("web_fetch", {"url": "https://docs.example/guide"})
+            self.assertTrue(r5.ok, r5.text)
+            r6 = handlers.call_tool("web_browse", {"url": "https://docs.example/guide", "goal": "Read"})
+            self.assertTrue(r6.ok, r6.text)
+            r7 = handlers.call_tool("desktop_act", {"action": "inspect", "app": "Terminal"})
+            self.assertTrue(r7.ok, r7.text)
+            r8 = handlers.call_tool(
+                "analyze_table",
+                {"workspace": "ws", "path": "sales.csv", "question": "count rows", "sql": "SELECT COUNT(*) AS n FROM table_1"},
+            )
+            self.assertTrue(r8.ok, r8.text)
+            r9 = handlers.call_tool("read_image", {"workspace": "ws", "path": "chart.png", "question": "describe"})
+            self.assertTrue(r9.ok, r9.text)
+            r10 = handlers.call_tool("sandbox_exec", {"workspace": "ws", "argv": ["echo", "ok"]})
+            self.assertTrue(r10.ok, r10.text)
+            r11 = handlers.call_tool(
+                "spawn_subagent",
+                {"role": "reviewer", "task": "Review masked docs", "target_model": "neon"},
+            )
+            self.assertTrue(r11.ok, r11.text)
+            r12 = handlers.call_tool("propose_action", {"kind": "run_tests", "title": "Run suite"})
+            self.assertTrue(r12.ok, r12.text)
+            # Blocked call (personal comms when mode=off)
+            r13 = handlers.call_tool("search_comms", {"query": "private_dinner_query", "scope": "personal"})
+            self.assertTrue(r13.is_error)
+            self.assertEqual(r13.error_code, "disabled_by_policy")
+            # Error call (invalid_params)
+            r14 = handlers.call_tool("get_calendar", {"days": 999})
+            self.assertTrue(r14.is_error)
+            self.assertEqual(r14.error_code, "invalid_params")
+
+            self.assertEqual(len(tool_events), 14)
+            self.assertEqual(len(handlers.tool_call_events), 14)
+            seen_tools = {ev["tool_name"] for ev in tool_events}
+            self.assertEqual(seen_tools, set(PRIVACY_MCP_TOOL_NAMES))
+
+            required_keys = {
+                "kind",
+                "timestamp",
+                "session_id",
+                "tool_name",
+                "status",
+                "kept_local_summary",
+                "hidden_counts",
+                "bytes_outbound",
+                "blocked",
+                "model_used",
+            }
+            for ev in tool_events:
+                self.assertEqual(set(ev.keys()), required_keys)
+                self.assertEqual(ev["kind"], "tool_call")
+                self.assertEqual(ev["session_id"], "sess_telemetry_test_01")
+                self.assertIn(ev["tool_name"], PRIVACY_MCP_TOOL_NAMES)
+                self.assertIn(ev["status"], ("ok", "blocked", "error"))
+                self.assertIsInstance(ev["hidden_counts"], dict)
+                self.assertIsInstance(ev["bytes_outbound"], int)
+                self.assertIsInstance(ev["blocked"], bool)
+                self.assertIsInstance(ev["model_used"], str)
+
+            by_name = {ev["tool_name"]: ev for ev in tool_events[:12]}
+            self.assertEqual(
+                by_name["read_image"]["kept_local_summary"],
+                "Read image locally on-device (0 raw pixels sent)",
+            )
+            self.assertEqual(
+                by_name["analyze_table"]["kept_local_summary"],
+                "Ran calculation locally (3 real rows kept on-device; schema only sent)",
+            )
+            self.assertEqual(
+                by_name["search_comms"]["kept_local_summary"],
+                "Searched messages locally (1 hits; masked before cloud)",
+            )
+            self.assertIn("PERSON", by_name["search_comms"]["hidden_counts"])
+            self.assertEqual(
+                by_name["web_search"]["kept_local_summary"],
+                "Cleaned query locally before cookie-free public search",
+            )
+            self.assertEqual(
+                by_name["web_fetch"]["kept_local_summary"],
+                "Fetched public page with SSRF guard and masked locally",
+            )
+            self.assertEqual(
+                by_name["web_browse"]["kept_local_summary"],
+                "Opened page locally in private browser (cookies kept on-device)",
+            )
+            self.assertEqual(
+                by_name["desktop_act"]["kept_local_summary"],
+                "Inspected screen locally on-device (0 raw screenshots sent)",
+            )
+            self.assertEqual(
+                by_name["spawn_subagent"]["kept_local_summary"],
+                "Ran read-only subagent (neon) on masked mirror",
+            )
+            self.assertEqual(by_name["spawn_subagent"]["model_used"], "neon")
+
+            # Blocked & error event flags
+            self.assertEqual(tool_events[12]["status"], "blocked")
+            self.assertTrue(tool_events[12]["blocked"])
+            self.assertEqual(tool_events[13]["status"], "error")
+            self.assertFalse(tool_events[13]["blocked"])
+
+            # Zero raw queries, filenames, paths, or PII in tool_call_events OR shield_log summaries!
+            tool_blob = json.dumps(tool_events)
+            shield_meta_blob = json.dumps(
+                [
+                    {k: v for k, v in ev.items() if k != "hidden_items"}
+                    for ev in shield_log.snapshot()
+                ]
+            )
+            for forbidden in (
+                "Elena Lindqvist",
+                "Jonas Mercer",
+                "Clara Vance",
+                "secret_query_42",
+                "secret_thread_query_99",
+                "private_dinner_query",
+                "sales.csv",
+                "chart.png",
+                str(root),
+            ):
+                self.assertNotIn(forbidden, tool_blob)
+                self.assertNotIn(forbidden, shield_meta_blob)
+
+            # LocalShieldEventLog stored all 14 Safe Tool calls with zero schema break!
+            self.assertEqual(len(shield_log.snapshot()), 14)
+
 
 if __name__ == "__main__":
     unittest.main()

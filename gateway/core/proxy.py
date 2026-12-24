@@ -64,6 +64,10 @@ from .airlock import (
     StreamRehydrator,
     is_clinical_context,
 )
+from .browser_agent import (
+    LocalBrowserDriverInfo,
+    discover_local_browser_driver,
+)
 from .contracts import (
     AUDIT_SCHEMA_VERSION,
     BudgetExceededError,
@@ -167,6 +171,36 @@ DEFAULT_DASHBOARD_INITIAL_EVENTS = 60
 DEFAULT_ACTIVITY_LIMIT = 50
 MAX_ACTIVITY_LIMIT = 200
 MAX_ACTIVITY_OFFSET = 10_000
+MAX_TOOL_CALLS_PER_THREAD = 50
+_TOOL_CALL_TIME_WINDOW_SECONDS = 300.0
+_DEFAULT_BROWSER_INSTALL_COMMAND = "npx playwright install chromium"
+_DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
+_DEFAULT_DESKTOP_PERMISSIONS_HINT = (
+    "Grant Accessibility and Screen Recording permissions in System Settings "
+    "to enable local desktop control."
+)
+_SAFE_CAP_DRIVER_VERSION_RE = re.compile(r"^[0-9A-Za-z._ -]{1,40}$")
+_SAFE_TOOL_CALL_NAMES: frozenset[str] = frozenset({
+    "search_comms",
+    "get_calendar",
+    "search_threads",
+    "web_search",
+    "web_fetch",
+    "web_browse",
+    "desktop_act",
+    "analyze_table",
+    "propose_action",
+    "read_image",
+    "sandbox_exec",
+    "spawn_subagent",
+})
+_MCP_TOOL_SUMMARY_RE = re.compile(
+    r"^MCP\s+([a-z][a-z0-9_]{1,40})(?:\s*\([^)]{1,120}\))?:\s*(.*)$"
+)
+_TC_EVENT_ID_RE = re.compile(r"^tc:([A-Za-z0-9._-]{1,64}):[0-9a-f]{4,16}$")
+_SUBAGENT_STATUS_RE = re.compile(
+    r"\bstatus=(ok|blocked_leak|blocked|error|failed)\b", re.IGNORECASE
+)
 MIN_BEARER_TOKEN_LEN = 24
 MIN_BEARER_DISTINCT_CHARS = 10
 MIN_SESSION_ID_DISTINCT_CHARS = 6
@@ -761,6 +795,133 @@ def _safe_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         return 0
     return val
+
+
+def _scrub_local_model_url(raw: Any) -> str:
+    """Return strictly host-only ``scheme://host[:port]`` with zero userinfo, path, query, or keys."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None:
+        return sanitize_audit_text(f"{scheme}://{host_fmt}:{port}", max_length=128)
+    return sanitize_audit_text(f"{scheme}://{host_fmt}", max_length=128)
+
+
+def _sanitize_driver_version(raw: Any) -> str:
+    """Validate driver version against ``^[0-9A-Za-z._ -]{1,40}$`` with zero path leaks."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.strip().split())
+    if not cleaned:
+        return ""
+    if any(ch in cleaned for ch in ("/", "\\", "~", ":")) or ".." in cleaned:
+        return ""
+    if not _SAFE_CAP_DRIVER_VERSION_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def _map_browser_driver_name(driver_kind: str) -> str:
+    low = str(driver_kind or "").strip().lower()
+    if low == "opencode_browse":
+        return "OpenCode Browse"
+    if low == "playwright_cli":
+        return "Playwright"
+    return "None"
+
+
+def _parse_activity_iso_dt(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a UTC-aware ``datetime``, or return ``None``."""
+    ts = _sanitize_iso8601_timestamp(raw)
+    if not ts:
+        return None
+    iso_for_parse = re.sub(r"(\.\d{6})\d+", r"\1", ts)
+    try:
+        dt = datetime.fromisoformat(iso_for_parse)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _sanitize_gliner_status(
+    raw: Any,
+    *,
+    can_run_now_default: bool,
+    is_running: bool,
+) -> dict[str, Any]:
+    """Return strict allowlisted GLiNER learner metadata (zero paths or entity names)."""
+    if not isinstance(raw, Mapping):
+        return {
+            "installed": False,
+            "scheduled": False,
+            "last_run_at": "",
+            "learned_count": 0,
+            "can_run_now": False if is_running else bool(can_run_now_default),
+        }
+    installed = raw.get("installed") if isinstance(raw.get("installed"), bool) else False
+    scheduled = raw.get("scheduled") if isinstance(raw.get("scheduled"), bool) else False
+    last_run_at = _sanitize_iso8601_timestamp(raw.get("last_run_at"))
+    learned_count = _safe_nonneg_int(raw.get("learned_count", 0))
+    raw_can_run = raw.get("can_run_now")
+    can_run = raw_can_run if isinstance(raw_can_run, bool) else bool(can_run_now_default)
+    if is_running:
+        can_run = False
+    out: dict[str, Any] = {
+        "installed": installed,
+        "scheduled": scheduled,
+        "last_run_at": last_run_at,
+        "learned_count": learned_count,
+        "can_run_now": can_run,
+    }
+    if "status" in raw and raw.get("status") is not None:
+        out["status"] = _sanitize_mirror_status_token(raw.get("status"), default="idle")
+    return out
+
+
+def _sanitize_gliner_run_result(raw: Any) -> dict[str, Any]:
+    """Return strict allowlisted GLiNER run metadata (NEVER raw names, paths, or stderr)."""
+    if not isinstance(raw, Mapping):
+        return {
+            "ok": True,
+            "status": "ok",
+            "learned_count": 0,
+            "new_names_added": 0,
+            "files_scanned": 0,
+            "last_run_at": "",
+        }
+    ok_raw = raw.get("ok")
+    is_ok = ok_raw if isinstance(ok_raw, bool) else True
+    status_tok = _sanitize_mirror_status_token(
+        raw.get("status"),
+        default="ok" if is_ok else "error",
+    )
+    return {
+        "ok": is_ok,
+        "status": status_tok,
+        "learned_count": _safe_nonneg_int(raw.get("learned_count", 0)),
+        "new_names_added": _safe_nonneg_int(raw.get("new_names_added", 0)),
+        "files_scanned": _safe_nonneg_int(raw.get("files_scanned", 0)),
+        "last_run_at": _sanitize_iso8601_timestamp(raw.get("last_run_at")),
+    }
 
 
 def _mirror_registry_signature(mirrors_root: Path) -> tuple[int, int, int] | None:
@@ -2371,7 +2532,11 @@ class _ProxyRuntimeState:
     mirrors_root: Path | None = None
     proposals_dir: Path | None = None
     reconciler_reviewer: LocalReconcilerReviewer | None = None
-    browser_driver_available: bool | Callable[[], bool] | None = None
+    browser_driver_available: bool | Callable[[], Any] | None = None
+    gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None
+    gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None
+    desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None
+    gliner_run_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_cache_data: list[dict[str, Any]] | None = None
@@ -2765,6 +2930,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/onboard",
             "/v1/control/mirrors/sync",
             "/v1/control/mirrors/remove",
+            "/v1/control/gliner/run",
         ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
             return "POST"
         return "GET, POST"
@@ -3087,23 +3253,162 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return False
         return True
 
+    def _build_browser_driver_capability(self) -> tuple[bool, dict[str, Any]]:
+        """Return ``(legacy_available_bool, browser_driver_dict)`` with zero local binary paths."""
+        install_cmd = _DEFAULT_BROWSER_INSTALL_COMMAND
+        raw_override = self._state.browser_driver_available
+
+        def _probe_discovered() -> LocalBrowserDriverInfo:
+            try:
+                return discover_local_browser_driver()
+            except Exception:
+                return LocalBrowserDriverInfo(available=False, driver_kind="none")
+
+        if callable(raw_override):
+            try:
+                val = raw_override()
+            except Exception:
+                val = False
+            if isinstance(val, LocalBrowserDriverInfo):
+                avail = bool(val.available)
+                return avail, {
+                    "available": avail,
+                    "name": _map_browser_driver_name(val.driver_kind) if avail else "None",
+                    "version": _sanitize_driver_version(val.version) if avail else "",
+                    "install_command": install_cmd,
+                }
+            if isinstance(val, Mapping):
+                avail = bool(val.get("available", False))
+                raw_name = self._scrub_activity_field(val.get("name") or "", max_length=64)
+                if not raw_name or _LOCAL_PATH_REDACTED_MARKER in raw_name:
+                    raw_name = "OpenCode Browse" if avail else "None"
+                raw_cmd = self._scrub_activity_field(val.get("install_command") or "", max_length=120)
+                if not raw_cmd or _LOCAL_PATH_REDACTED_MARKER in raw_cmd:
+                    raw_cmd = install_cmd
+                return avail, {
+                    "available": avail,
+                    "name": raw_name,
+                    "version": _sanitize_driver_version(val.get("version")) if avail else "",
+                    "install_command": raw_cmd,
+                }
+            avail = bool(val)
+            if not avail:
+                return False, {
+                    "available": False,
+                    "name": "None",
+                    "version": "",
+                    "install_command": install_cmd,
+                }
+            info = _probe_discovered()
+            return True, {
+                "available": True,
+                "name": _map_browser_driver_name(info.driver_kind) if info.available else "OpenCode Browse",
+                "version": _sanitize_driver_version(info.version) if info.available else "",
+                "install_command": install_cmd,
+            }
+
+        if isinstance(raw_override, bool):
+            if not raw_override:
+                return False, {
+                    "available": False,
+                    "name": "None",
+                    "version": "",
+                    "install_command": install_cmd,
+                }
+            info = _probe_discovered()
+            return True, {
+                "available": True,
+                "name": _map_browser_driver_name(info.driver_kind) if info.available else "OpenCode Browse",
+                "version": _sanitize_driver_version(info.version) if info.available else "",
+                "install_command": install_cmd,
+            }
+
+        # Default (browser_driver_available=None): keep legacy boolean False for backward
+        # compatibility while populating structured browser_driver via safe local discovery.
+        info = _probe_discovered()
+        avail = bool(info.available)
+        return False, {
+            "available": avail,
+            "name": _map_browser_driver_name(info.driver_kind) if avail else "None",
+            "version": _sanitize_driver_version(info.version) if avail else "",
+            "install_command": install_cmd,
+        }
+
+    def _build_desktop_driver_capability(self) -> dict[str, Any]:
+        default_cap = {
+            "available": False,
+            "name": _DEFAULT_DESKTOP_DRIVER_NAME,
+            "permissions_hint": _DEFAULT_DESKTOP_PERMISSIONS_HINT,
+        }
+        provider = self._state.desktop_driver_info_provider
+        if provider is None:
+            return default_cap
+        try:
+            raw = provider()
+        except Exception:
+            return default_cap
+        if not isinstance(raw, Mapping):
+            return default_cap
+        avail = raw.get("available") if isinstance(raw.get("available"), bool) else False
+        clean_name = self._scrub_activity_field(raw.get("name") or "", max_length=80)
+        if not clean_name or _LOCAL_PATH_REDACTED_MARKER in clean_name:
+            clean_name = _DEFAULT_DESKTOP_DRIVER_NAME
+        clean_hint = self._scrub_activity_field(raw.get("permissions_hint") or "", max_length=200)
+        if not clean_hint or _LOCAL_PATH_REDACTED_MARKER in clean_hint:
+            clean_hint = _DEFAULT_DESKTOP_PERMISSIONS_HINT
+        return {
+            "available": avail,
+            "name": clean_name,
+            "permissions_hint": clean_hint,
+        }
+
+    def _build_gliner_learner_capability(self) -> dict[str, Any]:
+        is_running = self._state.gliner_run_lock.locked()
+        provider = self._state.gliner_status_provider
+        if provider is None:
+            return _sanitize_gliner_status(
+                None,
+                can_run_now_default=False,
+                is_running=is_running,
+            )
+        try:
+            raw = provider()
+        except Exception:
+            return _sanitize_gliner_status(
+                None,
+                can_run_now_default=False,
+                is_running=is_running,
+            )
+        return _sanitize_gliner_status(
+            raw,
+            can_run_now_default=self._state.gliner_run_fn is not None,
+            is_running=is_running,
+        )
+
     def _build_capabilities_payload(self) -> dict[str, Any]:
         settings = self._state.control_store.get()
-        if callable(self._state.browser_driver_available):
-            try:
-                browser_avail = bool(self._state.browser_driver_available())
-            except Exception:
-                browser_avail = False
-        elif isinstance(self._state.browser_driver_available, bool):
-            browser_avail = self._state.browser_driver_available
-        else:
-            browser_avail = False
+        browser_avail, browser_driver = self._build_browser_driver_capability()
+        desktop_driver = self._build_desktop_driver_capability()
+        gliner_learner = self._build_gliner_learner_capability()
         return {
             "live_setup_enabled": True,
             "mirrors_configured": self._state.mirrors_root is not None,
             "proposals_configured": self._state.proposals_dir is not None,
             "browser_driver_available": browser_avail,
             "reconciler_review_mode": settings.reconciler_review_mode,
+            "browser_driver": browser_driver,
+            "desktop_driver": desktop_driver,
+            "web_search": {
+                "backend": settings.web_search_backend,
+                "backends": ["duckduckgo", "searxng", "brave"],
+            },
+            "local_models": {
+                "chat_url": _scrub_local_model_url(settings.local_chat_url),
+                "chat_model": self._scrub_activity_field(settings.local_chat_model, max_length=64),
+                "vision_url": _scrub_local_model_url(settings.local_vision_url),
+                "vision_model": self._scrub_activity_field(settings.local_vision_model, max_length=64),
+            },
+            "gliner_learner": gliner_learner,
         }
 
     def _pending_diff_counts_by_project(self) -> dict[str, int]:
@@ -3426,6 +3731,120 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             payload["shield_events"] = shield_events_out
         return payload
 
+    def _extract_activity_tool_call(
+        self,
+        sh: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], str, str] | None:
+        """Extract and sanitize a Safe Tool call record from a shield event mapping, or return None."""
+        raw_prod = str(sh.get("product") or "").strip().lower()
+        raw_kind = str(sh.get("kind") or "").strip().lower()
+        raw_tool_field = sh.get("tool_name") or sh.get("tool") or ""
+        raw_summary = str(sh.get("summary") or "").strip()
+        summary_match = _MCP_TOOL_SUMMARY_RE.match(raw_summary)
+
+        explicit_tool_event = raw_prod == "safe_tool" or raw_kind == "tool_call" or bool(str(raw_tool_field).strip())
+        summary_tool_name = ""
+        summary_body = raw_summary
+        if summary_match:
+            cand = summary_match.group(1).strip().lower()
+            if cand in _SAFE_TOOL_CALL_NAMES:
+                summary_tool_name = cand
+                summary_body = summary_match.group(2).strip()
+
+        if not explicit_tool_event and not summary_tool_name:
+            return None
+
+        raw_tname = str(raw_tool_field or summary_tool_name).strip().lower()
+        if raw_tname in _SAFE_TOOL_CALL_NAMES:
+            tool_name = raw_tname
+        elif explicit_tool_event:
+            scrubbed_tn = self._scrub_activity_field(raw_tname, max_length=48).lower()
+            tool_name = (
+                scrubbed_tn
+                if scrubbed_tn and _LOCAL_PATH_REDACTED_MARKER.lower() not in scrubbed_tn
+                else "unknown"
+            )
+        else:
+            return None
+
+        raw_status = str(sh.get("status") or "").strip().lower()
+        raw_blocked = sh.get("blocked")
+        blocked_leak = bool(sh.get("blocked_leak"))
+        if raw_status in ("ok", "blocked", "error"):
+            status = raw_status
+        elif raw_status == "blocked_leak" or blocked_leak or raw_blocked is True:
+            status = "blocked"
+        elif raw_status == "failed":
+            status = "error"
+        else:
+            sub_m = _SUBAGENT_STATUS_RE.search(raw_summary)
+            if sub_m:
+                st_tok = sub_m.group(1).lower()
+                status = "blocked" if st_tok in ("blocked", "blocked_leak") else ("error" if st_tok in ("error", "failed") else "ok")
+            else:
+                low_body = summary_body.lower()
+                if low_body.startswith("blocked ") or low_body.startswith("paused "):
+                    status = "blocked"
+                elif low_body.startswith("rejected "):
+                    status = "error"
+                else:
+                    status = "ok"
+
+        blocked = raw_blocked if isinstance(raw_blocked, bool) else (blocked_leak or status == "blocked")
+
+        raw_kept = sh.get("kept_local_summary")
+        if isinstance(raw_kept, str) and raw_kept.strip():
+            kept_local_summary = self._scrub_activity_field(raw_kept, max_length=240)
+        else:
+            kept_local_summary = self._scrub_activity_field(summary_body or raw_summary, max_length=240)
+
+        raw_counts: Mapping[str, Any] | None = None
+        if isinstance(sh.get("hidden_counts"), Mapping):
+            raw_counts = sh.get("hidden_counts")
+        elif isinstance(sh.get("entities_masked_counts"), Mapping):
+            raw_counts = sh.get("entities_masked_counts")
+        else:
+            derived: dict[str, int] = {}
+            for hi in sh.get("hidden_items") or ():
+                if isinstance(hi, Mapping):
+                    lbl = hi.get("label")
+                    if isinstance(lbl, str) and lbl.strip():
+                        derived[lbl] = derived.get(lbl, 0) + 1
+            raw_counts = derived
+        hidden_counts = self._sanitize_activity_count_map(raw_counts)
+
+        raw_model = sh.get("model_used")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            cand_m = str(sh.get("model") or "").strip()
+            raw_model = "" if cand_m == "ai-privacy-kit-mcp" else cand_m
+        model_used = self._scrub_activity_field(raw_model, max_length=64)
+        if _LOCAL_PATH_REDACTED_MARKER in model_used:
+            model_used = ""
+
+        tc_ts = self._scrub_activity_field(sh.get("timestamp") or "", max_length=40)
+        bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
+
+        ev_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
+        raw_sid = sanitize_audit_text(str(sh.get("session_id") or ""), max_length=128)
+        if not raw_sid and ev_id:
+            ev_m = _TC_EVENT_ID_RE.fullmatch(ev_id)
+            if ev_m:
+                raw_sid = ev_m.group(1)
+        clean_sid = self._scrub_warning(raw_sid) if raw_sid else ""
+        tc_trace_id = sanitize_audit_text(str(sh.get("trace_id") or ev_id), max_length=64)
+
+        record: dict[str, Any] = {
+            "timestamp": tc_ts,
+            "tool_name": tool_name,
+            "status": status,
+            "kept_local_summary": kept_local_summary,
+            "hidden_counts": hidden_counts,
+            "bytes_outbound": bytes_out,
+            "blocked": blocked,
+            "model_used": model_used,
+        }
+        return record, clean_sid, tc_trace_id
+
     def _build_activity_threads(
         self,
         raw_entries: Sequence[Mapping[str, Any]],
@@ -3453,6 +3872,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             shield_by_event_id.setdefault(ev_id, []).append(dict(sh))
 
         consumed_shield_ids: set[str] = set()
+        consumed_tool_call_indices: set[int] = set()
         buckets: dict[str, dict[str, Any]] = {}
 
         def _ensure_bucket(tkey: str) -> dict[str, Any]:
@@ -3480,6 +3900,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "verdicts": [],
                     "leak_guard_passed": True,
                     "events": [],
+                    "tool_calls": [],
                     "_latest_summary": "",
                     "_latest_product": "",
                 }
@@ -3624,14 +4045,82 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 product=product,
             )
 
-        # Include standalone shield events that have no corresponding audit ledger entry.
-        for idx, sh in enumerate(reversed(shield_events)):
+        # Attach Safe Tool calls to matching audit threads by session_id -> trace_id -> time window.
+        chronological_shields = list(reversed(shield_events))
+        audit_bucket_windows: list[tuple[str, datetime, datetime]] = []
+        for bk, bval in buckets.items():
+            s_dt = _parse_activity_iso_dt(bval.get("started_at"))
+            e_dt = _parse_activity_iso_dt(bval.get("last_at"))
+            if s_dt is not None and e_dt is not None:
+                audit_bucket_windows.append((bk, min(s_dt, e_dt), max(s_dt, e_dt)))
+            elif s_dt is not None:
+                audit_bucket_windows.append((bk, s_dt, s_dt))
+            elif e_dt is not None:
+                audit_bucket_windows.append((bk, e_dt, e_dt))
+
+        def _match_bucket_by_time_window(ts_raw: str) -> str | None:
+            if not audit_bucket_windows:
+                return None
+            tc_dt = _parse_activity_iso_dt(ts_raw)
+            if tc_dt is None:
+                return None
+            best_key: str | None = None
+            best_dist: float | None = None
+            for bk, w_start, w_end in audit_bucket_windows:
+                if w_start <= tc_dt <= w_end:
+                    dist = 0.0
+                elif tc_dt < w_start:
+                    dist = (w_start - tc_dt).total_seconds()
+                else:
+                    dist = (tc_dt - w_end).total_seconds()
+                if dist <= _TOOL_CALL_TIME_WINDOW_SECONDS:
+                    if best_dist is None or dist < best_dist:
+                        best_dist = dist
+                        best_key = bk
+            return best_key
+
+        extracted_tool_calls_by_idx: dict[int, tuple[dict[str, Any], str]] = {}
+        for idx, sh in enumerate(chronological_shields):
             if not isinstance(sh, Mapping):
+                continue
+            extracted = self._extract_activity_tool_call(sh)
+            if extracted is None:
+                continue
+            tc_rec, tc_sid, tc_trace_id = extracted
+            ev_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
+            target_key: str | None = None
+            if tc_sid and tc_sid in buckets:
+                target_key = tc_sid
+            elif tc_trace_id and tc_trace_id in trace_to_session and trace_to_session[tc_trace_id] in buckets:
+                target_key = trace_to_session[tc_trace_id]
+            elif tc_trace_id and tc_trace_id in buckets:
+                target_key = tc_trace_id
+            elif ev_id and ev_id in trace_to_session and trace_to_session[ev_id] in buckets:
+                target_key = trace_to_session[ev_id]
+            elif ev_id and ev_id in buckets:
+                target_key = ev_id
+            elif not tc_sid or tc_sid.startswith("mcp_"):
+                target_key = _match_bucket_by_time_window(tc_rec["timestamp"])
+
+            if target_key is not None and target_key in buckets:
+                buckets[target_key]["tool_calls"].append(tc_rec)
+                consumed_tool_call_indices.add(idx)
+            else:
+                extracted_tool_calls_by_idx[idx] = (tc_rec, tc_sid)
+
+        # Include standalone shield events that have no corresponding audit ledger entry.
+        for idx, sh in enumerate(chronological_shields):
+            if not isinstance(sh, Mapping):
+                continue
+            if idx in consumed_tool_call_indices:
                 continue
             ev_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
             if ev_id and ev_id in consumed_shield_ids:
                 continue
+            tc_pair = extracted_tool_calls_by_idx.get(idx)
             sid = sanitize_audit_text(str(sh.get("session_id") or ""), max_length=128)
+            if not sid and tc_pair is not None:
+                sid = tc_pair[1]
             clean_sid = self._scrub_warning(sid) if sid else ""
             raw_tkey = clean_sid or ev_id or f"shield_{idx}"
             tkey = self._scrub_warning(raw_tkey) or f"shield_{idx}"
@@ -3654,10 +4143,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             items_prot = sum(perm_map.values()) + sum(rev_map.values())
             bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
             ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
-            model = self._scrub_activity_field(sh.get("model") or "", max_length=64)
+            model = self._scrub_activity_field(sh.get("model") or sh.get("model_used") or "", max_length=64)
             product = self._scrub_activity_field(sh.get("product") or "connector", max_length=32)
             verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
-            clean_summary = self._scrub_activity_field(sh.get("summary") or "", max_length=240)
+            clean_summary = self._scrub_activity_field(
+                sh.get("summary") or sh.get("kept_local_summary") or "", max_length=240
+            )
 
             event_record = {
                 "trace_id": ev_id,
@@ -3698,6 +4189,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 summary=clean_summary,
                 product=product,
             )
+            if tc_pair is not None:
+                buckets[tkey]["tool_calls"].append(tc_pair[0])
 
         threads: list[dict[str, Any]] = []
         for b in buckets.values():
@@ -3709,6 +4202,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             b["label"] = self._scrub_warning(raw_label)
             b["permanently_removed_counts"] = dict(b["permanently_removed"])
             b["reversibly_masked_counts"] = dict(b["reversibly_masked"])
+            b["tool_calls"] = b["tool_calls"][-MAX_TOOL_CALLS_PER_THREAD:]
             threads.append(b)
 
         threads.sort(
@@ -3833,9 +4327,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         analytics_out["limit"] = limit
         analytics_out["offset"] = offset
 
-        all_shield_events = self._state.shield_event_log.snapshot(
-            limit=DEFAULT_SHIELD_RING_MAX_EVENTS
-        )
+        all_shield_events = self._state.shield_event_log.snapshot(limit=None)
         shield_slice = all_shield_events[offset : offset + limit]
 
         all_threads = self._build_activity_threads(
@@ -4733,6 +5225,34 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_post_gliner_run(self) -> None:
+        if self._state.gliner_run_fn is None:
+            self._send_json(501, {"ok": False, "error": "gliner_not_configured"})
+            return
+        if not self._state.gliner_run_lock.acquire(blocking=False):
+            self._send_json(409, {"ok": False, "error": "already_running"})
+            return
+        try:
+            try:
+                raw_result = self._state.gliner_run_fn()
+            except Exception:
+                self._send_json(
+                    500,
+                    {
+                        "ok": False,
+                        "status": "error",
+                        "error": "gliner_run_failed",
+                        "learned_count": 0,
+                        "new_names_added": 0,
+                        "files_scanned": 0,
+                        "last_run_at": "",
+                    },
+                )
+                return
+            self._send_json(200, _sanitize_gliner_run_result(raw_result))
+        finally:
+            self._state.gliner_run_lock.release()
+
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
         method = (self.command or "").upper()
@@ -4845,6 +5365,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/capabilities":
+                    self._enforce_loopback_only()
                     self._send_json(200, self._build_capabilities_payload())
                     return
 
@@ -4886,6 +5407,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/onboard",
                     "/v1/control/mirrors/sync",
                     "/v1/control/mirrors/remove",
+                    "/v1/control/gliner/run",
                 ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
                     raise _HttpRequestError(
                         405,
@@ -5111,6 +5633,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     payload = self._read_guarded_control_json()
                     body_consumed = True
                     self._handle_post_mirrors_remove(payload)
+                    return
+
+                if route_path == "/v1/control/gliner/run":
+                    self._enforce_loopback_only()
+                    self._enforce_control_token_guard()
+                    if self._has_request_body_headers():
+                        self._enforce_json_content_type()
+                        _ = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_post_gliner_run()
                     return
 
                 prop_match = _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path)
@@ -6377,7 +6909,10 @@ class PrivacyProxyServer:
         mirrors_root: Path | str | None = None,
         proposals_dir: Path | str | None = None,
         reconciler_reviewer: LocalReconcilerReviewer | None = None,
-        browser_driver_available: bool | Callable[[], bool] | None = None,
+        browser_driver_available: bool | Callable[[], Any] | None = None,
+        gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
+        gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None,
+        desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
         expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
@@ -6486,6 +7021,9 @@ class PrivacyProxyServer:
             proposals_dir=resolved_proposals_dir,
             reconciler_reviewer=reconciler_reviewer,
             browser_driver_available=browser_driver_available,
+            gliner_status_provider=gliner_status_provider,
+            gliner_run_fn=gliner_run_fn,
+            desktop_driver_info_provider=desktop_driver_info_provider,
             expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None

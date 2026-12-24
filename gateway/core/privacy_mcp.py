@@ -871,6 +871,10 @@ class _CallShieldCollector:
         self.counts: dict[str, int] = {}
         self.items: list[LocalHiddenItem] = []
         self._seen: set[tuple[str, str, str, str]] = set()
+        self.hit_count: int | None = None
+        self.row_count: int | None = None
+        self.model_used: str = ""
+        self.shield_emitted: bool = False
 
     def record_item(
         self,
@@ -1838,6 +1842,110 @@ def _coerce_desktop_nodes(raw_nodes: Sequence[Any]) -> tuple[DesktopNode, ...]:
 # ---------------------------------------------------------------------------
 
 
+_SAFE_TOOL_PRODUCT_MAP: dict[str, ShieldProduct] = {
+    "search_comms": "connector",
+    "get_calendar": "connector",
+    "search_threads": "connector",
+    "desktop_act": "connector",
+    "web_search": "sandbox",
+    "web_fetch": "sandbox",
+    "web_browse": "sandbox",
+    "analyze_table": "sandbox",
+    "propose_action": "sandbox",
+    "read_image": "sandbox",
+    "sandbox_exec": "sandbox",
+    "spawn_subagent": "sandbox",
+}
+_SAFE_TOOL_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_TOOL_MODEL_LABEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+
+
+def _safe_tool_model_label(raw: Any) -> str:
+    """Return a path-free, secret-free model label (max 64 chars) or ''."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 64:
+        return ""
+    if cleaned == PRIVACY_MCP_SERVER_NAME:
+        return ""
+    if _has_local_path(cleaned) or ".." in cleaned or "\\" in cleaned or "~" in cleaned:
+        return ""
+    _, residual = hard_redact_mirror_text(cleaned, preserve_code_syntax=False)
+    if residual:
+        return ""
+    if not _SAFE_TOOL_MODEL_LABEL_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def _classify_tool_call_status(
+    *,
+    ok: bool,
+    error_code: str,
+) -> tuple[Literal["ok", "blocked", "error"], bool]:
+    """Map an ``McpToolResult`` outcome to ``(status, blocked)``."""
+    if ok:
+        return "ok", False
+    if error_code in ("disabled_by_policy", "read_only_mode", "requires_confirmation", "blocked_leak"):
+        return "blocked", True
+    return "error", False
+
+
+def _build_tool_call_kept_local_summary(
+    tool_name: str,
+    *,
+    status: Literal["ok", "blocked", "error"],
+    blocked: bool,
+    error_code: str,
+    collector: _CallShieldCollector,
+) -> str:
+    """Build a strictly static/count-only plain-English summary with ZERO queries, paths, or PII."""
+    safe_tool = tool_name if tool_name in PRIVACY_MCP_TOOL_NAMES else "safe_tool"
+    if status == "blocked" or blocked:
+        if error_code == "blocked_leak":
+            return f"Blocked {safe_tool} output locally by outbound privacy leak guard"
+        if error_code == "requires_confirmation":
+            return f"Paused {safe_tool} locally awaiting explicit user confirmation"
+        if error_code == "read_only_mode":
+            return f"Blocked {safe_tool} locally in read-only mode"
+        return f"Blocked {safe_tool} locally by privacy policy"
+    if status == "error":
+        return f"Rejected {safe_tool} locally due to invalid parameters or tool error"
+
+    if safe_tool == "read_image":
+        return "Read image locally on-device (0 raw pixels sent)"
+    if safe_tool == "analyze_table":
+        if isinstance(collector.row_count, int) and not isinstance(collector.row_count, bool) and collector.row_count >= 0:
+            return f"Ran calculation locally ({collector.row_count} real rows kept on-device; schema only sent)"
+        return "Ran calculation locally (real rows kept on-device; schema only sent)"
+    if safe_tool == "search_comms":
+        hits = collector.hit_count if isinstance(collector.hit_count, int) and collector.hit_count >= 0 else 0
+        return f"Searched messages locally ({hits} hits; masked before cloud)"
+    if safe_tool == "get_calendar":
+        events = collector.hit_count if isinstance(collector.hit_count, int) and collector.hit_count >= 0 else 0
+        return f"Read calendar locally ({events} events; masked before cloud)"
+    if safe_tool == "search_threads":
+        hits = collector.hit_count if isinstance(collector.hit_count, int) and collector.hit_count >= 0 else 0
+        return f"Searched threads locally ({hits} hits; masked before cloud)"
+    if safe_tool == "web_search":
+        return "Cleaned query locally before cookie-free public search"
+    if safe_tool == "web_fetch":
+        return "Fetched public page with SSRF guard and masked locally"
+    if safe_tool == "web_browse":
+        return "Opened page locally in private browser (cookies kept on-device)"
+    if safe_tool == "desktop_act":
+        return "Inspected screen locally on-device (0 raw screenshots sent)"
+    if safe_tool == "sandbox_exec":
+        return "Ran sandboxed command locally on masked mirror"
+    if safe_tool == "spawn_subagent":
+        model_lbl = _safe_tool_model_label(collector.model_used) or "inherit"
+        return f"Ran read-only subagent ({model_lbl}) on masked mirror"
+    if safe_tool == "propose_action":
+        return "Recorded host action proposal locally with policy gate"
+    return f"Executed {safe_tool} locally with privacy guard"
+
+
 class PrivacyMcpHandlers:
     """Unified, policy-gated handler suite for the Local Privacy MCP Server.
 
@@ -1856,6 +1964,7 @@ class PrivacyMcpHandlers:
         mask_fn: Callable[[str], tuple[str, Mapping[str, int]] | str] | None = None,
         leak_guard_fn: Callable[[str], None] | None = None,
         on_shield_event: Callable[[dict[str, Any]], Any] | None = None,
+        on_tool_call_event: Callable[[dict[str, Any]], Any] | None = None,
         shield_event_log: LocalShieldEventLog | None = None,
         workspaces: Sequence[Any] | Mapping[str, Any] = (),
         comms_search_fn: Callable[..., Any] | None = None,
@@ -1901,6 +2010,7 @@ class PrivacyMcpHandlers:
         self._mask_fn = mask_fn
         self._leak_guard_fn = leak_guard_fn
         self._on_shield_event = on_shield_event
+        self._on_tool_call_event = on_tool_call_event
         self._shield_event_log = shield_event_log
         self._workspaces = _normalize_workspaces(workspaces)
         self._comms_search_fn = comms_search_fn
@@ -1938,6 +2048,7 @@ class PrivacyMcpHandlers:
         self._proposal_seq: int = 0
         self._subagents_spawned_session: int = 0
         self._subagent_audit_log: list[dict[str, Any]] = []
+        self._tool_call_events: list[dict[str, Any]] = []
         self._session_id = f"mcp_{secrets.token_hex(6)}"
         self._shared_vault: SessionVault | None = None
         self._cached_session: AirlockSession | None = None
@@ -1970,6 +2081,30 @@ class PrivacyMcpHandlers:
     def subagent_audit_log(self) -> tuple[dict[str, Any], ...]:
         with self._lock:
             return tuple(dict(entry) for entry in self._subagent_audit_log)
+
+    @property
+    def session_id(self) -> str:
+        return self._effective_session_id()
+
+    @property
+    def tool_call_events(self) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(dict(entry) for entry in self._tool_call_events)
+
+    def _effective_session_id(self) -> str:
+        raw = (
+            self._injected_session.session_id
+            if self._injected_session is not None
+            else self._session_id
+        )
+        cleaned = str(raw or "").strip()
+        if cleaned and _SAFE_TOOL_SESSION_ID_RE.fullmatch(cleaned) and ".." not in cleaned:
+            return cleaned
+        return self._session_id
+
+    def _make_tool_call_event_id(self) -> str:
+        sid = self._effective_session_id()[:44]
+        return f"tc:{sid}:{secrets.token_hex(4)}"
 
     def current_settings(self) -> ControlCenterSettings:
         if self._settings_provider is not None:
@@ -2068,21 +2203,32 @@ class PrivacyMcpHandlers:
         collector: _CallShieldCollector,
         bytes_outbound: int = 0,
         blocked_leak: bool = False,
+        status: Literal["ok", "blocked", "error"] = "ok",
+        blocked: bool = False,
+        error_code: str = "",
     ) -> None:
         if not collector.items and not collector.counts and not blocked_leak:
             return
-        total = sum(collector.counts.values()) or len(collector.items)
-        if blocked_leak:
-            summary = f"MCP {tool_name}: blocked outbound privacy leak ({total} item(s) inspected)."
-        else:
-            summary = f"MCP {tool_name}: protected {total} private item(s) locally."
+        eff_blocked = bool(blocked or blocked_leak)
+        eff_status: Literal["ok", "blocked", "error"] = "blocked" if eff_blocked else status
+        kept_local_summary = _build_tool_call_kept_local_summary(
+            tool_name,
+            status=eff_status,
+            blocked=eff_blocked,
+            error_code=error_code or ("blocked_leak" if blocked_leak else ""),
+            collector=collector,
+        )
+        summary = f"MCP {tool_name}: {kept_local_summary}"
+        safe_model = _safe_tool_model_label(collector.model_used)
         event_obj = LocalShieldEvent(
             product=product,
             summary=summary,
-            model=PRIVACY_MCP_SERVER_NAME,
+            model=safe_model or PRIVACY_MCP_SERVER_NAME,
             bytes_outbound=max(0, int(bytes_outbound)),
             hidden_items=tuple(collector.items),
+            event_id=self._make_tool_call_event_id(),
         )
+        collector.shield_emitted = True
         with self._session_lock:
             if self._shield_event_log is not None:
                 try:
@@ -2091,13 +2237,83 @@ class PrivacyMcpHandlers:
                     pass
             if self._on_shield_event is not None:
                 payload = event_obj.to_dict()
+                payload["session_id"] = self._effective_session_id()
                 payload["tool"] = tool_name
+                payload["tool_name"] = tool_name
+                payload["status"] = eff_status
+                payload["kept_local_summary"] = kept_local_summary
+                payload["hidden_counts"] = dict(collector.counts)
                 payload["entities_masked_counts"] = dict(collector.counts)
+                payload["blocked"] = eff_blocked
                 payload["blocked_leak"] = blocked_leak
+                payload["model_used"] = safe_model
                 try:
                     self._on_shield_event(payload)
                 except Exception:
                     pass
+
+    def _emit_tool_call_event(
+        self,
+        *,
+        tool_name: str,
+        result: McpToolResult,
+        collector: _CallShieldCollector,
+    ) -> None:
+        """Emit a lightweight, zero-PII Safe Tool telemetry event on every tool call."""
+        status, blocked = _classify_tool_call_status(ok=result.ok, error_code=result.error_code)
+        kept_local_summary = _build_tool_call_kept_local_summary(
+            tool_name,
+            status=status,
+            blocked=blocked,
+            error_code=result.error_code,
+            collector=collector,
+        )
+        safe_model = _safe_tool_model_label(collector.model_used)
+        safe_sid = self._effective_session_id()
+        clean_bytes = max(0, int(result.bytes_outbound))
+        hidden_counts = {
+            str(k): int(v)
+            for k, v in (result.entities_masked_counts or {}).items()
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+        event_payload: dict[str, Any] = {
+            "kind": "tool_call",
+            "timestamp": utc_now_iso(),
+            "session_id": safe_sid,
+            "tool_name": tool_name,
+            "status": status,
+            "kept_local_summary": kept_local_summary,
+            "hidden_counts": hidden_counts,
+            "bytes_outbound": clean_bytes,
+            "blocked": blocked,
+            "model_used": safe_model,
+        }
+        with self._lock:
+            self._tool_call_events.append(dict(event_payload))
+            if len(self._tool_call_events) > MAX_SUBAGENT_AUDIT_LOG_ENTRIES:
+                self._tool_call_events = self._tool_call_events[-MAX_SUBAGENT_AUDIT_LOG_ENTRIES:]
+
+        if not collector.shield_emitted and self._shield_event_log is not None:
+            product = _SAFE_TOOL_PRODUCT_MAP.get(tool_name, "sandbox")
+            shield_obj = LocalShieldEvent(
+                product=product,
+                summary=f"MCP {tool_name}: {kept_local_summary}",
+                model=safe_model or PRIVACY_MCP_SERVER_NAME,
+                bytes_outbound=clean_bytes,
+                hidden_items=tuple(result.hidden_items),
+                event_id=self._make_tool_call_event_id(),
+            )
+            with self._session_lock:
+                try:
+                    self._shield_event_log.record(shield_obj)
+                except Exception:
+                    pass
+
+        if self._on_tool_call_event is not None:
+            try:
+                self._on_tool_call_event(dict(event_payload))
+            except Exception:
+                pass
 
     def _scrub_and_mask_text(
         self,
@@ -2264,12 +2480,16 @@ class PrivacyMcpHandlers:
                         clean_extra[str(k)] = "[redacted]"
 
         payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
+        err_status, err_blocked = _classify_tool_call_status(ok=False, error_code=error_code)
         self._emit_shield_event(
             tool_name=tool_name,
             product=product,
             collector=collector,
             bytes_outbound=0,
             blocked_leak=(error_code == "blocked_leak"),
+            status=err_status,
+            blocked=err_blocked,
+            error_code=error_code,
         )
         return McpToolResult(
             ok=False,
@@ -2436,6 +2656,8 @@ class PrivacyMcpHandlers:
             collector=collector,
             bytes_outbound=bytes_outbound,
             blocked_leak=False,
+            status="ok",
+            blocked=False,
         )
         return McpToolResult(
             ok=True,
@@ -2964,36 +3186,39 @@ class PrivacyMcpHandlers:
         collector = _CallShieldCollector()
         if name == "sandbox_exec":
             call_deny = _normalize_extra_deny_paths(extra_deny_paths) if extra_deny_paths else ()
-            return self._tool_sandbox_exec(
+            result = self._tool_sandbox_exec(
                 args,
                 settings,
                 collector,
                 extra_deny_paths=call_deny,
                 read_only=bool(self._read_only or read_only),
             )
-        if name == "spawn_subagent":
+        elif name == "spawn_subagent":
             eff_depth = self._subagent_depth if subagent_depth is None else max(self._subagent_depth, subagent_depth)
             eff_spawn_fn = spawn_subagent_fn if spawn_subagent_fn is not None else self._spawn_subagent_fn
-            return self._tool_spawn_subagent(
+            result = self._tool_spawn_subagent(
                 args,
                 settings,
                 collector,
                 subagent_depth=eff_depth,
                 spawn_subagent_fn=eff_spawn_fn,
             )
-        dispatch_map: dict[str, Callable[[Mapping[str, Any], ControlCenterSettings, _CallShieldCollector], McpToolResult]] = {
-            "search_comms": self._tool_search_comms,
-            "get_calendar": self._tool_get_calendar,
-            "search_threads": self._tool_search_threads,
-            "web_search": self._tool_web_search,
-            "web_fetch": self._tool_web_fetch,
-            "web_browse": self._tool_web_browse,
-            "desktop_act": self._tool_desktop_act,
-            "analyze_table": self._tool_analyze_table,
-            "propose_action": self._tool_propose_action,
-            "read_image": self._tool_read_image,
-        }
-        return dispatch_map[name](args, settings, collector)
+        else:
+            dispatch_map: dict[str, Callable[[Mapping[str, Any], ControlCenterSettings, _CallShieldCollector], McpToolResult]] = {
+                "search_comms": self._tool_search_comms,
+                "get_calendar": self._tool_get_calendar,
+                "search_threads": self._tool_search_threads,
+                "web_search": self._tool_web_search,
+                "web_fetch": self._tool_web_fetch,
+                "web_browse": self._tool_web_browse,
+                "desktop_act": self._tool_desktop_act,
+                "analyze_table": self._tool_analyze_table,
+                "propose_action": self._tool_propose_action,
+                "read_image": self._tool_read_image,
+            }
+            result = dispatch_map[name](args, settings, collector)
+        self._emit_tool_call_event(tool_name=name, result=result, collector=collector)
+        return result
 
     # -----------------------------------------------------------------------
     # Tool 1: search_comms
@@ -3189,6 +3414,7 @@ class PrivacyMcpHandlers:
                     parts.append(f"  Notes: {notes_s}")
                 lines.append("\n".join(parts))
 
+        collector.hit_count = len(lines)
         if strict_hidden > 0:
             lines.append(f"[{strict_hidden} strictly private calendar item(s) withheld locally]")
         raw_agenda = "\n".join(lines) if lines else "(no upcoming calendar events)"
@@ -3413,6 +3639,7 @@ class PrivacyMcpHandlers:
                 masked_blk = f"{masked_blk}\n" + "\n".join(att_lines)
             blocks_out.append(masked_blk)
 
+        collector.hit_count = len(blocks_out)
         if strict_hidden > 0:
             blocks_out.append(f"[{strict_hidden} strictly private item(s) withheld locally]")
         out_txt = "\n\n".join(blocks_out) if blocks_out else f"(no matching {tool_name} results)"
@@ -4765,6 +4992,10 @@ class PrivacyMcpHandlers:
                     )
                 else:
                     cb_res = self._table_analyze_fn(ws_label, rel_path, question)
+                if isinstance(cb_res, Mapping):
+                    raw_rc = cb_res.get("rows_kept_local", cb_res.get("row_count"))
+                    if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc >= 0:
+                        collector.row_count = raw_rc
                 if isinstance(cb_res, (Mapping, list, tuple)):
                     masked_val = self._mask_json_value(
                         dict(cb_res) if isinstance(cb_res, Mapping) else list(cb_res),
@@ -4826,6 +5057,7 @@ class PrivacyMcpHandlers:
                     settings=settings, collector=collector,
                 )
             tables = load_tabular_bytes(raw_bytes, rel_path)
+            collector.row_count = sum(len(rows) for rows in tables.values())
             sanitized_schema = extract_sanitized_schema(
                 tables,
                 question,
@@ -5685,6 +5917,13 @@ class PrivacyMcpHandlers:
                 collector.record_item(lbl, f"[image_{lbl.lower()}]", f"[{lbl}_REDACTED]", "stripped")
 
         if res.status in ("local_vision", "local_ocr"):
+            vision_lbl = (
+                _safe_tool_model_label(settings.local_vision_model)
+                if res.status == "local_vision"
+                else "local-ocr"
+            )
+            if vision_lbl:
+                collector.model_used = vision_lbl
             extracted_probe = res.extracted_text or res.masked_text or ""
             rel_probe = real_rel or "attached_image.png"
             if _is_hard_locked_secret_file(rel_probe, extracted_probe) or (
@@ -6250,8 +6489,14 @@ class PrivacyMcpHandlers:
             model=safe_model,
             bytes_outbound=clean_bytes,
             hidden_items=tuple(collector.items),
+            event_id=self._make_tool_call_event_id(),
         )
+        collector.shield_emitted = True
         blocked_leak = safe_status == "blocked_leak" or "leak" in safe_reason
+        sub_blocked = blocked_leak or safe_status in ("blocked", "blocked_leak")
+        sub_status: Literal["ok", "blocked", "error"] = (
+            "blocked" if sub_blocked else ("error" if safe_status in ("error", "failed") else "ok")
+        )
         with self._session_lock:
             if self._shield_event_log is not None:
                 try:
@@ -6260,15 +6505,25 @@ class PrivacyMcpHandlers:
                     pass
             if self._on_shield_event is not None:
                 payload = event_obj.to_dict()
+                payload["session_id"] = self._effective_session_id()
                 payload["tool"] = "spawn_subagent"
+                payload["tool_name"] = "spawn_subagent"
                 payload["role"] = safe_role
                 payload["model"] = safe_model
+                payload["model_used"] = safe_model
                 payload["status"] = safe_status
+                payload["kept_local_summary"] = (
+                    f"Ran read-only subagent ({safe_model}) on masked mirror"
+                    if sub_status == "ok"
+                    else f"Blocked spawn_subagent locally ({safe_reason or safe_status})"
+                )
                 payload["elapsed_ms"] = clean_elapsed
                 payload["depth"] = int(depth)
                 payload["masked_count"] = int(masked_count)
                 payload["blocked_reason"] = safe_reason
+                payload["hidden_counts"] = dict(collector.counts)
                 payload["entities_masked_counts"] = dict(collector.counts)
+                payload["blocked"] = sub_blocked
                 payload["blocked_leak"] = blocked_leak
                 try:
                     self._on_shield_event(payload)
@@ -6930,6 +7185,9 @@ class PrivacyMcpHandlers:
                 bytes_outbound=child_bytes,
                 request_id=req.request_id,
             )
+            collector.shield_emitted = True
+            if not collector.model_used:
+                collector.model_used = _safe_tool_model_label(display_model)
             collector.merge_hidden_items(child_collector.items, child_collector.counts)
 
         combined_text = "\n\n".join(wrapped_blocks)
