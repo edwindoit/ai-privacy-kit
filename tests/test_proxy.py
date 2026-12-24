@@ -3481,9 +3481,38 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     self.assertEqual(json.loads(b2)["project_count"], 1)
                     self.assertEqual(walk_calls, 1)
 
-                    # 2. ?refresh=1 bypasses/invalidates cache -> triggers walk #2
-                    st_ref, _, _ = _http_raw_request(
+                    # 2. ?refresh=1 requires valid control token + same-origin (403 without / cross-origin, no disk walk)
+                    st_ref_noauth, _, _ = _http_raw_request(
                         "127.0.0.1", srv.port, "GET", "/v1/control/mirrors?refresh=1"
+                    )
+                    self.assertEqual(st_ref_noauth, 403)
+                    st_ref_xorigin, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/mirrors?refresh=1",
+                        headers={
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Origin": "https://evil.example",
+                        },
+                    )
+                    self.assertEqual(st_ref_xorigin, 403)
+                    st_ref_xsite, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/mirrors?refresh=1",
+                        headers={
+                            "X-Privacy-Control-Token": srv.control_token,
+                            "Sec-Fetch-Site": "cross-site",
+                        },
+                    )
+                    self.assertEqual(st_ref_xsite, 403)
+                    self.assertEqual(walk_calls, 1)
+
+                    # With valid control token + same-origin, ?refresh=1 bypasses/invalidates cache -> triggers walk #2
+                    st_ref, _, _ = _http_raw_request(
+                        "127.0.0.1", srv.port, "GET", "/v1/control/mirrors?refresh=1", headers=hdrs
                     )
                     self.assertEqual(st_ref, 200)
                     self.assertEqual(walk_calls, 2)
@@ -3689,10 +3718,26 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(full_data["analytics"]["kpis"]["total_requests"], 75)
                 self.assertEqual(len(full_data["analytics"]["recent_events"]), 75)
 
-                # 3. GET /dashboard does NOT duplicate analytics/shield_events inside control_state
-                #    and caps initial recent_events cleanly at <= 60 while keeping full KPI totals!
-                st_dash, _, body_dash = _http_raw_request("127.0.0.1", srv.port, "GET", "/dashboard")
+                # 3. GET /dashboard does NOT duplicate analytics/shield_events inside control_state,
+                #    computes dashboard analytics ONCE, and caps initial recent_events cleanly at <= 60!
+                from gateway.core import dashboard as dashboard_mod
+                from gateway.core import proxy as proxy_mod
+
+                analytics_calls = 0
+                orig_compute = dashboard_mod.compute_dashboard_analytics
+
+                def _counting_compute(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    nonlocal analytics_calls
+                    analytics_calls += 1
+                    return orig_compute(*args, **kwargs)
+
+                with (
+                    mock.patch.object(proxy_mod, "compute_dashboard_analytics", side_effect=_counting_compute),
+                    mock.patch.object(dashboard_mod, "compute_dashboard_analytics", side_effect=_counting_compute),
+                ):
+                    st_dash, _, body_dash = _http_raw_request("127.0.0.1", srv.port, "GET", "/dashboard")
                 self.assertEqual(st_dash, 200)
+                self.assertEqual(analytics_calls, 1)
                 match = re.search(
                     r'<script id="dashboard-data" type="application/json">(.*?)</script>',
                     body_dash.decode("utf-8"),
@@ -3893,6 +3938,258 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(len(p1["analytics"]["recent_events"]), 1)
                 self.assertEqual(len(p1["threads"]), 1)
                 self.assertEqual(p1["threads"][0]["thread_key"], shared_session)
+            finally:
+                srv.shutdown()
+
+    def test_live_mirrors_toctou_and_missing_registry_symlink_fail_closed(self) -> None:
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.masked_mirror import MirrorProjectRegistry
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            src_a = root / "repo-alpha"
+            src_a.mkdir(parents=True, exist_ok=True)
+            (src_a / "notes.md").write_text("# Alpha\n", encoding="utf-8")
+            src_b = root / "repo-beta"
+            src_b.mkdir(parents=True, exist_ok=True)
+            (src_b / "readme.md").write_text("# Beta\n", encoding="utf-8")
+
+            # Part A: Empty mirrors_root (no registry.json yet) MUST NOT cache []; replacing with symlink fails closed
+            empty_mirrors = root / "empty-mirrors"
+            empty_mirrors.mkdir(parents=True, exist_ok=True)
+            srv_empty = PrivacyProxyServer(
+                ProxyConfig(host="127.0.0.1", port=0, mirrors_root=empty_mirrors, mirrors_cache_ttl_s=60.0)
+            )
+            srv_empty.start()
+            try:
+                st0, _, raw0 = _http_raw_request("127.0.0.1", srv_empty.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st0, 200)
+                self.assertEqual(json.loads(raw0)["mirrors"], [])
+                self.assertIsNone(srv_empty._state.mirrors_cache_data)
+
+                target_victim = root / "victim-registry.json"
+                target_victim.write_text("{}", encoding="utf-8")
+                (empty_mirrors / MirrorProjectRegistry.FILENAME).symlink_to(target_victim)
+                st_sym, _, raw_sym = _http_raw_request("127.0.0.1", srv_empty.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_sym, 500, raw_sym.decode("utf-8"))
+                self.assertEqual(json.loads(raw_sym)["error"]["code"], "mirror_registry_error")
+            finally:
+                srv_empty.shutdown()
+
+            # Part B: Registry modified mid-walk MUST NOT cache stale scan under the new signature
+            srv = PrivacyProxyServer(
+                ProxyConfig(host="127.0.0.1", port=0, mirrors_root=mirrors_root, mirrors_cache_ttl_s=60.0)
+            )
+            srv.start()
+            try:
+                hdrs = {
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                st_onb, _, raw_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_a), "project_id": "repo-alpha"}).encode("utf-8"),
+                )
+                self.assertEqual(st_onb, 200, raw_onb.decode("utf-8"))
+                srv.invalidate_mirrors_cache()
+
+                reg_file = mirrors_root / MirrorProjectRegistry.FILENAME
+                orig_count = proxy_mod._count_locked_secret_files
+                mutated_once = False
+
+                def _mutate_registry_mid_walk(path: Path) -> int:
+                    nonlocal mutated_once
+                    if not mutated_once:
+                        mutated_once = True
+                        data = json.loads(reg_file.read_text(encoding="utf-8"))
+                        alpha = dict(data["projects"]["repo-alpha"])
+                        beta = dict(alpha)
+                        beta["project_id"] = "repo-beta"
+                        beta["source_root"] = str(src_b)
+                        data["projects"]["repo-beta"] = beta
+                        tmp_reg = reg_file.with_suffix(".json.tmp")
+                        tmp_reg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                        os.replace(tmp_reg, reg_file)
+                    return orig_count(path)
+
+                with mock.patch.object(proxy_mod, "_count_locked_secret_files", side_effect=_mutate_registry_mid_walk):
+                    st_first, _, raw_first = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_first, 200)
+                    # First scan saw only repo-alpha before mid-walk mutation, and MUST NOT cache it!
+                    self.assertEqual(json.loads(raw_first)["project_count"], 1)
+                    self.assertIsNone(srv._state.mirrors_cache_data)
+
+                    # Second scan immediately sees repo-beta instead of stale cached 1-project list
+                    st_second, _, raw_second = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_second, 200)
+                    self.assertEqual(json.loads(raw_second)["project_count"], 2)
+                    self.assertIsNotNone(srv._state.mirrors_cache_data)
+            finally:
+                srv.shutdown()
+
+    def test_blank_and_blank_duplicate_query_params_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            srv = PrivacyProxyServer(
+                ProxyConfig(host="127.0.0.1", port=0, mirrors_root=Path(td) / "mirrors")
+            )
+            srv.start()
+            try:
+                auth_hdrs = {
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                bad_queries = (
+                    ("/v1/control/activity?limit=", auth_hdrs),
+                    ("/v1/control/activity?limit=10&limit=", auth_hdrs),
+                    ("/v1/control/activity?offset=", auth_hdrs),
+                    ("/v1/control/activity?offset=0&offset=", auth_hdrs),
+                    ("/v1/control/state?slim=", {}),
+                    ("/v1/control/state?slim=1&slim=", {}),
+                    ("/v1/control/mirrors?refresh=", auth_hdrs),
+                    ("/v1/control/mirrors?refresh=1&refresh=", auth_hdrs),
+                )
+                for path, hdrs in bad_queries:
+                    st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", path, headers=hdrs)
+                    self.assertEqual(st, 400, f"Expected 400 for {path}, got {st}: {raw.decode('utf-8')}")
+            finally:
+                srv.shutdown()
+
+    def test_activity_scrubs_legacy_session_id_and_groups_routing_failures(self) -> None:
+        class _EchoAirlockDispatcher:
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                return UpstreamResult(
+                    provider_id="synthetic-frontier",
+                    model=request.model,
+                    content=f"Ack: {request.messages[-1]['content']}",
+                    input_tokens=15,
+                    output_tokens=8,
+                    actual_cost_usd=0.0,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+            )
+            avail = TierAvailability(
+                local_available=True,
+                frontier_available=True,
+                airlock_model="frontier-airlock",
+                pricing={
+                    "frontier-airlock": ModelPricing(
+                        model="frontier-airlock",
+                        input_usd_per_1m=2.0,
+                        output_usd_per_1m=8.0,
+                        provider="frontier",
+                    )
+                },
+            )
+            srv = PrivacyProxyServer(cfg, availability=avail, dispatcher=_EchoAirlockDispatcher())
+            srv.start()
+            try:
+                auth_hdrs = {
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+
+                # 1. Legacy/external audit entry with a raw host path in session_id MUST be scrubbed
+                legacy_decision = RoutingDecision(
+                    tier=Tier.TIER_1_LOCAL,
+                    preset=Preset.LOCAL,
+                    reason="Legacy local entry",
+                    leaves_machine_summary="Zero bytes left this machine.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=SensitivityLevel.MEDIUM,
+                    selected_model="local-reader",
+                )
+                legacy_path_sid = str(Path(td) / "private-vault" / "client-notes.md")
+                legacy_rec = build_audit_record(
+                    request_id="req_legacy_path_sid",
+                    trace_id="tr_legacy_path_sid",
+                    timestamp_iso="2026-12-24T09:00:00Z",
+                    routing=legacy_decision,
+                    outcome="ok",
+                    egress_bytes=0,
+                    latency_ms=5.0,
+                    entities_masked_counts={},
+                    provider_calls_metadata=[{"session_id": legacy_path_sid}],
+                )
+                srv.ledger.record(legacy_rec)
+
+                # 2. Active session with 1 successful turn + 1 routing failure (local_only_lockdown)
+                active_sid = "sess_routing_group_1234567890"
+                st_ok, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"X-Privacy-Session": active_sid},
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/frontier-airlock",
+                            "messages": [{"role": "user", "content": "Hello Elena Lindqvist."}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_ok, 200)
+
+                # Enable lockdown so cloud preset override triggers _record_routing_failure
+                st_lock, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/presets",
+                    headers=auth_hdrs,
+                    body=json.dumps({"preset": "maximum_privacy"}).encode("utf-8"),
+                )
+                self.assertEqual(st_lock, 200)
+
+                st_blk, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"X-Privacy-Session": active_sid},
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/frontier-airlock",
+                            "messages": [{"role": "user", "content": "Try cloud while locked down."}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_blk, 403)
+
+                st_act, _, raw_act = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity", headers=auth_hdrs
+                )
+                self.assertEqual(st_act, 200, raw_act.decode("utf-8"))
+                raw_text = raw_act.decode("utf-8")
+                self.assertNotIn(legacy_path_sid, raw_text)
+                self.assertNotIn("private-vault", raw_text)
+
+                act = json.loads(raw_text)
+                by_key = {t["thread_key"]: t for t in act["threads"]}
+
+                # Routing failure grouped into the same active_sid thread instead of splitting
+                self.assertIn(active_sid, by_key)
+                grp = by_key[active_sid]
+                self.assertEqual(grp["request_count"], 2)
+                self.assertEqual([ev["status"] for ev in grp["events"]], ["ok", "blocked_policy"])
+                self.assertEqual([ev["session_id"] for ev in grp["events"]], [active_sid, active_sid])
+
+                # Legacy host-path session_id scrubbed on both thread_key and events[*].session_id
+                self.assertIn("[LOCAL_PATH_REDACTED]", by_key)
+                leg_thread = by_key["[LOCAL_PATH_REDACTED]"]
+                self.assertEqual(leg_thread["events"][0]["session_id"], "[LOCAL_PATH_REDACTED]")
             finally:
                 srv.shutdown()
 

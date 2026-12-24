@@ -2551,6 +2551,148 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(rc_sym_set, 2)
             self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
 
+    def test_config_rejects_control_chars_before_strip_and_symlinked_parent_on_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+
+            # 1. Leading/trailing control characters MUST fail closed (exit 2) before .strip()
+            for bad_argv in (
+                ["config", "strict", "allow", "notes.md\n", "--settings-path", str(settings_path)],
+                ["config", "strict", "allow", "\tnotes.md", "--settings-path", str(settings_path)],
+                ["config", "strict", "deny", "notes.md\n", "--settings-path", str(settings_path)],
+                ["config", "set", "mirror_strict_allowlist=notes.md\n", "--settings-path", str(settings_path)],
+                ["config", "set", 'mirror_strict_allowlist=["notes.md\\n"]', "--settings-path", str(settings_path)],
+            ):
+                rc, _, err = self._run_cli(bad_argv)
+                self.assertEqual(rc, 2, f"Expected exit 2 for {bad_argv!r}, got {rc} (err={err!r})")
+
+            # 2. Read-only config commands MUST fail closed (exit 2) when parent dir is a symlink,
+            #    even before the settings file exists
+            real_dir = root / "real_dir"
+            real_dir.mkdir()
+            sym_dir = root / "sym_dir"
+            sym_dir.symlink_to(real_dir, target_is_directory=True)
+            sym_child_settings = sym_dir / "control-center.json"
+            self.assertFalse(sym_child_settings.exists())
+
+            for ro_argv in (
+                ["config", "show", "--settings-path", str(sym_child_settings), "--json"],
+                ["config", "schema", "--settings-path", str(sym_child_settings), "--json"],
+                ["config", "strip", "list", "--settings-path", str(sym_child_settings), "--json"],
+                ["config", "strict", "list", "--settings-path", str(sym_child_settings), "--json"],
+            ):
+                rc, _, err = self._run_cli(ro_argv)
+                self.assertEqual(rc, 2, f"Expected exit 2 for {ro_argv!r}, got {rc} (err={err!r})")
+
+    def test_serve_and_load_runtime_config_honor_saved_local_chat_settings(self) -> None:
+        from gateway.core.contracts import EgressBlockedError
+        from gateway.core.control_center import ControlCenterStore, ControlCenterValidationError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            audit_path = root / "state" / "audit.v2.jsonl"
+
+            store = ControlCenterStore(path=settings_path)
+            store.update({
+                "local_chat_url": "http://127.0.0.1:11434/v1",
+                "local_chat_model": "qwen3-local-30b",
+            })
+
+            # 1. load_runtime_config honors saved local_chat_url & local_chat_model when env vars are unset
+            cfg = v2_cli.load_runtime_config(
+                env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)}
+            )
+            self.assertEqual(cfg.local_url, "http://127.0.0.1:11434/v1/chat/completions")
+            self.assertEqual(cfg.local_model, "qwen3-local-30b")
+
+            # Also preserves full /v1/chat/completions if already present
+            store.update({"local_chat_url": "http://127.0.0.1:1234/v1/chat/completions"})
+            cfg_full = v2_cli.load_runtime_config(
+                env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)}
+            )
+            self.assertEqual(cfg_full.local_url, "http://127.0.0.1:1234/v1/chat/completions")
+
+            # 2. Explicit env vars take precedence over control-center.json
+            cfg_env = v2_cli.load_runtime_config(
+                env={
+                    "AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path),
+                    "AI_PRIVACY_KIT_LOCAL_URL": "http://127.0.0.1:9099",
+                    "AI_PRIVACY_KIT_LOCAL_MODEL": "env-override-model",
+                }
+            )
+            self.assertEqual(cfg_env.local_url, "http://127.0.0.1:9099/v1/chat/completions")
+            self.assertEqual(cfg_env.local_model, "env-override-model")
+
+            # 3. `serve --check-only --settings-path ...` honors saved values when env vars are unset
+            store.update({
+                "local_chat_url": "http://127.0.0.1:11434/v1",
+                "local_chat_model": "qwen3-local-30b",
+            })
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "AI_PRIVACY_KIT_LOCAL_URL",
+                    "LOCAL_LLM_BASE_URL",
+                    "LLAMA_SERVER_URL",
+                    "AI_PRIVACY_KIT_LOCAL_MODEL",
+                    "AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH",
+                )
+            }
+            out_s = io.StringIO()
+            err_s = io.StringIO()
+            with mock.patch.dict(os.environ, clean_env, clear=True), redirect_stdout(out_s), redirect_stderr(err_s):
+                rc_s = v2_cli.main([
+                    "serve",
+                    "--port",
+                    "0",
+                    "--audit-log",
+                    str(audit_path),
+                    "--settings-path",
+                    str(settings_path),
+                    "--check-only",
+                    "--json",
+                ])
+            self.assertEqual(rc_s, 0, err_s.getvalue())
+            summary = json.loads(out_s.getvalue())
+            self.assertEqual(summary["local_url"], "http://127.0.0.1:11434/v1/chat/completions")
+            self.assertEqual(summary["local_model"], "qwen3-local-30b")
+
+            # 4. Env vars take precedence in `serve --check-only` too
+            env_override = dict(clean_env)
+            env_override["AI_PRIVACY_KIT_LOCAL_URL"] = "http://127.0.0.1:9098/v1"
+            env_override["AI_PRIVACY_KIT_LOCAL_MODEL"] = "override-serve-model"
+            out_e = io.StringIO()
+            err_e = io.StringIO()
+            with mock.patch.dict(os.environ, env_override, clear=True), redirect_stdout(out_e), redirect_stderr(err_e):
+                rc_e = v2_cli.main([
+                    "serve",
+                    "--port",
+                    "0",
+                    "--audit-log",
+                    str(audit_path),
+                    "--settings-path",
+                    str(settings_path),
+                    "--check-only",
+                    "--json",
+                ])
+            self.assertEqual(rc_e, 0, err_e.getvalue())
+            summary_e = json.loads(out_e.getvalue())
+            self.assertEqual(summary_e["local_url"], "http://127.0.0.1:9098/v1/chat/completions")
+            self.assertEqual(summary_e["local_model"], "override-serve-model")
+
+            # 5. Tampered non-local URL in control-center.json fails closed
+            raw_json = json.loads(settings_path.read_text(encoding="utf-8"))
+            raw_json["settings"]["local_chat_url"] = "https://evil.example/v1"
+            settings_path.write_text(json.dumps(raw_json), encoding="utf-8")
+            with self.assertRaises((ControlCenterValidationError, EgressBlockedError)):
+                v2_cli.load_runtime_config(
+                    env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)}
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

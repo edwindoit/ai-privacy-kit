@@ -756,8 +756,8 @@ def _safe_nonneg_int(val: Any) -> int:
     return val
 
 
-def _mirror_registry_signature(mirrors_root: Path) -> tuple[int, int] | None:
-    """Return `(mtime_ns, size)` for the mirror registry file via `os.lstat`, or None."""
+def _mirror_registry_signature(mirrors_root: Path) -> tuple[int, int, int] | None:
+    """Return `(ino, mtime_ns, size)` for the mirror registry file via `os.lstat`, or None."""
     reg_path = mirrors_root / MirrorProjectRegistry.FILENAME
     try:
         st = os.lstat(reg_path)
@@ -765,7 +765,7 @@ def _mirror_registry_signature(mirrors_root: Path) -> tuple[int, int] | None:
         return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         return None
-    return (int(st.st_mtime_ns), int(st.st_size))
+    return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
 
 
 def _extract_audit_session_id(entry: Mapping[str, Any]) -> str:
@@ -2344,12 +2344,20 @@ class _ProxyRuntimeState:
     mirrors_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_cache_data: list[dict[str, Any]] | None = None
     mirrors_cache_expires_at: float = 0.0
-    mirrors_cache_registry_sig: tuple[int, int] | None = None
+    mirrors_cache_registry_sig: tuple[int, int, int] | None = None
     mirrors_cache_generation: int = 0
     proposals_lock: threading.Lock = field(default_factory=threading.Lock)
     proposal_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     expose_local_shield_originals: bool = False
     settings_modified: bool = False
+
+    def invalidate_mirrors_cache(self) -> None:
+        """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
+        with self.mirrors_cache_lock:
+            self.mirrors_cache_generation += 1
+            self.mirrors_cache_data = None
+            self.mirrors_cache_expires_at = 0.0
+            self.mirrors_cache_registry_sig = None
 
 
 class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -2859,11 +2867,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _invalidate_mirrors_cache(self) -> None:
         """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
-        with self._state.mirrors_cache_lock:
-            self._state.mirrors_cache_generation += 1
-            self._state.mirrors_cache_data = None
-            self._state.mirrors_cache_expires_at = 0.0
-            self._state.mirrors_cache_registry_sig = None
+        self._state.invalidate_mirrors_cache()
 
     def _sync_runtime_from_control_store(self) -> ControlCenterSettings:
         settings = self._state.control_store.get()
@@ -3016,6 +3020,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if (
                 not force_refresh
                 and ttl_s > 0.0
+                and reg_sig is not None
                 and self._state.mirrors_cache_data is not None
                 and now < self._state.mirrors_cache_expires_at
                 and self._state.mirrors_cache_registry_sig == reg_sig
@@ -3025,6 +3030,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         pending_counts = self._pending_diff_counts_by_project()
         with self._state.mirrors_lock:
+            load_sig = _mirror_registry_signature(self._state.mirrors_root)
             reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
             entries = reg.list_entries()
         out: list[dict[str, Any]] = []
@@ -3036,13 +3042,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if sanitized is not None:
                 out.append(sanitized)
 
-        if ttl_s > 0.0:
+        if ttl_s > 0.0 and load_sig is not None:
             after_sig = _mirror_registry_signature(self._state.mirrors_root)
-            with self._state.mirrors_cache_lock:
-                if self._state.mirrors_cache_generation == gen_before:
-                    self._state.mirrors_cache_data = copy.deepcopy(out)
-                    self._state.mirrors_cache_expires_at = time.monotonic() + ttl_s
-                    self._state.mirrors_cache_registry_sig = after_sig
+            if after_sig == load_sig:
+                with self._state.mirrors_cache_lock:
+                    if self._state.mirrors_cache_generation == gen_before:
+                        self._state.mirrors_cache_data = copy.deepcopy(out)
+                        self._state.mirrors_cache_expires_at = time.monotonic() + ttl_s
+                        self._state.mirrors_cache_registry_sig = load_sig
         return out
 
     @staticmethod
@@ -3108,6 +3115,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self,
         *,
         entries: Sequence[Mapping[str, Any]] | None = None,
+        analytics: Mapping[str, Any] | None = None,
         slim: bool = False,
         include_analytics: bool = True,
         include_shield_events: bool = True,
@@ -3115,15 +3123,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if slim:
             include_analytics = False
             include_shield_events = False
-        eff_entries = (
-            list(entries)
-            if entries is not None
-            else self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
-        )
-        analytics = compute_dashboard_analytics(
-            eff_entries,
-            max_events=len(eff_entries) if (include_analytics and eff_entries) else 1,
-        )
+        if analytics is not None:
+            eff_analytics: Mapping[str, Any] = analytics
+        else:
+            eff_entries = (
+                list(entries)
+                if entries is not None
+                else self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+            )
+            eff_analytics = compute_dashboard_analytics(
+                eff_entries,
+                max_events=len(eff_entries) if (include_analytics and eff_entries) else 1,
+            )
         settings = self._state.control_store.get()
         shadow_summary: dict[str, Any] | None = None
         if self._state.shadow_ab_summary_provider is not None:
@@ -3211,7 +3222,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
         recs = compute_recommendations(
-            analytics,
+            eff_analytics,
             settings,
             health_status=self._state.last_model_health or None,
             shadow_summary=shadow_summary,
@@ -3235,7 +3246,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "capabilities": self._build_capabilities_payload(),
         }
         if include_analytics:
-            payload["analytics"] = analytics
+            payload["analytics"] = eff_analytics
         if include_shield_events:
             include_originals = (
                 self._state.expose_local_shield_originals or self._is_local_loopback_request()
@@ -3364,7 +3375,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 continue
             tid = sanitize_audit_text(str(ev.get("trace_id") or ""), max_length=64)
             sid = trace_to_session.get(tid, "")
-            raw_tkey = sid or tid or f"req_{idx}"
+            clean_sid = self._scrub_warning(sid) if sid else ""
+            raw_tkey = clean_sid or tid or f"req_{idx}"
             tkey = self._scrub_warning(raw_tkey) or f"req_{idx}"
 
             matched_shields = shield_by_event_id.get(tid, []) if tid else []
@@ -3397,7 +3409,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
             event_record: dict[str, Any] = {
                 "trace_id": tid,
-                "session_id": sid or None,
+                "session_id": clean_sid or None,
                 "timestamp": ts,
                 "verdict": verdict,
                 "status": sanitize_audit_text(str(ev.get("status") or "unknown"), max_length=40),
@@ -3437,7 +3449,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if ev_id and ev_id in consumed_shield_ids:
                 continue
             sid = sanitize_audit_text(str(sh.get("session_id") or ""), max_length=128)
-            raw_tkey = sid or ev_id or f"shield_{idx}"
+            clean_sid = self._scrub_warning(sid) if sid else ""
+            raw_tkey = clean_sid or ev_id or f"shield_{idx}"
             tkey = self._scrub_warning(raw_tkey) or f"shield_{idx}"
 
             hidden_items = [
@@ -3463,7 +3476,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
             event_record = {
                 "trace_id": ev_id,
-                "session_id": sid or None,
+                "session_id": clean_sid or None,
                 "timestamp": ts,
                 "verdict": verdict,
                 "status": "ok",
@@ -3518,7 +3531,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_get_control_activity(self, query: str) -> None:
         self._enforce_loopback_only()
         self._enforce_control_token_guard()
-        qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+        qs = urllib.parse.parse_qs(query, keep_blank_values=True)
         limit = self._parse_optional_int_query(
             qs,
             "limit",
@@ -3576,12 +3589,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_get_mirrors(self, query: str = "") -> None:
         self._enforce_loopback_only()
-        qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+        qs = urllib.parse.parse_qs(query, keep_blank_values=True)
         force_refresh = self._parse_optional_bool_query(
             qs,
             "refresh",
             error_code="invalid_refresh",
         )
+        if force_refresh:
+            self._enforce_control_token_guard()
         if self._state.mirrors_root is None:
             self._send_json(200, {"configured": False, "mirrors": [], "project_count": 0})
             return
@@ -4506,8 +4521,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 if route_path in ("/dashboard", "/v1/audit/dashboard"):
                     entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+                    dash_analytics = compute_dashboard_analytics(
+                        entries,
+                        max_events=DEFAULT_DASHBOARD_INITIAL_EVENTS,
+                    )
                     ctrl_state = self._build_control_state_payload(
                         entries=entries,
+                        analytics=dash_analytics,
                         include_analytics=False,
                         include_shield_events=True,
                     )
@@ -4518,6 +4538,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         control_token=self._state.control_token,
                         control_state=ctrl_state,
                         max_events=DEFAULT_DASHBOARD_INITIAL_EVENTS,
+                        analytics=dash_analytics,
                     )
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
@@ -4539,7 +4560,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/state":
-                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                     slim = self._parse_optional_bool_query(
                         qs,
                         "slim",
@@ -4980,6 +5001,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         outcome: str,
         error_code: str,
         latency_ms: float,
+        session_id: str | None = None,
     ) -> None:
         blocked_decision = RoutingDecision(
             tier=Tier.TIER_1_LOCAL,
@@ -5003,6 +5025,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             warnings=(),
             leak_guard_passed=True,
             error_code=error_code,
+            extra_call_meta={"session_id": session_id} if session_id else None,
         )
 
     def _handle_inference_request(
@@ -5026,6 +5049,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         except ContractValidationError as exc:
             raise _HttpRequestError(400, "invalid_request_error", "invalid_preset_or_model", str(exc)) from exc
 
+        sensitivity_override = self._parse_optional_sensitivity()
+        session_id = self._parse_optional_session_id()
+
         # Enforce Maximum Privacy / local-only lockdown: NEVER permit per-request cloud preset overrides!
         local_only_locked = is_local_only_lockdown(ctrl_settings)
         if local_only_locked:
@@ -5044,10 +5070,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     request_id=request_id,
                     trace_id=trace_id,
                     preset=Preset.LOCAL,
-                    sensitivity=self._parse_optional_sensitivity() or SensitivityLevel.HIGH,
+                    sensitivity=sensitivity_override or SensitivityLevel.HIGH,
                     outcome="blocked_policy",
                     error_code="local_only_lockdown",
                     latency_ms=(time.monotonic() - started) * 1000.0,
+                    session_id=session_id,
                 )
                 raise _HttpRequestError(
                     403,
@@ -5072,8 +5099,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         stream = _parse_stream_flag(payload)
         max_tokens = _parse_max_tokens(payload, default=1024 if protocol == "anthropic" else None)
         extra_params = _extract_safe_extra_params(payload)
-        sensitivity_override = self._parse_optional_sensitivity()
-        session_id = self._parse_optional_session_id()
 
         envelope_msgs: list[dict[str, str]] = []
         if system_text:
@@ -5111,6 +5136,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome="unavailable",
                 error_code="local_unavailable",
                 latency_ms=(time.monotonic() - started) * 1000.0,
+                session_id=session_id,
             )
             raise _HttpRequestError(503, "service_unavailable", "local_unavailable", str(exc)) from exc
         except (BudgetExceededError, UnknownPricingError, SpendError) as exc:
@@ -5122,6 +5148,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome="blocked_budget",
                 error_code="spend_blocked",
                 latency_ms=(time.monotonic() - started) * 1000.0,
+                session_id=session_id,
             )
             raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
         except (EgressBlockedError, EgressPolicyError) as exc:
@@ -5133,6 +5160,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome="blocked_policy",
                 error_code="egress_blocked",
                 latency_ms=(time.monotonic() - started) * 1000.0,
+                session_id=session_id,
             )
             raise _HttpRequestError(403, "privacy_policy_error", "egress_blocked", str(exc)) from exc
         except ContractValidationError as exc:
@@ -5149,6 +5177,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome="blocked_policy",
                 error_code="local_only_lockdown",
                 latency_ms=(time.monotonic() - started) * 1000.0,
+                session_id=session_id,
             )
             raise _HttpRequestError(
                 403,
@@ -6206,11 +6235,7 @@ class PrivacyProxyServer:
 
     def invalidate_mirrors_cache(self) -> None:
         """Clear the in-memory `_list_live_mirrors()` TTL cache immediately."""
-        with self._state.mirrors_cache_lock:
-            self._state.mirrors_cache_generation += 1
-            self._state.mirrors_cache_data = None
-            self._state.mirrors_cache_expires_at = 0.0
-            self._state.mirrors_cache_registry_sig = None
+        self._state.invalidate_mirrors_cache()
 
     @property
     def proposals_dir(self) -> Path | None:

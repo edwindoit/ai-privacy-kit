@@ -116,7 +116,7 @@ from .core.proxy import (
 )
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
-from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow
+from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow, reject_symlinks
 from .core.vault_index import (
     LocalEmbeddingClient,
     LocalRerankerClient,
@@ -316,6 +316,11 @@ def _load_persisted_control_settings(settings_path: Path | None) -> ControlCente
     """Load persisted Control Center settings if a regular file exists at `settings_path`."""
     if settings_path is None:
         return None
+    reject_symlinks(
+        settings_path,
+        error_cls=TelemetrySecurityError,
+        label="control center settings path",
+    )
     try:
         st = os.lstat(settings_path)
     except FileNotFoundError:
@@ -522,18 +527,43 @@ class V2RuntimeConfig:
             object.__setattr__(self, "token_file", Path(self.token_file))
 
 
-def load_runtime_config(env: Mapping[str, str] | None = None) -> V2RuntimeConfig:
+def load_runtime_config(
+    env: Mapping[str, str] | None = None,
+    *,
+    control_settings_path: Path | str | None = None,
+) -> V2RuntimeConfig:
     """Load generic v2 gateway settings from environment variables with fail-closed defaults."""
     source: Mapping[str, str] = os.environ if env is None else env
 
-    raw_local_url = (
+    resolved_settings_path = resolve_control_settings_path(control_settings_path, env=source)
+
+    env_local_url = (
         source.get("AI_PRIVACY_KIT_LOCAL_URL")
         or source.get("LOCAL_LLM_BASE_URL")
         or source.get("LLAMA_SERVER_URL")
-        or DEFAULT_LOCAL_LLM_URL
-    )
-    local_url = _normalize_chat_completions_url(raw_local_url)
-    local_model = (source.get("AI_PRIVACY_KIT_LOCAL_MODEL") or DEFAULT_LOCAL_MODEL).strip()
+        or ""
+    ).strip()
+    env_local_model = (source.get("AI_PRIVACY_KIT_LOCAL_MODEL") or "").strip()
+
+    persisted_ctrl: ControlCenterSettings | None = None
+    if not env_local_url or not env_local_model:
+        persisted_ctrl = _load_persisted_control_settings(resolved_settings_path)
+
+    if env_local_url:
+        local_url = _normalize_chat_completions_url(env_local_url)
+    elif persisted_ctrl is not None and (persisted_ctrl.local_chat_url or "").strip():
+        candidate_local_url = _normalize_chat_completions_url(persisted_ctrl.local_chat_url)
+        local_url = validate_egress_url(candidate_local_url, allowed_hosts=())
+    else:
+        local_url = DEFAULT_LOCAL_LLM_URL
+
+    if env_local_model:
+        local_model = env_local_model
+    elif persisted_ctrl is not None and (persisted_ctrl.local_chat_model or "").strip():
+        local_model = persisted_ctrl.local_chat_model.strip()
+    else:
+        local_model = DEFAULT_LOCAL_MODEL
+
     local_available = _parse_bool_env(source.get("AI_PRIVACY_KIT_LOCAL_AVAILABLE"), default=True)
     local_fast = _parse_bool_env(source.get("AI_PRIVACY_KIT_LOCAL_FAST"), default=True)
 
@@ -563,7 +593,7 @@ def load_runtime_config(env: Mapping[str, str] | None = None) -> V2RuntimeConfig
     audit_raw = (source.get("AI_PRIVACY_KIT_AUDIT_LEDGER") or "").strip()
     audit_path = Path(audit_raw).expanduser() if audit_raw else default_audit_ledger_path()
 
-    control_settings_path = resolve_control_settings_path(None, env=source)
+    control_settings_path = resolved_settings_path
     mirrors_raw = (source.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
     mirrors_root = Path(mirrors_raw).expanduser() if mirrors_raw else default_mirrors_root()
 
@@ -1966,18 +1996,15 @@ def _run_schema_exec(args: argparse.Namespace) -> int:
 
 
 def _run_serve(args: argparse.Namespace) -> int:
-    base_cfg = load_runtime_config()
+    settings_arg = getattr(args, "settings_path", None)
+    base_cfg = load_runtime_config(control_settings_path=settings_arg)
     host = args.host if args.host is not None else base_cfg.proxy_host
     port = args.port if args.port is not None else base_cfg.proxy_port
     allow_tailscale = bool(args.allow_tailscale) or base_cfg.allow_tailscale_bind
     preset = normalize_preset(args.preset) if args.preset is not None else base_cfg.default_preset
     airlock_mode = args.airlock_mode if args.airlock_mode is not None else base_cfg.airlock_mode
     audit_path = Path(args.audit_log).expanduser() if args.audit_log else base_cfg.audit_ledger_path
-    settings_path = (
-        resolve_control_settings_path(args.settings_path)
-        if getattr(args, "settings_path", None) is not None
-        else base_cfg.control_settings_path
-    )
+    settings_path = base_cfg.control_settings_path
     mirrors_root = (
         Path(args.mirrors_root).expanduser()
         if getattr(args, "mirrors_root", None)
@@ -2025,6 +2052,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         "auth_required": server.auth_required,
         "local_available": server._state.availability.local_available,
         "local_fast": server._state.availability.local_fast,
+        "local_url": runtime_cfg.local_url,
+        "local_model": runtime_cfg.local_model,
         "default_preset": proxy_cfg.default_preset.value,
         "airlock_mode": proxy_cfg.airlock_mode,
         "audit_ledger": str(server.ledger.path),
@@ -3979,9 +4008,11 @@ def _parse_config_cli_value(key: str, raw_value: str, field_schema: Mapping[str,
         return fval
 
     if ftype == "array":
-        if not stripped:
-            return []
         if stripped.startswith("["):
+            if any((ord(ch) < 32 and ch not in "\r\n\t") or ord(ch) == 127 for ch in raw_value):
+                raise ControlCenterValidationError(
+                    f"Value for {key!r} must not contain control characters."
+                )
             try:
                 parsed = json.loads(stripped)
             except ValueError as exc:
@@ -3993,7 +4024,13 @@ def _parse_config_cli_value(key: str, raw_value: str, field_schema: Mapping[str,
                     f"Value for {key!r} must be a JSON array of strings."
                 )
             return parsed
-        return [seg.strip() for seg in stripped.split(",") if seg.strip()]
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_value):
+            raise ControlCenterValidationError(
+                f"Value for {key!r} must not contain control characters."
+            )
+        if not stripped:
+            return []
+        return [seg.strip() for seg in raw_value.split(",") if seg.strip()]
 
     if ftype == "object":
         try:
@@ -4027,6 +4064,11 @@ def _run_config(args: argparse.Namespace) -> int:
     def _is_persisted(target: Path | None) -> bool:
         if target is None:
             return False
+        reject_symlinks(
+            target,
+            error_cls=TelemetrySecurityError,
+            label="control center settings path",
+        )
         try:
             st = os.lstat(target)
         except FileNotFoundError:
@@ -4278,8 +4320,19 @@ def _run_config(args: argparse.Namespace) -> int:
         target_path = _require_persistent_path(f"strict {strict_act}")
         store = ControlCenterStore(path=target_path)
         existing = list(store.get().mirror_strict_allowlist)
-        raw_patterns = [p.strip() for p in (args.patterns or ()) if isinstance(p, str) and p.strip()]
-        if not raw_patterns or len(raw_patterns) != len(args.patterns or ()):
+        raw_patterns: list[str] = []
+        for p in args.patterns or ():
+            if not isinstance(p, str):
+                raise ControlCenterValidationError("All strict allowlist patterns must be non-empty strings.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in p):
+                raise ControlCenterValidationError(
+                    "mirror_strict_allowlist entries must not contain control characters."
+                )
+            cleaned_p = p.strip()
+            if not cleaned_p:
+                raise ControlCenterValidationError("All strict allowlist patterns must be non-empty strings.")
+            raw_patterns.append(cleaned_p)
+        if not raw_patterns:
             raise ControlCenterValidationError("All strict allowlist patterns must be non-empty strings.")
         normalized_inputs = list(
             ControlCenterSettings(mirror_strict_allowlist=tuple(raw_patterns)).mirror_strict_allowlist

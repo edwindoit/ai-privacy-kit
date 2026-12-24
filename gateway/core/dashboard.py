@@ -3940,13 +3940,18 @@ def render_dashboard_html(
     is_demo: bool = False,
     max_events: int = MAX_DASHBOARD_EVENTS,
     shield_events: Sequence[Mapping[str, Any]] | None = None,
+    analytics: Mapping[str, Any] | None = None,
 ) -> str:
     """Render the self-contained, CSP-hardened Control Center (Home, Connectors, Sandbox, Ops).
 
     `shield_events` (or `control_state["shield_events"]`) holds real before/after values, so it is
     embedded only in the live page. Snapshots get counts, and demos get synthetic examples.
     """
-    analytics = compute_dashboard_analytics(entries, max_events=max_events)
+    eff_analytics = (
+        dict(analytics)
+        if isinstance(analytics, Mapping)
+        else compute_dashboard_analytics(entries, max_events=max_events)
+    )
     safe_live_path = (
         live_api_path.strip()
         if isinstance(live_api_path, str) and live_api_path.strip().startswith("/")
@@ -3965,7 +3970,7 @@ def render_dashboard_html(
     eff_control_state = (
         dict(control_state)
         if isinstance(control_state, Mapping)
-        else _default_preview_control_state(analytics)
+        else _default_preview_control_state(eff_analytics)
     )
     state_shield_events = eff_control_state.pop("shield_events", None)
     if not safe_ctrl_token:
@@ -4002,7 +4007,7 @@ def render_dashboard_html(
         shown_shield_events = None
 
     payload = {
-        "analytics": analytics,
+        "analytics": eff_analytics,
         "live_api_path": safe_live_path,
         "control_api_base": safe_ctrl_base,
         "control_token": safe_ctrl_token,
