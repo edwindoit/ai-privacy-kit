@@ -906,10 +906,21 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
             "action": "masked" if placeholder else "stripped",
         }
 
+    def _call(tool: str, kept: str, counts: dict[str, int], *, sent: int = 0, blocked: bool = False) -> dict[str, Any]:
+        return {
+            "tool_name": tool,
+            "status": "blocked" if blocked else "ok",
+            "kept_local_summary": kept,
+            "hidden_counts": counts,
+            "bytes_outbound": sent,
+            "blocked": blocked,
+            "model_used": "",
+        }
+
     return [
         {
             "event_id": "demo_event_4",
-            "timestamp": "2026-12-22T13:05:00Z",
+            "timestamp": "2026-12-22T13:25:00Z",
             "product": "connector",
             "summary": "Draft a reply about the kitchen delivery",
             "model": "claude-sonnet",
@@ -919,6 +930,11 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
                 _item("EMAIL", "alex@example.com", "[EMAIL_1]"),
                 _item("LOC", "42 Oak Street, Demo City", "[ADDRESS_1]"),
                 _item("CUSTOM_REDACTED", "door code DEMO-0000"),
+            ],
+            "tool_calls": [
+                _call("search_comms", "Searched messages locally (12 hits; masked before cloud)", {"PERSON": 4, "EMAIL": 2, "LOC": 1}),
+                _call("web_search", "Cleaned query locally before cookie-free public search", {"PERSON": 1, "LOC": 1}, sent=34),
+                _call("web_browse", "Opened page locally in private browser (cookies kept on-device)", {"EMAIL": 1}),
             ],
         },
         {
@@ -933,6 +949,11 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
                 _item("ORG", "Demo Bakery", "[COMPANY_1]"),
                 _item("IBAN", "DEMO-BANK-ACCOUNT-0001"),
             ],
+            "tool_calls": [
+                _call("analyze_table", "Ran calculation locally (482 real rows kept on-device; schema only sent)", {"PERSON": 1, "IBAN": 1}, sent=210),
+                _call("read_image", "Read image locally on-device (0 raw pixels sent)", {"ORG": 1, "AMOUNT": 3}),
+                _call("spawn_subagent", "Ran read-only subagent on masked mirror", {"PERSON": 1}, sent=400),
+            ],
         },
         {
             "event_id": "demo_event_2",
@@ -944,6 +965,9 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
             "hidden_items": [
                 _item("PERSON", "Robin Sample", "[PERSON_1]"),
                 _item("NATIONAL_ID", "DEMO-ID-0000"),
+            ],
+            "tool_calls": [
+                _call("read_image", "Read image locally on-device (0 raw pixels sent)", {"PERSON": 1, "NATIONAL_ID": 1}),
             ],
         },
         {
@@ -957,6 +981,11 @@ def build_synthetic_shield_events() -> list[dict[str, Any]]:
                 _item("PERSON", "Jamie Placeholder", "[PERSON_1]"),
                 _item("PHONE", "555-0100", "[PHONE_1]"),
                 _item("SECRET", "demo-password-not-real"),
+            ],
+            "tool_calls": [
+                _call("search_comms", "Searched messages locally (31 hits; masked before cloud)", {"PERSON": 6, "PHONE": 2}),
+                _call("desktop_act", "Inspected screen locally on-device (0 raw screenshots sent)", {"PERSON": 1, "SECRET": 1}),
+                _call("desktop_act", "Stopped before it opened a password manager", {}, blocked=True),
             ],
         },
     ]
@@ -993,6 +1022,7 @@ _EXPORT_STRIPPED_LIVE_KEYS: frozenset[str] = frozenset({
     "unified_diff",
     "demo_lists",
     "activity",
+    "tool_calls",
     "threads",
     "thread_details",
     "thread_key",
@@ -1013,6 +1043,20 @@ SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
     "tax/2026-draft-summary.md",
 )
 
+
+SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
+    "browser_driver_available": True,
+    "browser_driver": {"available": True, "name": "OpenCode Browse", "version": "1.0.0", "install_command": ""},
+    "desktop_driver": {"available": True, "name": "macOS Accessibility + Local Vision", "permissions_hint": ""},
+    "web_search": {"backend": "duckduckgo", "backends": ["duckduckgo", "searxng", "brave"]},
+    "gliner_learner": {
+        "installed": True,
+        "scheduled": True,
+        "last_run_at": "2026-12-22T02:30:00Z",
+        "learned_count": 37,
+        "can_run_now": False,
+    },
+}
 
 
 def build_synthetic_demo_lists() -> dict[str, Any]:
@@ -1069,8 +1113,8 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
                 "proposal_id": "prop_demo0001",
                 "project_ids": ["demo-notes"],
                 "file_count": 1,
-                "created_at": "2026-12-22T13:06:00Z",
-                "expires_at": "2026-12-23T13:06:00Z",
+                "created_at": "2026-12-22T13:26:00Z",
+                "expires_at": "2026-12-23T13:26:00Z",
                 "files": [
                     _file(
                         "projects/kitchen-plan.md",
@@ -1175,9 +1219,25 @@ def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
                 entry["original"] = orig_val
             norm_items.append(entry)
         session_id = _text(event.get("session_id"), 128)
+        tool_name = _text(event.get("tool_name"), 40)
+        tool_facts: dict[str, Any] = {}
+        if tool_name:
+            raw_counts = event.get("hidden_counts")
+            tool_facts = {
+                "tool_name": tool_name,
+                "status": _text(event.get("status"), 32),
+                "kept_local_summary": _text(event.get("kept_local_summary"), 240),
+                "hidden_counts": {
+                    str(label)[:32]: _safe_int(count)
+                    for label, count in list(raw_counts.items())[:MAX_SHIELD_ITEMS]
+                } if isinstance(raw_counts, Mapping) else {},
+                "blocked": event.get("blocked") is True,
+                "model_used": _text(event.get("model_used"), 64),
+            }
         events.append(
             {
                 **({"session_id": session_id} if session_id else {}),
+                **tool_facts,
                 "event_id": _text(event.get("event_id"), 64),
                 "timestamp": _text(event.get("timestamp"), 40),
                 "product": _text(event.get("product"), 32),
@@ -1375,12 +1435,12 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .stage-nav button:focus-visible { outline-offset: -3px; }
 
 .stage { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px 20px 4px; }
-.stage, .stage h2, .stage h3 { scroll-margin-top: 100px; }
+.stage, .stage h2, .stage h3, .stage h4 { scroll-margin-top: 100px; }
 .stage + .stage { margin-top: 18px; }
 .stage-head { display: grid; grid-template-columns: 28px 1fr; gap: 0 11px; margin-bottom: 14px; }
 .stage-head .num { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-size: 14px; font-weight: 700; }
 .stage-head h2 { font-size: 20px; line-height: 28px; }
-.stage-head h2:focus, .set h3:focus { outline: none; }
+.stage-head h2:focus, .set h3:focus, .set h4:focus { outline: none; }
 .stage-head p { grid-column: 2; margin-top: 2px; font-size: 14px; color: var(--muted); }
 .set { padding: 16px 0; border-top: 1px solid var(--border); }
 .set-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
@@ -1447,6 +1507,17 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .guide dl { display: grid; gap: 5px; margin-top: 6px; font-size: 13.5px; }
 .guide dl > div { display: grid; grid-template-columns: 172px minmax(0, 1fr); gap: 0 12px; } .guide dt { font-weight: 650; } .guide dd { color: var(--muted); }
 .why, .guide { margin-top: 10px; }
+.why { background: var(--good-soft); } .why .set-head { color: var(--good); } .why p { color: var(--text); }
+.engine { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 11px; }
+.engine-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; font-size: 14px; font-weight: 600; }
+.engine-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 14px; } .engine-name .mono { color: var(--muted); }
+.engine .engine, .engine .field-help, .engine .code { margin-top: 0; }
+.engine .code pre { padding-top: 12px; }
+.group-head { padding: 16px 0 0; border-top: 1px solid var(--border); } .group-head h3 { font-size: 17px; }
+.surface { margin-top: 12px; padding: 14px 16px 16px; border: 1px solid var(--border); border-radius: 12px; } .surface:last-child { margin-bottom: 16px; }
+.learner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-top: 10px; }
+.spin { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
+@keyframes turn { to { transform: rotate(360deg); } }
 .soft.warn { background: var(--ask-soft); color: var(--ask); } .soft.warn p { color: inherit; }
 .set > .soft + * { margin-top: 12px; }
 .mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; margin-top: 14px; }
@@ -1463,8 +1534,6 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 6px 8px; }
 .care { margin-top: 9px; font-size: 13.5px; }
 .care summary, .plain summary { display: inline-block; padding: 3px 0; cursor: pointer; color: var(--accent); font-weight: 600; font-size: 13.5px; }
-.care dl { display: grid; grid-template-columns: 62px 1fr; gap: 4px 10px; margin-top: 4px; color: var(--muted); }
-.care dt { color: var(--text); font-weight: 600; }
 .steps { display: grid; gap: 12px; margin: 12px 0 0; padding: 0; list-style: none; counter-reset: n; }
 .steps > li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 0 10px; counter-increment: n; font-size: 14px; }
 .steps > li::before { content: counter(n); display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--surface-2); font-size: 12.5px; font-weight: 650; }
@@ -1512,6 +1581,7 @@ button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--a
 .inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
 .inline-form .text-input, .inline-form .select-input { flex: 1 1 200px; width: auto; }
 .text-input, .select-input, .textarea-input { width: 100%; min-height: 40px; padding: 7px 11px; border-radius: var(--r); background: var(--bg); border: 1px solid var(--border); font-size: 14.5px; }
+.select-input { appearance: none; padding-right: 34px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: right 18px center, right 13px center; background-size: 5px 5px; background-repeat: no-repeat; }
 .textarea-input { min-height: 96px; resize: vertical; line-height: 1.5; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 14px 22px; }
 .field-label { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; font-weight: 600; margin-bottom: 5px; }
@@ -1561,6 +1631,9 @@ button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--a
 .tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .etag { font-size: 12.5px; padding: 1px 8px; border-radius: 6px; background: var(--surface-2); white-space: nowrap; }
 .etag.perm { background: var(--warn-soft); color: var(--warn); } .etag.rev { background: var(--good-soft); color: var(--good); } .etag.local-data { background: var(--violet-soft); color: var(--violet); }
+.tool-calls { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
+.tool-call { display: grid; grid-template-columns: 124px minmax(0, 1fr); gap: 4px 12px; align-items: start; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.tool-call > .etag { justify-self: start; } .tool-call .tags { margin-top: 5px; }
 .swap-list { display: grid; gap: 6px; list-style: none; margin: 0; padding: 0; }
 .swap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: 14px; }
 .swap-kind { flex: 0 0 118px; font-size: 13px; color: var(--muted); }
@@ -1660,6 +1733,7 @@ footer.foot { margin-top: 30px; color: var(--muted); font-size: 13px; display: f
   .legend-rows > div { grid-template-columns: 46px 1fr; } .legend-rows .cue { grid-column: 2; }
   .bar-row { grid-template-columns: 112px 1fr 36px; }
   .danger-row .seg { width: 100%; grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
+  .tool-call { grid-template-columns: minmax(0, 1fr); } .surface { padding: 12px 12px 14px; }
   .thread-detail { padding: 14px; } .swap-kind { flex-basis: 100%; margin-bottom: -2px; }
   .adv-body { padding-left: 0; }
 }
@@ -1709,19 +1783,20 @@ _DASHBOARD_JS = r"""
   var VERDICT_META = {
     blocked: { label: "Stopped", cls: "b-blocked" },
     kept_local: { label: "Kept local", cls: "b-local" },
-    schema_sql: { label: "Table layout only", cls: "b-schema" },
+    schema_sql: { label: "Local Math", cls: "b-schema" },
     airlock_cloud: { label: "Sent (masked)", cls: "b-cloud" },
     error: { label: "Error", cls: "b-error" }
   };
 
   // Plain words for internal values. The audit log and other server text can still use the internal names.
-  var TIER_WORDS = { tier0_schema_exec: "Table layout only", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
+  var TIER_WORDS = { tier0_schema_exec: "Local Math (column names only)", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
   var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Private (STRICT)" };
   var PROMISE_WORDS = { local_zero_egress: "0 bytes sent", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
   var STEP_WORDS = { staged: "waits for your OK", strip: "words removed", send: "sent after your OK", local: "answered here", cancel: "cancelled" };
   var PLAIN_TERMS = [
     [/\bAirlock-pseudonymized\b/g, "masked"], [/\b(?:Local )?Airlock\b/g, "Privacy Shield"], [/\bControl Center\b/g, "Privacy Shield"],
-    [/\blocal reconciler review\b/gi, "Local review"], [/\bstaged proposal\b/gi, "pending changes"], [/\bre-hydrated\b/gi, "restored"]
+    [/\blocal reconciler review\b/gi, "Local review"], [/\bstaged proposal\b/gi, "pending changes"], [/\bre-hydrated\b/gi, "restored"],
+    [/\bwith SSRF guard\b/gi, "with an address safety check"], [/\bon (?:the )?masked mirror\b/gi, "on the Masked Mirror"]
   ];
 
   var LABEL_WORDS = {
@@ -1742,7 +1817,6 @@ _DASHBOARD_JS = r"""
     namesSent: { text: "Names may be sent", cls: "b-warn" },
     upload: { text: "Uploads without asking", cls: "b-warn" },
     missing: { text: "Not available yet", cls: "b-off" },
-    driver: { text: "Optional driver", cls: "b-off" },
     sync: { text: "Sync needed", cls: "b-ask" }
   };
 
@@ -1811,51 +1885,49 @@ _DASHBOARD_JS = r"""
     ],
     connectors: [
       {
-        title: "Personal Chats", icon: "chat", desc: "WhatsApp, Telegram and other messages.",
+        title: "Personal Chats", icon: "chat", desc: "WhatsApp, Telegram and other messages. Link your chat app once on this computer. Your AI reads messages and never sends one by itself.",
         controls: [{ key: "comms_personal_mode", says: true, label: "When may AI read personal chats?", options: [
           { values: ["off"], label: "Never", trade: "Personal chats stay blocked. Only work mail/Slack are searched.", p: 3, c: 1 },
           { values: ["ask_first"], label: "Ask each time", trade: "The AI can request a lookup and pauses for your OK before reading.", p: 3, c: 2 },
           { values: ["on_demand"], label: "Allow (masked)", trade: "The AI can search personal chats when needed. Names and details are masked locally first, and background digests still exclude personal chats.", p: 2, c: 3 }
-        ] }],
-        care: { setup: "Link your chat app once, on this computer.", keep: "A phone can sign a linked device out after some weeks. Link it again when chats stop coming in.", limit: "Your AI reads messages. It never sends one by itself." }
+        ] }]
       },
       {
-        title: "Web Search", icon: "find", desc: "Public facts from the internet.",
-        controls: [{ key: "web_search_policy_mode", label: "How should web search work?", options: [
-          { values: ["off"], label: "Off", trade: "No search words leave. Answers can be out of date.", p: 3, c: 1 },
-          { values: ["auto_minimize"], label: "Search privately", trade: "Private details are removed first. The search service still sees the topic.", p: 2, c: 3 },
-          { values: ["confirm_first", "always_ask"], label: "Ask me first", trade: "You approve a search that draws on private data. A little slower.", p: 3, c: 2 }
-        ] }],
-        care: { setup: "DuckDuckGo works at once. For your own SearXNG, add its address in Advanced.", keep: "No care needed.", limit: "Only the search words are cleaned. The pages it finds are public text." }
-      },
+        title: "Web Search", icon: "find", engine: "web", desc: "Public facts from the internet.",
+        controls: [{ key: "web_search_policy_mode", says: true, label: "When may AI search the web?", options: [
+          { values: ["off"], label: "Off", trade: "No web search.", p: 3, c: 1 },
+          { values: ["confirm_first", "always_ask"], label: "Ask each time", trade: "Shows you the cleaned query and waits for your OK before searching.", p: 3, c: 2 },
+          { values: ["auto_minimize"], label: "Auto (cleaned queries)", trade: "Removes names and private details from the query, then searches automatically with no cookies.", p: 2, c: 3 }
+        ] }]
+      }
+    ],
+    // Two cards under one "Browser & Desktop" heading. Each keeps its own choice.
+    surfaces: [
       {
-        title: "Private Web Browser", id: "browser-title", icon: "web", desc: "Opens websites for you, also pages where you are signed in.",
+        title: "Private Web Browser", id: "browser-title", cls: "surface", icon: "web", engine: "browser", desc: "Opens websites for you, also pages where you signed in yourself.",
+        why: ["Far safer than cloud browser use", "Your cookies, signed-in pages, and screenshots never leave this computer. Privacy Shield reads pages locally, strips secrets, and masks private details into stand-ins before the cloud AI plans a step."],
         controls: [{ key: "browser_interaction_mode", label: "What may it do on websites?", options: [
           { values: ["off"], label: "Off", trade: "No websites are opened.", p: 3, c: 1 },
           { values: ["read_only"], label: "Read only", trade: "It looks, but never clicks or types.", p: 3, c: 2 },
-          { values: ["interactive_confirm"], label: "Click, ask first", trade: "It fills in forms, and asks before it sends or pays.", p: 2, c: 3 },
+          { values: ["interactive_confirm"], label: "Click, ask first", trade: "It fills in forms, and asks before it sends or pays.", p: 2, c: 2 },
           { values: ["interactive_auto"], label: "Click, auto", trade: "Works alone, and still asks before payments and sends. Mistakes are possible.", p: 1, c: 3 }
-        ] }],
-        care: { setup: "Install or link a local browser driver, such as OpenCode Browse or Playwright. Then sign in once to the sites you want it to use.", keep: "Sign in again when a site ends your session. Update the browser when it asks.", limit: "In Advanced you can limit it to a list of websites." }
+        ] }]
       },
       {
-        title: "Desktop Control", icon: "desk", tag: "driver", desc: "Sees and uses the apps on this computer. It works only after you add a desktop driver.",
+        title: "Desktop Control", id: "desktop-title", cls: "surface", icon: "desk", engine: "desktop", desc: "Sees and uses the apps on this computer. Password managers, the terminal and system settings are always blocked.",
         why: ["Far safer than cloud computer use", "Screenshots never leave this computer. Your local vision and accessibility engine reads open windows on-device, strips secrets, and masks private details into stand-ins before the cloud AI plans a step. In \u201cUse, with approval\u201d, you also approve risky steps, such as send, pay, delete, passwords and the Enter key."],
         controls: [{ key: "desktop_control_mode", label: "What may it do in your apps?", options: [
           { values: ["off"], label: "Off", trade: "Your AI cannot see your apps.", p: 3, c: 1 },
           { values: ["inspect"], label: "View only", trade: "It reads the screen, but never clicks or types.", p: 2, c: 2 },
           { values: ["interactive_confirm"], label: "Use, with approval", trade: "It clicks and types in your apps, and asks before risky steps. It can see open windows.", p: 2, c: 3 }
-        ] }],
-        care: { setup: [
-          "Install or link a local desktop driver (a host desktop driver or accessibility helper). Without one, this choice has no effect.",
-          "On macOS, open System Settings \u2192 Privacy & Security. Turn on Screen Recording and Accessibility for your terminal or AI app.",
-          "Turn these permissions on again if a macOS update resets them."
-        ], keep: "If it stops working after an update, check step 2 first.", limit: "Password managers, the terminal and system settings are always blocked." }
-      },
+        ] }]
+      }
+    ],
+    tools: [
       {
-        title: "Spreadsheets & Data", icon: "table", desc: "Questions about your tables.",
+        title: "Local Math (Calculations on your data)", icon: "table", desc: "Whenever a calculation needs to run on your numbers or tables, Privacy Shield asks the cloud AI to write the formula using only column names and fake sample rows \u2014 then runs the calculation on your real data locally on this computer. Your real rows never leave.",
         controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
-          on: "Totals and filters run here, so raw rows never leave. Trade-off: exact answers, less free text about rows.",
+          on: "Trade-off: exact answers, less free text about rows.",
           off: "Your AI may read masked rows. Trade-off: richer answers, but masked rows leave this computer." }]
       },
       {
@@ -1878,8 +1950,8 @@ _DASHBOARD_JS = r"""
         ],
         controls: [{ key: "strict_file_policy", label: "Questions about Private Files", view: "picks", two: true, options: [
           { values: ["auto_local"], label: "Local LLM", icon: "chip", trade: "0 cloud bytes. Weaker answers than a frontier model.", p: 3, c: 2 },
-          { values: ["route_zdr"], label: "Zero-Data-Retention API", icon: "zdr", trade: "Stronger answers, but names may be sent. The provider promises not to keep them.", p: 1, c: 3 },
-          { values: ["ask_case_by_case"], label: "Approve case by case", icon: "ask", trade: "Work stops until you allow that one note.", p: 2, c: 1 },
+          { values: ["route_zdr"], label: "Zero-Data-Retention API", icon: "zdr", trade: "Stronger answers, but names may be sent. The provider promises not to keep them.", p: 2, c: 3 },
+          { values: ["ask_case_by_case"], label: "Approve case by case", icon: "ask", trade: "Pauses first. If you approve that note, Privacy Shield masks names and sends it to your standard cloud AI (no zero-retention contract).", p: 1, c: 1 },
           { values: ["block_and_notify"], label: "Block Private Files", icon: "stop", trade: "Nothing leaves. You see which notes matched, and get no answer from them.", p: 3, c: 1 },
           { values: ["allow_masked"], label: "Mask and send to cloud", icon: "cloud", rare: true, trade: "Names are masked, but the facts in Private Files reach the cloud AI.", p: 1, c: 3 }
         ] }]
@@ -2273,19 +2345,125 @@ _DASHBOARD_JS = r"""
       // A card with one switch of the same name shows that name once, next to the switch.
       var lead = card.controls[0].type === "switch" && card.controls[0].label === card.title;
       root.appendChild(el("section", { class: "set" + (card.cls ? " " + card.cls : ""), "aria-label": card.title }, [
-        lead ? null : el("div", { class: "set-head" }, [card.icon ? icon(card.icon) : null, el("h3", { id: card.id, tabindex: card.id ? "-1" : null, text: card.title }), card.tag ? badge(card.tag) : null]),
+        lead ? null : el("div", { class: "set-head" }, [card.icon ? icon(card.icon) : null, el(card.cls === "surface" ? "h4" : "h3", { id: card.id, tabindex: card.id ? "-1" : null, text: card.title })]),
         card.desc && !lead ? el("p", { class: "set-desc", text: card.desc }) : null,
+        card.engine ? ENGINES[card.engine]() : null,
         card.why ? el("div", { class: "soft why" }, [el("div", { class: "set-head" }, [icon("shield"), card.why[0]]), el("p", { text: card.why[1] })]) : null,
         card.guide ? el("div", { class: "soft guide" }, [el("div", { class: "set-head" }, "Which should I choose?"), el("dl", null, card.guide.map(function (g) { return el("div", null, [el("dt", { text: g[0] }), el("dd", { text: g[1] })]); }))]) : null,
         card.tags ? el("div", { class: "tags", style: "margin-top:7px" }, card.tags.map(function (t) { return el("span", { class: "etag mono", text: t }); })) : null
-      ].concat(card.controls.map(function (c) { return c.type === "switch" ? buildSwitch(c, lead ? card : null) : buildChoice(c, card); }), card.care ? careNote(card.care) : null)));
+      ].concat(card.controls.map(function (c) { return c.type === "switch" ? buildSwitch(c, lead ? card : null) : buildChoice(c, card); }))));
     });
   }
-  function careNote(care) {
-    return el("details", { class: "care" }, [el("summary", { text: "Setup and care" }), el("dl", null, [
-      el("dt", { text: "Set up" }), el("dd", null, Array.isArray(care.setup) ? el("ol", { class: "steps" }, care.setup.map(function (t) { return el("li", null, el("div", { text: t })); })) : care.setup), el("dt", { text: "Care" }), el("dd", { text: care.keep }), el("dt", { text: "Good to know" }), el("dd", { text: care.limit })
-    ])]);
+
+  // ---- Engine, driver and model: the first thing on a Safe Tool card ----
+
+  var OTHER_MODEL = "__other__";
+  var TONES = { "is-good": "b-local", "is-ask": "b-ask", "is-warn": "b-warn", "is-idle": "b-off" };
+  var RUN_WORDS = { online: "Running", degraded: "Selected model not loaded", offline: "Not running" };
+  var WEB_ENGINES = [["duckduckgo", "DuckDuckGo", "built-in, no key"], ["searxng", "SearXNG", "self-hosted"], ["brave", "Brave Search", "API key"]];
+  var BROWSER_INSTALL = "npm install -g playwright && playwright install chromium";
+
+  function capability(name) { var c = (ctrl.capabilities || {})[name]; return c && typeof c === "object" ? c : null; }
+  function setPill(node, text, tone) { node.className = "badge " + TONES[tone]; node.textContent = text; }
+  function driverPill(node, available) {
+    if (typeof available !== "boolean") setPill(node, "Not checked yet", "is-idle");
+    else setPill(node, available ? "\u2713 Installed" : "Not installed", available ? "is-good" : "is-ask");
   }
+  function versionText(v) { var m = /\d+(?:\.\d+)+[\w.-]*/.exec(String(v || "")); return m ? "v" + m[0] : ""; }
+  function engineRow(label, pill, id) { return el("div", { class: "engine-head" }, [el(id ? "label" : "span", { "for": id || null, text: label }), pill]); }
+
+  function loadCapabilities() {
+    return request(controlApiBase + "/capabilities", undefined, true).then(function (data) {
+      ctrl.capabilities = data;
+      syncControls();
+      renderTips();
+    }, function () { return refreshLive(true); });
+  }
+
+  // Lists the models that your model app reports, and keeps the saved one. "Other model" takes any model ID.
+  function modelPicker(label, key, service, help) {
+    var typing = false, pill = el("span"), id = "pick-" + key;
+    var other = el("input", { type: "text", class: "text-input", hidden: true, autocomplete: "off", spellcheck: "false", "aria-label": label + ", model ID", placeholder: "Model ID, as your model app shows it", onchange: function () {
+      var name = other.value.trim();
+      if (!name) return;
+      typing = false;
+      onChange(key, name);
+      sync();
+    } });
+    var sel = el("select", { class: "select-input", id: id, "data-model-picker": key, onchange: function () {
+      typing = sel.value === OTHER_MODEL;
+      if (!typing && sel.value) onChange(key, sel.value);
+      sync();
+      if (typing) { other.value = ""; other.focus(); }
+    } });
+    function sync() {
+      var reason = lockReason(key), saved = String(ctrl.settings[key] || ""), h = healthOf(service);
+      var found = textList(((ctrl.model_health || {})[service] || {}).models), names = unique([saved].concat(found, textList((ctrl.models_catalog || {})[service + "_models"])));
+      fill(sel, (saved ? [] : [el("option", { value: "", text: "Choose a model" })]).concat(names.map(function (n) {
+        return el("option", { value: n, text: n + (found.length && found.indexOf(n) === -1 ? " (not found now)" : "") });
+      }), el("option", { value: OTHER_MODEL, text: "Other model\u2026" })));
+      sel.value = typing ? OTHER_MODEL : saved;
+      sel.disabled = other.disabled = Boolean(reason);
+      sel.title = reason;
+      other.hidden = !typing;
+      setPill(pill, (!probing && RUN_WORDS[h.status]) || h.text, h.cls);
+    }
+    syncers.push(sync);
+    return el("div", { class: "engine", "data-engine": key }, [engineRow(label, pill, id), sel, other, help ? el("p", { class: "field-help", text: help }) : null]);
+  }
+
+  var ENGINES = {
+    web: function () {
+      var pill = el("span"), note = el("p", { class: "field-help" }), address = liveText("SearXNG address", "searxng_url", "Only this computer or your private network is accepted.");
+      var sel = el("select", { class: "select-input", id: "pick-web_search_backend", onchange: function () { onChange("web_search_backend", sel.value); } }, WEB_ENGINES.map(function (e) {
+        return el("option", { value: e[0], text: e[1] + " (" + e[2] + ")" });
+      }));
+      syncers.push(function () {
+        var now = ctrl.settings.web_search_backend || "duckduckgo", offered = textList((capability("web_search") || {}).backends), reason = lockReason("web_search_backend");
+        [].forEach.call(sel.options, function (o) { o.disabled = Boolean(offered.length) && offered.indexOf(o.value) === -1 && o.value !== now; });
+        sel.value = now;
+        sel.disabled = Boolean(reason);
+        sel.title = reason;
+        address.hidden = now !== "searxng";
+        note.hidden = now !== "brave";
+        note.textContent = "Brave Search works only after you save your API key in your host setup on this computer.";
+        if (now === "searxng") setPill(pill, ctrl.settings.searxng_url ? "Address saved" : "Needs an address", ctrl.settings.searxng_url ? "is-good" : "is-ask");
+        else if (now === "brave") setPill(pill, "Needs an API key", "is-ask");
+        else setPill(pill, "\u2713 Built-in", "is-good");
+      });
+      return el("div", { class: "engine", "data-engine": "web_search_backend" }, [engineRow("Search engine", pill, "pick-web_search_backend"), sel, address, note]);
+    },
+    browser: function () {
+      var pill = el("span"), name = el("div", { class: "engine-name" }), missing = el("div", { class: "engine" }), handoff = el("p", { class: "field-help" });
+      syncers.push(function () {
+        var d = capability("browser_driver"), available = d ? d.available === true : (ctrl.capabilities || {}).browser_driver_available, version = versionText((d || {}).version);
+        driverPill(pill, available);
+        fill(name, [el("strong", { text: available ? String((d || {}).name || "Local browser driver") : "OpenCode Browse or Playwright" }), available && version ? el("span", { class: "mono", text: version }) : null]);
+        fill(missing, available === false ? [
+          el("p", { class: "field-help", text: "Without a driver no page opens. Run this once in your terminal:" }), copyBox(String((d || {}).install_command || BROWSER_INSTALL), "browser driver install command"),
+          liveWritable ? el("div", null, el("button", { type: "button", class: "link-btn", text: "Check again", onclick: function () { loadCapabilities().catch(showError); } })) : null
+        ] : []);
+        missing.hidden = available !== false;
+        // The one case where a page can go to a cloud AI without a question. It is a choice in Advanced.
+        handoff.hidden = ctrl.settings.browser_canvas_handoff_mode !== "allow_frontier";
+        handoff.textContent = "Exception: in Advanced you allow cloud help for visual pages, such as Google Docs and Miro.";
+      });
+      return el("div", { class: "engine", "data-engine": "browser_driver" }, [engineRow("Browser driver", pill), name, missing, handoff]);
+    },
+    desktop: function () {
+      var pill = el("span"), name = el("div", { class: "engine-name" }), hint = el("p", { class: "field-help", text: "This works only with a desktop driver. On macOS, open System Settings \u2192 Privacy & Security and turn on Screen Recording and Accessibility for your terminal or AI app. Turn them on again if a macOS update resets them." });
+      syncers.push(function () {
+        var d = capability("desktop_driver"), version = versionText((d || {}).version);
+        driverPill(pill, d ? d.available === true : undefined);
+        fill(name, [el("strong", { text: "macOS Accessibility & Screen Recording" }), version ? el("span", { class: "mono", text: version }) : null]);
+        hint.hidden = Boolean(d && d.available === true);
+      });
+      return el("div", null, [
+        modelPicker("Local Vision model", "local_vision_model", "local_vision", "Reads the screen on this computer. The same model reads your images."),
+        el("div", { class: "engine", "data-engine": "desktop_driver" }, [engineRow("Desktop driver", pill), name, hint])
+      ]);
+    }
+  };
 
   // One choice from a short list: large picks with their trade-off, or a compact row with the trade-off of the current choice.
   function buildChoice(c, card) {
@@ -3083,6 +3261,8 @@ _DASHBOARD_JS = r"""
       rowsEl
     ]));
 
+    root.appendChild(learnerCard());
+
     syncers.push(function () {
       var policies = ctrl.settings.entity_policies || {}, canMask = supports("entity_policies"), canStrip = supports("custom_strip_terms"), list = getWords();
       fillKeep(rowsEl, tunableLabels().map(function (lbl) {
@@ -3112,6 +3292,45 @@ _DASHBOARD_JS = r"""
       }));
       countEl.textContent = !canStrip ? lockReason("custom_strip_terms") : (list.length ? list.length + " of 100 words" : "No words yet. Separate more than one word with a comma.");
     });
+  }
+
+  // Optional local model that reads your notes at night and teaches the Entity Masker new names.
+  var learning = false;
+  function runLearner() {
+    if (learning) return;
+    learning = true;
+    syncControls();
+    request(controlApiBase + "/gliner/run", {}).then(function (data) {
+      if (data.ok === false) throw new Error("Name learning did not finish.");
+      var added = Number(data.new_names_added || 0);
+      showToast(added ? plural(added, "new name", "new names") + " learned" : "Name learning is done. No new names found.", false);
+    }).catch(function (err) {
+      if (err.status === 409) showToast("Name learning is already running. The status changes when it is done.", false);
+      else showToast({ 404: "Your Privacy Shield version does not support this yet.", 501: "Local GLiNER is not set up on this computer yet." }[err.status] || err.message, true);
+    }).then(loadCapabilities).catch(function () { /* the next refresh tries again */ }).then(function () {
+      learning = false;
+      syncControls();
+    });
+  }
+  function learnerCard() {
+    var pill = el("span"), facts = el("div", { class: "facts", role: "status" }), btn = el("button", { type: "button", class: "btn", id: "gliner-run", text: "Run now", onclick: runLearner });
+    syncers.push(function () {
+      var g = capability("gliner_learner"), last = friendlyTime((g || {}).last_run_at);
+      if (!g) setPill(pill, BADGES.missing.text, "is-idle");
+      else if (!g.installed) setPill(pill, "Not installed", "is-idle");
+      else setPill(pill, g.scheduled ? "Scheduled nightly" : "Installed", "is-good");
+      if (learning) fill(facts, [el("span", { class: "spin", "aria-hidden": "true" }), el("span", { text: "Reading your notes on this computer\u2026" })]);
+      else fill(facts, !g || !g.installed ? [el("span", { text: "Your Entity Masker works without it." })]
+        : [el("span", { text: "Last run: " + (last || "not yet") }), el("span", null, el("strong", { text: plural(Number(g.learned_count || 0), "name", "names") + " learned" }))]);
+      btn.hidden = !liveWritable || !(learning || (g && g.can_run_now === true));
+      btn.setAttribute("aria-disabled", String(learning));
+      btn.textContent = learning ? "Running\u2026" : "Run now";
+    });
+    return el("section", { class: "set", "aria-label": "Nightly Name Learning (Local GLiNER)", "data-part": "gliner" }, [
+      el("div", { class: "set-head" }, [icon("chip"), el("h3", { text: "Nightly Name Learning (Local GLiNER)" }), pill]),
+      el("p", { class: "set-desc", text: "Your fast Entity Masker runs live in under 1 ms. Optional local GLiNER scans your notes overnight on this computer (0 cloud bytes) to teach it new names." }),
+      el("div", { class: "learner" }, [facts, btn])
+    ]);
   }
 
   // ---- Stage 4: Local LLM ----
@@ -3146,6 +3365,7 @@ _DASHBOARD_JS = r"""
       return Promise.resolve();
     }
     probing = true;
+    syncControls();
     renderHealth();
     // An address you just typed must be saved before the test uses it.
     return saveQueue.then(function () { return request(controlApiBase + "/models/probe"); }).then(function (data) {
@@ -3153,14 +3373,14 @@ _DASHBOARD_JS = r"""
       ctrl.model_health = data;
       var h = healthOf("local_chat");
       if (!quiet) showToast(h.status === "online" ? "Local LLM answers. " + h.text + "." : "Local LLM: " + h.text.toLowerCase() + ".", h.status !== "online");
-    }, function (err) { probing = false; if (!quiet) showError(err); }).then(function () { renderHealth(); renderTips(); drawLoop(); });
+    }, function (err) { probing = false; if (!quiet) showError(err); }).then(function () { syncControls(); renderHealth(); renderTips(); });
   }
 
   function renderHealth() {
     var chat = healthOf("local_chat"), checked = (ctrl.model_health || {}).checked_at;
-    fill(byId("llm-status"), [healthLine("local_chat"), el("span", { class: "small muted", text: checked ? "Checked " + friendlyTime(checked) : "" })]);
+    fill(byId("llm-status"), [healthLine("local_chat"), checked ? el("span", { text: "Checked " + friendlyTime(checked) }) : null]);
     byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
-      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network." }[chat.status] || "Start your model app, then test again. Until then questions about Private Files stop, with 0 bytes sent.");
+      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Private Files stop, with 0 bytes sent.");
     byId("probe-btn").setAttribute("aria-disabled", String(probing));
     if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1).map(function (s) {
       return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
@@ -3170,9 +3390,7 @@ _DASHBOARD_JS = r"""
 
   function buildLocalLlm() {
     var url = liveText("Address", "local_chat_url", "Only this computer or your private network is accepted.");
-    var model = liveText("Model ID", "local_chat_model", "The name your model app shows.", function () {
-      return (((ctrl.model_health || {}).local_chat || {}).models || []).concat((ctrl.models_catalog || {}).local_chat_models || []);
-    });
+    byId("local-llm-model").appendChild(modelPicker("Model", "local_chat_model", "local_chat"));
     var setup = el("details", { class: "care", id: "llm-setup" }, [el("summary", { text: "Set up in 3 steps" }), el("ol", { class: "steps" }, [
       el("li", null, el("div", null, ["Pick a model that fits your memory.", el("table", { class: "ram" }, RAM_ROWS.map(function (r) {
         return el("tr", null, [el("th", { scope: "row", text: r[0] }), el("td", null, [el("b", { text: r[1] }), r[2]])]);
@@ -3180,9 +3398,9 @@ _DASHBOARD_JS = r"""
       el("li", null, el("div", null, ["Start it in your model app. Select the app to fill in its usual address.", el("div", { class: "filters" }, LOCAL_APPS.map(function (a) {
         return el("button", { type: "button", class: "chip", text: a[0], onclick: function () { save({ local_chat_url: a[1] }, { message: a[0] + " address saved" }); } });
       }))])),
-      el("li", null, el("div", null, ["Write the model ID below, then press Test Connection."]))
+      el("li", null, el("div", null, ["Choose the model at the top of this card, then press Test Connection."]))
     ])]);
-    byId("local-llm-root").appendChild(el("div", null, [setup, el("div", { class: "fields control" }, [url, model])]));
+    byId("local-llm-root").appendChild(el("div", null, [setup, el("div", { class: "control" }, url)]));
     if (healthOf("local_chat").status && healthOf("local_chat").status !== "online") setup.open = true;
   }
 
@@ -3583,7 +3801,7 @@ _DASHBOARD_JS = r"""
   var threadLimit = 30;
   var PRODUCT_WORDS = {
     sandbox: "Notes, code and files", connector: "Messages, web and apps", ops: "Background work", vault_airlock: "Notes", airlock_proxy: "Questions from your AI agent", private_connector: "Private messages",
-    private_ops: "Background work", schema_sql: "Tables"
+    private_ops: "Background work", schema_sql: "Local Math", safe_tool: "Safe Tools"
   };
 
   // Newer gateways group the log themselves. Older ones answer "not found", and the page then groups its own copy.
@@ -3633,15 +3851,36 @@ _DASHBOARD_JS = r"""
     if (latency === undefined) latency = more.latency_ms;
     return {
       trace: String(firstOf(ev, ["trace_id", "event_id"]) || ""), time: String(firstOf(ev, ["timestamp", "created_at"]) || ""), model: String(firstOf(ev, ["model", "selected_model"]) || more.selected_model || ""),
-      verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: plain(ev.summary || ev.status),
+      verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: plain(ev.summary || ev.kept_local_summary || ev.status),
       items: Math.max(Number(ev.items_protected || 0), sum(perm) + sum(rev)), rows: Number(firstOf(ev, ["table_rows_kept_local"]) || more.table_rows_kept_local || 0), messages: Number(firstOf(ev, ["private_messages_filtered"]) || more.private_messages_filtered || 0),
       level: [ev.sensitivity, more.sensitivity].filter(function (v) { return has(LEVEL_WORDS, v); })[0] || "", gate: String(ev.gate_action || more.gate_action || ""),
-      question: String(ev.question || ""), code: String(ev.error_code || more.error_code || ""), leakOk: ev.leak_guard_passed !== false, perm: perm, rev: rev, hidden: hidden, group: String(firstOf(ev, ["thread_key", "thread_id", "session_id"]) || "")
+      question: String(ev.question || ""), code: String(ev.error_code || more.error_code || ""), leakOk: ev.leak_guard_passed !== false, perm: perm, rev: rev, hidden: hidden, tool: String(ev.tool_name || ""), calls: ev.tool_name ? [ev] : (Array.isArray(ev.tool_calls) ? ev.tool_calls : []), group: String(firstOf(ev, ["thread_key", "thread_id", "session_id"]) || "")
     };
+  }
+
+  // Safe Tool calls hold counts and a fixed sentence only. Equal calls become one row.
+  function callList(raw) {
+    var rows = [], seen = Object.create(null);
+    (Array.isArray(raw) ? raw : []).slice(0, 50).forEach(function (c) {
+      var name = c && typeof c === "object" ? String(c.tool_name || "") : "";
+      if (!name) return;
+      var row = { name: name, kept: plain(c.kept_local_summary), blocked: c.blocked === true || c.status === "blocked", failed: c.status === "error", bytes: c.bytes_outbound === undefined || c.bytes_outbound === null ? null : Number(c.bytes_outbound) || 0, model: String(c.model_used || ""), counts: {}, times: 1 };
+      Object.keys(c.hidden_counts && typeof c.hidden_counts === "object" ? c.hidden_counts : {}).forEach(function (k) { row.counts[k] = Number(c.hidden_counts[k]) || 0; });
+      var key = [name, row.kept, row.blocked, row.failed, row.model, row.bytes === null].join("|"), same = seen[key];
+      if (!same) { seen[key] = row; rows.push(row); return; }
+      same.times += 1;
+      if (row.bytes !== null) same.bytes += row.bytes;
+      Object.keys(row.counts).forEach(function (k) { same.counts[k] = (same.counts[k] || 0) + row.counts[k]; });
+    });
+    return rows;
   }
 
   function threadFrom(turns, given) {
     given = given || {};
+    var rawCalls = Array.isArray(given.tool_calls) && given.tool_calls.length ? given.tool_calls : turns.reduce(function (list, t) { return list.concat(t.calls); }, []);
+    var calls = callList(rawCalls), requests = turns.filter(function (t) { return !t.tool; });
+    // A tool call is shown in its own list, so it is a turn only when the thread holds nothing else.
+    if (requests.length) turns = requests;
     turns.sort(function (a, b) { return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
     var last = turns[turns.length - 1] || {}, perm = {}, rev = {}, models = [], leakOk = true, bytes = 0, items = 0, rows = 0, messages = 0;
     turns.forEach(function (t) {
@@ -3654,6 +3893,7 @@ _DASHBOARD_JS = r"""
       rows += t.rows;
       messages += t.messages;
     });
+    bytes = Math.max(Number(firstOf(given, ["total_bytes_outbound"]) || bytes), calls.reduce(function (n, c) { return n + (c.bytes || 0); }, 0));
     perm = firstOf(given, ["permanently_removed", "permanently_removed_counts"]) || perm;
     rev = firstOf(given, ["reversibly_masked", "reversibly_masked_counts"]) || rev;
     var prod = last.product || textList(given.products)[0] || "";
@@ -3669,7 +3909,7 @@ _DASHBOARD_JS = r"""
       key: String(firstOf(given, ["thread_key", "thread_id"]) || (turns[0] || {}).group || (turns[0] || {}).trace || "thread"),
       label: title,
       start: String(given.started_at || (turns[0] || {}).time || ""), last: String(given.last_at || last.time || ""), count: Number(firstOf(given, ["request_count", "turn_count"]) || turns.length),
-      bytes: Number(firstOf(given, ["total_bytes_outbound"]) || bytes), perm: perm, rev: rev, items: Number(given.total_items_protected || 0) || Math.max(items, sum(perm) + sum(rev)),
+      bytes: bytes, calls: calls, perm: perm, rev: rev, items: Number(given.total_items_protected || 0) || Math.max(items, sum(perm) + sum(rev)),
       rows: Number(given.table_rows_kept_local || 0) || rows, messages: Number(given.private_messages_filtered || 0) || messages, level: level,
       models: textList(given.models).length ? textList(given.models) : models, product: prod, leakOk: given.leak_guard_passed === undefined ? leakOk : given.leak_guard_passed !== false, turns: turns
     };
@@ -3714,15 +3954,15 @@ _DASHBOARD_JS = r"""
     if (threadFilter === "hidden" && !t.items) return false;
     if (threadFilter === "sent" && !t.bytes) return false;
     if (threadFilter === "local" && t.bytes) return false;
-    if (threadFilter === "stopped" && !t.turns.some(function (x) { return x.verdict === "blocked" || !x.leakOk; })) return false;
+    if (threadFilter === "stopped" && !t.turns.some(function (x) { return x.verdict === "blocked" || !x.leakOk; }) && !t.calls.some(function (c) { return c.blocked; })) return false;
     if (!threadSearch) return true;
-    return [t.label, t.key, t.models.join(" "), PRODUCT_WORDS[t.product] || t.product, Object.keys(t.perm).concat(Object.keys(t.rev)).map(function (k) { return k + " " + words(k); }).join(" "),
+    return [t.label, t.key, t.models.join(" "), t.calls.map(function (c) { return c.name + " " + c.kept; }).join(" "), PRODUCT_WORDS[t.product] || t.product, Object.keys(t.perm).concat(Object.keys(t.rev)).map(function (k) { return k + " " + words(k); }).join(" "),
       t.turns.map(function (x) { return x.summary + " " + x.trace + " " + x.hidden.map(function (h) { return h.placeholder; }).join(" "); }).join(" ")
     ].join(" ").toLowerCase().indexOf(threadSearch.toLowerCase()) !== -1;
   }
 
   function verdictBadge(v) { var m = VERDICT_META[v] || VERDICT_META.kept_local; return el("span", { class: "badge " + m.cls, text: m.label }); }
-  function routeBadge(v) { var m = VERDICT_META[v]; return el("span", { class: "badge " + m.cls, text: { airlock_cloud: "Sent", kept_local: "Local", schema_sql: "Layout" }[v] || m.label }); }
+  function routeBadge(v) { var m = VERDICT_META[v]; return el("span", { class: "badge " + m.cls, text: { airlock_cloud: "Sent", kept_local: "Local", schema_sql: "Local Math" }[v] || m.label }); }
   function leakBadge(t) {
     return t.leakOk ? el("span", { class: "is-good", text: "\u2713 leak check" })
       : el("span", { class: "is-warn", text: t.bytes ? "leak check failed" : "leak stopped" });
@@ -3759,13 +3999,13 @@ _DASHBOARD_JS = r"""
 
   var TOOL_SOURCES = {
     search_comms: "Personal & work messages", search_threads: "Earlier AI conversations", read_image: "Images & Screenshots", web_search: "Web Search", web_fetch: "Web pages", web_browse: "Private Web Browser",
-    desktop_act: "Desktop Control", sandbox_exec: "Sandbox"
+    desktop_act: "Desktop Control", sandbox_exec: "Sandbox", analyze_table: "Local Math", spawn_subagent: "Subagents", get_calendar: "Calendar", propose_action: "Built-in actions"
   };
   var KEPT_SOURCES = {
-    private_connector: "Personal & work messages", connector: "Messages, web and apps", private_ops: "Background work", ops: "Background work", schema_sql: "Local table query", sandbox: "Sandbox", vault_airlock: "Notes"
+    private_connector: "Personal & work messages", connector: "Messages, web and apps", private_ops: "Background work", ops: "Background work", schema_sql: "Local Math", sandbox: "Sandbox", vault_airlock: "Notes"
   };
   // A gateway tool runs here, but your AI agent gets its masked result. So "100% on your device" would be wrong for it.
-  function toolOf(x) { return (/^MCP ([a-z_]+):/.exec(x.summary) || [])[1] || (x.model === "ai-privacy-kit-mcp" ? "tool" : ""); }
+  function toolOf(x) { return x.tool || (/^MCP ([a-z_]+):/.exec(x.summary) || [])[1] || (x.model === "ai-privacy-kit-mcp" ? "tool" : ""); }
   function waits(x) { return /^(?:staged|strip|cancel)$/.test(x.gate); }
   function sourceOf(x) {
     if (x.product === "vault_airlock" && x.level === "strict") return "Private Files";
@@ -3818,6 +4058,27 @@ _DASHBOARD_JS = r"""
     return threadRoute(t) === "blocked" ? "Privacy Shield stopped this request." + (t.bytes ? "" : " 0 bytes left this computer.") : "No private details were found in this thread.";
   }
 
+  // These tools contact a website, so "0 bytes sent" would not be the full story for them.
+  var PUBLIC_WEB = { web_search: 1, web_fetch: 1, web_browse: 1 };
+  function toolCalls(t) {
+    if (!t.calls.length) return t.turns.some(toolOf) ? el("p", { class: "small muted", text: "This older thread has no list of Safe Tool calls." }) : null;
+    return el("section", { "data-part": "tool-calls", "aria-label": "Safe Tools & what stayed hidden" }, [
+      el("h4", { text: "Safe Tools & what stayed hidden" }),
+      el("ul", { class: "tool-calls" }, t.calls.map(function (c) {
+        var tags = countTags(c.counts, "rev");
+        if (tags.length) tags.unshift(el("span", { class: "small muted", text: "Hidden:" }));
+        if (c.blocked) tags.push(el("span", { class: "badge b-blocked", text: "Blocked" }));
+        if (c.failed) tags.push(el("span", { class: "badge b-error", text: "Error" }));
+        if (c.bytes === 0 && (c.blocked || !PUBLIC_WEB[c.name])) tags.push(el("span", { class: "badge b-local", title: "The tool sent nothing itself. Your AI gets only the masked result.", text: "0 bytes sent" }));
+        else if (c.bytes) tags.push(el("span", { class: "badge b-cloud", text: fmtBytes(c.bytes) + " sent, cleaned first" }));
+        return el("li", { class: "tool-call", "data-tool": c.name }, [
+          el("span", { class: "etag mono", title: TOOL_SOURCES[c.name] || "Safe Tool", text: c.name + (c.times > 1 ? " \u00d7" + c.times : "") }),
+          el("div", null, [el("div", { text: c.kept || "Ran on this computer." }), tags.length ? el("div", { class: "tags" }, tags) : null])
+        ]);
+      }))
+    ]);
+  }
+
   function threadDetail(t) {
     if (!t) return [el("p", { class: "muted", text: "Select a thread to see what was hidden in it." })];
     var gone = uniqueItems(t, "stripped"), masked = uniqueItems(t, "masked"), nPerm = sum(t.perm), nRev = sum(t.rev), kept = threadRoute(t) === "kept_local", tags = localTags({ messages: t.messages, rows: t.rows });
@@ -3829,7 +4090,9 @@ _DASHBOARD_JS = r"""
           el("span", { text: product(t.product) }), el("span", null, el("strong", { text: sentText(t.bytes) })), leakBadge(t)
         ])
       ]),
-      kept ? keptBox(t) : (nPerm || nRev || tags.length ? el("p", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : el("p", { class: "muted small", text: noDetails(t) })),
+      kept ? keptBox(t) : null,
+      toolCalls(t),
+      kept ? null : (nPerm || nRev || tags.length ? el("p", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : el("p", { class: "muted small", text: noDetails(t) })),
       !kept && tags.length ? el("div", { class: "tags" }, tags) : null,
       !kept && !t.turns.some(function (x) { return x.question; }) && t.turns.length ? el("p", { class: "small", text: t.turns[t.turns.length - 1].summary }) : null,
       nPerm ? el("div", { "data-part": "stripped" }, [
@@ -3892,7 +4155,7 @@ _DASHBOARD_JS = r"""
   function clearShieldLog() {
     function cleared(text) {
       state.shield_events = [];
-      if (activity.threads) activity.threads.forEach(function (t) { (t.events || []).forEach(function (ev) { ev.hidden_items = []; }); });
+      if (activity.threads) activity.threads.forEach(function (t) { t.tool_calls = []; (t.events || []).forEach(function (ev) { ev.hidden_items = []; }); });
       renderActivity();
       showToast(text, false);
     }
@@ -3925,7 +4188,7 @@ _DASHBOARD_JS = r"""
     var step = plotW / days.length, barW = Math.max(12, Math.min(38, step * 0.58));
     days.forEach(function (d, i) {
       var x = L + i * step + (step - barW) / 2, y = base, g = svgEl("g");
-      g.appendChild(svgEl("title", {}, d.day + ": " + d.total + " requests, " + d.blocked + " stopped, " + d.kept_local + " kept local, " + d.airlock_cloud + " sent (masked), " + d.schema_sql + " table layout only, " + d.items_protected + " items hidden"));
+      g.appendChild(svgEl("title", {}, d.day + ": " + d.total + " requests, " + d.blocked + " stopped, " + d.kept_local + " kept local, " + d.airlock_cloud + " sent (masked), " + d.schema_sql + " Local Math, " + d.items_protected + " items hidden"));
       [["kept_local", "c-local"], ["schema_sql", "c-schema"], ["airlock_cloud", "c-cloud"], ["blocked", "c-blocked"], ["error", "c-error"]].forEach(function (st) {
         if (!d[st[0]]) return;
         var h = (d[st[0]] / max) * plotH;
@@ -4533,6 +4796,8 @@ _DASHBOARD_JS = r"""
     buildStrictAllowlist();
     buildSettingCards("mirror-cards", CARDS.mirror);
     buildSettingCards("connector-cards", CARDS.connectors);
+    buildSettingCards("surface-cards", CARDS.surfaces);
+    buildSettingCards("tool-cards", CARDS.tools);
     buildLocalLlm();
     buildGateway();
     buildApps();
@@ -4853,12 +5118,16 @@ def render_dashboard_html(
         eff_control_state.setdefault(
             "model_health",
             {
-                key: {"status": "online", "latency_ms": latency}
-                for key, latency in (
-                    ("local_chat", 38), ("local_embed", 9), ("local_rerank", 12), ("local_vision", 41)
+                key: {"status": "online", "latency_ms": latency, "models": list(models)}
+                for key, latency, models in (
+                    ("local_chat", 38, ("local-reader", "gemma-4-12b", "qwen-3-8b")),
+                    ("local_embed", 9, ()),
+                    ("local_rerank", 12, ()),
+                    ("local_vision", 41, ("local-vision", "gemma-4-12b-vision")),
                 )
             },
         )
+        eff_control_state.setdefault("capabilities", dict(SYNTHETIC_DEMO_CAPABILITIES))
         eff_control_state.setdefault(
             "shadow_ab_summary",
             {
@@ -4990,13 +5259,19 @@ def render_dashboard_html(
           <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Safe Tools &amp; Local LLM</h2><p>What your AI may look at outside your files. All results are masked first.</p></div>
           <div class="set" aria-label="Local LLM">
             <div class="set-head"><h3 id="local-llm-title" tabindex="-1">Local LLM</h3><button id="probe-btn" class="btn" type="button">Test Connection</button></div>
-            <p class="set-desc">Answers questions about Private Files on this computer. Trade-off: 0 bytes sent, but weaker answers than a frontier model.</p>
+            <div id="local-llm-model"></div>
+            <p class="set-desc" style="margin-top:9px">Answers questions about Private Files on this computer. Trade-off: 0 bytes sent, but weaker answers than a frontier model.</p>
             <div id="llm-status" class="status-strip" style="border:0;padding:0" role="status"></div>
             <p id="llm-help" class="inline-note"></p>
             <div id="local-llm-root"></div>
           </div>
           <div id="connector-cards"></div>
-          <div class="set filters"><span class="small muted">More detail in Advanced:</span><button id="open-connector-details" class="link-btn" type="button">search service and allowed websites</button><button id="open-image-details" class="link-btn" type="button">images and screenshots</button></div>
+          <div role="group" aria-labelledby="surface-title">
+            <div class="group-head"><h3 id="surface-title">Browser &amp; Desktop</h3><p class="set-desc">Your AI can look at websites and apps through this computer. Set each one on its own.</p></div>
+            <div id="surface-cards"></div>
+          </div>
+          <div id="tool-cards"></div>
+          <div class="set filters"><span class="small muted">More detail in Advanced:</span><button id="open-connector-details" class="link-btn" type="button">allowed websites and visual pages</button><button id="open-image-details" class="link-btn" type="button">images and screenshots</button></div>
         </section>
 
         <section class="stage" data-stage="5" aria-labelledby="stage-5-title">
@@ -5065,7 +5340,7 @@ def render_dashboard_html(
         <h3>Last 14 days</h3>
         <div class="legend">
           <span><i class="swatch c-local"></i>Kept local</span>
-          <span><i class="swatch c-schema"></i>Table layout only</span>
+          <span><i class="swatch c-schema"></i>Local Math</span>
           <span><i class="swatch c-cloud"></i>Sent (masked)</span>
           <span><i class="swatch c-blocked"></i>Stopped</span>
           <span><i class="swatch c-error"></i>Error</span>
@@ -5086,7 +5361,7 @@ def render_dashboard_html(
           <button class="chip" data-filter="kept_local" type="button">Kept local</button>
           <button class="chip" data-filter="perm_stripped" type="button">Stripped for good</button>
           <button class="chip" data-filter="airlock_cloud" type="button">Sent (masked)</button>
-          <button class="chip" data-filter="schema_sql" type="button">Table layout only</button>
+          <button class="chip" data-filter="schema_sql" type="button">Local Math</button>
           <button class="chip" data-filter="strict" type="button">Private (STRICT)</button>
         </div>
         <div class="inline-form">

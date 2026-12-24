@@ -553,8 +553,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertNotIn('el("select"', masker)
         self.assertIn("save({ entity_policies: next }", masker)
         self.assertIn("save({ custom_strip_terms: list }", masker)
-        self.assertIn('title: "Desktop Control", icon: "desk", tag: "driver"', _DASHBOARD_JS)
-        self.assertIn('driver: { text: "Optional driver"', _DASHBOARD_JS)
         for client in ("Claude Code", "Codex", "OpenCode", "T3 Code"):
             self.assertIn(f'name: "{client}"', _DASHBOARD_JS)
         for command in ("show", "set ", "strip ", "strict ", "schema"):
@@ -565,7 +563,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for number, roots in enumerate(
             (
                 ("masking-root",), ("folders-root", "folder-form-root", "folder-cards", "strict-master-root", "strict-allowlist-root"), ("mirror-cards",),
-                ("probe-btn", "local-llm-root", "connector-cards"), ("gateway-cards", "zdr-cards", "gate-cards"), ("apps-root",),
+                ("probe-btn", "local-llm-model", "local-llm-root", "connector-cards", "surface-cards", "tool-cards"), ("gateway-cards", "zdr-cards", "gate-cards"), ("apps-root",),
                 ("pending-root", "review-cards"),
             )
         ):
@@ -656,11 +654,12 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
 
     def test_desktop_control_copy_matches_what_the_safety_gate_asks(self) -> None:
-        card = _js_block('title: "Desktop Control"', 'title: "Spreadsheets & Data"')
+        card = _js_block('title: "Desktop Control"', "    tools: [")
         self.assertRegex(card, r'label: "Use, with approval".*p: 2, c: 3')
         self.assertIn("Screenshots never leave this computer.", card)
+        engine = _js_block("    desktop: function () {", "  // One choice from a short list")
         for part in ("Screen Recording", "Accessibility", "macOS update"):
-            self.assertIn(part, card)
+            self.assertIn(part, engine)
         # The gate asks for risky steps only, so the page must not promise an OK for every click.
         self.assertFalse(DesktopAgentConfig().confirm_all_mutations)
         self.assertIn("you also approve risky steps", card)
@@ -809,6 +808,109 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertIsNone(cloud_re.search(local_model), local_model)
         for cloud_model in ("gpt-4o", "gpt-5.4", "openai/gpt-5", "claude-sonnet-4", "gemini-2.5-pro", "none"):
             self.assertIsNotNone(cloud_re.search(cloud_model), cloud_model)
+
+
+    def _options(self, key: str) -> list[tuple[str, ...]]:
+        block = _js_block(f'{{ key: "{key}"', "] }]")
+        return re.findall(r'values: \["(\w+)"[^\]]*\], label: "([^"]+)".*?trade: "([^"]*)", p: (\d), c: (\d)', block)
+
+    def test_v22_web_search_goes_from_strict_to_open(self) -> None:
+        self.assertEqual(
+            self._options("web_search_policy_mode"),
+            [
+                ("off", "Off", "No web search.", "3", "1"),
+                ("confirm_first", "Ask each time", "Shows you the cleaned query and waits for your OK before searching.", "3", "2"),
+                (
+                    "auto_minimize", "Auto (cleaned queries)",
+                    "Removes names and private details from the query, then searches automatically with no cookies.", "2", "3",
+                ),
+            ],
+        )
+
+    def test_v22_privacy_dots_for_browser_and_private_file_routes(self) -> None:
+        def dots(key: str) -> dict[str, tuple[str, str]]:
+            return {o[0]: (o[3], o[4]) for o in self._options(key)}
+
+        self.assertEqual(
+            dots("browser_interaction_mode"),
+            {"off": ("3", "1"), "read_only": ("3", "2"), "interactive_confirm": ("2", "2"), "interactive_auto": ("1", "3")},
+        )
+        routes = _js_block('{ key: "strict_file_policy"', "] }]")
+        for value, privacy, convenience in (
+            ("auto_local", 3, 2), ("block_and_notify", 3, 1), ("route_zdr", 2, 3), ("ask_case_by_case", 1, 1),
+        ):
+            self.assertRegex(routes, rf'values: \["{value}"\][^\n]*p: {privacy}, c: {convenience} \}}')
+        self.assertIn("sends it to your standard cloud AI (no zero-retention contract).", routes)
+
+    def test_v22_browser_and_desktop_share_one_heading_as_two_cards(self) -> None:
+        self.assertIn('<h3 id="surface-title">Browser &amp; Desktop</h3>', self.demo)
+        surfaces = _js_block("    surfaces: [", "    tools: [")
+        self.assertEqual(re.findall(r'title: "([^"]+)"', surfaces), ["Private Web Browser", "Desktop Control"])
+        self.assertIn("Far safer than cloud browser use", surfaces)
+        self.assertIn("Your cookies, signed-in pages, and screenshots never leave this computer.", surfaces)
+        # The callout has one exception, and the card says so when that choice is on.
+        self.assertIn('browser_canvas_handoff_mode !== "allow_frontier"', _js_block("    browser: function () {", "    desktop: function () {"))
+
+    def test_v22_engine_comes_first_and_setup_and_care_is_gone(self) -> None:
+        self.assertNotIn("Setup and care", self.demo)
+        self.assertNotIn("careNote", _DASHBOARD_JS)
+        builder = _js_block("function buildSettingCards(", "// ---- Engine, driver and model")
+        places = [builder.index(part) for part in ("card.engine ?", "card.why ?", "card.controls.map(")]
+        self.assertEqual(places, sorted(places))
+        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        self.assertEqual(re.findall(r'engine: "(\w+)"', cards), ["web", "browser", "desktop"])
+        engines = _js_block("// ---- Engine, driver and model", "// One choice from a short list")
+        for part in (
+            '["duckduckgo", "DuckDuckGo", "built-in, no key"]', '["searxng", "SearXNG", "self-hosted"]', '["brave", "Brave Search", "API key"]',
+            'capability("browser_driver")', 'capability("desktop_driver")', "install_command", 'controlApiBase + "/capabilities"',
+            'modelPicker("Local Vision model", "local_vision_model", "local_vision"', "Other model",
+        ):
+            self.assertIn(part, engines)
+        self.assertIn('modelPicker("Model", "local_chat_model", "local_chat")', _DASHBOARD_JS)
+        self.assertLess(self.demo.index('id="local-llm-model"'), self.demo.index('id="llm-status"'))
+
+    def test_v22_local_math_and_name_learning_cards(self) -> None:
+        self.assertIn('title: "Local Math (Calculations on your data)"', _DASHBOARD_JS)
+        self.assertIn("using only column names and fake sample rows", _DASHBOARD_JS)
+        self.assertNotIn("Spreadsheets & Data", _DASHBOARD_JS)
+        card = _js_block("var learning = false;", "// ---- Stage 4: Local LLM ----")
+        for part in (
+            "Nightly Name Learning (Local GLiNER)", "runs live in under 1 ms", '"Scheduled nightly"', '"Not installed"', '"Run now"', "g.can_run_now === true",
+            'request(controlApiBase + "/gliner/run", {})', "err.status === 409", ".then(loadCapabilities)",
+        ):
+            self.assertIn(part, card)
+
+    def test_v22_threads_list_safe_tool_calls(self) -> None:
+        calls = [c for e in build_synthetic_shield_events() for c in e["tool_calls"]]
+        self.assertEqual(
+            {c["tool_name"] for c in calls},
+            {"read_image", "analyze_table", "search_comms", "web_search", "web_browse", "desktop_act", "spawn_subagent"},
+        )
+        self.assertTrue(any(c["blocked"] for c in calls))
+        detail = _js_block("var PUBLIC_WEB = ", "function narrow() {")
+        for part in ("Safe Tools & what stayed hidden", '"0 bytes sent"', '"Blocked"', "if (!t.calls.length)"):
+            self.assertIn(part, detail)
+        self.assertIn("kept: plain(c.kept_local_summary)", _DASHBOARD_JS)
+        # The demo opens on the newest thread with hidden items, and that one has tool calls.
+        newest = max(
+            [(e["timestamp"], bool(e["tool_calls"])) for e in build_synthetic_shield_events()]
+            + [(e["timestamp"], False) for e in _page_payload(self.demo)["analytics"]["recent_events"] if e["items_protected"]]
+        )
+        self.assertTrue(newest[1])
+
+    def test_v22_live_tool_events_keep_counts_only_and_shared_copies_drop_them(self) -> None:
+        event = {
+            "event_id": "e1", "timestamp": "2026-12-22T10:00:00Z", "product": "safe_tool", "tool_name": "read_image", "status": "ok",
+            "kept_local_summary": "Read image locally on-device (0 raw pixels sent)", "hidden_counts": {"PERSON": 2, "EMAIL": "bad"},
+            "blocked": False, "model_used": "local-vision", "unknown_field": "private-gamma", "bytes_outbound": 0,
+        }
+        live = render_dashboard_html(
+            [], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32, control_state={"settings": {}}, shield_events=[event]
+        )
+        shown = _page_payload(live)["shield_events"][0]
+        self.assertEqual((shown["tool_name"], shown["hidden_counts"]), ("read_image", {"PERSON": 2, "EMAIL": 0}))
+        self.assertNotIn("private-gamma", live)
+        self.assertNotIn("tool_calls", _sanitize_exported_control_state({"settings": {}, "tool_calls": [event]}))
 
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
