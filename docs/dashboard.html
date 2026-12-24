@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; script-src &#x27;sha256-TgVGgnt5fYoV9BJ3vgyJt7rAk54p1+tqdXaEeHrdEyE=&#x27;; style-src &#x27;unsafe-inline&#x27;; img-src &#x27;self&#x27; data:; connect-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;; frame-ancestors &#x27;none&#x27;">
+<meta http-equiv="Content-Security-Policy" content="default-src &#x27;none&#x27;; script-src &#x27;sha256-8jfCYCq2zTNUNBXGiRZZhLV54P25Nxt+9iSuD9rvMxk=&#x27;; style-src &#x27;unsafe-inline&#x27;; img-src &#x27;self&#x27; data:; connect-src &#x27;self&#x27;; base-uri &#x27;none&#x27;; form-action &#x27;none&#x27;; frame-ancestors &#x27;none&#x27;">
 <title>Privacy Shield</title>
+<link rel="icon" href="data:,">
 <style>
 :root {
   color-scheme: light dark;
@@ -309,13 +310,75 @@ table.log td.nowrap { white-space: nowrap; }
 .word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .word-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px 3px 12px; border-radius: 999px; background: var(--marker); color: var(--marker-ink); font-size: 14px; }
 .word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 4px 6px; }
-.strict-list { display: grid; gap: 8px; margin-bottom: 14px; }
+.strict-list { display: grid; gap: 12px; margin-bottom: 14px; }
 .strict-row {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
   padding: 10px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
 }
 .strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .strict-path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+a.btn { display: inline-flex; align-items: center; color: var(--text); text-decoration: none; }
+[aria-disabled="true"] { opacity: .5; cursor: progress; }
+.btn-warn { min-height: 40px; padding: 8px 15px; border-radius: 12px; font-size: 14px; font-weight: 600; border: 1px solid currentColor; background: transparent; color: var(--warn); }
+.btn-warn:hover { background: var(--warn-soft); }
+.tab-count { display: inline-block; min-width: 22px; margin-left: 5px; padding: 0 6px; border-radius: 999px; background: var(--ask-soft); color: var(--ask); font-family: var(--sans); font-size: 13px; line-height: 22px; }
+.jump-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 26px; }
+.jump-nav a { display: inline-flex; align-items: center; text-decoration: none; }
+.block + .block { margin-top: 38px; }
+.block .setting-list { margin-top: 14px; }
+.block h3[tabindex] { scroll-margin-top: 84px; }
+.block .section-head h3 { font-size: 22px; }
+.setting-card.wide { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.pending-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: -12px 0 30px; padding: 14px 18px; border-radius: 16px; background: var(--surface); border: 1px solid var(--border); }
+.pending-card.waiting { background: var(--ask-soft); border-color: transparent; }
+.pending-card.waiting strong { color: var(--ask); }
+.pending-card.waiting p { color: var(--text); }
+.row-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 18px 20px; border-radius: 18px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.row-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.row-title h4 { font-family: var(--round); font-size: 17px; overflow-wrap: anywhere; }
+.facts { display: flex; flex-wrap: wrap; gap: 3px 20px; font-size: 14px; color: var(--muted); }
+.facts strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.edit-files { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
+.edit-files li { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.line-counts { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+.line-counts .plus { color: var(--good); }
+.line-counts .minus { color: var(--warn); }
+.conflict-note { margin-top: 5px; font-size: 14px; color: var(--warn); }
+.diff-toggle > summary { display: inline-block; margin-top: 4px; padding: 5px 0; cursor: pointer; color: var(--accent); font-size: 14px; font-weight: 600; }
+.diff-box { max-height: 380px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.diff-lines { display: inline-block; min-width: 100%; padding: 8px 0; }
+.diff-lines span { display: block; min-height: 1.55em; padding: 0 12px; white-space: pre; }
+.diff-lines .add { background: var(--good-soft); color: var(--good); }
+.diff-lines .del { background: var(--warn-soft); color: var(--warn); }
+.diff-lines .hunk { color: var(--info); }
+.result-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 14px 16px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--warn); font-size: 14px; overflow-wrap: anywhere; }
+.result-box ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.result-box h5 { margin: 0; font-size: 15px; color: var(--warn); }
+.inline-note { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.inline-note.bad { color: var(--warn); }
+.stale-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 16px; border-radius: 14px; background: var(--ask-soft); color: var(--ask); font-size: 14px; }
+.strict-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.strict-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 6px 12px 6px 4px; }
+.strict-group-head .link-btn { font-size: 16px; min-height: 36px; }
+.strict-group-head .link-btn span { color: var(--muted); font-size: 13px; font-weight: 400; }
+.seg.seg-s { flex: none; grid-auto-flow: column; padding: 3px; border-radius: 12px; }
+.seg.seg-s button { min-height: 36px; padding: 4px 11px; font-size: 13px; text-align: center; white-space: nowrap; }
+.strict-group-head .seg { background: transparent; }
+button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--accent); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+.mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 36px; }
+.mask-grid .policy-row { grid-template-columns: minmax(0, 1fr) minmax(0, 250px); }
+.locked-line { padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: var(--muted); }
+dialog.note-modal { width: min(660px, calc(100vw - 24px)); max-height: min(82vh, 760px); padding: 0; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 18px 60px rgba(0,0,0,.32); overflow: hidden; }
+dialog.note-modal[open] { display: flex; flex-direction: column; }
+dialog.note-modal::backdrop { background: rgba(10, 18, 18, .55); }
+.note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
+.note-head h2 { font-family: var(--mono); font-size: 15px; letter-spacing: 0; overflow-wrap: anywhere; }
+.note-body { flex: 1 1 auto; overflow-y: auto; padding: 16px 18px 22px; font-size: 15px; overflow-wrap: anywhere; }
+.note-body div { min-height: 1.5em; white-space: pre-wrap; }
+.note-body .n-head { margin-top: 6px; font-family: var(--round); font-size: 18px; font-weight: 700; }
+.note-body .n-item { padding-left: 1.2em; text-indent: -.9em; }
+.note-body .n-code { font-family: var(--mono); font-size: 13px; color: var(--muted); }
 .save-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 0 4px; background: var(--surface); border-top: 1px solid var(--border); }
 .pre-box { background: var(--surface-2); border-radius: 10px; padding: 12px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
 .rec-card { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }
@@ -327,7 +390,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
 
 @media (max-width: 860px) {
   .setting-card { grid-template-columns: 1fr; }
-  .preset-grid, .brain-grid, .grid-2, .grid-3, .zdr-panel { grid-template-columns: 1fr; }
+  .preset-grid, .brain-grid, .grid-2, .grid-3, .zdr-panel, .mask-grid { grid-template-columns: minmax(0, 1fr); }
   .grid-4, .status-strip { grid-template-columns: 1fr 1fr; }
   .status-item:nth-child(3) { border-left: 0; }
   .status-item:nth-child(n+3) { border-top: 1px solid var(--border); }
@@ -335,13 +398,18 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
 @media (max-width: 560px) {
   .wrap { padding: 14px 16px 48px; }
   .panel-head h2 { font-size: 23px; }
-  .tab-btn { font-size: 14px; padding: 6px 2px; }
+  .tab-btn { position: relative; font-size: 14px; padding: 6px 2px; }
+  .tab-count { position: absolute; top: 0; right: 2px; min-width: 18px; padding: 0 5px; font-size: 12px; line-height: 18px; }
   .setting-card, .brain-block, .shield-event { padding: 16px; }
   .setting-card .seg { grid-auto-flow: row; }
   .setting-card .seg button { text-align: left; padding: 9px 12px; }
   .status-item { padding: 10px 12px; }
   .status-v { font-size: 15px; }
-  .policy-row { grid-template-columns: 1fr; gap: 4px; }
+  .policy-row, .mask-grid .policy-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .setting-card .seg.seg-s { grid-auto-flow: column; }
+  .setting-card .seg.seg-s button { padding: 4px 9px; text-align: center; }
+  .row-card { padding: 16px; }
+  .strict-row .seg { width: 100%; }
   .bar-row { grid-template-columns: 104px 1fr 40px; }
   #advanced-root { padding: 0 16px 16px; }
 }
@@ -367,6 +435,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     </div>
     <div class="header-actions">
       <span class="pill demo"><span class="dot"></span>Synthetic Demo Data</span>
+      <a id="setup-link" class="btn" href="architecture-guide.html">Setup Wizard</a>
       
       <button id="advanced-btn" class="btn" type="button">Advanced</button>
     </div>
@@ -375,7 +444,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
   <nav class="tab-nav" role="tablist" aria-label="Privacy Shield sections">
     <button class="tab-btn" id="tab-home" role="tab" aria-controls="panel-home" aria-selected="true" data-tab="home" type="button">Home</button>
     <button class="tab-btn" id="tab-connectors" role="tab" aria-controls="panel-connectors" aria-selected="false" data-tab="connectors" type="button">Connectors</button>
-    <button class="tab-btn" id="tab-sandbox" role="tab" aria-controls="panel-sandbox" aria-selected="false" data-tab="sandbox" type="button">Sandbox</button>
+    <button class="tab-btn" id="tab-sandbox" role="tab" aria-controls="panel-sandbox" aria-selected="false" data-tab="sandbox" type="button">Sandbox<span id="tab-pending" class="tab-count" hidden></span></button>
     <button class="tab-btn" id="tab-ops" role="tab" aria-controls="panel-ops" aria-selected="false" data-tab="ops" type="button">Ops</button>
   </nav>
 
@@ -389,6 +458,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     </div>
     <div id="preset-root" class="preset-grid"></div>
     <div id="status-strip" class="status-strip" role="group" aria-label="Live status"></div>
+    <div id="pending-summary" class="pending-card" role="group" aria-label="Pending edits"></div>
 
     <section aria-labelledby="feed-title">
       <div class="section-head">
@@ -418,16 +488,60 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       <h2>Notes, Code, Spreadsheets &amp; AI Brain</h2>
       <p>Choose which AI thinks for you, and what it may do with your files.</p>
     </div>
-    <div class="setting-list">
-      <section class="brain-block" aria-label="AI Brain Mode">
-        <h3>AI Brain Mode</h3>
-        <p class="setting-desc">Where your questions are answered.</p>
-        <div id="brain-grid" class="brain-grid"></div>
-        <div id="zdr-panel" class="zdr-panel" hidden></div>
-      </section>
-      <div id="sandbox-cards" class="setting-list"></div>
+    <nav class="jump-nav" aria-label="In this section">
+      <a class="chip" href="#pending-title">Pending edits</a>
+      <a class="chip" href="#folders-title">Folders &amp; STRICT notes</a>
+      <a class="chip" href="#masking-title">Masking</a>
+      <a class="chip" href="#work-title">AI brain &amp; work rules</a>
+    </nav>
+
+    <section class="block" aria-labelledby="pending-title">
+      <div class="section-head">
+        <div>
+          <h3 id="pending-title" tabindex="-1">Pending Edits (Local Reconciler)</h3>
+          <p class="small muted">Edits your AI made in a masked copy. Your real files change only when you apply them.</p>
+        </div>
+        <button id="pending-refresh" class="btn" type="button">Refresh</button>
+      </div>
+      <div id="pending-root" class="feed"></div>
+      <div id="review-cards" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="folders-title">
+      <div class="section-head">
+        <div>
+          <h3 id="folders-title" tabindex="-1">Folders &amp; STRICT Notes</h3>
+          <p class="small muted">Your AI works in a masked copy of each folder, never in the original.</p>
+        </div>
+      </div>
+      <div id="folders-root" class="feed"></div>
+      <div id="folder-form-root"></div>
       <div id="strict-allowlist-root" class="setting-list"></div>
-    </div>
+      <div id="folder-cards" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="masking-title">
+      <div class="section-head">
+        <div>
+          <h3 id="masking-title" tabindex="-1">Masking</h3>
+          <p class="small muted">What the cloud AI sees in place of your private details.</p>
+        </div>
+      </div>
+      <div id="masking-root" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="work-title">
+      <div class="section-head"><h3 id="work-title" tabindex="-1">AI Brain &amp; Work Rules</h3></div>
+      <div class="setting-list">
+        <section class="brain-block" aria-label="AI Brain Mode">
+          <h3>AI Brain Mode</h3>
+          <p class="setting-desc">Where your questions are answered.</p>
+          <div id="brain-grid" class="brain-grid"></div>
+          <div id="zdr-panel" class="zdr-panel" hidden></div>
+        </section>
+        <div id="sandbox-cards" class="setting-list"></div>
+      </div>
+    </section>
   </div>
 
   <div class="tab-panel stack" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" data-panel="ops" hidden>
@@ -514,9 +628,19 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     <span>This page loads nothing from the internet.</span>
   </footer>
 </div>
+<dialog id="note-modal" class="note-modal" aria-labelledby="note-title">
+  <div class="note-head">
+    <div>
+      <h2 id="note-title"></h2>
+      <p id="note-state" class="small muted"></p>
+    </div>
+    <button id="note-close" class="btn" type="button">Close</button>
+  </div>
+  <div id="note-body" class="note-body" tabindex="0" role="region" aria-label="Note text"></div>
+</dialog>
 <div id="control-toast" role="status" aria-live="polite"></div>
 
-<script id="dashboard-data" type="application/json">{"analytics":{"schema_version":"privacy_dashboard.v1","audit_schema_version":"gateway_audit.v2","generated_at":"2026-12-24T11:28:29Z","kpis":{"total_requests":12,"hard_blocked_requests":4,"zero_egress_requests":8,"cloud_protected_requests":2,"schema_sql_requests":1,"error_requests":0,"total_items_protected":185,"permanently_removed_total":44,"reversibly_masked_total":141,"custom_stripped_total":8,"table_rows_kept_local":1250,"private_messages_filtered":235,"total_bytes_outbound":11360,"total_actual_cost_usd":0.0,"local_protection_pct":66.7,"strict_total":5,"strict_zero_egress":4,"strict_zero_egress_pct":80.0,"leak_guard_failures":1,"leak_guard_pass_pct":91.7},"permanently_removed_by_type":{"LOCAL_PATH":14,"SECRET":9,"IBAN":9,"CUSTOM_REDACTED":8,"NATIONAL_ID":3,"CARD":1},"reversibly_masked_by_type":{"PERSON":37,"EMAIL":28,"AMOUNT":26,"DATE":23,"LOC":18,"PHONE":5,"ORG":4},"block_reasons":[{"code":"outbound_leak_blocked","label":"Outbound Leak Guard Blocked","count":1},{"code":"local_only_policy","label":"Local-Only Preset Blocked Cloud","count":1},{"code":"sql_policy_violation","label":"Unsafe SQL Blocked Locally","count":1},{"code":"private_chat_refused","label":"Private Chat Policy Refused","count":1}],"by_verdict":{"blocked":4,"schema_sql":1,"kept_local":5,"airlock_cloud":2},"by_tier":{"tier1_local":8,"tier0_schema_exec":2,"tier3a_airlock":2},"by_sensitivity":{"strict":5,"high":7},"by_provider":{"frontier-subscription":4,"local-llm":2,"local-vault-gate":2,"local-vault-answerer":1},"by_product":{"vault_airlock":7,"schema_sql":2,"private_connector":2,"private_ops":1},"daily_series":[{"day":"2026-12-16","total":2,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":1,"error":0,"items_protected":8,"permanently_removed":5,"reversibly_masked":3,"bytes_outbound":1840},{"day":"2026-12-17","total":4,"blocked":0,"kept_local":3,"airlock_cloud":1,"schema_sql":0,"error":0,"items_protected":117,"permanently_removed":28,"reversibly_masked":89,"bytes_outbound":3420},{"day":"2026-12-18","total":1,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":0,"permanently_removed":0,"reversibly_masked":0,"bytes_outbound":0},{"day":"2026-12-19","total":1,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":0,"permanently_removed":0,"reversibly_masked":0,"bytes_outbound":1210},{"day":"2026-12-20","total":1,"blocked":0,"kept_local":1,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":13,"permanently_removed":3,"reversibly_masked":10,"bytes_outbound":0},{"day":"2026-12-21","total":1,"blocked":0,"kept_local":1,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":15,"permanently_removed":3,"reversibly_masked":12,"bytes_outbound":0},{"day":"2026-12-22","total":2,"blocked":1,"kept_local":0,"airlock_cloud":1,"schema_sql":0,"error":0,"items_protected":32,"permanently_removed":5,"reversibly_masked":27,"bytes_outbound":4890}],"recent_events":[{"timestamp":"2026-12-22T17:07:00.000000Z","day":"2026-12-22","trace_id":"demo_0012_private_chat_refused","verdict":"blocked","status":"blocked_policy","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"private_connector","gate_action":"","selected_model":"local-query-model","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":4.2,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"private_chat_refused","blocked_reason":"private_chat_refused","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{"tier1_local":"private_chat_refused"},"summary":"Zero bytes left this machine; hard-excluded private chat query refused by Layer-1 policy."},{"timestamp":"2026-12-22T13:20:00.000000Z","day":"2026-12-22","trace_id":"demo_0011_airlock_cloud","verdict":"airlock_cloud","status":"ok","tier":"tier3a_airlock","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"send","selected_model":"gemini-neon","trust_guarantee":"pseudonymized_frontier","providers":["frontier-subscription"],"bytes_outbound":4890,"latency_ms":5180.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"LOCAL_PATH":4,"SECRET":1},"reversibly_masked":{"PERSON":6,"EMAIL":3,"LOC":9,"DATE":4,"AMOUNT":3,"ORG":2},"items_protected":32,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only hard-redacted and pseudonymized text left this machine; 27 entities masked locally and restored on stream."},{"timestamp":"2026-12-21T16:55:00.000000Z","day":"2026-12-21","trace_id":"demo_0010_local_answer","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"vault_airlock","gate_action":"local","selected_model":"local","trust_guarantee":"local_zero_egress","providers":["local-vault-answerer"],"bytes_outbound":0,"latency_ms":8410.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"NATIONAL_ID":2,"IBAN":1},"reversibly_masked":{"PERSON":3,"DATE":4,"AMOUNT":5},"items_protected":15,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; user chose 'local' to answer strictly on-device."},{"timestamp":"2026-12-20T11:30:00.000000Z","day":"2026-12-20","trace_id":"demo_0009_private_connector","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"private_connector","gate_action":"","selected_model":"local-query-model","trust_guarantee":"local_zero_egress","providers":["local-llm"],"bytes_outbound":0,"latency_ms":14200.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"CARD":1,"SECRET":2},"reversibly_masked":{"PERSON":5,"EMAIL":3,"ORG":2},"items_protected":13,"table_rows_kept_local":0,"private_messages_filtered":89,"warnings":[],"blocked_tiers":{},"summary":"0 bytes left this machine; work messages queried locally and Airlock-pseudonymized for downstream cloud agent."},{"timestamp":"2026-12-19T15:35:00.000000Z","day":"2026-12-19","trace_id":"demo_0008_sql_block","verdict":"blocked","status":"blocked_policy","tier":"tier0_schema_exec","preset":"safe-frontier","sensitivity":"high","product":"schema_sql","gate_action":"","selected_model":"claude-sonnet","trust_guarantee":"schema_only_egress","providers":["frontier-subscription"],"bytes_outbound":1210,"latency_ms":2110.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"sql_policy_violation","blocked_reason":"sql_policy_violation","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":768,"private_messages_filtered":0,"warnings":["Unsafe SQL statement rejected before execution."],"blocked_tiers":{},"summary":"0 real table rows left this machine; restricted SQLite guard blocked unsafe PRAGMA statement."},{"timestamp":"2026-12-18T10:57:00.000000Z","day":"2026-12-18","trace_id":"demo_0007_policy_block","verdict":"blocked","status":"blocked_policy","tier":"tier1_local","preset":"local","sensitivity":"strict","product":"vault_airlock","gate_action":"","selected_model":"vault-airlock-opus","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":12.1,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"local_only_policy","blocked_reason":"local_only_policy","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{"tier3a_airlock":"local_only_policy"},"summary":"Zero bytes left this machine; local-only preset refused cloud send command."},{"timestamp":"2026-12-17T14:29:00.000000Z","day":"2026-12-17","trace_id":"demo_0006_airlock_send","verdict":"airlock_cloud","status":"ok","tier":"tier3a_airlock","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"send","selected_model":"claude-sonnet","trust_guarantee":"pseudonymized_frontier","providers":["frontier-subscription"],"bytes_outbound":3420,"latency_ms":6210.5,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1,"CUSTOM_REDACTED":4},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":35,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only user-approved hard-redacted and pseudonymized payload left this machine; re-hydrated locally."},{"timestamp":"2026-12-17T14:28:00.000000Z","day":"2026-12-17","trace_id":"demo_0005_airlock_strip","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"strip","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":["local-vault-gate"],"bytes_outbound":0,"latency_ms":28.4,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1,"CUSTOM_REDACTED":4},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":35,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; custom strip terms applied locally before approval."},{"timestamp":"2026-12-17T14:27:00.000000Z","day":"2026-12-17","trace_id":"demo_0004_airlock_staged","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"staged","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":["local-vault-gate"],"bytes_outbound":0,"latency_ms":4120.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":31,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; Departure Manifest staged locally for user review."},{"timestamp":"2026-12-17T08:45:00.000000Z","day":"2026-12-17","trace_id":"demo_0003_private_ops","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"local","sensitivity":"high","product":"private_ops","gate_action":"","selected_model":"local-digest-model","trust_guarantee":"local_zero_egress","providers":["local-llm"],"bytes_outbound":0,"latency_ms":18400.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"SECRET":1,"NATIONAL_ID":1},"reversibly_masked":{"PHONE":5,"EMAIL":9},"items_protected":16,"table_rows_kept_local":0,"private_messages_filtered":146,"warnings":[],"blocked_tiers":{},"summary":"0 bytes left this machine; daily work digest summarized locally and personal chats dropped before inference."},{"timestamp":"2026-12-16T11:20:00.000000Z","day":"2026-12-16","trace_id":"demo_0002_schema_sql","verdict":"schema_sql","status":"ok","tier":"tier0_schema_exec","preset":"safe-frontier","sensitivity":"strict","product":"schema_sql","gate_action":"send","selected_model":"claude-sonnet","trust_guarantee":"schema_only_egress","providers":["frontier-subscription"],"bytes_outbound":1840,"latency_ms":2840.2,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":1,"LOCAL_PATH":1},"reversibly_masked":{"PERSON":2,"EMAIL":1},"items_protected":5,"table_rows_kept_local":482,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only sanitized table schema and 3 synthetic sample rows sent; 0 real rows left this machine and SQL executed locally."},{"timestamp":"2026-12-16T09:33:00.000000Z","day":"2026-12-16","trace_id":"demo_0001_leak_block","verdict":"blocked","status":"blocked_leak","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"vault_airlock","gate_action":"","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":420.5,"actual_cost_usd":0.0,"leak_guard_passed":false,"error_code":"outbound_leak_blocked","blocked_reason":"secret","permanently_removed":{"SECRET":2,"IBAN":1},"reversibly_masked":{},"items_protected":3,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":["Blocked before any cloud bytes left this host."],"blocked_tiers":{"tier3a_airlock":"outbound_leak_blocked"},"summary":"Zero bytes left this machine; outbound leak guard blocked unmasked secret before dispatch."}]},"live_api_path":null,"control_api_base":null,"control_token":null,"control_state":{"settings":{"posture":"balanced","default_preset":"safe-frontier","airlock_mode":"typed_token","entity_policies":{"IBAN":"strip","NATIONAL_ID":"strip","CARD":"strip","LOCAL_PATH":"strip","PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"},"custom_strip_terms":[],"extra_system_prompt":"","strict_chunk_prune_threshold":0.08,"reranker_noise_floor":0.005,"qi_warning_threshold":3,"qi_block_threshold":5,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"require_confirmation_gate":true,"local_chat_url":"http://127.0.0.1:8080","local_chat_model":"local-reader","local_digest_model":"local-digest","local_embed_url":"http://127.0.0.1:8081","local_embed_model":"local-embedding","local_rerank_url":"http://127.0.0.1:8082","local_rerank_model":"local-reranker","local_vision_url":"http://127.0.0.1:8788","local_vision_model":"local-vision","default_cloud_target":"frontier-airlock","mirror_mode":"persistent","mirror_exclude_strict":true,"mirror_auto_onboard_projects":true,"mirror_strict_allowlist":[],"strict_file_policy":"auto_local","reconciler_review_mode":"auto","sandbox_prefer_deterministic_tables":true,"sandbox_allow_exec":true,"sandbox_allow_subagents":true,"sandbox_subagent_max_parallel":3,"sandbox_edit_approval":"ask","sandbox_git_mode":"ask","sandbox_action_approval":"auto_safe","sandbox_harness_mode":"portable","comms_personal_mode":"on_demand","browser_interaction_mode":"read_only","desktop_control_mode":"off","sandbox_allow_edits":true,"sandbox_preflight_approval":false,"sandbox_max_turns":8,"sandbox_max_wall_seconds":900,"sandbox_inherit_workspace_rules":true,"image_policy_mode":"balanced","enable_ocr_fallback":true,"web_search_policy_mode":"auto_minimize","web_search_backend":"duckduckgo","searxng_url":"","browser_canvas_handoff_mode":"ask_cloud_handoff","browser_allowed_domains":[],"preferred_privacy_option":"masked_frontier","openweight_zdr_enabled":false,"openweight_zdr_model":"z-ai/glm-5.3"},"advisor":{"active_option":"masked_frontier","summary_headline":"Choose the highest-privacy option that still meets your quality bar: Local 0 B for STRICT notes \u0026 connectors, Masked Frontier for complex multi-file coding \u0026 vault synthesis, and Open-Weight ZDR for fast budget text tasks.","options":[{"id":"local_only","rank":1,"title":"Option 1 · Local On-Device","badge":"0 B Cloud · $0","privacy_grade":"Maximum (10/10)","leaves_machine":"Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.","best_for":["STRICT personal, health, finance \u0026 HR notes","Web Search synthesis \u0026 PII-scrubbed fact lookup","Vision/OCR document reading (0 raw pixels out)","Interactive Web Browse \u0026 AX+SoM Desktop UI control"],"tradeoff":"Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.","settings_patch":{"preferred_privacy_option":"local_only","posture":"lockdown","openweight_zdr_enabled":false},"active":false},{"id":"openweight_zdr","rank":2,"title":"Option 2 · Private Open-Weight (ZDR)","badge":"ZDR · No Training","privacy_grade":"Strong (7.5/10)","leaves_machine":"Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.","best_for":["Fast self-contained prose, editing \u0026 launch copy","Low-cost quick queries without placeholder masking friction","Backup when frontier subscription quota is limited"],"tradeoff":"Trails Masked Frontier on complex multi-file debugging, cross-note synthesis, and nuanced non-English tasks; text-only models rely on local Vision/OCR.","settings_patch":{"preferred_privacy_option":"openweight_zdr","posture":"balanced","openweight_zdr_enabled":true},"active":false},{"id":"masked_frontier","rank":3,"title":"Option 3 · Masked Frontier Sandbox","badge":"Airlock + Seatbelt","privacy_grade":"High (8.8/10)","leaves_machine":"Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.","best_for":["Complex multi-repo coding, debugging \u0026 architecture reviews","Cross-note knowledge vault synthesis \u0026 project planning","Nuanced multilingual reasoning with OS-sandboxed mirror edits"],"tradeoff":"Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).","settings_patch":{"preferred_privacy_option":"masked_frontier","posture":"balanced","openweight_zdr_enabled":false},"active":true}],"benchmarks":[{"surface":"STRICT Personal / Health Notes","local":"7.0/10 · 0 B · $0","openweight_zdr":"Blocked by default (explicit opt-in: route_zdr)","masked_frontier":"Auto-routed -\u003e Local 0 B","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled."},{"surface":"Multi-Repo Coding \u0026 Infra","local":"3.5/10 · 0 B","openweight_zdr":"5.0–5.3/10 · $0.005–0.05","masked_frontier":"6.6–7.7/10 · ~140s","winner":"masked_frontier","winner_label":"Option 3 · Masked Frontier","guidance":"Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},{"surface":"Vault \u0026 Knowledge Synthesis","local":"4.8/10 · 0 B","openweight_zdr":"3.9–4.5/10 · ~46s","masked_frontier":"6.9/10 · ~145s","winner":"masked_frontier","winner_label":"Option 3 · Masked Frontier","guidance":"Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},{"surface":"Web Search \u0026 Fact Fetch","local":"90% · 8.0s · 0 B LLM","openweight_zdr":"80–90% · 10.6s","masked_frontier":"90% · +masking","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},{"surface":"Interactive Web Browse (SPAs)","local":"83% (100% forms) · 6.6s · 0 B","openweight_zdr":"67% · 6.3–12.3s","masked_frontier":"Optional canvas handoff","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"DOM-first local driver with step memory \u0026 deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},{"surface":"Vision \u0026 Document OCR","local":"100% recall · 0.2–14s · 0 B","openweight_zdr":"Vision ZDR · raw pixels out","masked_frontier":"Uses local OCR pre-caption","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},{"surface":"Computer Control / Desktop UI","local":"100% (AX+SoM, 1.6s) vs 0% raw x,y","openweight_zdr":"100% SoM (1.0s) vs 0% raw x,y","masked_frontier":"Fallback for visual canvas only","winner":"local_only","winner_label":"Option 1 · Local AX+SoM","guidance":"Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s."}]},"posture_presets":{"lockdown":{"title":"Lockdown (Local Only)","tagline":"0 bytes to cloud. Everything stays strictly on your own hardware.","default_preset":"local","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.12,"reranker_noise_floor":0.01,"qi_warning_threshold":2,"qi_block_threshold":4,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"strip","EMAIL":"strip","PHONE":"strip","ORG":"strip","LOC":"strip","DATE":"mask","AMOUNT":"mask"}},"strict":{"title":"Strict (Review Before Send)","tagline":"Confirm every cloud payload, strip contact details, mask names/dates/amounts.","default_preset":"safe-frontier","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.1,"reranker_noise_floor":0.008,"qi_warning_threshold":2,"qi_block_threshold":4,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"mask","EMAIL":"strip","PHONE":"strip","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"}},"balanced":{"title":"Balanced (Recommended Airlock)","tagline":"Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.","default_preset":"safe-frontier","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.08,"reranker_noise_floor":0.005,"qi_warning_threshold":3,"qi_block_threshold":5,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"}},"fast":{"title":"Fast (Work Utility Priority)","tagline":"Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates \u0026 amounts readable.","default_preset":"auto","airlock_mode":"typed_token","require_confirmation_gate":false,"strict_chunk_prune_threshold":0.05,"reranker_noise_floor":0.005,"qi_warning_threshold":4,"qi_block_threshold":6,"enable_date_perturbation":false,"enable_numeric_perturbation":false,"entity_policies":{"PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"allow","LOC":"allow","DATE":"allow","AMOUNT":"allow"}}},"hard_locked_entities":["SECRET","IBAN","NATIONAL_ID","CARD","LOCAL_PATH"],"tunable_entities":["PERSON","EMAIL","PHONE","ORG","LOC","DATE","AMOUNT"],"locked_invariants":[{"id":"hard_secret_redaction","label":"Secrets, IBANs, National IDs, Cards \u0026 Local Paths","status":"LOCKED · Always Strip","detail":"Permanently removed before any cloud handoff."},{"id":"outbound_leak_guard","label":"Fail-Closed Outbound Leak Guard","status":"LOCKED · Always On","detail":"Independent scanner blocks outbound requests if any raw secret survives."},{"id":"local_only_no_fallback","label":"Zero Cloud Fallback on Local-Only Calls","status":"LOCKED · fallback=none","detail":"Local-only tiers never silently escalate to cloud."},{"id":"metadata_only_audit","label":"Zero-PII Metadata Audit Ledger (0600)","status":"LOCKED · Metadata Only","detail":"Audit receipts never persist raw prompts, replies, or PII."}],"recommendations":[{"id":"review_leak_blocks","severity":"medium","category":"audit","title":"4 risky request(s) were stopped","detail":"Look at the stopped requests in the Ops log. Add project or client names that return often to your words to always remove.","impact":"Fewer interruptions, with the same protection.","action_label":null,"patch":null},{"id":"open_live_control_center","severity":"info","category":"setup","title":"Open the dashboard on your own gateway to save changes","detail":"Start the local gateway and open /dashboard. There you can save settings, check local models and test text.","impact":"All controls work, and everything stays on your computer.","action_label":null,"patch":null}],"strict_excluded_files":["health/annual-blood-panel.md","health/sleep-log-2026.md","journal/personal-reflections.md","tax/2026-draft-summary.md"],"history_count":0,"model_health":{"local_chat":{"status":"online","latency_ms":38},"local_embed":{"status":"online","latency_ms":9},"local_rerank":{"status":"online","latency_ms":12},"local_vision":{"status":"online","latency_ms":41}},"shadow_ab_summary":{"total_runs":24,"mean_vault_recall_pct":92,"mean_completeness":8.4,"mean_accuracy":8.7,"unrestored_placeholder_runs":0}},"shield_events":[{"event_id":"demo_event_4","timestamp":"2026-12-22T13:05:00Z","product":"connector","summary":"Draft a reply about the kitchen delivery","model":"claude-sonnet","bytes_outbound":1240,"hidden_items":[{"label":"PERSON","original":"Alex Rivera","placeholder":"[PERSON_1]","action":"masked"},{"label":"EMAIL","original":"alex@example.com","placeholder":"[EMAIL_1]","action":"masked"},{"label":"LOC","original":"42 Oak Street, Demo City","placeholder":"[ADDRESS_1]","action":"masked"},{"label":"CUSTOM_REDACTED","original":"door code DEMO-0000","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_3","timestamp":"2026-12-22T10:41:00Z","product":"sandbox","summary":"Find the three highest bills in a spreadsheet","model":"claude-sonnet","bytes_outbound":610,"hidden_items":[{"label":"PERSON","original":"Sam Example","placeholder":"[PERSON_1]","action":"masked"},{"label":"ORG","original":"Demo Bakery","placeholder":"[COMPANY_1]","action":"masked"},{"label":"IBAN","original":"DEMO-BANK-ACCOUNT-0001","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_2","timestamp":"2026-12-21T16:40:00Z","product":"sandbox","summary":"Explain a health note in simple words","model":"local","bytes_outbound":0,"hidden_items":[{"label":"PERSON","original":"Robin Sample","placeholder":"[PERSON_1]","action":"masked"},{"label":"NATIONAL_ID","original":"DEMO-ID-0000","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_1","timestamp":"2026-12-20T08:30:00Z","product":"ops","summary":"Prepare the daily summary","model":"claude-sonnet","bytes_outbound":2180,"hidden_items":[{"label":"PERSON","original":"Jamie Placeholder","placeholder":"[PERSON_1]","action":"masked"},{"label":"PHONE","original":"555-0100","placeholder":"[PHONE_1]","action":"masked"},{"label":"SECRET","original":"demo-password-not-real","placeholder":"[Stripped]","action":"stripped"}]}],"is_demo":true}</script>
+<script id="dashboard-data" type="application/json">{"analytics":{"schema_version":"privacy_dashboard.v1","audit_schema_version":"gateway_audit.v2","generated_at":"2026-12-24T11:37:46Z","kpis":{"total_requests":12,"hard_blocked_requests":4,"zero_egress_requests":8,"cloud_protected_requests":2,"schema_sql_requests":1,"error_requests":0,"total_items_protected":185,"permanently_removed_total":44,"reversibly_masked_total":141,"custom_stripped_total":8,"table_rows_kept_local":1250,"private_messages_filtered":235,"total_bytes_outbound":11360,"total_actual_cost_usd":0.0,"local_protection_pct":66.7,"strict_total":5,"strict_zero_egress":4,"strict_zero_egress_pct":80.0,"leak_guard_failures":1,"leak_guard_pass_pct":91.7},"permanently_removed_by_type":{"LOCAL_PATH":14,"SECRET":9,"IBAN":9,"CUSTOM_REDACTED":8,"NATIONAL_ID":3,"CARD":1},"reversibly_masked_by_type":{"PERSON":37,"EMAIL":28,"AMOUNT":26,"DATE":23,"LOC":18,"PHONE":5,"ORG":4},"block_reasons":[{"code":"outbound_leak_blocked","label":"Outbound Leak Guard Blocked","count":1},{"code":"local_only_policy","label":"Local-Only Preset Blocked Cloud","count":1},{"code":"sql_policy_violation","label":"Unsafe SQL Blocked Locally","count":1},{"code":"private_chat_refused","label":"Private Chat Policy Refused","count":1}],"by_verdict":{"blocked":4,"schema_sql":1,"kept_local":5,"airlock_cloud":2},"by_tier":{"tier1_local":8,"tier0_schema_exec":2,"tier3a_airlock":2},"by_sensitivity":{"strict":5,"high":7},"by_provider":{"frontier-subscription":4,"local-llm":2,"local-vault-gate":2,"local-vault-answerer":1},"by_product":{"vault_airlock":7,"schema_sql":2,"private_connector":2,"private_ops":1},"daily_series":[{"day":"2026-12-16","total":2,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":1,"error":0,"items_protected":8,"permanently_removed":5,"reversibly_masked":3,"bytes_outbound":1840},{"day":"2026-12-17","total":4,"blocked":0,"kept_local":3,"airlock_cloud":1,"schema_sql":0,"error":0,"items_protected":117,"permanently_removed":28,"reversibly_masked":89,"bytes_outbound":3420},{"day":"2026-12-18","total":1,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":0,"permanently_removed":0,"reversibly_masked":0,"bytes_outbound":0},{"day":"2026-12-19","total":1,"blocked":1,"kept_local":0,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":0,"permanently_removed":0,"reversibly_masked":0,"bytes_outbound":1210},{"day":"2026-12-20","total":1,"blocked":0,"kept_local":1,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":13,"permanently_removed":3,"reversibly_masked":10,"bytes_outbound":0},{"day":"2026-12-21","total":1,"blocked":0,"kept_local":1,"airlock_cloud":0,"schema_sql":0,"error":0,"items_protected":15,"permanently_removed":3,"reversibly_masked":12,"bytes_outbound":0},{"day":"2026-12-22","total":2,"blocked":1,"kept_local":0,"airlock_cloud":1,"schema_sql":0,"error":0,"items_protected":32,"permanently_removed":5,"reversibly_masked":27,"bytes_outbound":4890}],"recent_events":[{"timestamp":"2026-12-22T17:07:00.000000Z","day":"2026-12-22","trace_id":"demo_0012_private_chat_refused","verdict":"blocked","status":"blocked_policy","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"private_connector","gate_action":"","selected_model":"local-query-model","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":4.2,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"private_chat_refused","blocked_reason":"private_chat_refused","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{"tier1_local":"private_chat_refused"},"summary":"Zero bytes left this machine; hard-excluded private chat query refused by Layer-1 policy."},{"timestamp":"2026-12-22T13:20:00.000000Z","day":"2026-12-22","trace_id":"demo_0011_airlock_cloud","verdict":"airlock_cloud","status":"ok","tier":"tier3a_airlock","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"send","selected_model":"gemini-neon","trust_guarantee":"pseudonymized_frontier","providers":["frontier-subscription"],"bytes_outbound":4890,"latency_ms":5180.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"LOCAL_PATH":4,"SECRET":1},"reversibly_masked":{"PERSON":6,"EMAIL":3,"LOC":9,"DATE":4,"AMOUNT":3,"ORG":2},"items_protected":32,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only hard-redacted and pseudonymized text left this machine; 27 entities masked locally and restored on stream."},{"timestamp":"2026-12-21T16:55:00.000000Z","day":"2026-12-21","trace_id":"demo_0010_local_answer","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"vault_airlock","gate_action":"local","selected_model":"local","trust_guarantee":"local_zero_egress","providers":["local-vault-answerer"],"bytes_outbound":0,"latency_ms":8410.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"NATIONAL_ID":2,"IBAN":1},"reversibly_masked":{"PERSON":3,"DATE":4,"AMOUNT":5},"items_protected":15,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; user chose 'local' to answer strictly on-device."},{"timestamp":"2026-12-20T11:30:00.000000Z","day":"2026-12-20","trace_id":"demo_0009_private_connector","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"private_connector","gate_action":"","selected_model":"local-query-model","trust_guarantee":"local_zero_egress","providers":["local-llm"],"bytes_outbound":0,"latency_ms":14200.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"CARD":1,"SECRET":2},"reversibly_masked":{"PERSON":5,"EMAIL":3,"ORG":2},"items_protected":13,"table_rows_kept_local":0,"private_messages_filtered":89,"warnings":[],"blocked_tiers":{},"summary":"0 bytes left this machine; work messages queried locally and Airlock-pseudonymized for downstream cloud agent."},{"timestamp":"2026-12-19T15:35:00.000000Z","day":"2026-12-19","trace_id":"demo_0008_sql_block","verdict":"blocked","status":"blocked_policy","tier":"tier0_schema_exec","preset":"safe-frontier","sensitivity":"high","product":"schema_sql","gate_action":"","selected_model":"claude-sonnet","trust_guarantee":"schema_only_egress","providers":["frontier-subscription"],"bytes_outbound":1210,"latency_ms":2110.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"sql_policy_violation","blocked_reason":"sql_policy_violation","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":768,"private_messages_filtered":0,"warnings":["Unsafe SQL statement rejected before execution."],"blocked_tiers":{},"summary":"0 real table rows left this machine; restricted SQLite guard blocked unsafe PRAGMA statement."},{"timestamp":"2026-12-18T10:57:00.000000Z","day":"2026-12-18","trace_id":"demo_0007_policy_block","verdict":"blocked","status":"blocked_policy","tier":"tier1_local","preset":"local","sensitivity":"strict","product":"vault_airlock","gate_action":"","selected_model":"vault-airlock-opus","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":12.1,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":"local_only_policy","blocked_reason":"local_only_policy","permanently_removed":{},"reversibly_masked":{},"items_protected":0,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{"tier3a_airlock":"local_only_policy"},"summary":"Zero bytes left this machine; local-only preset refused cloud send command."},{"timestamp":"2026-12-17T14:29:00.000000Z","day":"2026-12-17","trace_id":"demo_0006_airlock_send","verdict":"airlock_cloud","status":"ok","tier":"tier3a_airlock","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"send","selected_model":"claude-sonnet","trust_guarantee":"pseudonymized_frontier","providers":["frontier-subscription"],"bytes_outbound":3420,"latency_ms":6210.5,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1,"CUSTOM_REDACTED":4},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":35,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only user-approved hard-redacted and pseudonymized payload left this machine; re-hydrated locally."},{"timestamp":"2026-12-17T14:28:00.000000Z","day":"2026-12-17","trace_id":"demo_0005_airlock_strip","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"strip","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":["local-vault-gate"],"bytes_outbound":0,"latency_ms":28.4,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1,"CUSTOM_REDACTED":4},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":35,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; custom strip terms applied locally before approval."},{"timestamp":"2026-12-17T14:27:00.000000Z","day":"2026-12-17","trace_id":"demo_0004_airlock_staged","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"safe-frontier","sensitivity":"high","product":"vault_airlock","gate_action":"staged","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":["local-vault-gate"],"bytes_outbound":0,"latency_ms":4120.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":2,"LOCAL_PATH":3,"SECRET":1},"reversibly_masked":{"PERSON":7,"EMAIL":4,"AMOUNT":6,"DATE":5,"LOC":3},"items_protected":31,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Zero bytes left this machine; Departure Manifest staged locally for user review."},{"timestamp":"2026-12-17T08:45:00.000000Z","day":"2026-12-17","trace_id":"demo_0003_private_ops","verdict":"kept_local","status":"ok","tier":"tier1_local","preset":"local","sensitivity":"high","product":"private_ops","gate_action":"","selected_model":"local-digest-model","trust_guarantee":"local_zero_egress","providers":["local-llm"],"bytes_outbound":0,"latency_ms":18400.0,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"SECRET":1,"NATIONAL_ID":1},"reversibly_masked":{"PHONE":5,"EMAIL":9},"items_protected":16,"table_rows_kept_local":0,"private_messages_filtered":146,"warnings":[],"blocked_tiers":{},"summary":"0 bytes left this machine; daily work digest summarized locally and personal chats dropped before inference."},{"timestamp":"2026-12-16T11:20:00.000000Z","day":"2026-12-16","trace_id":"demo_0002_schema_sql","verdict":"schema_sql","status":"ok","tier":"tier0_schema_exec","preset":"safe-frontier","sensitivity":"strict","product":"schema_sql","gate_action":"send","selected_model":"claude-sonnet","trust_guarantee":"schema_only_egress","providers":["frontier-subscription"],"bytes_outbound":1840,"latency_ms":2840.2,"actual_cost_usd":0.0,"leak_guard_passed":true,"error_code":null,"blocked_reason":null,"permanently_removed":{"IBAN":1,"LOCAL_PATH":1},"reversibly_masked":{"PERSON":2,"EMAIL":1},"items_protected":5,"table_rows_kept_local":482,"private_messages_filtered":0,"warnings":[],"blocked_tiers":{},"summary":"Only sanitized table schema and 3 synthetic sample rows sent; 0 real rows left this machine and SQL executed locally."},{"timestamp":"2026-12-16T09:33:00.000000Z","day":"2026-12-16","trace_id":"demo_0001_leak_block","verdict":"blocked","status":"blocked_leak","tier":"tier1_local","preset":"safe-frontier","sensitivity":"strict","product":"vault_airlock","gate_action":"","selected_model":"vault-airlock-sonnet","trust_guarantee":"local_zero_egress","providers":[],"bytes_outbound":0,"latency_ms":420.5,"actual_cost_usd":0.0,"leak_guard_passed":false,"error_code":"outbound_leak_blocked","blocked_reason":"secret","permanently_removed":{"SECRET":2,"IBAN":1},"reversibly_masked":{},"items_protected":3,"table_rows_kept_local":0,"private_messages_filtered":0,"warnings":["Blocked before any cloud bytes left this host."],"blocked_tiers":{"tier3a_airlock":"outbound_leak_blocked"},"summary":"Zero bytes left this machine; outbound leak guard blocked unmasked secret before dispatch."}]},"live_api_path":null,"control_api_base":null,"control_token":null,"control_state":{"settings":{"posture":"balanced","default_preset":"safe-frontier","airlock_mode":"typed_token","entity_policies":{"IBAN":"strip","NATIONAL_ID":"strip","CARD":"strip","LOCAL_PATH":"strip","PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"},"custom_strip_terms":[],"extra_system_prompt":"","strict_chunk_prune_threshold":0.08,"reranker_noise_floor":0.005,"qi_warning_threshold":3,"qi_block_threshold":5,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"require_confirmation_gate":true,"local_chat_url":"http://127.0.0.1:8080","local_chat_model":"local-reader","local_digest_model":"local-digest","local_embed_url":"http://127.0.0.1:8081","local_embed_model":"local-embedding","local_rerank_url":"http://127.0.0.1:8082","local_rerank_model":"local-reranker","local_vision_url":"http://127.0.0.1:8788","local_vision_model":"local-vision","default_cloud_target":"frontier-airlock","mirror_mode":"persistent","mirror_exclude_strict":true,"mirror_auto_onboard_projects":true,"mirror_strict_allowlist":[],"strict_file_policy":"auto_local","reconciler_review_mode":"auto","sandbox_prefer_deterministic_tables":true,"sandbox_allow_exec":true,"sandbox_allow_subagents":true,"sandbox_subagent_max_parallel":3,"sandbox_edit_approval":"ask","sandbox_git_mode":"ask","sandbox_action_approval":"auto_safe","sandbox_harness_mode":"portable","comms_personal_mode":"on_demand","browser_interaction_mode":"read_only","desktop_control_mode":"off","sandbox_allow_edits":true,"sandbox_preflight_approval":false,"sandbox_max_turns":8,"sandbox_max_wall_seconds":900,"sandbox_inherit_workspace_rules":true,"image_policy_mode":"balanced","enable_ocr_fallback":true,"web_search_policy_mode":"auto_minimize","web_search_backend":"duckduckgo","searxng_url":"","browser_canvas_handoff_mode":"ask_cloud_handoff","browser_allowed_domains":[],"preferred_privacy_option":"masked_frontier","openweight_zdr_enabled":false,"openweight_zdr_model":"z-ai/glm-5.3"},"advisor":{"active_option":"masked_frontier","summary_headline":"Choose the highest-privacy option that still meets your quality bar: Local 0 B for STRICT notes \u0026 connectors, Masked Frontier for complex multi-file coding \u0026 vault synthesis, and Open-Weight ZDR for fast budget text tasks.","options":[{"id":"local_only","rank":1,"title":"Option 1 · Local On-Device","badge":"0 B Cloud · $0","privacy_grade":"Maximum (10/10)","leaves_machine":"Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.","best_for":["STRICT personal, health, finance \u0026 HR notes","Web Search synthesis \u0026 PII-scrubbed fact lookup","Vision/OCR document reading (0 raw pixels out)","Interactive Web Browse \u0026 AX+SoM Desktop UI control"],"tradeoff":"Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.","settings_patch":{"preferred_privacy_option":"local_only","posture":"lockdown","openweight_zdr_enabled":false},"active":false},{"id":"openweight_zdr","rank":2,"title":"Option 2 · Private Open-Weight (ZDR)","badge":"ZDR · No Training","privacy_grade":"Strong (7.5/10)","leaves_machine":"Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.","best_for":["Fast self-contained prose, editing \u0026 launch copy","Low-cost quick queries without placeholder masking friction","Backup when frontier subscription quota is limited"],"tradeoff":"Trails Masked Frontier on complex multi-file debugging, cross-note synthesis, and nuanced non-English tasks; text-only models rely on local Vision/OCR.","settings_patch":{"preferred_privacy_option":"openweight_zdr","posture":"balanced","openweight_zdr_enabled":true},"active":false},{"id":"masked_frontier","rank":3,"title":"Option 3 · Masked Frontier Sandbox","badge":"Airlock + Seatbelt","privacy_grade":"High (8.8/10)","leaves_machine":"Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.","best_for":["Complex multi-repo coding, debugging \u0026 architecture reviews","Cross-note knowledge vault synthesis \u0026 project planning","Nuanced multilingual reasoning with OS-sandboxed mirror edits"],"tradeoff":"Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).","settings_patch":{"preferred_privacy_option":"masked_frontier","posture":"balanced","openweight_zdr_enabled":false},"active":true}],"benchmarks":[{"surface":"STRICT Personal / Health Notes","local":"7.0/10 · 0 B · $0","openweight_zdr":"Blocked by default (explicit opt-in: route_zdr)","masked_frontier":"Auto-routed -\u003e Local 0 B","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled."},{"surface":"Multi-Repo Coding \u0026 Infra","local":"3.5/10 · 0 B","openweight_zdr":"5.0–5.3/10 · $0.005–0.05","masked_frontier":"6.6–7.7/10 · ~140s","winner":"masked_frontier","winner_label":"Option 3 · Masked Frontier","guidance":"Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},{"surface":"Vault \u0026 Knowledge Synthesis","local":"4.8/10 · 0 B","openweight_zdr":"3.9–4.5/10 · ~46s","masked_frontier":"6.9/10 · ~145s","winner":"masked_frontier","winner_label":"Option 3 · Masked Frontier","guidance":"Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},{"surface":"Web Search \u0026 Fact Fetch","local":"90% · 8.0s · 0 B LLM","openweight_zdr":"80–90% · 10.6s","masked_frontier":"90% · +masking","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},{"surface":"Interactive Web Browse (SPAs)","local":"83% (100% forms) · 6.6s · 0 B","openweight_zdr":"67% · 6.3–12.3s","masked_frontier":"Optional canvas handoff","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"DOM-first local driver with step memory \u0026 deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},{"surface":"Vision \u0026 Document OCR","local":"100% recall · 0.2–14s · 0 B","openweight_zdr":"Vision ZDR · raw pixels out","masked_frontier":"Uses local OCR pre-caption","winner":"local_only","winner_label":"Option 1 · Local 0 B","guidance":"Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},{"surface":"Computer Control / Desktop UI","local":"100% (AX+SoM, 1.6s) vs 0% raw x,y","openweight_zdr":"100% SoM (1.0s) vs 0% raw x,y","masked_frontier":"Fallback for visual canvas only","winner":"local_only","winner_label":"Option 1 · Local AX+SoM","guidance":"Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s."}]},"posture_presets":{"lockdown":{"title":"Lockdown (Local Only)","tagline":"0 bytes to cloud. Everything stays strictly on your own hardware.","default_preset":"local","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.12,"reranker_noise_floor":0.01,"qi_warning_threshold":2,"qi_block_threshold":4,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"strip","EMAIL":"strip","PHONE":"strip","ORG":"strip","LOC":"strip","DATE":"mask","AMOUNT":"mask"}},"strict":{"title":"Strict (Review Before Send)","tagline":"Confirm every cloud payload, strip contact details, mask names/dates/amounts.","default_preset":"safe-frontier","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.1,"reranker_noise_floor":0.008,"qi_warning_threshold":2,"qi_block_threshold":4,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"mask","EMAIL":"strip","PHONE":"strip","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"}},"balanced":{"title":"Balanced (Recommended Airlock)","tagline":"Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.","default_preset":"safe-frontier","airlock_mode":"typed_token","require_confirmation_gate":true,"strict_chunk_prune_threshold":0.08,"reranker_noise_floor":0.005,"qi_warning_threshold":3,"qi_block_threshold":5,"enable_date_perturbation":true,"enable_numeric_perturbation":true,"entity_policies":{"PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"mask","LOC":"mask","DATE":"mask","AMOUNT":"mask"}},"fast":{"title":"Fast (Work Utility Priority)","tagline":"Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates \u0026 amounts readable.","default_preset":"auto","airlock_mode":"typed_token","require_confirmation_gate":false,"strict_chunk_prune_threshold":0.05,"reranker_noise_floor":0.005,"qi_warning_threshold":4,"qi_block_threshold":6,"enable_date_perturbation":false,"enable_numeric_perturbation":false,"entity_policies":{"PERSON":"mask","EMAIL":"mask","PHONE":"mask","ORG":"allow","LOC":"allow","DATE":"allow","AMOUNT":"allow"}}},"hard_locked_entities":["SECRET","IBAN","NATIONAL_ID","CARD","LOCAL_PATH"],"tunable_entities":["PERSON","EMAIL","PHONE","ORG","LOC","DATE","AMOUNT"],"locked_invariants":[{"id":"hard_secret_redaction","label":"Secrets, IBANs, National IDs, Cards \u0026 Local Paths","status":"LOCKED · Always Strip","detail":"Permanently removed before any cloud handoff."},{"id":"outbound_leak_guard","label":"Fail-Closed Outbound Leak Guard","status":"LOCKED · Always On","detail":"Independent scanner blocks outbound requests if any raw secret survives."},{"id":"local_only_no_fallback","label":"Zero Cloud Fallback on Local-Only Calls","status":"LOCKED · fallback=none","detail":"Local-only tiers never silently escalate to cloud."},{"id":"metadata_only_audit","label":"Zero-PII Metadata Audit Ledger (0600)","status":"LOCKED · Metadata Only","detail":"Audit receipts never persist raw prompts, replies, or PII."}],"recommendations":[{"id":"review_leak_blocks","severity":"medium","category":"audit","title":"4 risky request(s) were stopped","detail":"Look at the stopped requests in the Ops log. Add project or client names that return often to your words to always remove.","impact":"Fewer interruptions, with the same protection.","action_label":null,"patch":null},{"id":"open_live_control_center","severity":"info","category":"setup","title":"Open the dashboard on your own gateway to save changes","detail":"Start the local gateway and open /dashboard. There you can save settings, check local models and test text.","impact":"All controls work, and everything stays on your computer.","action_label":null,"patch":null}],"strict_excluded_files":["health/annual-blood-panel.md","health/sleep-log-2026.md","journal/personal-reflections.md","tax/2026-draft-summary.md"],"history_count":0,"model_health":{"local_chat":{"status":"online","latency_ms":38},"local_embed":{"status":"online","latency_ms":9},"local_rerank":{"status":"online","latency_ms":12},"local_vision":{"status":"online","latency_ms":41}},"shadow_ab_summary":{"total_runs":24,"mean_vault_recall_pct":92,"mean_completeness":8.4,"mean_accuracy":8.7,"unrestored_placeholder_runs":0}},"shield_events":[{"event_id":"demo_event_4","timestamp":"2026-12-22T13:05:00Z","product":"connector","summary":"Draft a reply about the kitchen delivery","model":"claude-sonnet","bytes_outbound":1240,"hidden_items":[{"label":"PERSON","original":"Alex Rivera","placeholder":"[PERSON_1]","action":"masked"},{"label":"EMAIL","original":"alex@example.com","placeholder":"[EMAIL_1]","action":"masked"},{"label":"LOC","original":"42 Oak Street, Demo City","placeholder":"[ADDRESS_1]","action":"masked"},{"label":"CUSTOM_REDACTED","original":"door code DEMO-0000","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_3","timestamp":"2026-12-22T10:41:00Z","product":"sandbox","summary":"Find the three highest bills in a spreadsheet","model":"claude-sonnet","bytes_outbound":610,"hidden_items":[{"label":"PERSON","original":"Sam Example","placeholder":"[PERSON_1]","action":"masked"},{"label":"ORG","original":"Demo Bakery","placeholder":"[COMPANY_1]","action":"masked"},{"label":"IBAN","original":"DEMO-BANK-ACCOUNT-0001","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_2","timestamp":"2026-12-21T16:40:00Z","product":"sandbox","summary":"Explain a health note in simple words","model":"local","bytes_outbound":0,"hidden_items":[{"label":"PERSON","original":"Robin Sample","placeholder":"[PERSON_1]","action":"masked"},{"label":"NATIONAL_ID","original":"DEMO-ID-0000","placeholder":"[Stripped]","action":"stripped"}]},{"event_id":"demo_event_1","timestamp":"2026-12-20T08:30:00Z","product":"ops","summary":"Prepare the daily summary","model":"claude-sonnet","bytes_outbound":2180,"hidden_items":[{"label":"PERSON","original":"Jamie Placeholder","placeholder":"[PERSON_1]","action":"masked"},{"label":"PHONE","original":"555-0100","placeholder":"[PHONE_1]","action":"masked"},{"label":"SECRET","original":"demo-password-not-real","placeholder":"[Stripped]","action":"stripped"}]}],"is_demo":true}</script>
 <script>
 (function () {
   "use strict";
@@ -581,7 +705,9 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     rawImage: { text: "May send the original image", cls: "b-warn" },
     namesSent: { text: "Names may be sent", cls: "b-warn" },
     upload: { text: "Uploads without asking", cls: "b-warn" },
-    missing: { text: "Not available yet", cls: "b-off" }
+    missing: { text: "Not available yet", cls: "b-off" },
+    driver: { text: "Optional driver", cls: "b-off" },
+    sync: { text: "Sync needed", cls: "b-ask" }
   };
 
   // Lockdown is enforced by the gateway, so these controls cannot change while it is on.
@@ -619,7 +745,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       ] }]
     },
     {
-      title: "Desktop Apps Control", desc: "Lets your AI see and use the apps on this computer.",
+      title: "Desktop Control", tag: "driver", desc: "Lets your AI see and use the apps on this computer. It works only after you add a desktop driver to your setup.",
       controls: [{ key: "desktop_control_mode", label: "What may it do in your apps?", options: [
         { values: ["off"], label: "Off", hint: "Your AI cannot see or use your apps.", badges: ["off"] },
         { values: ["inspect"], label: "View screens only", hint: "It can read what is on screen, but never clicks or types.", badges: ["masked"] },
@@ -640,21 +766,18 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     }
   ];
 
-  var SANDBOX_CARDS = [
+  var REVIEW_CARDS = [
     {
-      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
-      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
-        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
-        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
-        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
+      title: "Local Review Agent", desc: "Local Reconciler Review: a model on this device can check AI edits before they reach your real files. It sends 0 bytes to the cloud.",
+      controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", options: [
+        { values: ["auto"], label: "Auto", hint: "Recommended. Checks edits that are risky, large or in conflict.", badges: ["device", "auto"] },
+        { values: ["always"], label: "Always", hint: "Checks every edit before it is applied.", badges: ["device"] },
+        { values: ["off"], label: "Off", hint: "No local check. Conflict, secret and STRICT protection stay on.", badges: ["off"] }
       ] }]
-    },
-    {
-      title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
-      controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
-        on: "Totals and filters run here, so your raw rows never leave this computer.",
-        off: "Your AI may read masked rows to answer.", badgesOn: ["device"], badgesOff: ["masked"] }]
-    },
+    }
+  ];
+
+  var FOLDER_CARDS = [
     {
       title: "Local Projects Access", desc: "Gives your AI a masked copy of your project folders, never the originals.",
       controls: [
@@ -675,14 +798,23 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
         { values: ["ask_case_by_case"], label: "Ask case by case", hint: "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send.", badges: ["ask", "masked"] },
         { values: ["allow_masked"], label: "Mask & allow cloud", hint: "Personal names, emails, and IDs are masked before cloud; secrets and keys always stay blocked.", badges: ["masked"] }
       ] }]
+    }
+  ];
+
+  var SANDBOX_CARDS = [
+    {
+      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
+      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
+        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
+        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
+        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
+      ] }]
     },
     {
-      title: "Local Reconciler Review", desc: "Decides when the on-device reconciler pauses for your review before returning or applying restored changes.",
-      controls: [{ key: "reconciler_review_mode", label: "When should the local reconciler pause for review?", options: [
-        { values: ["auto"], label: "Auto", hint: "Recommended. Reconciles safe updates automatically and pauses when conflicts or sensitive diffs need review.", badges: ["device", "auto"] },
-        { values: ["always"], label: "Always", hint: "Always pauses so you review every reconciled change on this device first.", badges: ["device", "ask"] },
-        { values: ["off"], label: "Off", hint: "Skips reconciler review pauses; hard secret locks and outbound leak guards stay active.", badges: ["off"] }
-      ] }]
+      title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
+      controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
+        on: "Totals and filters run here, so your raw rows never leave this computer.",
+        off: "Your AI may read masked rows to answer.", badgesOn: ["device"], badgesOff: ["masked"] }]
     },
     {
       title: "Time Limit", desc: "Stops long exploration early so your AI always finishes with a clean answer instead of timing out.",
@@ -848,8 +980,10 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
   }
   function showError(err) { showToast(err.message, true); }
 
-  function request(url, body) {
+  // `guarded` adds the control token to a read, for lists that hold local paths and file text.
+  function request(url, body, guarded) {
     var opts = { credentials: "same-origin" };
+    if (guarded) opts.headers = { "X-Privacy-Control-Token": controlToken };
     if (body !== undefined) {
       if (!liveWritable) {
         return Promise.reject(new Error("This page is a preview. Open the dashboard on your own gateway to do this."));
@@ -863,6 +997,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
         if (resp.ok) return data;
         var err = new Error((data && data.error && data.error.message) || ("The gateway answered with error " + resp.status + "."));
         err.status = resp.status;
+        err.data = data;
         throw err;
       });
     }, function () {
@@ -923,6 +1058,8 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       });
     }).then(function (data) {
       pendingSaves -= 1;
+      // The newest choice wins over an older unsaved change to the same setting in Advanced.
+      Object.keys(patch).forEach(function (k) { delete dirty[k]; });
       applyState(data);
       var kept = Object.keys(patch).filter(function (k) {
         return typeof patch[k] !== "object" && has(data.settings, k) && !sameValue(k, data.settings[k], patch[k]);
@@ -960,7 +1097,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       Object.keys(dirty).forEach(function (k) { fresh[k] = draft[k]; });
       draft = fresh;
     }
-    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files"].forEach(function (k) {
+    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files", "capabilities"].forEach(function (k) {
       if (data[k] !== undefined && data[k] !== null) ctrl[k] = data[k];
     });
     if (data.analytics || data.dashboard) state.analytics = data.analytics || data.dashboard;
@@ -1171,7 +1308,10 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
         return built.node;
       });
       root.appendChild(el("section", { class: "setting-card", "aria-label": card.title }, [
-        el("div", null, [el("h3", { text: card.title }), el("p", { class: "setting-desc", text: card.desc }), badges]),
+        el("div", null, [
+          el("h3", null, [card.title, card.tag ? " " : null, card.tag ? badge(card.tag) : null]),
+          el("p", { class: "setting-desc", text: card.desc }), badges
+        ]),
         el("div", null, controls)
       ]));
       syncers.push(function () {
@@ -1261,28 +1401,479 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     };
   }
 
+  // ---- Live lists: masked folders and pending edits ----
+
+  // The gateway gives these lists only to a page that is open on the same computer.
+  var ON_THIS_COMPUTER = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(window.location.hostname);
+  var NO_LIST = { preview: 1, remote: 1, unsupported: 1 };
+
+  function newList() {
+    var first = "loading";
+    if (!liveWritable) first = "preview";
+    else if (usesApiBase && !ctrl.capabilities) first = "unsupported";
+    else if (!ON_THIS_COMPUTER) first = "remote";
+    return { state: first, items: [], error: "", busy: false, version: 0 };
+  }
+  var live = { mirrors: newList(), proposals: newList() };
+  var editUi = Object.create(null);
+  var folderUi = Object.create(null);
+
+  function loadList(kind) {
+    var list = live[kind];
+    if (NO_LIST[list.state] || list.busy) return Promise.resolve();
+    var version = list.version;
+    list.busy = true;
+    return request(controlApiBase + "/" + kind, undefined, true).then(function (data) {
+      list.busy = false;
+      // An apply, reject, sync or remove finished in the meantime, so this answer is old.
+      if (version !== list.version) return loadList(kind);
+      list.state = data.configured === false ? "off" : "ready";
+      list.items = Array.isArray(data[kind]) ? data[kind] : [];
+      list.error = "";
+      renderLists();
+    }, function (err) {
+      list.busy = false;
+      var code = ((err.data || {}).error || {}).code;
+      if (err.status === 404) list.state = "unsupported";
+      else if (code === "loopback_only") list.state = "remote";
+      else {
+        list.state = "error";
+        list.error = err.status === 403 ? "Your gateway restarted. Reload this page to connect again." : err.message;
+      }
+      renderLists();
+    });
+  }
+  function loadLists() { loadList("mirrors"); loadList("proposals"); }
+  function reloadList(kind) { live[kind].version += 1; return loadList(kind); }
+  function renderLists() { renderPending(); renderFolders(); syncStrictFiles(); }
+
+  // Keeps the keyboard focus on the same control when its list is drawn again.
+  function fillKeep(node, children) {
+    var active = document.activeElement;
+    var key = active && node.contains(active) ? active.getAttribute("data-k") : null;
+    fill(node, children);
+    if (!key || node.contains(document.activeElement)) return;
+    var same = [].filter.call(node.querySelectorAll("[data-k]"), function (n) { return n.getAttribute("data-k") === key; })[0];
+    if (same) same.focus({ preventScroll: true });
+  }
+
+  function emptyBox(text) { return el("div", { class: "empty", text: text }); }
+  function listMessage(list, what) {
+    return {
+      preview: "Open the dashboard on your own gateway to see " + what + " here.",
+      remote: "For your safety, " + what + " show only on the computer that runs your gateway.",
+      unsupported: "Your gateway version does not show " + what + " yet.",
+      off: "This gateway has no storage set for " + what + ".",
+      loading: "Loading\u2026",
+      error: list.error
+    }[list.state] || "";
+  }
+
+  // ---- Pending edits ----
+
+  var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
+  var CONFLICT_WORDS = {
+    strict_excluded_file: "This file is STRICT. The sandbox can never change it.",
+    real_file_modified_since_sync: "Your real file changed after the last sync.",
+    real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
+    real_file_modified_since_staging: "Your real file changed after your AI made this edit.",
+    real_file_deleted_since_staging: "Your real file was deleted after your AI made this edit.",
+    real_file_created_since_staging: "A real file with this name was made after your AI made this edit.",
+    real_file_already_exists: "A real file with this name already exists.",
+    ambiguous_redacted_region_edited: "The edit touches a removed secret.",
+    unresolved_placeholders: "A stand-in could not be changed back to the real value."
+  };
+
+  function editState(id) { return editUi[id] || (editUi[id] = { open: Object.create(null), busy: "", result: null }); }
+  function findEdit(id) { return live.proposals.items.filter(function (p) { return p.proposal_id === id; })[0]; }
+
+  function diffBox(file) {
+    var text = String(file.unified_diff || "");
+    if (!text) return el("p", { class: "inline-note", text: "No preview for this file." });
+    var lines = el("div", { class: "diff-lines" });
+    text.replace(/\n$/, "").split("\n").forEach(function (line) {
+      var cls = /^(\+\+\+|---|@@)/.test(line) ? "hunk" : (line.charAt(0) === "+" ? "add" : (line.charAt(0) === "-" ? "del" : ""));
+      lines.appendChild(el("span", { class: cls, text: line }));
+    });
+    return el("div", null, [
+      el("div", { class: "diff-box", tabindex: "0", role: "region", "aria-label": "Changes in " + file.relpath }, lines),
+      text.length >= 16384 ? el("p", { class: "inline-note", text: "Only the first 16 KB is shown." }) : null
+    ]);
+  }
+
+  function editFile(id, file, index) {
+    var ui = editState(id), key = String(index) + ":" + file.project_id + ":" + file.relpath;
+    var executable = file.action !== "deleted" && (Number(file.file_mode) & 73) !== 0;
+    var body = el("div", null, ui.open[key] ? diffBox(file) : null);
+    var toggle = el("details", { class: "diff-toggle", open: Boolean(ui.open[key]), ontoggle: function () {
+      if (Boolean(ui.open[key]) === toggle.open) return;
+      ui.open[key] = toggle.open;
+      var now = ((findEdit(id) || {}).files || [])[index] || file;
+      fill(body, toggle.open ? diffBox(now) : null, true);
+    } }, [el("summary", { "data-k": "diff:" + id + ":" + key, text: "Show changes" }), body]);
+    return el("li", null, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("span", { class: "badge " + (EDIT_WORDS[file.action] || "b-off"), text: String(file.action || "changed") }),
+          el("span", { class: "strict-path", text: String(file.relpath || "") }),
+          executable ? el("span", { class: "badge b-ask", title: "This file can run as a program.", text: "+x " + String(file.file_mode_octal || "0755") }) : null,
+          file.has_conflict ? el("span", { class: "badge b-warn", text: "Conflict" }) : null
+        ]),
+        el("span", { class: "line-counts", "aria-label": plural(file.added_lines, "line", "lines") + " added, " + fmtNum(file.removed_lines) + " removed" }, [
+          el("span", { class: "plus", text: "+" + fmtNum(file.added_lines) }), " / ", el("span", { class: "minus", text: "-" + fmtNum(file.removed_lines) })
+        ])
+      ]),
+      file.has_conflict ? el("p", { class: "conflict-note", text: CONFLICT_WORDS[file.conflict_reason] || CONFLICT_WORDS[file.status] || String(file.conflict_reason || "This edit is in conflict with your real file.") }) : null,
+      toggle
+    ]);
+  }
+
+  function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
+
+  function plainWarning(text) {
+    var code = Object.keys(CONFLICT_WORDS).filter(function (k) { return text.indexOf(k) !== -1; })[0];
+    return code ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
+  }
+
+  // Turns a refused apply into plain words. STRICT files can never be forced.
+  function applyResult(err, forced) {
+    var data = err.data || {}, review = data.review_result || {};
+    var conflicts = textList(data.conflict_files), strict = textList(data.strict_blocked_files);
+    var done = textList(data.applied_files).length + textList(data.deleted_files).length;
+    var out = {
+      title: "These edits were not applied", text: err.message, findings: [], conflicts: conflicts, strict: strict, notes: [],
+      canForce: err.status === 409 && !forced && Boolean(data.blocked_by_review || conflicts.length)
+    };
+    if (data.blocked_by_review) {
+      var blocked = review.verdict === "blockers" || review.verdict === "block";
+      out.title = blocked ? "The local review found a problem" : "The local review did not finish";
+      out.text = (review.summary ? String(review.summary) + " " : "") + "Your real files did not change.";
+      out.findings = Array.isArray(review.findings) ? review.findings : [];
+      if (review.error) out.notes.push(String(review.error));
+    } else if (conflicts.length || strict.length) {
+      out.title = done ? "Some edits were not applied" : out.title;
+      out.text = done ? plural(done, "file was", "files were") + " updated. The files below did not change." : "Your real files did not change.";
+      out.notes = textList(data.warnings).map(plainWarning).filter(function (n, i, all) { return all.indexOf(n) === i; }).slice(0, 5);
+    }
+    return out;
+  }
+
+  function resultBox(id, res) {
+    return el("div", { class: "result-box", role: "alert" }, [
+      el("h5", { text: res.title }), el("p", { text: res.text }),
+      res.findings.length ? el("ul", null, res.findings.slice(0, 20).map(function (f) {
+        return el("li", null, [
+          el("span", { class: "badge " + (f.severity === "blocker" ? "b-warn" : "b-ask"), text: String(f.severity || "note") }), " ",
+          el("span", { class: "strict-path", text: String(f.path || "") }),
+          el("div", { text: String(f.summary || "") }),
+          f.suggestion ? el("div", { class: "muted", text: String(f.suggestion) }) : null
+        ]);
+      })) : null,
+      res.conflicts.length ? el("p", { text: "In conflict: " + res.conflicts.join(", ") }) : null,
+      res.strict.length ? el("p", { text: "STRICT, never changed: " + res.strict.join(", ") }) : null,
+      res.notes.length ? el("ul", { class: "muted" }, res.notes.map(function (n) { return el("li", { text: n }); })) : null,
+      res.canForce ? el("div", { class: "row-head" }, [
+        el("span", { class: "muted", text: "Force writes these edits despite review findings or file conflicts. Your own later changes can be lost." }),
+        el("button", { type: "button", class: "btn-warn", "data-k": "force:" + id, "data-action": "force", text: "Force Apply Anyway", onclick: function () { decideEdit(id, "apply", true); } })
+      ]) : null
+    ]);
+  }
+
+  function decideEdit(id, action, force) {
+    var ui = editState(id);
+    if (ui.busy) return;
+    ui.busy = action;
+    ui.result = null;
+    renderPending();
+    request(controlApiBase + "/proposals/" + encodeURIComponent(id) + "/" + action, force ? { force: true } : {}).then(function (data) {
+      ui.busy = "";
+      if (action === "reject") {
+        drop();
+        showToast("Edits rejected. Your real files did not change.", false);
+      } else {
+        var n = textList(data.applied_files).length + textList(data.deleted_files).length;
+        if (data.proposal_deleted) drop();
+        else {
+          ui.result = {
+            title: "Some edits are still waiting", text: plural(n, "file was", "files were") + " updated.", findings: [], conflicts: [], strict: [],
+            notes: textList(data.skipped_files).concat(textList(data.warnings)).slice(0, 5), canForce: false
+          };
+        }
+        showToast("Applied to " + plural(n, "real file", "real files"), false);
+        reloadList("mirrors");
+      }
+      reloadList("proposals");
+    }, function (err) {
+      ui.busy = "";
+      if (err.status === 404) showToast(err.message, true);
+      ui.result = action === "reject"
+        ? { title: "These edits were not rejected", text: err.message, findings: [], conflicts: [], strict: [], notes: [], canForce: false }
+        : applyResult(err, force);
+      renderPending();
+      reloadList("proposals");
+      if (err.status === 409) reloadList("mirrors");
+    });
+
+    function drop() {
+      live.proposals.items = live.proposals.items.filter(function (p) { return p.proposal_id !== id; });
+      delete editUi[id];
+      renderPending();
+      if (!document.activeElement || document.activeElement === document.body) byId("pending-title").focus({ preventScroll: true });
+    }
+  }
+
+  function renderEdit(p) {
+    var id = String(p.proposal_id || ""), ui = editState(id), files = Array.isArray(p.files) ? p.files : [];
+    var projects = textList(p.project_ids).length ? textList(p.project_ids) : [String(p.project_id || "Folder")];
+    var last = p.review_summary;
+    function action(name, cls, label, busyLabel) {
+      return el("button", {
+        type: "button", class: cls, "data-k": name + ":" + id, "data-action": name, "aria-disabled": String(Boolean(ui.busy)),
+        text: ui.busy === name ? busyLabel : label, onclick: function () { decideEdit(id, name, false); }
+      });
+    }
+    return el("article", { class: "row-card", "data-proposal": id, "aria-label": "Pending edits in " + projects.join(", ") }, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("h4", { text: projects.join(", ") }),
+          el("span", { class: "badge b-ask", text: plural(files.length, "file", "files") }), el("span", { class: "mono muted", text: id })
+        ]),
+        el("div", { class: "facts" }, [
+          el("span", { text: "Created " + (friendlyTime(p.created_at) || "-") }), el("span", { text: "Expires " + (friendlyTime(p.expires_at) || "-") })
+        ])
+      ]),
+      el("ul", { class: "edit-files" }, files.map(function (f, i) { return editFile(id, f, i); })),
+      ui.result ? resultBox(id, ui.result) : (last && last.summary ? el("p", { class: "inline-note", text: "Last local review: " + String(last.summary) }) : null),
+      el("div", { class: "filters" }, [
+        action("apply", "btn-primary", "Apply", "Checking and applying\u2026"), action("reject", "btn", "Reject", "Rejecting\u2026")
+      ])
+    ]);
+  }
+
+  function renderPending() {
+    var list = live.proposals, n = list.items.length;
+    byId("pending-refresh").disabled = Boolean(NO_LIST[list.state]);
+    var nodes = list.state === "error" ? [el("p", { class: "inline-note bad", role: "alert", text: list.error })] : [];
+    if (n) nodes = nodes.concat(list.items.map(renderEdit));
+    else if (list.state === "ready") nodes.push(emptyBox("0 pending edits. When your AI changes a file, you see the change here first."));
+    else if (list.state === "preview") nodes.push(emptyBox("0 pending edits. " + listMessage(list, "edits from your AI")));
+    else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "pending edits")));
+    fillKeep(byId("pending-root"), nodes);
+
+    var count = byId("tab-pending");
+    count.hidden = !n;
+    count.textContent = n ? String(n) : "";
+    if (n) count.setAttribute("aria-label", plural(n, "pending edit", "pending edits"));
+
+    var home = byId("pending-summary"), fileCount = list.items.reduce(function (sum, p) { return sum + Number(p.file_count || 0); }, 0);
+    var known = n || list.state === "ready" || list.state === "preview";
+    home.className = "pending-card" + (n ? " waiting" : "");
+    fillKeep(home, [
+      el("div", null, [
+        el("strong", { text: known ? plural(n, "pending edit", "pending edits") : "Pending edits" }),
+        el("p", { class: "small muted", text: n
+          ? "Your AI wants to change " + plural(fileCount, "file", "files") + ". Nothing changes until you apply."
+          : (list.state === "ready" ? "No AI edits wait for your review." : listMessage(list, "pending edits")) })
+      ]),
+      el("button", { type: "button", class: n ? "btn-primary" : "btn", "data-k": "open-pending", text: n ? "Review edits" : "Open Pending Edits", onclick: function () { goTo("pending-title"); } })
+    ]);
+  }
+
+  // ---- Folders ----
+
+  // Masked copies keep the old choices until the next sync, so each folder remembers the choices it was synced with.
+  function maskingChoices() {
+    var s = ctrl.settings;
+    return JSON.stringify([(s.mirror_strict_allowlist || []).slice().sort(), (s.custom_strip_terms || []).slice().sort(), s.mirror_exclude_strict,
+      tunableLabels().map(function (lbl) { return (s.entity_policies || {})[lbl]; })]);
+  }
+  var firstChoices = maskingChoices();
+  var syncedChoices = Object.create(null);
+  function needsSync(id) { return (syncedChoices[id] || firstChoices) !== maskingChoices(); }
+
+  function syncFolders(id) {
+    var ids = id ? [id] : live.mirrors.items.map(function (m) { return m.project_id; });
+    if (ids.some(function (x) { return (folderUi[x] || {}).busy; })) return;
+    ids.forEach(function (x) { folderUi[x] = { busy: "sync" }; });
+    renderFolders();
+    // The choices must be saved first, or the sync would still use the old ones.
+    saveQueue.then(function () {
+      var choices = maskingChoices();
+      return request(controlApiBase + "/mirrors/sync", id ? { project_id: id } : { all: true }).then(function (data) {
+        ids.forEach(function (x) { folderUi[x] = {}; });
+        (id ? [data] : data.results || []).forEach(function (r) {
+          syncedChoices[r.project_id] = choices;
+          folderUi[r.project_id] = { note: ["Synced. " + plural(r.synced_files, "file", "files") + " updated, " + fmtNum(r.unchanged_files) + " unchanged."].concat(textList(r.warnings).slice(0, 4)).join(" ") };
+        });
+        showToast("Masked copies are up to date", false);
+      });
+    }).catch(function (err) {
+      ids.forEach(function (x) { folderUi[x] = { note: "Not synced. " + err.message, bad: true }; });
+    }).then(function () {
+      renderFolders();
+      reloadList("mirrors");
+    });
+  }
+
+  function removeFolder(id) {
+    if ((folderUi[id] || {}).busy) return;
+    folderUi[id] = { busy: "remove" };
+    renderFolders();
+    request(controlApiBase + "/mirrors/remove", { project_id: id }).then(function () {
+      delete folderUi[id];
+      live.mirrors.items = live.mirrors.items.filter(function (m) { return m.project_id !== id; });
+      renderLists();
+      showToast("Folder removed from the list. Your real files did not change.", false);
+    }, function (err) {
+      folderUi[id] = { note: "Not removed. " + err.message, bad: true };
+      renderFolders();
+    }).then(function () { reloadList("mirrors"); });
+  }
+
+  function renderFolder(m) {
+    var id = String(m.project_id || ""), ui = folderUi[id] || {};
+    function fact(n, one, many) { return el("span", null, [el("strong", { text: fmtNum(n) }), " " + (Number(n) === 1 ? one : many)]); }
+    return el("article", { class: "row-card", "data-folder": id }, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("h4", { text: id }), el("span", { class: "badge b-off", text: m.profile === "vault" ? "Notes" : "Code" }),
+          needsSync(id) ? badge("sync") : null,
+          m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn", "data-k": "pending:" + id, text: plural(m.pending_diffs, "pending file edit", "pending file edits"), onclick: function () { goTo("pending-title"); } }) : null
+        ]),
+        el("div", { class: "filters" }, [
+          el("button", { type: "button", class: "btn", "data-k": "sync:" + id, "data-action": "sync", "aria-disabled": String(Boolean(ui.busy)), "aria-label": "Sync Mirror: " + id, text: ui.busy === "sync" ? "Syncing\u2026" : "Sync Mirror", onclick: function () { syncFolders(id); } }),
+          el("button", { type: "button", class: "btn-quiet", "data-k": "remove:" + id, "data-action": "remove", "aria-disabled": String(Boolean(ui.busy)), "aria-label": "Remove: " + id, text: ui.busy === "remove" ? "Removing\u2026" : "Remove", onclick: function () { removeFolder(id); } })
+        ])
+      ]),
+      el("div", { class: "facts" }, [
+        fact(m.tracked_files, "file tracked", "files tracked"), fact(m.locked_secret_files_count, "secret file locked", "secret files locked"),
+        fact(m.strict_excluded_count, "STRICT file left out", "STRICT files left out"),
+        el("span", { text: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet" })
+      ]),
+      ui.note ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
+    ]);
+  }
+
+  function renderFolders() {
+    var list = live.mirrors, nodes = [];
+    if (list.state === "error") nodes.push(el("p", { class: "inline-note bad", role: "alert", text: list.error }));
+    if (list.items.some(function (m) { return needsSync(m.project_id); })) {
+      nodes.push(el("div", { class: "stale-bar" }, [
+        el("span", { text: "Your masked copies still use the old choices. Sync them to use the new ones." }),
+        el("button", { type: "button", class: "btn", "data-k": "sync-all", text: "Sync all folders", onclick: function () { syncFolders(""); } })
+      ]));
+    }
+    if (list.items.length) nodes = nodes.concat(list.items.map(renderFolder));
+    else if (list.state === "ready") nodes.push(emptyBox("No folders yet. Add your first folder below."));
+    else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "your folders")));
+    fillKeep(byId("folders-root"), nodes);
+    syncFolderForm();
+  }
+
+  var syncFolderForm = function () {};
+  function buildFolderForm() {
+    var busy = false;
+    var note = el("p", { class: "inline-note", id: "folder-note", role: "status", text: "Write the full path, or start with ~/." });
+    var input = el("input", {
+      type: "text", class: "text-input", id: "folder-path", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "~/Documents/my-notes",
+      "aria-label": "Folder path", "aria-describedby": "folder-note",
+      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addFolder(); } }
+    });
+    var kind = el("select", { class: "select-input", id: "folder-kind", "aria-label": "Folder type" }, [
+      ["auto", "Find the type for me"], ["vault", "Notes"], ["code", "Code"]
+    ].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
+    var button = el("button", { type: "button", class: "btn-primary", id: "folder-add", text: "Add Folder", onclick: addFolder });
+
+    function say(text, bad) { note.textContent = text; note.className = "inline-note" + (bad ? " bad" : ""); }
+    function addFolder() {
+      var path = input.value.trim();
+      if (busy || button.disabled) return;
+      if (!path) { say("Write a folder path first.", true); input.focus(); return; }
+      busy = true;
+      button.textContent = "Adding\u2026";
+      button.setAttribute("aria-disabled", "true");
+      say("The gateway makes a masked copy. A large folder can take a minute.");
+      saveQueue.then(function () {
+        var choices = maskingChoices();
+        return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: kind.value }).then(function (data) {
+          var p = data.project || {};
+          syncedChoices[p.project_id] = choices;
+          input.value = "";
+          say(["Added " + p.project_id + ". " + plural(p.tracked_files, "file", "files") + " in the masked copy."].concat(textList((data.sync || {}).warnings).slice(0, 4)).join(" "));
+          showToast("Folder added", false);
+          reloadList("mirrors");
+        });
+      }).catch(function (err) { say("Not added. " + err.message, true); }).then(function () {
+        busy = false;
+        button.textContent = "Add Folder";
+        button.removeAttribute("aria-disabled");
+      });
+    }
+    byId("folder-form-root").appendChild(el("div", { class: "row-card", style: "margin-top:12px" }, [
+      el("div", { class: "inline-form" }, [input, kind, button]), note
+    ]));
+    syncFolderForm = function () {
+      var off = live.mirrors.state !== "ready" && live.mirrors.state !== "error";
+      input.disabled = kind.disabled = button.disabled = off;
+    };
+  }
+
+  // ---- STRICT notes ----
+
+  // Same groups and words as the gateway. They place files that the gateway does not group itself.
+  var STRICT_GROUPS = [
+    { id: "health", title: "Health", words: "apotheek bloedonderzoek blood clinic dental diagnose diagnosis doctor gezondheid health hospital huisarts lab labs medical medisch mental patient pharmacy prescription psych recept symptom tandarts therapie therapy wellbeing ziekenhuis" },
+    { id: "tax_payroll", title: "Tax & Payroll", words: "1099 accounting bank banking belasting belastingaangifte boekhouding btw finance finances financial fiscaal fiscal hypotheek iban invoice irs loonstrook mortgage payroll payslip pensioen pension salaris salarisstrook salary tax taxes vat w2" },
+    { id: "legal_hr", title: "Legal & HR", words: "advocaat bsn complaint compliance contract contracts court dispute employee employees gdpr hiring hr lawsuit lawyer legal nda notaris notary paspoort passport performance ssn termination visa will" },
+    { id: "personal", title: "Personal", words: "birthday children dagboek diary familie family friends journal kids partner personal persoonlijk private prive reflection reflections relationship relationships vrienden" },
+    { id: "other", title: "Other", words: "" }
+  ];
+  var MAX_ALLOWED = 100;
+  var knownFolder = Object.create(null);
+  var openGroups = Object.create(null);
+  var syncStrictFiles = function () {};
+
+  function groupOf(path) {
+    var parts = path.toLowerCase().split(/[^a-z0-9]+/);
+    return STRICT_GROUPS.filter(function (g) {
+      var list = g.words.split(" ");
+      return g.id === "other" || parts.some(function (p) { return p && list.indexOf(p) !== -1; });
+    })[0].id;
+  }
+  // An entry with a wildcard, or without a folder, can match more than one file.
+  function isPattern(entry) { return /[*?\[]/.test(entry) || entry.indexOf("/") === -1; }
+  function patternMatches(pattern, path) {
+    if (pattern.slice(-3) === "/**" && path.indexOf(pattern.slice(0, -2)) === 0) return true;
+    var source = "";
+    for (var i = 0; i < pattern.length; i += 1) {
+      var ch = pattern.charAt(i), end = ch === "[" ? pattern.indexOf("]", i + (pattern.charAt(i + 1) === "!" ? 3 : 2)) : -1;
+      if (ch === "*") { if (pattern.charAt(i - 1) !== "*") source += "[\\s\\S]*"; }
+      else if (ch === "?") source += "[\\s\\S]";
+      else if (end !== -1) {
+        source += "[" + pattern.slice(i + 1, end).replace(/[\\\]\[^]/g, "\\$&").replace(/^!/, "^") + "]";
+        i = end;
+      } else source += ch.replace(/[.+^${}()|\\\[\]]/, "\\$&");
+    }
+    var re;
+    try { re = new RegExp("^" + source + "$"); } catch (e) { return false; }
+    return re.test(path) || (pattern.indexOf("/") === -1 && re.test(path.split("/").pop()));
+  }
+
   function buildStrictAllowlist() {
     var host = byId("strict-allowlist-root");
-    if (!host) return;
-    var badgesEl = el("div", { class: "badges" });
     var listEl = el("div", { class: "strict-list", id: "strict-files-list" });
+    var chipsEl = el("div", { class: "word-chips", id: "strict-patterns" });
     var patInput = el("input", {
       id: "strict-pattern-input",
       type: "text",
       class: "text-input",
       "aria-label": "Add relative path or pattern",
-      placeholder: "e.g. health/summary.md or journal/2026-*.md",
+      placeholder: "health/summary.md or journal/2026-*.md",
       onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addPattern(); } }
     });
     var addBtn = el("button", { type: "button", class: "btn", text: "Add pattern", onclick: addPattern });
-    var helpEl = el("div", {
-      class: "control-hint",
-      text: "Personal names, emails, phones, and IDs are still masked before cloud. Secrets, .env files, keys, and symlinks always stay blocked."
-    });
 
-    function getList() {
-      return Array.isArray(ctrl.settings.mirror_strict_allowlist) ? ctrl.settings.mirror_strict_allowlist.slice() : [];
-    }
+    function getList() { return textList(ctrl.settings.mirror_strict_allowlist).slice(); }
 
     function normalizePattern(raw) {
       var s = String(raw || "").trim().replace(/\\/g, "/");
@@ -1293,100 +1884,268 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       return parts.join("/");
     }
 
-    function toggleEntry(relPath) {
-      var list = getList();
-      var idx = list.indexOf(relPath);
-      var adding = idx === -1;
-      if (adding) {
-        if (list.length >= 100) {
-          showToast("Limit reached (100 strict file exceptions max).", true);
-          return;
-        }
-        list.push(relPath);
-      } else {
-        list.splice(idx, 1);
+    function saveList(list, message) {
+      if (list.length > MAX_ALLOWED) {
+        showToast("Not saved. You can allow " + MAX_ALLOWED + " files or patterns at most. Use a pattern for a full folder.", true);
+        return false;
       }
-      save(
-        { mirror_strict_allowlist: list },
-        { message: adding ? ("Allowed masked: " + relPath) : ("Kept strict: " + relPath) }
-      );
+      save({ mirror_strict_allowlist: list }, { message: message });
+      return true;
+    }
+
+    function coveredBy(path, list) {
+      return list.filter(function (entry) { return entry !== path && isPattern(entry) && patternMatches(entry, path); })[0] || "";
+    }
+
+    function setFiles(paths, allow, name) {
+      var list = getList(), left = 0;
+      if (allow) paths.forEach(function (p) { if (list.indexOf(p) === -1 && !coveredBy(p, list)) list.push(p); });
+      else {
+        list = list.filter(function (p) { return paths.indexOf(p) === -1; });
+        left = paths.filter(function (p) { return coveredBy(p, list); }).length;
+      }
+      if (JSON.stringify(list) === JSON.stringify(getList())) {
+        if (left) showToast("A pattern still allows " + plural(left, "file", "files") + ". Remove the pattern to lock them.", false);
+        return;
+      }
+      saveList(list, (allow ? "Allowed masked: " : "Kept strict: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
     }
 
     function addPattern() {
-      var raw = patInput.value.trim();
-      if (!raw) return;
-      var norm = normalizePattern(raw);
+      if (!patInput.value.trim()) return;
+      var norm = normalizePattern(patInput.value), list = getList();
       if (!norm) {
         showToast("Use a safe relative path or pattern (no '..' or absolute paths).", true);
         return;
       }
-      var list = getList();
       if (list.indexOf(norm) !== -1) {
         patInput.value = "";
-        showToast("Pattern is already in Strict File Exceptions.", false);
+        showToast("This pattern is already on your list.", false);
         return;
       }
-      if (list.length >= 100) {
-        showToast("Limit reached (100 strict file exceptions max).", true);
-        return;
-      }
-      list.push(norm);
-      patInput.value = "";
-      save({ mirror_strict_allowlist: list }, { message: "Added strict exception: " + norm });
+      if (saveList(list.concat(norm), "Added strict exception: " + norm)) patInput.value = "";
     }
 
-    host.appendChild(el("section", { class: "setting-card", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
+    host.appendChild(el("section", { class: "setting-card wide", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
       el("div", null, [
         el("h3", { text: "Strict File Exceptions" }),
-        el("p", {
-          class: "setting-desc",
-          text: "Allow specific STRICT notes to be synced with Airlock PII masking so cloud AI can help with them. Secrets, .env files, and keys always stay blocked."
-        }),
-        badgesEl
+        el("p", { class: "setting-desc", text: "STRICT notes stay out of the masked copy. You can allow a note, with names and contact details masked. The facts in it can then reach the cloud AI." })
       ]),
+      listEl,
       el("div", null, [
-        el("div", { class: "control-label", text: "STRICT-excluded files & allowlist patterns" }),
-        listEl,
+        el("div", { class: "control-label", text: "Paths and wildcard patterns" }),
         el("div", { class: "inline-form" }, [patInput, addBtn]),
-        helpEl
+        chipsEl,
+        el("div", { class: "control-hint", text: "Secrets, .env files, keys and symlinks always stay blocked. You cannot allow them here." })
       ])
     ]));
 
-    syncers.push(function () {
-      var supported = supports("mirror_strict_allowlist");
-      var allowlist = getList();
-      var strictFiles = Array.isArray(ctrl.strict_excluded_files) ? ctrl.strict_excluded_files : [];
-      var combined = [];
-      strictFiles.concat(allowlist).forEach(function (p) {
-        var s = String(p || "").trim();
-        if (s && combined.indexOf(s) === -1) combined.push(s);
-      });
-      patInput.disabled = !supported;
-      addBtn.disabled = !supported;
-      fill(badgesEl, !supported ? [badge("missing")] : (allowlist.length ? [badge("masked")] : [badge("device")]));
-      if (!combined.length) {
-        fill(listEl, el("div", { class: "card-hint", text: "No STRICT-excluded files reported right now. Add a relative path or wildcard pattern below if needed." }));
-        return;
+    function collect(allowed) {
+      var found = Object.create(null);
+      function add(path, folder, group) {
+        if (typeof path !== "string" || !path) return;
+        var row = found[path] || (found[path] = { path: path, folders: [], group: group || groupOf(path) });
+        if (folder && row.folders.indexOf(folder) === -1) row.folders.push(folder);
       }
-      fill(listEl, combined.map(function (relPath) {
-        var allowed = allowlist.indexOf(relPath) !== -1;
-        return el("div", { class: "strict-row", "data-strict-path": relPath }, [
-          el("div", { class: "strict-row-info" }, [
-            el("span", { class: "strict-path", text: relPath }),
-            el("span", { class: "badge " + (allowed ? "b-masked" : "b-device"), text: allowed ? "Allowed masked" : "Strict · Local only" })
+      live.mirrors.items.forEach(function (m) {
+        Object.keys(m.strict_groups || {}).forEach(function (g) {
+          textList(m.strict_groups[g]).forEach(function (p) { knownFolder[p] = m.project_id; add(p, m.project_id, g); });
+        });
+      });
+      textList(ctrl.strict_excluded_files).forEach(function (p) { add(p); });
+      allowed.forEach(function (p) { if (!isPattern(p)) add(p); });
+      // A note that a pattern allows also leaves the STRICT list after a sync. Keep it in view while this page is open.
+      Object.keys(knownFolder).forEach(function (p) {
+        if (coveredBy(p, allowed) && live.mirrors.items.some(function (m) { return m.project_id === knownFolder[p]; })) add(p);
+      });
+      var rows = Object.keys(found).sort().map(function (p) { return found[p]; });
+      // An allowed note leaves the gateway's STRICT list after a sync, so its folder comes from memory or from the only folder.
+      rows.forEach(function (row) {
+        if (row.folders.length) return;
+        if (knownFolder[row.path]) row.folders.push(knownFolder[row.path]);
+        else if (live.mirrors.items.length === 1) row.folders.push(live.mirrors.items[0].project_id);
+      });
+      return rows;
+    }
+
+    function choice(key, label, strictOn, allowOn, onpick, lockedBy) {
+      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep strict or allow masked: " + label }, [
+        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep STRICT", onclick: function () { onpick(false); } }),
+        el("button", { type: "button", "data-k": "allow:" + key, "data-value": "allow", "aria-pressed": String(allowOn), disabled: !supports("mirror_strict_allowlist"), text: "Allow masked", onclick: function () { onpick(true); } })
+      ]);
+    }
+
+    function fileRow(row, list) {
+      var pattern = coveredBy(row.path, list), allowed = Boolean(pattern) || list.indexOf(row.path) !== -1;
+      var canOpen = /\.(md|markdown|txt|rst)$/i.test(row.path) && (row.folders.length > 0 || !liveWritable);
+      return el("div", { class: "strict-row", "data-strict-path": row.path }, [
+        el("div", { class: "strict-row-info" }, [
+          canOpen
+            ? el("button", { type: "button", class: "strict-path", "data-k": "open:" + row.path, "aria-haspopup": "dialog", title: "Read this note", text: row.path, onclick: function () { openNote(row.folders[0], row.path); } })
+            : el("span", { class: "strict-path", text: row.path }),
+          live.mirrors.items.length > 1 ? el("span", { class: "card-hint", text: row.folders.join(", ") }) : null,
+          pattern ? el("span", { class: "card-hint", text: "Allowed by " + pattern }) : null
+        ]),
+        choice("file:" + row.path, row.path, !allowed, allowed, function (allow) { setFiles([row.path], allow, row.path); }, pattern)
+      ]);
+    }
+
+    syncStrictFiles = function () {
+      var list = getList(), rows = collect(list), nodes = [];
+      patInput.disabled = addBtn.disabled = !supports("mirror_strict_allowlist");
+      if (ctrl.settings.mirror_exclude_strict === false) {
+        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep top-secret files hidden\u201d is off, so every STRICT note is now in the masked copy." }));
+      }
+      STRICT_GROUPS.forEach(function (g) {
+        var inGroup = rows.filter(function (r) { return r.group === g.id; });
+        if (!inGroup.length) return;
+        var paths = inGroup.map(function (r) { return r.path; });
+        var allowed = paths.filter(function (p) { return list.indexOf(p) !== -1 || coveredBy(p, list); }).length;
+        var open = openGroups[g.id] === undefined ? inGroup.length <= 8 : openGroups[g.id];
+        nodes.push(el("section", { class: "strict-group", "data-strict-group": g.id, "aria-label": g.title }, [
+          el("div", { class: "strict-group-head" }, [
+            el("button", { type: "button", class: "link-btn", "data-k": "group:" + g.id, "aria-expanded": String(open), onclick: function () { openGroups[g.id] = !open; syncStrictFiles(); } }, [
+              (open ? "\u25be " : "\u25b8 ") + g.title + " ", el("span", { text: plural(paths.length, "file", "files") + (allowed ? ", " + allowed + " allowed" : "") })
+            ]),
+            choice("group:" + g.id, "all " + g.title + " files", allowed === 0, allowed === paths.length, function (allow) { setFiles(paths, allow, g.title); })
           ]),
-          el("button", {
-            type: "button",
-            class: allowed ? "btn" : "btn-primary",
-            disabled: !supported,
-            "aria-pressed": String(allowed),
-            text: allowed ? "Keep strict" : "Allow masked",
-            onclick: function () { toggleEntry(relPath); }
-          })
-        ]);
+          open ? inGroup.map(function (r) { return fileRow(r, list); }) : null
+        ].reduce(function (all, part) { return all.concat(part); }, [])));
+      });
+      if (!rows.length) nodes.push(el("p", { class: "card-hint", text: "No STRICT notes found in your folders." }));
+      fillKeep(listEl, nodes);
+      fillKeep(chipsEl, list.filter(isPattern).map(function (entry) {
+        return el("span", { class: "word-chip" }, [el("span", { class: "mono", text: entry }), el("button", {
+          type: "button", "data-k": "pattern:" + entry, "aria-label": "Remove pattern " + entry, text: "\u00d7",
+          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept strict: " + entry); }
+        })]);
       }));
+    };
+    syncers.push(function () { syncStrictFiles(); });
+  }
+
+  // ---- Note preview ----
+
+  var noteTicket = 0;
+  function noteLines(text) {
+    var inHead = /^---\r?\n/.test(text), code = false;
+    return text.split(/\r?\n/).map(function (line, i) {
+      if (inHead) {
+        if (i > 0 && line === "---") inHead = false;
+        return el("div", { class: "n-code", text: line });
+      }
+      if (/^\s*```/.test(line)) { code = !code; return el("div", { class: "n-code", text: line }); }
+      if (code) return el("div", { class: "n-code", text: line });
+      if (/^#{1,6}\s/.test(line)) return el("div", { class: "n-head", text: line.replace(/^#{1,6}\s+/, "") });
+      if (/^\s*[-*]\s/.test(line)) return el("div", { class: "n-item", text: line.replace(/^\s*[-*]\s+/, "\u2022 ") });
+      return el("div", { text: line });
     });
   }
+
+  function openNote(folder, path) {
+    var ticket = ++noteTicket, box = byId("note-body"), stateEl = byId("note-state");
+    byId("note-title").textContent = path;
+    stateEl.textContent = folder ? "From " + folder : "";
+    box.textContent = "Loading\u2026";
+    if (!byId("note-modal").open) byId("note-modal").showModal();
+    byId("note-close").focus();
+    if (!liveWritable || !folder) {
+      box.textContent = "This is a preview page, so there is no note to read. On your own gateway, the text of the note shows here.";
+      return;
+    }
+    request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path), undefined, true).then(function (data) {
+      if (ticket !== noteTicket) return;
+      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "STRICT: this note stays out of the masked copy." : "Not STRICT: this note is in the masked copy.")) +
+        (data.truncated ? " Only the first 32 KB is shown." : "");
+      fill(box, data.content ? noteLines(String(data.content)) : el("p", { class: "muted", text: "This note is empty." }), true);
+      box.scrollTop = 0;
+    }, function (err) {
+      if (ticket === noteTicket) box.textContent = "Cannot show this note. " + err.message;
+    });
+  }
+
+  function buildNoteModal() {
+    var modal = byId("note-modal");
+    byId("note-close").addEventListener("click", function () { modal.close(); });
+    modal.addEventListener("click", function (e) { if (e.target === modal) modal.close(); });
+    // The text of a private note leaves the page when the window closes.
+    modal.addEventListener("close", function () { noteTicket += 1; byId("note-body").textContent = ""; });
+  }
+
+  // ---- Masking ----
+
+  function tunableLabels() { return ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"]; }
+
+  function buildMasking() {
+    var rowsEl = el("div", { class: "mask-grid" }), lockedEl = el("p", { class: "locked-line" }), warnEl = el("div", { class: "badges" });
+    var chipsEl = el("div", { class: "word-chips" }), countEl = el("div", { class: "control-hint" });
+    var input = el("input", {
+      type: "text", class: "text-input", id: "strip-term-input", autocomplete: "off", "aria-label": "Word to never send", placeholder: "For example: Project Falcon",
+      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addWords(); } }
+    });
+    var addBtn = el("button", { type: "button", class: "btn", id: "strip-term-add", text: "Add", onclick: addWords });
+
+    function getWords() { return textList(ctrl.settings.custom_strip_terms).slice(); }
+    function addWords() {
+      var list = getWords(), before = list.length, short = false;
+      input.value.split(/[,;\n]+/).forEach(function (raw) {
+        var w = raw.trim();
+        if (w.length === 1) short = true;
+        if (w.length >= 2 && !list.some(function (t) { return t.toLowerCase() === w.toLowerCase(); })) list.push(w);
+      });
+      if (list.length === before) {
+        if (input.value.trim()) showToast(short ? "Use a word of 2 or more characters." : "This word is already on your list.", false);
+        return;
+      }
+      if (list.length > 100) { showToast("Not saved. You can add 100 words at most.", true); return; }
+      input.value = "";
+      save({ custom_strip_terms: list }, { message: plural(list.length - before, "word is", "words are") + " now never sent" });
+    }
+
+    byId("masking-root").appendChild(el("section", { class: "setting-card", "aria-label": "Never-Send Words", "data-setting": "custom_strip_terms" }, [
+      el("div", null, [
+        el("h3", { text: "Never-Send Words" }),
+        el("p", { class: "setting-desc", text: "Client names, project names or other words that must never leave this computer. They are removed from every question." })
+      ]),
+      el("div", null, [el("div", { class: "inline-form" }, [input, addBtn]), chipsEl, countEl])
+    ]));
+    byId("masking-root").appendChild(el("section", { class: "setting-card wide", "aria-label": "What Gets Masked", "data-setting": "entity_policies" }, [
+      el("div", null, [
+        el("h3", { text: "What Gets Masked" }),
+        el("p", { class: "setting-desc", text: "Remove: gone for good. Mask: the AI sees a stand-in, and the real value returns on this computer. Allow: the cloud AI reads the real value." }),
+        warnEl
+      ]),
+      rowsEl, lockedEl
+    ]));
+
+    syncers.push(function () {
+      var policies = ctrl.settings.entity_policies || {}, canMask = supports("entity_policies"), canStrip = supports("custom_strip_terms"), list = getWords();
+      fillKeep(rowsEl, tunableLabels().map(function (lbl) {
+        var cur = policies[lbl] || "mask";
+        return el("div", { class: "policy-row", "data-entity": lbl }, [el("span", { text: words(lbl) }), el("div", { class: "seg seg-s", role: "group", "aria-label": words(lbl) },
+          [["strip", "Remove"], ["mask", "Mask"], ["allow", "Allow"]].map(function (o) {
+            return el("button", { type: "button", "data-k": lbl + ":" + o[0], "data-value": o[0], "aria-pressed": String(cur === o[0]), disabled: !canMask, text: o[1], onclick: function () {
+              var next = Object.assign({}, ctrl.settings.entity_policies);
+              if (next[lbl] === o[0]) return;
+              next[lbl] = o[0];
+              save({ entity_policies: next }, { message: words(lbl) + ": " + o[1].toLowerCase() });
+            } });
+          }))]);
+      }));
+      var open = tunableLabels().filter(function (lbl) { return policies[lbl] === "allow"; });
+      fill(warnEl, !canMask ? badge("missing") : (open.length ? el("span", { class: "badge b-warn", text: "Cloud AI can read: " + open.map(words).join(", ").toLowerCase() }) : badge("masked")));
+      lockedEl.textContent = "Always removed, and you cannot change this: " + (ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"]).map(words).join(", ").toLowerCase() + ".";
+      input.disabled = addBtn.disabled = !canStrip;
+      fillKeep(chipsEl, list.map(function (term) {
+        return el("span", { class: "word-chip" }, [el("span", { text: term }), el("button", {
+          type: "button", "data-k": "word:" + term, "aria-label": "Stop removing " + term, text: "\u00d7",
+          onclick: function () { save({ custom_strip_terms: getWords().filter(function (t) { return t !== term; }) }, { message: "Word removed from your list" }); }
+        })]);
+      }));
+      countEl.textContent = !canStrip ? lockReason("custom_strip_terms") : (list.length ? list.length + " of 100 words" : "No words yet. Separate more than one word with a comma.");
+    });
+  }
+
 
   function buildBrain() {
     var grid = byId("brain-grid");
@@ -1760,48 +2519,17 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
   }
 
   function policySection() {
-    var locked = ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"];
-    var tunable = ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"];
-    var rows = locked.map(function (lbl) {
-      return el("div", { class: "policy-row" }, [el("span", { text: words(lbl) }), el("span", { class: "badge b-device", text: "Always removed" })]);
-    }).concat(tunable.map(function (lbl) {
-      var cur = (draft.entity_policies || {})[lbl] || "mask";
-      return el("div", { class: "policy-row" }, [el("span", { text: words(lbl) }), el("div", { class: "seg", role: "group", "aria-label": words(lbl) },
-        [["strip", "Remove"], ["mask", "Replace"], ["allow", "Allow"]].map(function (o) {
-          return el("button", { type: "button", "aria-pressed": String(cur === o[0]), text: o[1], onclick: function () {
-            var next = Object.assign({}, draft.entity_policies);
-            next[lbl] = o[0];
-            setDraft("entity_policies", next);
-            renderAdvanced();
-          } });
-        }))]);
-    }));
-
-    var wordInput = el("input", { type: "text", class: "text-input", "aria-label": "Word to always remove", placeholder: "For example: Project Falcon", onkeydown: function (e) {
-      if (e.key === "Enter") { e.preventDefault(); addWord(); }
-    } });
-    function addWord() {
-      var list = (draft.custom_strip_terms || []).slice();
-      wordInput.value.split(/[,;\n]+/).forEach(function (raw) {
-        var w = raw.trim();
-        if (w.length >= 2 && list.indexOf(w) === -1) list.push(w);
-      });
-      setDraft("custom_strip_terms", list);
-      renderAdvanced();
+    var policies = draft.entity_policies || {}, count = { strip: 0, mask: 0, allow: 0 };
+    tunableLabels().forEach(function (lbl) { count[policies[lbl] || "mask"] += 1; });
+    function pointer(key, title, text, target) {
+      return el("div", { "data-advanced": key }, [
+        el("h4", { text: title }), el("p", { class: "field-help", text: text }),
+        el("button", { type: "button", class: "btn-quiet", text: "Open in Sandbox", onclick: function () { goTo(target); } })
+      ]);
     }
-    var chips = (draft.custom_strip_terms || []).map(function (term) {
-      return el("span", { class: "word-chip" }, [el("span", { text: term }), el("button", { type: "button", "aria-label": "Stop removing " + term, text: "\u00d7", onclick: function () {
-        setDraft("custom_strip_terms", draft.custom_strip_terms.filter(function (t) { return t !== term; }));
-        renderAdvanced();
-      } })]);
-    });
     return section("policies", "What gets hidden", el("div", { class: "grid-2" }, [
-      el("div", { "data-advanced": "entity_policies" }, rows),
-      el("div", { "data-advanced": "custom_strip_terms" }, [
-        el("h4", { text: "Words to always remove" }), el("p", { class: "field-help", text: "These never leave this computer, in any question." }),
-        el("div", { class: "inline-form" }, [wordInput, el("button", { type: "button", class: "btn", text: "Add", onclick: addWord })]),
-        el("div", { class: "word-chips" }, chips)
-      ])
+      pointer("entity_policies", "What Gets Masked", count.strip + " removed, " + count.mask + " masked, " + count.allow + " allowed.", "masking-title"),
+      pointer("custom_strip_terms", "Never-Send Words", plural((draft.custom_strip_terms || []).length, "word", "words") + " on your list.", "masking-title")
     ]));
   }
 
@@ -2033,6 +2761,8 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
     renderFeed();
     renderHealth();
     renderMirrors();
+    renderPending();
+    renderFolders();
     renderQuality();
     renderRecommendations();
     renderBreakdowns();
@@ -2052,6 +2782,12 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
       if (on && focus) btn.focus();
     });
     document.querySelectorAll(".tab-panel[data-panel]").forEach(function (p) { p.hidden = p.getAttribute("data-panel") !== id; });
+  }
+
+  function goTo(id) {
+    switchTab("sandbox");
+    byId(id).scrollIntoView({ block: "start" });
+    byId(id).focus({ preventScroll: true });
   }
 
   function refreshLive() {
@@ -2090,21 +2826,35 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
   var refreshBtn = byId("refresh-btn");
   if (refreshBtn) {
     refreshBtn.addEventListener("click", function () {
+      loadLists();
       refreshLive().then(function () { showToast("Up to date", false); }).catch(showError);
     });
     setInterval(function () {
-      if (!document.hidden && !pendingSaves) refreshLive().catch(function () { /* the next refresh tries again */ });
+      if (document.hidden || pendingSaves) return;
+      loadLists();
+      refreshLive().catch(function () { /* the next refresh tries again */ });
     }, 15000);
   }
 
   buildPresets();
   buildSettingCards("connector-cards", CONNECTOR_CARDS);
   buildBrain();
+  buildSettingCards("review-cards", REVIEW_CARDS);
+  buildSettingCards("folder-cards", FOLDER_CARDS);
   buildSettingCards("sandbox-cards", SANDBOX_CARDS);
+  buildFolderForm();
   buildStrictAllowlist();
+  buildMasking();
+  buildNoteModal();
+  byId("pending-refresh").addEventListener("click", function () {
+    loadList("proposals").then(function () {
+      if (live.proposals.state === "ready") showToast(plural(live.proposals.items.length, "pending edit", "pending edits"), false);
+    });
+  });
   syncFilterChips();
   switchTab("home");
   renderAll();
+  loadLists();
   if (liveWritable && !(ctrl.model_health || {}).checked_at) probeModels(true);
 })();
 </script>
