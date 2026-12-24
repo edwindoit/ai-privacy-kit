@@ -210,7 +210,17 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         )
         self.assertEqual(allow_cfg.mirror_strict_allowlist, ("health/summary.md", "journal/2026-*.md"))
 
-        # Reject unsafe allowlist paths (traversal, absolute, tilde, drive, .git, control chars, >100 entries)
+        # Valid mirror_strict_allowlist accepts 250+ entries (up to 1000) cleanly
+        allow_250 = ControlCenterSettings.from_dict(
+            {"mirror_strict_allowlist": [f"notes/f{i}.md" for i in range(250)]}
+        )
+        self.assertEqual(len(allow_250.mirror_strict_allowlist), 250)
+        allow_1000 = ControlCenterSettings.from_dict(
+            {"mirror_strict_allowlist": [f"notes/f{i}.md" for i in range(1000)]}
+        )
+        self.assertEqual(len(allow_1000.mirror_strict_allowlist), 1000)
+
+        # Reject unsafe allowlist paths (traversal, absolute, tilde, drive, .git, control chars, >1000 entries)
         for bad_allow in (
             ["../outside.md"],
             ["health/../secrets.md"],
@@ -222,7 +232,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             ["health/bad\x00file.md"],
             ["health/bad\nfile.md"],
             ["health/bad\x1bfile.md"],
-            [f"notes/f{i}.md" for i in range(101)],
+            [f"notes/f{i}.md" for i in range(1001)],
         ):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_allow!r}"):
                 ControlCenterSettings.from_dict({"mirror_strict_allowlist": bad_allow})

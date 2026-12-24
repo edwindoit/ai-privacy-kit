@@ -3281,6 +3281,88 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                 apply_staged_proposal(sym_prop, {cfg.project_id: cfg})
             self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
 
+    def test_classify_note_sensitivity_dutch_b2b_calibration_and_personal_strict_floor(self) -> None:
+        # 1. Dutch & English B2B healthcare-IT notes mentioning soft domain terms -> HIGH (NOT STRICT).
+        dutch_b2b_note = (
+            "---\ntags: [werkgroep, informatiestandaard]\n---\n"
+            "# Afstemming Koppeling Huisarts & Ziekenhuis\n"
+            "Overleg over medisch gegevensuitwisseling voor patiënt, recept en zorgverzekering "
+            "binnen het stelsel, met focus op architectuur, migratie, convergentie en beproeving.\n"
+        )
+        self.assertEqual(
+            classify_note_sensitivity("projects/huisarts-koppeling-architectuur.md", dutch_b2b_note),
+            SensitivityLevel.HIGH,
+        )
+
+        # B2B OAuth / UZI credentials architecture note (not a secret file) -> HIGH (NOT STRICT).
+        uzi_note = (
+            "# UZI & OAuth Credentials Architectuur\n"
+            "Voorstel voor koppeling en beheer van leverancier-authenticatie binnen de werkgroep.\n"
+        )
+        self.assertEqual(
+            classify_note_sensitivity("projects/uzi-oauth-credentials-architecture.md", uzi_note),
+            SensitivityLevel.HIGH,
+        )
+
+        # Hardware / news note with sk-hynix URL slug and SKU FN101EUSGBD1BNLX -> LOW (NOT STRICT).
+        hw_note = (
+            "# Memory Roadmap\n"
+            "Reference: https://news.example/sk-hynix-completes-worlds-first-hbm4-dev\n"
+            "Device SKU: FN101EUSGBD1BNLX\n"
+        )
+        self.assertEqual(
+            classify_note_sensitivity("knowledge/hardware-notes.md", hw_note),
+            SensitivityLevel.LOW,
+        )
+
+        # 2. Real personal, medical, tax, diary, secret, and no-work-cue Dutch medical notes -> STRICT!
+        strict_cases = (
+            ("notes/update.md", "Vandaag mijn bloedonderzoek besproken met de arts."),
+            ("notes/update.md", "Afspraak bij mijn huisarts volgende week voor nieuwe medicatie."),
+            ("notes/update.md", "Ferritin 18 ng/mL en HbA1c 6.2% in werkgroep notitie."),
+            ("health/notes.md", "General planning architecture overview inside health folder."),
+            ("notes/tax-2026.md", "Voorbereiding belastingaangifte 2026 met architectuur overzicht."),
+            ("notes/pay.md", "Overzicht salarisstrook en loonstrook van maart."),
+            ("notes/diary-entry.md", "Kort dagboek bericht over mijn week."),
+            ("notes/iban.md", "Architectuur overleg factuur NL91ABNA0417164300."),
+            ("notes/iban-de.md", "Architectuur overleg factuur DE89370400440532013000."),
+            ("notes/key1.md", "API key sk-proj-syntheticTestKeyValue1234567890 in spec."),
+            ("notes/key2.md", "API key sk-AbCd1234567890EfGhIjKl in spec."),
+            ("notes/bsn.md", "Gegevensuitwisseling BSN 123456782."),
+            ("notes/visit.md", "Even langs de huisarts en het ziekenhuis voor een recept."),
+            ("notes/huisarts.md", "Notities van het gesprek."),
+            ("projects/explicit-strict.md", "---\nsensitivity: strict\n---\nWerkgroep architectuur notitie.\n"),
+            ("credentials/cloud.md", "Architecture overview for cloud gateway."),
+            ("planning/credentials.json", '{"architecture": "oauth"}'),
+            ("planning/.env", "ARCHITECTURE=1\n"),
+        )
+        for rel_path, body in strict_cases:
+            self.assertEqual(
+                classify_note_sensitivity(rel_path, body),
+                SensitivityLevel.STRICT,
+                f"Expected STRICT for ({rel_path!r}, {body!r})",
+            )
+
+        # 3. ProjectMirrorConfig strict_allowlist accepts 250+ entries (up to 1000) and rejects 1001.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cfg_250 = ProjectMirrorConfig(
+                project_id="allow-250",
+                source_root=root / "src",
+                mirror_root=root / "mir",
+                state_dir=root / "st",
+                strict_allowlist=tuple(f"notes/f{i}.md" for i in range(250)),
+            )
+            self.assertEqual(len(cfg_250.strict_allowlist), 250)
+            with self.assertRaises(ContractValidationError):
+                ProjectMirrorConfig(
+                    project_id="allow-1001",
+                    source_root=root / "src",
+                    mirror_root=root / "mir",
+                    state_dir=root / "st",
+                    strict_allowlist=tuple(f"notes/f{i}.md" for i in range(1001)),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

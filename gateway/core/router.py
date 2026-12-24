@@ -37,15 +37,33 @@ _SECRET_TOKEN_RE = re.compile(
     r"gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
     r"|A(?:KIA|SIA)[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9_-])"
 )
+_SK_UNPREFIXED_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
+)
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _BSN_LABELED_RE = re.compile(r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,10}\d{9}\b", re.IGNORECASE)
-_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b")
+
+# ISO 13616 IBAN country lengths for strict MOD-97 validation.
+_IBAN_COUNTRY_LENGTHS: Mapping[str, int] = {
+    "AL": 28, "AD": 24, "AT": 20, "AZ": 28, "BH": 22, "BY": 28, "BE": 16, "BA": 20,
+    "BR": 29, "BG": 22, "BI": 27, "CR": 22, "HR": 21, "CY": 28, "CZ": 24, "DK": 18,
+    "DJ": 27, "DO": 28, "TL": 23, "EG": 29, "SV": 28, "EE": 20, "FK": 18, "FO": 18,
+    "FI": 18, "FR": 27, "GE": 22, "DE": 22, "GI": 23, "GR": 27, "GL": 18, "GT": 28,
+    "HU": 28, "IS": 26, "IQ": 23, "IE": 22, "IL": 23, "IT": 27, "JO": 30, "KZ": 20,
+    "XK": 20, "KW": 30, "LV": 21, "LB": 28, "LY": 25, "LI": 21, "LT": 20, "LU": 20,
+    "MK": 19, "MT": 31, "MR": 27, "MU": 30, "MC": 27, "MD": 24, "ME": 22, "MN": 20,
+    "NL": 18, "NI": 28, "NO": 15, "OM": 23, "PK": 24, "PS": 29, "PL": 28, "PT": 25,
+    "QA": 29, "RO": 24, "LC": 32, "SM": 27, "ST": 25, "SA": 24, "RS": 22, "SC": 31,
+    "SK": 24, "SI": 19, "SO": 23, "ES": 24, "SD": 18, "SE": 24, "CH": 21, "TN": 24,
+    "TR": 26, "UA": 29, "AE": 23, "GB": 22, "VA": 22, "VG": 24, "YE": 30,
+}
+_IBAN_START_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2}\d{2})(?=[ \t\u00a0-]?[A-Za-z0-9])")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4})(?!\d)")
 
@@ -99,13 +117,110 @@ class TierAvailability:
                 raise ContractValidationError(f"TierAvailability.{flag} must be a bool.")
 
 
+def _is_valid_iban(candidate: str) -> bool:
+    """Validate an ISO 13616 IBAN using exact country-code length and MOD-97 checksum."""
+    cleaned = re.sub(r"[ \t\u00a0-]+", "", candidate).upper()
+    if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isascii() or not cleaned.isalnum():
+        return False
+    cc = cleaned[:2]
+    expected_len = _IBAN_COUNTRY_LENGTHS.get(cc)
+    if expected_len is None or len(cleaned) != expected_len:
+        return False
+    if not (cc.isalpha() and cleaned[2:4].isdigit()):
+        return False
+    if not any(ch.isdigit() for ch in cleaned[4:]):
+        return False
+    rearranged = cleaned[4:] + cleaned[:4]
+    remainder = 0
+    for ch in rearranged:
+        if ch.isdigit():
+            remainder = (remainder * 10 + int(ch)) % 97
+        else:
+            val = ord(ch) - 55
+            remainder = (remainder * 100 + val) % 97
+    return remainder == 1
+
+
+def _has_valid_iban(text: str) -> bool:
+    """Return True if `text` contains at least one ISO 13616 MOD-97 valid IBAN."""
+    if not text:
+        return False
+    length = len(text)
+    for m in _IBAN_START_RE.finditer(text):
+        cc = m.group(1)[:2].upper()
+        target_len = _IBAN_COUNTRY_LENGTHS.get(cc)
+        if not target_len:
+            continue
+        start = m.start()
+        i = m.end()
+        alnum = 4
+        ok = True
+        while i < length and alnum < target_len:
+            ch = text[i]
+            if ch.isascii() and ch.isalnum():
+                alnum += 1
+                i += 1
+            elif (
+                ch in " \t\u00a0-"
+                and i + 1 < length
+                and text[i + 1].isascii()
+                and text[i + 1].isalnum()
+            ):
+                i += 1
+            else:
+                ok = False
+                break
+        if not ok or alnum != target_len or (i < length and text[i].isalnum()):
+            continue
+        if _is_valid_iban(text[start:i]):
+            return True
+    return False
+
+
+def _is_probable_unprefixed_sk_key(body: str) -> bool:
+    """Return True if unprefixed `sk-<body>` looks like an API key rather than a lowercase URL slug."""
+    if not body or len(body) < 16:
+        return False
+    has_upper = any("A" <= ch <= "Z" for ch in body)
+    has_digit = any("0" <= ch <= "9" for ch in body)
+    if has_upper:
+        return True
+    # Pure lowercase word-hyphen phrase with no digits and no uppercase (e.g. `sk-hynix-announcement`).
+    if "-" in body and not has_digit:
+        return False
+    # Lowercase multi-hyphen URL slug (e.g. `sk-hynix-completes-worlds-first-hbm4-dev`).
+    # Preserve hex UUID-like keys (e.g. `sk-a1b2c3d4-e5f6-7890-abcd-ef1234567890`) whose segments are hex.
+    if body.count("-") >= 2:
+        segs = [seg for seg in body.split("-") if seg]
+        non_hex_alpha_words = [
+            seg
+            for seg in segs
+            if len(seg) >= 2 and seg.isalpha() and any(ch not in "abcdef" for ch in seg)
+        ]
+        if len(non_hex_alpha_words) >= 2:
+            return False
+    return True
+
+
+def _has_sk_secret_token(text: str) -> bool:
+    """Return True if `text` contains an unprefixed `sk-<token>` matching API-key entropy shape."""
+    if not text or "sk-" not in text:
+        return False
+    for m in _SK_UNPREFIXED_CANDIDATE_RE.finditer(text):
+        body = m.group(1)
+        if _is_probable_unprefixed_sk_key(body):
+            return True
+    return False
+
+
 def _has_hard_strict_secrets(text: str) -> bool:
     return bool(
         _PEM_RE.search(text)
         or _SECRET_TOKEN_RE.search(text)
+        or _has_sk_secret_token(text)
         or _SSN_RE.search(text)
         or _BSN_LABELED_RE.search(text)
-        or _IBAN_RE.search(text)
+        or _has_valid_iban(text)
     )
 
 

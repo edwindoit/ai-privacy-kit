@@ -75,6 +75,7 @@ from .telemetry import (
     utc_now_iso,
 )
 from .vault_index import (
+    _WORK_GOVERNANCE_CUE_RE,
     classify_text_sensitivity,
     parse_frontmatter,
 )
@@ -270,33 +271,41 @@ _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "recept",
     "patient",
 })
-_STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
+_STRICT_FILENAME_HARD_TOKENS: frozenset[str] = frozenset({
     "diary",
+    "dagboek",
     "journal",
     "private",
+    "persoonlijk",
     "payroll",
+    "salaris",
+    "salarisstrook",
+    "loonstrook",
     "tax",
     "taxes",
-    "secrets",
-    "secret",
-    "credentials",
-    # Dutch + bilingual medical/financial/personal filename terms
-    "persoonlijk",
-    "bloed",
-    "bloedonderzoek",
-    "medisch",
-    "gezondheid",
-    "huisarts",
-    "ziekenhuis",
     "belasting",
-    "fiscaal",
+    "belastingaangifte",
     "paspoort",
     "bsn",
-    "salaris",
+    "bloed",
+    "bloedonderzoek",
+    "secret",
+    "secrets",
+})
+_STRICT_FILENAME_SOFT_TOKENS: frozenset[str] = frozenset({
+    "huisarts",
+    "ziekenhuis",
+    "patient",
+    "medisch",
+    "gezondheid",
     "diagnose",
     "recept",
-    "patient",
+    "fiscaal",
+    "credentials",
 })
+_STRICT_FILENAME_TOKENS: frozenset[str] = (
+    _STRICT_FILENAME_HARD_TOKENS | _STRICT_FILENAME_SOFT_TOKENS
+)
 # Hard-locked secret/credential file indicators that MUST NEVER be un-stricted via `strict_allowlist`.
 _HARD_LOCKED_SECRET_PATH_TOKENS: frozenset[str] = frozenset({
     "secret",
@@ -361,7 +370,7 @@ _HARD_LOCKED_SECRET_COMPOUND_RE = re.compile(
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
-MAX_STRICT_ALLOWLIST_ENTRIES = 100
+MAX_STRICT_ALLOWLIST_ENTRIES = 1000
 _PATH_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -380,11 +389,22 @@ STANDARD_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
     ".private-agent",
 )
 
-# Dutch medical/tax body indicators that classify OCR or note bodies as STRICT even under generic filenames.
-_STRICT_DUTCH_BODY_RE = re.compile(
+# Unambiguously personal/private Dutch body indicators (ALWAYS STRICT).
+_STRICT_DUTCH_HARD_BODY_RE = re.compile(
+    r"(?:"
+    r"\b(?:bloedonderzoek|belastingaangifte|salarisstrook|loonstrook|"
+    r"dagboek|paspoort|burgerservicenummer)\b"
+    r"|\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|bloedonderzoek|"
+    r"uitslag(?:en)?|medicatie|therapie|belasting|salaris)\b"
+    r")",
+    re.IGNORECASE,
+)
+# Domain-ambiguous Dutch body indicators: STRICT when no B2B work/governance cues
+# exist; calibrated to HIGH (not STRICT) in B2B work/governance notes unless hard PII/secrets exist.
+_STRICT_DUTCH_SOFT_BODY_RE = re.compile(
     r"\b(?:"
-    r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
-    r"medisch|gezondheid|recept|patiënt|zorgverzekering"
+    r"pati[eë]nt(?:en)?|huisarts(?:en)?|ziekenhuis|ziekenhuizen|"
+    r"gezondheid|medisch(?:e)?|recept(?:en)?|fiscaal|fiscale|zorgverzekering"
     r")\b",
     re.IGNORECASE,
 )
@@ -2041,18 +2061,50 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
                 if tok:
                     tag_tokens.add(tok)
 
+    base_low = path_obj.name.lower() if path_obj.name else ""
+    ext_low = path_obj.suffix.lower() if path_obj.suffix else ""
+    is_hard_secret_filename = bool(
+        base_low
+        and (
+            base_low in _HARD_LOCKED_SECRET_BASENAMES
+            or base_low == ".env"
+            or base_low.startswith(".env.")
+            or ext_low in _HARD_LOCKED_SECRET_EXTENSIONS
+        )
+    )
     is_strict_folder = bool(dir_tokens & _STRICT_FOLDER_TOKENS)
-    if is_strict_folder or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_TOKENS):
+    if (
+        is_strict_folder
+        or is_hard_secret_filename
+        or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS)
+    ):
         return SensitivityLevel.STRICT
 
     probe_body = body or text
-    if probe_body and _STRICT_DUTCH_BODY_RE.search(probe_body):
+    if probe_body and _STRICT_DUTCH_HARD_BODY_RE.search(probe_body):
         return SensitivityLevel.STRICT
+
+    tags_str = " ".join(str(t) for t in (fm.get("tags") or ()))
+    work_probe = f"{rel_path}\n{tags_str}\n{probe_body}"
+    has_work_cue = bool(_WORK_GOVERNANCE_CUE_RE.search(work_probe))
+
+    if (stem_tokens | tag_tokens) & _STRICT_FILENAME_SOFT_TOKENS:
+        if not has_work_cue:
+            return SensitivityLevel.STRICT
+        if SensitivityLevel.HIGH.rank > best.rank:
+            best = SensitivityLevel.HIGH
+
+    if probe_body and _STRICT_DUTCH_SOFT_BODY_RE.search(probe_body):
+        if not has_work_cue:
+            return SensitivityLevel.STRICT
+        if SensitivityLevel.HIGH.rank > best.rank:
+            best = SensitivityLevel.HIGH
 
     text_sens = classify_text_sensitivity(
         probe_body,
         rel_path=rel_path,
         is_strict_folder=is_strict_folder,
+        work_context=has_work_cue,
     )
     return text_sens if text_sens.rank > best.rank else best
 

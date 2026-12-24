@@ -52,7 +52,7 @@ from .contracts import (
     normalize_sensitivity,
 )
 from .egress import build_safe_opener, validate_egress_url
-from .router import classify_sensitivity
+from .router import _has_sk_secret_token, _has_valid_iban, classify_sensitivity
 from .telemetry import open_parent_dir_nofollow, reject_symlinks
 
 
@@ -88,7 +88,12 @@ _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
 })
 _STRICT_FILENAME_HARD_TOKENS: frozenset[str] = frozenset({
     "diary", "journal", "private", "payroll", "tax", "taxes",
-    "secrets", "secret", "credentials",
+    "secrets", "secret",
+})
+_STRICT_SECRET_BASENAMES: frozenset[str] = frozenset({
+    ".env", ".envrc", ".npmrc", ".pypirc", ".netrc", ".htpasswd",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
 })
 _HIGH_FOLDER_TOKENS: frozenset[str] = frozenset({
     "finance", "financial", "salary", "salaries",
@@ -125,13 +130,12 @@ _HARD_STRICT_SECRET_RE = re.compile(
     r"gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
     r"|A(?:KIA|SIA)[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9_-])"
     r"|\b\d{3}-\d{2}-\d{4}\b"
-    r"|\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b"
     r")"
 )
 _HARD_STRICT_BSN_RE = re.compile(
@@ -156,9 +160,15 @@ _CLINICAL_DOMAIN_TERM_RE = re.compile(
 )
 _B2B_HEALTH_IT_STRONG_RE = re.compile(
     r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|"
-    r"schema|gateway|connector|platform|governance|architecture|"
-    r"use\s+cases?|user\s+testing|system\s+boundary|home\s+monitoring|"
-    r"interaction\s+patterns?|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
+    r"schema|gateway|connector|platform|governance|architecture|workflow|"
+    r"standard|standards|integration|interoperability|infrastructure|deployment|"
+    r"benchmark|dataset|pipeline|use\s+cases?|user\s+testing|system\s+boundary|"
+    r"home\s+monitoring|interaction\s+patterns?|"
+    r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|architectuur|beleid|voorstel(?:len)?|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard|richtlijn|"
+    r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
     re.IGNORECASE,
 )
 _PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
@@ -179,7 +189,11 @@ _WORK_GOVERNANCE_CUE_RE = re.compile(
     r"portal|integration|api|endpoint|milestone|stakeholder|backlog|"
     r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
     r"workflow|gateway|connector|standard|standards|norm|standaard|"
-    r"richtlijn|fhir|hl7|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
+    r"richtlijn|fhir|hl7|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|architectuur|beleid|voorstel(?:len)?|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|beheer|implementatie(?:s)?)\b",
     re.IGNORECASE,
 )
 _RECENT_CALL_CUE_RE = re.compile(
@@ -1194,30 +1208,25 @@ def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
     """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key) or clinical labs/dosages."""
     if not text:
         return False
-    if _HARD_STRICT_SECRET_RE.search(text) or _HARD_STRICT_BSN_RE.search(text):
+    if (
+        _HARD_STRICT_SECRET_RE.search(text)
+        or _has_sk_secret_token(text)
+        or _has_valid_iban(text)
+        or _HARD_STRICT_BSN_RE.search(text)
+    ):
         return True
     if _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
         return True
     if _CLINICAL_DOMAIN_TERM_RE.search(text):
-        # Allow dated B2B healthcare IT governance/architecture/UX meeting notes
-        # mentioning "lab results" or "oncology" conceptually ONLY when >= 3 distinct
-        # B2B IT/standards cues are present AND zero personal clinical outcome/visit
-        # phrases appear. Ambiguous or personal clinical notes always fail closed as STRICT.
-        base_name = Path(rel_path).name if rel_path else ""
-        is_dated_meeting = bool(
-            base_name
-            and (
-                _DATED_MEETING_FILE_RE.match(base_name)
-                or _RAW_MEETING_TRANSCRIPT_RE.match(base_name)
-            )
-        )
-        b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(text)}
-        is_b2b_work_meeting = (
-            is_dated_meeting
-            and not _PERSONAL_CLINICAL_OUTCOME_RE.search(text)
-            and len(b2b_cues) >= 3
-        )
-        if not is_b2b_work_meeting:
+        # Allow non-personal B2B healthcare-IT / technical / standards / research notes
+        # mentioning "lab results", "pathology", "oncology", or "psychiatric" conceptually
+        # ONLY when >= 3 distinct B2B/technical cues are present AND zero personal clinical
+        # outcome/visit phrases appear. Ambiguous or personal clinical notes ALWAYS fail closed as STRICT.
+        if _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
+            return True
+        probe = f"{rel_path}\n{text}" if rel_path else text
+        b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
+        if len(b2b_cues) < 3:
             return True
     if _has_luhn_card_number(text):
         return True
@@ -1279,8 +1288,12 @@ def _classify_folder_and_tag_sensitivity(
 
     all_tokens = dir_tokens | stem_tokens | tag_tokens
     has_work_cue = bool(_WORK_GOVERNANCE_CUE_RE.search(f"{rel_path} {' '.join(tags)}"))
+    base_low = path_obj.name.lower() if path_obj.name else ""
+    is_secret_basename = bool(
+        base_low and (base_low in _STRICT_SECRET_BASENAMES or base_low.startswith(".env."))
+    )
 
-    if dir_tokens & _STRICT_FOLDER_TOKENS:
+    if (dir_tokens & _STRICT_FOLDER_TOKENS) or is_secret_basename:
         cand = SensitivityLevel.STRICT
     elif (stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS:
         cand = SensitivityLevel.STRICT
