@@ -25,7 +25,8 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import hmac
 import http.server
@@ -103,6 +104,31 @@ from .dashboard import (
     render_dashboard_html,
 )
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
+from .masked_mirror import (
+    DEFAULT_PROPOSAL_MAX_AGE_SECONDS,
+    MirrorConflictError,
+    MirrorProjectEntry,
+    MirrorProjectRegistry,
+    MirrorSecurityError,
+    ProjectMirrorConfig,
+    ProjectPseudonymStore,
+    STANDARD_SENSITIVE_HOME_RELDIRS,
+    StagedProposal,
+    StagedProposalStore,
+    _is_hard_locked_secret_file,
+    _is_subpath,
+    _matches_strict_allowlist,
+    _validate_proposal_id,
+    _validate_safe_relpath,
+    apply_staged_proposal,
+    classify_note_sensitivity,
+    onboard_project_mirror,
+    sync_project_mirror,
+)
+from .reconciler_review import (
+    LocalReconcilerReviewer,
+    ReconcilerFileInput,
+)
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
     AuditLedger,
@@ -116,6 +142,7 @@ from .telemetry import (
     format_leaves_machine_summary,
     generate_trace_id,
     open_parent_dir_nofollow,
+    reject_symlinks,
     sanitize_audit_text,
     sanitize_error_code,
 )
@@ -127,6 +154,8 @@ DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
 DEFAULT_MAX_SSE_STREAM_BYTES = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_GUIDE_HTML_BYTES = 512 * 1024  # 512 KiB
+DEFAULT_MAX_PREVIEW_BYTES = 32 * 1024  # 32 KiB
+DEFAULT_MAX_PROPOSAL_DIFF_CHARS = 16 * 1024  # 16 KiB
 DEFAULT_REQUEST_TIMEOUT_S = 30.0
 DEFAULT_SESSION_TTL_S = 1800.0  # 30 minutes
 MIN_BEARER_TOKEN_LEN = 24
@@ -149,6 +178,196 @@ _IDENTIFIER_HINT_RE = re.compile(
     r"|(?<!\d)\+[1-9]\d{0,2}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}(?!\d))"
 )
 _INLINE_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
+_SAFE_MIRROR_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROPOSAL_ACTION_PATH_RE = re.compile(r"^/v1/control/proposals/([^/]+)/(apply|reject)$")
+_PREVIEW_ALLOWED_EXTS: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".rst"})
+_ABS_PATH_SCRUB_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s'\"<>|]+|~\/[^\s'\"<>|]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)"
+)
+_STRICT_GROUP_ORDER: tuple[str, ...] = ("health", "tax_payroll", "legal_hr", "personal", "other")
+_SECRET_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".obsidian",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        "dist",
+        "build",
+    }
+)
+_STRICT_GROUP_TOKENS: dict[str, frozenset[str]] = {
+    "health": frozenset(
+        {
+            "health",
+            "medical",
+            "medisch",
+            "gezondheid",
+            "doctor",
+            "huisarts",
+            "ziekenhuis",
+            "hospital",
+            "clinic",
+            "patient",
+            "lab",
+            "labs",
+            "bloedonderzoek",
+            "blood",
+            "therapy",
+            "therapie",
+            "recept",
+            "prescription",
+            "diagnosis",
+            "diagnose",
+            "mental",
+            "psych",
+            "dental",
+            "tandarts",
+            "pharmacy",
+            "apotheek",
+            "symptom",
+            "wellbeing",
+        }
+    ),
+    "tax_payroll": frozenset(
+        {
+            "tax",
+            "taxes",
+            "belasting",
+            "belastingaangifte",
+            "fiscaal",
+            "fiscal",
+            "payroll",
+            "salary",
+            "salaris",
+            "salarisstrook",
+            "loonstrook",
+            "payslip",
+            "invoice",
+            "bank",
+            "banking",
+            "iban",
+            "mortgage",
+            "hypotheek",
+            "pension",
+            "pensioen",
+            "finance",
+            "finances",
+            "financial",
+            "accounting",
+            "boekhouding",
+            "vat",
+            "btw",
+            "irs",
+            "w2",
+            "1099",
+        }
+    ),
+    "legal_hr": frozenset(
+        {
+            "legal",
+            "lawyer",
+            "advocaat",
+            "contract",
+            "contracts",
+            "nda",
+            "hr",
+            "employee",
+            "employees",
+            "hiring",
+            "termination",
+            "performance",
+            "complaint",
+            "dispute",
+            "lawsuit",
+            "court",
+            "compliance",
+            "gdpr",
+            "will",
+            "notary",
+            "notaris",
+            "passport",
+            "paspoort",
+            "bsn",
+            "ssn",
+            "visa",
+        }
+    ),
+    "personal": frozenset(
+        {
+            "personal",
+            "persoonlijk",
+            "private",
+            "prive",
+            "journal",
+            "diary",
+            "dagboek",
+            "family",
+            "familie",
+            "friends",
+            "vrienden",
+            "reflection",
+            "reflections",
+            "relationship",
+            "relationships",
+            "kids",
+            "children",
+            "partner",
+            "birthday",
+        }
+    ),
+}
+_FORBIDDEN_EXACT_SYSTEM_DIRS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/private",
+        "/private/var",
+        "/private/tmp",
+        "/var",
+        "/tmp",
+        "/Volumes",
+        "/Applications",
+        "/opt",
+    }
+)
+_FORBIDDEN_SYSTEM_SUBTREES: tuple[str, ...] = (
+    "/etc",
+    "/private/etc",
+    "/System",
+    "/Library",
+    "/private/var/db",
+    "/private/var/root",
+    "/private/var/run",
+    "/private/var/log",
+    "/private/var/vm",
+    "/private/var/backups",
+    "/private/var/audit",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/root",
+)
+_EXTRA_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".npm",
+    ".pki",
+    "Library",
+    "Library/Keychains",
+    "Library/Application Support",
+)
 
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
@@ -481,6 +700,349 @@ def _safe_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         return 0
     return val
+
+
+def _scrub_mirror_warning(raw: Any) -> str:
+    """Scrub raw absolute host paths and secrets from a mirror/reconciler warning."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    scrubbed = _ABS_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", text)
+    return sanitize_audit_text(scrubbed, max_length=240)
+
+
+def _classify_strict_group(relpath: str) -> str:
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", relpath.lower()) if tok}
+    for group in _STRICT_GROUP_ORDER:
+        if group == "other":
+            continue
+        if tokens & _STRICT_GROUP_TOKENS[group]:
+            return group
+    return "other"
+
+
+def _group_strict_paths(relpaths: Sequence[str], *, max_items: int = 500) -> dict[str, list[str]]:
+    buckets: dict[str, list[str]] = {k: [] for k in _STRICT_GROUP_ORDER}
+    seen: set[str] = set()
+    for raw in relpaths:
+        if len(seen) >= max_items:
+            break
+        try:
+            norm = _validate_safe_relpath(str(raw), label="strict relpath")
+        except MirrorSecurityError:
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        buckets[_classify_strict_group(norm)].append(norm)
+    out: dict[str, list[str]] = {}
+    for group in _STRICT_GROUP_ORDER:
+        if buckets[group]:
+            out[group] = sorted(buckets[group])
+    return out
+
+
+def _validate_mirror_project_id_strict(raw: Any, *, field_name: str = "project_id") -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_project_id",
+            f"Field {field_name!r} must be a non-empty string.",
+        )
+    cleaned = raw.strip()
+    if not _SAFE_MIRROR_PROJECT_ID_RE.fullmatch(cleaned):
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_project_id",
+            f"Field {field_name!r} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$.",
+        )
+    return cleaned
+
+
+def _is_forbidden_onboard_path(candidate: Path) -> bool:
+    """Return True if `candidate` targets a forbidden system root or sensitive home directory."""
+    norm_str = os.path.normpath(str(candidate))
+    if norm_str in _FORBIDDEN_EXACT_SYSTEM_DIRS:
+        return True
+    cand_path = Path(norm_str)
+    if cand_path == cand_path.parent:
+        return True
+    for subtree in _FORBIDDEN_SYSTEM_SUBTREES:
+        sub_path = Path(subtree)
+        if cand_path == sub_path or _is_subpath(cand_path, sub_path):
+            return True
+    try:
+        home_raw = Path.home()
+        home_real = Path(os.path.realpath(str(home_raw)))
+    except Exception:
+        home_raw = None
+        home_real = None
+    home_roots = [p for p in {home_raw, home_real} if p is not None]
+    sensitive_rels = tuple(dict.fromkeys((*STANDARD_SENSITIVE_HOME_RELDIRS, *_EXTRA_SENSITIVE_HOME_RELDIRS)))
+    for hroot in home_roots:
+        if cand_path == hroot:
+            return True
+        for rel in sensitive_rels:
+            sens_dir = hroot / rel
+            if cand_path == sens_dir or _is_subpath(cand_path, sens_dir):
+                return True
+    return False
+
+
+def _validate_onboard_source_path(
+    raw_path: Any,
+    *,
+    mirrors_root: Path | None = None,
+    proposals_dir: Path | None = None,
+) -> Path:
+    """Validate an onboard `source_path` fail-closed (non-symlink existing safe directory)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_source_path",
+            "Field 'source_path' must be a non-empty directory path.",
+        )
+    if "\x00" in raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_source_path",
+            "Field 'source_path' contains invalid control characters.",
+        )
+    cleaned = raw_path.strip()
+    raw_obj = Path(cleaned)
+    if ".." in raw_obj.parts:
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "forbidden_source_path",
+            "Parent traversal '..' is not permitted in 'source_path'.",
+        )
+    expanded = raw_obj.expanduser()
+    if not expanded.is_absolute():
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_source_path",
+            "Field 'source_path' must be an absolute path or start with '~'.",
+        )
+
+    # Check lexical forbidden roots BEFORE touching the filesystem (so missing ~/.ssh etc. fail closed with 403).
+    if _is_forbidden_onboard_path(expanded):
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "forbidden_source_path",
+            "Source directory is inside a forbidden system or sensitive directory.",
+        )
+    expanded_norm = Path(os.path.normpath(str(expanded)))
+    for managed_root in (mirrors_root, proposals_dir):
+        if managed_root is None:
+            continue
+        managed_norm = Path(os.path.normpath(str(managed_root.expanduser())))
+        if (
+            expanded_norm == managed_norm
+            or _is_subpath(expanded_norm, managed_norm)
+            or _is_subpath(managed_norm, expanded_norm)
+        ):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "forbidden_source_path",
+                "Source directory must be disjoint from gateway mirror and proposal storage.",
+            )
+
+    try:
+        st = os.lstat(expanded)
+    except FileNotFoundError as exc:
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "source_path_not_found",
+            "Source directory does not exist.",
+        ) from exc
+    except OSError as exc:
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "invalid_source_path",
+            "Unable to inspect source directory.",
+        ) from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "symlink_source_path_forbidden",
+            "Refusing symlink as mirror source directory.",
+        )
+    if not stat.S_ISDIR(st.st_mode):
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            "source_path_not_directory",
+            "Source path must be an existing directory.",
+        )
+
+    try:
+        reject_symlinks(expanded, error_cls=MirrorSecurityError, label="source_path")
+    except MirrorSecurityError as exc:
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "symlink_source_path_forbidden",
+            "Refusing source directory containing symlink components.",
+        ) from exc
+
+    resolved = Path(os.path.realpath(str(expanded)))
+    if _is_forbidden_onboard_path(resolved):
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "forbidden_source_path",
+            "Resolved source directory is inside a forbidden system or sensitive directory.",
+        )
+
+    for managed_root in (mirrors_root, proposals_dir):
+        if managed_root is None:
+            continue
+        managed_real = Path(os.path.realpath(str(managed_root.expanduser())))
+        if resolved == managed_real or _is_subpath(resolved, managed_real) or _is_subpath(managed_real, resolved):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "forbidden_source_path",
+                "Source directory must be disjoint from gateway mirror and proposal storage.",
+            )
+
+    return resolved
+
+
+def _read_preview_file_nofollow(
+    source_root: Path,
+    norm_rel: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_PREVIEW_BYTES,
+) -> tuple[bytes, bool]:
+    """Safely read up to `max_bytes` from `source_root / norm_rel` strictly via dir_fd + O_NOFOLLOW."""
+    reject_symlinks(source_root, error_cls=MirrorSecurityError, label="source_root")
+    root_real = Path(os.path.realpath(str(source_root)))
+    parts = [p for p in norm_rel.split("/") if p]
+    if not parts:
+        raise MirrorSecurityError("Empty preview relative path.")
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    cur_fd = os.open(str(root_real), dir_flags)
+    try:
+        for seg in parts[:-1]:
+            try:
+                nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise MirrorSecurityError("Refusing symlink or non-directory component in preview path.") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MirrorSecurityError("Refusing symlink file in preview.") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MirrorSecurityError("Preview target is not a regular file.")
+            target_real = Path(os.path.realpath(str(root_real / norm_rel)))
+            if not _is_subpath(target_real, root_real):
+                raise MirrorSecurityError("Preview target escapes project source root.")
+            chunks: list[bytes] = []
+            total = 0
+            limit = max_bytes + 1
+            while total < limit:
+                chunk = os.read(fd, min(65_536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(cur_fd)
+
+    truncated = len(raw) > max_bytes
+    return raw[:max_bytes], truncated
+
+
+def _compute_proposal_expires_at(created_at: str) -> str:
+    clean_ts = _sanitize_iso8601_timestamp(created_at)
+    if not clean_ts:
+        return ""
+    iso_parse = re.sub(r"(\.\d{6})\d+", r"\1", clean_ts)
+    try:
+        dt = datetime.fromisoformat(iso_parse)
+        exp = dt.astimezone(timezone.utc) + timedelta(seconds=DEFAULT_PROPOSAL_MAX_AGE_SECONDS)
+        return exp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return ""
+
+
+def _count_locked_secret_files(source_root: Path, *, max_entries: int = 20_000) -> int:
+    """Count hard-locked secret/credential files under `source_root` without following symlinks."""
+    try:
+        reject_symlinks(source_root, error_cls=MirrorSecurityError, label="source_root")
+        if not source_root.is_dir():
+            return 0
+    except (MirrorSecurityError, OSError):
+        return 0
+
+    count = 0
+    visited = 0
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        nonlocal count, visited
+        if visited >= max_entries:
+            return
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            if visited >= max_entries:
+                return
+            visited += 1
+            name = entry.name
+            if name in (".", ".."):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if stat.S_ISDIR(st.st_mode):
+                if name in _SECRET_SCAN_SKIP_DIRS:
+                    continue
+                _walk(cur_dir / name, rel)
+                continue
+            if stat.S_ISREG(st.st_mode) and _is_hard_locked_secret_file(rel):
+                count += 1
+
+    _walk(source_root, "")
+    return count
 
 
 def validate_bearer_token_strength(token: str) -> str:
@@ -1421,6 +1983,8 @@ class ProxyConfig:
     audit_ledger_path: Path | str | None = None
     control_settings_path: Path | str | None = None
     shield_events_path: Path | str | None = None
+    mirrors_root: Path | str | None = None
+    proposals_dir: Path | str | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
@@ -1617,6 +2181,13 @@ class _ProxyRuntimeState:
     shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None
     strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None
     mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None
+    mirrors_root: Path | None = None
+    proposals_dir: Path | None = None
+    reconciler_reviewer: LocalReconcilerReviewer | None = None
+    browser_driver_available: bool | Callable[[], bool] | None = None
+    mirrors_lock: threading.Lock = field(default_factory=threading.Lock)
+    proposals_lock: threading.Lock = field(default_factory=threading.Lock)
+    proposal_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     expose_local_shield_originals: bool = False
     settings_modified: bool = False
 
@@ -1967,7 +2538,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/architecture",
             "/setup",
             "/v1/control/state",
+            "/v1/control/capabilities",
             "/v1/control/models/probe",
+            "/v1/control/mirrors",
+            "/v1/control/mirrors/preview",
+            "/v1/control/proposals",
         ):
             return "GET"
         if route_path in (
@@ -1986,9 +2561,42 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/sandbox",
             "/v1/control/ab-test",
             "/v1/control/recommendations/apply",
-        ):
+            "/v1/control/mirrors/onboard",
+            "/v1/control/mirrors/sync",
+            "/v1/control/mirrors/remove",
+        ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
             return "POST"
         return "GET, POST"
+
+    def _enforce_loopback_only(self) -> None:
+        if not self._is_local_loopback_request():
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "loopback_only",
+                "This Control Center endpoint is restricted to local loopback requests only.",
+                close_connection=True,
+            )
+
+    def _enforce_json_content_type(self) -> None:
+        ct_headers = self.headers.get_all("Content-Type") or []
+        if len(ct_headers) != 1:
+            raise _HttpRequestError(
+                415,
+                "invalid_request_error",
+                "unsupported_media_type",
+                "Content-Type header must be application/json.",
+                close_connection=True,
+            )
+        media_type = ct_headers[0].split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            raise _HttpRequestError(
+                415,
+                "invalid_request_error",
+                "unsupported_media_type",
+                "Content-Type must be application/json.",
+                close_connection=True,
+            )
 
     def _enforce_control_write_guard(self) -> None:
         """Fail-closed CSRF + Same-Origin + Fetch-Metadata guard for all Control Center writes."""
@@ -2025,7 +2633,31 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     close_connection=True,
                 )
 
-        supplied = (self.headers.get("X-Privacy-Control-Token") or "").strip()
+        primary_hdrs = self.headers.get_all("X-Privacy-Control-Token") or []
+        alias_hdrs = self.headers.get_all("X-Control-Token") or []
+        if len(primary_hdrs) > 1 or len(alias_hdrs) > 1:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_control_token",
+                "Duplicate control token headers are not permitted.",
+                close_connection=True,
+            )
+        primary_tok = primary_hdrs[0].strip() if primary_hdrs else ""
+        alias_tok = alias_hdrs[0].strip() if alias_hdrs else ""
+        if (
+            primary_tok
+            and alias_tok
+            and not hmac.compare_digest(primary_tok.encode("utf-8"), alias_tok.encode("utf-8"))
+        ):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_control_token",
+                "Conflicting control token headers.",
+                close_connection=True,
+            )
+        supplied = primary_tok or alias_tok
         expected = self._state.control_token
         if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
             raise _HttpRequestError(
@@ -2101,6 +2733,98 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return False
         return True
 
+    def _build_capabilities_payload(self) -> dict[str, Any]:
+        settings = self._state.control_store.get()
+        if callable(self._state.browser_driver_available):
+            try:
+                browser_avail = bool(self._state.browser_driver_available())
+            except Exception:
+                browser_avail = False
+        elif isinstance(self._state.browser_driver_available, bool):
+            browser_avail = self._state.browser_driver_available
+        else:
+            browser_avail = False
+        return {
+            "live_setup_enabled": True,
+            "mirrors_configured": self._state.mirrors_root is not None,
+            "proposals_configured": self._state.proposals_dir is not None,
+            "browser_driver_available": browser_avail,
+            "reconciler_review_mode": settings.reconciler_review_mode,
+        }
+
+    def _pending_diff_counts_by_project(self) -> dict[str, int]:
+        if self._state.proposals_dir is None:
+            return {}
+        counts: dict[str, int] = {}
+        try:
+            with self._state.proposals_lock:
+                store = StagedProposalStore(self._state.proposals_dir)
+                store.gc_expired()
+                for prop in store.list_active():
+                    for sf in prop.files:
+                        counts[sf.project_id] = counts.get(sf.project_id, 0) + 1
+        except Exception:
+            return {}
+        return counts
+
+    def _sanitize_mirror_entry(
+        self,
+        entry: MirrorProjectEntry,
+        *,
+        pending_diffs_by_project: Mapping[str, int] | None = None,
+    ) -> dict[str, Any] | None:
+        clean_pid = _sanitize_mirror_ident(entry.project_id)
+        if not clean_pid:
+            return None
+        strict_files: list[str] = []
+        state_dir = Path(entry.state_dir)
+        map_path = state_dir / ProjectPseudonymStore.FILENAME
+        try:
+            mst = os.lstat(map_path)
+            if not stat.S_ISLNK(mst.st_mode) and stat.S_ISREG(mst.st_mode):
+                pstore = ProjectPseudonymStore.load(state_dir, entry.project_id)
+                strict_files = list(pstore.strict_excluded_files())
+        except Exception:
+            strict_files = []
+        strict_groups = _group_strict_paths(strict_files)
+        flat_strict = sorted(p for items in strict_groups.values() for p in items)
+        last_sync = _sanitize_iso8601_timestamp(entry.last_sync_at)
+        pending_count = int((pending_diffs_by_project or {}).get(clean_pid, 0))
+        locked_secret_count = max(
+            _safe_nonneg_int(int(entry.blocked_files_count)),
+            _count_locked_secret_files(Path(entry.source_root)),
+        )
+        return {
+            "project_id": clean_pid,
+            "profile": entry.profile if entry.profile in ("vault", "code") else "code",
+            "mode": entry.mode if entry.mode in ("persistent", "ephemeral") else "persistent",
+            "tracked_files": _safe_nonneg_int(int(entry.files_synced)),
+            "strict_excluded_count": max(_safe_nonneg_int(int(entry.strict_excluded_count)), len(flat_strict)),
+            "locked_secret_files_count": locked_secret_count,
+            "strict_groups": strict_groups,
+            "strict_excluded_files": flat_strict,
+            "pending_diffs": _safe_nonneg_int(pending_count),
+            "last_sync_at": last_sync,
+            "status": "ready" if last_sync else "onboarded",
+        }
+
+    def _list_live_mirrors(self) -> list[dict[str, Any]]:
+        if self._state.mirrors_root is None:
+            return []
+        pending_counts = self._pending_diff_counts_by_project()
+        with self._state.mirrors_lock:
+            reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+            entries = reg.list_entries()
+        out: list[dict[str, Any]] = []
+        for entry in entries:
+            sanitized = self._sanitize_mirror_entry(
+                entry,
+                pending_diffs_by_project=pending_counts,
+            )
+            if sanitized is not None:
+                out.append(sanitized)
+        return out
+
     def _build_control_state_payload(self, *, entries: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
         eff_entries = (
             list(entries)
@@ -2148,6 +2872,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     strict_excluded_files.sort()
             except Exception:
                 strict_excluded_files = []
+        elif self._state.mirrors_root is not None:
+            try:
+                live_mirrors = self._list_live_mirrors()
+                seen_live: set[str] = set()
+                for m in live_mirrors:
+                    for rel in m.get("strict_excluded_files") or ():
+                        if rel not in seen_live and len(seen_live) < 500:
+                            seen_live.add(rel)
+                strict_excluded_files = sorted(seen_live)
+            except Exception:
+                strict_excluded_files = []
         mirror_status: dict[str, Any] | None = None
         if self._state.mirror_status_provider is not None:
             try:
@@ -2155,6 +2890,27 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 mirror_status = _sanitize_mirror_status(raw_ms)
                 if mirror_status is None:
                     mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
+            except Exception:
+                mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
+        elif self._state.mirrors_root is not None:
+            try:
+                live_mirrors = self._list_live_mirrors()
+                mirror_status = _sanitize_mirror_status(
+                    [
+                        {
+                            "name": m["project_id"],
+                            "project_id": m["project_id"],
+                            "profile": m["profile"],
+                            "mode": m["mode"],
+                            "status": m["status"],
+                            "files": m["tracked_files"],
+                            "strict_excluded_count": m["strict_excluded_count"],
+                            "blocked_files_count": m["locked_secret_files_count"],
+                            "last_sync_at": m["last_sync_at"],
+                        }
+                        for m in live_mirrors
+                    ]
+                )
             except Exception:
                 mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
         recs = compute_recommendations(
@@ -2204,7 +2960,795 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "strict_excluded_files": strict_excluded_files,
             "mirror_status": mirror_status,
             "shield_events": shield_events_out,
+            "capabilities": self._build_capabilities_payload(),
         }
+
+    def _handle_get_mirrors(self) -> None:
+        self._enforce_loopback_only()
+        if self._state.mirrors_root is None:
+            self._send_json(200, {"configured": False, "mirrors": [], "project_count": 0})
+            return
+        try:
+            mirrors = self._list_live_mirrors()
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_registry_error", _scrub_mirror_warning(exc)
+            ) from exc
+        self._send_json(
+            200,
+            {
+                "configured": True,
+                "mirrors": mirrors,
+                "project_count": len(mirrors),
+            },
+        )
+
+    def _handle_post_mirrors_onboard(self, payload: Mapping[str, Any]) -> None:
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+        source_dir = _validate_onboard_source_path(
+            payload.get("source_path"),
+            mirrors_root=self._state.mirrors_root,
+            proposals_dir=self._state.proposals_dir,
+        )
+        raw_pid = payload.get("project_id")
+        project_id: str | None = None
+        if raw_pid is not None:
+            project_id = _validate_mirror_project_id_strict(raw_pid, field_name="project_id")
+
+        raw_prof = payload.get("profile")
+        profile: Literal["auto", "vault", "code"] = "auto"
+        if raw_prof is not None:
+            if not isinstance(raw_prof, str) or raw_prof.strip().lower() not in ("auto", "vault", "code"):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_profile",
+                    "Field 'profile' must be 'vault', 'code', or 'auto'.",
+                )
+            profile = raw_prof.strip().lower()  # type: ignore[assignment]
+
+        ctrl_settings = self._state.control_store.get()
+        raw_mode = payload.get("mode")
+        mode: Literal["persistent", "ephemeral"] = (
+            ctrl_settings.mirror_mode
+            if ctrl_settings.mirror_mode in ("persistent", "ephemeral")
+            else "persistent"
+        )  # type: ignore[assignment]
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("persistent", "ephemeral"):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_mode",
+                    "Field 'mode' must be 'persistent' or 'ephemeral'.",
+                )
+            mode = raw_mode.strip().lower()  # type: ignore[assignment]
+
+        airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
+        try:
+            with self._state.mirrors_lock:
+                report = onboard_project_mirror(
+                    source_dir,
+                    mirrors_root=self._state.mirrors_root,
+                    project_id=project_id,
+                    profile=profile,
+                    mode=mode,
+                    exclude_strict=ctrl_settings.mirror_exclude_strict,
+                    strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+                    custom_strip_terms=ctrl_settings.custom_strip_terms,
+                    disabled_mask_labels=airlock_cfg.disabled_mask_labels,
+                    permanent_strip_labels=airlock_cfg.permanent_strip_labels,
+                )
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                403, "forbidden", "mirror_security_error", _scrub_mirror_warning(exc)
+            ) from exc
+        except (ContractValidationError, MirrorConflictError, ValueError) as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "mirror_onboard_failed", _scrub_mirror_warning(exc)
+            ) from exc
+        except OSError as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_onboard_io_error", _scrub_mirror_warning(exc)
+            ) from exc
+
+        pending_counts = self._pending_diff_counts_by_project()
+        sanitized_project = self._sanitize_mirror_entry(
+            report.entry,
+            pending_diffs_by_project=pending_counts,
+        ) or {
+            "project_id": _sanitize_mirror_ident(report.entry.project_id),
+            "profile": report.entry.profile,
+            "mode": report.entry.mode,
+            "tracked_files": _safe_nonneg_int(report.entry.files_synced),
+            "strict_excluded_count": _safe_nonneg_int(report.entry.strict_excluded_count),
+            "locked_secret_files_count": _safe_nonneg_int(report.entry.blocked_files_count),
+            "strict_groups": {},
+            "strict_excluded_files": [],
+            "pending_diffs": 0,
+            "last_sync_at": _sanitize_iso8601_timestamp(report.entry.last_sync_at),
+            "status": "ready",
+        }
+        s = report.sync_result
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "project": sanitized_project,
+                "profile_auto_detected": bool(report.profile_auto_detected),
+                "sandbox_verified": bool(report.sandbox_verified),
+                "strict_groups": sanitized_project["strict_groups"],
+                "locked_secret_files_count": sanitized_project["locked_secret_files_count"],
+                "sync": {
+                    "synced_files": _safe_nonneg_int(s.synced_files),
+                    "unchanged_files": _safe_nonneg_int(s.unchanged_files),
+                    "strict_excluded_count": _safe_nonneg_int(s.strict_excluded_count),
+                    "locked_secret_files_count": len(s.blocked_files),
+                    "elapsed_ms": round(float(s.elapsed_ms), 2),
+                    "warnings": [_scrub_mirror_warning(w) for w in s.warnings if str(w).strip()],
+                },
+            },
+        )
+
+    def _build_live_mirror_config_for_entry(
+        self,
+        entry: MirrorProjectEntry,
+        ctrl_settings: ControlCenterSettings,
+    ) -> ProjectMirrorConfig:
+        airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
+        stored_airlock_mode: AirlockMode = "typed_token"
+        try:
+            pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
+            if pstore.airlock_mode in ("typed_token", "plausible_surrogate"):
+                stored_airlock_mode = pstore.airlock_mode
+        except Exception:
+            stored_airlock_mode = "typed_token"
+        return ProjectMirrorConfig(
+            project_id=entry.project_id,
+            source_root=Path(entry.source_root),
+            mirror_root=Path(entry.mirror_root),
+            state_dir=Path(entry.state_dir),
+            profile=entry.profile,
+            mode=entry.mode,
+            airlock_mode=stored_airlock_mode,
+            exclude_strict=ctrl_settings.mirror_exclude_strict,
+            strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+            custom_strip_terms=ctrl_settings.custom_strip_terms,
+            disabled_mask_labels=airlock_cfg.disabled_mask_labels,
+            permanent_strip_labels=airlock_cfg.permanent_strip_labels,
+            inherit_workspace_rules=entry.inherit_workspace_rules,
+        )
+
+    def _handle_post_mirrors_sync(self, payload: Mapping[str, Any]) -> None:
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+        sync_all = payload.get("all", False)
+        if not isinstance(sync_all, bool):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_all_flag", "Field 'all' must be a boolean."
+            )
+        force_full = payload.get("force_full", False)
+        if not isinstance(force_full, bool):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_force_full", "Field 'force_full' must be a boolean."
+            )
+        raw_pid = payload.get("project_id")
+        if sync_all and raw_pid is not None:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "conflicting_sync_target",
+                "Specify either 'project_id' or 'all': true, not both.",
+            )
+        if not sync_all and raw_pid is None:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "missing_sync_target",
+                "Specify either 'project_id' or 'all': true.",
+            )
+
+        target_pid = (
+            _validate_mirror_project_id_strict(raw_pid, field_name="project_id")
+            if not sync_all
+            else None
+        )
+        ctrl_settings = self._state.control_store.get()
+
+        try:
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                if target_pid is not None:
+                    entry = reg.get(target_pid)
+                    if entry is None:
+                        raise _HttpRequestError(
+                            404, "not_found", "mirror_not_found", "Onboarded mirror project not found."
+                        )
+                    targets = (entry,)
+                else:
+                    targets = reg.list_entries()
+
+                per_project: list[dict[str, Any]] = []
+                total_synced = 0
+                total_unchanged = 0
+                total_strict = 0
+                total_locked = 0
+                total_elapsed = 0.0
+                all_warnings: list[str] = []
+                pending_counts = self._pending_diff_counts_by_project()
+
+                for item_entry in targets:
+                    cfg = self._build_live_mirror_config_for_entry(item_entry, ctrl_settings)
+                    sync_res = sync_project_mirror(cfg, force_full=force_full)
+                    updated_entry = reg.upsert(cfg, sync_res)
+                    scrubbed_warns = [
+                        _scrub_mirror_warning(w) for w in sync_res.warnings if str(w).strip()
+                    ]
+                    total_synced += _safe_nonneg_int(sync_res.synced_files)
+                    total_unchanged += _safe_nonneg_int(sync_res.unchanged_files)
+                    total_strict += _safe_nonneg_int(sync_res.strict_excluded_count)
+                    total_locked += len(sync_res.blocked_files)
+                    total_elapsed += float(sync_res.elapsed_ms)
+                    all_warnings.extend(scrubbed_warns)
+                    per_project.append(
+                        {
+                            "project_id": updated_entry.project_id,
+                            "synced_files": _safe_nonneg_int(sync_res.synced_files),
+                            "unchanged_files": _safe_nonneg_int(sync_res.unchanged_files),
+                            "strict_excluded_count": _safe_nonneg_int(sync_res.strict_excluded_count),
+                            "locked_secret_files_count": len(sync_res.blocked_files),
+                            "elapsed_ms": round(float(sync_res.elapsed_ms), 2),
+                            "warnings": scrubbed_warns,
+                            "project": self._sanitize_mirror_entry(
+                                updated_entry,
+                                pending_diffs_by_project=pending_counts,
+                            ),
+                        }
+                    )
+                if targets:
+                    reg.save()
+        except _HttpRequestError:
+            raise
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                403, "forbidden", "mirror_security_error", _scrub_mirror_warning(exc)
+            ) from exc
+        except (ContractValidationError, MirrorConflictError, ValueError) as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "mirror_sync_failed", _scrub_mirror_warning(exc)
+            ) from exc
+        except OSError as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_sync_io_error", _scrub_mirror_warning(exc)
+            ) from exc
+
+        if target_pid is not None and per_project:
+            single = dict(per_project[0])
+            single["ok"] = True
+            self._send_json(200, single)
+            return
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "all": True,
+                "synced_files": total_synced,
+                "unchanged_files": total_unchanged,
+                "strict_excluded_count": total_strict,
+                "locked_secret_files_count": total_locked,
+                "elapsed_ms": round(total_elapsed, 2),
+                "warnings": all_warnings,
+                "results": per_project,
+            },
+        )
+
+    def _handle_post_mirrors_remove(self, payload: Mapping[str, Any]) -> None:
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+        project_id = _validate_mirror_project_id_strict(payload.get("project_id"), field_name="project_id")
+        try:
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                removed = reg.remove(project_id)
+                if removed:
+                    reg.save()
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_remove_failed", _scrub_mirror_warning(exc)
+            ) from exc
+        self._send_json(200, {"ok": True, "project_id": project_id, "removed": bool(removed)})
+
+    def _handle_get_mirrors_preview(self, query: str) -> None:
+        # Strictly loopback-only + requires valid Control Center token (NEVER open unauthenticated).
+        self._enforce_loopback_only()
+        self._enforce_control_write_guard()
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+
+        qs = urllib.parse.parse_qs(query, keep_blank_values=True)
+        proj_vals = qs.get("project") or []
+        path_vals = qs.get("path") or []
+        if len(proj_vals) != 1 or len(path_vals) != 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_preview_query",
+                "Query parameters 'project' and 'path' are required (single value each).",
+            )
+        project_id = _validate_mirror_project_id_strict(proj_vals[0], field_name="project")
+        raw_rel = path_vals[0]
+        if (
+            not isinstance(raw_rel, str)
+            or not raw_rel.strip()
+            or raw_rel.strip().startswith("~")
+        ):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_preview_path",
+                "Query parameter 'path' must be a valid safe relative path.",
+            )
+        try:
+            norm_rel = _validate_safe_relpath(raw_rel, label="preview path")
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_preview_path", _scrub_mirror_warning(exc)
+            ) from exc
+        if any(part.lower() == ".git" for part in norm_rel.split("/")):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_preview_path",
+                "Refusing preview of .git internal paths.",
+            )
+
+        # Refuse hard-locked secret/credential files and non-text/non-Markdown extensions BEFORE opening.
+        if _is_hard_locked_secret_file(norm_rel):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "secret_file_blocked",
+                "Hard-locked secret or credential files cannot be previewed.",
+            )
+        if Path(norm_rel).suffix.lower() not in _PREVIEW_ALLOWED_EXTS:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "unsupported_preview_file_type",
+                "Preview is restricted to regular Markdown and plain-text notes (.md, .markdown, .txt, .rst).",
+            )
+
+        with self._state.mirrors_lock:
+            reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+            entry = reg.get(project_id)
+        if entry is None:
+            raise _HttpRequestError(
+                404, "not_found", "mirror_not_found", "Onboarded mirror project not found."
+            )
+
+        source_root = Path(entry.source_root)
+        try:
+            raw_bytes, truncated = _read_preview_file_nofollow(
+                source_root,
+                norm_rel,
+                max_bytes=DEFAULT_MAX_PREVIEW_BYTES,
+            )
+        except FileNotFoundError as exc:
+            raise _HttpRequestError(
+                404, "not_found", "preview_file_not_found", "Requested note was not found."
+            ) from exc
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                403, "forbidden", "preview_path_forbidden", _scrub_mirror_warning(exc)
+            ) from exc
+        except OSError as exc:
+            raise _HttpRequestError(
+                403, "forbidden", "preview_read_forbidden", _scrub_mirror_warning(exc)
+            ) from exc
+
+        if b"\x00" in raw_bytes:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "binary_file_blocked",
+                "Binary files cannot be previewed.",
+            )
+        content = raw_bytes.decode("utf-8", errors="replace")
+
+        # Content-level check for hard-locked secret files (PEM keys, secret frontmatter tags).
+        if _is_hard_locked_secret_file(norm_rel, content):
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "secret_file_blocked",
+                "File contains hard-locked secret markers and cannot be previewed.",
+            )
+
+        ctrl_settings = self._state.control_store.get()
+        is_allowlisted = _matches_strict_allowlist(norm_rel, ctrl_settings.mirror_strict_allowlist)
+        is_strict = classify_note_sensitivity(norm_rel, content) == SensitivityLevel.STRICT
+        if not is_strict:
+            try:
+                pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
+                if norm_rel in pstore.strict_excluded_files():
+                    is_strict = True
+            except Exception:
+                pass
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "project_id": project_id,
+                "relpath": norm_rel,
+                "content": content,
+                "truncated": truncated,
+                "is_strict": is_strict,
+                "is_allowlisted": is_allowlisted,
+            },
+        )
+
+    def _serialize_proposal_for_api(self, proposal: StagedProposal) -> dict[str, Any]:
+        created_at = _sanitize_iso8601_timestamp(proposal.created_at)
+        expires_at = _compute_proposal_expires_at(created_at)
+        files_out: list[dict[str, Any]] = []
+        for sf in proposal.files:
+            diff_text = sf.diff_preview or ""
+            if len(diff_text) > DEFAULT_MAX_PROPOSAL_DIFF_CHARS:
+                diff_text = diff_text[:DEFAULT_MAX_PROPOSAL_DIFF_CHARS]
+            has_conflict = sf.status in ("conflict", "unresolved_placeholders", "strict_blocked") or bool(
+                sf.conflict_reason
+            )
+            files_out.append(
+                {
+                    "project_id": sf.project_id,
+                    "relpath": sf.real_relpath,
+                    "action": sf.action,
+                    "status": sf.status,
+                    "file_mode": int(sf.file_mode),
+                    "file_mode_octal": f"{int(sf.file_mode) & 0o777:04o}",
+                    "added_lines": _safe_nonneg_int(sf.added_lines),
+                    "removed_lines": _safe_nonneg_int(sf.removed_lines),
+                    "has_conflict": has_conflict,
+                    "conflict_reason": sf.conflict_reason,
+                    "unified_diff": diff_text,
+                }
+            )
+        return {
+            "proposal_id": proposal.proposal_id,
+            "project_id": proposal.project_ids[0] if proposal.project_ids else "",
+            "project_ids": list(proposal.project_ids),
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "file_count": len(files_out),
+            "files": files_out,
+            "review_summary": self._state.proposal_reviews.get(proposal.proposal_id),
+        }
+
+    def _handle_get_proposals(self) -> None:
+        self._enforce_loopback_only()
+        if self._state.proposals_dir is None:
+            self._send_json(200, {"configured": False, "proposals": [], "proposal_count": 0})
+            return
+        try:
+            with self._state.proposals_lock:
+                store = StagedProposalStore(self._state.proposals_dir)
+                store.gc_expired()
+                active = store.list_active()
+                serialized = [self._serialize_proposal_for_api(p) for p in active]
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "proposals_list_error", _scrub_mirror_warning(exc)
+            ) from exc
+        self._send_json(
+            200,
+            {
+                "configured": True,
+                "proposals": serialized,
+                "proposal_count": len(serialized),
+            },
+        )
+
+    def _run_optional_proposal_review(
+        self,
+        proposal: StagedProposal,
+        project_configs: Mapping[str, ProjectMirrorConfig],
+        ctrl_settings: ControlCenterSettings,
+        selected_paths: Sequence[str] | None,
+    ) -> dict[str, Any] | None:
+        review_mode = ctrl_settings.reconciler_review_mode
+        if review_mode == "off":
+            return None
+
+        selected_set = (
+            {str(p).strip().lstrip("/") for p in selected_paths if isinstance(p, str) and p.strip()}
+            if selected_paths is not None
+            else None
+        )
+        review_inputs: list[ReconcilerFileInput] = []
+        for sf in proposal.files:
+            if selected_set is not None and sf.real_relpath not in selected_set and f"{sf.project_id}/{sf.real_relpath}" not in selected_set:
+                continue
+            cfg = project_configs.get(sf.project_id)
+            real_excerpt = ""
+            if cfg is not None:
+                try:
+                    raw_real, _ = _read_preview_file_nofollow(
+                        cfg.source_root, sf.real_relpath, max_bytes=4096
+                    )
+                    if b"\x00" not in raw_real:
+                        real_excerpt = raw_real.decode("utf-8", errors="replace")
+                except Exception:
+                    real_excerpt = ""
+            review_inputs.append(
+                ReconcilerFileInput(
+                    relpath=sf.real_relpath,
+                    action=sf.action,
+                    status=sf.status,
+                    conflict_reason=sf.conflict_reason or "",
+                    real_content_excerpt=real_excerpt,
+                    proposed_content_excerpt=(sf.restored_content or "")[:4096],
+                    diff_excerpt=(sf.diff_preview or "")[:4096],
+                    file_mode=int(sf.file_mode),
+                )
+            )
+        if not review_inputs:
+            return None
+
+        reviewer = self._state.reconciler_reviewer
+        if reviewer is None:
+            if not ctrl_settings.local_chat_url:
+                return None
+            try:
+                reviewer = LocalReconcilerReviewer(
+                    base_url=ctrl_settings.local_chat_url,
+                    model=ctrl_settings.local_chat_model or "local-reader",
+                    connect_probe_s=1.0,
+                    timeout_s=20.0,
+                )
+            except (EgressBlockedError, ContractValidationError, ValueError):
+                return None
+
+        rev_res = reviewer.review(review_inputs, mode=review_mode)
+        rev_dict = rev_res.to_dict()
+        # Enforce strict 0-cloud-bytes invariant in returned payload.
+        rev_dict["bytes_sent_to_cloud"] = 0
+        self._state.proposal_reviews[proposal.proposal_id] = {
+            "status": rev_res.status,
+            "verdict": rev_res.verdict,
+            "summary": rev_res.summary,
+            "findings_count": len(rev_res.findings),
+            "bytes_sent_to_cloud": 0,
+        }
+        return rev_dict
+
+    def _handle_post_proposal_apply(self, raw_proposal_id: str, payload: Mapping[str, Any]) -> None:
+        try:
+            proposal_id = _validate_proposal_id(raw_proposal_id)
+        except (MirrorSecurityError, ContractValidationError) as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_proposal_id", str(exc)
+            ) from exc
+
+        if self._state.proposals_dir is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "proposals_not_configured",
+                "Staged proposals are not configured on this server.",
+            )
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_force_flag", "Field 'force' must be a boolean."
+            )
+        raw_selected = payload.get("selected_paths")
+        selected_paths: list[str] | None = None
+        if raw_selected is not None:
+            if not isinstance(raw_selected, list) or any(
+                not isinstance(p, str) or not p.strip() for p in raw_selected
+            ):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_selected_paths",
+                    "Field 'selected_paths' must be a list of non-empty relative paths.",
+                )
+            selected_paths = [p.strip() for p in raw_selected]
+
+        ctrl_settings = self._state.control_store.get()
+
+        with self._state.proposals_lock:
+            store = StagedProposalStore(self._state.proposals_dir)
+            try:
+                proposal = store.load(proposal_id)
+            except (MirrorSecurityError, MirrorConflictError, ContractValidationError) as exc:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_proposal", _scrub_mirror_warning(exc)
+                ) from exc
+            if proposal is None:
+                raise _HttpRequestError(
+                    404, "not_found", "proposal_not_found", "Staged proposal not found."
+                )
+
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                needed_pids = list(dict.fromkeys([*proposal.project_ids, *(sf.project_id for sf in proposal.files)]))
+                project_configs: dict[str, ProjectMirrorConfig] = {}
+                for pid in needed_pids:
+                    entry = reg.get(pid)
+                    if entry is None:
+                        raise _HttpRequestError(
+                            404,
+                            "not_found",
+                            "mirror_not_found",
+                            f"Mirror project {pid!r} referenced by proposal is not onboarded.",
+                        )
+                    project_configs[pid] = self._build_live_mirror_config_for_entry(entry, ctrl_settings)
+
+                review_result = self._run_optional_proposal_review(
+                    proposal,
+                    project_configs,
+                    ctrl_settings,
+                    selected_paths,
+                )
+                if (
+                    review_result is not None
+                    and str(review_result.get("verdict") or "").lower() in ("block", "blockers")
+                    and not force
+                ):
+                    self._send_json(
+                        409,
+                        {
+                            "ok": False,
+                            "proposal_id": proposal_id,
+                            "blocked_by_review": True,
+                            "proposal_deleted": False,
+                            "applied_files": [],
+                            "deleted_files": [],
+                            "conflict_files": [],
+                            "skipped_files": [],
+                            "strict_blocked_files": [],
+                            "review_result": review_result,
+                            "warnings": ["Local reconciler review reported blockers; pass force=true to override."],
+                            "error": {
+                                "type": "reconciler_review_blocked",
+                                "code": "review_blocked",
+                                "message": "Local reconciler review reported blockers; pass force=true to override.",
+                            },
+                        },
+                    )
+                    return
+
+                try:
+                    apply_results = apply_staged_proposal(
+                        proposal,
+                        project_configs,
+                        selected_paths=selected_paths,
+                        force_conflicts=force,
+                    )
+                except MirrorSecurityError as exc:
+                    raise _HttpRequestError(
+                        403, "forbidden", "proposal_apply_forbidden", _scrub_mirror_warning(exc)
+                    ) from exc
+                except (MirrorConflictError, ContractValidationError, ValueError) as exc:
+                    raise _HttpRequestError(
+                        409, "conflict", "proposal_apply_conflict", _scrub_mirror_warning(exc)
+                    ) from exc
+
+                applied_files: list[str] = []
+                deleted_files: list[str] = []
+                conflict_files: list[str] = []
+                skipped_files: list[str] = []
+                strict_blocked_files: list[str] = []
+                warnings: list[str] = []
+                registry_dirty = False
+
+                for pid, res in apply_results.items():
+                    applied_files.extend(res.applied_files)
+                    deleted_files.extend(res.deleted_files)
+                    conflict_files.extend(res.conflict_files)
+                    skipped_files.extend(res.skipped_files)
+                    strict_blocked_files.extend(res.strict_blocked_files)
+                    warnings.extend(_scrub_mirror_warning(w) for w in res.warnings if str(w).strip())
+                    if res.resync_result is not None:
+                        reg.upsert(project_configs[pid], res.resync_result)
+                        registry_dirty = True
+
+                if registry_dirty:
+                    reg.save()
+
+            has_conflicts = bool(conflict_files or strict_blocked_files)
+            proposal_deleted = False
+            if not has_conflicts and not skipped_files:
+                proposal_deleted = store.delete(proposal_id)
+                self._state.proposal_reviews.pop(proposal_id, None)
+
+            status_code = 409 if has_conflicts else 200
+            resp_payload: dict[str, Any] = {
+                "ok": not has_conflicts,
+                "proposal_id": proposal_id,
+                "proposal_deleted": proposal_deleted,
+                "applied_files": applied_files,
+                "deleted_files": deleted_files,
+                "conflict_files": conflict_files,
+                "skipped_files": skipped_files,
+                "strict_blocked_files": strict_blocked_files,
+                "review_result": review_result,
+                "warnings": warnings,
+            }
+            if has_conflicts:
+                resp_payload["error"] = {
+                    "type": "conflict",
+                    "code": "proposal_conflicts_remaining",
+                    "message": "Proposal has unresolved conflicts or STRICT-blocked files; staged proposal retained.",
+                }
+            self._send_json(status_code, resp_payload)
+
+    def _handle_post_proposal_reject(self, raw_proposal_id: str) -> None:
+        try:
+            proposal_id = _validate_proposal_id(raw_proposal_id)
+        except (MirrorSecurityError, ContractValidationError) as exc:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_proposal_id", str(exc)
+            ) from exc
+
+        if self._state.proposals_dir is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "proposals_not_configured",
+                "Staged proposals are not configured on this server.",
+            )
+
+        try:
+            with self._state.proposals_lock:
+                store = StagedProposalStore(self._state.proposals_dir)
+                deleted = store.delete(proposal_id)
+                self._state.proposal_reviews.pop(proposal_id, None)
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "proposal_reject_failed", _scrub_mirror_warning(exc)
+            ) from exc
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "proposal_id": proposal_id,
+                "deleted": bool(deleted),
+            },
+        )
 
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
@@ -2290,11 +3834,27 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, self._build_control_state_payload())
                     return
 
+                if route_path == "/v1/control/capabilities":
+                    self._send_json(200, self._build_capabilities_payload())
+                    return
+
                 if route_path == "/v1/control/models/probe":
                     settings = self._state.control_store.get()
                     health = probe_local_endpoints(settings, timeout_s=2.0)
                     self._state.last_model_health = health
                     self._send_json(200, health)
+                    return
+
+                if route_path == "/v1/control/mirrors":
+                    self._handle_get_mirrors()
+                    return
+
+                if route_path == "/v1/control/mirrors/preview":
+                    self._handle_get_mirrors_preview(parsed.query)
+                    return
+
+                if route_path == "/v1/control/proposals":
+                    self._handle_get_proposals()
                     return
 
                 if route_path in (
@@ -2313,7 +3873,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/sandbox",
                     "/v1/control/ab-test",
                     "/v1/control/recommendations/apply",
-                ):
+                    "/v1/control/mirrors/onboard",
+                    "/v1/control/mirrors/sync",
+                    "/v1/control/mirrors/remove",
+                ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
                     raise _HttpRequestError(
                         405,
                         "method_not_allowed",
@@ -2522,6 +4085,47 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, self._build_control_state_payload())
                     return
 
+                if route_path == "/v1/control/mirrors/onboard":
+                    self._enforce_loopback_only()
+                    self._enforce_control_write_guard()
+                    self._enforce_json_content_type()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_post_mirrors_onboard(payload)
+                    return
+
+                if route_path == "/v1/control/mirrors/sync":
+                    self._enforce_loopback_only()
+                    self._enforce_control_write_guard()
+                    self._enforce_json_content_type()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_post_mirrors_sync(payload)
+                    return
+
+                if route_path == "/v1/control/mirrors/remove":
+                    self._enforce_loopback_only()
+                    self._enforce_control_write_guard()
+                    self._enforce_json_content_type()
+                    payload = self._read_bounded_json_body()
+                    body_consumed = True
+                    self._handle_post_mirrors_remove(payload)
+                    return
+
+                prop_match = _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path)
+                if prop_match:
+                    self._enforce_loopback_only()
+                    self._enforce_control_write_guard()
+                    self._enforce_json_content_type()
+                    payload = self._read_bounded_json_body() if self._has_request_body_headers() else {}
+                    body_consumed = True
+                    raw_pid_seg, prop_action = prop_match.group(1), prop_match.group(2)
+                    if prop_action == "apply":
+                        self._handle_post_proposal_apply(raw_pid_seg, payload)
+                    else:
+                        self._handle_post_proposal_reject(raw_pid_seg)
+                    return
+
                 if route_path in (
                     "/health",
                     "/v1/audit/recent",
@@ -2531,7 +4135,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/architecture",
                     "/setup",
                     "/v1/control/state",
+                    "/v1/control/capabilities",
                     "/v1/control/models/probe",
+                    "/v1/control/mirrors",
+                    "/v1/control/mirrors/preview",
+                    "/v1/control/proposals",
                 ):
                     raise _HttpRequestError(
                         405,
@@ -3745,6 +5353,10 @@ class PrivacyProxyServer:
         shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
         strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
         mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
+        mirrors_root: Path | str | None = None,
+        proposals_dir: Path | str | None = None,
+        reconciler_reviewer: LocalReconcilerReviewer | None = None,
+        browser_driver_available: bool | Callable[[], bool] | None = None,
         expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
@@ -3756,6 +5368,14 @@ class PrivacyProxyServer:
             expose_local_shield_originals
             if expose_local_shield_originals is not None
             else cfg.expose_local_shield_originals
+        )
+        raw_mirrors_root = mirrors_root if mirrors_root is not None else cfg.mirrors_root
+        resolved_mirrors_root = (
+            Path(raw_mirrors_root).expanduser() if raw_mirrors_root is not None else None
+        )
+        raw_proposals_dir = proposals_dir if proposals_dir is not None else cfg.proposals_dir
+        resolved_proposals_dir = (
+            Path(raw_proposals_dir).expanduser() if raw_proposals_dir is not None else None
         )
 
         bind_host, bind_mode = validate_bind_host(
@@ -3841,6 +5461,10 @@ class PrivacyProxyServer:
             shadow_ab_summary_provider=shadow_ab_summary_provider,
             strict_excluded_files_provider=strict_excluded_files_provider,
             mirror_status_provider=mirror_status_provider,
+            mirrors_root=resolved_mirrors_root,
+            proposals_dir=resolved_proposals_dir,
+            reconciler_reviewer=reconciler_reviewer,
+            browser_driver_available=browser_driver_available,
             expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
@@ -3854,6 +5478,14 @@ class PrivacyProxyServer:
     @property
     def control_token(self) -> str:
         return self._state.control_token
+
+    @property
+    def mirrors_root(self) -> Path | None:
+        return self._state.mirrors_root
+
+    @property
+    def proposals_dir(self) -> Path | None:
+        return self._state.proposals_dir
 
     @property
     def host(self) -> str:
