@@ -39,6 +39,7 @@ import shutil
 import stat
 import sys
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -264,6 +265,42 @@ _VALID_TOOLS = frozenset(
     }
 )
 _ESCAPED_TOKEN_RE = re.compile(r"<<([A-Z]+(?:\\_?[A-Z]+)*)\\_([0-9a-f]+)\\_([1-9]\d{0,4})>>")
+_PCT_ENCODED_BYTE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _replace_with_url_variants(
+    text: str,
+    mapping: Mapping[str, str],
+    *,
+    quote_safe: str,
+) -> str:
+    """Replace mapped mirror refs/relpaths/stems across raw, `%20`, and full percent-encoded forms."""
+    if not text or not mapping:
+        return text
+    pairs: dict[str, str] = {}
+    for mir, real in mapping.items():
+        if not mir or mir == real:
+            continue
+        pairs[mir] = real
+    if "%" in text:
+        for mir, real in mapping.items():
+            if not mir or mir == real:
+                continue
+            enc_space_mir = mir.replace(" ", "%20")
+            if enc_space_mir != mir:
+                enc_space_real = real.replace(" ", "%20")
+                if enc_space_mir != enc_space_real and enc_space_mir not in pairs:
+                    pairs[enc_space_mir] = enc_space_real
+            enc_full_mir = urllib.parse.quote(mir, safe=quote_safe)
+            if enc_full_mir != mir:
+                enc_full_real = urllib.parse.quote(real, safe=quote_safe)
+                if enc_full_mir != enc_full_real and enc_full_mir not in pairs:
+                    pairs[enc_full_mir] = enc_full_real
+    cur = text
+    for src in sorted(pairs.keys(), key=len, reverse=True):
+        if src in cur:
+            cur = cur.replace(src, pairs[src])
+    return cur
 SANDBOX_AGENT_SYSTEM_PREFIX = (
     "You are an autonomous frontier assistant working inside privacy-masked local mirror workspaces."
 )
@@ -2179,9 +2216,8 @@ class MaskedSandboxAgent:
             lambda m: f"<<{m.group(1).replace(chr(92) + '_', '_')}_{m.group(2)}_{m.group(3)}>>",
             masked_text,
         )
-        # 1. Restore explicit rewritten workspace paths.
-        for mir_ref in sorted(path_map.keys(), key=len, reverse=True):
-            cur = cur.replace(mir_ref, path_map[mir_ref])
+        # 1. Restore explicit rewritten workspace paths (raw + URL-encoded forms).
+        cur = _replace_with_url_variants(cur, path_map, quote_safe="/")
 
         # 2. Restore vault wikilinks, Airlock tokens, mirror relpaths/stems, and bare filename tokens.
         for ws in self._workspaces:
@@ -2198,26 +2234,66 @@ class MaskedSandboxAgent:
                 cur = rehyd.feed(cur) + rehyd.finish()
             else:
                 cur = sess.rehydrate(cur)
-            if ws.config.profile == "vault":
-                # Restore any mirror relpaths and stems cited by the agent back to real relpaths.
-                for mir_rel in sorted(store.mirror_relpath_to_real_relpath.keys(), key=len, reverse=True):
-                    real_rel = store.mirror_relpath_to_real_relpath[mir_rel]
-                    if mir_rel != real_rel and mir_rel in cur:
-                        cur = cur.replace(mir_rel, real_rel)
-                for mir_stem in sorted(store.mirror_stem_to_real_stem.keys(), key=len, reverse=True):
-                    real_stem = store.mirror_stem_to_real_stem[mir_stem]
-                    if mir_stem != real_stem and mir_stem in cur:
-                        cur = cur.replace(mir_stem, real_stem)
-            # Also restore any bare (angle-bracket-stripped) filename-embedded tokens copied into prose
-            # (e.g. `DATE_<nonce>_53` from a masked filename), scoped strictly to this store's nonce.
-            if sess.mode == "typed_token" and store.session_nonce and store.session_nonce in cur:
+            bare_rx: re.Pattern[str] | None = None
+            mask_to_real: Mapping[str, str] = {}
+            if sess.mode == "typed_token" and store.session_nonce:
                 bare_rx = re.compile(
-                    rf"(?<![A-Za-z0-9_<])([A-Z]+(?:_[A-Z]+)*_{re.escape(store.session_nonce)}_[1-9]\d{{0,5}})(?![A-Za-z0-9_>])"
+                    rf"(?:(?<![A-Za-z0-9_<])|(?<=%[0-9A-Fa-f]{{2}}))"
+                    rf"([A-Z]+(?:_[A-Z]+)*_{re.escape(store.session_nonce)}_[1-9]\d{{0,5}})"
+                    rf"(?![A-Za-z0-9_>])"
                 )
-                cur = bare_rx.sub(
-                    lambda m, _m2r=store.mask_to_real: _m2r.get(f"<<{m.group(1)}>>", m.group(0)),
+                mask_to_real = store.mask_to_real
+            if ws.config.profile == "vault":
+                # Restore any mirror relpaths and stems cited by the agent back to real relpaths,
+                # including `%20` and full percent-encoded Markdown URL forms.
+                cur = _replace_with_url_variants(
                     cur,
+                    store.mirror_relpath_to_real_relpath,
+                    quote_safe="/",
                 )
+                # Defer exact single-bare-token stems (e.g. `LOC_<nonce>_1`) to `bare_rx` below so
+                # boundary checks and percent-encoded URL space escaping are always enforced.
+                stem_map = (
+                    {
+                        m_stem: r_stem
+                        for m_stem, r_stem in store.mirror_stem_to_real_stem.items()
+                        if not (
+                            bare_rx.fullmatch(m_stem)
+                            and mask_to_real.get(f"<<{m_stem}>>") == r_stem
+                        )
+                    }
+                    if bare_rx is not None
+                    else store.mirror_stem_to_real_stem
+                )
+                cur = _replace_with_url_variants(cur, stem_map, quote_safe="")
+            # Also restore any bare (angle-bracket-stripped) filename-embedded tokens copied into prose
+            # or percent-encoded URLs (e.g. `%20LOC_<nonce>_182`), scoped strictly to this store's nonce.
+            if bare_rx is not None and store.session_nonce in cur:
+                src_text = cur
+
+                def _replace_bare_token(
+                    m: re.Match[str],
+                    _m2r: Mapping[str, str] = mask_to_real,
+                    _src: str = src_text,
+                ) -> str:
+                    real_val = _m2r.get(f"<<{m.group(1)}>>")
+                    if real_val is None:
+                        return m.group(0)
+                    start, end = m.span()
+                    prev_pct = _src[start - 3 : start] if start >= 3 else ""
+                    next_pct = _src[end : end + 3] if end + 3 <= len(_src) else ""
+                    after_pct = bool(_PCT_ENCODED_BYTE_RE.fullmatch(prev_pct))
+                    before_pct = bool(_PCT_ENCODED_BYTE_RE.fullmatch(next_pct))
+                    if after_pct and before_pct:
+                        return urllib.parse.quote(real_val, safe="")
+                    if after_pct or before_pct:
+                        pct_token = prev_pct if after_pct else next_pct
+                        if pct_token != "%20":
+                            return urllib.parse.quote(real_val, safe="")
+                        return real_val.replace(" ", "%20")
+                    return real_val
+
+                cur = bare_rx.sub(_replace_bare_token, cur)
 
         # 3. Restore any tokens minted by auxiliary local sessions (e.g. LocalVisionReader).
         for ext_sess in extra_sessions:

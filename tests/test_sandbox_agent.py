@@ -2532,6 +2532,180 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertFalse((code_cfg.mirror_root / "rt_evil_symlink").is_symlink())
             self.assertIn("symlink_created", seen_rt_obs[0])
 
+    def test_url_encoded_markdown_links_and_bare_token_rehydration(self) -> None:
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory(prefix="apk-url-rehyd-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="synth-url-vault",
+                profile="vault",
+                files={
+                    "energy/2026-12-22 Note North Star.md": "Site visit at North Star with Clara Vance.\n",
+                    "energy/2026-12-22 Note Harborview.md": "Site visit at Harborview.\n",
+                    "energy/2026-12-22 Note (Café) North Star.md": "Notes from Café near North Star.\n",
+                    "people/Clara Vance.md": "Contact profile for Clara Vance.\n",
+                },
+            )
+            store = ProjectPseudonymStore.load(v_cfg.state_dir, v_cfg.project_id)
+            nonce = store.session_nonce
+            self.assertTrue(nonce)
+
+            # Mint deterministic synthetic entries via the store vault so we cover
+            # single-word, multi-word, accented/parenthesized relpaths, stems, and bare tokens.
+            loc_multi_wrapped = store._vault.get_or_create("North Star", "LOC")
+            loc_single_wrapped = store._vault.get_or_create("Harborview", "LOC")
+            person_multi_wrapped = store._vault.get_or_create("Clara Vance", "PERSON")
+            loc_multi_bare = loc_multi_wrapped.strip("<>")
+            loc_single_bare = loc_single_wrapped.strip("<>")
+            person_multi_bare = person_multi_wrapped.strip("<>")
+
+            mir_rel_multi = f"energy/2026-12-22 Note {loc_multi_bare}.md"
+            real_rel_multi = "energy/2026-12-22 Note North Star.md"
+            mir_rel_single = f"energy/2026-12-22 Note {loc_single_bare}.md"
+            real_rel_single = "energy/2026-12-22 Note Harborview.md"
+            mir_rel_accent = f"energy/2026-12-22 Note (Café) {loc_multi_bare}.md"
+            real_rel_accent = "energy/2026-12-22 Note (Café) North Star.md"
+
+            for mir_rel, real_rel, mir_stem, real_stem in (
+                (mir_rel_multi, real_rel_multi, f"2026-12-22 Note {loc_multi_bare}", "2026-12-22 Note North Star"),
+                (mir_rel_single, real_rel_single, f"2026-12-22 Note {loc_single_bare}", "2026-12-22 Note Harborview"),
+                (
+                    mir_rel_accent,
+                    real_rel_accent,
+                    f"2026-12-22 Note (Café) {loc_multi_bare}",
+                    "2026-12-22 Note (Café) North Star",
+                ),
+            ):
+                old_mir_rel = store.real_relpath_to_mirror_relpath.pop(real_rel, None)
+                if old_mir_rel is not None:
+                    store.mirror_relpath_to_real_relpath.pop(old_mir_rel, None)
+                store.real_relpath_to_mirror_relpath[real_rel] = mir_rel
+                store.mirror_relpath_to_real_relpath[mir_rel] = real_rel
+
+                old_mir_stem = store.real_stem_to_mirror_stem.pop(real_stem, None)
+                if old_mir_stem is not None:
+                    store.mirror_stem_to_real_stem.pop(old_mir_stem, None)
+                store.real_stem_to_mirror_stem[real_stem] = mir_stem
+                store.mirror_stem_to_real_stem[mir_stem] = real_stem
+
+            old_person_stem = store.real_stem_to_mirror_stem.pop("Clara Vance", None)
+            if old_person_stem is not None:
+                store.mirror_stem_to_real_stem.pop(old_person_stem, None)
+            store.real_stem_to_mirror_stem["Clara Vance"] = person_multi_bare
+            store.mirror_stem_to_real_stem[person_multi_bare] = "Clara Vance"
+            store.save()
+
+            sess = store.build_airlock_session(v_cfg)
+            agent = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=lambda _s, _m: json.dumps({"final_answer": "ok"}),
+                config=SandboxAgentConfig(max_turns=2, allow_unsandboxed_fallback=(sys.platform != "darwin")),
+            )
+
+            # 1. Markdown links with %20-encoded spaces (both multi-word & single-word real values),
+            #    bare tokens in both link text and URL target (including unmapped partial paths),
+            #    and path_map URL-encoded entries.
+            quoted_mir_accent = urllib.parse.quote(mir_rel_accent, safe="/")
+            quoted_real_accent = urllib.parse.quote(real_rel_accent, safe="/")
+            quoted_mir_stem = urllib.parse.quote(f"2026-12-22 Note (Café) {loc_multi_bare}", safe="")
+            quoted_real_stem = urllib.parse.quote("2026-12-22 Note (Café) North Star", safe="")
+            path_map = {
+                f"vault/docs/Brief (2026) {person_multi_bare}.md": "vault/docs/Brief (2026) Clara Vance.md",
+            }
+            masked_answer = "\n".join(
+                [
+                    f"- [2026-12-22 Note {loc_multi_bare}.md](vault/energy/2026-12-22%20Note%20{loc_multi_bare}.md)",
+                    f"- [2026-12-22 Note {loc_single_bare}.md](vault/energy/2026-12-22%20Note%20{loc_single_bare}.md)",
+                    f"- [Summary for {person_multi_bare}](vault/meetings/2026-12-22%20Sync%20{person_multi_bare}.md)",
+                    f"- [Site {loc_single_bare}](vault/meetings/2026-12-22%20{loc_single_bare}%20Recap.md)",
+                    f"- [Bracketed {loc_multi_bare}](vault/meetings/2026-12-22%20%28{loc_multi_bare}%29.md)",
+                    f"- [Leading {loc_multi_bare}](vault/meetings/{loc_multi_bare}%20Brief.md)",
+                    f"- [Accented](vault/{quoted_mir_accent})",
+                    f"- [StemOnly]({quoted_mir_stem}.md)",
+                    f"- [Mapped]({urllib.parse.quote(f'vault/docs/Brief (2026) {person_multi_bare}.md', safe='/')})",
+                    f"- Keep alphanumeric intact: FOO20{loc_multi_bare} BAR99{person_multi_bare} {loc_multi_bare}EXTRA",
+                    f"- Lowercase hex boundary: vault/sub%2f{loc_multi_bare}.md",
+                ]
+            )
+
+            restored, unresolved = agent._rehydrate_answer(
+                masked_answer,
+                stores={"vault": store},
+                sessions={"vault": sess},
+                path_map=path_map,
+            )
+            self.assertEqual(unresolved, ())
+            self.assertIn(
+                "[2026-12-22 Note North Star.md](vault/energy/2026-12-22%20Note%20North%20Star.md)",
+                restored,
+            )
+            self.assertIn(
+                "[2026-12-22 Note Harborview.md](vault/energy/2026-12-22%20Note%20Harborview.md)",
+                restored,
+            )
+            self.assertIn(
+                "[Summary for Clara Vance](vault/meetings/2026-12-22%20Sync%20Clara%20Vance.md)",
+                restored,
+            )
+            self.assertIn(
+                "[Site Harborview](vault/meetings/2026-12-22%20Harborview%20Recap.md)",
+                restored,
+            )
+            self.assertIn(
+                "[Bracketed North Star](vault/meetings/2026-12-22%20%28North%20Star%29.md)",
+                restored,
+            )
+            self.assertIn(
+                "[Leading North Star](vault/meetings/North%20Star%20Brief.md)",
+                restored,
+            )
+            self.assertIn(f"[Accented](vault/{quoted_real_accent})", restored)
+            self.assertIn(f"[StemOnly]({quoted_real_stem}.md)", restored)
+            self.assertIn(
+                f"[Mapped]({urllib.parse.quote('vault/docs/Brief (2026) Clara Vance.md', safe='/')})",
+                restored,
+            )
+            # Must NOT falsely match bare tokens embedded inside arbitrary alphanumeric words.
+            self.assertIn(f"FOO20{loc_multi_bare}", restored)
+            self.assertIn(f"BAR99{person_multi_bare}", restored)
+            self.assertIn(f"{loc_multi_bare}EXTRA", restored)
+            # Lowercase hex `%2f` IS a valid percent-encoded left boundary and preserves URL encoding.
+            self.assertIn("vault/sub%2fNorth%20Star.md", restored)
+
+            # 2. End-to-end `agent.run()` check ensuring zero leaked session tokens in URL-encoded links.
+            def fake_llm(_sys: str, _msgs: Sequence[Mapping[str, str]]) -> str:
+                return json.dumps(
+                    {
+                        "final_answer": (
+                            f"See [2026-12-22 Note {loc_multi_bare}.md]"
+                            f"(vault/energy/2026-12-22%20Note%20{loc_multi_bare}.md) "
+                            f"and [Sync with {person_multi_bare}]"
+                            f"(vault/meetings/2026-12-22%20{person_multi_bare}.md)."
+                        )
+                    }
+                )
+
+            agent_e2e = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=fake_llm,
+                config=SandboxAgentConfig(max_turns=2, allow_unsandboxed_fallback=(sys.platform != "darwin")),
+            )
+            res = agent_e2e.run("Find the North Star note")
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.unrestored_tokens, ())
+            self.assertNotIn(loc_multi_bare, res.final_answer)
+            self.assertNotIn(person_multi_bare, res.final_answer)
+            self.assertIn(
+                "[2026-12-22 Note North Star.md](vault/energy/2026-12-22%20Note%20North%20Star.md)",
+                res.final_answer,
+            )
+            self.assertIn(
+                "[Sync with Clara Vance](vault/meetings/2026-12-22%20Clara%20Vance.md)",
+                res.final_answer,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
