@@ -67,6 +67,7 @@ from .airlock import (
 from .browser_agent import (
     LocalBrowserDriverInfo,
     discover_local_browser_driver,
+    sanitize_driver_version,
 )
 from .contracts import (
     AUDIT_SCHEMA_VERSION,
@@ -173,13 +174,24 @@ MAX_ACTIVITY_LIMIT = 200
 MAX_ACTIVITY_OFFSET = 10_000
 MAX_TOOL_CALLS_PER_THREAD = 50
 _TOOL_CALL_TIME_WINDOW_SECONDS = 300.0
-_DEFAULT_BROWSER_INSTALL_COMMAND = "npx playwright install chromium"
+DEFAULT_BROWSER_DRIVER_CACHE_TTL_S = 60.0
+DEFAULT_BROWSER_DRIVER_REFRESH_DEBOUNCE_S = 2.0
+DEFAULT_GLINER_RUN_TIMEOUT_S = 90.0
+_DEFAULT_BROWSER_INSTALL_COMMAND = "npm install -g playwright && playwright install chromium"
 _DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
 _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
     "Grant Accessibility and Screen Recording permissions in System Settings "
     "to enable local desktop control."
 )
-_SAFE_CAP_DRIVER_VERSION_RE = re.compile(r"^[0-9A-Za-z._ -]{1,40}$")
+_PERMANENT_EXTRA_ENTITY_LABELS: frozenset[str] = frozenset(HARD_LOCKED_STRIP_ENTITIES) | frozenset({
+    "API_KEY",
+    "PRIVATE_KEY",
+    "PASSWORD",
+    "AUTH",
+    "BSN",
+    "SSN",
+    "PASSPORT",
+})
 _SAFE_TOOL_CALL_NAMES: frozenset[str] = frozenset({
     "search_comms",
     "get_calendar",
@@ -824,20 +836,6 @@ def _scrub_local_model_url(raw: Any) -> str:
     return sanitize_audit_text(f"{scheme}://{host_fmt}", max_length=128)
 
 
-def _sanitize_driver_version(raw: Any) -> str:
-    """Validate driver version against ``^[0-9A-Za-z._ -]{1,40}$`` with zero path leaks."""
-    if not isinstance(raw, str):
-        return ""
-    cleaned = " ".join(raw.strip().split())
-    if not cleaned:
-        return ""
-    if any(ch in cleaned for ch in ("/", "\\", "~", ":")) or ".." in cleaned:
-        return ""
-    if not _SAFE_CAP_DRIVER_VERSION_RE.fullmatch(cleaned):
-        return ""
-    return cleaned
-
-
 def _map_browser_driver_name(driver_kind: str) -> str:
     low = str(driver_kind or "").strip().lower()
     if low == "opencode_browse":
@@ -865,7 +863,7 @@ def _parse_activity_iso_dt(raw: Any) -> datetime | None:
 def _sanitize_gliner_status(
     raw: Any,
     *,
-    can_run_now_default: bool,
+    has_run_fn: bool,
     is_running: bool,
 ) -> dict[str, Any]:
     """Return strict allowlisted GLiNER learner metadata (zero paths or entity names)."""
@@ -875,16 +873,15 @@ def _sanitize_gliner_status(
             "scheduled": False,
             "last_run_at": "",
             "learned_count": 0,
-            "can_run_now": False if is_running else bool(can_run_now_default),
+            "can_run_now": False,
         }
     installed = raw.get("installed") if isinstance(raw.get("installed"), bool) else False
     scheduled = raw.get("scheduled") if isinstance(raw.get("scheduled"), bool) else False
     last_run_at = _sanitize_iso8601_timestamp(raw.get("last_run_at"))
     learned_count = _safe_nonneg_int(raw.get("learned_count", 0))
     raw_can_run = raw.get("can_run_now")
-    can_run = raw_can_run if isinstance(raw_can_run, bool) else bool(can_run_now_default)
-    if is_running:
-        can_run = False
+    provider_allows = raw_can_run if isinstance(raw_can_run, bool) else True
+    can_run = bool(installed and has_run_fn and not is_running and provider_allows)
     out: dict[str, Any] = {
         "installed": installed,
         "scheduled": scheduled,
@@ -2330,6 +2327,8 @@ class ProxyConfig:
     allowed_host_headers: tuple[str, ...] = ()
     expose_local_shield_originals: bool = False
     mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
+    browser_driver_cache_ttl_s: float = DEFAULT_BROWSER_DRIVER_CACHE_TTL_S
+    gliner_run_timeout_s: float = DEFAULT_GLINER_RUN_TIMEOUT_S
 
     def __post_init__(self) -> None:
         if not isinstance(self.expose_local_shield_originals, bool):
@@ -2341,6 +2340,20 @@ class ProxyConfig:
             or float(self.mirrors_cache_ttl_s) < 0.0
         ):
             raise ContractValidationError("mirrors_cache_ttl_s must be a finite non-negative number.")
+        if (
+            isinstance(self.browser_driver_cache_ttl_s, bool)
+            or not isinstance(self.browser_driver_cache_ttl_s, (int, float))
+            or not math.isfinite(float(self.browser_driver_cache_ttl_s))
+            or float(self.browser_driver_cache_ttl_s) < 0.0
+        ):
+            raise ContractValidationError("browser_driver_cache_ttl_s must be a finite non-negative number.")
+        if (
+            isinstance(self.gliner_run_timeout_s, bool)
+            or not isinstance(self.gliner_run_timeout_s, (int, float))
+            or not math.isfinite(float(self.gliner_run_timeout_s))
+            or float(self.gliner_run_timeout_s) <= 0.0
+        ):
+            raise ContractValidationError("gliner_run_timeout_s must be a finite positive number.")
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not (0 <= self.port <= 65535):
             raise ProxyBindError(f"Proxy port must be an integer in 0..65535, got {self.port!r}.")
         if isinstance(self.max_body_bytes, bool) or not isinstance(self.max_body_bytes, int) or self.max_body_bytes < 256:
@@ -2537,6 +2550,11 @@ class _ProxyRuntimeState:
     gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None
     gliner_run_lock: threading.Lock = field(default_factory=threading.Lock)
+    gliner_running: bool = False
+    browser_driver_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    browser_driver_cache_info: LocalBrowserDriverInfo | None = None
+    browser_driver_cache_fetched_at: float = 0.0
+    browser_driver_cache_expires_at: float = 0.0
     mirrors_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_cache_lock: threading.Lock = field(default_factory=threading.Lock)
     mirrors_cache_data: list[dict[str, Any]] | None = None
@@ -3043,13 +3061,21 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         """Backward-compatible alias for `_enforce_control_token_guard()`."""
         self._enforce_control_token_guard()
 
-    def _read_guarded_control_json(self, *, allow_empty: bool = False) -> dict[str, Any]:
+    def _read_guarded_control_json(
+        self,
+        *,
+        allow_empty: bool = False,
+        require_content_type_when_empty: bool = True,
+    ) -> dict[str, Any]:
         """Enforce loopback + control-token + JSON Content-Type guards and read bounded JSON body."""
         self._enforce_loopback_only()
         self._enforce_control_token_guard()
-        self._enforce_json_content_type()
-        if allow_empty and not self._has_request_body_headers():
+        has_body = self._has_request_body_headers()
+        if allow_empty and not has_body:
+            if require_content_type_when_empty:
+                self._enforce_json_content_type()
             return {}
+        self._enforce_json_content_type()
         return self._read_bounded_json_body()
 
     def _scrub_warning(self, raw: Any, *extra_roots: Path | str | None) -> str:
@@ -3253,89 +3279,91 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return False
         return True
 
-    def _build_browser_driver_capability(self) -> tuple[bool, dict[str, Any]]:
-        """Return ``(legacy_available_bool, browser_driver_dict)`` with zero local binary paths."""
+    def _discover_browser_driver_cached(
+        self,
+        *,
+        force_refresh: bool = False,
+    ) -> LocalBrowserDriverInfo:
+        """Thread-safe TTL-cached browser driver discovery with debounce on explicit refresh."""
+        ttl_s = float(self._state.config.browser_driver_cache_ttl_s)
+        debounce_s = min(DEFAULT_BROWSER_DRIVER_REFRESH_DEBOUNCE_S, ttl_s) if ttl_s > 0.0 else 0.0
+        with self._state.browser_driver_cache_lock:
+            now = time.monotonic()
+            cached = self._state.browser_driver_cache_info
+            if cached is not None and ttl_s > 0.0:
+                if force_refresh:
+                    if (now - self._state.browser_driver_cache_fetched_at) < debounce_s:
+                        return cached
+                elif now < self._state.browser_driver_cache_expires_at:
+                    return cached
+            try:
+                probed = discover_local_browser_driver()
+            except Exception:
+                probed = LocalBrowserDriverInfo(available=False, driver_kind="none")
+            done_now = time.monotonic()
+            if ttl_s > 0.0:
+                self._state.browser_driver_cache_info = probed
+                self._state.browser_driver_cache_fetched_at = done_now
+                self._state.browser_driver_cache_expires_at = done_now + ttl_s
+            return probed
+
+    def _build_browser_driver_capability(
+        self,
+        *,
+        refresh_browser_driver: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Return ``(available_bool, browser_driver_dict)`` with zero local binary paths."""
         install_cmd = _DEFAULT_BROWSER_INSTALL_COMMAND
         raw_override = self._state.browser_driver_available
-
-        def _probe_discovered() -> LocalBrowserDriverInfo:
-            try:
-                return discover_local_browser_driver()
-            except Exception:
-                return LocalBrowserDriverInfo(available=False, driver_kind="none")
-
+        val: Any = raw_override
         if callable(raw_override):
             try:
                 val = raw_override()
             except Exception:
                 val = False
-            if isinstance(val, LocalBrowserDriverInfo):
-                avail = bool(val.available)
-                return avail, {
-                    "available": avail,
-                    "name": _map_browser_driver_name(val.driver_kind) if avail else "None",
-                    "version": _sanitize_driver_version(val.version) if avail else "",
-                    "install_command": install_cmd,
-                }
-            if isinstance(val, Mapping):
-                avail = bool(val.get("available", False))
-                raw_name = self._scrub_activity_field(val.get("name") or "", max_length=64)
-                if not raw_name or _LOCAL_PATH_REDACTED_MARKER in raw_name:
-                    raw_name = "OpenCode Browse" if avail else "None"
-                raw_cmd = self._scrub_activity_field(val.get("install_command") or "", max_length=120)
-                if not raw_cmd or _LOCAL_PATH_REDACTED_MARKER in raw_cmd:
-                    raw_cmd = install_cmd
-                return avail, {
-                    "available": avail,
-                    "name": raw_name,
-                    "version": _sanitize_driver_version(val.get("version")) if avail else "",
-                    "install_command": raw_cmd,
-                }
+
+        avail = False
+        name = "None"
+        version = ""
+        if isinstance(val, LocalBrowserDriverInfo):
+            avail = bool(val.available)
+            if avail:
+                name = _map_browser_driver_name(val.driver_kind)
+                version = sanitize_driver_version(val.version)
+        elif isinstance(val, Mapping):
+            avail = bool(val.get("available", False))
+            raw_name = self._scrub_activity_field(val.get("name") or "", max_length=64)
+            if raw_name and _LOCAL_PATH_REDACTED_MARKER not in raw_name:
+                name = raw_name
+            else:
+                name = "OpenCode Browse" if avail else "None"
+            raw_cmd = self._scrub_activity_field(val.get("install_command") or "", max_length=120)
+            if raw_cmd and _LOCAL_PATH_REDACTED_MARKER not in raw_cmd:
+                install_cmd = raw_cmd
+            if avail:
+                version = sanitize_driver_version(val.get("version"))
+        elif isinstance(val, bool) or val is not None:
             avail = bool(val)
-            if not avail:
-                return False, {
-                    "available": False,
-                    "name": "None",
-                    "version": "",
-                    "install_command": install_cmd,
-                }
-            info = _probe_discovered()
-            return True, {
-                "available": True,
-                "name": _map_browser_driver_name(info.driver_kind) if info.available else "OpenCode Browse",
-                "version": _sanitize_driver_version(info.version) if info.available else "",
-                "install_command": install_cmd,
-            }
+            if avail:
+                info = self._discover_browser_driver_cached(force_refresh=refresh_browser_driver)
+                name = _map_browser_driver_name(info.driver_kind) if info.available else "OpenCode Browse"
+                version = sanitize_driver_version(info.version) if info.available else ""
+        else:
+            info = self._discover_browser_driver_cached(force_refresh=refresh_browser_driver)
+            avail = bool(info.available)
+            if avail:
+                name = _map_browser_driver_name(info.driver_kind)
+                version = sanitize_driver_version(info.version)
 
-        if isinstance(raw_override, bool):
-            if not raw_override:
-                return False, {
-                    "available": False,
-                    "name": "None",
-                    "version": "",
-                    "install_command": install_cmd,
-                }
-            info = _probe_discovered()
-            return True, {
-                "available": True,
-                "name": _map_browser_driver_name(info.driver_kind) if info.available else "OpenCode Browse",
-                "version": _sanitize_driver_version(info.version) if info.available else "",
-                "install_command": install_cmd,
-            }
-
-        # Default (browser_driver_available=None): keep legacy boolean False for backward
-        # compatibility while populating structured browser_driver via safe local discovery.
-        info = _probe_discovered()
-        avail = bool(info.available)
-        return False, {
+        return avail, {
             "available": avail,
-            "name": _map_browser_driver_name(info.driver_kind) if avail else "None",
-            "version": _sanitize_driver_version(info.version) if avail else "",
+            "name": name if avail else "None",
+            "version": version if avail else "",
             "install_command": install_cmd,
         }
 
     def _build_desktop_driver_capability(self) -> dict[str, Any]:
-        default_cap = {
+        default_cap: dict[str, Any] = {
             "available": False,
             "name": _DEFAULT_DESKTOP_DRIVER_NAME,
             "permissions_hint": _DEFAULT_DESKTOP_PERMISSIONS_HINT,
@@ -3356,19 +3384,24 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         clean_hint = self._scrub_activity_field(raw.get("permissions_hint") or "", max_length=200)
         if not clean_hint or _LOCAL_PATH_REDACTED_MARKER in clean_hint:
             clean_hint = _DEFAULT_DESKTOP_PERMISSIONS_HINT
-        return {
+        out: dict[str, Any] = {
             "available": avail,
             "name": clean_name,
             "permissions_hint": clean_hint,
         }
+        clean_ver = sanitize_driver_version(raw.get("version"))
+        if clean_ver:
+            out["version"] = clean_ver
+        return out
 
     def _build_gliner_learner_capability(self) -> dict[str, Any]:
-        is_running = self._state.gliner_run_lock.locked()
+        is_running = bool(self._state.gliner_running or self._state.gliner_run_lock.locked())
+        has_run_fn = self._state.gliner_run_fn is not None
         provider = self._state.gliner_status_provider
         if provider is None:
             return _sanitize_gliner_status(
                 None,
-                can_run_now_default=False,
+                has_run_fn=has_run_fn,
                 is_running=is_running,
             )
         try:
@@ -3376,18 +3409,24 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             return _sanitize_gliner_status(
                 None,
-                can_run_now_default=False,
+                has_run_fn=has_run_fn,
                 is_running=is_running,
             )
         return _sanitize_gliner_status(
             raw,
-            can_run_now_default=self._state.gliner_run_fn is not None,
+            has_run_fn=has_run_fn,
             is_running=is_running,
         )
 
-    def _build_capabilities_payload(self) -> dict[str, Any]:
+    def _build_capabilities_payload(
+        self,
+        *,
+        refresh_browser_driver: bool = False,
+    ) -> dict[str, Any]:
         settings = self._state.control_store.get()
-        browser_avail, browser_driver = self._build_browser_driver_capability()
+        browser_avail, browser_driver = self._build_browser_driver_capability(
+            refresh_browser_driver=refresh_browser_driver,
+        )
         desktop_driver = self._build_desktop_driver_capability()
         gliner_learner = self._build_gliner_learner_capability()
         return {
@@ -3785,16 +3824,34 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 low_body = summary_body.lower()
                 if low_body.startswith("blocked ") or low_body.startswith("paused "):
                     status = "blocked"
-                elif low_body.startswith("rejected "):
+                elif low_body.startswith("rejected ") or low_body.startswith("timed out "):
                     status = "error"
                 else:
                     status = "ok"
 
         blocked = raw_blocked if isinstance(raw_blocked, bool) else (blocked_leak or status == "blocked")
 
+        raw_model = sh.get("model_used")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            cand_m = str(sh.get("model") or "").strip()
+            raw_model = "" if cand_m == "ai-privacy-kit-mcp" else cand_m
+        model_used = self._scrub_activity_field(raw_model, max_length=64)
+        if _LOCAL_PATH_REDACTED_MARKER in model_used:
+            model_used = ""
+
         raw_kept = sh.get("kept_local_summary")
         if isinstance(raw_kept, str) and raw_kept.strip():
             kept_local_summary = self._scrub_activity_field(raw_kept, max_length=240)
+        elif tool_name == "spawn_subagent" and _SUBAGENT_STATUS_RE.search(summary_body):
+            sub_model = model_used or "inherit"
+            if status == "ok":
+                kept_local_summary = f"Ran read-only subagent ({sub_model}) on masked mirror"
+            elif blocked_leak:
+                kept_local_summary = "Blocked spawn_subagent locally by outbound privacy leak guard"
+            elif status == "blocked":
+                kept_local_summary = "Blocked spawn_subagent locally by privacy policy"
+            else:
+                kept_local_summary = "Rejected spawn_subagent locally due to invalid parameters or tool error"
         else:
             kept_local_summary = self._scrub_activity_field(summary_body or raw_summary, max_length=240)
 
@@ -3812,14 +3869,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         derived[lbl] = derived.get(lbl, 0) + 1
             raw_counts = derived
         hidden_counts = self._sanitize_activity_count_map(raw_counts)
-
-        raw_model = sh.get("model_used")
-        if not isinstance(raw_model, str) or not raw_model.strip():
-            cand_m = str(sh.get("model") or "").strip()
-            raw_model = "" if cand_m == "ai-privacy-kit-mcp" else cand_m
-        model_used = self._scrub_activity_field(raw_model, max_length=64)
-        if _LOCAL_PATH_REDACTED_MARKER in model_used:
-            model_used = ""
 
         tc_ts = self._scrub_activity_field(sh.get("timestamp") or "", max_length=40)
         bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
@@ -3845,13 +3894,46 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         }
         return record, clean_sid, tc_trace_id
 
+    @staticmethod
+    def _sanitize_activity_hidden_items(
+        raw_items: Any,
+        *,
+        include_originals: bool,
+        max_items: int = MAX_HIDDEN_ITEMS_PER_EVENT,
+    ) -> list[dict[str, Any]]:
+        """Normalize revealable shield hidden_items with strict bounds and expose_originals gating."""
+        if not isinstance(raw_items, Sequence) or isinstance(raw_items, (str, bytes, bytearray)):
+            return []
+        out: list[dict[str, Any]] = []
+        for hi in raw_items:
+            if len(out) >= max_items:
+                break
+            if not isinstance(hi, Mapping):
+                continue
+            item: dict[str, Any] = {
+                "label": str(hi.get("label") or ""),
+                "placeholder": str(hi.get("placeholder") or ""),
+                "action": "stripped" if str(hi.get("action") or "masked").lower() == "stripped" else "masked",
+            }
+            if include_originals and isinstance(hi.get("original"), str):
+                item["original"] = hi["original"]
+            out.append(item)
+        return out
+
     def _build_activity_threads(
         self,
         raw_entries: Sequence[Mapping[str, Any]],
         recent_events: Sequence[Mapping[str, Any]],
         shield_events: Sequence[Mapping[str, Any]],
+        *,
+        include_originals: bool | None = None,
     ) -> list[dict[str, Any]]:
         """Group audit records and local shield events into newest-first per-thread summaries."""
+        expose_originals = (
+            include_originals
+            if include_originals is not None
+            else (self._state.expose_local_shield_originals or self._is_local_loopback_request())
+        )
         trace_to_session: dict[str, str] = {}
         for raw_entry in raw_entries:
             if not isinstance(raw_entry, Mapping):
@@ -3987,9 +4069,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 consumed_shield_ids.add(tid)
             hidden_items: list[dict[str, Any]] = []
             for sh in matched_shields:
-                for hi in sh.get("hidden_items") or ():
-                    if isinstance(hi, Mapping):
-                        hidden_items.append(dict(hi))
+                if len(hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                    break
+                remaining = MAX_HIDDEN_ITEMS_PER_EVENT - len(hidden_items)
+                hidden_items.extend(
+                    self._sanitize_activity_hidden_items(
+                        sh.get("hidden_items") or (),
+                        include_originals=expose_originals,
+                        max_items=remaining,
+                    )
+                )
 
             ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
             model = self._scrub_activity_field(ev.get("selected_model") or "", max_length=64)
@@ -4079,6 +4168,106 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         best_key = bk
             return best_key
 
+        def _merge_tool_call_into_bucket(
+            bucket: dict[str, Any],
+            sh: Mapping[str, Any],
+            tc_rec: dict[str, Any],
+            tc_trace_id: str,
+            ev_id: str,
+        ) -> None:
+            raw_hi = sh.get("hidden_items") or ()
+            sanitized_hi = self._sanitize_activity_hidden_items(
+                raw_hi,
+                include_originals=expose_originals,
+                max_items=MAX_HIDDEN_ITEMS_PER_EVENT,
+            )
+            raw_item_perm: dict[str, int] = {}
+            raw_item_rev: dict[str, int] = {}
+            for hi in sanitized_hi:
+                lbl = hi.get("label")
+                if not isinstance(lbl, str) or not lbl.strip():
+                    continue
+                if hi.get("action") == "stripped":
+                    raw_item_perm[lbl] = raw_item_perm.get(lbl, 0) + 1
+                else:
+                    raw_item_rev[lbl] = raw_item_rev.get(lbl, 0) + 1
+            perm_delta = self._sanitize_activity_count_map(raw_item_perm)
+            rev_delta = self._sanitize_activity_count_map(raw_item_rev)
+            tc_counts = self._sanitize_activity_count_map(tc_rec.get("hidden_counts"))
+            for lbl, cnt in tc_counts.items():
+                accounted = perm_delta.get(lbl, 0) + rev_delta.get(lbl, 0)
+                excess = cnt - accounted
+                if excess <= 0:
+                    continue
+                if lbl in _PERMANENT_EXTRA_ENTITY_LABELS or lbl.endswith("_REDACTED"):
+                    perm_delta[lbl] = perm_delta.get(lbl, 0) + excess
+                else:
+                    rev_delta[lbl] = rev_delta.get(lbl, 0) + excess
+            perm_delta = self._sanitize_activity_count_map(perm_delta)
+            rev_delta = self._sanitize_activity_count_map(rev_delta)
+
+            for k, v in perm_delta.items():
+                if v > 0:
+                    if k in bucket["permanently_removed"]:
+                        bucket["permanently_removed"][k] += v
+                    elif len(bucket["permanently_removed"]) < _MAX_ACTIVITY_ENTITY_LABELS:
+                        bucket["permanently_removed"][k] = v
+            for k, v in rev_delta.items():
+                if v > 0:
+                    if k in bucket["reversibly_masked"]:
+                        bucket["reversibly_masked"][k] += v
+                    elif len(bucket["reversibly_masked"]) < _MAX_ACTIVITY_ENTITY_LABELS:
+                        bucket["reversibly_masked"][k] = v
+            bucket["total_items_protected"] += sum(perm_delta.values()) + sum(rev_delta.values())
+
+            if sanitized_hi and bucket["events"]:
+                target_ev: dict[str, Any] | None = None
+                for candidate in bucket["events"]:
+                    c_tid = str(candidate.get("trace_id") or "")
+                    if c_tid and (c_tid == tc_trace_id or (ev_id and c_tid == ev_id)):
+                        target_ev = candidate
+                        break
+                if target_ev is None:
+                    tc_dt = _parse_activity_iso_dt(tc_rec.get("timestamp"))
+                    if tc_dt is not None:
+                        best_dist: float | None = None
+                        for candidate in bucket["events"]:
+                            c_dt = _parse_activity_iso_dt(candidate.get("timestamp"))
+                            if c_dt is None:
+                                continue
+                            dist = abs((tc_dt - c_dt).total_seconds())
+                            if best_dist is None or dist < best_dist:
+                                best_dist = dist
+                                target_ev = candidate
+                if target_ev is None:
+                    target_ev = bucket["events"][-1]
+                ev_items = target_ev.setdefault("hidden_items", [])
+                seen_items = {
+                    (
+                        str(it.get("label") or ""),
+                        str(it.get("original") or ""),
+                        str(it.get("placeholder") or ""),
+                        str(it.get("action") or "masked"),
+                    )
+                    for it in ev_items
+                    if isinstance(it, Mapping)
+                }
+                for hi in sanitized_hi:
+                    if len(ev_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                        break
+                    sig = (
+                        str(hi.get("label") or ""),
+                        str(hi.get("original") or ""),
+                        str(hi.get("placeholder") or ""),
+                        str(hi.get("action") or "masked"),
+                    )
+                    if sig not in seen_items:
+                        seen_items.add(sig)
+                        ev_items.append(hi)
+
+            if tc_rec.get("blocked") or bool(sh.get("blocked_leak")):
+                bucket["leak_guard_passed"] = False
+
         extracted_tool_calls_by_idx: dict[int, tuple[dict[str, Any], str]] = {}
         for idx, sh in enumerate(chronological_shields):
             if not isinstance(sh, Mapping):
@@ -4104,6 +4293,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
             if target_key is not None and target_key in buckets:
                 buckets[target_key]["tool_calls"].append(tc_rec)
+                _merge_tool_call_into_bucket(
+                    buckets[target_key],
+                    sh,
+                    tc_rec,
+                    tc_trace_id,
+                    ev_id,
+                )
                 consumed_tool_call_indices.add(idx)
             else:
                 extracted_tool_calls_by_idx[idx] = (tc_rec, tc_sid)
@@ -4125,9 +4321,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             raw_tkey = clean_sid or ev_id or f"shield_{idx}"
             tkey = self._scrub_warning(raw_tkey) or f"shield_{idx}"
 
-            hidden_items = [
-                dict(hi) for hi in (sh.get("hidden_items") or ()) if isinstance(hi, Mapping)
-            ]
+            hidden_items = self._sanitize_activity_hidden_items(
+                sh.get("hidden_items") or (),
+                include_originals=expose_originals,
+                max_items=MAX_HIDDEN_ITEMS_PER_EVENT,
+            )
             raw_perm_counts: dict[str, int] = {}
             raw_rev_counts: dict[str, int] = {}
             for hi in hidden_items:
@@ -4140,12 +4338,27 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     raw_rev_counts[raw_lbl] = raw_rev_counts.get(raw_lbl, 0) + 1
             perm_map = self._sanitize_activity_count_map(raw_perm_counts)
             rev_map = self._sanitize_activity_count_map(raw_rev_counts)
+            if tc_pair is not None:
+                for lbl, cnt in self._sanitize_activity_count_map(tc_pair[0].get("hidden_counts")).items():
+                    accounted = perm_map.get(lbl, 0) + rev_map.get(lbl, 0)
+                    excess = cnt - accounted
+                    if excess <= 0:
+                        continue
+                    if lbl in _PERMANENT_EXTRA_ENTITY_LABELS or lbl.endswith("_REDACTED"):
+                        perm_map[lbl] = perm_map.get(lbl, 0) + excess
+                    else:
+                        rev_map[lbl] = rev_map.get(lbl, 0) + excess
+                perm_map = self._sanitize_activity_count_map(perm_map)
+                rev_map = self._sanitize_activity_count_map(rev_map)
             items_prot = sum(perm_map.values()) + sum(rev_map.values())
             bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
             ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
             model = self._scrub_activity_field(sh.get("model") or sh.get("model_used") or "", max_length=64)
             product = self._scrub_activity_field(sh.get("product") or "connector", max_length=32)
-            verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
+            is_blocked_standalone = bool(
+                sh.get("blocked_leak") or (tc_pair is not None and tc_pair[0].get("blocked"))
+            )
+            verdict = "blocked" if is_blocked_standalone else ("kept_local" if bytes_out == 0 else "airlock_cloud")
             clean_summary = self._scrub_activity_field(
                 sh.get("summary") or sh.get("kept_local_summary") or "", max_length=240
             )
@@ -4155,7 +4368,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "session_id": clean_sid or None,
                 "timestamp": ts,
                 "verdict": verdict,
-                "status": "ok",
+                "status": "blocked" if is_blocked_standalone else "ok",
                 "tier": "tier1_local" if bytes_out == 0 else "tier3a_airlock",
                 "preset": "unknown",
                 "sensitivity": "unknown",
@@ -4168,7 +4381,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "items_protected": items_prot,
                 "permanently_removed": perm_map,
                 "reversibly_masked": rev_map,
-                "leak_guard_passed": True,
+                "leak_guard_passed": not is_blocked_standalone,
                 "summary": clean_summary,
                 "hidden_items": hidden_items,
             }
@@ -4184,7 +4397,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 model=model,
                 verdict=verdict,
                 sensitivity="unknown",
-                leak_ok=True,
+                leak_ok=not is_blocked_standalone,
                 timestamp=ts,
                 summary=clean_summary,
                 product=product,
@@ -4327,13 +4540,27 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         analytics_out["limit"] = limit
         analytics_out["offset"] = offset
 
+        include_originals = (
+            self._state.expose_local_shield_originals or self._is_local_loopback_request()
+        )
         all_shield_events = self._state.shield_event_log.snapshot(limit=None)
-        shield_slice = all_shield_events[offset : offset + limit]
+        if include_originals:
+            shield_slice = all_shield_events[offset : offset + limit]
+        else:
+            shield_slice = []
+            for ev in all_shield_events[offset : offset + limit]:
+                ev_copy = dict(ev)
+                ev_copy["hidden_items"] = self._sanitize_activity_hidden_items(
+                    ev.get("hidden_items") or (),
+                    include_originals=False,
+                )
+                shield_slice.append(ev_copy)
 
         all_threads = self._build_activity_threads(
             eff_entries,
             all_recent,
             all_shield_events,
+            include_originals=include_originals,
         )
         threads_slice = all_threads[offset : offset + limit]
 
@@ -5226,32 +5453,80 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_post_gliner_run(self) -> None:
-        if self._state.gliner_run_fn is None:
+        run_fn = self._state.gliner_run_fn
+        if run_fn is None:
             self._send_json(501, {"ok": False, "error": "gliner_not_configured"})
             return
         if not self._state.gliner_run_lock.acquire(blocking=False):
             self._send_json(409, {"ok": False, "error": "already_running"})
             return
-        try:
+
+        self._state.gliner_running = True
+        done_evt = threading.Event()
+        outcome: dict[str, Any] = {}
+
+        def _worker() -> None:
             try:
-                raw_result = self._state.gliner_run_fn()
-            except Exception:
-                self._send_json(
-                    500,
-                    {
-                        "ok": False,
-                        "status": "error",
-                        "error": "gliner_run_failed",
-                        "learned_count": 0,
-                        "new_names_added": 0,
-                        "files_scanned": 0,
-                        "last_run_at": "",
-                    },
-                )
-                return
-            self._send_json(200, _sanitize_gliner_run_result(raw_result))
-        finally:
-            self._state.gliner_run_lock.release()
+                outcome["result"] = run_fn()
+            except Exception as exc:
+                outcome["error"] = exc
+            finally:
+                self._state.gliner_running = False
+                try:
+                    self._state.gliner_run_lock.release()
+                except RuntimeError:
+                    pass
+                done_evt.set()
+
+        thread = threading.Thread(target=_worker, name="privacy-gliner-run", daemon=True)
+        try:
+            thread.start()
+        except Exception:
+            self._state.gliner_running = False
+            try:
+                self._state.gliner_run_lock.release()
+            except RuntimeError:
+                pass
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "status": "error",
+                    "error": "gliner_run_failed",
+                    "learned_count": 0,
+                    "new_names_added": 0,
+                    "files_scanned": 0,
+                    "last_run_at": "",
+                },
+            )
+            return
+
+        timeout_s = float(self._state.config.gliner_run_timeout_s)
+        if not done_evt.wait(timeout=timeout_s):
+            self._send_json(
+                504,
+                {
+                    "ok": False,
+                    "status": "timeout",
+                    "error": "gliner_run_timeout",
+                },
+            )
+            return
+        if "error" in outcome:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "status": "error",
+                    "error": "gliner_run_failed",
+                    "learned_count": 0,
+                    "new_names_added": 0,
+                    "files_scanned": 0,
+                    "last_run_at": "",
+                },
+            )
+            return
+        self._send_json(200, _sanitize_gliner_run_result(outcome.get("result")))
 
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
@@ -5366,7 +5641,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 if route_path == "/v1/control/capabilities":
                     self._enforce_loopback_only()
-                    self._send_json(200, self._build_capabilities_payload())
+                    self._send_json(
+                        200,
+                        self._build_capabilities_payload(refresh_browser_driver=True),
+                    )
                     return
 
                 if route_path == "/v1/control/models/probe":
@@ -5636,11 +5914,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/gliner/run":
-                    self._enforce_loopback_only()
-                    self._enforce_control_token_guard()
-                    if self._has_request_body_headers():
-                        self._enforce_json_content_type()
-                        _ = self._read_bounded_json_body()
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
                     body_consumed = True
                     self._handle_post_gliner_run()
                     return

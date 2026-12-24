@@ -31,6 +31,7 @@ Strict security & privacy invariants:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import difflib
 import fnmatch
 import html
@@ -864,6 +865,21 @@ def _extract_redaction_diffs(before: str, after: str) -> list[tuple[str, str, st
     return out
 
 
+_SAFE_HIDDEN_COUNT_KEY_RE = re.compile(r"^[A-Z0-9][A-Z0-9_.-]{0,31}$")
+
+
+def _sanitize_hidden_count_key(raw: Any) -> str | None:
+    """Validate an entity count label against ``^[A-Z0-9][A-Z0-9_.-]{0,31}$`` (no ``..`` or paths)."""
+    if not isinstance(raw, str):
+        return None
+    norm_k = raw.strip().upper()
+    if not norm_k or ".." in norm_k:
+        return None
+    if not _SAFE_HIDDEN_COUNT_KEY_RE.fullmatch(norm_k):
+        return None
+    return norm_k
+
+
 class _CallShieldCollector:
     """Collects deduplicated ``LocalHiddenItem`` records and entity counts for one MCP tool call."""
 
@@ -995,8 +1011,8 @@ class _CallShieldCollector:
                 )
         if extra_counts:
             for k, v in extra_counts.items():
-                norm_k = str(k).strip().upper()
-                if isinstance(v, int) and not isinstance(v, bool) and v > 0 and norm_k:
+                norm_k = _sanitize_hidden_count_key(k)
+                if norm_k is not None and isinstance(v, int) and not isinstance(v, bool) and v > 0:
                     if norm_k not in self.counts:
                         self.counts[norm_k] = v
 
@@ -2089,7 +2105,7 @@ class PrivacyMcpHandlers:
     @property
     def tool_call_events(self) -> tuple[dict[str, Any], ...]:
         with self._lock:
-            return tuple(dict(entry) for entry in self._tool_call_events)
+            return tuple(copy.deepcopy(entry) for entry in self._tool_call_events)
 
     def _effective_session_id(self) -> str:
         raw = (
@@ -2271,11 +2287,11 @@ class PrivacyMcpHandlers:
         safe_model = _safe_tool_model_label(collector.model_used)
         safe_sid = self._effective_session_id()
         clean_bytes = max(0, int(result.bytes_outbound))
-        hidden_counts = {
-            str(k): int(v)
-            for k, v in (result.entities_masked_counts or {}).items()
-            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0
-        }
+        hidden_counts: dict[str, int] = {}
+        for k, v in (result.entities_masked_counts or {}).items():
+            norm_k = _sanitize_hidden_count_key(k)
+            if norm_k is not None and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                hidden_counts[norm_k] = hidden_counts.get(norm_k, 0) + v
         event_payload: dict[str, Any] = {
             "kind": "tool_call",
             "timestamp": utc_now_iso(),
@@ -2289,7 +2305,7 @@ class PrivacyMcpHandlers:
             "model_used": safe_model,
         }
         with self._lock:
-            self._tool_call_events.append(dict(event_payload))
+            self._tool_call_events.append(copy.deepcopy(event_payload))
             if len(self._tool_call_events) > MAX_SUBAGENT_AUDIT_LOG_ENTRIES:
                 self._tool_call_events = self._tool_call_events[-MAX_SUBAGENT_AUDIT_LOG_ENTRIES:]
 
@@ -2311,7 +2327,7 @@ class PrivacyMcpHandlers:
 
         if self._on_tool_call_event is not None:
             try:
-                self._on_tool_call_event(dict(event_payload))
+                self._on_tool_call_event(copy.deepcopy(event_payload))
             except Exception:
                 pass
 
@@ -6477,12 +6493,24 @@ class PrivacyMcpHandlers:
             if len(self._subagent_audit_log) > MAX_SUBAGENT_AUDIT_LOG_ENTRIES:
                 self._subagent_audit_log = self._subagent_audit_log[-MAX_SUBAGENT_AUDIT_LOG_ENTRIES:]
 
-        reason_part = f", blocked={safe_reason}" if safe_reason else ""
-        summary = (
-            f"MCP spawn_subagent ({safe_role} -> {safe_model}): "
-            f"status={safe_status}, depth={int(depth)}, masked={int(masked_count)}, "
-            f"elapsed_ms={clean_elapsed}{reason_part}."
+        blocked_leak = safe_status == "blocked_leak" or "leak" in safe_reason
+        sub_blocked = blocked_leak or safe_status in ("blocked", "blocked_leak")
+        sub_status: Literal["ok", "blocked", "error"] = (
+            "blocked"
+            if sub_blocked
+            else ("error" if safe_status in ("error", "failed", "timeout") else "ok")
         )
+        if sub_status == "ok":
+            kept_local_summary = f"Ran read-only subagent ({safe_model}) on masked mirror"
+        elif blocked_leak:
+            kept_local_summary = "Blocked spawn_subagent locally by outbound privacy leak guard"
+        elif sub_status == "blocked":
+            kept_local_summary = "Blocked spawn_subagent locally by privacy policy"
+        elif safe_status == "timeout":
+            kept_local_summary = f"Timed out running read-only subagent ({safe_model}) locally"
+        else:
+            kept_local_summary = "Rejected spawn_subagent locally due to invalid parameters or tool error"
+        summary = f"MCP spawn_subagent ({safe_role} -> {safe_model}): {kept_local_summary}"
         event_obj = LocalShieldEvent(
             product="sandbox",
             summary=summary,
@@ -6492,11 +6520,6 @@ class PrivacyMcpHandlers:
             event_id=self._make_tool_call_event_id(),
         )
         collector.shield_emitted = True
-        blocked_leak = safe_status == "blocked_leak" or "leak" in safe_reason
-        sub_blocked = blocked_leak or safe_status in ("blocked", "blocked_leak")
-        sub_status: Literal["ok", "blocked", "error"] = (
-            "blocked" if sub_blocked else ("error" if safe_status in ("error", "failed") else "ok")
-        )
         with self._session_lock:
             if self._shield_event_log is not None:
                 try:
@@ -6512,11 +6535,7 @@ class PrivacyMcpHandlers:
                 payload["model"] = safe_model
                 payload["model_used"] = safe_model
                 payload["status"] = safe_status
-                payload["kept_local_summary"] = (
-                    f"Ran read-only subagent ({safe_model}) on masked mirror"
-                    if sub_status == "ok"
-                    else f"Blocked spawn_subagent locally ({safe_reason or safe_status})"
-                )
+                payload["kept_local_summary"] = kept_local_summary
                 payload["elapsed_ms"] = clean_elapsed
                 payload["depth"] = int(depth)
                 payload["masked_count"] = int(masked_count)

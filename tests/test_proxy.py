@@ -2263,48 +2263,85 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
         return vdir
 
     def test_capabilities_endpoint_and_unconfigured_defaults(self) -> None:
+        import time
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+
         cfg_plain = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "cap_plain.jsonl")
-        with PrivacyProxyServer(cfg_plain) as srv:
-            st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
-            self.assertEqual(st, 200)
-            caps = json.loads(raw.decode("utf-8"))
-            self.assertTrue(caps["live_setup_enabled"])
-            self.assertFalse(caps["mirrors_configured"])
-            self.assertFalse(caps["proposals_configured"])
-            self.assertFalse(caps["browser_driver_available"])
-            self.assertEqual(caps["reconciler_review_mode"], "auto")
+        with mock.patch.object(
+            proxy_mod,
+            "discover_local_browser_driver",
+            return_value=LocalBrowserDriverInfo(available=False, driver_kind="none"),
+        ):
+            with PrivacyProxyServer(cfg_plain) as srv:
+                st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st, 200)
+                caps = json.loads(raw.decode("utf-8"))
+                self.assertTrue(caps["live_setup_enabled"])
+                self.assertFalse(caps["mirrors_configured"])
+                self.assertFalse(caps["proposals_configured"])
+                self.assertFalse(caps["browser_driver_available"])
+                self.assertFalse(caps["browser_driver"]["available"])
+                self.assertEqual(caps["browser_driver"]["available"], caps["browser_driver_available"])
+                self.assertEqual(
+                    caps["browser_driver"]["install_command"],
+                    "npm install -g playwright && playwright install chromium",
+                )
+                self.assertEqual(caps["reconciler_review_mode"], "auto")
 
-            # Also included in /v1/control/state without leaking control_token
-            st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
-            self.assertEqual(st_state, 200)
-            state_text = raw_state.decode("utf-8")
-            self.assertNotIn(srv.control_token, state_text)
-            self.assertEqual(json.loads(state_text)["capabilities"], caps)
+                # Also included in /v1/control/state without leaking control_token
+                st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                self.assertEqual(st_state, 200)
+                state_text = raw_state.decode("utf-8")
+                self.assertNotIn(srv.control_token, state_text)
+                self.assertEqual(json.loads(state_text)["capabilities"], caps)
 
-            # Unconfigured mirrors & proposals return clean configured=False lists
-            st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
-            self.assertEqual(st_m, 200)
-            self.assertEqual(json.loads(raw_m.decode("utf-8")), {"configured": False, "mirrors": [], "project_count": 0})
+                # Unconfigured mirrors & proposals return clean configured=False lists
+                st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_m, 200)
+                self.assertEqual(json.loads(raw_m.decode("utf-8")), {"configured": False, "mirrors": [], "project_count": 0})
 
-            # GET /v1/control/proposals requires valid control token (403 without token)
-            st_p_unauth, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
-            self.assertEqual(st_p_unauth, 403)
+                # GET /v1/control/proposals requires valid control token (403 without token)
+                st_p_unauth, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals")
+                self.assertEqual(st_p_unauth, 403)
 
-            st_p, hdrs_p, raw_p = _http_raw_request(
-                "127.0.0.1",
-                srv.port,
-                "GET",
-                "/v1/control/proposals",
-                headers={"X-Control-Token": srv.control_token},
-            )
-            self.assertEqual(st_p, 200)
-            self.assertEqual(hdrs_p.get("cache-control"), "no-store")
-            self.assertEqual(json.loads(raw_p.decode("utf-8")), {"configured": False, "proposals": [], "proposal_count": 0})
+                st_p, hdrs_p, raw_p = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/proposals",
+                    headers={"X-Control-Token": srv.control_token},
+                )
+                self.assertEqual(st_p, 200)
+                self.assertEqual(hdrs_p.get("cache-control"), "no-store")
+                self.assertEqual(json.loads(raw_p.decode("utf-8")), {"configured": False, "proposals": [], "proposal_count": 0})
 
-            # POST on GET-only capabilities returns 405 Allow: GET
-            st_405, hdrs_405, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/v1/control/capabilities", body=b"{}")
-            self.assertEqual(st_405, 405)
-            self.assertEqual(hdrs_405.get("allow"), "GET")
+                # POST on GET-only capabilities returns 405 Allow: GET
+                st_405, hdrs_405, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/v1/control/capabilities", body=b"{}")
+                self.assertEqual(st_405, 405)
+                self.assertEqual(hdrs_405.get("allow"), "GET")
+
+        # When browser_driver_available=None and local discovery finds a driver, BOTH booleans match True
+        with mock.patch.object(
+            proxy_mod,
+            "discover_local_browser_driver",
+            return_value=LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="playwright_cli",
+                binary_path="/opt/private/bin/playwright",
+                version="1.49.0",
+            ),
+        ):
+            with PrivacyProxyServer(cfg_plain) as srv_found:
+                st_f, _, raw_f = _http_raw_request("127.0.0.1", srv_found.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_f, 200)
+                caps_f = json.loads(raw_f.decode("utf-8"))
+                self.assertTrue(caps_f["browser_driver_available"])
+                self.assertTrue(caps_f["browser_driver"]["available"])
+                self.assertEqual(caps_f["browser_driver"]["name"], "Playwright")
+                self.assertEqual(caps_f["browser_driver"]["version"], "1.49.0")
+                self.assertNotIn("/opt/private/bin", raw_f.decode("utf-8"))
 
         cfg_live = ProxyConfig(
             host="127.0.0.1",
@@ -2321,6 +2358,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertTrue(caps["mirrors_configured"])
             self.assertTrue(caps["proposals_configured"])
             self.assertTrue(caps["browser_driver_available"])
+            self.assertTrue(caps["browser_driver"]["available"])
 
     def test_csrf_content_type_and_loopback_guards_on_all_new_post_endpoints(self) -> None:
         cfg = ProxyConfig(
@@ -4753,6 +4791,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 "model_path": "/opt/private/profile/user/models/gliner",
                 "stderr": "raw stderr trace",
             },
+            gliner_run_fn=lambda: {"ok": True},
         ) as srv:
             # Loopback-only guard rejects forwarded non-loopback requests
             st_fwd, _, raw_fwd = _http_raw_request(
@@ -5132,6 +5171,394 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                         "model_used",
                     },
                 )
+
+    def test_browser_driver_discovery_ttl_cache_debounce_and_concurrency(self) -> None:
+        import time
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+
+        call_count = 0
+        count_lock = threading.Lock()
+
+        def _counting_discover() -> LocalBrowserDriverInfo:
+            nonlocal call_count
+            time.sleep(0.03)
+            with count_lock:
+                call_count += 1
+            return LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                binary_path="/opt/private/bin/browse",
+                version="0.4.2",
+            )
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "cap_cache.jsonl",
+            browser_driver_cache_ttl_s=60.0,
+        )
+        with mock.patch.object(proxy_mod, "discover_local_browser_driver", side_effect=_counting_discover):
+            with PrivacyProxyServer(cfg) as srv:
+                # 1. Concurrent bursts across /dashboard, /v1/control/state, and /v1/control/capabilities -> 1 probe
+                errors: list[Exception] = []
+
+                def _hit(path: str) -> None:
+                    try:
+                        st, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", path)
+                        if st != 200:
+                            errors.append(AssertionError(f"{path} returned {st}"))
+                    except Exception as exc:
+                        errors.append(exc)
+
+                threads = [
+                    threading.Thread(
+                        target=_hit,
+                        args=("/v1/control/state" if i % 3 == 0 else ("/dashboard" if i % 3 == 1 else "/v1/control/capabilities"),),
+                    )
+                    for i in range(9)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(call_count, 1)
+
+                # 2. Settings save + immediate capabilities re-check (within 2s debounce) stay cached -> still 1
+                st_save, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Content-Type": "application/json",
+                    },
+                    body=b"{}",
+                )
+                self.assertEqual(st_save, 200)
+                st_cap2, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_cap2, 200)
+                self.assertEqual(call_count, 1)
+
+                # 3. Past 2s debounce window: /v1/control/state still uses 60s TTL; /v1/control/capabilities refreshes
+                srv._state.browser_driver_cache_fetched_at -= 3.0
+                st_st, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                self.assertEqual(st_st, 200)
+                self.assertEqual(call_count, 1)
+
+                st_cap3, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_cap3, 200)
+                self.assertEqual(call_count, 2)
+
+                # 4. After 60s TTL expires: /v1/control/state refreshes once
+                srv._state.browser_driver_cache_expires_at = 0.0
+                st_st2, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                self.assertEqual(st_st2, 200)
+                self.assertEqual(call_count, 3)
+
+    def test_desktop_driver_version_and_gliner_can_run_now_fail_closed(self) -> None:
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "cap_p2.jsonl")
+
+        # 1. desktop_driver preserves sanitized version & GLiNER can_run_now is False without gliner_run_fn
+        with PrivacyProxyServer(
+            cfg,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "available": True,
+                "name": "macOS Accessibility + Local Vision",
+                "permissions_hint": "Permissions granted",
+                "version": "2.3.1",
+            },
+            gliner_status_provider=lambda: {
+                "installed": True,
+                "scheduled": True,
+                "last_run_at": "2026-05-01T10:00:00Z",
+                "learned_count": 10,
+                "can_run_now": True,
+            },
+            gliner_run_fn=None,
+        ) as srv:
+            st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st, 200)
+            caps = json.loads(raw.decode("utf-8"))
+            self.assertEqual(caps["desktop_driver"]["version"], "2.3.1")
+            self.assertFalse(caps["gliner_learner"]["can_run_now"])
+
+        # 2. Bad desktop_driver version is dropped & GLiNER installed=False forces can_run_now=False
+        with PrivacyProxyServer(
+            cfg,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "available": True,
+                "name": "macOS Accessibility + Local Vision",
+                "permissions_hint": "Permissions granted",
+                "version": "Unknown option",
+            },
+            gliner_status_provider=lambda: {
+                "installed": False,
+                "scheduled": False,
+                "last_run_at": "",
+                "learned_count": 0,
+                "can_run_now": True,
+            },
+            gliner_run_fn=lambda: {"ok": True},
+        ) as srv2:
+            st2, _, raw2 = _http_raw_request("127.0.0.1", srv2.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st2, 200)
+            caps2 = json.loads(raw2.decode("utf-8"))
+            self.assertNotIn("version", caps2["desktop_driver"])
+            self.assertFalse(caps2["gliner_learner"]["can_run_now"])
+
+    def test_post_gliner_run_timeout_504_nonblocking_and_lock_recovery(self) -> None:
+        import time
+        started = threading.Event()
+        release = threading.Event()
+        run_counter = {"n": 0}
+
+        def _hanging_then_fast() -> dict[str, Any]:
+            run_counter["n"] += 1
+            if run_counter["n"] == 1:
+                started.set()
+                release.wait(timeout=5.0)
+                return {"ok": True, "learned_count": 5, "new_names_added": 2}
+            return {
+                "ok": True,
+                "status": "completed",
+                "learned_count": 12,
+                "new_names_added": 4,
+                "files_scanned": 20,
+                "last_run_at": "2026-05-01T15:00:00Z",
+            }
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "gl_timeout.jsonl",
+            gliner_run_timeout_s=0.15,
+        )
+        with PrivacyProxyServer(
+            cfg,
+            browser_driver_available=False,
+            gliner_status_provider=lambda: {
+                "installed": True,
+                "scheduled": False,
+                "last_run_at": "",
+                "learned_count": 5,
+                "can_run_now": True,
+            },
+            gliner_run_fn=_hanging_then_fast,
+        ) as srv:
+            # Non-empty body without application/json Content-Type is rejected via _read_guarded_control_json
+            st_415, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/gliner/run",
+                headers={
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Content-Type": "text/plain",
+                },
+                body=b"{}",
+            )
+            self.assertEqual(st_415, 415)
+
+            # Empty body without Content-Type runs on daemon worker and times out cleanly with 504
+            t0 = time.monotonic()
+            st_504, _, raw_504 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/gliner/run",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st_504, 504)
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(
+                json.loads(raw_504.decode("utf-8")),
+                {"ok": False, "status": "timeout", "error": "gliner_run_timeout"},
+            )
+            self.assertTrue(started.is_set())
+
+            # While background worker is still running: can_run_now is False and second POST returns 409
+            st_cap, _, raw_cap = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st_cap, 200)
+            self.assertFalse(json.loads(raw_cap.decode("utf-8"))["gliner_learner"]["can_run_now"])
+
+            st_409, _, raw_409 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/gliner/run",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_409, 409)
+            self.assertEqual(json.loads(raw_409.decode("utf-8")), {"ok": False, "error": "already_running"})
+
+            # Release first worker -> lock clears -> subsequent run returns 200 with new_names_added
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while srv._state.gliner_run_lock.locked() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(srv._state.gliner_run_lock.locked())
+
+            st_ok, _, raw_ok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/gliner/run",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_ok, 200)
+            parsed_ok = json.loads(raw_ok.decode("utf-8"))
+            self.assertTrue(parsed_ok["ok"])
+            self.assertEqual(parsed_ok["new_names_added"], 4)
+            self.assertEqual(parsed_ok["learned_count"], 12)
+
+    def test_activity_merges_mcp_hidden_items_counts_blocked_leak_and_subagent_summary(self) -> None:
+        from gateway.core.airlock import AirlockSession
+        from gateway.core.contracts import AUDIT_SCHEMA_VERSION
+        from gateway.core.control_center import ControlCenterSettings
+        from gateway.core.privacy_mcp import PrivacyMcpHandlers, SubagentResult
+        from gateway.core.telemetry import LocalShieldEvent, LocalShieldEventLog
+
+        audit_path = self.root / "act_mcp_merge.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=audit_path)
+        shield_log = LocalShieldEventLog(max_events=100)
+
+        session = AirlockSession("sess_mcp_merge_01")
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                comms_personal_mode="off",
+                sandbox_allow_subagents=True,
+            ),
+            airlock_session=session,
+            shield_event_log=shield_log,
+            comms_search_fn=lambda q, k, scope="work": [
+                {
+                    "title": "Status",
+                    "snippet": (
+                        "Elena Lindqvist (elena@northstar.example) rotated "
+                        "sk-proj-syntheticKey1234567890abcd."
+                    ),
+                }
+            ],
+            spawn_subagent_fn=lambda req: SubagentResult(
+                summary="Read-only review complete.",
+                status="ok",
+                model_used="neon",
+            ),
+            resolve_public_dns=False,
+        )
+
+        # 1. Real MCP search_comms masking PERSON, EMAIL, SECRET -> hidden_items in shield_log
+        r_comms = handlers.call_tool("search_comms", {"query": "rotation", "scope": "work"})
+        self.assertTrue(r_comms.ok, r_comms.text)
+
+        # 2. Real MCP spawn_subagent -> clean user-facing kept_local_summary
+        r_sub = handlers.call_tool(
+            "spawn_subagent",
+            {"role": "reviewer", "task": "Check masked files", "target_model": "neon"},
+        )
+        self.assertTrue(r_sub.ok, r_sub.text)
+
+        # 3. Blocked MCP call -> leak_guard_passed must flip False on parent thread
+        r_blk = handlers.call_tool("search_comms", {"query": "private", "scope": "personal"})
+        self.assertTrue(r_blk.is_error)
+        self.assertEqual(r_blk.error_code, "disabled_by_policy")
+
+        # 4. Also seed a legacy persisted spawn_subagent summary with raw status=ok, depth=1...
+        shield_log.record(
+            LocalShieldEvent(
+                product="sandbox",
+                summary="MCP spawn_subagent (arch -> claude): status=ok, depth=1, masked=0, elapsed_ms=12.",
+                model="claude",
+                bytes_outbound=0,
+                event_id="tc:sess_mcp_merge_01:abcd1234",
+            )
+        )
+
+        audit_entries = [
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "timestamp": "2026-05-01T10:00:00Z",
+                "request_id": "req_merge_1",
+                "trace_id": "tr_merge_1",
+                "session_id": "sess_mcp_merge_01",
+                "outcome": "ok",
+                "tier": "tier3a_airlock",
+                "preset": "safe-frontier",
+                "sensitivity": "medium",
+                "selected_model": "frontier-airlock",
+                "egress_bytes": 256,
+                "leak_guard_passed": True,
+                "leaves_machine_summary": "Cloud turn with zero direct turn entities.",
+                "entities_masked_counts": {},
+                "provider_calls_metadata": [{"session_id": "sess_mcp_merge_01", "product": "sandbox"}],
+            }
+        ]
+        audit_path.write_text(json.dumps(audit_entries[0]) + "\n", encoding="utf-8")
+        fd = os.open(str(audit_path), os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+        with PrivacyProxyServer(cfg, shield_event_log=shield_log) as srv:
+            st, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/activity",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st, 200)
+            act = json.loads(raw.decode("utf-8"))
+            by_key = {t["thread_key"]: t for t in act["threads"]}
+            thread = by_key["sess_mcp_merge_01"]
+
+            # Merged counts from MCP search_comms into parent thread
+            self.assertGreaterEqual(thread["reversibly_masked"].get("PERSON", 0), 1)
+            self.assertGreaterEqual(thread["reversibly_masked"].get("EMAIL", 0), 1)
+            self.assertGreaterEqual(thread["permanently_removed"].get("SECRET", 0), 1)
+            self.assertGreaterEqual(thread["total_items_protected"], 3)
+
+            # Revealable hidden_items preserved on parent thread events (swap table non-empty!)
+            merged_hidden = [hi for ev in thread["events"] for hi in ev.get("hidden_items") or ()]
+            merged_origs = {hi.get("original") for hi in merged_hidden}
+            self.assertIn("Elena Lindqvist", merged_origs)
+            self.assertIn("elena@northstar.example", merged_origs)
+            self.assertIn("sk-proj-syntheticKey1234567890abcd", merged_origs)
+
+            # Blocked tool call flips parent thread leak_guard_passed to False
+            self.assertFalse(thread["leak_guard_passed"])
+
+            # Both live and legacy spawn_subagent tool_calls have clean kept_local_summary
+            sub_summaries = [
+                tc["kept_local_summary"]
+                for tc in thread["tool_calls"]
+                if tc["tool_name"] == "spawn_subagent"
+            ]
+            self.assertIn("Ran read-only subagent (neon) on masked mirror", sub_summaries)
+            self.assertIn("Ran read-only subagent (claude) on masked mirror", sub_summaries)
+            for s_txt in sub_summaries:
+                self.assertNotIn("status=ok", s_txt)
+                self.assertNotIn("elapsed_ms=", s_txt)
+
+            # Verify expose_originals=False gating strips originals while keeping placeholders
+            from gateway.core import proxy as proxy_mod
+            stripped = proxy_mod._PrivacyProxyRequestHandler._sanitize_activity_hidden_items(
+                merged_hidden,
+                include_originals=False,
+            )
+            self.assertGreaterEqual(len(stripped), 3)
+            for item in stripped:
+                self.assertNotIn("original", item)
+                self.assertIn("placeholder", item)
+                self.assertIn("label", item)
 
 
 if __name__ == "__main__":

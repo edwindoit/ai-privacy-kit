@@ -4825,6 +4825,67 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             # LocalShieldEventLog stored all 14 Safe Tool calls with zero schema break!
             self.assertEqual(len(shield_log.snapshot()), 14)
 
+            # spawn_subagent shield summary uses clean user-facing text (no raw status=/depth=/elapsed_ms=)
+            sub_shield = next(ev for ev in shield_log.snapshot() if "MCP spawn_subagent" in ev["summary"])
+            self.assertIn("Ran read-only subagent (neon) on masked mirror", sub_shield["summary"])
+            self.assertNotIn("status=ok", sub_shield["summary"])
+            self.assertNotIn("elapsed_ms=", sub_shield["summary"])
+
+    def test_hidden_counts_key_validation_and_deep_copy_isolation(self) -> None:
+        from gateway.core import privacy_mcp as pm_mod
+
+        # 1. Direct merge_hidden_items validates keys against ^[A-Z0-9][A-Z0-9_.-]{0,31}$
+        collector = pm_mod._CallShieldCollector()
+        collector.merge_hidden_items(
+            (),
+            {
+                "person": 2,
+                "custom_redacted": 1,
+                "v2.1": 1,
+                "../etc/passwd": 5,
+                "/opt/private/secret": 4,
+                "has space": 3,
+                "bad..dots": 2,
+                "a" * 40: 1,
+                "~home": 1,
+                "": 1,
+            },
+        )
+        self.assertEqual(collector.counts, {"PERSON": 2, "CUSTOM_REDACTED": 1, "V2.1": 1})
+
+        # 2. _emit_tool_call_event filters invalid keys and deep-copies hidden_counts on access
+        cb_events: list[dict[str, Any]] = []
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(),
+            mask_fn=lambda txt: (
+                txt,
+                {
+                    "PERSON": 1,
+                    "../evil": 9,
+                    "/opt/private/secret/path": 7,
+                    "bad key": 3,
+                    "a..b": 2,
+                },
+            ),
+            on_tool_call_event=cb_events.append,
+            web_search_fn=lambda q, max_results=5: [
+                {"title": "Docs", "url": "https://docs.example/a", "snippet": "Public info"}
+            ],
+            resolve_public_dns=False,
+        )
+        res = handlers.call_tool("web_search", {"query": "stdlib docs"})
+        self.assertTrue(res.ok, res.text)
+        self.assertEqual(len(cb_events), 1)
+        self.assertEqual(cb_events[0]["hidden_counts"], {"PERSON": 1})
+
+        # Mutate callback payload & returned property snapshot -> internal state stays untouched
+        cb_events[0]["hidden_counts"]["INJECTED_CB"] = 99
+        snap1 = handlers.tool_call_events
+        self.assertEqual(snap1[0]["hidden_counts"], {"PERSON": 1})
+        snap1[0]["hidden_counts"]["INJECTED_PROP"] = 42
+        snap2 = handlers.tool_call_events
+        self.assertEqual(snap2[0]["hidden_counts"], {"PERSON": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ import random
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -2763,11 +2764,14 @@ class LocalBrowserDriverInfo:
         }
 
 
-def _sanitize_driver_version_output(raw_bytes: bytes) -> str:
-    """Extract a bounded, path-free version token matching ``^[0-9A-Za-z._ -]{1,40}$``."""
-    if not raw_bytes:
+def sanitize_driver_version(raw: Any) -> str:
+    """Extract a bounded, path-free version token matching ``^[0-9A-Za-z._ -]{1,40}$`` with >=1 digit."""
+    if isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw[:DEFAULT_DRIVER_VERSION_MAX_BYTES]).decode("utf-8", errors="ignore")
+    elif isinstance(raw, str):
+        text = raw[:DEFAULT_DRIVER_VERSION_MAX_BYTES]
+    else:
         return ""
-    text = raw_bytes[:DEFAULT_DRIVER_VERSION_MAX_BYTES].decode("utf-8", errors="ignore")
     first_line = ""
     for line in text.splitlines():
         stripped = line.strip()
@@ -2782,7 +2786,39 @@ def _sanitize_driver_version_output(raw_bytes: bytes) -> str:
     normalized = " ".join(first_line.split())
     if not _SAFE_DRIVER_VERSION_RE.fullmatch(normalized):
         return ""
+    # Require at least one ASCII digit so prose errors/warnings are always rejected.
+    if not any("0" <= ch <= "9" for ch in normalized):
+        return ""
     return normalized
+
+
+def _sanitize_driver_version_output(raw_bytes: bytes) -> str:
+    """Extract a bounded, path-free version token from raw probe stdout bytes."""
+    if not raw_bytes:
+        return ""
+    return sanitize_driver_version(raw_bytes)
+
+
+def _terminate_probe_process(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate a probe subprocess and its entire POSIX process group so children never orphan."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 def _probe_browser_driver_version(
@@ -2798,14 +2834,17 @@ def _probe_browser_driver_version(
     sel: selectors.BaseSelector | None = None
     buf = bytearray()
     timed_out = False
+    overflowed = False
     try:
-        proc = subprocess.Popen(
-            [binary_path, "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            shell=False,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen([binary_path, "--version"], **popen_kwargs)
         stdout = proc.stdout
         if stdout is None:
             proc.wait(timeout=eff_timeout)
@@ -2818,7 +2857,8 @@ def _probe_browser_driver_version(
         sel = selectors.DefaultSelector()
         sel.register(fd, selectors.EVENT_READ)
         deadline = time.monotonic() + eff_timeout
-        while len(buf) < DEFAULT_DRIVER_VERSION_MAX_BYTES:
+        read_limit = DEFAULT_DRIVER_VERSION_MAX_BYTES + 1
+        while len(buf) < read_limit:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 timed_out = True
@@ -2828,46 +2868,30 @@ def _probe_browser_driver_version(
                 timed_out = True
                 break
             try:
-                chunk = os.read(fd, DEFAULT_DRIVER_VERSION_MAX_BYTES - len(buf))
+                chunk = os.read(fd, read_limit - len(buf))
             except BlockingIOError:
                 continue
             if not chunk:
                 break
             buf.extend(chunk)
-        if timed_out:
-            proc.kill()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
+            if len(buf) > DEFAULT_DRIVER_VERSION_MAX_BYTES:
+                overflowed = True
+                break
+        if timed_out or overflowed:
+            _terminate_probe_process(proc)
             return ""
         rem_wait = max(0.05, deadline - time.monotonic())
-        if len(buf) >= DEFAULT_DRIVER_VERSION_MAX_BYTES and proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-            return _sanitize_driver_version_output(bytes(buf))
         try:
             rc = proc.wait(timeout=rem_wait)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
+            _terminate_probe_process(proc)
             return ""
         if rc != 0:
             return ""
-        return _sanitize_driver_version_output(bytes(buf))
+        return sanitize_driver_version(bytes(buf))
     except Exception:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=0.5)
-            except Exception:
-                pass
+        if proc is not None:
+            _terminate_probe_process(proc)
         return ""
     finally:
         if sel is not None:
@@ -3438,6 +3462,7 @@ __all__ = [
     "parse_browser_action",
     "parse_eyes_coordinates",
     "rescale_normalized_coordinates",
+    "sanitize_driver_version",
     "sanitize_untrusted_snapshot",
     "try_deterministic_rule",
     "validate_browser_url",

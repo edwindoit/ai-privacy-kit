@@ -55,6 +55,7 @@ from gateway.core.browser_agent import (  # noqa: E402
     parse_browser_action,
     parse_eyes_coordinates,
     rescale_normalized_coordinates,
+    sanitize_driver_version,
     sanitize_untrusted_snapshot,
     try_deterministic_rule,
     validate_browser_url,
@@ -2005,6 +2006,86 @@ class LocalBrowserDiscoveryAndBrowseCliTests(unittest.TestCase):
             self.assertTrue(info_slow.available)
             self.assertEqual(info_slow.version, "")
             self.assertLess(elapsed, 3.0)
+
+    def test_sanitize_driver_version_and_probe_hardening(self) -> None:
+        # 1. Digit-required check rejects error/warning prose while keeping valid version tokens
+        for bad in (
+            "Unknown option",
+            "DeprecationWarning",
+            "error",
+            "/opt/bin/browse 1.2.3",
+            "1.0.0; evil",
+            "../1.0.0",
+            "",
+            None,
+        ):
+            self.assertEqual(sanitize_driver_version(bad), "", f"Should reject {bad!r}")
+        self.assertEqual(sanitize_driver_version("0.4.2"), "0.4.2")
+        self.assertEqual(sanitize_driver_version("Version 1.49.0"), "Version 1.49.0")
+        self.assertEqual(sanitize_driver_version(b"v2.0.1-rc1\nextra line\n"), "v2.0.1-rc1")
+
+        def _write_script(path: Path, body: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+
+            # 2. stderr is ignored (DEVNULL), never mixed into stdout
+            b_stderr = root / "bin_stderr" / "browse"
+            _write_script(b_stderr, 'printf "9.9.9\\n" >&2; printf "0.5.1\\n"')
+            info_stderr = discover_local_browser_driver(path_env=str(b_stderr.parent), home_dir=fake_home)
+            self.assertEqual(info_stderr.version, "0.5.1")
+
+            b_stderr_only = root / "bin_stderr_only" / "browse"
+            _write_script(b_stderr_only, 'printf "1.2.3\\n" >&2')
+            info_stderr_only = discover_local_browser_driver(path_env=str(b_stderr_only.parent), home_dir=fake_home)
+            self.assertEqual(info_stderr_only.version, "")
+
+            # 3. Output exceeding 1024-byte cap is rejected fail-closed to ""
+            b_big = root / "bin_big" / "browse"
+            _write_script(
+                b_big,
+                'printf "1.2.3\\n"; i=0; while [ "$i" -lt 40 ]; do printf "01234567890123456789012345678901"; i=$((i+1)); done',
+            )
+            info_big = discover_local_browser_driver(path_env=str(b_big.parent), home_dir=fake_home)
+            self.assertTrue(info_big.available)
+            self.assertEqual(info_big.version, "")
+
+            # 4. Timeout kills entire POSIX process group so child processes never orphan
+            if os.name == "posix":
+                pid_file = root / "child.pid"
+                b_pg = root / "bin_pg" / "browse"
+                _write_script(
+                    b_pg,
+                    f'sleep 30 &\necho "$!" > "{pid_file}"\nwait\n',
+                )
+                info_pg = discover_local_browser_driver(path_env=str(b_pg.parent), home_dir=fake_home)
+                self.assertTrue(info_pg.available)
+                self.assertEqual(info_pg.version, "")
+                if pid_file.exists():
+                    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                    # Give OS a brief moment to reap the SIGKILLed child
+                    import time as _time
+                    dead = False
+                    for _ in range(20):
+                        try:
+                            os.kill(child_pid, 0)
+                        except ProcessLookupError:
+                            dead = True
+                            break
+                        except PermissionError:
+                            dead = False
+                            break
+                        _time.sleep(0.05)
+                    self.assertTrue(dead, f"Child process {child_pid} survived process-group kill")
 
 
 if __name__ == "__main__":
