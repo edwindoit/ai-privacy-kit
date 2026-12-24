@@ -38,6 +38,7 @@ from gateway.core.contracts import (  # noqa: E402
     TrustGuarantee,
 )
 from gateway.core import control_center  # noqa: E402
+from gateway.core import proxy as proxy_module  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     _DASHBOARD_JS,
@@ -423,6 +424,83 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         payload = _page_payload(render_dashboard_html([], control_state={"settings": {"posture": "balanced"}}))
         self.assertEqual(payload["control_state"]["settings"], {"posture": "balanced"})
         self.assertIn("Your gateway version does not offer this yet.", _DASHBOARD_JS)
+
+    def test_setup_wizard_link_follows_the_page_kind(self) -> None:
+        live = render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32)
+        self.assertIn('href="/setup">Setup Wizard</a>', live)
+        # The published demo has no gateway behind it, so it links to the guide file next to it.
+        self.assertIn('href="architecture-guide.html">Setup Wizard</a>', self.demo)
+        self.assertTrue((REPO_ROOT / "docs" / "architecture-guide.html").is_file())
+        self.assertNotIn("Setup Wizard", render_dashboard_html([]))
+
+    def test_masking_words_and_review_agent_are_primary_cards(self) -> None:
+        primary = _js_block("function buildMasking() {", "function buildBrain() {")
+        self.assertIn('"data-setting": "custom_strip_terms"', primary)
+        self.assertIn('"data-setting": "entity_policies"', primary)
+        self.assertIn('[["strip", "Remove"], ["mask", "Mask"], ["allow", "Allow"]]', primary)
+        self.assertIn("save({ entity_policies: next }", primary)
+        self.assertIn("save({ custom_strip_terms: list }", primary)
+        self.assertIn("Local Review Agent", _js_block("var REVIEW_CARDS = [", "var FOLDER_CARDS = ["))
+        self.assertIn('title: "Desktop Control", tag: "driver"', _DASHBOARD_JS)
+        self.assertIn('driver: { text: "Optional driver"', _DASHBOARD_JS)
+
+        sandbox = self.demo[self.demo.index('id="panel-sandbox"'): self.demo.index('id="panel-ops"')]
+        for root in (
+            "pending-root", "review-cards", "folders-root", "folder-form-root", "strict-allowlist-root",
+            "folder-cards", "masking-root", "brain-grid", "sandbox-cards",
+        ):
+            self.assertIn(f'id="{root}"', sandbox)
+        self.assertLess(self.demo.index('id="pending-summary"'), self.demo.index('id="panel-connectors"'))
+
+    def test_pending_edits_ask_before_they_force(self) -> None:
+        block = _js_block("// ---- Pending edits ----", "// ---- Folders ----")
+        self.assertIn('force ? { force: true } : {}', block)
+        self.assertEqual(block.count('decideEdit(id, "apply", true)'), 1)
+        self.assertIn('text: "Force Apply Anyway"', block)
+        self.assertIn("err.status === 409 && !forced", block)
+        self.assertIn("0 pending edits", block)
+
+    def test_live_reads_send_the_control_token_and_previews_send_nothing(self) -> None:
+        lists = _js_block("// ---- Live lists", "// ---- Pending edits ----")
+        self.assertIn('request(controlApiBase + "/" + kind, undefined, true)', lists)
+        self.assertIn('if (!liveWritable) first = "preview";', lists)
+        self.assertIn("if (NO_LIST[list.state] || list.busy) return Promise.resolve();", lists)
+        self.assertRegex(_DASHBOARD_JS, r'/mirrors/preview\?project=.*undefined, true\)')
+        for route in ("/mirrors/onboard", "/mirrors/sync", "/mirrors/remove"):
+            self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
+        self.assertIn('{ "X-Privacy-Control-Token": controlToken }', _DASHBOARD_JS)
+
+    def test_script_never_writes_markup(self) -> None:
+        self.assertNotRegex(_DASHBOARD_JS, r"\.(?:innerHTML|outerHTML)\s*\+?=(?!=)")
+        for sink in ("insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "srcdoc", "eval("):
+            self.assertNotIn(sink, _DASHBOARD_JS)
+
+    def test_strict_groups_match_the_gateway(self) -> None:
+        block = _js_block("var STRICT_GROUPS = [", "];")
+        groups = {g: set(w.split()) for g, w in re.findall(r'id: "(\w+)", title: "[^"]+", words: "([^"]*)"', block)}
+        self.assertEqual(tuple(groups), proxy_module._STRICT_GROUP_ORDER)
+        for name, tokens in proxy_module._STRICT_GROUP_TOKENS.items():
+            self.assertEqual(groups[name], set(tokens), name)
+        self.assertEqual(
+            re.findall(r'title: "([^"]+)"', block), ["Health", "Tax & Payroll", "Legal & HR", "Personal", "Other"]
+        )
+
+    def test_shared_copies_hold_no_live_folders_or_edits(self) -> None:
+        state = {
+            "settings": {"posture": "balanced"},
+            "mirrors": [{"project_id": "private-repo-beta", "strict_groups": {"health": ["health/private-beta.md"]}}],
+            "strict_groups": {"tax_payroll": ["tax/private-beta.md"]},
+            "proposals": [{"proposal_id": "prop_0badbeta", "files": [{"unified_diff": "+private-beta-line"}]}],
+            "nested": {"Proposal_Reviews": {"prop_0badbeta": {"summary": "private-beta-summary"}}},
+        }
+        pages = [render_dashboard_html([], control_state=state), render_dashboard_html([], control_state=state, is_demo=True)]
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td).resolve() / "export.html"
+            export_dashboard_html([], out, control_state=state, control_api_base="/v1/control", control_token="t" * 32)
+            pages.append(out.read_text(encoding="utf-8"))
+        for page in pages:
+            for private in ("private-repo-beta", "private-beta", "0badbeta"):
+                self.assertNotIn(private, page)
 
     def test_published_demo_page_is_current(self) -> None:
         page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
@@ -1326,6 +1404,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Ask case by case",
             "Mask & allow cloud",
             "Local Reconciler Review",
+            "Local Review Agent",
+            "Keep STRICT",
             "Strict File Exceptions",
             "Allow masked",
             "Keep strict",

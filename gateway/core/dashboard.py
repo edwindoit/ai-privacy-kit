@@ -977,6 +977,19 @@ _EXPORT_STRIPPED_SECRET_KEYS: frozenset[str] = frozenset({
     "private_key",
 })
 
+# Live local data (real values, folder names, note paths, file edits) that a shared copy must never hold.
+_EXPORT_STRIPPED_LIVE_KEYS: frozenset[str] = frozenset({
+    "shield_events",
+    "mirror_status",
+    "mirrors",
+    "strict_groups",
+    "proposals",
+    "proposal_reviews",
+    "review_result",
+    "review_summary",
+    "unified_diff",
+})
+
 SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
     "health/annual-blood-panel.md",
     "health/sleep-log-2026.md",
@@ -992,7 +1005,7 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
         for raw_k, raw_v in value.items():
             k = str(raw_k)
             k_low = k.strip().lower()
-            if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low in ("shield_events", "mirror_status"):
+            if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low in _EXPORT_STRIPPED_LIVE_KEYS:
                 continue
             if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "strict_excluded_files"):
                 out[k] = []
@@ -1384,13 +1397,75 @@ table.log td.nowrap { white-space: nowrap; }
 .word-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .word-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px 3px 12px; border-radius: 999px; background: var(--marker); color: var(--marker-ink); font-size: 14px; }
 .word-chip button { border: 0; background: none; font-size: 17px; line-height: 1; padding: 4px 6px; }
-.strict-list { display: grid; gap: 8px; margin-bottom: 14px; }
+.strict-list { display: grid; gap: 12px; margin-bottom: 14px; }
 .strict-row {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
   padding: 10px 12px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
 }
 .strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .strict-path { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+a.btn { display: inline-flex; align-items: center; color: var(--text); text-decoration: none; }
+[aria-disabled="true"] { opacity: .5; cursor: progress; }
+.btn-warn { min-height: 40px; padding: 8px 15px; border-radius: 12px; font-size: 14px; font-weight: 600; border: 1px solid currentColor; background: transparent; color: var(--warn); }
+.btn-warn:hover { background: var(--warn-soft); }
+.tab-count { display: inline-block; min-width: 22px; margin-left: 5px; padding: 0 6px; border-radius: 999px; background: var(--ask-soft); color: var(--ask); font-family: var(--sans); font-size: 13px; line-height: 22px; }
+.jump-nav { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 26px; }
+.jump-nav a { display: inline-flex; align-items: center; text-decoration: none; }
+.block + .block { margin-top: 38px; }
+.block .setting-list { margin-top: 14px; }
+.block h3[tabindex] { scroll-margin-top: 84px; }
+.block .section-head h3 { font-size: 22px; }
+.setting-card.wide { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.pending-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: -12px 0 30px; padding: 14px 18px; border-radius: 16px; background: var(--surface); border: 1px solid var(--border); }
+.pending-card.waiting { background: var(--ask-soft); border-color: transparent; }
+.pending-card.waiting strong { color: var(--ask); }
+.pending-card.waiting p { color: var(--text); }
+.row-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 18px 20px; border-radius: 18px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.row-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.row-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.row-title h4 { font-family: var(--round); font-size: 17px; overflow-wrap: anywhere; }
+.facts { display: flex; flex-wrap: wrap; gap: 3px 20px; font-size: 14px; color: var(--muted); }
+.facts strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.edit-files { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
+.edit-files li { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.line-counts { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+.line-counts .plus { color: var(--good); }
+.line-counts .minus { color: var(--warn); }
+.conflict-note { margin-top: 5px; font-size: 14px; color: var(--warn); }
+.diff-toggle > summary { display: inline-block; margin-top: 4px; padding: 5px 0; cursor: pointer; color: var(--accent); font-size: 14px; font-weight: 600; }
+.diff-box { max-height: 380px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-family: var(--mono); font-size: 13px; line-height: 1.55; }
+.diff-lines { display: inline-block; min-width: 100%; padding: 8px 0; }
+.diff-lines span { display: block; min-height: 1.55em; padding: 0 12px; white-space: pre; }
+.diff-lines .add { background: var(--good-soft); color: var(--good); }
+.diff-lines .del { background: var(--warn-soft); color: var(--warn); }
+.diff-lines .hunk { color: var(--info); }
+.result-box { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding: 14px 16px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--warn); font-size: 14px; overflow-wrap: anywhere; }
+.result-box ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.result-box h5 { margin: 0; font-size: 15px; color: var(--warn); }
+.inline-note { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.inline-note.bad { color: var(--warn); }
+.stale-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 16px; border-radius: 14px; background: var(--ask-soft); color: var(--ask); font-size: 14px; }
+.strict-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.strict-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 6px 12px 6px 4px; }
+.strict-group-head .link-btn { font-size: 16px; min-height: 36px; }
+.strict-group-head .link-btn span { color: var(--muted); font-size: 13px; font-weight: 400; }
+.seg.seg-s { flex: none; grid-auto-flow: column; padding: 3px; border-radius: 12px; }
+.seg.seg-s button { min-height: 36px; padding: 4px 11px; font-size: 13px; text-align: center; white-space: nowrap; }
+.strict-group-head .seg { background: transparent; }
+button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--accent); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+.mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 36px; }
+.mask-grid .policy-row { grid-template-columns: minmax(0, 1fr) minmax(0, 250px); }
+.locked-line { padding-top: 12px; border-top: 1px solid var(--border); font-size: 14px; color: var(--muted); }
+dialog.note-modal { width: min(660px, calc(100vw - 24px)); max-height: min(82vh, 760px); padding: 0; border: 1px solid var(--border); border-radius: 18px; background: var(--surface); color: var(--text); box-shadow: 0 18px 60px rgba(0,0,0,.32); overflow: hidden; }
+dialog.note-modal[open] { display: flex; flex-direction: column; }
+dialog.note-modal::backdrop { background: rgba(10, 18, 18, .55); }
+.note-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
+.note-head h2 { font-family: var(--mono); font-size: 15px; letter-spacing: 0; overflow-wrap: anywhere; }
+.note-body { flex: 1 1 auto; overflow-y: auto; padding: 16px 18px 22px; font-size: 15px; overflow-wrap: anywhere; }
+.note-body div { min-height: 1.5em; white-space: pre-wrap; }
+.note-body .n-head { margin-top: 6px; font-family: var(--round); font-size: 18px; font-weight: 700; }
+.note-body .n-item { padding-left: 1.2em; text-indent: -.9em; }
+.note-body .n-code { font-family: var(--mono); font-size: 13px; color: var(--muted); }
 .save-bar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 0 4px; background: var(--surface); border-top: 1px solid var(--border); }
 .pre-box { background: var(--surface-2); border-radius: 10px; padding: 12px; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
 .rec-card { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border); }
@@ -1402,7 +1477,7 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
 
 @media (max-width: 860px) {
   .setting-card { grid-template-columns: 1fr; }
-  .preset-grid, .brain-grid, .grid-2, .grid-3, .zdr-panel { grid-template-columns: 1fr; }
+  .preset-grid, .brain-grid, .grid-2, .grid-3, .zdr-panel, .mask-grid { grid-template-columns: minmax(0, 1fr); }
   .grid-4, .status-strip { grid-template-columns: 1fr 1fr; }
   .status-item:nth-child(3) { border-left: 0; }
   .status-item:nth-child(n+3) { border-top: 1px solid var(--border); }
@@ -1410,13 +1485,18 @@ footer.foot { margin-top: 26px; color: var(--muted); font-size: 13px; display: f
 @media (max-width: 560px) {
   .wrap { padding: 14px 16px 48px; }
   .panel-head h2 { font-size: 23px; }
-  .tab-btn { font-size: 14px; padding: 6px 2px; }
+  .tab-btn { position: relative; font-size: 14px; padding: 6px 2px; }
+  .tab-count { position: absolute; top: 0; right: 2px; min-width: 18px; padding: 0 5px; font-size: 12px; line-height: 18px; }
   .setting-card, .brain-block, .shield-event { padding: 16px; }
   .setting-card .seg { grid-auto-flow: row; }
   .setting-card .seg button { text-align: left; padding: 9px 12px; }
   .status-item { padding: 10px 12px; }
   .status-v { font-size: 15px; }
-  .policy-row { grid-template-columns: 1fr; gap: 4px; }
+  .policy-row, .mask-grid .policy-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .setting-card .seg.seg-s { grid-auto-flow: column; }
+  .setting-card .seg.seg-s button { padding: 4px 9px; text-align: center; }
+  .row-card { padding: 16px; }
+  .strict-row .seg { width: 100%; }
   .bar-row { grid-template-columns: 104px 1fr 40px; }
   #advanced-root { padding: 0 16px 16px; }
 }
@@ -1489,7 +1569,9 @@ _DASHBOARD_JS = r"""
     rawImage: { text: "May send the original image", cls: "b-warn" },
     namesSent: { text: "Names may be sent", cls: "b-warn" },
     upload: { text: "Uploads without asking", cls: "b-warn" },
-    missing: { text: "Not available yet", cls: "b-off" }
+    missing: { text: "Not available yet", cls: "b-off" },
+    driver: { text: "Optional driver", cls: "b-off" },
+    sync: { text: "Sync needed", cls: "b-ask" }
   };
 
   // Lockdown is enforced by the gateway, so these controls cannot change while it is on.
@@ -1527,7 +1609,7 @@ _DASHBOARD_JS = r"""
       ] }]
     },
     {
-      title: "Desktop Apps Control", desc: "Lets your AI see and use the apps on this computer.",
+      title: "Desktop Control", tag: "driver", desc: "Lets your AI see and use the apps on this computer. It works only after you add a desktop driver to your setup.",
       controls: [{ key: "desktop_control_mode", label: "What may it do in your apps?", options: [
         { values: ["off"], label: "Off", hint: "Your AI cannot see or use your apps.", badges: ["off"] },
         { values: ["inspect"], label: "View screens only", hint: "It can read what is on screen, but never clicks or types.", badges: ["masked"] },
@@ -1548,21 +1630,18 @@ _DASHBOARD_JS = r"""
     }
   ];
 
-  var SANDBOX_CARDS = [
+  var REVIEW_CARDS = [
     {
-      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
-      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
-        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
-        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
-        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
+      title: "Local Review Agent", desc: "Local Reconciler Review: a model on this device can check AI edits before they reach your real files. It sends 0 bytes to the cloud.",
+      controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", options: [
+        { values: ["auto"], label: "Auto", hint: "Recommended. Checks edits that are risky, large or in conflict.", badges: ["device", "auto"] },
+        { values: ["always"], label: "Always", hint: "Checks every edit before it is applied.", badges: ["device"] },
+        { values: ["off"], label: "Off", hint: "No local check. Conflict, secret and STRICT protection stay on.", badges: ["off"] }
       ] }]
-    },
-    {
-      title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
-      controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
-        on: "Totals and filters run here, so your raw rows never leave this computer.",
-        off: "Your AI may read masked rows to answer.", badgesOn: ["device"], badgesOff: ["masked"] }]
-    },
+    }
+  ];
+
+  var FOLDER_CARDS = [
     {
       title: "Local Projects Access", desc: "Gives your AI a masked copy of your project folders, never the originals.",
       controls: [
@@ -1583,14 +1662,23 @@ _DASHBOARD_JS = r"""
         { values: ["ask_case_by_case"], label: "Ask case by case", hint: "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send.", badges: ["ask", "masked"] },
         { values: ["allow_masked"], label: "Mask & allow cloud", hint: "Personal names, emails, and IDs are masked before cloud; secrets and keys always stay blocked.", badges: ["masked"] }
       ] }]
+    }
+  ];
+
+  var SANDBOX_CARDS = [
+    {
+      title: "Agent Engine", desc: "Native is much faster with live streaming and caching on masked files; Portable inspects every single message on the wire.",
+      controls: [{ key: "sandbox_harness_mode", label: "How your sandbox agent runs", options: [
+        { values: ["portable"], label: "Portable Loop", hint: "Inspects every single message on the wire with zero extra dependencies.", badges: ["masked"] },
+        { values: ["native_antigravity"], label: "Native Antigravity (Fast)", hint: "Much faster with live streaming, caching, and 30+ tool turns on masked files.", badges: ["masked", "auto"] },
+        { values: ["auto"], label: "Auto (Recommended)", hint: "Uses Native Antigravity when available on Gemini models, and falls back to Portable Loop.", badges: ["masked", "auto"] }
+      ] }]
     },
     {
-      title: "Local Reconciler Review", desc: "Decides when the on-device reconciler pauses for your review before returning or applying restored changes.",
-      controls: [{ key: "reconciler_review_mode", label: "When should the local reconciler pause for review?", options: [
-        { values: ["auto"], label: "Auto", hint: "Recommended. Reconciles safe updates automatically and pauses when conflicts or sensitive diffs need review.", badges: ["device", "auto"] },
-        { values: ["always"], label: "Always", hint: "Always pauses so you review every reconciled change on this device first.", badges: ["device", "ask"] },
-        { values: ["off"], label: "Off", hint: "Skips reconciler review pauses; hard secret locks and outbound leak guards stay active.", badges: ["off"] }
-      ] }]
+      title: "Spreadsheets & Data", desc: "Lets your AI answer questions about your tables.",
+      controls: [{ key: "sandbox_prefer_deterministic_tables", type: "switch", label: "Calculate on this computer",
+        on: "Totals and filters run here, so your raw rows never leave this computer.",
+        off: "Your AI may read masked rows to answer.", badgesOn: ["device"], badgesOff: ["masked"] }]
     },
     {
       title: "Time Limit", desc: "Stops long exploration early so your AI always finishes with a clean answer instead of timing out.",
@@ -1756,8 +1844,10 @@ _DASHBOARD_JS = r"""
   }
   function showError(err) { showToast(err.message, true); }
 
-  function request(url, body) {
+  // `guarded` adds the control token to a read, for lists that hold local paths and file text.
+  function request(url, body, guarded) {
     var opts = { credentials: "same-origin" };
+    if (guarded) opts.headers = { "X-Privacy-Control-Token": controlToken };
     if (body !== undefined) {
       if (!liveWritable) {
         return Promise.reject(new Error("This page is a preview. Open the dashboard on your own gateway to do this."));
@@ -1771,6 +1861,7 @@ _DASHBOARD_JS = r"""
         if (resp.ok) return data;
         var err = new Error((data && data.error && data.error.message) || ("The gateway answered with error " + resp.status + "."));
         err.status = resp.status;
+        err.data = data;
         throw err;
       });
     }, function () {
@@ -1831,6 +1922,8 @@ _DASHBOARD_JS = r"""
       });
     }).then(function (data) {
       pendingSaves -= 1;
+      // The newest choice wins over an older unsaved change to the same setting in Advanced.
+      Object.keys(patch).forEach(function (k) { delete dirty[k]; });
       applyState(data);
       var kept = Object.keys(patch).filter(function (k) {
         return typeof patch[k] !== "object" && has(data.settings, k) && !sameValue(k, data.settings[k], patch[k]);
@@ -1868,7 +1961,7 @@ _DASHBOARD_JS = r"""
       Object.keys(dirty).forEach(function (k) { fresh[k] = draft[k]; });
       draft = fresh;
     }
-    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files"].forEach(function (k) {
+    ["recommendations", "advisor", "history_count", "model_health", "shadow_ab_summary", "mirror_status", "strict_excluded_files", "capabilities"].forEach(function (k) {
       if (data[k] !== undefined && data[k] !== null) ctrl[k] = data[k];
     });
     if (data.analytics || data.dashboard) state.analytics = data.analytics || data.dashboard;
@@ -2079,7 +2172,10 @@ _DASHBOARD_JS = r"""
         return built.node;
       });
       root.appendChild(el("section", { class: "setting-card", "aria-label": card.title }, [
-        el("div", null, [el("h3", { text: card.title }), el("p", { class: "setting-desc", text: card.desc }), badges]),
+        el("div", null, [
+          el("h3", null, [card.title, card.tag ? " " : null, card.tag ? badge(card.tag) : null]),
+          el("p", { class: "setting-desc", text: card.desc }), badges
+        ]),
         el("div", null, controls)
       ]));
       syncers.push(function () {
@@ -2169,28 +2265,479 @@ _DASHBOARD_JS = r"""
     };
   }
 
+  // ---- Live lists: masked folders and pending edits ----
+
+  // The gateway gives these lists only to a page that is open on the same computer.
+  var ON_THIS_COMPUTER = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(window.location.hostname);
+  var NO_LIST = { preview: 1, remote: 1, unsupported: 1 };
+
+  function newList() {
+    var first = "loading";
+    if (!liveWritable) first = "preview";
+    else if (usesApiBase && !ctrl.capabilities) first = "unsupported";
+    else if (!ON_THIS_COMPUTER) first = "remote";
+    return { state: first, items: [], error: "", busy: false, version: 0 };
+  }
+  var live = { mirrors: newList(), proposals: newList() };
+  var editUi = Object.create(null);
+  var folderUi = Object.create(null);
+
+  function loadList(kind) {
+    var list = live[kind];
+    if (NO_LIST[list.state] || list.busy) return Promise.resolve();
+    var version = list.version;
+    list.busy = true;
+    return request(controlApiBase + "/" + kind, undefined, true).then(function (data) {
+      list.busy = false;
+      // An apply, reject, sync or remove finished in the meantime, so this answer is old.
+      if (version !== list.version) return loadList(kind);
+      list.state = data.configured === false ? "off" : "ready";
+      list.items = Array.isArray(data[kind]) ? data[kind] : [];
+      list.error = "";
+      renderLists();
+    }, function (err) {
+      list.busy = false;
+      var code = ((err.data || {}).error || {}).code;
+      if (err.status === 404) list.state = "unsupported";
+      else if (code === "loopback_only") list.state = "remote";
+      else {
+        list.state = "error";
+        list.error = err.status === 403 ? "Your gateway restarted. Reload this page to connect again." : err.message;
+      }
+      renderLists();
+    });
+  }
+  function loadLists() { loadList("mirrors"); loadList("proposals"); }
+  function reloadList(kind) { live[kind].version += 1; return loadList(kind); }
+  function renderLists() { renderPending(); renderFolders(); syncStrictFiles(); }
+
+  // Keeps the keyboard focus on the same control when its list is drawn again.
+  function fillKeep(node, children) {
+    var active = document.activeElement;
+    var key = active && node.contains(active) ? active.getAttribute("data-k") : null;
+    fill(node, children);
+    if (!key || node.contains(document.activeElement)) return;
+    var same = [].filter.call(node.querySelectorAll("[data-k]"), function (n) { return n.getAttribute("data-k") === key; })[0];
+    if (same) same.focus({ preventScroll: true });
+  }
+
+  function emptyBox(text) { return el("div", { class: "empty", text: text }); }
+  function listMessage(list, what) {
+    return {
+      preview: "Open the dashboard on your own gateway to see " + what + " here.",
+      remote: "For your safety, " + what + " show only on the computer that runs your gateway.",
+      unsupported: "Your gateway version does not show " + what + " yet.",
+      off: "This gateway has no storage set for " + what + ".",
+      loading: "Loading\u2026",
+      error: list.error
+    }[list.state] || "";
+  }
+
+  // ---- Pending edits ----
+
+  var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
+  var CONFLICT_WORDS = {
+    strict_excluded_file: "This file is STRICT. The sandbox can never change it.",
+    real_file_modified_since_sync: "Your real file changed after the last sync.",
+    real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
+    real_file_modified_since_staging: "Your real file changed after your AI made this edit.",
+    real_file_deleted_since_staging: "Your real file was deleted after your AI made this edit.",
+    real_file_created_since_staging: "A real file with this name was made after your AI made this edit.",
+    real_file_already_exists: "A real file with this name already exists.",
+    ambiguous_redacted_region_edited: "The edit touches a removed secret.",
+    unresolved_placeholders: "A stand-in could not be changed back to the real value."
+  };
+
+  function editState(id) { return editUi[id] || (editUi[id] = { open: Object.create(null), busy: "", result: null }); }
+  function findEdit(id) { return live.proposals.items.filter(function (p) { return p.proposal_id === id; })[0]; }
+
+  function diffBox(file) {
+    var text = String(file.unified_diff || "");
+    if (!text) return el("p", { class: "inline-note", text: "No preview for this file." });
+    var lines = el("div", { class: "diff-lines" });
+    text.replace(/\n$/, "").split("\n").forEach(function (line) {
+      var cls = /^(\+\+\+|---|@@)/.test(line) ? "hunk" : (line.charAt(0) === "+" ? "add" : (line.charAt(0) === "-" ? "del" : ""));
+      lines.appendChild(el("span", { class: cls, text: line }));
+    });
+    return el("div", null, [
+      el("div", { class: "diff-box", tabindex: "0", role: "region", "aria-label": "Changes in " + file.relpath }, lines),
+      text.length >= 16384 ? el("p", { class: "inline-note", text: "Only the first 16 KB is shown." }) : null
+    ]);
+  }
+
+  function editFile(id, file, index) {
+    var ui = editState(id), key = String(index) + ":" + file.project_id + ":" + file.relpath;
+    var executable = file.action !== "deleted" && (Number(file.file_mode) & 73) !== 0;
+    var body = el("div", null, ui.open[key] ? diffBox(file) : null);
+    var toggle = el("details", { class: "diff-toggle", open: Boolean(ui.open[key]), ontoggle: function () {
+      if (Boolean(ui.open[key]) === toggle.open) return;
+      ui.open[key] = toggle.open;
+      var now = ((findEdit(id) || {}).files || [])[index] || file;
+      fill(body, toggle.open ? diffBox(now) : null, true);
+    } }, [el("summary", { "data-k": "diff:" + id + ":" + key, text: "Show changes" }), body]);
+    return el("li", null, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("span", { class: "badge " + (EDIT_WORDS[file.action] || "b-off"), text: String(file.action || "changed") }),
+          el("span", { class: "strict-path", text: String(file.relpath || "") }),
+          executable ? el("span", { class: "badge b-ask", title: "This file can run as a program.", text: "+x " + String(file.file_mode_octal || "0755") }) : null,
+          file.has_conflict ? el("span", { class: "badge b-warn", text: "Conflict" }) : null
+        ]),
+        el("span", { class: "line-counts", "aria-label": plural(file.added_lines, "line", "lines") + " added, " + fmtNum(file.removed_lines) + " removed" }, [
+          el("span", { class: "plus", text: "+" + fmtNum(file.added_lines) }), " / ", el("span", { class: "minus", text: "-" + fmtNum(file.removed_lines) })
+        ])
+      ]),
+      file.has_conflict ? el("p", { class: "conflict-note", text: CONFLICT_WORDS[file.conflict_reason] || CONFLICT_WORDS[file.status] || String(file.conflict_reason || "This edit is in conflict with your real file.") }) : null,
+      toggle
+    ]);
+  }
+
+  function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
+
+  function plainWarning(text) {
+    var code = Object.keys(CONFLICT_WORDS).filter(function (k) { return text.indexOf(k) !== -1; })[0];
+    return code ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
+  }
+
+  // Turns a refused apply into plain words. STRICT files can never be forced.
+  function applyResult(err, forced) {
+    var data = err.data || {}, review = data.review_result || {};
+    var conflicts = textList(data.conflict_files), strict = textList(data.strict_blocked_files);
+    var done = textList(data.applied_files).length + textList(data.deleted_files).length;
+    var out = {
+      title: "These edits were not applied", text: err.message, findings: [], conflicts: conflicts, strict: strict, notes: [],
+      canForce: err.status === 409 && !forced && !(strict.length && !conflicts.length && !data.blocked_by_review)
+    };
+    if (data.blocked_by_review) {
+      var blocked = review.verdict === "blockers" || review.verdict === "block";
+      out.title = blocked ? "The local review found a problem" : "The local review did not finish";
+      out.text = (review.summary ? String(review.summary) + " " : "") + "Your real files did not change.";
+      out.findings = Array.isArray(review.findings) ? review.findings : [];
+      if (review.error) out.notes.push(String(review.error));
+    } else if (conflicts.length || strict.length) {
+      out.title = done ? "Some edits were not applied" : out.title;
+      out.text = done ? plural(done, "file was", "files were") + " updated. The files below did not change." : "Your real files did not change.";
+      out.notes = textList(data.warnings).map(plainWarning).filter(function (n, i, all) { return all.indexOf(n) === i; }).slice(0, 5);
+    }
+    return out;
+  }
+
+  function resultBox(id, res) {
+    return el("div", { class: "result-box", role: "alert" }, [
+      el("h5", { text: res.title }), el("p", { text: res.text }),
+      res.findings.length ? el("ul", null, res.findings.slice(0, 20).map(function (f) {
+        return el("li", null, [
+          el("span", { class: "badge " + (f.severity === "blocker" ? "b-warn" : "b-ask"), text: String(f.severity || "note") }), " ",
+          el("span", { class: "strict-path", text: String(f.path || "") }),
+          el("div", { text: String(f.summary || "") }),
+          f.suggestion ? el("div", { class: "muted", text: String(f.suggestion) }) : null
+        ]);
+      })) : null,
+      res.conflicts.length ? el("p", { text: "In conflict: " + res.conflicts.join(", ") }) : null,
+      res.strict.length ? el("p", { text: "STRICT, never changed: " + res.strict.join(", ") }) : null,
+      res.notes.length ? el("ul", { class: "muted" }, res.notes.map(function (n) { return el("li", { text: n }); })) : null,
+      res.canForce ? el("div", { class: "row-head" }, [
+        el("span", { class: "muted", text: "Force writes these edits even when there is a conflict. Your own later changes can be lost." }),
+        el("button", { type: "button", class: "btn-warn", "data-k": "force:" + id, "data-action": "force", text: "Force Apply Anyway", onclick: function () { decideEdit(id, "apply", true); } })
+      ]) : null
+    ]);
+  }
+
+  function decideEdit(id, action, force) {
+    var ui = editState(id);
+    if (ui.busy) return;
+    ui.busy = action;
+    ui.result = null;
+    renderPending();
+    request(controlApiBase + "/proposals/" + encodeURIComponent(id) + "/" + action, force ? { force: true } : {}).then(function (data) {
+      ui.busy = "";
+      if (action === "reject") {
+        drop();
+        showToast("Edits rejected. Your real files did not change.", false);
+      } else {
+        var n = textList(data.applied_files).length + textList(data.deleted_files).length;
+        if (data.proposal_deleted) drop();
+        else {
+          ui.result = {
+            title: "Some edits are still waiting", text: plural(n, "file was", "files were") + " updated.", findings: [], conflicts: [], strict: [],
+            notes: textList(data.skipped_files).concat(textList(data.warnings)).slice(0, 5), canForce: false
+          };
+        }
+        showToast("Applied to " + plural(n, "real file", "real files"), false);
+        reloadList("mirrors");
+      }
+      reloadList("proposals");
+    }, function (err) {
+      ui.busy = "";
+      if (err.status === 404) showToast(err.message, true);
+      ui.result = action === "reject"
+        ? { title: "These edits were not rejected", text: err.message, findings: [], conflicts: [], strict: [], notes: [], canForce: false }
+        : applyResult(err, force);
+      renderPending();
+      reloadList("proposals");
+      if (err.status === 409) reloadList("mirrors");
+    });
+
+    function drop() {
+      live.proposals.items = live.proposals.items.filter(function (p) { return p.proposal_id !== id; });
+      delete editUi[id];
+      renderPending();
+      if (!document.activeElement || document.activeElement === document.body) byId("pending-title").focus({ preventScroll: true });
+    }
+  }
+
+  function renderEdit(p) {
+    var id = String(p.proposal_id || ""), ui = editState(id), files = Array.isArray(p.files) ? p.files : [];
+    var projects = textList(p.project_ids).length ? textList(p.project_ids) : [String(p.project_id || "Folder")];
+    var last = p.review_summary;
+    function action(name, cls, label, busyLabel) {
+      return el("button", {
+        type: "button", class: cls, "data-k": name + ":" + id, "data-action": name, "aria-disabled": String(Boolean(ui.busy)),
+        text: ui.busy === name ? busyLabel : label, onclick: function () { decideEdit(id, name, false); }
+      });
+    }
+    return el("article", { class: "row-card", "data-proposal": id, "aria-label": "Pending edits in " + projects.join(", ") }, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("h4", { text: projects.join(", ") }),
+          el("span", { class: "badge b-ask", text: plural(files.length, "file", "files") }), el("span", { class: "mono muted", text: id })
+        ]),
+        el("div", { class: "facts" }, [
+          el("span", { text: "Created " + (friendlyTime(p.created_at) || "-") }), el("span", { text: "Expires " + (friendlyTime(p.expires_at) || "-") })
+        ])
+      ]),
+      el("ul", { class: "edit-files" }, files.map(function (f, i) { return editFile(id, f, i); })),
+      ui.result ? resultBox(id, ui.result) : (last && last.summary ? el("p", { class: "inline-note", text: "Last local review: " + String(last.summary) }) : null),
+      el("div", { class: "filters" }, [
+        action("apply", "btn-primary", "Apply", "Checking and applying\u2026"), action("reject", "btn", "Reject", "Rejecting\u2026")
+      ])
+    ]);
+  }
+
+  function renderPending() {
+    var list = live.proposals, n = list.items.length;
+    byId("pending-refresh").disabled = Boolean(NO_LIST[list.state]);
+    var nodes = list.state === "error" ? [el("p", { class: "inline-note bad", role: "alert", text: list.error })] : [];
+    if (n) nodes = nodes.concat(list.items.map(renderEdit));
+    else if (list.state === "ready") nodes.push(emptyBox("0 pending edits. When your AI changes a file, you see the change here first."));
+    else if (list.state === "preview") nodes.push(emptyBox("0 pending edits. " + listMessage(list, "edits from your AI")));
+    else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "pending edits")));
+    fillKeep(byId("pending-root"), nodes);
+
+    var count = byId("tab-pending");
+    count.hidden = !n;
+    count.textContent = n ? String(n) : "";
+    if (n) count.setAttribute("aria-label", plural(n, "pending edit", "pending edits"));
+
+    var home = byId("pending-summary"), fileCount = list.items.reduce(function (sum, p) { return sum + Number(p.file_count || 0); }, 0);
+    var known = n || list.state === "ready" || list.state === "preview";
+    home.className = "pending-card" + (n ? " waiting" : "");
+    fillKeep(home, [
+      el("div", null, [
+        el("strong", { text: known ? plural(n, "pending edit", "pending edits") : "Pending edits" }),
+        el("p", { class: "small muted", text: n
+          ? "Your AI wants to change " + plural(fileCount, "file", "files") + ". Nothing changes until you apply."
+          : (list.state === "ready" ? "No AI edits wait for your review." : listMessage(list, "pending edits")) })
+      ]),
+      el("button", { type: "button", class: n ? "btn-primary" : "btn", "data-k": "open-pending", text: n ? "Review edits" : "Open Pending Edits", onclick: function () { goTo("pending-title"); } })
+    ]);
+  }
+
+  // ---- Folders ----
+
+  // Masked copies keep the old choices until the next sync, so each folder remembers the choices it was synced with.
+  function maskingChoices() {
+    var s = ctrl.settings;
+    return JSON.stringify([(s.mirror_strict_allowlist || []).slice().sort(), (s.custom_strip_terms || []).slice().sort(), s.mirror_exclude_strict,
+      tunableLabels().map(function (lbl) { return (s.entity_policies || {})[lbl]; })]);
+  }
+  var firstChoices = maskingChoices();
+  var syncedChoices = Object.create(null);
+  function needsSync(id) { return (syncedChoices[id] || firstChoices) !== maskingChoices(); }
+
+  function syncFolders(id) {
+    var ids = id ? [id] : live.mirrors.items.map(function (m) { return m.project_id; });
+    if (ids.some(function (x) { return (folderUi[x] || {}).busy; })) return;
+    ids.forEach(function (x) { folderUi[x] = { busy: "sync" }; });
+    renderFolders();
+    // The choices must be saved first, or the sync would still use the old ones.
+    saveQueue.then(function () {
+      var choices = maskingChoices();
+      return request(controlApiBase + "/mirrors/sync", id ? { project_id: id } : { all: true }).then(function (data) {
+        ids.forEach(function (x) { folderUi[x] = {}; });
+        (id ? [data] : data.results || []).forEach(function (r) {
+          syncedChoices[r.project_id] = choices;
+          folderUi[r.project_id] = { note: ["Synced. " + plural(r.synced_files, "file", "files") + " updated, " + fmtNum(r.unchanged_files) + " unchanged."].concat(textList(r.warnings).slice(0, 4)).join(" ") };
+        });
+        showToast("Masked copies are up to date", false);
+      });
+    }).catch(function (err) {
+      ids.forEach(function (x) { folderUi[x] = { note: "Not synced. " + err.message, bad: true }; });
+    }).then(function () {
+      renderFolders();
+      reloadList("mirrors");
+    });
+  }
+
+  function removeFolder(id) {
+    if ((folderUi[id] || {}).busy) return;
+    folderUi[id] = { busy: "remove" };
+    renderFolders();
+    request(controlApiBase + "/mirrors/remove", { project_id: id }).then(function () {
+      delete folderUi[id];
+      live.mirrors.items = live.mirrors.items.filter(function (m) { return m.project_id !== id; });
+      renderLists();
+      showToast("Folder removed from the list. Your real files did not change.", false);
+    }, function (err) {
+      folderUi[id] = { note: "Not removed. " + err.message, bad: true };
+      renderFolders();
+    }).then(function () { reloadList("mirrors"); });
+  }
+
+  function renderFolder(m) {
+    var id = String(m.project_id || ""), ui = folderUi[id] || {};
+    function fact(n, one, many) { return el("span", null, [el("strong", { text: fmtNum(n) }), " " + (Number(n) === 1 ? one : many)]); }
+    return el("article", { class: "row-card", "data-folder": id }, [
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-title" }, [
+          el("h4", { text: id }), el("span", { class: "badge b-off", text: m.profile === "vault" ? "Notes" : "Code" }),
+          needsSync(id) ? badge("sync") : null,
+          m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn", "data-k": "pending:" + id, text: plural(m.pending_diffs, "pending file edit", "pending file edits"), onclick: function () { goTo("pending-title"); } }) : null
+        ]),
+        el("div", { class: "filters" }, [
+          el("button", { type: "button", class: "btn", "data-k": "sync:" + id, "data-action": "sync", "aria-disabled": String(Boolean(ui.busy)), "aria-label": "Sync Mirror: " + id, text: ui.busy === "sync" ? "Syncing\u2026" : "Sync Mirror", onclick: function () { syncFolders(id); } }),
+          el("button", { type: "button", class: "btn-quiet", "data-k": "remove:" + id, "data-action": "remove", "aria-disabled": String(Boolean(ui.busy)), "aria-label": "Remove: " + id, text: ui.busy === "remove" ? "Removing\u2026" : "Remove", onclick: function () { removeFolder(id); } })
+        ])
+      ]),
+      el("div", { class: "facts" }, [
+        fact(m.tracked_files, "file tracked", "files tracked"), fact(m.locked_secret_files_count, "secret file locked", "secret files locked"),
+        fact(m.strict_excluded_count, "STRICT file left out", "STRICT files left out"),
+        el("span", { text: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet" })
+      ]),
+      ui.note ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
+    ]);
+  }
+
+  function renderFolders() {
+    var list = live.mirrors, nodes = [];
+    if (list.state === "error") nodes.push(el("p", { class: "inline-note bad", role: "alert", text: list.error }));
+    if (list.items.some(function (m) { return needsSync(m.project_id); })) {
+      nodes.push(el("div", { class: "stale-bar" }, [
+        el("span", { text: "Your masked copies still use the old choices. Sync them to use the new ones." }),
+        el("button", { type: "button", class: "btn", "data-k": "sync-all", text: "Sync all folders", onclick: function () { syncFolders(""); } })
+      ]));
+    }
+    if (list.items.length) nodes = nodes.concat(list.items.map(renderFolder));
+    else if (list.state === "ready") nodes.push(emptyBox("No folders yet. Add your first folder below."));
+    else if (list.state !== "error") nodes.push(emptyBox(listMessage(list, "your folders")));
+    fillKeep(byId("folders-root"), nodes);
+    syncFolderForm();
+  }
+
+  var syncFolderForm = function () {};
+  function buildFolderForm() {
+    var busy = false;
+    var note = el("p", { class: "inline-note", id: "folder-note", role: "status", text: "Write the full path, or start with ~/." });
+    var input = el("input", {
+      type: "text", class: "text-input", id: "folder-path", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "~/Documents/my-notes",
+      "aria-label": "Folder path", "aria-describedby": "folder-note",
+      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addFolder(); } }
+    });
+    var kind = el("select", { class: "select-input", id: "folder-kind", "aria-label": "Folder type" }, [
+      ["auto", "Find the type for me"], ["vault", "Notes"], ["code", "Code"]
+    ].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
+    var button = el("button", { type: "button", class: "btn-primary", id: "folder-add", text: "Add Folder", onclick: addFolder });
+
+    function say(text, bad) { note.textContent = text; note.className = "inline-note" + (bad ? " bad" : ""); }
+    function addFolder() {
+      var path = input.value.trim();
+      if (busy || button.disabled) return;
+      if (!path) { say("Write a folder path first.", true); input.focus(); return; }
+      busy = true;
+      button.textContent = "Adding\u2026";
+      button.setAttribute("aria-disabled", "true");
+      say("The gateway makes a masked copy. A large folder can take a minute.");
+      saveQueue.then(function () {
+        var choices = maskingChoices();
+        return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: kind.value }).then(function (data) {
+          var p = data.project || {};
+          syncedChoices[p.project_id] = choices;
+          input.value = "";
+          say(["Added " + p.project_id + ". " + plural(p.tracked_files, "file", "files") + " in the masked copy."].concat(textList((data.sync || {}).warnings).slice(0, 4)).join(" "));
+          showToast("Folder added", false);
+          reloadList("mirrors");
+        });
+      }).catch(function (err) { say("Not added. " + err.message, true); }).then(function () {
+        busy = false;
+        button.textContent = "Add Folder";
+        button.removeAttribute("aria-disabled");
+      });
+    }
+    byId("folder-form-root").appendChild(el("div", { class: "row-card", style: "margin-top:12px" }, [
+      el("div", { class: "inline-form" }, [input, kind, button]), note
+    ]));
+    syncFolderForm = function () {
+      var off = live.mirrors.state !== "ready" && live.mirrors.state !== "error";
+      input.disabled = kind.disabled = button.disabled = off;
+    };
+  }
+
+  // ---- STRICT notes ----
+
+  // Same groups and words as the gateway. They place files that the gateway does not group itself.
+  var STRICT_GROUPS = [
+    { id: "health", title: "Health", words: "apotheek bloedonderzoek blood clinic dental diagnose diagnosis doctor gezondheid health hospital huisarts lab labs medical medisch mental patient pharmacy prescription psych recept symptom tandarts therapie therapy wellbeing ziekenhuis" },
+    { id: "tax_payroll", title: "Tax & Payroll", words: "1099 accounting bank banking belasting belastingaangifte boekhouding btw finance finances financial fiscaal fiscal hypotheek iban invoice irs loonstrook mortgage payroll payslip pensioen pension salaris salarisstrook salary tax taxes vat w2" },
+    { id: "legal_hr", title: "Legal & HR", words: "advocaat bsn complaint compliance contract contracts court dispute employee employees gdpr hiring hr lawsuit lawyer legal nda notaris notary paspoort passport performance ssn termination visa will" },
+    { id: "personal", title: "Personal", words: "birthday children dagboek diary familie family friends journal kids partner personal persoonlijk private prive reflection reflections relationship relationships vrienden" },
+    { id: "other", title: "Other", words: "" }
+  ];
+  var MAX_ALLOWED = 100;
+  var knownFolder = Object.create(null);
+  var openGroups = Object.create(null);
+  var syncStrictFiles = function () {};
+
+  function groupOf(path) {
+    var parts = path.toLowerCase().split(/[^a-z0-9]+/);
+    return STRICT_GROUPS.filter(function (g) {
+      var list = g.words.split(" ");
+      return g.id === "other" || parts.some(function (p) { return p && list.indexOf(p) !== -1; });
+    })[0].id;
+  }
+  // An entry with a wildcard, or without a folder, can match more than one file.
+  function isPattern(entry) { return /[*?\[]/.test(entry) || entry.indexOf("/") === -1; }
+  function patternMatches(pattern, path) {
+    if (pattern.slice(-3) === "/**" && path.indexOf(pattern.slice(0, -2)) === 0) return true;
+    var source = "";
+    for (var i = 0; i < pattern.length; i += 1) {
+      var ch = pattern.charAt(i), end = ch === "[" ? pattern.indexOf("]", i + (pattern.charAt(i + 1) === "!" ? 3 : 2)) : -1;
+      if (ch === "*") { if (pattern.charAt(i - 1) !== "*") source += "[\\s\\S]*"; }
+      else if (ch === "?") source += "[\\s\\S]";
+      else if (end !== -1) {
+        source += "[" + pattern.slice(i + 1, end).replace(/[\\\]\[^]/g, "\\$&").replace(/^!/, "^") + "]";
+        i = end;
+      } else source += ch.replace(/[.+^${}()|\\\[\]]/, "\\$&");
+    }
+    var re;
+    try { re = new RegExp("^" + source + "$"); } catch (e) { return false; }
+    return re.test(path) || (pattern.indexOf("/") === -1 && re.test(path.split("/").pop()));
+  }
+
   function buildStrictAllowlist() {
     var host = byId("strict-allowlist-root");
-    if (!host) return;
-    var badgesEl = el("div", { class: "badges" });
     var listEl = el("div", { class: "strict-list", id: "strict-files-list" });
+    var chipsEl = el("div", { class: "word-chips", id: "strict-patterns" });
     var patInput = el("input", {
       id: "strict-pattern-input",
       type: "text",
       class: "text-input",
       "aria-label": "Add relative path or pattern",
-      placeholder: "e.g. health/summary.md or journal/2026-*.md",
+      placeholder: "health/summary.md or journal/2026-*.md",
       onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addPattern(); } }
     });
     var addBtn = el("button", { type: "button", class: "btn", text: "Add pattern", onclick: addPattern });
-    var helpEl = el("div", {
-      class: "control-hint",
-      text: "Personal names, emails, phones, and IDs are still masked before cloud. Secrets, .env files, keys, and symlinks always stay blocked."
-    });
 
-    function getList() {
-      return Array.isArray(ctrl.settings.mirror_strict_allowlist) ? ctrl.settings.mirror_strict_allowlist.slice() : [];
-    }
+    function getList() { return textList(ctrl.settings.mirror_strict_allowlist).slice(); }
 
     function normalizePattern(raw) {
       var s = String(raw || "").trim().replace(/\\/g, "/");
@@ -2201,100 +2748,268 @@ _DASHBOARD_JS = r"""
       return parts.join("/");
     }
 
-    function toggleEntry(relPath) {
-      var list = getList();
-      var idx = list.indexOf(relPath);
-      var adding = idx === -1;
-      if (adding) {
-        if (list.length >= 100) {
-          showToast("Limit reached (100 strict file exceptions max).", true);
-          return;
-        }
-        list.push(relPath);
-      } else {
-        list.splice(idx, 1);
+    function saveList(list, message) {
+      if (list.length > MAX_ALLOWED) {
+        showToast("Not saved. You can allow " + MAX_ALLOWED + " files or patterns at most. Use a pattern for a full folder.", true);
+        return false;
       }
-      save(
-        { mirror_strict_allowlist: list },
-        { message: adding ? ("Allowed masked: " + relPath) : ("Kept strict: " + relPath) }
-      );
+      save({ mirror_strict_allowlist: list }, { message: message });
+      return true;
+    }
+
+    function coveredBy(path, list) {
+      return list.filter(function (entry) { return entry !== path && isPattern(entry) && patternMatches(entry, path); })[0] || "";
+    }
+
+    function setFiles(paths, allow, name) {
+      var list = getList(), left = 0;
+      if (allow) paths.forEach(function (p) { if (list.indexOf(p) === -1 && !coveredBy(p, list)) list.push(p); });
+      else {
+        list = list.filter(function (p) { return paths.indexOf(p) === -1; });
+        left = paths.filter(function (p) { return coveredBy(p, list); }).length;
+      }
+      if (JSON.stringify(list) === JSON.stringify(getList())) {
+        if (left) showToast("A pattern still allows " + plural(left, "file", "files") + ". Remove the pattern to lock them.", false);
+        return;
+      }
+      saveList(list, (allow ? "Allowed masked: " : "Kept strict: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
     }
 
     function addPattern() {
-      var raw = patInput.value.trim();
-      if (!raw) return;
-      var norm = normalizePattern(raw);
+      if (!patInput.value.trim()) return;
+      var norm = normalizePattern(patInput.value), list = getList();
       if (!norm) {
         showToast("Use a safe relative path or pattern (no '..' or absolute paths).", true);
         return;
       }
-      var list = getList();
       if (list.indexOf(norm) !== -1) {
         patInput.value = "";
-        showToast("Pattern is already in Strict File Exceptions.", false);
+        showToast("This pattern is already on your list.", false);
         return;
       }
-      if (list.length >= 100) {
-        showToast("Limit reached (100 strict file exceptions max).", true);
-        return;
-      }
-      list.push(norm);
-      patInput.value = "";
-      save({ mirror_strict_allowlist: list }, { message: "Added strict exception: " + norm });
+      if (saveList(list.concat(norm), "Added strict exception: " + norm)) patInput.value = "";
     }
 
-    host.appendChild(el("section", { class: "setting-card", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
+    host.appendChild(el("section", { class: "setting-card wide", "aria-label": "Strict File Exceptions", "data-setting": "mirror_strict_allowlist" }, [
       el("div", null, [
         el("h3", { text: "Strict File Exceptions" }),
-        el("p", {
-          class: "setting-desc",
-          text: "Allow specific STRICT notes to be synced with Airlock PII masking so cloud AI can help with them. Secrets, .env files, and keys always stay blocked."
-        }),
-        badgesEl
+        el("p", { class: "setting-desc", text: "STRICT notes stay out of the masked copy. You can allow a note, with names and contact details masked. The facts in it can then reach the cloud AI." })
       ]),
+      listEl,
       el("div", null, [
-        el("div", { class: "control-label", text: "STRICT-excluded files & allowlist patterns" }),
-        listEl,
+        el("div", { class: "control-label", text: "Paths and wildcard patterns" }),
         el("div", { class: "inline-form" }, [patInput, addBtn]),
-        helpEl
+        chipsEl,
+        el("div", { class: "control-hint", text: "Secrets, .env files, keys and symlinks always stay blocked. You cannot allow them here." })
       ])
     ]));
 
-    syncers.push(function () {
-      var supported = supports("mirror_strict_allowlist");
-      var allowlist = getList();
-      var strictFiles = Array.isArray(ctrl.strict_excluded_files) ? ctrl.strict_excluded_files : [];
-      var combined = [];
-      strictFiles.concat(allowlist).forEach(function (p) {
-        var s = String(p || "").trim();
-        if (s && combined.indexOf(s) === -1) combined.push(s);
-      });
-      patInput.disabled = !supported;
-      addBtn.disabled = !supported;
-      fill(badgesEl, !supported ? [badge("missing")] : (allowlist.length ? [badge("masked")] : [badge("device")]));
-      if (!combined.length) {
-        fill(listEl, el("div", { class: "card-hint", text: "No STRICT-excluded files reported right now. Add a relative path or wildcard pattern below if needed." }));
-        return;
+    function collect(allowed) {
+      var found = Object.create(null);
+      function add(path, folder, group) {
+        if (typeof path !== "string" || !path) return;
+        var row = found[path] || (found[path] = { path: path, folders: [], group: group || groupOf(path) });
+        if (folder && row.folders.indexOf(folder) === -1) row.folders.push(folder);
       }
-      fill(listEl, combined.map(function (relPath) {
-        var allowed = allowlist.indexOf(relPath) !== -1;
-        return el("div", { class: "strict-row", "data-strict-path": relPath }, [
-          el("div", { class: "strict-row-info" }, [
-            el("span", { class: "strict-path", text: relPath }),
-            el("span", { class: "badge " + (allowed ? "b-masked" : "b-device"), text: allowed ? "Allowed masked" : "Strict · Local only" })
+      live.mirrors.items.forEach(function (m) {
+        Object.keys(m.strict_groups || {}).forEach(function (g) {
+          textList(m.strict_groups[g]).forEach(function (p) { knownFolder[p] = m.project_id; add(p, m.project_id, g); });
+        });
+      });
+      textList(ctrl.strict_excluded_files).forEach(function (p) { add(p); });
+      allowed.forEach(function (p) { if (!isPattern(p)) add(p); });
+      // A note that a pattern allows also leaves the STRICT list after a sync. Keep it in view while this page is open.
+      Object.keys(knownFolder).forEach(function (p) {
+        if (coveredBy(p, allowed) && live.mirrors.items.some(function (m) { return m.project_id === knownFolder[p]; })) add(p);
+      });
+      var rows = Object.keys(found).sort().map(function (p) { return found[p]; });
+      // An allowed note leaves the gateway's STRICT list after a sync, so its folder comes from memory or from the only folder.
+      rows.forEach(function (row) {
+        if (row.folders.length) return;
+        if (knownFolder[row.path]) row.folders.push(knownFolder[row.path]);
+        else if (live.mirrors.items.length === 1) row.folders.push(live.mirrors.items[0].project_id);
+      });
+      return rows;
+    }
+
+    function choice(key, label, strictOn, allowOn, onpick, lockedBy) {
+      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep strict or allow masked: " + label }, [
+        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep STRICT", onclick: function () { onpick(false); } }),
+        el("button", { type: "button", "data-k": "allow:" + key, "data-value": "allow", "aria-pressed": String(allowOn), disabled: !supports("mirror_strict_allowlist"), text: "Allow masked", onclick: function () { onpick(true); } })
+      ]);
+    }
+
+    function fileRow(row, list) {
+      var pattern = coveredBy(row.path, list), allowed = Boolean(pattern) || list.indexOf(row.path) !== -1;
+      var canOpen = /\.(md|markdown|txt|rst)$/i.test(row.path) && (row.folders.length > 0 || !liveWritable);
+      return el("div", { class: "strict-row", "data-strict-path": row.path }, [
+        el("div", { class: "strict-row-info" }, [
+          canOpen
+            ? el("button", { type: "button", class: "strict-path", "data-k": "open:" + row.path, "aria-haspopup": "dialog", title: "Read this note", text: row.path, onclick: function () { openNote(row.folders[0], row.path); } })
+            : el("span", { class: "strict-path", text: row.path }),
+          live.mirrors.items.length > 1 ? el("span", { class: "card-hint", text: row.folders.join(", ") }) : null,
+          pattern ? el("span", { class: "card-hint", text: "Allowed by " + pattern }) : null
+        ]),
+        choice("file:" + row.path, row.path, !allowed, allowed, function (allow) { setFiles([row.path], allow, row.path); }, pattern)
+      ]);
+    }
+
+    syncStrictFiles = function () {
+      var list = getList(), rows = collect(list), nodes = [];
+      patInput.disabled = addBtn.disabled = !supports("mirror_strict_allowlist");
+      if (ctrl.settings.mirror_exclude_strict === false) {
+        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep top-secret files hidden\u201d is off, so every STRICT note is now in the masked copy." }));
+      }
+      STRICT_GROUPS.forEach(function (g) {
+        var inGroup = rows.filter(function (r) { return r.group === g.id; });
+        if (!inGroup.length) return;
+        var paths = inGroup.map(function (r) { return r.path; });
+        var allowed = paths.filter(function (p) { return list.indexOf(p) !== -1 || coveredBy(p, list); }).length;
+        var open = openGroups[g.id] === undefined ? inGroup.length <= 8 : openGroups[g.id];
+        nodes.push(el("section", { class: "strict-group", "data-strict-group": g.id, "aria-label": g.title }, [
+          el("div", { class: "strict-group-head" }, [
+            el("button", { type: "button", class: "link-btn", "data-k": "group:" + g.id, "aria-expanded": String(open), onclick: function () { openGroups[g.id] = !open; syncStrictFiles(); } }, [
+              (open ? "\u25be " : "\u25b8 ") + g.title + " ", el("span", { text: plural(paths.length, "file", "files") + (allowed ? ", " + allowed + " allowed" : "") })
+            ]),
+            choice("group:" + g.id, "all " + g.title + " files", allowed === 0, allowed === paths.length, function (allow) { setFiles(paths, allow, g.title); })
           ]),
-          el("button", {
-            type: "button",
-            class: allowed ? "btn" : "btn-primary",
-            disabled: !supported,
-            "aria-pressed": String(allowed),
-            text: allowed ? "Keep strict" : "Allow masked",
-            onclick: function () { toggleEntry(relPath); }
-          })
-        ]);
+          open ? inGroup.map(function (r) { return fileRow(r, list); }) : null
+        ].reduce(function (all, part) { return all.concat(part); }, [])));
+      });
+      if (!rows.length) nodes.push(el("p", { class: "card-hint", text: "No STRICT notes found in your folders." }));
+      fillKeep(listEl, nodes);
+      fillKeep(chipsEl, list.filter(isPattern).map(function (entry) {
+        return el("span", { class: "word-chip" }, [el("span", { class: "mono", text: entry }), el("button", {
+          type: "button", "data-k": "pattern:" + entry, "aria-label": "Remove pattern " + entry, text: "\u00d7",
+          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept strict: " + entry); }
+        })]);
       }));
+    };
+    syncers.push(function () { syncStrictFiles(); });
+  }
+
+  // ---- Note preview ----
+
+  var noteTicket = 0;
+  function noteLines(text) {
+    var inHead = /^---\r?\n/.test(text), code = false;
+    return text.split(/\r?\n/).map(function (line, i) {
+      if (inHead) {
+        if (i > 0 && line === "---") inHead = false;
+        return el("div", { class: "n-code", text: line });
+      }
+      if (/^\s*```/.test(line)) { code = !code; return el("div", { class: "n-code", text: line }); }
+      if (code) return el("div", { class: "n-code", text: line });
+      if (/^#{1,6}\s/.test(line)) return el("div", { class: "n-head", text: line.replace(/^#{1,6}\s+/, "") });
+      if (/^\s*[-*]\s/.test(line)) return el("div", { class: "n-item", text: line.replace(/^\s*[-*]\s+/, "\u2022 ") });
+      return el("div", { text: line });
     });
   }
+
+  function openNote(folder, path) {
+    var ticket = ++noteTicket, box = byId("note-body"), stateEl = byId("note-state");
+    byId("note-title").textContent = path;
+    stateEl.textContent = folder ? "From " + folder : "";
+    box.textContent = "Loading\u2026";
+    if (!byId("note-modal").open) byId("note-modal").showModal();
+    byId("note-close").focus();
+    if (!liveWritable || !folder) {
+      box.textContent = "This is a preview page, so there is no note to read. On your own gateway, the text of the note shows here.";
+      return;
+    }
+    request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path), undefined, true).then(function (data) {
+      if (ticket !== noteTicket) return;
+      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "STRICT: this note stays out of the masked copy." : "Not STRICT: this note is in the masked copy.")) +
+        (data.truncated ? " Only the first 32 KB is shown." : "");
+      fill(box, data.content ? noteLines(String(data.content)) : el("p", { class: "muted", text: "This note is empty." }), true);
+      box.scrollTop = 0;
+    }, function (err) {
+      if (ticket === noteTicket) box.textContent = "Cannot show this note. " + err.message;
+    });
+  }
+
+  function buildNoteModal() {
+    var modal = byId("note-modal");
+    byId("note-close").addEventListener("click", function () { modal.close(); });
+    modal.addEventListener("click", function (e) { if (e.target === modal) modal.close(); });
+    // The text of a private note leaves the page when the window closes.
+    modal.addEventListener("close", function () { noteTicket += 1; byId("note-body").textContent = ""; });
+  }
+
+  // ---- Masking ----
+
+  function tunableLabels() { return ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"]; }
+
+  function buildMasking() {
+    var rowsEl = el("div", { class: "mask-grid" }), lockedEl = el("p", { class: "locked-line" }), warnEl = el("div", { class: "badges" });
+    var chipsEl = el("div", { class: "word-chips" }), countEl = el("div", { class: "control-hint" });
+    var input = el("input", {
+      type: "text", class: "text-input", id: "strip-term-input", autocomplete: "off", "aria-label": "Word to never send", placeholder: "For example: Project Falcon",
+      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addWords(); } }
+    });
+    var addBtn = el("button", { type: "button", class: "btn", id: "strip-term-add", text: "Add", onclick: addWords });
+
+    function getWords() { return textList(ctrl.settings.custom_strip_terms).slice(); }
+    function addWords() {
+      var list = getWords(), before = list.length, short = false;
+      input.value.split(/[,;\n]+/).forEach(function (raw) {
+        var w = raw.trim();
+        if (w.length === 1) short = true;
+        if (w.length >= 2 && !list.some(function (t) { return t.toLowerCase() === w.toLowerCase(); })) list.push(w);
+      });
+      if (list.length === before) {
+        if (input.value.trim()) showToast(short ? "Use a word of 2 or more characters." : "This word is already on your list.", false);
+        return;
+      }
+      if (list.length > 100) { showToast("Not saved. You can add 100 words at most.", true); return; }
+      input.value = "";
+      save({ custom_strip_terms: list }, { message: plural(list.length - before, "word is", "words are") + " now never sent" });
+    }
+
+    byId("masking-root").appendChild(el("section", { class: "setting-card", "aria-label": "Never-Send Words", "data-setting": "custom_strip_terms" }, [
+      el("div", null, [
+        el("h3", { text: "Never-Send Words" }),
+        el("p", { class: "setting-desc", text: "Client names, project names or other words that must never leave this computer. They are removed from every question." })
+      ]),
+      el("div", null, [el("div", { class: "inline-form" }, [input, addBtn]), chipsEl, countEl])
+    ]));
+    byId("masking-root").appendChild(el("section", { class: "setting-card wide", "aria-label": "What Gets Masked", "data-setting": "entity_policies" }, [
+      el("div", null, [
+        el("h3", { text: "What Gets Masked" }),
+        el("p", { class: "setting-desc", text: "Remove: gone for good. Mask: the AI sees a stand-in, and the real value returns on this computer. Allow: the cloud AI reads the real value." }),
+        warnEl
+      ]),
+      rowsEl, lockedEl
+    ]));
+
+    syncers.push(function () {
+      var policies = ctrl.settings.entity_policies || {}, canMask = supports("entity_policies"), canStrip = supports("custom_strip_terms"), list = getWords();
+      fillKeep(rowsEl, tunableLabels().map(function (lbl) {
+        var cur = policies[lbl] || "mask";
+        return el("div", { class: "policy-row", "data-entity": lbl }, [el("span", { text: words(lbl) }), el("div", { class: "seg seg-s", role: "group", "aria-label": words(lbl) },
+          [["strip", "Remove"], ["mask", "Mask"], ["allow", "Allow"]].map(function (o) {
+            return el("button", { type: "button", "data-k": lbl + ":" + o[0], "data-value": o[0], "aria-pressed": String(cur === o[0]), disabled: !canMask, text: o[1], onclick: function () {
+              var next = Object.assign({}, ctrl.settings.entity_policies);
+              if (next[lbl] === o[0]) return;
+              next[lbl] = o[0];
+              save({ entity_policies: next }, { message: words(lbl) + ": " + o[1].toLowerCase() });
+            } });
+          }))]);
+      }));
+      var open = tunableLabels().filter(function (lbl) { return policies[lbl] === "allow"; });
+      fill(warnEl, !canMask ? badge("missing") : (open.length ? el("span", { class: "badge b-warn", text: "Cloud AI can read: " + open.map(words).join(", ").toLowerCase() }) : badge("masked")));
+      lockedEl.textContent = "Always removed, and you cannot change this: " + (ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"]).map(words).join(", ").toLowerCase() + ".";
+      input.disabled = addBtn.disabled = !canStrip;
+      fillKeep(chipsEl, list.map(function (term) {
+        return el("span", { class: "word-chip" }, [el("span", { text: term }), el("button", {
+          type: "button", "data-k": "word:" + term, "aria-label": "Stop removing " + term, text: "\u00d7",
+          onclick: function () { save({ custom_strip_terms: getWords().filter(function (t) { return t !== term; }) }, { message: "Word removed from your list" }); }
+        })]);
+      }));
+      countEl.textContent = !canStrip ? lockReason("custom_strip_terms") : (list.length ? list.length + " of 100 words" : "No words yet. Separate more than one word with a comma.");
+    });
+  }
+
 
   function buildBrain() {
     var grid = byId("brain-grid");
@@ -2668,48 +3383,17 @@ _DASHBOARD_JS = r"""
   }
 
   function policySection() {
-    var locked = ctrl.hard_locked_entities || ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"];
-    var tunable = ctrl.tunable_entities || ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"];
-    var rows = locked.map(function (lbl) {
-      return el("div", { class: "policy-row" }, [el("span", { text: words(lbl) }), el("span", { class: "badge b-device", text: "Always removed" })]);
-    }).concat(tunable.map(function (lbl) {
-      var cur = (draft.entity_policies || {})[lbl] || "mask";
-      return el("div", { class: "policy-row" }, [el("span", { text: words(lbl) }), el("div", { class: "seg", role: "group", "aria-label": words(lbl) },
-        [["strip", "Remove"], ["mask", "Replace"], ["allow", "Allow"]].map(function (o) {
-          return el("button", { type: "button", "aria-pressed": String(cur === o[0]), text: o[1], onclick: function () {
-            var next = Object.assign({}, draft.entity_policies);
-            next[lbl] = o[0];
-            setDraft("entity_policies", next);
-            renderAdvanced();
-          } });
-        }))]);
-    }));
-
-    var wordInput = el("input", { type: "text", class: "text-input", "aria-label": "Word to always remove", placeholder: "For example: Project Falcon", onkeydown: function (e) {
-      if (e.key === "Enter") { e.preventDefault(); addWord(); }
-    } });
-    function addWord() {
-      var list = (draft.custom_strip_terms || []).slice();
-      wordInput.value.split(/[,;\n]+/).forEach(function (raw) {
-        var w = raw.trim();
-        if (w.length >= 2 && list.indexOf(w) === -1) list.push(w);
-      });
-      setDraft("custom_strip_terms", list);
-      renderAdvanced();
+    var policies = draft.entity_policies || {}, count = { strip: 0, mask: 0, allow: 0 };
+    tunableLabels().forEach(function (lbl) { count[policies[lbl] || "mask"] += 1; });
+    function pointer(key, title, text, target) {
+      return el("div", { "data-advanced": key }, [
+        el("h4", { text: title }), el("p", { class: "field-help", text: text }),
+        el("button", { type: "button", class: "btn-quiet", text: "Open in Sandbox", onclick: function () { goTo(target); } })
+      ]);
     }
-    var chips = (draft.custom_strip_terms || []).map(function (term) {
-      return el("span", { class: "word-chip" }, [el("span", { text: term }), el("button", { type: "button", "aria-label": "Stop removing " + term, text: "\u00d7", onclick: function () {
-        setDraft("custom_strip_terms", draft.custom_strip_terms.filter(function (t) { return t !== term; }));
-        renderAdvanced();
-      } })]);
-    });
     return section("policies", "What gets hidden", el("div", { class: "grid-2" }, [
-      el("div", { "data-advanced": "entity_policies" }, rows),
-      el("div", { "data-advanced": "custom_strip_terms" }, [
-        el("h4", { text: "Words to always remove" }), el("p", { class: "field-help", text: "These never leave this computer, in any question." }),
-        el("div", { class: "inline-form" }, [wordInput, el("button", { type: "button", class: "btn", text: "Add", onclick: addWord })]),
-        el("div", { class: "word-chips" }, chips)
-      ])
+      pointer("entity_policies", "What Gets Masked", count.strip + " removed, " + count.mask + " masked, " + count.allow + " allowed.", "masking-title"),
+      pointer("custom_strip_terms", "Never-Send Words", plural((draft.custom_strip_terms || []).length, "word", "words") + " on your list.", "masking-title")
     ]));
   }
 
@@ -2939,6 +3623,8 @@ _DASHBOARD_JS = r"""
     renderFeed();
     renderHealth();
     renderMirrors();
+    renderPending();
+    renderFolders();
     renderQuality();
     renderRecommendations();
     renderBreakdowns();
@@ -2958,6 +3644,12 @@ _DASHBOARD_JS = r"""
       if (on && focus) btn.focus();
     });
     document.querySelectorAll(".tab-panel[data-panel]").forEach(function (p) { p.hidden = p.getAttribute("data-panel") !== id; });
+  }
+
+  function goTo(id) {
+    switchTab("sandbox");
+    byId(id).scrollIntoView({ block: "start" });
+    byId(id).focus({ preventScroll: true });
   }
 
   function refreshLive() {
@@ -2996,21 +3688,35 @@ _DASHBOARD_JS = r"""
   var refreshBtn = byId("refresh-btn");
   if (refreshBtn) {
     refreshBtn.addEventListener("click", function () {
+      loadLists();
       refreshLive().then(function () { showToast("Up to date", false); }).catch(showError);
     });
     setInterval(function () {
-      if (!document.hidden && !pendingSaves) refreshLive().catch(function () { /* the next refresh tries again */ });
+      if (document.hidden || pendingSaves) return;
+      loadLists();
+      refreshLive().catch(function () { /* the next refresh tries again */ });
     }, 15000);
   }
 
   buildPresets();
   buildSettingCards("connector-cards", CONNECTOR_CARDS);
   buildBrain();
+  buildSettingCards("review-cards", REVIEW_CARDS);
+  buildSettingCards("folder-cards", FOLDER_CARDS);
   buildSettingCards("sandbox-cards", SANDBOX_CARDS);
+  buildFolderForm();
   buildStrictAllowlist();
+  buildMasking();
+  buildNoteModal();
+  byId("pending-refresh").addEventListener("click", function () {
+    loadList("proposals").then(function () {
+      if (live.proposals.state === "ready") showToast(plural(live.proposals.items.length, "pending edit", "pending edits"), false);
+    });
+  });
   syncFilterChips();
   switchTab("home");
   renderAll();
+  loadLists();
   if (liveWritable && !(ctrl.model_health || {}).checked_at) probeModels(true);
 })();
 """
@@ -3311,6 +4017,9 @@ def render_dashboard_html(
         mode_pill = '<span class="pill live"><span class="dot"></span>Protection is on</span>'
     else:
         mode_pill = '<span class="pill"><span class="dot"></span>Saved copy</span>'
+    # The live gateway serves the wizard at /setup. The published demo sits next to it as a file.
+    setup_href = "/setup" if safe_live_path or safe_ctrl_base else ("architecture-guide.html" if is_demo else "")
+    setup_link = f'<a id="setup-link" class="btn" href="{setup_href}">Setup Wizard</a>' if setup_href else ""
     refresh_button = '<button id="refresh-btn" class="btn" type="button">Refresh</button>' if safe_live_path else ""
     preview_note = (
         ""
@@ -3328,6 +4037,7 @@ def render_dashboard_html(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{html.escape(csp, quote=True)}">
 <title>{safe_title}</title>
+<link rel="icon" href="data:,">
 <style>{_DASHBOARD_CSS}</style>
 </head>
 <body>
@@ -3347,6 +4057,7 @@ def render_dashboard_html(
     </div>
     <div class="header-actions">
       {mode_pill}
+      {setup_link}
       {refresh_button}
       <button id="advanced-btn" class="btn" type="button">Advanced</button>
     </div>
@@ -3355,7 +4066,7 @@ def render_dashboard_html(
   <nav class="tab-nav" role="tablist" aria-label="Privacy Shield sections">
     <button class="tab-btn" id="tab-home" role="tab" aria-controls="panel-home" aria-selected="true" data-tab="home" type="button">Home</button>
     <button class="tab-btn" id="tab-connectors" role="tab" aria-controls="panel-connectors" aria-selected="false" data-tab="connectors" type="button">Connectors</button>
-    <button class="tab-btn" id="tab-sandbox" role="tab" aria-controls="panel-sandbox" aria-selected="false" data-tab="sandbox" type="button">Sandbox</button>
+    <button class="tab-btn" id="tab-sandbox" role="tab" aria-controls="panel-sandbox" aria-selected="false" data-tab="sandbox" type="button">Sandbox<span id="tab-pending" class="tab-count" hidden></span></button>
     <button class="tab-btn" id="tab-ops" role="tab" aria-controls="panel-ops" aria-selected="false" data-tab="ops" type="button">Ops</button>
   </nav>
 
@@ -3369,6 +4080,7 @@ def render_dashboard_html(
     </div>
     <div id="preset-root" class="preset-grid"></div>
     <div id="status-strip" class="status-strip" role="group" aria-label="Live status"></div>
+    <div id="pending-summary" class="pending-card" role="group" aria-label="Pending edits"></div>
 
     <section aria-labelledby="feed-title">
       <div class="section-head">
@@ -3398,16 +4110,60 @@ def render_dashboard_html(
       <h2>Notes, Code, Spreadsheets &amp; AI Brain</h2>
       <p>Choose which AI thinks for you, and what it may do with your files.</p>
     </div>
-    <div class="setting-list">
-      <section class="brain-block" aria-label="AI Brain Mode">
-        <h3>AI Brain Mode</h3>
-        <p class="setting-desc">Where your questions are answered.</p>
-        <div id="brain-grid" class="brain-grid"></div>
-        <div id="zdr-panel" class="zdr-panel" hidden></div>
-      </section>
-      <div id="sandbox-cards" class="setting-list"></div>
+    <nav class="jump-nav" aria-label="In this section">
+      <a class="chip" href="#pending-title">Pending edits</a>
+      <a class="chip" href="#folders-title">Folders &amp; STRICT notes</a>
+      <a class="chip" href="#masking-title">Masking</a>
+      <a class="chip" href="#work-title">AI brain &amp; work rules</a>
+    </nav>
+
+    <section class="block" aria-labelledby="pending-title">
+      <div class="section-head">
+        <div>
+          <h3 id="pending-title" tabindex="-1">Pending Edits (Local Reconciler)</h3>
+          <p class="small muted">Edits your AI made in a masked copy. Your real files change only when you apply them.</p>
+        </div>
+        <button id="pending-refresh" class="btn" type="button">Refresh</button>
+      </div>
+      <div id="pending-root" class="feed"></div>
+      <div id="review-cards" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="folders-title">
+      <div class="section-head">
+        <div>
+          <h3 id="folders-title" tabindex="-1">Folders &amp; STRICT Notes</h3>
+          <p class="small muted">Your AI works in a masked copy of each folder, never in the original.</p>
+        </div>
+      </div>
+      <div id="folders-root" class="feed"></div>
+      <div id="folder-form-root"></div>
       <div id="strict-allowlist-root" class="setting-list"></div>
-    </div>
+      <div id="folder-cards" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="masking-title">
+      <div class="section-head">
+        <div>
+          <h3 id="masking-title" tabindex="-1">Masking</h3>
+          <p class="small muted">What the cloud AI sees in place of your private details.</p>
+        </div>
+      </div>
+      <div id="masking-root" class="setting-list"></div>
+    </section>
+
+    <section class="block" aria-labelledby="work-title">
+      <div class="section-head"><h3 id="work-title" tabindex="-1">AI Brain &amp; Work Rules</h3></div>
+      <div class="setting-list">
+        <section class="brain-block" aria-label="AI Brain Mode">
+          <h3>AI Brain Mode</h3>
+          <p class="setting-desc">Where your questions are answered.</p>
+          <div id="brain-grid" class="brain-grid"></div>
+          <div id="zdr-panel" class="zdr-panel" hidden></div>
+        </section>
+        <div id="sandbox-cards" class="setting-list"></div>
+      </div>
+    </section>
   </div>
 
   <div class="tab-panel stack" id="panel-ops" role="tabpanel" aria-labelledby="tab-ops" data-panel="ops" hidden>
@@ -3494,6 +4250,16 @@ def render_dashboard_html(
     <span>This page loads nothing from the internet.</span>
   </footer>
 </div>
+<dialog id="note-modal" class="note-modal" aria-labelledby="note-title">
+  <div class="note-head">
+    <div>
+      <h2 id="note-title"></h2>
+      <p id="note-state" class="small muted"></p>
+    </div>
+    <button id="note-close" class="btn" type="button">Close</button>
+  </div>
+  <div id="note-body" class="note-body" tabindex="0" role="region" aria-label="Note text"></div>
+</dialog>
 <div id="control-toast" role="status" aria-live="polite"></div>
 
 <script id="dashboard-data" type="application/json">{data_json}</script>
