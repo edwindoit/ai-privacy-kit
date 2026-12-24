@@ -57,6 +57,7 @@ from ..redactor import (
     is_valid_luhn,
     redact_pii_and_secrets,
 )
+from .person_scorer import MultiLangPersonScorer, compute_code_mask
 
 
 AirlockMode = Literal["typed_token", "plausible_surrogate"]
@@ -265,6 +266,8 @@ class AirlockConfig:
     max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS
     strict_outbound_leak_check: bool = True
     hard_redact_secrets: bool = False
+    enable_person_scorer: bool = True
+    preserve_code_syntax: bool = False
     disabled_mask_labels: tuple[str, ...] = ()
     permanent_strip_labels: tuple[str, ...] = ()
 
@@ -619,7 +622,15 @@ _DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\
 _IPV4_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){3}$")
 
 # Generic European/English person-name patterns (zero hardcoded personal names).
-_NAME_PARTICLES = r"(?:van(?:[ \t]+d(?:er|en))?|de|den|ter|ten|von|zu|la|le|du|di|da)"
+_NAME_PARTICLES = (
+    r"(?:"
+    r"van(?:[ \t]+(?:de(?:r|n)?|het|'t|\u2019t))?"
+    r"|von(?:[ \t]+d(?:er|em|en))?"
+    r"|de(?:[ \t]+(?:la|los|las))?"
+    r"|op[ \t]+de|in[ \t]+(?:'t|\u2019t|de)"
+    r"|de|den|der|ter|ten|te|zu|zum|zur|du|des|la|le|del|di|da|dei|degli|della|dos|das"
+    r")"
+)
 _INITIALS_MULTI = r"(?:[A-Z]\.){2,4}"
 _PERSON_CORE = rf"(?:(?:Dr\.|Prof\.|Mr\.|Mrs\.|Ms\.|Dhr\.|Mevr\.)[ \t]+)?[A-Z][a-z]+(?:[ \t]+{_NAME_PARTICLES})?[ \t]+[A-Z][a-z]+"
 _PERSON_OR_INITIALS_CORE = (
@@ -716,13 +727,17 @@ _LOC_STOP_WORDS = frozenset({
     "Enterprise", "Private", "Public", "Internal", "External", "Senior", "Junior",
     "Principal", "Confidential", "Project", "University", "Engineering", "Material",
     "Option", "Clinical", "Medical", "Legal", "Treaty", "Annual", "Monthly", "Weekly",
-    # Common public software, browsers, platforms, and formats (avoid false `in Chrome` / `from Google Maps` LOC masks).
+    # Common public software, browsers, frameworks, platforms, and formats (avoid false `in React` / `in Chrome` / `in Docker` LOC masks).
     "Google", "Maps", "Search", "Drive", "Docs", "Sheets", "Calendar", "Gmail",
     "Chrome", "Safari", "Firefox", "Edge", "Brave", "Arc", "Slack", "Teams", "Zoom",
     "Notion", "Obsidian", "GitHub", "GitLab", "Jira", "Linear", "Figma", "Miro",
     "Excel", "Word", "PowerPoint", "Outlook", "Python", "JavaScript", "TypeScript",
-    "Docker", "Linux", "Windows", "Android", "Apple", "OpenAI", "Anthropic", "Claude",
-    "Gemini", "ChatGPT", "WhatsApp", "Telegram", "Signal", "Markdown", "Airlock",
+    "Docker", "Kubernetes", "Linux", "Windows", "macOS", "Android", "Apple", "OpenAI",
+    "Anthropic", "Claude", "Gemini", "ChatGPT", "WhatsApp", "Telegram", "Signal",
+    "Markdown", "Airlock", "React", "FastAPI", "PostgreSQL", "Postgres", "SQLite",
+    "Redis", "Nginx", "Rust", "Golang", "Swift", "Kotlin", "Bun", "Deno", "Node",
+    "NextJS", "Next", "Vite", "Svelte", "Vue", "Angular", "Django", "Flask",
+    "PyTorch", "ONNX", "GLiNER", "Antigravity", "OpenCode",
     # Common English/Dutch non-place heading, prose, and software-engineering words.
     "Agent", "Build", "Daily", "Done", "File", "Files", "Final", "Find", "Last",
     "More", "Less", "Part", "Start", "Stop", "Sync", "Task", "Tasks", "Time",
@@ -748,6 +763,7 @@ _LOC_STOP_WORDS = frozenset({
     "Input", "Memory", "Cache", "Index", "Query", "Thread", "Threads", "Session",
     "Sandbox", "Seatbelt", "Workspace", "Folder", "Repo", "Branch", "Commit",
 })
+_LOC_STOP_WORDS_LOWER = frozenset(w.lower() for w in _LOC_STOP_WORDS)
 
 # Non-clinical ISO date and currency amount patterns.
 _ISO_DATE_RE = re.compile(
@@ -976,6 +992,15 @@ class EntityDetector(Protocol):
 class HeuristicEntityDetector:
     """Zero-dependency span detector wrapping redactor.py validators + heuristic NER."""
 
+    def __init__(
+        self,
+        *,
+        enable_person_scorer: bool = True,
+        person_scorer: MultiLangPersonScorer | None = None,
+    ) -> None:
+        self.enable_person_scorer = bool(enable_person_scorer)
+        self._person_scorer = person_scorer if person_scorer is not None else MultiLangPersonScorer()
+
     def detect(
         self,
         text: str,
@@ -984,6 +1009,8 @@ class HeuristicEntityDetector:
         clinical_context: bool = False,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
+        preserve_code_syntax: bool = False,
+        enable_person_detection: bool = True,
     ) -> list[EntitySpan]:
         if not text:
             return []
@@ -1164,36 +1191,61 @@ class HeuristicEntityDetector:
                 spans.append(EntitySpan(m.start(1), m.end(1), "PHONE", cand, source="redactor"))
 
         # 7. Heuristic PERSON spans (labeled, honorific, salutation, initials+surname, email/title-anchored).
-        for pattern in (
-            _LABELED_PERSON_RE,
-            _HONORIFIC_PERSON_RE,
-            _SALUTATION_PERSON_RE,
-            _INITIALS_PERSON_RE,
-            _PERSON_BEFORE_EMAIL_RE,
-            _PERSON_BEFORE_TITLE_RE,
-        ):
-            for m in pattern.finditer(text):
-                cand = m.group(1).strip()
-                if cand in _PERSON_FALSE_POSITIVES:
-                    continue
-                words = cand.split()
-                if not words:
-                    continue
-                first_word = words[0]
-                if first_word in _ORG_STOP_WORDS or first_word in _INITIALS_NON_PERSON_PREFIXES:
-                    continue
-                if words[-1] in _ORG_STOP_WORDS or words[-1] in _LOC_STOP_WORDS:
-                    continue
-                spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
+        if enable_person_detection:
+            for pattern in (
+                _LABELED_PERSON_RE,
+                _HONORIFIC_PERSON_RE,
+                _SALUTATION_PERSON_RE,
+                _INITIALS_PERSON_RE,
+                _PERSON_BEFORE_EMAIL_RE,
+                _PERSON_BEFORE_TITLE_RE,
+            ):
+                for m in pattern.finditer(text):
+                    cand = m.group(1).strip()
+                    if cand in _PERSON_FALSE_POSITIVES:
+                        continue
+                    words = cand.split()
+                    if not words:
+                        continue
+                    first_word = words[0]
+                    if first_word in _ORG_STOP_WORDS or first_word in _INITIALS_NON_PERSON_PREFIXES:
+                        continue
+                    if words[-1] in _ORG_STOP_WORDS or words[-1].lower() in _LOC_STOP_WORDS_LOWER:
+                        continue
+                    spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
 
-        # 8. Heuristic ORG spans.
+        # 8. Heuristic ORG spans (also protect caller-supplied known_entities ORG spans).
+        org_spans: list[EntitySpan] = [sp for sp in spans if sp.label == "ORG"]
         for pattern in (_ORG_SUFFIX_RE, _ORG_CLINIC_RE, _ORG_LABELED_RE, _ORG_PROJECT_RE):
             for m in pattern.finditer(text):
                 cand = m.group(1).strip()
                 words = cand.split()
                 if not words or words[0] in _ORG_STOP_WORDS:
                     continue
-                spans.append(EntitySpan(m.start(1), m.end(1), "ORG", cand, source="heuristic", confidence=0.85))
+                org_sp = EntitySpan(m.start(1), m.end(1), "ORG", cand, source="heuristic", confidence=0.85)
+                org_spans.append(org_sp)
+                spans.append(org_sp)
+
+        # 8b. Multi-language 2-layer stdlib PERSON context scorer (EN/NL/DE/FR/ES/IT/PT).
+        # Structured entities (SECRET/IBAN/CARD/NATIONAL_ID/EMAIL/PHONE) outrank PERSON in
+        # `_resolve_overlapping_spans`, and detected ORG spans are protected from partial overlap.
+        if enable_person_detection and self.enable_person_scorer:
+            for s, e, p_text, conf in self._person_scorer.score_person_spans(
+                text,
+                preserve_code_syntax=preserve_code_syntax,
+            ):
+                if any(not (e <= o.start or s >= o.end) for o in org_spans):
+                    continue
+                spans.append(
+                    EntitySpan(
+                        start=s,
+                        end=e,
+                        label="PERSON",
+                        text=p_text,
+                        source="person_scorer",
+                        confidence=conf,
+                    )
+                )
 
         # 9. Heuristic LOC spans (postal codes, street+number, + preposition-anchored proper places).
         for m in _POSTAL_CODE_NL_RE.finditer(text):
@@ -1202,19 +1254,19 @@ class HeuristicEntityDetector:
             cand = m.group(1).strip()
             parts = cand.split()
             city_words = parts[2:] if len(parts) >= 3 else parts[1:]
-            if not city_words or city_words[0] in _LOC_STOP_WORDS or city_words[0] in _POSTAL_CITY_NON_CITIES:
+            if not city_words or city_words[0].lower() in _LOC_STOP_WORDS_LOWER or city_words[0] in _POSTAL_CITY_NON_CITIES:
                 continue
             spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.9))
         for m in _STREET_ADDRESS_RE.finditer(text):
             cand = m.group(1).strip()
             words = cand.split()
-            if not words or words[0] in _LOC_STOP_WORDS:
+            if not words or words[0].lower() in _LOC_STOP_WORDS_LOWER:
                 continue
             spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.88))
         for m in _LOC_PREPOSITION_RE.finditer(text):
             cand = m.group(1).strip()
             words = cand.split()
-            if not words or any(w in _LOC_STOP_WORDS for w in words):
+            if not words or any(w.lower() in _LOC_STOP_WORDS_LOWER for w in words):
                 continue
             # Skip if it looks like a legal/org suffix already handled as ORG.
             if words[-1] in {"Systems", "Analytics", "Robotics", "Holdings", "Partners", "Group", "Labs", "Clinic"}:
@@ -1362,18 +1414,33 @@ class CompositeEntityDetector:
         clinical_context: bool = False,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
+        preserve_code_syntax: bool = False,
+        enable_person_detection: bool = True,
     ) -> list[EntitySpan]:
         all_spans: list[EntitySpan] = []
         for det in self.detectors:
-            all_spans.extend(
-                det.detect(
-                    text,
-                    known_entities=known_entities,
-                    clinical_context=clinical_context,
-                    enable_date_detection=enable_date_detection,
-                    enable_amount_detection=enable_amount_detection,
+            if isinstance(det, (HeuristicEntityDetector, CompositeEntityDetector)):
+                all_spans.extend(
+                    det.detect(
+                        text,
+                        known_entities=known_entities,
+                        clinical_context=clinical_context,
+                        enable_date_detection=enable_date_detection,
+                        enable_amount_detection=enable_amount_detection,
+                        preserve_code_syntax=preserve_code_syntax,
+                        enable_person_detection=enable_person_detection,
+                    )
                 )
-            )
+            else:
+                all_spans.extend(
+                    det.detect(
+                        text,
+                        known_entities=known_entities,
+                        clinical_context=clinical_context,
+                        enable_date_detection=enable_date_detection,
+                        enable_amount_detection=enable_amount_detection,
+                    )
+                )
         return _resolve_overlapping_spans(all_spans)
 
 
@@ -2499,7 +2566,9 @@ class AirlockSession:
         )
         if self.vault.session_id != session_id:
             raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
-        self.detector: EntityDetector = detector or HeuristicEntityDetector()
+        self.detector: EntityDetector = detector or HeuristicEntityDetector(
+            enable_person_scorer=config.enable_person_scorer,
+        )
         self.qi_tracker = QuasiIdentifierTracker(
             warning_threshold=config.qi_warning_threshold,
             block_threshold=config.qi_block_threshold,
@@ -2599,19 +2668,32 @@ class AirlockSession:
         allow_dates = self.config.enable_date_perturbation and not clinical
         allow_amounts = self.config.enable_numeric_perturbation and not clinical
 
-        detected = self.detector.detect(
-            text,
-            known_entities=known_entities,
-            clinical_context=clinical,
-            enable_date_detection=allow_dates,
-            enable_amount_detection=allow_amounts,
-        )
+        disabled_labels = set(self.config.disabled_mask_labels)
+        if isinstance(self.detector, (HeuristicEntityDetector, CompositeEntityDetector)):
+            detected = self.detector.detect(
+                text,
+                known_entities=known_entities,
+                clinical_context=clinical,
+                enable_date_detection=allow_dates,
+                enable_amount_detection=allow_amounts,
+                preserve_code_syntax=self.config.preserve_code_syntax,
+                enable_person_detection=("PERSON" not in disabled_labels),
+            )
+        else:
+            detected = self.detector.detect(
+                text,
+                known_entities=known_entities,
+                clinical_context=clinical,
+                enable_date_detection=allow_dates,
+                enable_amount_detection=allow_amounts,
+            )
         vault_spans = self._find_known_vault_spans(text)
         merged = _resolve_overlapping_spans([*detected, *vault_spans])
 
         # Propagate newly detected entities across all occurrences within the same text
         # so an entity detected once via context (e.g. "from Utrecht") is also masked
         # in later unanchored mentions (e.g. "Utrecht apartment").
+        code_mask = compute_code_mask(text) if self.config.preserve_code_syntax else None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
         for sp in merged:
@@ -2626,6 +2708,12 @@ class AirlockSession:
             else:
                 pat = re.compile(re.escape(sp.text))
             for m in pat.finditer(text):
+                if (
+                    code_mask is not None
+                    and sp.label in {"PERSON", "ORG", "LOC"}
+                    and any(code_mask[m.start() : m.end()])
+                ):
+                    continue
                 propagated.append(
                     EntitySpan(
                         start=m.start(),
@@ -2640,7 +2728,6 @@ class AirlockSession:
             merged = _resolve_overlapping_spans([*merged, *propagated])
 
         # Enforce clinical guard and explicit user entity policies on all detected spans.
-        disabled_labels = set(self.config.disabled_mask_labels)
         perm_labels = set(self.config.permanent_strip_labels)
         filtered: list[EntitySpan] = []
         for sp in merged:
@@ -2824,6 +2911,7 @@ class AirlockSession:
         #    word-bounded entities (PERSON/ORG/LOC and bare digit-only PHONE) use word boundaries
         #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
         #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
+        code_mask = compute_code_mask(masked_text) if self.config.preserve_code_syntax else None
         for sp in masked_spans:
             if len(sp.text) < 4:
                 continue
@@ -2838,8 +2926,24 @@ class AirlockSession:
                 and sp.text[0].isalnum()
                 and sp.text[-1].isalnum()
             ):
-                if not re.search(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text):
+                matches = list(re.finditer(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text))
+                if not matches:
                     continue
+                if (
+                    code_mask is not None
+                    and sp.label in {"PERSON", "ORG", "LOC"}
+                    and all(any(code_mask[m.start() : m.end()]) for m in matches)
+                ):
+                    continue
+            elif (
+                code_mask is not None
+                and sp.label in {"PERSON", "ORG", "LOC"}
+                and all(
+                    any(code_mask[m.start() : m.end()])
+                    for m in re.finditer(re.escape(sp.text), masked_text)
+                )
+            ):
+                continue
             if sp.label == "SECRET" and sp.text.isdigit() and len(sp.text) <= 8:
                 if not re.search(rf"(?<!\d){re.escape(sp.text)}(?!\d)", masked_text):
                     continue
@@ -3084,6 +3188,10 @@ class AirlockPipeline:
                 max_holdback_chars=self.config.max_holdback_chars,
                 strict_outbound_leak_check=self.config.strict_outbound_leak_check,
                 hard_redact_secrets=self.config.hard_redact_secrets,
+                enable_person_scorer=self.config.enable_person_scorer,
+                preserve_code_syntax=self.config.preserve_code_syntax,
+                disabled_mask_labels=self.config.disabled_mask_labels,
+                permanent_strip_labels=self.config.permanent_strip_labels,
             )
         self.detector = detector
         self.system_prompt = system_prompt

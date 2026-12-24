@@ -55,6 +55,7 @@ _ALLOWED_SYNTHETIC_DEMO_DOMAINS = frozenset({
 _V2_TEST_FILES = frozenset({
     "tests/test_core.py",
     "tests/test_airlock.py",
+    "tests/test_person_scorer.py",
     "tests/test_proxy.py",
     "tests/test_dashboard.py",
     "tests/test_control_center_and_telemetry.py",
