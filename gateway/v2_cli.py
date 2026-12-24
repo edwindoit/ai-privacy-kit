@@ -749,6 +749,8 @@ def build_default_proxy_server(
         default_preset=cfg.default_preset,
         audit_ledger_path=cfg.audit_ledger_path,
         control_settings_path=cfg.control_settings_path,
+        mirrors_root=cfg.mirrors_root,
+        proposals_dir=resolve_proposals_dir(),
         airlock_mode=cfg.airlock_mode,
     )
     resolved_ledger = ledger or build_default_audit_ledger(
@@ -785,6 +787,9 @@ def build_default_proxy_server(
         ledger=resolved_ledger,
         strict_excluded_files_provider=resolved_strict_provider,
         mirror_status_provider=resolved_mirror_provider,
+        mirrors_root=resolved_proxy_cfg.mirrors_root or cfg.mirrors_root,
+        proposals_dir=resolved_proxy_cfg.proposals_dir or resolve_proposals_dir(),
+        browser_driver_available=lambda: discover_local_browser_driver().available,
     )
 
 
@@ -1871,6 +1876,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         default_preset=preset,
         audit_ledger_path=audit_path,
         control_settings_path=settings_path,
+        mirrors_root=mirrors_root,
+        proposals_dir=resolve_proposals_dir(getattr(args, "proposals_dir", None)),
         airlock_mode=airlock_mode,
     )
     runtime_cfg = dataclasses.replace(
