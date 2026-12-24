@@ -4942,6 +4942,125 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     self.assertEqual(st_ui_bad, 200)
                     self.assertNotIn(srv.control_token, raw_ui_bad.decode("utf-8"))
 
+                # Loopback peer + Host: *.ts.net with NO X-Forwarded-For / X-Real-IP MUST fail closed
+                # (prevents local reverse proxy/tunnel that strips forwarding headers from passing!).
+                for path in (
+                    "/v1/control/mirrors",
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_no_xff, _, raw_no_xff = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers={"X-Privacy-Control-Token": srv.control_token},
+                    )
+                    self.assertEqual(st_no_xff, 403, f"Missing X-Forwarded-For must be 403 on {path}")
+                    self.assertEqual(
+                        json.loads(raw_no_xff.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                for ui_path in ("/dashboard", "/setup"):
+                    st_ui_no_xff, _, raw_ui_no_xff = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        ui_path,
+                        host_header=ts_host,
+                    )
+                    self.assertEqual(st_ui_no_xff, 200)
+                    self.assertNotIn(srv.control_token, raw_ui_no_xff.decode("utf-8"))
+
+                # Funnel + remote XFF MUST return 403 loopback_only on all control/audit read endpoints!
+                funnel_remote_hdrs = {
+                    "Tailscale-Funnel-Request": "?1",
+                    "X-Forwarded-For": "203.0.113.5",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                for guarded_read_path in (
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_fn_rd, _, raw_fn_rd = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        guarded_read_path,
+                        host_header=ts_host,
+                        headers=funnel_remote_hdrs,
+                    )
+                    self.assertEqual(
+                        st_fn_rd,
+                        403,
+                        f"Funnel must return 403 on {guarded_read_path}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_fn_rd.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                # Direct loopback peer with chained remote IP in X-Forwarded-For or Funnel header -> 403!
+                for bad_loopback_hdrs in (
+                    {"X-Forwarded-For": "127.0.0.1, 203.0.113.5"},
+                    {"Tailscale-Funnel-Request": "?1"},
+                    {"Forwarded": "for=127.0.0.1"},
+                ):
+                    st_lb, _, raw_lb = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/state",
+                        headers=bad_loopback_hdrs,
+                    )
+                    self.assertEqual(
+                        st_lb,
+                        403,
+                        f"Loopback guard must reject {bad_loopback_hdrs!r}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_lb.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                    st_lb_ui, _, raw_lb_ui = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/dashboard",
+                        headers=bad_loopback_hdrs,
+                    )
+                    self.assertEqual(st_lb_ui, 200)
+                    self.assertNotIn(srv.control_token, raw_lb_ui.decode("utf-8"))
+
+                # Duplicate X-Forwarded-For headers MUST be rejected by both loopback and tailnet guards.
+                import socket as _socket
+
+                with _socket.create_connection(("127.0.0.1", srv.port), timeout=5.0) as sock:
+                    req_raw = (
+                        f"GET /v1/control/state HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"X-Forwarded-For: 127.0.0.1\r\n"
+                        f"X-Forwarded-For: 127.0.0.1\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(req_raw)
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+                    self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
+                    self.assertIn("loopback_only", raw_resp)
+
 
 if __name__ == "__main__":
     unittest.main()

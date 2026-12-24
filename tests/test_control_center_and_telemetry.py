@@ -237,6 +237,73 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_allow!r}"):
                 ControlCenterSettings.from_dict({"mirror_strict_allowlist": bad_allow})
 
+    def test_control_center_store_persists_and_reloads_1000_allowlist_entries_across_10_updates(self) -> None:
+        from unittest.mock import patch
+        import gateway.core.control_center as cc_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            settings_path = Path(td) / "control_center.json"
+            store = ControlCenterStore(path=settings_path)
+            # 1000 60-char allowlist entries across 10 consecutive updates (populates full history).
+            for round_idx in range(10):
+                entries = [
+                    f"notes/group_{round_idx:02d}/item_{i:04d}_{'a' * 33}.md"
+                    for i in range(1000)
+                ]
+                self.assertTrue(all(len(e) >= 60 for e in entries))
+                store.update({"mirror_strict_allowlist": entries})
+
+            self.assertLessEqual(settings_path.stat().st_size, cc_mod.MAX_SETTINGS_FILE_BYTES)
+            reloaded = ControlCenterStore(path=settings_path)
+            self.assertEqual(len(reloaded.get().mirror_strict_allowlist), 1000)
+            self.assertEqual(
+                reloaded.get().mirror_strict_allowlist[0],
+                f"notes/group_09/item_0000_{'a' * 33}.md",
+            )
+
+            # History trimming fallback: if serialized JSON with full history exceeds MAX_SETTINGS_FILE_BYTES,
+            # _persist_locked trims oldest history snapshots so the file ALWAYS stays reloadable.
+            trim_path = Path(td) / "trimmed.json"
+            trim_store = ControlCenterStore(path=trim_path)
+            for idx in range(5):
+                trim_store.update(
+                    {
+                        "mirror_strict_allowlist": [
+                            f"notes/r{idx}/entry_{j:03d}_{'b' * 40}.md" for j in range(40)
+                        ]
+                    }
+                )
+            single_snapshot_size = len(
+                json.dumps(
+                    {
+                        "schema_version": cc_mod.CONTROL_CENTER_SCHEMA_VERSION,
+                        "settings": trim_store.get().to_dict(),
+                        "history": [],
+                    },
+                    indent=2,
+                ).encode("utf-8")
+            )
+            tight_limit = single_snapshot_size + 2048
+            with patch.object(cc_mod, "MAX_SETTINGS_FILE_BYTES", tight_limit):
+                trim_store.update(
+                    {
+                        "mirror_strict_allowlist": [
+                            f"notes/r9/entry_{j:03d}_{'b' * 40}.md" for j in range(40)
+                        ]
+                    }
+                )
+                self.assertLessEqual(trim_path.stat().st_size, tight_limit)
+                reloaded_trim = ControlCenterStore(path=trim_path)
+                self.assertEqual(len(reloaded_trim.get().mirror_strict_allowlist), 40)
+
+            # If even history=[] exceeds MAX_SETTINGS_FILE_BYTES, update fails closed with
+            # ControlCenterValidationError and never corrupts the on-disk file or in-memory state.
+            prev_before_fail = trim_store.get().mirror_strict_allowlist
+            with patch.object(cc_mod, "MAX_SETTINGS_FILE_BYTES", 512):
+                with self.assertRaises(ControlCenterValidationError):
+                    trim_store.update({"mirror_strict_allowlist": ["notes/too-small-limit.md"]})
+            self.assertEqual(trim_store.get().mirror_strict_allowlist, prev_before_fail)
+
     def test_sandbox_edit_approval_and_allow_edits_coherence(self) -> None:
         # Direct construction coherence
         s1 = ControlCenterSettings(sandbox_allow_edits=False)

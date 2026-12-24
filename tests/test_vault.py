@@ -2057,14 +2057,18 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
         self.assertFalse(_has_valid_iban("Invalid checksum NL00ABNA0417164300 and country ZZ91ABNA0417164300."))
         self.assertTrue(_has_valid_iban("Transfer to NL91ABNA0417164300"))
         self.assertTrue(_has_valid_iban("Spaced IBAN NL91 ABNA 0417 1643 00"))
+        self.assertTrue(_has_valid_iban("Double-spaced OCR IBAN NL91  ABNA  0417  1643  00"))
         self.assertTrue(_has_valid_iban("German IBAN DE89370400440532013000"))
         self.assertTrue(_has_valid_iban("UK IBAN GB29NWBK60161331926819"))
 
-        # 2. sk- URL-slug false positive vs real OpenAI/Anthropic/Stripe keys.
+        # 2. sk- URL-slug false positive vs real OpenAI/Anthropic/Stripe/multi-hyphen keys.
         self.assertFalse(_has_sk_secret_token("https://news.example/sk-hynix-completes-worlds-first-hbm4-dev"))
         self.assertFalse(_has_sk_secret_token("https://news.example/sk-hynix-announcement"))
         self.assertTrue(_has_sk_secret_token("Legacy key sk-1234567890abcdef1234"))
         self.assertTrue(_has_sk_secret_token("Mixed key sk-AbCdEf1234567890GhIj"))
+        self.assertTrue(_has_sk_secret_token("Org key sk-org-project-1234567890abcdef"))
+        self.assertTrue(_has_sk_secret_token("Prod key sk-prod-key-9f8e7d6c5b4a3210"))
+        self.assertTrue(_has_sk_secret_token("Admin token sk-admin-token-1234567890abcdef"))
 
         # Hardware / semiconductor news note with SKU + sk-hynix URL slug is LOW (NOT STRICT).
         hw_note = (
@@ -2083,10 +2087,14 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
         # Real secrets & IBANs stay STRICT even alongside work governance cues.
         for secret_sample in (
             "Architecture note with NL91ABNA0417164300",
+            "Architecture note with NL91  ABNA  0417  1643  00",
             "Architecture note with DE89370400440532013000",
             "Architecture note with sk-proj-syntheticTestKeyValue1234567890",
             "Architecture note with sk-ant-api03-syntheticKey1234567890",
             "Architecture note with sk-svcacct-syntheticKey1234567890",
+            "Architecture note with sk-org-project-1234567890abcdef",
+            "Architecture note with sk-prod-key-9f8e7d6c5b4a3210",
+            "Architecture note with sk-admin-token-1234567890abcdef",
             "Architecture note with sk-AbCd1234567890EfGhIjKl",
             "Architecture note with sk-1234567890abcdef123456",
             "Architecture note with BSN 123456782",
@@ -2120,13 +2128,24 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
             SensitivityLevel.HIGH,
         )
 
-        # 4. Personal clinical / medical notes and ambiguous clinical notes ALWAYS stay STRICT!
+        # 4. Personal clinical / medical / Dutch tax notes and single-everyday-word notes ALWAYS stay STRICT!
         for personal_sample, rpath in (
             ("Mijn bloedonderzoek liet ferritin 18 ng/mL zien.", "notes/checkup.md"),
             ("Ferritin 18 ng/mL in recent FHIR dashboard export.", "projects/export.md"),
             ("Pathology report follow-up scheduled for Thursday.", "notes/clinic.md"),
             ("My lab results from the FHIR patient portal came back positive for hepatitis.", "projects/fhir-api-gateway-spec.md"),
             ("Personal notes from my GP visit.", "health/notes.md"),
+            (
+                "Vandaag overleg gehad met de huisarts over de diagnose en het nieuwe recept. Volgende week naar het ziekenhuis.",
+                "notes/huisarts.md",
+            ),
+            (
+                "My diagnosis is severe depression and prescription changed. Checked patient portal for planning next visit.",
+                "notes/visit.md",
+            ),
+            ("Voorbereiding belastingaangifte 2026 met overleg.", "notes/tax.md"),
+            ("Uitslag bloedonderzoek besproken tijdens overleg.", "notes/labs.md"),
+            ("Mijn huisarts gesproken tijdens overleg.", "notes/gp.md"),
         ):
             self.assertEqual(
                 classify_text_sensitivity(personal_sample, rel_path=rpath),

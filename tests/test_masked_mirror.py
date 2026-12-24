@@ -3334,6 +3334,42 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
             ("projects/explicit-strict.md", "---\nsensitivity: strict\n---\nWerkgroep architectuur notitie.\n"),
             ("credentials/cloud.md", "Architecture overview for cloud gateway."),
             ("planning/credentials.json", '{"architecture": "oauth"}'),
+            ("config/api-credentials.yaml", "architecture: oauth\ngovernance: strict\ngateway: v2\n"),
+            ("deploy/vendor-credentials.json", '{"architecture": "oauth", "gateway": "v2", "protocol": "fhir"}'),
+            ("secrets/credentials.md", "# Credentials Architecture\nFHIR gateway governance protocol.\n"),
+            ("projects/credentials.md", "# Credentials Architecture\nFHIR gateway governance protocol.\n"),
+            (
+                "projects/portal-credentials.md",
+                "# Portal Architecture Governance\nFHIR gateway protocol.\nclient_secret=synthetic_secret_val_12345\n",
+            ),
+            (
+                "notes/huisarts-overleg.md",
+                "Vandaag overleg gehad met de huisarts over de diagnose en het nieuwe recept. Volgende week naar het ziekenhuis.",
+            ),
+            (
+                "notes/english-clinical.md",
+                "My diagnosis is severe depression and prescription changed. Checked patient portal for planning next visit.",
+            ),
+            (
+                "notes/belasting.md",
+                "Voorbereiding belastingaangifte 2026 met overleg over aftrekposten.",
+            ),
+            (
+                "notes/bloed.md",
+                "Uitslag bloedonderzoek besproken tijdens overleg.",
+            ),
+            (
+                "notes/mijn-huisarts.md",
+                "Mijn huisarts gesproken tijdens overleg.",
+            ),
+            (
+                "notes/sk-org.md",
+                "Architecture governance note with key sk-org-project-1234567890abcdef.",
+            ),
+            (
+                "notes/iban-double-space.md",
+                "Architecture governance note with IBAN NL91  ABNA  0417  1643  00.",
+            ),
             ("planning/.env", "ARCHITECTURE=1\n"),
         )
         for rel_path, body in strict_cases:
@@ -3342,6 +3378,87 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                 SensitivityLevel.STRICT,
                 f"Expected STRICT for ({rel_path!r}, {body!r})",
             )
+
+        # Multi-word B2B Markdown note with "credentials" in filename, zero credential assignments,
+        # and >= 2 distinct B2B cues calibrates to HIGH (NOT hard-locked).
+        uzi_whitelist_note = (
+            "# UZI Credentials Whitelist and Role Logging\n"
+            "Afstemming over architectuur, governance en werkgroep specificatie voor role logging.\n"
+        )
+        self.assertEqual(
+            classify_note_sensitivity(
+                "projects/2026-10-16 1614 UZI credentials whitelist and role logging.md",
+                uzi_whitelist_note,
+            ),
+            SensitivityLevel.HIGH,
+        )
+
+        # 2b. Verify sync_project_mirror unconditionally hard-locks credential files (even if
+        # explicitly listed in strict_allowlist!) while syncing legitimate B2B Markdown docs.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            (src / "config").mkdir(parents=True)
+            (src / "deploy").mkdir(parents=True)
+            (src / "projects").mkdir(parents=True)
+            (src / "config" / "api-credentials.yaml").write_text(
+                "architecture: oauth\ngovernance: strict\ngateway: v2\n",
+                encoding="utf-8",
+            )
+            (src / "deploy" / "vendor-credentials.json").write_text(
+                '{"architecture": "oauth", "gateway": "v2", "protocol": "fhir"}\n',
+                encoding="utf-8",
+            )
+            (src / "projects" / "portal-credentials.md").write_text(
+                "# Portal Architecture Governance\nFHIR gateway protocol.\nclient_secret=synthetic_val_999\n",
+                encoding="utf-8",
+            )
+            (src / "projects" / "2026-10-16 1614 UZI credentials whitelist and role logging.md").write_text(
+                uzi_whitelist_note,
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="hard-lock-check",
+                source_root=src,
+                mirror_root=root / "mirror",
+                state_dir=root / "state",
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=(
+                    "config/api-credentials.yaml",
+                    "deploy/vendor-credentials.json",
+                    "projects/portal-credentials.md",
+                ),
+            )
+            sync_res = sync_project_mirror(cfg, force_full=True)
+            self.assertEqual(sync_res.strict_excluded_count, 3)
+            pstore = ProjectPseudonymStore.load(cfg.state_dir, cfg.project_id)
+            excluded = set(pstore.strict_excluded_files())
+            self.assertIn("config/api-credentials.yaml", excluded)
+            self.assertIn("deploy/vendor-credentials.json", excluded)
+            self.assertIn("projects/portal-credentials.md", excluded)
+            self.assertNotIn(
+                "projects/2026-10-16 1614 UZI credentials whitelist and role logging.md",
+                excluded,
+            )
+
+        # 2c. Verify hard_redact_mirror_text catches double-spaced IBAN and multi-hyphen sk- keys
+        # while preserving sk-hynix URL slugs.
+        red_iban, cnt_iban = hard_redact_mirror_text("Pay to NL91  ABNA  0417  1643  00 please.")
+        self.assertIn("[IBAN_REDACTED]", red_iban)
+        self.assertNotIn("0417", red_iban)
+        self.assertEqual(cnt_iban.get("IBAN"), 1)
+
+        red_sk, cnt_sk = hard_redact_mirror_text("Secret sk-org-project-1234567890abcdef leaked.")
+        self.assertIn("[SECRET_REDACTED]", red_sk)
+        self.assertNotIn("1234567890abcdef", red_sk)
+        self.assertEqual(cnt_sk.get("SECRET"), 1)
+
+        red_slug, cnt_slug = hard_redact_mirror_text(
+            "News: https://news.example/sk-hynix-completes-worlds-first-hbm4-dev"
+        )
+        self.assertIn("sk-hynix-completes-worlds-first-hbm4-dev", red_slug)
+        self.assertEqual(cnt_slug.get("SECRET", 0), 0)
 
         # 3. ProjectMirrorConfig strict_allowlist accepts 250+ entries (up to 1000) and rejects 1001.
         with tempfile.TemporaryDirectory() as td:

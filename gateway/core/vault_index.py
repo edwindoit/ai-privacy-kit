@@ -52,7 +52,14 @@ from .contracts import (
     normalize_sensitivity,
 )
 from .egress import build_safe_opener, validate_egress_url
-from .router import _has_sk_secret_token, _has_valid_iban, classify_sensitivity
+from .router import (
+    classify_sensitivity,
+    has_sk_secret_token,
+    has_valid_iban,
+    is_valid_iban,
+    iter_sk_secret_token_spans,
+    iter_valid_iban_spans,
+)
 from .telemetry import open_parent_dir_nofollow, reject_symlinks
 
 
@@ -159,39 +166,66 @@ _CLINICAL_DOMAIN_TERM_RE = re.compile(
     re.IGNORECASE,
 )
 _B2B_HEALTH_IT_STRONG_RE = re.compile(
-    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|"
-    r"schema|gateway|connector|platform|governance|architecture|workflow|"
+    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|specificatie|"
+    r"schema|gateway|connector|platform|governance|architecture|architectuur|workflow|"
     r"standard|standards|integration|interoperability|infrastructure|deployment|"
     r"benchmark|dataset|pipeline|use\s+cases?|user\s+testing|system\s+boundary|"
     r"home\s+monitoring|interaction\s+patterns?|"
-    r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
-    r"kader(?:s)?|pilots?|beproeving(?:en)?|architectuur|beleid|voorstel(?:len)?|"
+    r"afstemming|werkgroep(?:en)?|migratie|convergentie|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
     r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard|richtlijn|"
     r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
     re.IGNORECASE,
 )
+# Unambiguously personal/private Dutch body indicators (ALWAYS STRICT).
+_STRICT_DUTCH_HARD_BODY_RE = re.compile(
+    r"(?:"
+    r"\b(?:bloedonderzoek|belastingaangifte|salarisstrook|loonstrook|"
+    r"dagboek|paspoort|burgerservicenummer)\b"
+    r"|\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|bloedonderzoek|"
+    r"uitslag(?:en)?|medicatie|therapie|belasting|salaris)\b"
+    r")",
+    re.IGNORECASE,
+)
 _PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
     r"(?:"
     r"\b(?:positive\s+for|negative\s+for|tested\s+(?:positive|negative)|"
-    r"hepatitis|hiv|patient\s+portal|mijn\s+zorg|positief\s+getest|"
+    r"hepatitis|hiv|mijn\s+zorg|positief\s+getest|"
     r"i\s+(?:was\s+diagnosed|have\s+been\s+diagnosed|tested|saw\s+(?:the|my)\s+lab\s+results?))\b"
-    r"|\b(?:my|mijn)\s+(?:lab\s+results?|labuitslag(?:en)?|pathology|oncology|"
+    r"|\b(?:checked|logged\s+into|visited|opened|saw\s+(?:in|on)|from)\s+(?:the\s+|my\s+)?patient\s+portal\b"
+    r"|\b(?:my|mijn)\s+(?:patient\s+portal|lab\s+results?|labuitslag(?:en)?|pathology|oncology|"
     r"psychiatric|biopsy|blood\s+(?:test|panel|work)|doctor|gp|physician|"
     r"huisarts|arts|diagnosis|diagnose|treatment|behandeling|medication|medicatie|"
     r"prescription|recept|appointment|afspraak|uitslag(?:en)?|symptoms?)\b"
     r")",
     re.IGNORECASE,
 )
+# Unambiguous technical or B2B governance cues (at least one required alongside >= 2 total
+# distinct `_WORK_GOVERNANCE_CUE_RE` matches before downgrading soft medical/Dutch terms).
+_WORK_GOVERNANCE_STRONG_CUE_RE = re.compile(
+    r"\b(?:governance|architecture|architectuur|roadmap|sprint|"
+    r"poc|adapter|protocol|specification|specificatie|spec|platform|"
+    r"integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"api|endpoint|milestone|stakeholder|backlog|initiative|deliverable|"
+    r"vendor|onboarding|compliance|audit|schema|workflow|gateway|connector|"
+    r"standard|standards|standaard|richtlijn|fhir|hl7|opentelemetry|"
+    r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"werkgroep(?:en)?|migratie|convergentie|pilots?|beproeving(?:en)?|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|implementatie(?:s)?)\b",
+    re.IGNORECASE,
+)
 _WORK_GOVERNANCE_CUE_RE = re.compile(
-    r"\b(?:planning|governance|architecture|roadmap|budget|sprint|meeting|"
-    r"proposal|poc|adapter|protocol|specification|spec|contract|platform|"
-    r"portal|integration|api|endpoint|milestone|stakeholder|backlog|"
+    r"\b(?:planning|governance|architecture|architectuur|roadmap|budget|sprint|meeting|"
+    r"proposal|poc|adapter|protocol|specification|specificatie|spec|contract|platform|"
+    r"portal|integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"api|endpoint|milestone|stakeholder|backlog|"
     r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
     r"workflow|gateway|connector|standard|standards|norm|standaard|"
-    r"richtlijn|fhir|hl7|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"richtlijn|fhir|hl7|opentelemetry|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
     r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
-    r"kader(?:s)?|pilots?|beproeving(?:en)?|architectuur|beleid|voorstel(?:len)?|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|voorstel(?:len)?|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
     r"leverancier(?:s)?|beheer|implementatie(?:s)?)\b",
     re.IGNORECASE,
@@ -1204,16 +1238,34 @@ def _has_luhn_card_number(text: str) -> bool:
     return False
 
 
+def _has_strong_b2b_work_context(text: str) -> bool:
+    """Return True only when text contains >= 2 distinct B2B work/governance cues
+    including at least one unambiguous technical or B2B governance term.
+    """
+    if not text:
+        return False
+    if not _WORK_GOVERNANCE_STRONG_CUE_RE.search(text):
+        return False
+    cues = {m.group(0).lower() for m in _WORK_GOVERNANCE_CUE_RE.finditer(text)}
+    return len(cues) >= 2
+
+
 def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
-    """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key) or clinical labs/dosages."""
+    """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key),
+    personal Dutch/English clinical or tax indicators, or clinical labs/dosages.
+    """
     if not text:
         return False
     if (
         _HARD_STRICT_SECRET_RE.search(text)
-        or _has_sk_secret_token(text)
-        or _has_valid_iban(text)
+        or has_sk_secret_token(text)
+        or has_valid_iban(text)
         or _HARD_STRICT_BSN_RE.search(text)
     ):
+        return True
+    if _STRICT_DUTCH_HARD_BODY_RE.search(text):
+        return True
+    if _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
         return True
     if _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
         return True
@@ -1222,8 +1274,6 @@ def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
         # mentioning "lab results", "pathology", "oncology", or "psychiatric" conceptually
         # ONLY when >= 3 distinct B2B/technical cues are present AND zero personal clinical
         # outcome/visit phrases appear. Ambiguous or personal clinical notes ALWAYS fail closed as STRICT.
-        if _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
-            return True
         probe = f"{rel_path}\n{text}" if rel_path else text
         b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
         if len(b2b_cues) < 3:
@@ -1287,13 +1337,19 @@ def _classify_folder_and_tag_sensitivity(
                     tag_tokens.add(tok)
 
     all_tokens = dir_tokens | stem_tokens | tag_tokens
-    has_work_cue = bool(_WORK_GOVERNANCE_CUE_RE.search(f"{rel_path} {' '.join(tags)}"))
+    has_work_cue = _has_strong_b2b_work_context(f"{rel_path} {' '.join(tags)}")
     base_low = path_obj.name.lower() if path_obj.name else ""
+    ext_low = path_obj.suffix.lower() if path_obj.suffix else ""
+    stem_parts = [t for t in _PATH_SPLIT_RE.split(path_obj.stem.lower()) if t] if path_obj.stem else []
     is_secret_basename = bool(
         base_low and (base_low in _STRICT_SECRET_BASENAMES or base_low.startswith(".env."))
     )
+    is_non_markdown_credential = bool(
+        (stem_tokens & {"credential", "credentials"})
+        and (ext_low not in (".md", ".markdown") or len(stem_parts) < 2)
+    )
 
-    if (dir_tokens & _STRICT_FOLDER_TOKENS) or is_secret_basename:
+    if (dir_tokens & _STRICT_FOLDER_TOKENS) or is_secret_basename or is_non_markdown_credential:
         cand = SensitivityLevel.STRICT
     elif (stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS:
         cand = SensitivityLevel.STRICT
@@ -1321,11 +1377,12 @@ def classify_text_sensitivity(
     """Calibrated sensitivity classifier preserving strict protection for real PII/clinical/private notes.
 
     - Personal health/diary/private/hr/payroll/tax/secrets folders and hard PII/secrets
-      (IBAN, 9-digit BSN, SSN, payment cards, API keys/PEM, clinical dosages/lab biomarkers)
-      always stay `STRICT`.
+      (IBAN, 9-digit BSN, SSN, payment cards, API keys/PEM, clinical dosages/lab biomarkers,
+      personal Dutch/English clinical & tax notes) always stay `STRICT`.
     - Generic B2B work/planning/architecture/governance docs outside personal/strict folders
-      with zero hard PII/secrets/clinical dosages are calibrated to `HIGH`/`MEDIUM` instead of
-      false-positive `STRICT`.
+      with zero hard PII/secrets/clinical dosages and >= 2 distinct B2B cues (including at
+      least one unambiguous technical/governance term) are calibrated to `HIGH`/`MEDIUM`
+      instead of false-positive `STRICT`.
     """
     cleaned = (text or "").strip()
     in_strict_folder = bool(is_strict_folder or _is_strict_folder_path(rel_path))
@@ -1339,15 +1396,13 @@ def classify_text_sensitivity(
     envelope = RequestEnvelope(request_id="vault-index-classify", prompt=cleaned)
     base = classify_sensitivity(envelope)
 
-    has_work_cue = bool(
-        work_context
-        or _WORK_GOVERNANCE_CUE_RE.search(cleaned)
-        or (rel_path and _WORK_GOVERNANCE_CUE_RE.search(rel_path))
-    )
+    probe = f"{rel_path}\n{cleaned}" if rel_path else cleaned
+    has_work_cue = bool(work_context or _has_strong_b2b_work_context(probe))
 
     if base == SensitivityLevel.STRICT:
-        # No hard secrets/IDs/cards/clinical dosages were present; if this is clearly a
-        # B2B work/planning/architecture/governance doc, downgrade soft-keyword STRICT -> HIGH.
+        # No hard secrets/IDs/cards/clinical dosages/personal clinical phrases were present;
+        # require >= 2 distinct B2B cues (including >= 1 strong technical/governance term)
+        # before calibrating soft-keyword STRICT -> HIGH.
         if has_work_cue:
             return SensitivityLevel.HIGH
         return SensitivityLevel.STRICT
@@ -2029,8 +2084,8 @@ class VaultIndexer:
                 raw_chunks = [(display_name, raw_text.strip())]
 
         is_strict_folder = _is_strict_folder_path(rel_path)
-        doc_has_work_context = bool(
-            _WORK_GOVERNANCE_CUE_RE.search(f"{rel_path}\n{title}\n{tldr}\n{' '.join(tags)}")
+        doc_has_work_context = _has_strong_b2b_work_context(
+            f"{rel_path}\n{title}\n{tldr}\n{' '.join(tags)}"
         )
         base_sens = _classify_folder_and_tag_sensitivity(
             rel_path,

@@ -81,7 +81,7 @@ DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL = 3
 MAX_EXTRA_SYSTEM_PROMPT_CHARS = 2000
 MAX_SANDBOX_TEXT_CHARS = 32_000
 MAX_HISTORY_SNAPSHOTS = 10
-MAX_SETTINGS_FILE_BYTES = 256 * 1024
+MAX_SETTINGS_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROBE_RESPONSE_BYTES = 256 * 1024
 
 HARD_LOCKED_STRIP_ENTITIES: tuple[str, ...] = (
@@ -1615,6 +1615,24 @@ class ControlCenterStore:
     def _persist_locked(self) -> None:
         if self._path is None:
             return
+        trimmed_history = list(self._history[-MAX_HISTORY_SNAPSHOTS:])
+        current_dict = self._current.to_dict()
+        while True:
+            payload = {
+                "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
+                "settings": current_dict,
+                "history": trimmed_history,
+            }
+            blob = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            if len(blob) <= MAX_SETTINGS_FILE_BYTES:
+                break
+            if trimmed_history:
+                trimmed_history.pop(0)
+            else:
+                raise ControlCenterValidationError(
+                    f"Serialized control center settings exceed maximum size of {MAX_SETTINGS_FILE_BYTES} bytes."
+                )
+
         parent_fd, leaf_name = open_parent_dir_nofollow(
             self._path,
             create_missing=True,
@@ -1631,12 +1649,6 @@ class ControlCenterStore:
             except FileNotFoundError:
                 pass
 
-            payload = {
-                "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
-                "settings": self._current.to_dict(),
-                "history": self._history[-MAX_HISTORY_SNAPSHOTS:],
-            }
-            blob = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             if hasattr(os, "O_NOFOLLOW"):
@@ -1663,39 +1675,61 @@ class ControlCenterStore:
                 raise
             os.close(fd)
             os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            self._history = trimmed_history
         finally:
             os.close(parent_fd)
 
     def update(self, patch: Mapping[str, Any]) -> ControlCenterSettings:
         with self._lock:
-            prev = self._current.to_dict()
-            updated = self._current.apply_patch(patch)
+            prev_current = self._current
+            prev_history = list(self._history)
+            prev = prev_current.to_dict()
+            updated = prev_current.apply_patch(patch)
             self._history.append(prev)
             if len(self._history) > MAX_HISTORY_SNAPSHOTS:
                 self._history = self._history[-MAX_HISTORY_SNAPSHOTS:]
             self._current = updated
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except BaseException:
+                self._current = prev_current
+                self._history = prev_history
+                raise
             return updated
 
     def reset(self) -> ControlCenterSettings:
         with self._lock:
-            prev = self._current.to_dict()
+            prev_current = self._current
+            prev_history = list(self._history)
+            prev = prev_current.to_dict()
             self._history.append(prev)
             if len(self._history) > MAX_HISTORY_SNAPSHOTS:
                 self._history = self._history[-MAX_HISTORY_SNAPSHOTS:]
             self._current = ControlCenterSettings.from_dict(
                 self._defaults.to_dict(), defaults=self._defaults
             )
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except BaseException:
+                self._current = prev_current
+                self._history = prev_history
+                raise
             return self._current
 
     def rollback(self) -> ControlCenterSettings:
         with self._lock:
             if not self._history:
                 return self._current
+            prev_current = self._current
+            prev_history = list(self._history)
             prev = self._history.pop()
             self._current = ControlCenterSettings.from_dict(prev, defaults=self._defaults)
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except BaseException:
+                self._current = prev_current
+                self._history = prev_history
+                raise
             return self._current
 
 

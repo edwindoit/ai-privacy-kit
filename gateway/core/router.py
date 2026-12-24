@@ -63,7 +63,7 @@ _IBAN_COUNTRY_LENGTHS: Mapping[str, int] = {
     "SK": 24, "SI": 19, "SO": 23, "ES": 24, "SD": 18, "SE": 24, "CH": 21, "TN": 24,
     "TR": 26, "UA": 29, "AE": 23, "GB": 22, "VA": 22, "VG": 24, "YE": 30,
 }
-_IBAN_START_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2}\d{2})(?=[ \t\u00a0-]?[A-Za-z0-9])")
+_IBAN_START_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2}\d{2})(?=[ \t\u00a0-]{0,3}[A-Za-z0-9])")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4})(?!\d)")
 
@@ -117,7 +117,7 @@ class TierAvailability:
                 raise ContractValidationError(f"TierAvailability.{flag} must be a bool.")
 
 
-def _is_valid_iban(candidate: str) -> bool:
+def is_valid_iban(candidate: str) -> bool:
     """Validate an ISO 13616 IBAN using exact country-code length and MOD-97 checksum."""
     cleaned = re.sub(r"[ \t\u00a0-]+", "", candidate).upper()
     if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isascii() or not cleaned.isalnum():
@@ -141,57 +141,78 @@ def _is_valid_iban(candidate: str) -> bool:
     return remainder == 1
 
 
-def _has_valid_iban(text: str) -> bool:
-    """Return True if `text` contains at least one ISO 13616 MOD-97 valid IBAN."""
+def iter_valid_iban_spans(text: str) -> list[tuple[int, int]]:
+    """Return non-overlapping `(start, end)` spans of ISO 13616 MOD-97 valid IBANs in `text`.
+
+    Allows up to 3 consecutive horizontal spaces/tabs/NBSPs/hyphens between IBAN groups
+    so double-spaced OCR/table IBANs (e.g. `NL91  ABNA  0417  1643  00`) are caught without
+    crossing newlines or prose.
+    """
     if not text:
-        return False
+        return []
+    spans: list[tuple[int, int]] = []
+    pos = 0
     length = len(text)
     for m in _IBAN_START_RE.finditer(text):
+        start = m.start()
+        if start < pos:
+            continue
         cc = m.group(1)[:2].upper()
         target_len = _IBAN_COUNTRY_LENGTHS.get(cc)
         if not target_len:
             continue
-        start = m.start()
         i = m.end()
         alnum = 4
+        sep_run = 0
         ok = True
         while i < length and alnum < target_len:
             ch = text[i]
             if ch.isascii() and ch.isalnum():
                 alnum += 1
+                sep_run = 0
                 i += 1
-            elif (
-                ch in " \t\u00a0-"
-                and i + 1 < length
-                and text[i + 1].isascii()
-                and text[i + 1].isalnum()
-            ):
+            elif ch in " \t\u00a0-":
+                sep_run += 1
+                if sep_run > 3:
+                    ok = False
+                    break
                 i += 1
             else:
                 ok = False
                 break
-        if not ok or alnum != target_len or (i < length and text[i].isalnum()):
+        if not ok or alnum != target_len or sep_run > 0 or (i < length and text[i].isalnum()):
             continue
-        if _is_valid_iban(text[start:i]):
-            return True
-    return False
+        if is_valid_iban(text[start:i]):
+            spans.append((start, i))
+            pos = i
+    return spans
 
 
-def _is_probable_unprefixed_sk_key(body: str) -> bool:
+def has_valid_iban(text: str) -> bool:
+    """Return True if `text` contains at least one ISO 13616 MOD-97 valid IBAN."""
+    return bool(iter_valid_iban_spans(text))
+
+
+def is_probable_unprefixed_sk_key(body: str) -> bool:
     """Return True if unprefixed `sk-<body>` looks like an API key rather than a lowercase URL slug."""
     if not body or len(body) < 16:
         return False
     has_upper = any("A" <= ch <= "Z" for ch in body)
-    has_digit = any("0" <= ch <= "9" for ch in body)
+    digit_count = sum(1 for ch in body if "0" <= ch <= "9")
     if has_upper:
         return True
     # Pure lowercase word-hyphen phrase with no digits and no uppercase (e.g. `sk-hynix-announcement`).
-    if "-" in body and not has_digit:
+    if "-" in body and digit_count == 0:
         return False
     # Lowercase multi-hyphen URL slug (e.g. `sk-hynix-completes-worlds-first-hbm4-dev`).
-    # Preserve hex UUID-like keys (e.g. `sk-a1b2c3d4-e5f6-7890-abcd-ef1234567890`) whose segments are hex.
+    # Keep treating multi-hyphen keys as secrets whenever `body` has >= 4 digits total OR any
+    # segment has high-entropy secret shape (length >= 10 containing digits), or hex UUID-like shape.
     if body.count("-") >= 2:
         segs = [seg for seg in body.split("-") if seg]
+        if digit_count >= 4 or any(
+            len(seg) >= 10 and any("0" <= ch <= "9" for ch in seg) for seg in segs
+        ):
+            return True
         non_hex_alpha_words = [
             seg
             for seg in segs
@@ -202,25 +223,37 @@ def _is_probable_unprefixed_sk_key(body: str) -> bool:
     return True
 
 
-def _has_sk_secret_token(text: str) -> bool:
-    """Return True if `text` contains an unprefixed `sk-<token>` matching API-key entropy shape."""
+def iter_sk_secret_token_spans(text: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans for unprefixed `sk-<token>` secrets matching API-key entropy shape."""
     if not text or "sk-" not in text:
-        return False
+        return []
+    spans: list[tuple[int, int]] = []
     for m in _SK_UNPREFIXED_CANDIDATE_RE.finditer(text):
-        body = m.group(1)
-        if _is_probable_unprefixed_sk_key(body):
-            return True
-    return False
+        if is_probable_unprefixed_sk_key(m.group(1)):
+            spans.append((m.start(), m.end()))
+    return spans
+
+
+def has_sk_secret_token(text: str) -> bool:
+    """Return True if `text` contains an unprefixed `sk-<token>` matching API-key entropy shape."""
+    return bool(iter_sk_secret_token_spans(text))
+
+
+# Backward-compatible private aliases for internal callers/tests.
+_is_valid_iban = is_valid_iban
+_has_valid_iban = has_valid_iban
+_is_probable_unprefixed_sk_key = is_probable_unprefixed_sk_key
+_has_sk_secret_token = has_sk_secret_token
 
 
 def _has_hard_strict_secrets(text: str) -> bool:
     return bool(
         _PEM_RE.search(text)
         or _SECRET_TOKEN_RE.search(text)
-        or _has_sk_secret_token(text)
+        or has_sk_secret_token(text)
         or _SSN_RE.search(text)
         or _BSN_LABELED_RE.search(text)
-        or _has_valid_iban(text)
+        or has_valid_iban(text)
     )
 
 
