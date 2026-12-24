@@ -81,6 +81,7 @@ TRACK_A_MODULES = (
     "vault_gate",
     "masked_mirror",
     "privacy_mcp",
+    "reconciler_review",
     "rules_inheritance",
     "sandbox_agent",
     "vision_reader",
@@ -113,6 +114,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "vision_reader",
                 "web_search",
             },
+            "reconciler_review": {"contracts", "egress", "vault_index"},
             "rules_inheritance": {"airlock", "contracts", "masked_mirror", "telemetry"},
             "sandbox_agent": {
                 "airlock",
@@ -137,6 +139,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "egress",
                 "masked_mirror",
                 "privacy_mcp",
+                "reconciler_review",
                 "router",
                 "sandbox_agent",
                 "schema_exec",
