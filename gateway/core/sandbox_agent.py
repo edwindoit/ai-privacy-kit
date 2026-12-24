@@ -125,7 +125,13 @@ SandboxGitMode = Literal["off", "ask", "auto_commit", "auto_commit_and_push"]
 SandboxActionApprovalMode = Literal["auto_safe", "ask_always", "off"]
 CommsPersonalMode = Literal["off", "on_demand", "ask_first"]
 BrowserInteractionMode = Literal["off", "read_only", "interactive_confirm", "interactive_auto"]
-StrictFilePolicy = Literal["auto_local", "block_and_notify", "allow_masked"]
+StrictFilePolicy = Literal[
+    "auto_local",
+    "block_and_notify",
+    "route_zdr",
+    "ask_case_by_case",
+    "allow_masked",
+]
 LlmTurnFn = Callable[[str, Sequence[Mapping[str, str]]], str]
 LocalStrictFallbackFn = Callable[[str, Sequence[str]], Mapping[str, Any] | str]
 
@@ -216,7 +222,13 @@ _VALID_ACTION_APPROVAL_MODES = frozenset({"auto_safe", "ask_always", "off"})
 _VALID_COMMS_PERSONAL_MODES = frozenset({"off", "on_demand", "ask_first"})
 _VALID_COMMS_SCOPES = frozenset({"work", "personal", "all"})
 _VALID_BROWSER_INTERACTION_MODES = frozenset({"off", "read_only", "interactive_confirm", "interactive_auto"})
-_VALID_STRICT_FILE_POLICIES = frozenset({"auto_local", "block_and_notify", "allow_masked"})
+_VALID_STRICT_FILE_POLICIES = frozenset({
+    "auto_local",
+    "block_and_notify",
+    "route_zdr",
+    "ask_case_by_case",
+    "allow_masked",
+})
 _BROWSER_INTERACTION_RANK: dict[str, int] = {
     "off": 0,
     "read_only": 1,
@@ -519,7 +531,13 @@ class SandboxAgentConfig:
             raise ContractValidationError("preset must be a Preset enum value.")
 
     @classmethod
-    def from_control_center(cls, settings: Any, **overrides: Any) -> SandboxAgentConfig:
+    def from_control_center(
+        cls,
+        settings: Any,
+        *,
+        zdr_upstream_configured: bool = False,
+        **overrides: Any,
+    ) -> SandboxAgentConfig:
         """Build a `SandboxAgentConfig` from a `ControlCenterSettings`-like object."""
         preset_raw = str(getattr(settings, "default_preset", Preset.SAFE_FRONTIER.value) or Preset.SAFE_FRONTIER.value)
         preset_map = {p.value: p for p in Preset}
@@ -527,12 +545,23 @@ class SandboxAgentConfig:
         locked_local = _is_control_settings_local_only(settings)
         if locked_local:
             eff_preset = Preset.LOCAL
+        raw_sf_policy = str(getattr(settings, "strict_file_policy", "auto_local") or "auto_local").strip().lower()
+        zdr_enabled = bool(getattr(settings, "openweight_zdr_enabled", False))
+        zdr_model = str(getattr(settings, "openweight_zdr_model", "") or "").strip()
+        if raw_sf_policy == "route_zdr" and not (
+            not locked_local and zdr_enabled and zdr_model and zdr_upstream_configured
+        ):
+            eff_sf_policy = "block_and_notify"
+        elif locked_local and raw_sf_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
+            eff_sf_policy = "block_and_notify"
+        else:
+            eff_sf_policy = raw_sf_policy
         kwargs: dict[str, Any] = {
             "max_turns": int(getattr(settings, "sandbox_max_turns", DEFAULT_MAX_TURNS)),
             "max_wall_seconds": float(
                 getattr(settings, "sandbox_max_wall_seconds", DEFAULT_MAX_WALL_SECONDS)
             ),
-            "strict_file_policy": getattr(settings, "strict_file_policy", "auto_local"),
+            "strict_file_policy": eff_sf_policy,
             "edit_approval_mode": getattr(settings, "sandbox_edit_approval", "ask"),
             "allow_exec": bool(getattr(settings, "sandbox_allow_exec", True)),
             "prefer_deterministic_tables": bool(
@@ -2508,14 +2537,27 @@ class MaskedSandboxAgent:
                     strict_list_txt = (
                         ", ".join(ranked_strict_pre[:5]) if ranked_strict_pre else f"{strict_pre} STRICT file(s)"
                     )
+                    if self.config.strict_file_policy == "route_zdr":
+                        policy_msg = (
+                            f"Matching note(s) are marked STRICT ({strict_list_txt}), and 'route_zdr' requires an "
+                            "enabled and configured Zero-Data-Retention upstream. Refusing frontier cloud fallback "
+                            "(0 cloud bytes sent)."
+                        )
+                    elif self.config.strict_file_policy == "ask_case_by_case":
+                        policy_msg = (
+                            f"Matching note(s) are marked STRICT and require explicit case-by-case approval before "
+                            f"any cloud or ZDR send: {strict_list_txt}. Zero bytes were sent."
+                        )
+                    else:
+                        policy_msg = (
+                            f"Matching note(s) are marked STRICT and withheld from cloud AI: {strict_list_txt}. "
+                            "To proceed, either switch Sensitive / Health Files to 'Answer locally on this Mac' "
+                            "or allowlist specific files (masked) in Privacy Control Center -> Sandbox -> Strict File Exceptions."
+                        )
                     return _finalize(
                         SandboxAgentResult(
                             status="blocked_policy",
-                            final_answer=(
-                                f"Matching note(s) are marked STRICT and withheld from cloud AI: {strict_list_txt}. "
-                                "To proceed, either switch Sensitive / Health Files to 'Answer locally on this Mac' "
-                                "or allowlist specific files (masked) in Privacy Control Center -> Sandbox -> Strict File Exceptions."
-                            ),
+                            final_answer=policy_msg,
                             masked_final_answer="",
                             turns_used=0,
                             steps=(

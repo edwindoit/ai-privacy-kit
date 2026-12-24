@@ -45,6 +45,7 @@ from .core.contracts import (
     normalize_preset,
     normalize_sensitivity,
 )
+from .core.control_center import ControlCenterSettings, ControlCenterStore
 from .core.egress import SpendGuard, enforce_local_fallback_policy
 from .core.dashboard import (
     DASHBOARD_SCHEMA_VERSION,
@@ -66,7 +67,7 @@ from .core.proxy import (
 )
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
-from .core.telemetry import AuditLedger, open_parent_dir_nofollow
+from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow
 from .core.vault_index import (
     LocalEmbeddingClient,
     LocalRerankerClient,
@@ -93,6 +94,7 @@ DEFAULT_RERANK_URL = "http://127.0.0.1:8082"
 DEFAULT_RERANK_MODEL = "local-reranker"
 DEFAULT_AIRLOCK_MODEL = "frontier-airlock"
 DEFAULT_AUDIT_LEDGER_RELPATH = Path(".local/state/ai-privacy-kit/audit.v2.jsonl")
+DEFAULT_CONTROL_SETTINGS_RELPATH = Path(".local/state/ai-privacy-kit/control-center.json")
 DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
 DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
 
@@ -169,8 +171,146 @@ def default_audit_ledger_path() -> Path:
     return Path.home() / DEFAULT_AUDIT_LEDGER_RELPATH
 
 
+def default_control_settings_path() -> Path:
+    return Path.home() / DEFAULT_CONTROL_SETTINGS_RELPATH
+
+
+def default_mirrors_root() -> Path:
+    return Path.home() / DEFAULT_MIRRORS_RELPATH
+
+
 def default_vault_db_path() -> Path:
     return Path.home() / DEFAULT_VAULT_DB_RELPATH
+
+
+def resolve_control_settings_path(
+    raw: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve Control Center settings path with `:memory:` ephemeral support."""
+    if raw is not None:
+        cleaned = str(raw).strip()
+        if cleaned == ":memory:":
+            return None
+        if isinstance(raw, Path):
+            return raw.expanduser()
+        if cleaned:
+            return Path(cleaned).expanduser()
+    source: Mapping[str, str] = os.environ if env is None else env
+    env_raw = source.get("AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH")
+    if env_raw is not None:
+        cleaned_env = env_raw.strip()
+        if cleaned_env == ":memory:":
+            return None
+        if cleaned_env:
+            return Path(cleaned_env).expanduser()
+    return default_control_settings_path()
+
+
+def _load_persisted_control_settings(settings_path: Path | None) -> ControlCenterSettings | None:
+    """Load persisted Control Center settings if a regular file exists at `settings_path`."""
+    if settings_path is None:
+        return None
+    try:
+        st = os.lstat(settings_path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise TelemetrySecurityError(
+            f"Refusing to inspect control center settings {settings_path}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise TelemetrySecurityError(
+            f"Refusing symlink or non-regular control center settings path: {settings_path}"
+        )
+    return ControlCenterStore(path=settings_path).get()
+
+
+def build_mirror_strict_excluded_provider(
+    mirrors_root: Path | str | None = None,
+) -> Callable[[], list[str]]:
+    """Build a read-only provider listing STRICT-excluded relative paths across onboarded mirrors."""
+    root = Path(mirrors_root).expanduser() if mirrors_root is not None else default_mirrors_root()
+
+    def _provider() -> list[str]:
+        from .core.masked_mirror import MirrorProjectRegistry, ProjectPseudonymStore  # noqa: PLC0415
+
+        registry_path = root / MirrorProjectRegistry.FILENAME
+        try:
+            st = os.lstat(registry_path)
+        except OSError:
+            return []
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return []
+        try:
+            reg = MirrorProjectRegistry.load_or_create(root)
+        except Exception:
+            return []
+        found: set[str] = set()
+        for entry in reg.list_entries():
+            state_dir = Path(entry.state_dir)
+            map_path = state_dir / "pseudonym_map.json"
+            try:
+                mst = os.lstat(map_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+                continue
+            try:
+                store = ProjectPseudonymStore.load(state_dir, entry.project_id)
+                found.update(store.strict_excluded_files())
+            except Exception:
+                continue
+        return sorted(found)
+
+    return _provider
+
+
+def build_mirror_status_provider(
+    mirrors_root: Path | str | None = None,
+) -> Callable[[], dict[str, Any]]:
+    """Build a read-only metadata provider summarizing onboarded mirrors (zero file content/paths)."""
+    root = Path(mirrors_root).expanduser() if mirrors_root is not None else default_mirrors_root()
+
+    def _provider() -> dict[str, Any]:
+        from .core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
+
+        empty: dict[str, Any] = {"projects": [], "last_sync_at": "", "project_count": 0}
+        registry_path = root / MirrorProjectRegistry.FILENAME
+        try:
+            st = os.lstat(registry_path)
+        except OSError:
+            return empty
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return empty
+        try:
+            reg = MirrorProjectRegistry.load_or_create(root)
+        except Exception:
+            return empty
+        projects: list[dict[str, Any]] = []
+        for entry in reg.list_entries():
+            projects.append(
+                {
+                    "name": entry.project_id,
+                    "project_id": entry.project_id,
+                    "profile": entry.profile,
+                    "mode": entry.mode,
+                    "status": "ready" if entry.last_sync_at else "onboarded",
+                    "files": int(entry.files_synced),
+                    "strict_excluded_count": int(entry.strict_excluded_count),
+                    "blocked_files_count": int(entry.blocked_files_count),
+                    "last_sync_at": entry.last_sync_at,
+                }
+            )
+        last_sync_at = max((str(p["last_sync_at"]) for p in projects if p["last_sync_at"]), default="")
+        return {
+            "projects": projects,
+            "last_sync_at": last_sync_at,
+            "project_count": len(projects),
+        }
+
+    return _provider
 
 
 def _default_spend_budget() -> SpendBudget:
@@ -203,6 +343,10 @@ class V2RuntimeConfig:
     frontier_allowed_hosts: tuple[str, ...] = ()
     fallback_policy: str = FORCED_LOCAL_FALLBACK
     audit_ledger_path: Path = dataclasses.field(default_factory=default_audit_ledger_path)
+    control_settings_path: Path | None = dataclasses.field(
+        default_factory=default_control_settings_path
+    )
+    mirrors_root: Path = dataclasses.field(default_factory=default_mirrors_root)
     spend_budget: SpendBudget = dataclasses.field(default_factory=_default_spend_budget)
     proxy_host: str = DEFAULT_PROXY_HOST
     proxy_port: int = DEFAULT_PROXY_PORT
@@ -224,6 +368,14 @@ class V2RuntimeConfig:
             raise ContractValidationError(f"Unsupported airlock_mode: {self.airlock_mode!r}.")
         if not isinstance(self.audit_ledger_path, Path):
             object.__setattr__(self, "audit_ledger_path", Path(self.audit_ledger_path))
+        if self.control_settings_path is not None:
+            object.__setattr__(
+                self,
+                "control_settings_path",
+                resolve_control_settings_path(self.control_settings_path, env={}),
+            )
+        if not isinstance(self.mirrors_root, Path):
+            object.__setattr__(self, "mirrors_root", Path(self.mirrors_root))
         if not isinstance(self.vault_db_path, Path):
             object.__setattr__(self, "vault_db_path", Path(self.vault_db_path))
         if self.token_file is not None and not isinstance(self.token_file, Path):
@@ -270,6 +422,10 @@ def load_runtime_config(env: Mapping[str, str] | None = None) -> V2RuntimeConfig
 
     audit_raw = (source.get("AI_PRIVACY_KIT_AUDIT_LEDGER") or "").strip()
     audit_path = Path(audit_raw).expanduser() if audit_raw else default_audit_ledger_path()
+
+    control_settings_path = resolve_control_settings_path(None, env=source)
+    mirrors_raw = (source.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
+    mirrors_root = Path(mirrors_raw).expanduser() if mirrors_raw else default_mirrors_root()
 
     max_cost_usd = _parse_float_env(
         source.get("AI_PRIVACY_KIT_MAX_COST_USD"),
@@ -332,6 +488,8 @@ def load_runtime_config(env: Mapping[str, str] | None = None) -> V2RuntimeConfig
         frontier_allowed_hosts=frontier_allowed_hosts,
         fallback_policy=FORCED_LOCAL_FALLBACK,
         audit_ledger_path=audit_path,
+        control_settings_path=control_settings_path,
+        mirrors_root=mirrors_root,
         spend_budget=budget,
         proxy_host=proxy_host,
         proxy_port=proxy_port,
@@ -469,6 +627,8 @@ def build_default_proxy_server(
     availability: TierAvailability | None = None,
     dispatcher: UpstreamDispatcher | None = None,
     ledger: AuditLedger | None = None,
+    strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
+    mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
 ) -> PrivacyProxyServer:
     cfg = config or load_runtime_config()
     resolved_proxy_cfg = proxy_config or ProxyConfig(
@@ -479,6 +639,7 @@ def build_default_proxy_server(
         token_env_var=cfg.token_env_var,
         default_preset=cfg.default_preset,
         audit_ledger_path=cfg.audit_ledger_path,
+        control_settings_path=cfg.control_settings_path,
         airlock_mode=cfg.airlock_mode,
     )
     resolved_ledger = ledger or build_default_audit_ledger(
@@ -497,12 +658,24 @@ def build_default_proxy_server(
     resolved_router = router or build_default_router(cfg, spend_guard=guard)
     resolved_availability = availability or build_default_availability(cfg, spend_guard=guard)
     resolved_dispatcher = dispatcher or build_default_dispatcher(cfg)
+    resolved_strict_provider = (
+        strict_excluded_files_provider
+        if strict_excluded_files_provider is not None
+        else build_mirror_strict_excluded_provider(cfg.mirrors_root)
+    )
+    resolved_mirror_provider = (
+        mirror_status_provider
+        if mirror_status_provider is not None
+        else build_mirror_status_provider(cfg.mirrors_root)
+    )
     return PrivacyProxyServer(
         resolved_proxy_cfg,
         router=resolved_router,
         availability=resolved_availability,
         dispatcher=resolved_dispatcher,
         ledger=resolved_ledger,
+        strict_excluded_files_provider=resolved_strict_provider,
+        mirror_status_provider=resolved_mirror_provider,
     )
 
 
@@ -1017,6 +1190,19 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     sv.add_argument("--token-env", default=None, help="Environment variable holding bearer token.")
     sv.add_argument("--audit-log", default=None, help="Path to 0600 JSONL audit ledger.")
     sv.add_argument(
+        "--settings-path",
+        default=None,
+        help=(
+            "Path to 0600 Control Center JSON (pass ':memory:' for ephemeral in-memory settings; "
+            "defaults to AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH or ~/.local/state/ai-privacy-kit/control-center.json)."
+        ),
+    )
+    sv.add_argument(
+        "--mirrors-root",
+        default=None,
+        help="Base directory for onboarded masked mirrors (defaults to AI_PRIVACY_KIT_MIRRORS_ROOT or ~/.local/state/ai-privacy-kit/mirrors).",
+    )
+    sv.add_argument(
         "--airlock-mode",
         default=None,
         choices=("typed_token", "plausible_surrogate"),
@@ -1142,6 +1328,14 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             default=None,
             help="Base directory for masked mirrors (default: ~/.local/state/ai-privacy-kit/mirrors).",
         )
+        mp.add_argument(
+            "--settings-path",
+            default=None,
+            help=(
+                "Path to 0600 Control Center JSON (pass ':memory:' for ephemeral defaults; "
+                "defaults to AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH or ~/.local/state/ai-privacy-kit/control-center.json)."
+            ),
+        )
         if act_name == "onboard":
             mp.add_argument("target_path", help="Path to local repo or Obsidian vault to onboard.")
             mp.add_argument("--project-id", "--project", dest="project_id", default=None, help="Optional project ID.")
@@ -1166,9 +1360,9 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "ask":
                 mp.add_argument("prompt", help="Question or task for MaskedSandboxAgent.")
                 mp.add_argument("--allow-edits", action="store_true", help="Allow proposed edits inside the masked mirror (review with `mirror diff` / `mirror apply`).")
-                mp.add_argument("--max-turns", type=int, default=8, help="Max multi-turn tool steps (default: 8).")
+                mp.add_argument("--max-turns", type=int, default=None, help="Max multi-turn tool steps (defaults to persisted Control Center setting or 8).")
                 mp.add_argument("--no-web-search", action="store_true", help="Disable privacy-stripped public web search.")
-                mp.add_argument("--preset", choices=("auto", "local", "safe-frontier"), default="safe-frontier")
+                mp.add_argument("--preset", choices=("auto", "local", "safe-frontier"), default=None)
         mp.add_argument("--json", action="store_true", help="Output JSON.")
 
     vis = sub.add_parser(
@@ -1400,6 +1594,16 @@ def _run_serve(args: argparse.Namespace) -> int:
     preset = normalize_preset(args.preset) if args.preset is not None else base_cfg.default_preset
     airlock_mode = args.airlock_mode if args.airlock_mode is not None else base_cfg.airlock_mode
     audit_path = Path(args.audit_log).expanduser() if args.audit_log else base_cfg.audit_ledger_path
+    settings_path = (
+        resolve_control_settings_path(args.settings_path)
+        if getattr(args, "settings_path", None) is not None
+        else base_cfg.control_settings_path
+    )
+    mirrors_root = (
+        Path(args.mirrors_root).expanduser()
+        if getattr(args, "mirrors_root", None)
+        else base_cfg.mirrors_root
+    )
     token_file = Path(args.token_file).expanduser() if args.token_file else base_cfg.token_file
     token_env = args.token_env if args.token_env is not None else base_cfg.token_env_var
 
@@ -1411,11 +1615,14 @@ def _run_serve(args: argparse.Namespace) -> int:
         token_env_var=token_env,
         default_preset=preset,
         audit_ledger_path=audit_path,
+        control_settings_path=settings_path,
         airlock_mode=airlock_mode,
     )
     runtime_cfg = dataclasses.replace(
         base_cfg,
         audit_ledger_path=audit_path,
+        control_settings_path=settings_path,
+        mirrors_root=mirrors_root,
         proxy_host=host,
         proxy_port=port,
         allow_tailscale_bind=allow_tailscale,
@@ -1424,7 +1631,10 @@ def _run_serve(args: argparse.Namespace) -> int:
         default_preset=preset,
         airlock_mode=airlock_mode,
     )
-    server = build_default_proxy_server(runtime_cfg, proxy_config=proxy_cfg)
+    server = build_default_proxy_server(
+        runtime_cfg,
+        proxy_config=proxy_cfg,
+    )
     summary = {
         "status": "ok",
         "check_only": bool(args.check_only),
@@ -1437,6 +1647,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         "default_preset": proxy_cfg.default_preset.value,
         "airlock_mode": proxy_cfg.airlock_mode,
         "audit_ledger": str(server.ledger.path),
+        "control_settings_path": str(settings_path) if settings_path is not None else None,
         "base_url": server.base_url,
     }
     if args.check_only:
@@ -1738,20 +1949,65 @@ def _run_mirror(args: argparse.Namespace) -> int:
         sync_project_mirror,
     )
 
+    env_mirrors_raw = (os.environ.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
     mirrors_root = (
         Path(args.mirrors_root).expanduser()
         if getattr(args, "mirrors_root", None)
-        else (Path.home() / DEFAULT_MIRRORS_RELPATH)
+        else (Path(env_mirrors_raw).expanduser() if env_mirrors_raw else default_mirrors_root())
     )
+    settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
+    cc_settings = _load_persisted_control_settings(settings_path)
+
+    def _apply_control_settings_to_mirror(
+        m_cfg: ProjectMirrorConfig,
+        *,
+        include_strict_flag: bool,
+    ) -> ProjectMirrorConfig:
+        if cc_settings is None:
+            return m_cfg
+        merged_terms = tuple(dict.fromkeys([*m_cfg.custom_strip_terms, *cc_settings.custom_strip_terms]))
+        merged_allow = tuple(dict.fromkeys([*m_cfg.strict_allowlist, *cc_settings.mirror_strict_allowlist]))
+        eff_exclude_strict = False if include_strict_flag else bool(cc_settings.mirror_exclude_strict)
+        return dataclasses.replace(
+            m_cfg,
+            exclude_strict=eff_exclude_strict,
+            custom_strip_terms=merged_terms,
+            strict_allowlist=merged_allow,
+            inherit_workspace_rules=bool(cc_settings.sandbox_inherit_workspace_rules),
+        )
+
     action = args.mirror_action
     if action == "onboard":
+        merged_strip = tuple(
+            dict.fromkeys(
+                [
+                    *(args.strip or ()),
+                    *(cc_settings.custom_strip_terms if cc_settings is not None else ()),
+                ]
+            )
+        )
+        strict_allowlist = (
+            tuple(cc_settings.mirror_strict_allowlist)
+            if cc_settings is not None
+            else ()
+        )
+        exclude_strict = (
+            False
+            if bool(args.include_strict)
+            else (
+                bool(cc_settings.mirror_exclude_strict)
+                if cc_settings is not None
+                else True
+            )
+        )
         rep = onboard_project_mirror(
             args.target_path,
             mirrors_root=mirrors_root,
             project_id=args.project_id,
             profile=args.profile,
-            exclude_strict=not bool(args.include_strict),
-            custom_strip_terms=tuple(args.strip or ()),
+            exclude_strict=exclude_strict,
+            strict_allowlist=strict_allowlist,
+            custom_strip_terms=merged_strip,
             verify_sandbox=not bool(args.no_verify_sandbox),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
@@ -1776,7 +2032,10 @@ def _run_mirror(args: argparse.Namespace) -> int:
     if action == "sync" and getattr(args, "all", False):
         results: list[dict[str, Any]] = []
         for entry in reg.list_entries():
-            cfg = entry.to_config()
+            cfg = _apply_control_settings_to_mirror(
+                entry.to_config(),
+                include_strict_flag=bool(args.include_strict),
+            )
             res = sync_project_mirror(cfg, force_full=bool(args.force))
             reg.upsert(cfg, res)
             results.append(res.to_dict())
@@ -1818,8 +2077,12 @@ def _run_mirror(args: argparse.Namespace) -> int:
         cfg = entry.to_config()
 
     if action == "sync":
-        res = sync_project_mirror(cfg, force_full=bool(args.force))
-        reg.upsert(cfg, res)
+        sync_cfg = _apply_control_settings_to_mirror(
+            cfg,
+            include_strict_flag=bool(args.include_strict),
+        )
+        res = sync_project_mirror(sync_cfg, force_full=bool(args.force))
+        reg.upsert(sync_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror synced ({res.project_id}): synced={res.synced_files} unchanged={res.unchanged_files} strict_excluded={res.strict_excluded_count} ({res.elapsed_ms:.0f} ms)")
         return 0
@@ -1862,10 +2125,18 @@ def _run_mirror(args: argparse.Namespace) -> int:
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
         return 0
     if action == "rotate":
-        store = ProjectPseudonymStore.load_or_create(cfg.state_dir, cfg.project_id, airlock_mode=cfg.airlock_mode)
+        rotate_cfg = _apply_control_settings_to_mirror(
+            cfg,
+            include_strict_flag=bool(args.include_strict),
+        )
+        store = ProjectPseudonymStore.load_or_create(
+            rotate_cfg.state_dir,
+            rotate_cfg.project_id,
+            airlock_mode=rotate_cfg.airlock_mode,
+        )
         store.rotate()
-        res = sync_project_mirror(cfg, force_full=True)
-        reg.upsert(cfg, res)
+        res = sync_project_mirror(rotate_cfg, force_full=True)
+        reg.upsert(rotate_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror rotated to generation {res.generation}: synced={res.synced_files}")
         return 0
@@ -1891,10 +2162,49 @@ def _run_mirror(args: argparse.Namespace) -> int:
         from .core.web_search import PrivacyWebSearchClient, WebSearchConfig  # noqa: PLC0415
 
         rt_cfg = load_runtime_config()
-        preset = normalize_preset(args.preset)
+        if cc_settings is not None:
+            overrides: dict[str, Any] = {}
+            if args.max_turns is not None:
+                overrides["max_turns"] = max(1, min(16, int(args.max_turns)))
+            if args.allow_edits:
+                overrides["edit_approval_mode"] = (
+                    cc_settings.sandbox_edit_approval
+                    if cc_settings.sandbox_edit_approval != "read_only"
+                    else "ask"
+                )
+            if args.preset is not None:
+                overrides["preset"] = normalize_preset(args.preset)
+            if args.no_web_search:
+                overrides["allow_web_search"] = False
+            agent_cfg = SandboxAgentConfig.from_control_center(cc_settings, **overrides)
+            preset = agent_cfg.preset
+            local_url = (
+                _normalize_chat_completions_url(cc_settings.local_chat_url)
+                if cc_settings.local_chat_url
+                else rt_cfg.local_url
+            )
+            local_model = cc_settings.local_chat_model or rt_cfg.local_model
+            ws_policy = cc_settings.web_search_policy_mode
+            ws_backend = cc_settings.web_search_backend
+            ws_searxng = cc_settings.searxng_url or None
+        else:
+            preset = normalize_preset(args.preset or "safe-frontier")
+            max_turns_val = max(1, min(16, int(args.max_turns if args.max_turns is not None else 8)))
+            agent_cfg = SandboxAgentConfig(
+                max_turns=max_turns_val,
+                allow_edits=bool(args.allow_edits),
+                allow_web_search=bool(not args.no_web_search and preset != Preset.LOCAL),
+                preset=preset,
+            )
+            local_url = rt_cfg.local_url
+            local_model = rt_cfg.local_model
+            ws_policy = "auto_minimize"
+            ws_backend = "duckduckgo"
+            ws_searxng = None
+
         use_frontier = bool(rt_cfg.frontier_url and preset != Preset.LOCAL)
-        endpoint_url = _normalize_chat_completions_url(rt_cfg.frontier_url) if use_frontier and rt_cfg.frontier_url else rt_cfg.local_url
-        model_id = rt_cfg.frontier_model if use_frontier else rt_cfg.local_model
+        endpoint_url = _normalize_chat_completions_url(rt_cfg.frontier_url) if use_frontier and rt_cfg.frontier_url else local_url
+        model_id = rt_cfg.frontier_model if use_frontier else local_model
         api_key = os.environ.get(rt_cfg.frontier_api_key_env, "").strip() if (use_frontier and rt_cfg.frontier_api_key_env) else ""
 
         def _cli_llm_turn(sys_prompt: str, messages: Sequence[Mapping[str, str]]) -> str:
@@ -1923,17 +2233,18 @@ def _run_mirror(args: argparse.Namespace) -> int:
             return ""
 
         ws_client = None
-        if not args.no_web_search and preset != Preset.LOCAL:
-            ws_client = PrivacyWebSearchClient(WebSearchConfig(policy_mode="auto_minimize"))
+        if agent_cfg.allow_web_search and not args.no_web_search and preset != Preset.LOCAL and ws_policy != "off":
+            ws_client = PrivacyWebSearchClient(
+                WebSearchConfig(
+                    policy_mode=ws_policy,
+                    backend=ws_backend,
+                    searxng_base_url=ws_searxng,
+                )
+            )
         agent = MaskedSandboxAgent(
             [SandboxWorkspace(cfg.project_id, cfg)],
             llm_fn=_cli_llm_turn,
-            config=SandboxAgentConfig(
-                max_turns=max(1, min(16, int(args.max_turns))),
-                allow_edits=bool(args.allow_edits),
-                allow_web_search=bool(ws_client is not None),
-                preset=preset,
-            ),
+            config=agent_cfg,
             web_search_client=ws_client,
         )
         res = agent.run(args.prompt)
@@ -2091,6 +2402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "DEFAULT_AIRLOCK_MODEL",
     "DEFAULT_AUDIT_LEDGER_RELPATH",
+    "DEFAULT_CONTROL_SETTINGS_RELPATH",
     "DEFAULT_EMBED_DIM",
     "DEFAULT_EMBED_MODEL",
     "DEFAULT_EMBED_URL",
@@ -2099,6 +2411,7 @@ __all__ = [
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_MAX_COST_USD",
     "DEFAULT_MAX_PARALLEL_CALLS",
+    "DEFAULT_MIRRORS_RELPATH",
     "DEFAULT_RERANK_MODEL",
     "DEFAULT_RERANK_URL",
     "DEFAULT_VAULT_DB_RELPATH",
@@ -2117,14 +2430,19 @@ __all__ = [
     "build_default_proxy_server",
     "build_default_router",
     "build_default_spend_guard",
+    "build_mirror_status_provider",
+    "build_mirror_strict_excluded_provider",
     "build_v2_parser",
     "default_audit_ledger_path",
+    "default_control_settings_path",
+    "default_mirrors_root",
     "default_vault_db_path",
     "dispatch_v2_command",
     "get_vault_index_stats",
     "load_runtime_config",
     "main",
     "register_v2_subparsers",
+    "resolve_control_settings_path",
     "restore_airlock_text",
 ]
 

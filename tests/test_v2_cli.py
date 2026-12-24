@@ -966,6 +966,280 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertAlmostEqual(rows_by_cat["Travel"], 200.0)
             self.assertAlmostEqual(rows_by_cat["Meals"], 45.0)
 
+    def test_v2_cli_persists_control_settings_0600_and_wires_live_mirror_providers(self) -> None:
+        self.assertEqual(
+            v2_cli.default_control_settings_path(),
+            Path.home() / ".local" / "state" / "ai-privacy-kit" / "control-center.json",
+        )
+        self.assertIsNone(v2_cli.resolve_control_settings_path(":memory:"))
+        self.assertIsNone(
+            v2_cli.resolve_control_settings_path(
+                None, env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": ":memory:"}
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            ledger_path = root / "state" / "audit.v2.jsonl"
+            mirrors_root = root / "mirrors"
+            vault_src = root / "sample-vault"
+            vault_src.mkdir(parents=True)
+            (vault_src / "public-note.md").write_text("# Notes\nProject Alpha summary.\n", encoding="utf-8")
+            (vault_src / "health").mkdir()
+            (vault_src / "health" / "annual-labs.md").write_text(
+                "---\nsensitivity: strict\n---\nPatient Elena Lindqvist blood panel.\n",
+                encoding="utf-8",
+            )
+
+            # 1. serve --check-only reports persisted path and supports :memory:
+            out_check = io.StringIO()
+            with redirect_stdout(out_check):
+                rc_mem = cli.main([
+                    "serve",
+                    "--port", "0",
+                    "--audit-log", str(ledger_path),
+                    "--settings-path", ":memory:",
+                    "--mirrors-root", str(mirrors_root),
+                    "--check-only",
+                    "--json",
+                ])
+            self.assertEqual(rc_mem, 0)
+            mem_summary = json.loads(out_check.getvalue())
+            self.assertIsNone(mem_summary["control_settings_path"])
+            self.assertFalse(settings_path.exists())
+
+            # 2. First proxy run persists settings to 0600 control-center.json (0700 parent dir)
+            rt_cfg = v2_cli.load_runtime_config(
+                {
+                    "AI_PRIVACY_KIT_PROXY_PORT": "0",
+                    "AI_PRIVACY_KIT_AUDIT_LEDGER": str(ledger_path),
+                    "AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path),
+                    "AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root),
+                }
+            )
+            self.assertEqual(rt_cfg.control_settings_path, settings_path)
+
+            with v2_cli.build_default_proxy_server(rt_cfg) as srv1:
+                # Empty mirrors_root fails safely to empty mirror_status & strict_excluded_files
+                st0, _, raw0 = _http_request(srv1, "GET", "/v1/control/state")
+                self.assertEqual(st0, 200)
+                data0 = json.loads(raw0.decode("utf-8"))
+                self.assertEqual(data0["strict_excluded_files"], [])
+                self.assertEqual(data0["mirror_status"]["projects"], [])
+
+                good_hdrs = {
+                    "Origin": f"http://{srv1.host}:{srv1.port}",
+                    "X-Privacy-Control-Token": srv1.control_token,
+                }
+                st_save, _, raw_save = _http_request(
+                    srv1,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=good_hdrs,
+                    body={
+                        "reconciler_review_mode": "always",
+                        "strict_file_policy": "ask_case_by_case",
+                        "sandbox_max_turns": 5,
+                        "custom_strip_terms": ["ProjectKestrel"],
+                    },
+                )
+                self.assertEqual(st_save, 200)
+                saved = json.loads(raw_save.decode("utf-8"))["settings"]
+                self.assertEqual(saved["reconciler_review_mode"], "always")
+                self.assertEqual(saved["strict_file_policy"], "ask_case_by_case")
+
+            self.assertTrue(settings_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path.parent).st_mode), 0o700)
+
+            # 3. Onboard a synthetic vault mirror and restart proxy -> persisted settings + live mirror providers!
+            out_onb = io.StringIO()
+            with redirect_stdout(out_onb):
+                rc_onb = cli.main([
+                    "mirror", "onboard", str(vault_src),
+                    "--project-id", "demo-vault",
+                    "--profile", "vault",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--no-verify-sandbox",
+                    "--json",
+                ])
+            self.assertEqual(rc_onb, 0)
+
+            with v2_cli.build_default_proxy_server(rt_cfg) as srv2:
+                st2, _, raw2 = _http_request(srv2, "GET", "/v1/control/state")
+                self.assertEqual(st2, 200)
+                data2 = json.loads(raw2.decode("utf-8"))
+                self.assertEqual(data2["settings"]["reconciler_review_mode"], "always")
+                self.assertEqual(data2["settings"]["strict_file_policy"], "ask_case_by_case")
+                self.assertEqual(data2["settings"]["sandbox_max_turns"], 5)
+                self.assertEqual(data2["strict_excluded_files"], ["health/annual-labs.md"])
+                ms2 = data2["mirror_status"]
+                self.assertEqual(ms2["project_count"], 1)
+                self.assertEqual(ms2["projects"][0]["name"], "demo-vault")
+                self.assertEqual(ms2["projects"][0]["strict_excluded_count"], 1)
+                self.assertNotIn("source_root", ms2["projects"][0])
+
+            # 4. mirror ask loads the exact same persisted ControlCenterStore settings!
+            captured_configs: list[Any] = []
+
+            class _FakeAgentResult:
+                status = "ok"
+                final_answer = "Done."
+                edited_files: tuple[str, ...] = ()
+                error = ""
+
+                def to_audit_dict(self) -> dict[str, Any]:
+                    return {"status": "ok"}
+
+            class _SpyAgent:
+                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
+                    captured_configs.append(config)
+
+                def run(self, prompt: str) -> _FakeAgentResult:
+                    return _FakeAgentResult()
+
+            with mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _SpyAgent):
+                out_ask = io.StringIO()
+                with redirect_stdout(out_ask):
+                    rc_ask = cli.main([
+                        "mirror", "ask", "Summarize project",
+                        "--project-id", "demo-vault",
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", str(settings_path),
+                        "--no-web-search",
+                        "--json",
+                    ])
+            self.assertEqual(rc_ask, 0)
+            self.assertEqual(len(captured_configs), 1)
+            self.assertEqual(captured_configs[0].strict_file_policy, "ask_case_by_case")
+            self.assertEqual(captured_configs[0].max_turns, 5)
+            self.assertIn("ProjectKestrel", captured_configs[0].custom_strip_terms)
+
+    def test_mirror_onboard_and_rotate_honor_persisted_settings_env_and_dangling_symlink_refusal(self) -> None:
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.telemetry import TelemetrySecurityError
+
+        # 1. Path normalization: Path(":memory:") -> None; empty string -> default_control_settings_path()
+        self.assertIsNone(v2_cli.resolve_control_settings_path(Path(":memory:")))
+        self.assertEqual(
+            v2_cli.V2RuntimeConfig(control_settings_path="").control_settings_path,
+            v2_cli.default_control_settings_path(),
+        )
+        self.assertIsNone(
+            v2_cli.V2RuntimeConfig(control_settings_path=Path(":memory:")).control_settings_path
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "env-mirrors"
+            vault_src = root / "vault-src"
+            vault_src.mkdir(parents=True)
+            (vault_src / "notes.md").write_text(
+                "# Summary\nProjectKestrel and CliOnlyToken and LaterRotateToken.\n",
+                encoding="utf-8",
+            )
+            (vault_src / "health").mkdir()
+            (vault_src / "health" / "allowed-strict.md").write_text(
+                "---\nsensitivity: strict\n---\nAllowed strict note for ProjectKestrel.\n",
+                encoding="utf-8",
+            )
+            (vault_src / "health" / "blocked-strict.md").write_text(
+                "---\nsensitivity: strict\n---\nPrivate strict blood panel.\n",
+                encoding="utf-8",
+            )
+
+            # 2. Dangling symlink at control_settings_path must fail closed on read and in CLI.
+            dangling_link = root / "dangling-settings.json"
+            dangling_link.symlink_to(root / "missing-target.json")
+            with self.assertRaises(TelemetrySecurityError):
+                v2_cli._load_persisted_control_settings(dangling_link)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_sym = cli.main([
+                    "mirror", "list",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(dangling_link),
+                ])
+            self.assertNotEqual(rc_sym, 0)
+
+            # 3. Persist Control Center settings and run mirror onboard WITHOUT --mirrors-root (using env var).
+            store = ControlCenterStore(path=settings_path)
+            store.update({
+                "custom_strip_terms": ["ProjectKestrel"],
+                "mirror_exclude_strict": True,
+                "mirror_strict_allowlist": ["health/allowed-strict.md"],
+            })
+
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_onb = io.StringIO()
+                with redirect_stdout(out_onb):
+                    rc_onb = cli.main([
+                        "mirror", "onboard", str(vault_src),
+                        "--project-id", "env-vault",
+                        "--profile", "vault",
+                        "--strip", "CliOnlyToken",
+                        "--settings-path", str(settings_path),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+            self.assertEqual(rc_onb, 0)
+            onb_data = json.loads(out_onb.getvalue())
+            mirror_dir = mirrors_root / "worktrees" / "env-vault"
+            self.assertTrue(mirror_dir.is_dir(), "AI_PRIVACY_KIT_MIRRORS_ROOT must be honored by mirror onboard")
+            notes_mirrored = (mirror_dir / "notes.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", notes_mirrored)
+            self.assertNotIn("CliOnlyToken", notes_mirrored)
+            self.assertIn("LaterRotateToken", notes_mirrored)
+            # Allowlisted strict note synced, non-allowlisted strict note excluded
+            allowed_mirrored = (mirror_dir / "health" / "allowed-strict.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", allowed_mirrored)
+            self.assertIn("Allowed strict note", allowed_mirrored)
+            blocked_mirrored = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
+            self.assertNotIn("blood panel", blocked_mirrored)
+            self.assertEqual(onb_data["sync"]["strict_excluded_count"], 1)
+
+            # 3b. Explicit --include-strict overrides persisted mirror_exclude_strict=True on onboard.
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_inc = io.StringIO()
+                with redirect_stdout(out_inc):
+                    rc_inc = cli.main([
+                        "mirror", "onboard", str(vault_src),
+                        "--project-id", "env-vault-inc",
+                        "--profile", "vault",
+                        "--include-strict",
+                        "--settings-path", str(settings_path),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+            self.assertEqual(rc_inc, 0)
+            self.assertEqual(json.loads(out_inc.getvalue())["sync"]["strict_excluded_count"], 0)
+
+            # 4. Update persisted settings and run mirror rotate (also via AI_PRIVACY_KIT_MIRRORS_ROOT env).
+            store.update({
+                "custom_strip_terms": ["ProjectKestrel", "LaterRotateToken"],
+                "mirror_exclude_strict": False,
+            })
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_rot = io.StringIO()
+                with redirect_stdout(out_rot):
+                    rc_rot = cli.main([
+                        "mirror", "rotate",
+                        "--project-id", "env-vault",
+                        "--settings-path", str(settings_path),
+                        "--json",
+                    ])
+            self.assertEqual(rc_rot, 0)
+            rot_data = json.loads(out_rot.getvalue())
+            self.assertEqual(rot_data["strict_excluded_count"], 0)
+            notes_after_rotate = (mirror_dir / "notes.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", notes_after_rotate)
+            self.assertNotIn("LaterRotateToken", notes_after_rotate)
+            blocked_after_rotate = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
+            self.assertIn("blood panel", blocked_after_rotate)
+
 
 if __name__ == "__main__":
     unittest.main()

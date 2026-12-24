@@ -41,6 +41,7 @@ from gateway.core import control_center  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     _DASHBOARD_JS,
+    _sanitize_exported_control_state,
     build_synthetic_demo_entries,
     build_synthetic_shield_events,
     compute_dashboard_analytics,
@@ -248,7 +249,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_git_mode": {"off", "ask", "auto_commit", "auto_commit_and_push"},
         "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
         "sandbox_harness_mode": {"portable", "native_antigravity", "auto"},
-        "strict_file_policy": {"auto_local", "block_and_notify", "allow_masked"},
+        "strict_file_policy": {"auto_local", "block_and_notify", "route_zdr", "ask_case_by_case", "allow_masked"},
+        "reconciler_review_mode": {"auto", "always", "off"},
         "sandbox_max_wall_seconds": {120, 300, 900},
     }
     EXPECTED_SWITCHES = {
@@ -1308,6 +1310,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertGreaterEqual(len(demo_payload["control_state"]["strict_excluded_files"]), 2)
         self.assertIn("health/annual-blood-panel.md", demo_payload["control_state"]["strict_excluded_files"])
         self.assertEqual(demo_payload["control_state"]["settings"]["strict_file_policy"], "auto_local")
+        self.assertEqual(demo_payload["control_state"]["settings"]["reconciler_review_mode"], "auto")
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 900)
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_harness_mode"], "portable")
         self.assertEqual(demo_payload["control_state"]["settings"]["mirror_strict_allowlist"], [])
@@ -1319,7 +1322,10 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Sensitive / Health Files",
             "Answer locally on this Mac (Recommended)",
             "Hide & tell me",
+            "Route STRICT to ZDR API",
+            "Ask case by case",
             "Mask & allow cloud",
+            "Local Reconciler Review",
             "Strict File Exceptions",
             "Allow masked",
             "Keep strict",
@@ -1417,7 +1423,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
             )
             srv.start()
             try:
-                for route in ("/guide", "/architecture"):
+                for route in ("/guide", "/architecture", "/setup"):
                     st, hdrs, body = _http_call(srv, "GET", route)
                     self.assertEqual(st, 200, f"GET {route} must return 200")
                     self.assertIn("text/html", hdrs.get("content-type", ""))
@@ -1471,8 +1477,58 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     self.assertIn("application/json", hdrs_404.get("content-type", ""))
                     err_obj = json.loads(body_404.decode("utf-8"))
                     self.assertEqual(err_obj["error"]["code"], "not_found")
+
+                # Packaged wheel asset matches docs/architecture-guide.html byte-for-byte
+                # and serves cleanly when docs/ is absent (simulated wheel install).
+                docs_guide = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
+                pkg_guide = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
+                self.assertEqual(pkg_guide, docs_guide)
+                with mock.patch(
+                    "gateway.core.proxy._default_docs_guide_path",
+                    return_value=root / "nonexistent-docs" / "architecture-guide.html",
+                ):
+                    loaded_pkg = _load_architecture_guide_html()
+                    self.assertIsNotNone(loaded_pkg)
+                    assert loaded_pkg is not None
+                    self.assertEqual(loaded_pkg[0].encode("utf-8"), pkg_guide)
+                    st_setup, hdrs_setup, body_setup = _http_call(srv, "GET", "/setup")
+                    self.assertEqual(st_setup, 200)
+                    self.assertEqual(body_setup, pkg_guide)
+                    self.assertIn("script-src 'sha256-", hdrs_setup.get("content-security-policy", ""))
             finally:
                 srv.shutdown()
+
+    def test_sanitize_exported_control_state_strips_mirror_status(self) -> None:
+        raw_state = {
+            "settings": {
+                "posture": "balanced",
+                "custom_strip_terms": ["SecretClientAlpha"],
+                "mirror_strict_allowlist": ["health/annual-labs.md"],
+            },
+            "mirror_status": {
+                "last_sync_at": "2026-12-24T10:00:00Z",
+                "project_count": 1,
+                "projects": [
+                    {"name": "private-vault-alpha", "project_id": "private-vault-alpha", "status": "ready", "files": 12}
+                ],
+            },
+            "nested": {
+                "Mirror_Status": {"projects": [{"name": "nested-secret-repo"}]},
+                "safe_key": "ok",
+            },
+            "strict_excluded_files": ["health/private-note.md"],
+        }
+        cleaned = _sanitize_exported_control_state(raw_state)
+        self.assertNotIn("mirror_status", cleaned)
+        self.assertNotIn("Mirror_Status", cleaned["nested"])
+        self.assertEqual(cleaned["nested"]["safe_key"], "ok")
+        self.assertEqual(cleaned["settings"]["posture"], "balanced")
+        self.assertEqual(cleaned["settings"]["custom_strip_terms"], [])
+        self.assertEqual(cleaned["settings"]["mirror_strict_allowlist"], [])
+        self.assertEqual(cleaned["strict_excluded_files"], [])
+        serialized = json.dumps(cleaned)
+        self.assertNotIn("private-vault-alpha", serialized)
+        self.assertNotIn("nested-secret-repo", serialized)
 
 
 if __name__ == "__main__":

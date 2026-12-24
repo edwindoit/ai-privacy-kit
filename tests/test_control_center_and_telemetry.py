@@ -30,15 +30,18 @@ from gateway.core.control_center import (  # noqa: E402
     ControlCenterValidationError,
     HARD_LOCKED_STRIP_ENTITIES,
     NORMIE_PRESETS,
+    STRICT_FILE_POLICY_METADATA,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
     VALID_DESKTOP_CONTROL_MODES,
     VALID_NORMIE_PRESETS,
+    VALID_RECONCILER_REVIEW_MODES,
     VALID_SANDBOX_ACTION_APPROVALS,
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
     VALID_STRICT_FILE_POLICIES,
+    resolve_effective_strict_file_policy,
 )
 from gateway.core.telemetry import (  # noqa: E402
     AuditLedger,
@@ -66,6 +69,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(s.desktop_control_mode, "off")
         self.assertEqual(s.sandbox_max_wall_seconds, 900)
         self.assertEqual(s.strict_file_policy, "auto_local")
+        self.assertEqual(s.reconciler_review_mode, "auto")
         self.assertEqual(s.mirror_strict_allowlist, ())
         self.assertEqual(s.normie_preset, "balanced")
 
@@ -83,6 +87,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(restored.desktop_control_mode, s.desktop_control_mode)
         self.assertEqual(restored.sandbox_max_wall_seconds, 900)
         self.assertEqual(restored.strict_file_policy, "auto_local")
+        self.assertEqual(restored.reconciler_review_mode, "auto")
         self.assertEqual(restored.mirror_strict_allowlist, ())
 
     def test_backwards_compatibility_with_legacy_settings_json(self) -> None:
@@ -107,6 +112,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(loaded.desktop_control_mode, "off")
         self.assertEqual(loaded.sandbox_max_wall_seconds, 900)
         self.assertEqual(loaded.strict_file_policy, "auto_local")
+        self.assertEqual(loaded.reconciler_review_mode, "auto")
         self.assertEqual(loaded.mirror_strict_allowlist, ())
 
     def test_wall_clock_strict_policy_and_allowlist_validation(self) -> None:
@@ -118,22 +124,78 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_sec!r}"):
                 ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": bad_sec})
 
-        # Valid strict_file_policy values
+        # Valid strict_file_policy values (including explicit route_zdr and ask_case_by_case opt-ins)
+        self.assertEqual(
+            set(VALID_STRICT_FILE_POLICIES),
+            {"auto_local", "block_and_notify", "route_zdr", "ask_case_by_case", "allow_masked"},
+        )
+        self.assertEqual(set(STRICT_FILE_POLICY_METADATA.keys()), set(VALID_STRICT_FILE_POLICIES))
+        self.assertTrue(STRICT_FILE_POLICY_METADATA["route_zdr"]["explicit_opt_in"])
+        self.assertTrue(STRICT_FILE_POLICY_METADATA["ask_case_by_case"]["explicit_opt_in"])
         for pol in VALID_STRICT_FILE_POLICIES:
             cfg = ControlCenterSettings.from_dict({"strict_file_policy": pol})
             self.assertEqual(cfg.strict_file_policy, pol)
-        for bad_pol in ("send_raw", "", 42):
+            self.assertEqual(ControlCenterSettings.from_dict(cfg.to_dict()).strict_file_policy, pol)
+        for bad_pol in ("send_raw", "", 42, None, True):
             with self.assertRaises(ControlCenterValidationError):
                 ControlCenterSettings.from_dict({"strict_file_policy": bad_pol})
 
-        # Lockdown clamps allow_masked -> auto_local
-        locked = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": "allow_masked"})
-        self.assertEqual(locked.strict_file_policy, "auto_local")
+        # Lockdown clamps cloud-capable strict_file_policy options -> block_and_notify
+        for cloud_pol in ("allow_masked", "route_zdr", "ask_case_by_case"):
+            locked = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": cloud_pol})
+            self.assertEqual(locked.strict_file_policy, "block_and_notify", cloud_pol)
+        locked_local = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": "auto_local"})
+        self.assertEqual(locked_local.strict_file_policy, "auto_local")
 
-        # Normie presets all default coherently to strict_file_policy="auto_local"
-        for preset_id in VALID_NORMIE_PRESETS:
-            p_cfg = ControlCenterSettings.default_for_preset(preset_id)
-            self.assertEqual(p_cfg.strict_file_policy, "auto_local", preset_id)
+        # route_zdr fails closed unless BOTH openweight_zdr_enabled=True AND zdr_upstream_configured=True
+        zdr_off = ControlCenterSettings.from_dict({"strict_file_policy": "route_zdr", "openweight_zdr_enabled": False})
+        self.assertEqual(zdr_off.effective_strict_file_policy(zdr_upstream_configured=True), "block_and_notify")
+        self.assertEqual(resolve_effective_strict_file_policy(zdr_off, zdr_upstream_configured=False), "block_and_notify")
+
+        zdr_on_no_upstream = ControlCenterSettings.from_dict(
+            {"strict_file_policy": "route_zdr", "openweight_zdr_enabled": True, "openweight_zdr_model": "z-ai/glm-5.3"}
+        )
+        self.assertEqual(zdr_on_no_upstream.effective_strict_file_policy(zdr_upstream_configured=False), "block_and_notify")
+        self.assertEqual(zdr_on_no_upstream.effective_strict_file_policy(zdr_upstream_configured=True), "route_zdr")
+
+        # Default ZDR without strict_file_policy="route_zdr" keeps STRICT files local/blocked
+        zdr_default = ControlCenterSettings.from_dict({"openweight_zdr_enabled": True})
+        self.assertEqual(zdr_default.strict_file_policy, "auto_local")
+        self.assertEqual(zdr_default.effective_strict_file_policy(zdr_upstream_configured=True), "auto_local")
+
+        # Presets: maximum_privacy & strict default to block_and_notify + always; balanced & full_assistant -> auto_local + auto
+        self.assertEqual(ControlCenterSettings.default_for_preset("maximum_privacy").strict_file_policy, "block_and_notify")
+        self.assertEqual(ControlCenterSettings.default_for_posture("strict").strict_file_policy, "block_and_notify")
+        self.assertEqual(ControlCenterSettings.default_for_preset("balanced").strict_file_policy, "auto_local")
+        self.assertEqual(ControlCenterSettings.default_for_preset("full_assistant").strict_file_policy, "auto_local")
+
+        # reconciler_review_mode validation, preset defaults, and persistence round-trip
+        self.assertEqual(VALID_RECONCILER_REVIEW_MODES, ("off", "auto", "always"))
+        self.assertEqual(ControlCenterSettings.default_for_preset("maximum_privacy").reconciler_review_mode, "always")
+        self.assertEqual(ControlCenterSettings.default_for_posture("lockdown").reconciler_review_mode, "always")
+        self.assertEqual(ControlCenterSettings.default_for_posture("strict").reconciler_review_mode, "always")
+        self.assertEqual(ControlCenterSettings.default_for_preset("balanced").reconciler_review_mode, "auto")
+        self.assertEqual(ControlCenterSettings.default_for_preset("full_assistant").reconciler_review_mode, "auto")
+        for rec_mode in VALID_RECONCILER_REVIEW_MODES:
+            cfg_rec = ControlCenterSettings.from_dict({"reconciler_review_mode": rec_mode})
+            self.assertEqual(cfg_rec.reconciler_review_mode, rec_mode)
+            self.assertEqual(ControlCenterSettings.from_dict(cfg_rec.to_dict()).reconciler_review_mode, rec_mode)
+        for bad_rec in ("never", "manual", "", 99, None, False):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_rec!r}"):
+                ControlCenterSettings.from_dict({"reconciler_review_mode": bad_rec})
+        with tempfile.TemporaryDirectory() as td:
+            store_path = Path(td) / "cc-roundtrip.json"
+            st1 = ControlCenterStore(path=store_path)
+            st1.update({"reconciler_review_mode": "off", "strict_file_policy": "ask_case_by_case"})
+            st2 = ControlCenterStore(path=store_path)
+            self.assertEqual(st2.get().reconciler_review_mode, "off")
+            self.assertEqual(st2.get().strict_file_policy, "ask_case_by_case")
+
+            # Dangling symlink at control_settings_path must fail closed on read (never silently return defaults).
+            dangling_path = Path(td) / "dangling-cc.json"
+            dangling_path.symlink_to(Path(td) / "does-not-exist.json")
+            with self.assertRaises(TelemetrySecurityError):
+                ControlCenterStore(path=dangling_path)
 
         # Valid mirror_strict_allowlist normalization and deduplication
         allow_cfg = ControlCenterSettings.from_dict(

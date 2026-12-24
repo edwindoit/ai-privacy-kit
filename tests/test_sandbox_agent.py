@@ -1524,6 +1524,27 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertEqual(sb_cfg.max_wall_seconds, 180.0)
             self.assertEqual(sb_cfg.strict_file_policy, "block_and_notify")
 
+            # route_zdr fails closed to block_and_notify unless BOTH openweight_zdr_enabled AND zdr_upstream_configured
+            cc_zdr_off = ControlCenterSettings(strict_file_policy="route_zdr", openweight_zdr_enabled=False)
+            self.assertEqual(
+                SandboxAgentConfig.from_control_center(cc_zdr_off, zdr_upstream_configured=True).strict_file_policy,
+                "block_and_notify",
+            )
+            cc_zdr_on = ControlCenterSettings(strict_file_policy="route_zdr", openweight_zdr_enabled=True)
+            self.assertEqual(
+                SandboxAgentConfig.from_control_center(cc_zdr_on, zdr_upstream_configured=False).strict_file_policy,
+                "block_and_notify",
+            )
+            self.assertEqual(
+                SandboxAgentConfig.from_control_center(cc_zdr_on, zdr_upstream_configured=True).strict_file_policy,
+                "route_zdr",
+            )
+            cc_ask = ControlCenterSettings(strict_file_policy="ask_case_by_case")
+            self.assertEqual(
+                SandboxAgentConfig.from_control_center(cc_ask).strict_file_policy,
+                "ask_case_by_case",
+            )
+
             # 1. Mid-loop read_file hitting a STRICT stub under strict_file_policy='auto_local':
             #    invokes local_strict_fallback_fn(original_prompt, strict_hits) immediately,
             #    stops burning cloud turns, and never sends strict content to cloud!

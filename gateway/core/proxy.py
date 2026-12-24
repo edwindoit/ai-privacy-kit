@@ -25,9 +25,11 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import hashlib
 import hmac
 import http.server
+import importlib.resources
 import ipaddress
 import json
 import math
@@ -237,21 +239,17 @@ def _architecture_guide_csp_header(html_doc: str) -> str:
     )
 
 
-def _load_architecture_guide_html(
-    guide_path: Path | None = None,
+def _default_docs_guide_path() -> Path:
+    """Return the canonical git-checkout path to ``docs/architecture-guide.html``."""
+    return Path(__file__).resolve().parents[2] / "docs" / "architecture-guide.html"
+
+
+def _load_guide_from_path(
+    target: Path,
     *,
     max_bytes: int = DEFAULT_MAX_GUIDE_HTML_BYTES,
 ) -> tuple[str, str] | None:
-    """Safely load ``docs/architecture-guide.html`` via ``O_RDONLY | O_NOFOLLOW`` + ``fstat``.
-
-    Returns ``(html_doc, csp_header)`` or ``None`` if the file is absent, non-regular,
-    a symlink, oversized, or invalid UTF-8.
-    """
-    target = (
-        guide_path
-        if guide_path is not None
-        else Path(__file__).resolve().parents[2] / "docs" / "architecture-guide.html"
-    )
+    """Safely read one guide HTML file via ``O_RDONLY | O_NOFOLLOW`` + ``fstat``."""
     try:
         parent_fd, leaf_name = open_parent_dir_nofollow(
             target,
@@ -297,6 +295,186 @@ def _load_architecture_guide_html(
     except UnicodeDecodeError:
         return None
     return html_doc, _architecture_guide_csp_header(html_doc)
+
+
+def _load_packaged_architecture_guide_html(
+    *,
+    max_bytes: int = DEFAULT_MAX_GUIDE_HTML_BYTES,
+) -> tuple[str, str] | None:
+    """Load the wheel-bundled ``gateway/assets/architecture-guide.html`` safely."""
+    try:
+        resource = importlib.resources.files("gateway").joinpath("assets/architecture-guide.html")
+    except Exception:
+        return None
+    if isinstance(resource, Path):
+        return _load_guide_from_path(resource, max_bytes=max_bytes)
+    try:
+        with resource.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        html_doc = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return html_doc, _architecture_guide_csp_header(html_doc)
+
+
+def _load_architecture_guide_html(
+    guide_path: Path | None = None,
+    *,
+    max_bytes: int = DEFAULT_MAX_GUIDE_HTML_BYTES,
+) -> tuple[str, str] | None:
+    """Safely load the architecture guide HTML and strict SHA-256 CSP header.
+
+    When ``guide_path`` is explicit, reads only that path via ``O_RDONLY | O_NOFOLLOW``.
+    Otherwise checks ``docs/architecture-guide.html`` in a git checkout first, then
+    falls back to the packaged ``gateway/assets/architecture-guide.html`` wheel asset.
+    """
+    if guide_path is not None:
+        return _load_guide_from_path(guide_path, max_bytes=max_bytes)
+    loaded = _load_guide_from_path(_default_docs_guide_path(), max_bytes=max_bytes)
+    if loaded is not None:
+        return loaded
+    return _load_packaged_architecture_guide_html(max_bytes=max_bytes)
+
+
+_ISO8601_TIMESTAMP_RE = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"
+)
+_MIRROR_STATUS_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"(?:^|[\s'\"(\[])[A-Za-z]:")
+
+
+def _sanitize_mirror_ident(raw: Any, *, max_length: int = 80) -> str:
+    """Validate and return a safe non-path mirror identifier, or '' if unsafe."""
+    if not isinstance(raw, str):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or len(cleaned) > max_length
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "~" in cleaned
+        or ".." in cleaned
+        or _WIN_DRIVE_PREFIX_RE.search(cleaned)
+    ):
+        return ""
+    safe = sanitize_audit_text(cleaned, max_length=max_length).strip()
+    if (
+        not safe
+        or "/" in safe
+        or "\\" in safe
+        or "~" in safe
+        or ".." in safe
+        or _WIN_DRIVE_PREFIX_RE.search(safe)
+    ):
+        return ""
+    return safe
+
+
+def _sanitize_mirror_status_token(raw: Any, *, default: str) -> str:
+    """Restrict mirror status to a safe non-path token."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        return "unknown"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "unknown"
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    low = cleaned.lower()
+    if _MIRROR_STATUS_TOKEN_RE.fullmatch(low):
+        return low
+    return "unknown"
+
+
+def _sanitize_iso8601_timestamp(raw: Any) -> str:
+    """Validate a strict ISO-8601 timestamp with timezone, or return ''."""
+    if not isinstance(raw, str):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 40 or not _ISO8601_TIMESTAMP_RE.fullmatch(cleaned):
+        return ""
+    iso_for_parse = re.sub(r"(\.\d{6})\d+", r"\1", cleaned)
+    try:
+        datetime.fromisoformat(iso_for_parse)
+    except ValueError:
+        return ""
+    return cleaned
+
+
+def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
+    """Normalize and sanitize read-only mirror status metadata (zero raw paths or secrets)."""
+    if raw is None:
+        return None
+    raw_projects: Sequence[Any] = ()
+    top_last_sync = ""
+    if isinstance(raw, Mapping):
+        cand = raw.get("projects")
+        if isinstance(cand, Sequence) and not isinstance(cand, (str, bytes, bytearray)):
+            raw_projects = cand
+        top_last_sync = _sanitize_iso8601_timestamp(raw.get("last_sync_at"))
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        raw_projects = raw
+    else:
+        return None
+
+    projects: list[dict[str, Any]] = []
+    for item in raw_projects:
+        if len(projects) >= 50:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        clean_name = _sanitize_mirror_ident(item.get("name"))
+        clean_pid = _sanitize_mirror_ident(item.get("project_id"))
+        if not clean_name and not clean_pid:
+            continue
+        if not clean_name:
+            clean_name = clean_pid
+        if not clean_pid:
+            clean_pid = clean_name
+        clean_item_ts = _sanitize_iso8601_timestamp(item.get("last_sync_at"))
+        default_status = "ready" if clean_item_ts else "onboarded"
+        clean_status = _sanitize_mirror_status_token(item.get("status"), default=default_status)
+        raw_files = item.get("files") if item.get("files") is not None else item.get("files_synced", 0)
+        entry: dict[str, Any] = {
+            "name": clean_name,
+            "project_id": clean_pid,
+            "status": clean_status,
+            "files": _safe_nonneg_int(raw_files),
+            "strict_excluded_count": _safe_nonneg_int(item.get("strict_excluded_count", 0)),
+            "blocked_files_count": _safe_nonneg_int(item.get("blocked_files_count", 0)),
+        }
+        prof = str(item.get("profile") or "").strip().lower()
+        if prof in ("vault", "code"):
+            entry["profile"] = prof
+        mode_v = str(item.get("mode") or "").strip().lower()
+        if mode_v in ("persistent", "ephemeral"):
+            entry["mode"] = mode_v
+        if clean_item_ts:
+            entry["last_sync_at"] = clean_item_ts
+        projects.append(entry)
+
+    last_sync_at = top_last_sync or max(
+        (str(p.get("last_sync_at") or "") for p in projects),
+        default="",
+    )
+    return {
+        "projects": projects,
+        "last_sync_at": last_sync_at,
+        "project_count": len(projects),
+    }
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -1438,6 +1616,7 @@ class _ProxyRuntimeState:
     last_model_health: dict[str, Any] = field(default_factory=dict)
     shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None
     strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None
+    mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None
     expose_local_shield_originals: bool = False
     settings_modified: bool = False
 
@@ -1786,6 +1965,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/audit/dashboard",
             "/guide",
             "/architecture",
+            "/setup",
             "/v1/control/state",
             "/v1/control/models/probe",
         ):
@@ -1968,6 +2148,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     strict_excluded_files.sort()
             except Exception:
                 strict_excluded_files = []
+        mirror_status: dict[str, Any] | None = None
+        if self._state.mirror_status_provider is not None:
+            try:
+                raw_ms = self._state.mirror_status_provider()
+                mirror_status = _sanitize_mirror_status(raw_ms)
+                if mirror_status is None:
+                    mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
+            except Exception:
+                mirror_status = {"projects": [], "last_sync_at": "", "project_count": 0}
         recs = compute_recommendations(
             analytics,
             settings,
@@ -2013,6 +2202,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "history_count": self._state.control_store.history_count(),
             "shadow_ab_summary": shadow_summary,
             "strict_excluded_files": strict_excluded_files,
+            "mirror_status": mirror_status,
             "shield_events": shield_events_out,
         }
 
@@ -2086,7 +2276,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
 
-                if route_path in ("/guide", "/architecture"):
+                if route_path in ("/guide", "/architecture", "/setup"):
                     loaded = _load_architecture_guide_html()
                     if loaded is None:
                         raise _HttpRequestError(
@@ -2339,6 +2529,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/audit/dashboard",
                     "/guide",
                     "/architecture",
+                    "/setup",
                     "/v1/control/state",
                     "/v1/control/models/probe",
                 ):
@@ -3553,6 +3744,7 @@ class PrivacyProxyServer:
         models_catalog: Mapping[str, Sequence[str]] | None = None,
         shadow_ab_summary_provider: Callable[[], Mapping[str, Any] | None] | None = None,
         strict_excluded_files_provider: Callable[[], Sequence[str]] | None = None,
+        mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
         expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
@@ -3648,6 +3840,7 @@ class PrivacyProxyServer:
             models_catalog=resolved_catalog,
             shadow_ab_summary_provider=shadow_ab_summary_provider,
             strict_excluded_files_provider=strict_excluded_files_provider,
+            mirror_status_provider=mirror_status_provider,
             expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None

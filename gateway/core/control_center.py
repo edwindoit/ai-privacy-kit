@@ -120,7 +120,47 @@ VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
     "interactive_auto",
 )
 VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
-VALID_STRICT_FILE_POLICIES: tuple[str, ...] = ("auto_local", "block_and_notify", "allow_masked")
+VALID_STRICT_FILE_POLICIES: tuple[str, ...] = (
+    "auto_local",
+    "block_and_notify",
+    "route_zdr",
+    "ask_case_by_case",
+    "allow_masked",
+)
+VALID_RECONCILER_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always")
+STRICT_FILE_POLICY_METADATA: dict[str, dict[str, Any]] = {
+    "block_and_notify": {
+        "label": "Block & notify",
+        "egress": "0_cloud_bytes",
+        "explicit_opt_in": False,
+        "summary": "Blocks matching STRICT files and lists which files matched (default in maximum_privacy and strict).",
+    },
+    "auto_local": {
+        "label": "Answer locally on device",
+        "egress": "0_cloud_bytes",
+        "explicit_opt_in": False,
+        "summary": "Routes matching STRICT files to the local on-device LLM with 0 cloud bytes (default in balanced and full_assistant).",
+    },
+    "route_zdr": {
+        "label": "Route STRICT to ZDR API",
+        "egress": "zdr_cloud_opt_in",
+        "explicit_opt_in": True,
+        "requires_zdr": True,
+        "summary": "Explicit opt-in: routes matching STRICT files to a configured Zero-Data-Retention API when openweight_zdr_enabled is True; fails closed if ZDR is not enabled or configured.",
+    },
+    "ask_case_by_case": {
+        "label": "Ask case by case",
+        "egress": "approval_required",
+        "explicit_opt_in": True,
+        "summary": "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send (distinct from allow_masked).",
+    },
+    "allow_masked": {
+        "label": "Mask & allow cloud",
+        "egress": "masked_cloud",
+        "explicit_opt_in": True,
+        "summary": "Masks personal identifiers before cloud handoff while keeping secrets, IBANs, IDs, cards, and local paths permanently blocked.",
+    },
+}
 VALID_NORMIE_PRESETS: tuple[str, ...] = ("maximum_privacy", "balanced", "full_assistant")
 PRESET_POSTURE_ALIASES: dict[str, str] = {
     "maximum_privacy": "lockdown",
@@ -160,7 +200,7 @@ THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
         "title": "Option 2 · Private Open-Weight (ZDR)",
         "badge": "ZDR · No Training",
         "privacy_grade": "Strong (7.5/10)",
-        "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes) sent to Zero-Data-Retention open-weight inference.",
+        "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
         "best_for": (
             "Fast self-contained prose, editing & launch copy",
             "Low-cost quick queries without placeholder masking friction",
@@ -198,11 +238,11 @@ DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
     {
         "surface": "STRICT Personal / Health Notes",
         "local": "7.0/10 · 0 B · $0",
-        "openweight_zdr": "Blocked (Policy)",
+        "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)",
         "masked_frontier": "Auto-routed -> Local 0 B",
         "winner": "local_only",
         "winner_label": "Option 1 · Local 0 B",
-        "guidance": "Always keep STRICT records on-device; never upload to remote open-weight or frontier APIs.",
+        "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled.",
     },
     {
         "surface": "Multi-Repo Coding & Infra",
@@ -309,7 +349,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "off",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": False,
-        "strict_file_policy": "auto_local",
+        "strict_file_policy": "block_and_notify",
+        "reconciler_review_mode": "always",
         "comms_personal_mode": "off",
         "browser_interaction_mode": "off",
         "desktop_control_mode": "off",
@@ -342,7 +383,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": True,
-        "strict_file_policy": "auto_local",
+        "strict_file_policy": "block_and_notify",
+        "reconciler_review_mode": "always",
         "comms_personal_mode": "ask_first",
         "browser_interaction_mode": "read_only",
         "desktop_control_mode": "off",
@@ -376,6 +418,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
         "strict_file_policy": "auto_local",
+        "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
         "browser_interaction_mode": "read_only",
         "desktop_control_mode": "off",
@@ -409,6 +452,7 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
         "strict_file_policy": "auto_local",
+        "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
         "browser_interaction_mode": "interactive_confirm",
         "desktop_control_mode": "interactive_confirm",
@@ -444,7 +488,8 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_action_approval": "ask_always",
             "sandbox_harness_mode": "portable",
             "mirror_auto_onboard_projects": False,
-            "strict_file_policy": "auto_local",
+            "strict_file_policy": "block_and_notify",
+            "reconciler_review_mode": "always",
             "comms_personal_mode": "off",
             "browser_interaction_mode": "off",
             "desktop_control_mode": "off",
@@ -473,6 +518,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_action_approval": "auto_safe",
             "mirror_auto_onboard_projects": True,
             "strict_file_policy": "auto_local",
+            "reconciler_review_mode": "auto",
             "comms_personal_mode": "on_demand",
             "browser_interaction_mode": "read_only",
             "desktop_control_mode": "off",
@@ -501,6 +547,7 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "sandbox_action_approval": "auto_safe",
             "mirror_auto_onboard_projects": True,
             "strict_file_policy": "auto_local",
+            "reconciler_review_mode": "auto",
             "comms_personal_mode": "on_demand",
             "browser_interaction_mode": "interactive_confirm",
             "desktop_control_mode": "interactive_confirm",
@@ -760,6 +807,7 @@ class ControlCenterSettings:
     mirror_auto_onboard_projects: bool = True
     mirror_strict_allowlist: tuple[str, ...] = ()
     strict_file_policy: str = "auto_local"
+    reconciler_review_mode: str = "auto"
     sandbox_allow_edits: bool = True
     sandbox_edit_approval: str = "ask"
     sandbox_allow_exec: bool = True
@@ -949,6 +997,15 @@ class ControlCenterSettings:
                 f"expected one of: {', '.join(VALID_STRICT_FILE_POLICIES)}."
             )
         object.__setattr__(self, "strict_file_policy", sf_policy)
+        if not isinstance(self.reconciler_review_mode, str):
+            raise ControlCenterValidationError("reconciler_review_mode must be a string.")
+        rec_mode = self.reconciler_review_mode.strip().lower()
+        if rec_mode not in VALID_RECONCILER_REVIEW_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid reconciler_review_mode {self.reconciler_review_mode!r}; "
+                f"expected one of: {', '.join(VALID_RECONCILER_REVIEW_MODES)}."
+            )
+        object.__setattr__(self, "reconciler_review_mode", rec_mode)
         object.__setattr__(
             self,
             "mirror_strict_allowlist",
@@ -1084,8 +1141,15 @@ class ControlCenterSettings:
             object.__setattr__(self, "sandbox_harness_mode", "portable")
             object.__setattr__(self, "preferred_privacy_option", "local_only")
             object.__setattr__(self, "openweight_zdr_enabled", False)
-            if self.strict_file_policy == "allow_masked":
-                object.__setattr__(self, "strict_file_policy", "auto_local")
+            if self.strict_file_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
+                object.__setattr__(self, "strict_file_policy", "block_and_notify")
+
+    def effective_strict_file_policy(self, *, zdr_upstream_configured: bool = False) -> str:
+        """Resolve runtime `strict_file_policy` fail-closed when ZDR is disabled/unconfigured."""
+        return resolve_effective_strict_file_policy(
+            self,
+            zdr_upstream_configured=zdr_upstream_configured,
+        )
 
     @property
     def normie_preset(self) -> str:
@@ -1168,6 +1232,7 @@ class ControlCenterSettings:
             mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
             mirror_strict_allowlist=src.mirror_strict_allowlist,
             strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
+            reconciler_review_mode=p.get("reconciler_review_mode", src.reconciler_review_mode),
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
             sandbox_edit_approval=p.get("sandbox_edit_approval", src.sandbox_edit_approval),
             sandbox_allow_exec=p.get("sandbox_allow_exec", src.sandbox_allow_exec),
@@ -1228,6 +1293,7 @@ class ControlCenterSettings:
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
             "strict_file_policy": self.strict_file_policy,
+            "reconciler_review_mode": self.reconciler_review_mode,
             "sandbox_allow_edits": self.sandbox_allow_edits,
             "sandbox_edit_approval": self.sandbox_edit_approval,
             "sandbox_allow_exec": self.sandbox_allow_exec,
@@ -1316,6 +1382,7 @@ class ControlCenterSettings:
             "mirror_auto_onboard_projects",
             "mirror_strict_allowlist",
             "strict_file_policy",
+            "reconciler_review_mode",
             "sandbox_allow_edits",
             "sandbox_edit_approval",
             "sandbox_allow_exec",
@@ -1435,8 +1502,19 @@ class ControlCenterStore:
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._current: ControlCenterSettings = self._defaults
-        if self._path is not None and self._path.exists():
-            self._load_locked()
+        if self._path is not None:
+            should_load = False
+            try:
+                os.lstat(self._path)
+                should_load = True
+            except FileNotFoundError:
+                should_load = False
+            except OSError as exc:
+                raise TelemetrySecurityError(
+                    f"Refusing to inspect control center settings {self._path}: {exc}"
+                ) from exc
+            if should_load:
+                self._load_locked()
 
     @property
     def path(self) -> Path | None:
@@ -2396,6 +2474,25 @@ def compute_recommendations(
             }
         )
 
+    # 5b. Explicit route_zdr selected while openweight_zdr_enabled is off -> fail-closed advisory.
+    if settings.strict_file_policy == "route_zdr" and not settings.openweight_zdr_enabled:
+        recs.append(
+            {
+                "id": "strict_route_zdr_disabled",
+                "severity": "medium",
+                "category": "privacy_rules",
+                "title": "STRICT ZDR routing is selected, but Zero-Data-Retention cloud is off",
+                "detail": (
+                    "strict_file_policy is set to 'route_zdr', but Private Open-Weight (ZDR) is currently "
+                    "disabled. STRICT files fail closed (blocked) until ZDR is enabled and configured, or "
+                    "you switch back to 'auto_local' / 'block_and_notify'."
+                ),
+                "impact": "Clarifies why STRICT files stay blocked until ZDR is explicitly enabled.",
+                "action_label": "Use Local On-Device for STRICT",
+                "patch": {"strict_file_policy": "auto_local"},
+            }
+        )
+
     # 6. Local model endpoint health advisories.
     if isinstance(health_status, Mapping):
         for key, label in (
@@ -2513,6 +2610,41 @@ def is_local_only_lockdown(settings: ControlCenterSettings | Mapping[str, Any] |
     )
 
 
+def resolve_effective_strict_file_policy(
+    settings: ControlCenterSettings | Mapping[str, Any] | Any,
+    *,
+    zdr_upstream_configured: bool = False,
+) -> str:
+    """Resolve effective runtime `strict_file_policy` fail-closed.
+
+    - Under local-only lockdown, any cloud-capable policy (`allow_masked`, `route_zdr`,
+      `ask_case_by_case`) fails closed to `block_and_notify`.
+    - `route_zdr` is an explicit opt-in that requires BOTH `openweight_zdr_enabled=True`
+      (with a non-empty `openweight_zdr_model`) AND `zdr_upstream_configured=True`;
+      otherwise it fails closed to `block_and_notify`.
+    """
+    if isinstance(settings, Mapping):
+        raw_policy = str(settings.get("strict_file_policy") or "auto_local").strip().lower()
+        zdr_enabled = bool(settings.get("openweight_zdr_enabled", False))
+        zdr_model = str(settings.get("openweight_zdr_model") or "").strip()
+    else:
+        raw_policy = str(getattr(settings, "strict_file_policy", "auto_local") or "auto_local").strip().lower()
+        zdr_enabled = bool(getattr(settings, "openweight_zdr_enabled", False))
+        zdr_model = str(getattr(settings, "openweight_zdr_model", "") or "").strip()
+
+    if raw_policy not in VALID_STRICT_FILE_POLICIES:
+        return "block_and_notify"
+    if is_local_only_lockdown(settings):
+        if raw_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
+            return "block_and_notify"
+        return raw_policy
+    if raw_policy == "route_zdr":
+        if not (zdr_enabled and zdr_model and zdr_upstream_configured):
+            return "block_and_notify"
+        return "route_zdr"
+    return raw_policy
+
+
 def build_privacy_advisor_payload(
     settings: ControlCenterSettings,
     *,
@@ -2566,6 +2698,7 @@ __all__ = [
     "NORMIE_PRESETS",
     "POSTURE_PRESETS",
     "PRESET_POSTURE_ALIASES",
+    "STRICT_FILE_POLICY_METADATA",
     "SYNTHETIC_AB_SCENARIOS",
     "THREE_OPTION_TIERS",
     "TUNABLE_ENTITY_LABELS",
@@ -2576,6 +2709,7 @@ __all__ = [
     "VALID_NORMIE_PRESETS",
     "VALID_POSTURES",
     "VALID_PRIVACY_OPTIONS",
+    "VALID_RECONCILER_REVIEW_MODES",
     "VALID_SANDBOX_ACTION_APPROVALS",
     "VALID_SANDBOX_EDIT_APPROVALS",
     "VALID_SANDBOX_GIT_MODES",
@@ -2586,6 +2720,7 @@ __all__ = [
     "compute_recommendations",
     "is_local_only_lockdown",
     "probe_local_endpoints",
+    "resolve_effective_strict_file_policy",
     "run_ab_comparison",
     "run_privacy_sandbox",
 ]
