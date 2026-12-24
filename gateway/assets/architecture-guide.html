@@ -562,7 +562,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     <details><summary><span data-ic="ask"></span>How can I check that it works?</summary><div class="ans">
       <p>Open the mirror folder and read exactly what the agent reads. After a real question, open “What Privacy Shield Hid” in the dashboard. You can also paste made-up text in the dashboard test box, which sends nothing.</p></div></details>
 
-    <details class="tech" id="tech"><summary><span data-ic="gear"></span>Under the hood: Technical module reference (22 modules, 11 tools)</summary><div id="ref"></div></details>
+    <details class="tech" id="tech"><summary><span data-ic="gear"></span>Under the hood: Technical module reference (22 modules, 12 tools)</summary><div id="ref"></div></details>
   </section>
   </main>
   <footer><span data-demo>All names, files and counts here are made up.</span><span data-live>The people and messages in the examples are made up.</span> Placeholders are shortened: the real form is <code>&lt;&lt;PERSON_…_1&gt;&gt;</code> with a random session code.</footer>
@@ -610,8 +610,8 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     bridge: ["Why a local bridge?", "Hosted aggregators route all your Gmail, Slack and WhatsApp through one third-party cloud company.", "A local bridge like Omnilord pulls messages straight to your device via direct, non-AI pathways first. So only your local masker or local model reads them."],
     threads: ["Past AI threads", "Finds earlier AI chats, so you do not have to explain things twice. You choose which history to connect. Results are masked."],
     act: ["Common built-in actions", "These are just the common starter hooks that come out of the box: run_tests, run_verify, create_task and update_task. They run on your real project, outside the Sandbox. Add your own below.", "Your host setup links them to your test runner and task app. Until then, each action is saved as a proposal.", "Commits and pushes have their own setting in step 7."],
-    mcp: ["Privacy MCP server", "privacy-gateway-v2 mcp starts a small local server. Your app gets 11 masked tools from it. It uses the settings and folders that you saved here.", "It runs on your device and has no network port."],
-    own: ["Your own connectors and actions", "A connector plugs your function into one of the 11 fixed tool names, such as search_comms. An action goes through propose_action with a name you choose.", "Your own action names always wait for your OK, also on Auto-safe. Your host setup runs them after you approve."],
+    mcp: ["Privacy MCP server", "privacy-gateway-v2 mcp starts a small local server. Your app gets 12 masked tools from it. It uses the settings and folders that you saved here.", "It runs on your device and has no network port."],
+    own: ["Your own connectors and actions", "A connector plugs your function into one of the 12 fixed tool names, such as search_comms. An action goes through propose_action with a name you choose.", "Your own action names always wait for your OK, also on Auto-safe. Your host setup runs them after you approve."],
     guard: ["Mask, then check", "A new prompt is not in the mirror, so it is masked here. The Leak Guard then scans the finished message once more.", "If a key, IBAN or real name is still in it, the request stops with 0 bytes sent."],
     route: ["Sensitive routing", "Applies when every note that matches your question is STRICT. The request never falls back to the cloud model by itself."],
     run: ["Where the agent works", "The agent has no path to your real folders. It reads, tests and edits only the masked copy. Step 7 brings its edits back."],
@@ -722,7 +722,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     t3: ["Add this to the MCP settings of T3 Code or Antigravity:", STD]
   };
   var LAST = 7, step = 1, preset, S = { app: "claude" }, on, mask, sel, allow, words, chan, bridge, drv, pers, built = false, timer = 0, leak = false;
-  /* Live mode. The control token stays in this variable only: never in the page, a URL or browser storage. */
+  /* Live mode. The control token is read once from the injected meta tag and kept in memory only (never in a URL or browser storage). */
   var live = false, token = "", srv = null, base = {}, reset = false, busy = "", stale = false, parked = null;
   var copy = function (o) { return Object.assign({}, o); };
   function apply(name) {
@@ -762,7 +762,8 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   var browserOn = function () { return on.web && on.browser && (!live || srv.caps.browser_driver_available === true); }, execOn = function () { return on.exec && !is("edit", "read"); };
   var commsOn = function () { return !live && on.comms && bridge; };
   var anyChat = function () { return CHAN.some(function (c) { return c[0] !== "cal" && chan[c[0]]; }); };
-  var toolCount = function () { return (on.table ? 1 : 0) + (execOn() ? 1 : 0) + (on.img ? 1 : 0) + (on.web ? 2 : 0) + (browserOn() ? 1 : 0) + (on.desk ? 1 : 0) + (commsOn() && anyChat() ? 1 : 0) + (commsOn() && chan.cal ? 1 : 0) + (!live && on.threads ? 1 : 0) + (is("act", "off") ? 0 : 1); };
+  var subagentOn = function () { return !max() && (!live || srv.settings.sandbox_allow_subagents !== false); };
+  var toolCount = function () { return (on.table ? 1 : 0) + (execOn() ? 1 : 0) + (on.img ? 1 : 0) + (on.web ? 2 : 0) + (browserOn() ? 1 : 0) + (on.desk ? 1 : 0) + (commsOn() && anyChat() ? 1 : 0) + (commsOn() && chan.cal ? 1 : 0) + (!live && on.threads ? 1 : 0) + (is("act", "off") ? 0 : 1) + (subagentOn() ? 1 : 0); };
   var drvRow = function (k) { return SEL[k][1].filter(function (r) { return r[0] === drv[k]; })[0]; };
 
   function settings() {
@@ -1150,7 +1151,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     each("[data-chan]", function (b) { b.setAttribute("aria-pressed", String(!!chan[b.dataset.chan])); });
     $("chnote").textContent = chan.wa || chan.tg ? "WhatsApp and Telegram count as personal: searched only when a task needs them." : "Personal chats are off (WhatsApp, Telegram).";
     $("pers").value = pers; $("pers").disabled = max();
-    $("tools").textContent = live ? plural(toolCount(), "built-in tool") + " on" : toolCount() + " of 11 tools on";
+    $("tools").textContent = live ? plural(toolCount(), "built-in tool") + " on" : toolCount() + " of 12 tools on";
 
     $("typed").hidden = !leak;
     $("sent").innerHTML = leak ? '<span class="bad">Blocked. 0 bytes sent.</span><br>The guard found a key (<code>ghp_…</code>) that masking missed.' : "Dear " + who + ', your refund goes to <span class="cut">IBAN removed</span>';
@@ -1330,13 +1331,16 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
 
   function enter() { live = true; if (parked) restore(parked); else hydrate(); parked = null; stopBuild(); $("blog").textContent = ""; go(step); }
   function demo() { parked = snap(); live = false; defaults(); dirty(); go(step); }
-  /* The Gateway serves this page on these three routes. Anywhere else there is nothing to ask, so the demo stays silent. */
+  /* Live mode starts only when the local Gateway injects the control token meta tag. Static files and public links skip all /v1/control/* fetches. */
   function connect() {
-    if (!/^https?:$/.test(location.protocol) || !/\/(setup|guide|architecture)$/.test(location.pathname)) return;
-    api("state").then(function (r) {
-      var d = r.data; if (r.status !== 200 || !d.settings || typeof d.settings !== "object" || typeof d.control_token !== "string" || !d.control_token) return;
-      token = d.control_token; srv = { settings: d.settings, caps: d.capabilities || {}, mirrors: [], note: "", synced: "", vision: "" };
-      return Promise.all([api("capabilities").then(function (c) { if (c.ok) srv.caps = c.data; }), loadMirrors(), loadProps()]).then(enter);
+    var metaToken = (document.querySelector('meta[name="privacy-control-token"]')?.getAttribute("content") || "").trim();
+    if (!metaToken || !/^https?:$/.test(location.protocol)) return;
+    token = metaToken;
+    Promise.all([api("state"), api("capabilities")]).then(function (res) {
+      var sr = res[0], cr = res[1], d = sr.data;
+      if (sr.status !== 200 || !d.settings || typeof d.settings !== "object") { token = ""; return; }
+      srv = { settings: d.settings, caps: (cr.ok && cr.data) || d.capabilities || {}, mirrors: [], note: "", synced: "", vision: "" };
+      return Promise.all([loadMirrors(), loadProps()]).then(enter);
     });
   }
 
@@ -1412,7 +1416,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       ["reconciler_review.py", "Asks your Local LLM to check edits against your real files.", "0 cloud bytes. Skipped if no Local LLM runs."],
       ["rules_inheritance.py", "Passes your workspace rules to the agent after a local cleanup.", "Rules cannot weaken the privacy contract."]]],
     ["Connectors", [
-      ["privacy_mcp.py", "Serves the 11 tools and masks every result.", "Messages, calendar, threads and browser plug in from your host."],
+      ["privacy_mcp.py", "Serves the 12 tools and masks every result.", "Messages, calendar, threads and browser plug in from your host."],
       ["web_search.py", "Cleans a query, then searches DuckDuckGo, SearXNG or Brave.", "Sends 0 bytes if a private detail survives."],
       ["browser_agent.py", "Reads and operates pages, driven by a local model.", "Irreversible steps need approval of that exact action."],
       ["desktop_agent.py", "Reads app windows through the accessibility tree.", "Off by default. Password values are stripped."]]],
@@ -1427,12 +1431,13 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       ["dashboard.py", "Draws the dashboard as one self-contained page.", "Loads nothing from the internet."],
       ["telemetry.py", "Keeps call metadata and the local list of hidden items.", "The audit log never stores prompts or replies."],
       ["atlas/", "Generates a map of modules, data flows and threats from the source.", "Its check fails if a live module is missing."]]],
-    ["11 Local Privacy MCP tools", [
+    ["12 Local Privacy MCP tools", [
       ["search_comms", "Searches messages.", "comms_personal_mode"], ["get_calendar", "Reads upcoming events.", "Read-only"], ["search_threads", "Finds past AI threads.", "Read-only"],
       ["web_search", "Searches the public web with a cleaned query.", "web_search_policy_mode"], ["web_fetch", "Reads one public page.", "web_search_policy_mode"],
       ["web_browse", "Reads or operates a page in the local browser.", "browser_interaction_mode, with web access on"], ["analyze_table", "Runs totals on a table.", "sandbox_prefer_deterministic_tables"],
       ["read_image", "Returns masked text from an image.", "STRICT images are refused"], ["desktop_act", "Reads or operates an app window.", "desktop_control_mode"],
-      ["sandbox_exec", "Runs one offline command, up to 60 seconds.", "sandbox_allow_exec, edits not read-only"], ["propose_action", "Proposes a task, check or commit.", "sandbox_action_approval, sandbox_git_mode"]]]
+      ["sandbox_exec", "Runs one offline command, up to 60 seconds.", "sandbox_allow_exec, edits not read-only"], ["propose_action", "Proposes a task, check or commit.", "sandbox_action_approval, sandbox_git_mode"],
+      ["spawn_subagent", "Runs read-only cross-model research and review child fan-out in the shared Airlock session (max depth 1, max 3 parallel).", "sandbox_allow_subagents, read-only"]]]
   ];
   $("ref").innerHTML = REF.map(function (g) { return "<h3>" + g[0] + "</h3>" + g[1].map(function (r) { return '<div class="row"><code>' + r[0] + "</code><div>" + r[1] + '</div><div class="dim">' + r[2] + "</div></div>"; }).join(""); }).join("");
 

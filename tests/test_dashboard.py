@@ -1412,6 +1412,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
 
     def test_architecture_guide_dual_mode_static_contract(self) -> None:
         raw = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
+        pkg_raw = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
+        self.assertEqual(raw, pkg_raw)
         self.assertLess(len(raw), 200 * 1024)
         html_doc = raw.decode("utf-8")
         scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
@@ -1419,12 +1421,22 @@ class PrivacyControlCenterTests(unittest.TestCase):
         script = scripts[0]
         markup = html_doc.replace(script, "")
         self.assertIsNone(re.search(r"<[^>]*\son[a-z]+\s*=", markup, re.IGNORECASE))
+        # Static guide must NEVER contain an embedded control-token meta tag.
+        self.assertIsNone(
+            re.search(r'<meta\b[^>]*privacy-control-token', markup, re.IGNORECASE),
+            "Static architecture-guide.html must contain zero embedded control token",
+        )
         for url in re.findall(r"https?://[^\s\"'<>)]+", html_doc):
             self.assertTrue(url.startswith("http://127.0.0.1:"), f"External URL in guide: {url}")
-        # The control token lives in memory only, and every live call is same-origin.
+        # Live mode reads the proxy-injected meta token into memory only; every live call is same-origin.
+        self.assertIn('meta[name="privacy-control-token"]', script)
         self.assertEqual(re.findall(r"\bfetch\(([^,]+),", script), ['"/v1/control/" + path'])
         for forbidden in ("localStorage", "sessionStorage", "document.cookie", "insertAdjacentHTML", "eval("):
             self.assertNotIn(forbidden, script)
+        # MCP tool reference reflects all 12 tools including spawn_subagent.
+        self.assertIn("22 modules, 12 tools", html_doc)
+        self.assertIn("12 Local Privacy MCP tools", script)
+        self.assertIn('"spawn_subagent"', script)
         # The choices map 1:1 to the settings schema.
         for policy in ("auto_local", "route_zdr", "ask_case_by_case", "block_and_notify"):
             self.assertIn(f'strict_file_policy: "{policy}"', script)
@@ -1471,11 +1483,18 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     ).decode("ascii")
                     csp = hdrs.get("content-security-policy", "")
                     self.assertIn("default-src 'none'", csp)
+                    self.assertIn("connect-src 'self'", csp)
                     self.assertIn(f"script-src 'sha256-{expected_hash}'", csp)
                     self.assertIn("style-src 'unsafe-inline'", csp)
                     self.assertIn("base-uri 'none'", csp)
                     self.assertIn("form-action 'none'", csp)
                     self.assertIn("frame-ancestors 'self'", csp)
+                    expected_meta = f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>'
+                    self.assertIn(expected_meta, html_doc)
+                    self.assertEqual(
+                        len(re.findall(r'<meta\b[^>]*name="privacy-control-token"', html_doc)),
+                        1,
+                    )
 
                     st_post, hdrs_post, _ = _http_call(
                         srv,
@@ -1516,7 +1535,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     self.assertEqual(loaded_pkg[0].encode("utf-8"), pkg_guide)
                     st_setup, hdrs_setup, body_setup = _http_call(srv, "GET", "/setup")
                     self.assertEqual(st_setup, 200)
-                    self.assertEqual(body_setup, pkg_guide)
+                    expected_meta = f'<meta name="privacy-control-token" content="{srv.control_token}">\n'
+                    self.assertIn(expected_meta + "</head>", body_setup.decode("utf-8"))
+                    self.assertEqual(
+                        body_setup.decode("utf-8").replace(expected_meta, "", 1).encode("utf-8"),
+                        pkg_guide,
+                    )
+                    self.assertIn("connect-src 'self'", hdrs_setup.get("content-security-policy", ""))
                     self.assertIn("script-src 'sha256-", hdrs_setup.get("content-security-policy", ""))
             finally:
                 srv.shutdown()

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -2100,14 +2102,21 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             self.assertNotIn("source_root", proj)
             self.assertNotIn("mirror_root", proj)
 
-            # GET /setup serves identical guide HTML + strict SHA-256 CSP as GET /guide
+            # GET /setup serves identical guide HTML + strict SHA-256 CSP (with connect-src 'self') as GET /guide
             st_g, hdrs_g, body_g = _http_raw_request("127.0.0.1", srv.port, "GET", "/guide")
             st_s, hdrs_s, body_s = _http_raw_request("127.0.0.1", srv.port, "GET", "/setup")
             self.assertEqual(st_g, 200)
             self.assertEqual(st_s, 200)
             self.assertEqual(body_s, body_g)
+            self.assertEqual(hdrs_s.get("cache-control"), "no-store")
+            self.assertEqual(hdrs_g.get("cache-control"), "no-store")
             self.assertEqual(hdrs_s.get("content-security-policy"), hdrs_g.get("content-security-policy"))
+            self.assertIn("connect-src 'self'", hdrs_s.get("content-security-policy", ""))
             self.assertIn("script-src 'sha256-", hdrs_s.get("content-security-policy", ""))
+            self.assertIn(
+                f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>',
+                body_s.decode("utf-8"),
+            )
 
             st_sp, hdrs_sp, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/setup", body=b"{}")
             self.assertEqual(st_sp, 405)
@@ -3296,6 +3305,118 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 state_obj = json.loads(raw_state.decode("utf-8"))
                 self.assertEqual(call_count[0], 1)
                 self.assertEqual(state_obj["mirror_status"]["project_count"], 1)
+
+    def test_setup_and_guide_live_mode_meta_token_csp_and_control_roundtrip(self) -> None:
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "setup_live_audit.jsonl",
+            control_settings_path=self.root / "setup_live_control.json",
+            mirrors_root=self.mirrors_root,
+            proposals_dir=self.proposals_dir,
+        )
+        with PrivacyProxyServer(cfg) as srv:
+            # 1. GET /setup and GET /guide on loopback inject control token meta tag + connect-src 'self' CSP
+            extracted_token = ""
+            for route in ("/setup", "/guide"):
+                st, hdrs, raw = _http_raw_request("127.0.0.1", srv.port, "GET", route)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                html_doc = raw.decode("utf-8")
+
+                scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
+                self.assertEqual(len(scripts), 1)
+                expected_hash = base64.b64encode(
+                    hashlib.sha256(scripts[0].encode("utf-8")).digest()
+                ).decode("ascii")
+                csp = hdrs.get("content-security-policy", "")
+                self.assertIn("default-src 'none'", csp)
+                self.assertIn("connect-src 'self'", csp)
+                self.assertIn(f"script-src 'sha256-{expected_hash}'", csp)
+
+                meta_matches = re.findall(
+                    r'<meta\s+name="privacy-control-token"\s+content="([^"]+)">\n</head>',
+                    html_doc,
+                )
+                self.assertEqual(len(meta_matches), 1, f"Expected single meta token right before </head> on {route}")
+                self.assertEqual(meta_matches[0], srv.control_token)
+                extracted_token = meta_matches[0]
+
+            # 2. Non-loopback requests omit the meta token and never leak srv.control_token
+            st_remote, _, raw_remote = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/setup",
+                headers={"X-Forwarded-For": "203.0.113.42"},
+            )
+            self.assertEqual(st_remote, 200)
+            remote_html = raw_remote.decode("utf-8")
+            self.assertNotIn('<meta name="privacy-control-token"', remote_html)
+            self.assertNotIn(srv.control_token, remote_html)
+
+            # 3. Pre-existing privacy-control-token meta tags are stripped cleanly without altering script SHA-256
+            sample_doc = (
+                '<!DOCTYPE html><html><head>'
+                '<meta name="privacy-control-token" content="stale-token-123">\n'
+                '</head><body><script>console.log("ok");</script></body></html>'
+            )
+            import gateway.core.proxy as proxy_mod
+
+            sample_csp = proxy_mod._architecture_guide_csp_header(sample_doc)
+            with mock.patch("gateway.core.proxy._load_architecture_guide_html", return_value=(sample_doc, sample_csp)):
+                st_clean, hdrs_clean, raw_clean = _http_raw_request("127.0.0.1", srv.port, "GET", "/setup")
+                self.assertEqual(st_clean, 200)
+                clean_html = raw_clean.decode("utf-8")
+                self.assertNotIn("stale-token-123", clean_html)
+                self.assertEqual(clean_html.count('name="privacy-control-token"'), 1)
+                self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>', clean_html)
+                scripts_clean = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", clean_html, re.IGNORECASE)
+                expected_sample_hash = base64.b64encode(
+                    hashlib.sha256(scripts_clean[0].encode("utf-8")).digest()
+                ).decode("ascii")
+                self.assertIn(f"script-src 'sha256-{expected_sample_hash}'", hdrs_clean.get("content-security-policy", ""))
+
+                st_clean_rem, _, raw_clean_rem = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/setup",
+                    headers={"X-Forwarded-For": "203.0.113.42"},
+                )
+                self.assertEqual(st_clean_rem, 200)
+                self.assertNotIn("stale-token-123", raw_clean_rem.decode("utf-8"))
+                self.assertNotIn('name="privacy-control-token"', raw_clean_rem.decode("utf-8"))
+
+            # 4. GET /v1/control/state still omits control_token
+            st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_state, 200)
+            state_text = raw_state.decode("utf-8")
+            self.assertNotIn(srv.control_token, state_text)
+            self.assertNotIn("control_token", json.loads(state_text))
+
+            # 5. Token extracted from GET /setup authenticates GET /v1/control/proposals and POST /v1/control/settings
+            live_hdrs = {"X-Privacy-Control-Token": extracted_token}
+            st_props, _, raw_props = _http_raw_request(
+                "127.0.0.1", srv.port, "GET", "/v1/control/proposals", headers=live_hdrs
+            )
+            self.assertEqual(st_props, 200)
+            props_payload = json.loads(raw_props.decode("utf-8"))
+            self.assertTrue(props_payload["configured"])
+            self.assertEqual(props_payload["proposals"], [])
+
+            st_save, _, raw_save = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=live_hdrs,
+                body=json.dumps({"reconciler_review_mode": "always"}).encode("utf-8"),
+            )
+            self.assertEqual(st_save, 200, raw_save.decode("utf-8"))
+            saved_state = json.loads(raw_save.decode("utf-8"))
+            self.assertEqual(saved_state["settings"]["reconciler_review_mode"], "always")
+            self.assertNotIn(srv.control_token, raw_save.decode("utf-8"))
 
 
 if __name__ == "__main__":
