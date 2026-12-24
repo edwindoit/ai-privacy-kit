@@ -1810,7 +1810,25 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 local_items = json.loads(body_local_st.decode("utf-8"))["shield_events"][0]["hidden_items"]
                 self.assertEqual(local_items[0]["original"], "Nora Lindqvist")
 
-                # Remote client (via X-Forwarded-For / remote Host) MUST NOT receive raw `original`!
+                # Tailnet client without X-Privacy-Control-Token is rejected fail-closed (403).
+                st_rem_notok, _, body_rem_notok = _http_call(
+                    srv,
+                    "GET",
+                    "/v1/control/state",
+                    headers={
+                        "Authorization": f"Bearer {bearer}",
+                        "Host": "demo.example.ts.net:8445",
+                        "X-Forwarded-For": "100.64.10.20",
+                    },
+                )
+                self.assertEqual(st_rem_notok, 403)
+                self.assertEqual(
+                    json.loads(body_rem_notok.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+                # Authenticated tailnet client (via X-Forwarded-For / remote Host + control token)
+                # MUST NOT receive raw `original` by default!
                 st_rem_st, _, body_rem_st = _http_call(
                     srv,
                     "GET",
@@ -1819,6 +1837,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                         "Authorization": f"Bearer {bearer}",
                         "Host": "demo.example.ts.net:8445",
                         "X-Forwarded-For": "100.64.10.20",
+                        "X-Privacy-Control-Token": srv.control_token,
                     },
                 )
                 self.assertEqual(st_rem_st, 200)
@@ -1855,6 +1874,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                         "Authorization": f"Bearer {bearer}",
                         "Host": "demo.example.ts.net:8445",
                         "X-Forwarded-For": "100.64.10.20",
+                        "X-Privacy-Control-Token": srv_opt.control_token,
                     },
                 )
                 self.assertEqual(st_opt, 200)
