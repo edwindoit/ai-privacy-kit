@@ -25,6 +25,7 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import base64
+import copy
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -161,6 +162,11 @@ DEFAULT_MAX_PREVIEW_BYTES = 32 * 1024  # 32 KiB
 DEFAULT_MAX_PROPOSAL_DIFF_CHARS = 16 * 1024  # 16 KiB
 DEFAULT_REQUEST_TIMEOUT_S = 30.0
 DEFAULT_SESSION_TTL_S = 1800.0  # 30 minutes
+DEFAULT_MIRRORS_CACHE_TTL_S = 15.0
+DEFAULT_DASHBOARD_INITIAL_EVENTS = 60
+DEFAULT_ACTIVITY_LIMIT = 50
+MAX_ACTIVITY_LIMIT = 200
+MAX_ACTIVITY_OFFSET = 10_000
 MIN_BEARER_TOKEN_LEN = 24
 MIN_BEARER_DISTINCT_CHARS = 10
 MIN_SESSION_ID_DISTINCT_CHARS = 6
@@ -748,6 +754,33 @@ def _safe_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         return 0
     return val
+
+
+def _mirror_registry_signature(mirrors_root: Path) -> tuple[int, int] | None:
+    """Return `(mtime_ns, size)` for the mirror registry file via `os.lstat`, or None."""
+    reg_path = mirrors_root / MirrorProjectRegistry.FILENAME
+    try:
+        st = os.lstat(reg_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _extract_audit_session_id(entry: Mapping[str, Any]) -> str:
+    """Extract sanitized session_id from a top-level audit entry or its call metadata."""
+    raw = entry.get("session_id")
+    if isinstance(raw, str) and raw.strip():
+        return sanitize_audit_text(raw.strip(), max_length=128)
+    calls = entry.get("provider_calls_metadata")
+    if isinstance(calls, Sequence) and not isinstance(calls, (str, bytes)):
+        for call in calls:
+            if isinstance(call, Mapping):
+                csid = call.get("session_id")
+                if isinstance(csid, str) and csid.strip():
+                    return sanitize_audit_text(csid.strip(), max_length=128)
+    return ""
 
 
 def _scrub_mirror_warning(
@@ -2103,10 +2136,18 @@ class ProxyConfig:
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
     expose_local_shield_originals: bool = False
+    mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
 
     def __post_init__(self) -> None:
         if not isinstance(self.expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool.")
+        if (
+            isinstance(self.mirrors_cache_ttl_s, bool)
+            or not isinstance(self.mirrors_cache_ttl_s, (int, float))
+            or not math.isfinite(float(self.mirrors_cache_ttl_s))
+            or float(self.mirrors_cache_ttl_s) < 0.0
+        ):
+            raise ContractValidationError("mirrors_cache_ttl_s must be a finite non-negative number.")
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not (0 <= self.port <= 65535):
             raise ProxyBindError(f"Proxy port must be an integer in 0..65535, got {self.port!r}.")
         if isinstance(self.max_body_bytes, bool) or not isinstance(self.max_body_bytes, int) or self.max_body_bytes < 256:
@@ -2300,6 +2341,11 @@ class _ProxyRuntimeState:
     reconciler_reviewer: LocalReconcilerReviewer | None = None
     browser_driver_available: bool | Callable[[], bool] | None = None
     mirrors_lock: threading.Lock = field(default_factory=threading.Lock)
+    mirrors_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    mirrors_cache_data: list[dict[str, Any]] | None = None
+    mirrors_cache_expires_at: float = 0.0
+    mirrors_cache_registry_sig: tuple[int, int] | None = None
+    mirrors_cache_generation: int = 0
     proposals_lock: threading.Lock = field(default_factory=threading.Lock)
     proposal_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     expose_local_shield_originals: bool = False
@@ -2652,6 +2698,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/architecture",
             "/setup",
             "/v1/control/state",
+            "/v1/control/activity",
             "/v1/control/capabilities",
             "/v1/control/models/probe",
             "/v1/control/mirrors",
@@ -2810,6 +2857,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ),
         )
 
+    def _invalidate_mirrors_cache(self) -> None:
+        """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
+        with self._state.mirrors_cache_lock:
+            self._state.mirrors_cache_generation += 1
+            self._state.mirrors_cache_data = None
+            self._state.mirrors_cache_expires_at = 0.0
+            self._state.mirrors_cache_registry_sig = None
+
     def _sync_runtime_from_control_store(self) -> ControlCenterSettings:
         settings = self._state.control_store.get()
         self._state.active_default_preset = (
@@ -2817,6 +2872,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         self._state.sessions.update_config(settings.to_airlock_config(strict_outbound_leak_check=True))
         self._state.settings_modified = True
+        self._invalidate_mirrors_cache()
         return settings
 
     def _is_local_loopback_request(self) -> bool:
@@ -2950,9 +3006,23 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "status": "ready" if last_sync else "onboarded",
         }
 
-    def _list_live_mirrors(self) -> list[dict[str, Any]]:
+    def _list_live_mirrors(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         if self._state.mirrors_root is None:
             return []
+        ttl_s = float(self._state.config.mirrors_cache_ttl_s)
+        reg_sig = _mirror_registry_signature(self._state.mirrors_root)
+        now = time.monotonic()
+        with self._state.mirrors_cache_lock:
+            if (
+                not force_refresh
+                and ttl_s > 0.0
+                and self._state.mirrors_cache_data is not None
+                and now < self._state.mirrors_cache_expires_at
+                and self._state.mirrors_cache_registry_sig == reg_sig
+            ):
+                return copy.deepcopy(self._state.mirrors_cache_data)
+            gen_before = self._state.mirrors_cache_generation
+
         pending_counts = self._pending_diff_counts_by_project()
         with self._state.mirrors_lock:
             reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
@@ -2965,15 +3035,95 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             if sanitized is not None:
                 out.append(sanitized)
+
+        if ttl_s > 0.0:
+            after_sig = _mirror_registry_signature(self._state.mirrors_root)
+            with self._state.mirrors_cache_lock:
+                if self._state.mirrors_cache_generation == gen_before:
+                    self._state.mirrors_cache_data = copy.deepcopy(out)
+                    self._state.mirrors_cache_expires_at = time.monotonic() + ttl_s
+                    self._state.mirrors_cache_registry_sig = after_sig
         return out
 
-    def _build_control_state_payload(self, *, entries: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _parse_optional_bool_query(
+        qs: Mapping[str, list[str]],
+        name: str,
+        *,
+        error_code: str,
+    ) -> bool:
+        vals = qs.get(name)
+        if not vals:
+            return False
+        if len(vals) != 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Duplicate {name!r} query parameters are not permitted.",
+            )
+        raw = vals[0].strip().lower()
+        if raw in ("1", "true", "yes"):
+            return True
+        if raw in ("0", "false", "no"):
+            return False
+        raise _HttpRequestError(
+            400,
+            "invalid_request_error",
+            error_code,
+            f"Query parameter {name!r} must be a boolean ('1'/'0' or 'true'/'false').",
+        )
+
+    @staticmethod
+    def _parse_optional_int_query(
+        qs: Mapping[str, list[str]],
+        name: str,
+        *,
+        default: int,
+        lo: int,
+        hi: int,
+        error_code: str,
+    ) -> int:
+        vals = qs.get(name)
+        if not vals:
+            return default
+        if len(vals) != 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Duplicate {name!r} query parameters are not permitted.",
+            )
+        parsed_val = _parse_bounded_ascii_uint(vals[0].strip(), max_digits=MAX_UINT_DIGITS)
+        if parsed_val is None or parsed_val < lo or parsed_val > hi:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Query parameter {name!r} must be an integer between {lo} and {hi}.",
+            )
+        return parsed_val
+
+    def _build_control_state_payload(
+        self,
+        *,
+        entries: Sequence[Mapping[str, Any]] | None = None,
+        slim: bool = False,
+        include_analytics: bool = True,
+        include_shield_events: bool = True,
+    ) -> dict[str, Any]:
+        if slim:
+            include_analytics = False
+            include_shield_events = False
         eff_entries = (
             list(entries)
             if entries is not None
             else self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
         )
-        analytics = compute_dashboard_analytics(eff_entries)
+        analytics = compute_dashboard_analytics(
+            eff_entries,
+            max_events=len(eff_entries) if (include_analytics and eff_entries) else 1,
+        )
         settings = self._state.control_store.get()
         shadow_summary: dict[str, Any] | None = None
         if self._state.shadow_ab_summary_provider is not None:
@@ -3066,30 +3216,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             health_status=self._state.last_model_health or None,
             shadow_summary=shadow_summary,
         )
-        include_originals = (
-            self._state.expose_local_shield_originals or self._is_local_loopback_request()
-        )
-        raw_shield_events = self._state.shield_event_log.snapshot(
-            limit=DEFAULT_SHIELD_RING_MAX_EVENTS
-        )
-        if include_originals:
-            shield_events_out = raw_shield_events
-        else:
-            shield_events_out = []
-            for ev in raw_shield_events:
-                ev_copy = dict(ev)
-                raw_items = ev.get("hidden_items") or ()
-                ev_copy["hidden_items"] = [
-                    {
-                        "label": item.get("label", ""),
-                        "placeholder": item.get("placeholder", ""),
-                        "action": item.get("action", "masked"),
-                    }
-                    for item in raw_items
-                    if isinstance(item, Mapping)
-                ]
-                shield_events_out.append(ev_copy)
-        return {
+        payload: dict[str, Any] = {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
             "posture_presets": POSTURE_PRESETS,
@@ -3097,7 +3224,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "locked_invariants": list(LOCKED_SAFETY_INVARIANTS),
-            "analytics": analytics,
             "advisor": build_privacy_advisor_payload(settings),
             "recommendations": recs,
             "models_catalog": dict(self._state.models_catalog),
@@ -3106,17 +3232,363 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "shadow_ab_summary": shadow_summary,
             "strict_excluded_files": strict_excluded_files,
             "mirror_status": mirror_status,
-            "shield_events": shield_events_out,
             "capabilities": self._build_capabilities_payload(),
         }
+        if include_analytics:
+            payload["analytics"] = analytics
+        if include_shield_events:
+            include_originals = (
+                self._state.expose_local_shield_originals or self._is_local_loopback_request()
+            )
+            raw_shield_events = self._state.shield_event_log.snapshot(
+                limit=DEFAULT_SHIELD_RING_MAX_EVENTS
+            )
+            if include_originals:
+                shield_events_out = raw_shield_events
+            else:
+                shield_events_out = []
+                for ev in raw_shield_events:
+                    ev_copy = dict(ev)
+                    raw_items = ev.get("hidden_items") or ()
+                    ev_copy["hidden_items"] = [
+                        {
+                            "label": item.get("label", ""),
+                            "placeholder": item.get("placeholder", ""),
+                            "action": item.get("action", "masked"),
+                        }
+                        for item in raw_items
+                        if isinstance(item, Mapping)
+                    ]
+                    shield_events_out.append(ev_copy)
+            payload["shield_events"] = shield_events_out
+        return payload
 
-    def _handle_get_mirrors(self) -> None:
+    def _build_activity_threads(
+        self,
+        raw_entries: Sequence[Mapping[str, Any]],
+        recent_events: Sequence[Mapping[str, Any]],
+        shield_events: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Group audit records and local shield events into newest-first per-thread summaries."""
+        trace_to_session: dict[str, str] = {}
+        for raw_entry in raw_entries:
+            if not isinstance(raw_entry, Mapping):
+                continue
+            tid = sanitize_audit_text(
+                str(raw_entry.get("trace_id") or raw_entry.get("request_id") or ""),
+                max_length=64,
+            )
+            sid = _extract_audit_session_id(raw_entry)
+            if tid and sid:
+                trace_to_session[tid] = sid
+
+        shield_by_event_id: dict[str, list[dict[str, Any]]] = {}
+        for sh in shield_events:
+            if not isinstance(sh, Mapping):
+                continue
+            ev_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
+            shield_by_event_id.setdefault(ev_id, []).append(dict(sh))
+
+        consumed_shield_ids: set[str] = set()
+        buckets: dict[str, dict[str, Any]] = {}
+
+        def _ensure_bucket(tkey: str) -> dict[str, Any]:
+            b = buckets.get(tkey)
+            if b is None:
+                b = {
+                    "thread_key": tkey,
+                    "started_at": "",
+                    "last_at": "",
+                    "request_count": 0,
+                    "total_bytes_outbound": 0,
+                    "total_items_protected": 0,
+                    "permanently_removed": {},
+                    "reversibly_masked": {},
+                    "models": [],
+                    "verdicts": [],
+                    "leak_guard_passed": True,
+                    "events": [],
+                    "_latest_summary": "",
+                    "_latest_product": "",
+                }
+                buckets[tkey] = b
+            return b
+
+        def _merge_event_into_bucket(
+            tkey: str,
+            event_record: dict[str, Any],
+            perm_counts: Mapping[str, int],
+            rev_counts: Mapping[str, int],
+            *,
+            items_protected: int,
+            bytes_outbound: int,
+            model: str,
+            verdict: str,
+            leak_ok: bool,
+            timestamp: str,
+            summary: str,
+            product: str,
+        ) -> None:
+            b = _ensure_bucket(tkey)
+            b["request_count"] += 1
+            b["total_bytes_outbound"] += bytes_outbound
+            b["total_items_protected"] += items_protected
+            for k, v in perm_counts.items():
+                if v > 0:
+                    b["permanently_removed"][k] = b["permanently_removed"].get(k, 0) + v
+            for k, v in rev_counts.items():
+                if v > 0:
+                    b["reversibly_masked"][k] = b["reversibly_masked"].get(k, 0) + v
+            if model and model not in b["models"]:
+                b["models"].append(model)
+            if verdict and verdict not in b["verdicts"]:
+                b["verdicts"].append(verdict)
+            if not leak_ok:
+                b["leak_guard_passed"] = False
+            if timestamp:
+                if not b["started_at"] or timestamp < b["started_at"]:
+                    b["started_at"] = timestamp
+                if not b["last_at"] or timestamp >= b["last_at"]:
+                    b["last_at"] = timestamp
+                    if summary:
+                        b["_latest_summary"] = summary
+                    if product:
+                        b["_latest_product"] = product
+            elif summary and not b["_latest_summary"]:
+                b["_latest_summary"] = summary
+            b["events"].append(event_record)
+
+        # Iterate audit events oldest -> newest so per-thread `events` stay chronological.
+        for idx, ev in enumerate(reversed(recent_events)):
+            if not isinstance(ev, Mapping):
+                continue
+            tid = sanitize_audit_text(str(ev.get("trace_id") or ""), max_length=64)
+            sid = trace_to_session.get(tid, "")
+            raw_tkey = sid or tid or f"req_{idx}"
+            tkey = self._scrub_warning(raw_tkey) or f"req_{idx}"
+
+            matched_shields = shield_by_event_id.get(tid, []) if tid else []
+            if matched_shields and tid:
+                consumed_shield_ids.add(tid)
+            hidden_items: list[dict[str, Any]] = []
+            for sh in matched_shields:
+                for hi in sh.get("hidden_items") or ():
+                    if isinstance(hi, Mapping):
+                        hidden_items.append(dict(hi))
+
+            ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
+            model = sanitize_audit_text(str(ev.get("selected_model") or ""), max_length=96)
+            verdict = sanitize_audit_text(str(ev.get("verdict") or "unknown"), max_length=32)
+            product = sanitize_audit_text(str(ev.get("product") or ""), max_length=32)
+            bytes_out = _safe_nonneg_int(ev.get("bytes_outbound", 0))
+            perm_map = {
+                str(k): _safe_nonneg_int(v)
+                for k, v in (ev.get("permanently_removed") or {}).items()
+                if _safe_nonneg_int(v) > 0
+            }
+            rev_map = {
+                str(k): _safe_nonneg_int(v)
+                for k, v in (ev.get("reversibly_masked") or {}).items()
+                if _safe_nonneg_int(v) > 0
+            }
+            items_prot = _safe_nonneg_int(ev.get("items_protected", 0))
+            leak_ok = bool(ev.get("leak_guard_passed", True))
+            clean_summary = self._scrub_warning(ev.get("summary") or "")
+
+            event_record: dict[str, Any] = {
+                "trace_id": tid,
+                "session_id": sid or None,
+                "timestamp": ts,
+                "verdict": verdict,
+                "status": sanitize_audit_text(str(ev.get("status") or "unknown"), max_length=40),
+                "tier": sanitize_audit_text(str(ev.get("tier") or "unknown"), max_length=40),
+                "preset": sanitize_audit_text(str(ev.get("preset") or "unknown"), max_length=32),
+                "sensitivity": sanitize_audit_text(str(ev.get("sensitivity") or "unknown"), max_length=24),
+                "product": product,
+                "model": model,
+                "bytes_outbound": bytes_out,
+                "items_protected": items_prot,
+                "permanently_removed": perm_map,
+                "reversibly_masked": rev_map,
+                "leak_guard_passed": leak_ok,
+                "summary": clean_summary,
+                "hidden_items": hidden_items,
+            }
+            _merge_event_into_bucket(
+                tkey,
+                event_record,
+                perm_map,
+                rev_map,
+                items_protected=items_prot,
+                bytes_outbound=bytes_out,
+                model=model,
+                verdict=verdict,
+                leak_ok=leak_ok,
+                timestamp=ts,
+                summary=clean_summary,
+                product=product,
+            )
+
+        # Include standalone shield events that have no corresponding audit ledger entry.
+        for idx, sh in enumerate(reversed(shield_events)):
+            if not isinstance(sh, Mapping):
+                continue
+            ev_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
+            if ev_id and ev_id in consumed_shield_ids:
+                continue
+            sid = sanitize_audit_text(str(sh.get("session_id") or ""), max_length=128)
+            raw_tkey = sid or ev_id or f"shield_{idx}"
+            tkey = self._scrub_warning(raw_tkey) or f"shield_{idx}"
+
+            hidden_items = [
+                dict(hi) for hi in (sh.get("hidden_items") or ()) if isinstance(hi, Mapping)
+            ]
+            perm_map: dict[str, int] = {}
+            rev_map: dict[str, int] = {}
+            for hi in hidden_items:
+                lbl = sanitize_audit_text(str(hi.get("label") or ""), max_length=32).upper()
+                if not lbl:
+                    continue
+                if str(hi.get("action") or "masked").lower() == "stripped":
+                    perm_map[lbl] = perm_map.get(lbl, 0) + 1
+                else:
+                    rev_map[lbl] = rev_map.get(lbl, 0) + 1
+            items_prot = sum(perm_map.values()) + sum(rev_map.values())
+            bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
+            ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
+            model = sanitize_audit_text(str(sh.get("model") or ""), max_length=96)
+            product = sanitize_audit_text(str(sh.get("product") or "connector"), max_length=32)
+            verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
+            clean_summary = self._scrub_warning(sh.get("summary") or "")
+
+            event_record = {
+                "trace_id": ev_id,
+                "session_id": sid or None,
+                "timestamp": ts,
+                "verdict": verdict,
+                "status": "ok",
+                "tier": "tier1_local" if bytes_out == 0 else "tier3a_airlock",
+                "preset": "unknown",
+                "sensitivity": "unknown",
+                "product": product,
+                "model": model,
+                "bytes_outbound": bytes_out,
+                "items_protected": items_prot,
+                "permanently_removed": perm_map,
+                "reversibly_masked": rev_map,
+                "leak_guard_passed": True,
+                "summary": clean_summary,
+                "hidden_items": hidden_items,
+            }
+            _merge_event_into_bucket(
+                tkey,
+                event_record,
+                perm_map,
+                rev_map,
+                items_protected=items_prot,
+                bytes_outbound=bytes_out,
+                model=model,
+                verdict=verdict,
+                leak_ok=True,
+                timestamp=ts,
+                summary=clean_summary,
+                product=product,
+            )
+
+        threads: list[dict[str, Any]] = []
+        for b in buckets.values():
+            raw_label = b.pop("_latest_summary", "")
+            latest_prod = b.pop("_latest_product", "")
+            if not raw_label:
+                head_name = b["models"][0] if b["models"] else (latest_prod or "Activity")
+                raw_label = f"{head_name} ({b['request_count']} turn(s))"
+            b["label"] = self._scrub_warning(raw_label)
+            threads.append(b)
+
+        threads.sort(
+            key=lambda item: (
+                str(item.get("last_at") or ""),
+                str(item.get("started_at") or ""),
+                str(item.get("thread_key") or ""),
+            ),
+            reverse=True,
+        )
+        return threads
+
+    def _handle_get_control_activity(self, query: str) -> None:
         self._enforce_loopback_only()
+        self._enforce_control_token_guard()
+        qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+        limit = self._parse_optional_int_query(
+            qs,
+            "limit",
+            default=DEFAULT_ACTIVITY_LIMIT,
+            lo=1,
+            hi=MAX_ACTIVITY_LIMIT,
+            error_code="invalid_limit",
+        )
+        offset = self._parse_optional_int_query(
+            qs,
+            "offset",
+            default=0,
+            lo=0,
+            hi=MAX_ACTIVITY_OFFSET,
+            error_code="invalid_offset",
+        )
+
+        eff_entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+        full_analytics = compute_dashboard_analytics(
+            eff_entries,
+            max_events=len(eff_entries) if eff_entries else 1,
+        )
+        all_recent = list(full_analytics.get("recent_events") or ())
+        total_events = len(all_recent)
+        analytics_out = dict(full_analytics)
+        analytics_out["recent_events"] = all_recent[offset : offset + limit]
+        analytics_out["total_events"] = total_events
+        analytics_out["limit"] = limit
+        analytics_out["offset"] = offset
+
+        all_shield_events = self._state.shield_event_log.snapshot(
+            limit=DEFAULT_SHIELD_RING_MAX_EVENTS
+        )
+        shield_slice = all_shield_events[offset : offset + limit]
+
+        all_threads = self._build_activity_threads(
+            eff_entries,
+            all_recent,
+            all_shield_events,
+        )
+        threads_slice = all_threads[offset : offset + limit]
+
+        self._send_json(
+            200,
+            {
+                "analytics": analytics_out,
+                "shield_events": shield_slice,
+                "total_shield_events": len(all_shield_events),
+                "threads": threads_slice,
+                "total_threads": len(all_threads),
+                "limit": limit,
+                "offset": offset,
+            },
+        )
+
+    def _handle_get_mirrors(self, query: str = "") -> None:
+        self._enforce_loopback_only()
+        qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+        force_refresh = self._parse_optional_bool_query(
+            qs,
+            "refresh",
+            error_code="invalid_refresh",
+        )
         if self._state.mirrors_root is None:
             self._send_json(200, {"configured": False, "mirrors": [], "project_count": 0})
             return
+        if force_refresh:
+            self._invalidate_mirrors_cache()
         try:
-            mirrors = self._list_live_mirrors()
+            mirrors = self._list_live_mirrors(force_refresh=force_refresh)
         except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
             raise _HttpRequestError(
                 500, "internal_error", "mirror_registry_error", self._scrub_warning(exc)
@@ -3205,6 +3677,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 500, "internal_error", "mirror_onboard_io_error", self._scrub_warning(exc, source_dir)
             ) from exc
 
+        self._invalidate_mirrors_cache()
         pending_counts = self._pending_diff_counts_by_project()
         sanitized_project = self._sanitize_mirror_entry(
             report.entry,
@@ -3380,6 +3853,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 500, "internal_error", "mirror_sync_io_error", self._scrub_warning(exc)
             ) from exc
 
+        self._invalidate_mirrors_cache()
         if target_pid is not None and per_project:
             single = dict(per_project[0])
             single["ok"] = True
@@ -3420,6 +3894,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             raise _HttpRequestError(
                 500, "internal_error", "mirror_remove_failed", self._scrub_warning(exc)
             ) from exc
+        self._invalidate_mirrors_cache()
         self._send_json(200, {"ok": True, "project_id": project_id, "removed": bool(removed)})
 
     def _handle_get_mirrors_preview(self, query: str) -> None:
@@ -3913,6 +4388,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if not has_conflicts and not skipped_files:
                 proposal_deleted = store.delete(proposal_id)
                 self._state.proposal_reviews.pop(proposal_id, None)
+            self._invalidate_mirrors_cache()
 
             status_code = 409 if has_conflicts else 200
             resp_payload: dict[str, Any] = {
@@ -3961,6 +4437,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 500, "internal_error", "proposal_reject_failed", self._scrub_warning(exc)
             ) from exc
 
+        self._invalidate_mirrors_cache()
         self._send_json(
             200,
             {
@@ -4029,13 +4506,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 if route_path in ("/dashboard", "/v1/audit/dashboard"):
                     entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
-                    ctrl_state = self._build_control_state_payload(entries=entries)
+                    ctrl_state = self._build_control_state_payload(
+                        entries=entries,
+                        include_analytics=False,
+                        include_shield_events=True,
+                    )
                     html_doc = render_dashboard_html(
                         entries,
                         live_api_path="/v1/audit/recent",
                         control_api_base="/v1/control",
                         control_token=self._state.control_token,
                         control_state=ctrl_state,
+                        max_events=DEFAULT_DASHBOARD_INITIAL_EVENTS,
                     )
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
@@ -4057,7 +4539,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/state":
-                    self._send_json(200, self._build_control_state_payload())
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+                    slim = self._parse_optional_bool_query(
+                        qs,
+                        "slim",
+                        error_code="invalid_slim",
+                    )
+                    self._send_json(200, self._build_control_state_payload(slim=slim))
+                    return
+
+                if route_path == "/v1/control/activity":
+                    self._handle_get_control_activity(parsed.query)
                     return
 
                 if route_path == "/v1/control/capabilities":
@@ -4072,7 +4564,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/mirrors":
-                    self._handle_get_mirrors()
+                    self._handle_get_mirrors(parsed.query)
                     return
 
                 if route_path == "/v1/control/mirrors/preview":
@@ -4349,6 +4841,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/architecture",
                     "/setup",
                     "/v1/control/state",
+                    "/v1/control/activity",
                     "/v1/control/capabilities",
                     "/v1/control/models/probe",
                     "/v1/control/mirrors",
@@ -4859,6 +5352,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 warnings=warnings,
                 leak_guard_passed=False,
                 error_code="airlock_leak_blocked",
+                extra_call_meta={"session_id": session_id} if session_id else None,
             )
             raise _HttpRequestError(403, "privacy_leak_error", "airlock_leak_blocked", str(exc)) from exc
         except AirlockError as exc:
@@ -4877,6 +5371,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 warnings=warnings,
                 leak_guard_passed=False,
                 error_code="airlock_error",
+                extra_call_meta={"session_id": session_id} if session_id else None,
             )
             raise _HttpRequestError(500, "internal_error", "airlock_error", str(exc)) from exc
 
@@ -4955,6 +5450,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 warnings=warnings,
                 leak_guard_passed=True,
                 error_code=error_code,
+                extra_call_meta={"session_id": session_id} if session_id else None,
             )
 
         try:
@@ -5019,6 +5515,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 event_id=trace_id,
             )
 
+        extra_audit_meta: dict[str, Any] = {}
+        if session_id:
+            extra_audit_meta["session_id"] = session_id
+        if permanently_removed_counts:
+            extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
+        if custom_strip_hits_total > 0:
+            extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
+
         if stream:
             if protocol == "openai":
                 self._stream_openai_response(
@@ -5035,6 +5539,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     warnings=warnings,
                     privacy_headers=privacy_headers,
                     reservation=reservation,
+                    extra_call_meta=extra_audit_meta or None,
                 )
             else:
                 self._stream_anthropic_response(
@@ -5051,6 +5556,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     warnings=warnings,
                     privacy_headers=privacy_headers,
                     reservation=reservation,
+                    extra_call_meta=extra_audit_meta or None,
                 )
             return
 
@@ -5103,14 +5609,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 warnings=warnings,
                 leak_guard_passed=True,
                 error_code="spend_blocked",
+                extra_call_meta=extra_audit_meta or None,
             )
             raise _HttpRequestError(402, "budget_error", "spend_blocked", str(commit_err)) from commit_err
-
-        extra_audit_meta: dict[str, Any] = {}
-        if permanently_removed_counts:
-            extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
-        if custom_strip_hits_total > 0:
-            extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
 
         self._record_audit_safe(
             request_id=request_id,
@@ -5235,6 +5736,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         reservation: Reservation | None,
         outcome: str,
         error_code: str | None,
+        extra_call_meta: Mapping[str, Any] | None = None,
     ) -> None:
         failed = outcome != "ok"
         actual_cost = _resolve_settled_cost(
@@ -5286,6 +5788,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             warnings=warnings,
             leak_guard_passed=True,
             error_code=final_error_code,
+            extra_call_meta=extra_call_meta,
         )
 
     def _stream_openai_response(
@@ -5304,6 +5807,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         warnings: Sequence[str],
         privacy_headers: Mapping[str, str],
         reservation: Reservation | None,
+        extra_call_meta: Mapping[str, Any] | None = None,
     ) -> None:
         created = int(time.time())
         cmpl_id = f"chatcmpl-{request_id}"
@@ -5407,6 +5911,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 reservation=reservation,
                 outcome=outcome,
                 error_code=error_code,
+                extra_call_meta=extra_call_meta,
             )
 
     def _stream_anthropic_response(
@@ -5425,6 +5930,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         warnings: Sequence[str],
         privacy_headers: Mapping[str, str],
         reservation: Reservation | None,
+        extra_call_meta: Mapping[str, Any] | None = None,
     ) -> None:
         msg_id = f"msg_{request_id}"
         model_name = upstream_res.model or decision.selected_model or "default"
@@ -5542,6 +6048,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 reservation=reservation,
                 outcome=outcome,
                 error_code=error_code,
+                extra_call_meta=extra_call_meta,
             )
 
 
@@ -5696,6 +6203,14 @@ class PrivacyProxyServer:
     @property
     def mirrors_root(self) -> Path | None:
         return self._state.mirrors_root
+
+    def invalidate_mirrors_cache(self) -> None:
+        """Clear the in-memory `_list_live_mirrors()` TTL cache immediately."""
+        with self._state.mirrors_cache_lock:
+            self._state.mirrors_cache_generation += 1
+            self._state.mirrors_cache_data = None
+            self._state.mirrors_cache_expires_at = 0.0
+            self._state.mirrors_cache_registry_sig = None
 
     @property
     def proposals_dir(self) -> Path | None:

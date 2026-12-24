@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import secrets
@@ -54,11 +55,40 @@ from .core.contracts import (
     normalize_sensitivity,
 )
 from .core.control_center import (
+    ALL_ENTITY_LABELS,
+    CONTROL_CENTER_SCHEMA_VERSION,
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    HARD_LOCKED_STRIP_ENTITIES,
+    MAX_CUSTOM_STRIP_TERMS,
+    MAX_EXTRA_SYSTEM_PROMPT_CHARS,
+    MAX_MIRROR_STRICT_ALLOWLIST,
+    MAX_SANDBOX_MAX_WALL_SECONDS,
+    MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    MIN_SANDBOX_MAX_WALL_SECONDS,
+    MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
+    PRESET_POSTURE_ALIASES,
+    TUNABLE_ENTITY_LABELS,
+    VALID_BROWSER_CANVAS_MODES,
+    VALID_BROWSER_INTERACTION_MODES,
+    VALID_COMMS_PERSONAL_MODES,
+    VALID_DESKTOP_CONTROL_MODES,
+    VALID_ENTITY_ACTIONS,
+    VALID_IMAGE_POLICY_MODES,
+    VALID_MIRROR_MODES,
     VALID_NORMIE_PRESETS,
+    VALID_POSTURES,
+    VALID_PRIVACY_OPTIONS,
+    VALID_RECONCILER_REVIEW_MODES,
+    VALID_SANDBOX_ACTION_APPROVALS,
+    VALID_SANDBOX_EDIT_APPROVALS,
+    VALID_SANDBOX_GIT_MODES,
+    VALID_SANDBOX_HARNESS_MODES,
+    VALID_STRICT_FILE_POLICIES,
+    VALID_WEB_SEARCH_BACKENDS,
+    VALID_WEB_SEARCH_POLICY_MODES,
 )
 from .core.egress import (
     SpendGuard,
@@ -134,6 +164,7 @@ DEFAULT_MAX_PARALLEL_CALLS = 4
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
+    "config",
     "init",
     "mcp",
     "proposals",
@@ -1648,6 +1679,94 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     srch.add_argument("--minimize-only", action="store_true", help="Only preview minimized query (0 network calls).")
     srch.add_argument("--approved", action="store_true", help="Approve execution under confirm_first.")
     srch.add_argument("--json", action="store_true", help="Output JSON.")
+
+    cfg_p = sub.add_parser(
+        "config",
+        help="Inspect, validate, and update persisted Control Center privacy settings from the CLI.",
+    )
+    cfg_p.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON (defaults to AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH or ~/.local/state/ai-privacy-kit/control-center.json).",
+    )
+    cfg_p.add_argument("--json", action="store_true", default=False, help="Output machine-readable JSON.")
+    cfg_sub = cfg_p.add_subparsers(dest="config_action", required=True)
+
+    def _add_cfg_common_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--settings-path",
+            default=argparse.SUPPRESS,
+            help="Path to 0600 Control Center JSON (overrides AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH).",
+        )
+        p.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Output machine-readable JSON.",
+        )
+
+    cfg_show = cfg_sub.add_parser("show", help="Show current persisted Control Center settings.")
+    _add_cfg_common_flags(cfg_show)
+
+    cfg_schema = cfg_sub.add_parser(
+        "schema",
+        help="Show every valid setting key, type, allowed enum/range, default, and current value.",
+    )
+    _add_cfg_common_flags(cfg_schema)
+
+    cfg_set = cfg_sub.add_parser(
+        "set",
+        help="Atomically update one or more settings via KEY=VALUE (supports entity_policies.<LABEL>=<action>).",
+    )
+    cfg_set.add_argument(
+        "assignments",
+        nargs="+",
+        metavar="KEY=VALUE",
+        help="One or more KEY=VALUE assignments to apply atomically.",
+    )
+    _add_cfg_common_flags(cfg_set)
+
+    cfg_strip = cfg_sub.add_parser(
+        "strip",
+        help="Inspect, add, or remove custom_strip_terms (Never-Send words).",
+    )
+    _add_cfg_common_flags(cfg_strip)
+    cfg_strip_sub = cfg_strip.add_subparsers(dest="strip_action", required=True)
+    cfg_strip_list = cfg_strip_sub.add_parser("list", help="List configured custom strip terms.")
+    _add_cfg_common_flags(cfg_strip_list)
+    cfg_strip_add = cfg_strip_sub.add_parser("add", help="Add one or more Never-Send strip terms.")
+    cfg_strip_add.add_argument("terms", nargs="+", metavar="TERM", help="Term(s) to strip before cloud send.")
+    _add_cfg_common_flags(cfg_strip_add)
+    cfg_strip_rm = cfg_strip_sub.add_parser("remove", help="Remove one or more Never-Send strip terms.")
+    cfg_strip_rm.add_argument("terms", nargs="+", metavar="TERM", help="Term(s) to remove.")
+    _add_cfg_common_flags(cfg_strip_rm)
+
+    cfg_strict = cfg_sub.add_parser(
+        "strict",
+        help="Inspect, allow, or deny mirror_strict_allowlist relative path patterns.",
+    )
+    _add_cfg_common_flags(cfg_strict)
+    cfg_strict_sub = cfg_strict.add_subparsers(dest="strict_action", required=True)
+    cfg_strict_list = cfg_strict_sub.add_parser("list", help="List mirror_strict_allowlist patterns.")
+    _add_cfg_common_flags(cfg_strict_list)
+    cfg_strict_allow = cfg_strict_sub.add_parser("allow", help="Add relative path pattern(s) to mirror_strict_allowlist.")
+    cfg_strict_allow.add_argument("patterns", nargs="+", metavar="PATTERN", help="Relative path or fnmatch pattern(s).")
+    _add_cfg_common_flags(cfg_strict_allow)
+    cfg_strict_deny = cfg_strict_sub.add_parser("deny", help="Remove pattern(s) from mirror_strict_allowlist.")
+    cfg_strict_deny.add_argument("patterns", nargs="+", metavar="PATTERN", help="Relative path or fnmatch pattern(s) to remove.")
+    _add_cfg_common_flags(cfg_strict_deny)
+
+    cfg_reset = cfg_sub.add_parser(
+        "reset",
+        help="Reset Control Center settings back to defaults (requires --confirm).",
+    )
+    cfg_reset.add_argument(
+        "--confirm",
+        action="store_true",
+        default=False,
+        help="Required confirmation flag to reset settings to defaults.",
+    )
+    _add_cfg_common_flags(cfg_reset)
 
 
 def _run_route(args: argparse.Namespace) -> int:
@@ -3510,12 +3629,737 @@ def _run_search(args: argparse.Namespace) -> int:
     return 0 if res.status in ("ok", "empty", "needs_confirmation") else 2
 
 
+def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
+    """Return authoritative schema metadata for every editable `ControlCenterSettings` key."""
+    specs: dict[str, dict[str, Any]] = {
+        "posture": {
+            "type": "string",
+            "allowed": list(VALID_POSTURES),
+            "aliases": sorted(k for k in PRESET_POSTURE_ALIASES if k not in VALID_POSTURES),
+            "description": "High-level privacy posture preset.",
+        },
+        "default_preset": {
+            "type": "string",
+            "allowed": list(VALID_PRESETS),
+            "description": "Default routing preset for inference requests.",
+        },
+        "airlock_mode": {
+            "type": "string",
+            "allowed": ["typed_token", "plausible_surrogate"],
+            "description": "Airlock placeholder style.",
+        },
+        "entity_policies": {
+            "type": "object",
+            "allowed_values": sorted(VALID_ENTITY_ACTIONS),
+            "hard_locked": list(HARD_LOCKED_STRIP_ENTITIES),
+            "tunable": list(TUNABLE_ENTITY_LABELS),
+            "dotted_shortcuts": [f"entity_policies.{lbl}" for lbl in ALL_ENTITY_LABELS],
+            "description": "Per-entity masking policy (`strip`, `mask`, or `allow`); hard-locked categories stay `strip`.",
+        },
+        "custom_strip_terms": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_CUSTOM_STRIP_TERMS,
+            "description": "Custom Never-Send words permanently stripped before cloud egress.",
+        },
+        "extra_system_prompt": {
+            "type": "string",
+            "max_length": MAX_EXTRA_SYSTEM_PROMPT_CHARS,
+            "description": "Optional system guidance appended to proxied prompts.",
+        },
+        "strict_chunk_prune_threshold": {
+            "type": "number",
+            "min": 0.0,
+            "max": 0.50,
+            "description": "Relevance threshold for pruning low-signal vault chunks.",
+        },
+        "reranker_noise_floor": {
+            "type": "number",
+            "min": 0.0,
+            "max": 0.20,
+            "description": "Minimum reranker score to retain retrieved chunks.",
+        },
+        "qi_warning_threshold": {
+            "type": "integer",
+            "min": 1,
+            "max": 10,
+            "description": "Quasi-identifier warning count threshold (must be < qi_block_threshold).",
+        },
+        "qi_block_threshold": {
+            "type": "integer",
+            "min": 2,
+            "max": 12,
+            "description": "Quasi-identifier block count threshold (must be > qi_warning_threshold).",
+        },
+        "enable_date_perturbation": {
+            "type": "boolean",
+            "description": "Perturb dates before cloud egress when DATE is masked.",
+        },
+        "enable_numeric_perturbation": {
+            "type": "boolean",
+            "description": "Perturb amounts/numbers before cloud egress when AMOUNT is masked.",
+        },
+        "require_confirmation_gate": {
+            "type": "boolean",
+            "description": "Require review/confirmation before cloud handoff.",
+        },
+        "local_chat_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for local chat LLM (or empty).",
+        },
+        "local_chat_model": {
+            "type": "string",
+            "description": "Model ID for local chat LLM.",
+        },
+        "local_digest_model": {
+            "type": "string",
+            "description": "Optional local digest model ID (or empty).",
+        },
+        "local_embed_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for embeddings (or empty).",
+        },
+        "local_embed_model": {
+            "type": "string",
+            "description": "Model ID for local embeddings (or empty).",
+        },
+        "local_rerank_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for reranker (or empty).",
+        },
+        "local_rerank_model": {
+            "type": "string",
+            "description": "Model ID for local reranker (or empty).",
+        },
+        "local_vision_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for vision/OCR model (or empty).",
+        },
+        "local_vision_model": {
+            "type": "string",
+            "description": "Model ID for local vision model (or empty).",
+        },
+        "default_cloud_target": {
+            "type": "string",
+            "description": "Default Airlock cloud target model ID (or empty).",
+        },
+        "mirror_mode": {
+            "type": "string",
+            "allowed": list(VALID_MIRROR_MODES),
+            "description": "Masked mirror persistence mode.",
+        },
+        "mirror_exclude_strict": {
+            "type": "boolean",
+            "description": "Exclude STRICT personal/health/finance files from masked mirrors.",
+        },
+        "mirror_auto_onboard_projects": {
+            "type": "boolean",
+            "description": "Allow automatic mirror onboarding for new workspaces.",
+        },
+        "mirror_strict_allowlist": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
+            "description": "Relative path / fnmatch patterns exempted from STRICT mirror exclusion.",
+        },
+        "strict_file_policy": {
+            "type": "string",
+            "allowed": list(VALID_STRICT_FILE_POLICIES),
+            "description": "Handling policy when a query touches STRICT files.",
+        },
+        "reconciler_review_mode": {
+            "type": "string",
+            "allowed": list(VALID_RECONCILER_REVIEW_MODES),
+            "description": "Local LLM reconciler review mode before applying mirror edits.",
+        },
+        "sandbox_allow_edits": {
+            "type": "boolean",
+            "description": "Permit sandboxed mirror file edits.",
+        },
+        "sandbox_edit_approval": {
+            "type": "string",
+            "allowed": list(VALID_SANDBOX_EDIT_APPROVALS),
+            "description": "Approval policy for applying sandbox mirror edits.",
+        },
+        "sandbox_allow_exec": {
+            "type": "boolean",
+            "description": "Permit sandboxed command execution inside masked mirrors.",
+        },
+        "sandbox_allow_subagents": {
+            "type": "boolean",
+            "description": "Permit sandboxed subagents.",
+        },
+        "sandbox_subagent_max_parallel": {
+            "type": "integer",
+            "min": MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
+            "max": MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
+            "description": "Maximum parallel sandbox subagents.",
+        },
+        "sandbox_prefer_deterministic_tables": {
+            "type": "boolean",
+            "description": "Prefer local Tier 0 deterministic SQL/schema execution for tabular files.",
+        },
+        "sandbox_git_mode": {
+            "type": "string",
+            "allowed": list(VALID_SANDBOX_GIT_MODES),
+            "description": "Git commit/push policy for reconciled edits.",
+        },
+        "sandbox_action_approval": {
+            "type": "string",
+            "allowed": list(VALID_SANDBOX_ACTION_APPROVALS),
+            "description": "Approval mode for sandboxed tool actions.",
+        },
+        "sandbox_harness_mode": {
+            "type": "string",
+            "allowed": list(VALID_SANDBOX_HARNESS_MODES),
+            "description": "Sandbox runtime harness mode.",
+        },
+        "sandbox_preflight_approval": {
+            "type": "boolean",
+            "description": "Require preflight approval before running sandbox tasks.",
+        },
+        "sandbox_max_turns": {
+            "type": "integer",
+            "min": 2,
+            "max": 16,
+            "description": "Maximum turns per sandbox run.",
+        },
+        "sandbox_max_wall_seconds": {
+            "type": "integer",
+            "min": MIN_SANDBOX_MAX_WALL_SECONDS,
+            "max": MAX_SANDBOX_MAX_WALL_SECONDS,
+            "description": "Maximum wall-clock seconds per sandbox run.",
+        },
+        "sandbox_inherit_workspace_rules": {
+            "type": "boolean",
+            "description": "Inherit masked workspace instruction files inside sandbox.",
+        },
+        "comms_personal_mode": {
+            "type": "string",
+            "allowed": list(VALID_COMMS_PERSONAL_MODES),
+            "description": "Personal communications connector access mode.",
+        },
+        "image_policy_mode": {
+            "type": "string",
+            "allowed": list(VALID_IMAGE_POLICY_MODES),
+            "description": "Local vision/OCR vs cloud image handling policy.",
+        },
+        "enable_ocr_fallback": {
+            "type": "boolean",
+            "description": "Allow local offline OCR fallback when local vision LLM is unavailable.",
+        },
+        "web_search_policy_mode": {
+            "type": "string",
+            "allowed": list(VALID_WEB_SEARCH_POLICY_MODES),
+            "description": "Privacy-minimized web search execution policy.",
+        },
+        "web_search_backend": {
+            "type": "string",
+            "allowed": list(VALID_WEB_SEARCH_BACKENDS),
+            "description": "Search backend used for minimized web queries.",
+        },
+        "searxng_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for self-hosted SearXNG (or empty).",
+        },
+        "browser_canvas_handoff_mode": {
+            "type": "string",
+            "allowed": list(VALID_BROWSER_CANVAS_MODES),
+            "description": "Policy for handing off visual browser canvases to cloud.",
+        },
+        "browser_interaction_mode": {
+            "type": "string",
+            "allowed": list(VALID_BROWSER_INTERACTION_MODES),
+            "description": "Local browser automation interaction policy.",
+        },
+        "browser_allowed_domains": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": 100,
+            "description": "Allowlisted domains for local browser automation.",
+        },
+        "desktop_control_mode": {
+            "type": "string",
+            "allowed": list(VALID_DESKTOP_CONTROL_MODES),
+            "description": "Local desktop UI control mode.",
+        },
+        "preferred_privacy_option": {
+            "type": "string",
+            "allowed": list(VALID_PRIVACY_OPTIONS),
+            "description": "Preferred three-option privacy architecture tier.",
+        },
+        "openweight_zdr_enabled": {
+            "type": "boolean",
+            "description": "Enable opt-in Zero-Data-Retention open-weight inference.",
+        },
+        "openweight_zdr_model": {
+            "type": "string",
+            "description": "Model ID for opt-in ZDR open-weight inference (or empty).",
+        },
+    }
+    return specs
+
+
+def build_control_settings_schema(
+    current: ControlCenterSettings | None = None,
+    *,
+    defaults: ControlCenterSettings | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build complete key->schema descriptor dict covering 100% of `ControlCenterSettings`."""
+    def_obj = defaults if defaults is not None else ControlCenterSettings()
+    cur_obj = current if current is not None else def_obj
+    def_dict = def_obj.to_dict()
+    cur_dict = cur_obj.to_dict()
+    specs = _control_settings_field_specs()
+
+    out: dict[str, dict[str, Any]] = {}
+    for dc_field in dataclasses.fields(ControlCenterSettings):
+        name = dc_field.name
+        if name == "updated_at":
+            continue
+        def_val = def_dict.get(name)
+        cur_val = cur_dict.get(name)
+        meta = dict(specs.get(name, {}))
+        if "type" not in meta:
+            if isinstance(def_val, bool):
+                meta["type"] = "boolean"
+            elif isinstance(def_val, int):
+                meta["type"] = "integer"
+            elif isinstance(def_val, float):
+                meta["type"] = "number"
+            elif isinstance(def_val, list):
+                meta["type"] = "array"
+            elif isinstance(def_val, dict):
+                meta["type"] = "object"
+            else:
+                meta["type"] = "string"
+        meta["default"] = def_val
+        meta["current"] = cur_val
+        out[name] = meta
+    return out
+
+
+def _parse_config_cli_value(key: str, raw_value: str, field_schema: Mapping[str, Any]) -> Any:
+    """Strictly parse a CLI string value according to its schema type (fail-closed)."""
+    ftype = str(field_schema.get("type") or "string")
+    stripped = raw_value.strip()
+
+    if ftype == "boolean":
+        low = stripped.lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise ControlCenterValidationError(
+            f"Invalid boolean value {raw_value!r} for {key!r}; expected true/false."
+        )
+
+    if ftype == "integer":
+        if not re.fullmatch(r"[+-]?\d+", stripped):
+            raise ControlCenterValidationError(
+                f"Invalid integer value {raw_value!r} for {key!r}."
+            )
+        return int(stripped)
+
+    if ftype == "number":
+        if stripped.lower() in ("true", "false"):
+            raise ControlCenterValidationError(
+                f"Invalid numeric value {raw_value!r} for {key!r}."
+            )
+        try:
+            fval = float(stripped)
+        except ValueError as exc:
+            raise ControlCenterValidationError(
+                f"Invalid numeric value {raw_value!r} for {key!r}."
+            ) from exc
+        if not math.isfinite(fval):
+            raise ControlCenterValidationError(
+                f"Non-finite numeric value {raw_value!r} for {key!r}."
+            )
+        return fval
+
+    if ftype == "array":
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise ControlCenterValidationError(
+                    f"Invalid JSON array for {key!r}: {exc}"
+                ) from exc
+            if not isinstance(parsed, list):
+                raise ControlCenterValidationError(
+                    f"Value for {key!r} must be a JSON array of strings."
+                )
+            return parsed
+        return [seg.strip() for seg in stripped.split(",") if seg.strip()]
+
+    if ftype == "object":
+        try:
+            parsed = json.loads(stripped)
+        except ValueError as exc:
+            raise ControlCenterValidationError(
+                f"Invalid JSON object for {key!r}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ControlCenterValidationError(
+                f"Value for {key!r} must be a JSON object."
+            )
+        return parsed
+
+    return raw_value
+
+
+def _run_config(args: argparse.Namespace) -> int:
+    action = str(args.config_action)
+    settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
+    as_json = bool(getattr(args, "json", False))
+    path_label = str(settings_path) if settings_path is not None else ":memory:"
+
+    def _require_persistent_path(cmd_label: str) -> Path:
+        if settings_path is None:
+            raise ContractValidationError(
+                f"`config {cmd_label}` requires a persistent --settings-path (not ':memory:')."
+            )
+        return settings_path
+
+    def _is_persisted(target: Path | None) -> bool:
+        if target is None:
+            return False
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise TelemetrySecurityError(
+                f"Refusing to inspect control center settings {target}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise TelemetrySecurityError(
+                f"Refusing symlink or non-regular control center settings path: {target}"
+            )
+        return True
+
+    if action == "show":
+        persisted = _is_persisted(settings_path)
+        store = ControlCenterStore(path=settings_path)
+        current = store.get()
+        payload = {
+            "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
+            "settings_path": path_label,
+            "persisted": persisted,
+            "normie_preset": current.normie_preset,
+            "settings": current.to_dict(),
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Control Center settings ({CONTROL_CENTER_SCHEMA_VERSION})")
+            print(f"  Path: {path_label} ({'persisted' if persisted else 'defaults'})")
+            print(f"  Preset: {current.normie_preset} (posture={current.posture})")
+            for k, v in current.to_dict().items():
+                if k == "schema_version":
+                    continue
+                print(f"  {k}: {json.dumps(v, ensure_ascii=False)}")
+        return 0
+
+    if action == "schema":
+        _is_persisted(settings_path)
+        store = ControlCenterStore(path=settings_path)
+        current = store.get()
+        fields_schema = build_control_settings_schema(current)
+        payload = {
+            "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
+            "settings_path": path_label,
+            "presets": list(VALID_NORMIE_PRESETS),
+            "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
+            "tunable_entities": list(TUNABLE_ENTITY_LABELS),
+            "fields": fields_schema,
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Control Center settings schema ({CONTROL_CENTER_SCHEMA_VERSION})")
+            print(f"  Path: {path_label}")
+            print(f"  Presets (via `config set preset=<name>`): {', '.join(VALID_NORMIE_PRESETS)}")
+            for name, spec in fields_schema.items():
+                constraints: list[str] = []
+                if "allowed" in spec:
+                    constraints.append("allowed=" + "|".join(str(x) for x in spec["allowed"]))
+                if "min" in spec or "max" in spec:
+                    constraints.append(f"range=[{spec.get('min')}, {spec.get('max')}]")
+                if "max_items" in spec:
+                    constraints.append(f"max_items={spec['max_items']}")
+                if "max_length" in spec:
+                    constraints.append(f"max_length={spec['max_length']}")
+                c_str = f" ({', '.join(constraints)})" if constraints else ""
+                print(
+                    f"  {name}: {spec['type']}{c_str} "
+                    f"default={json.dumps(spec['default'], ensure_ascii=False)} "
+                    f"current={json.dumps(spec['current'], ensure_ascii=False)}"
+                )
+        return 0
+
+    if action == "set":
+        target_path = _require_persistent_path("set")
+        store = ControlCenterStore(path=target_path)
+        current = store.get()
+        fields_schema = build_control_settings_schema(current)
+        patch: dict[str, Any] = {}
+        updated_keys: list[str] = []
+
+        for raw_item in args.assignments:
+            if "=" not in raw_item:
+                raise ControlCenterValidationError(
+                    f"Invalid assignment {raw_item!r}; expected KEY=VALUE."
+                )
+            raw_key, raw_val = raw_item.split("=", 1)
+            key = raw_key.strip()
+            if not key:
+                raise ControlCenterValidationError(
+                    f"Empty key in assignment {raw_item!r}; expected KEY=VALUE."
+                )
+
+            if key.startswith("entity_policies."):
+                entity_label = key.split(".", 1)[1].strip().upper()
+                if not entity_label or entity_label not in ALL_ENTITY_LABELS:
+                    raise ControlCenterValidationError(
+                        f"Unknown entity_policies category {entity_label!r}; "
+                        f"valid categories: {', '.join(ALL_ENTITY_LABELS)}."
+                    )
+                act = raw_val.strip().lower()
+                if act not in VALID_ENTITY_ACTIONS:
+                    raise ControlCenterValidationError(
+                        f"Invalid action {act!r} for entity_policies.{entity_label}; "
+                        f"expected one of: {', '.join(sorted(VALID_ENTITY_ACTIONS))}."
+                    )
+                ep_patch = patch.setdefault("entity_policies", {})
+                if not isinstance(ep_patch, dict):
+                    raise ControlCenterValidationError("entity_policies patch must be an object.")
+                ep_patch[entity_label] = act
+                updated_keys.append(f"entity_policies.{entity_label}")
+                continue
+
+            if key in ("preset", "normie_preset"):
+                preset_val = raw_val.strip().lower()
+                if not preset_val:
+                    raise ControlCenterValidationError(f"{key!r} must be a non-empty preset name.")
+                patch[key] = preset_val
+                updated_keys.append(key)
+                continue
+
+            if key not in fields_schema:
+                raise ControlCenterValidationError(
+                    f"Unknown settings key {key!r}. Run `privacy-gateway-v2 config schema` to inspect valid keys."
+                )
+
+            parsed_val = _parse_config_cli_value(key, raw_val, fields_schema[key])
+            if key == "entity_policies" and isinstance(patch.get("entity_policies"), dict):
+                merged_ep = dict(parsed_val)
+                merged_ep.update(patch["entity_policies"])
+                patch["entity_policies"] = merged_ep
+            else:
+                patch[key] = parsed_val
+            updated_keys.append(key)
+
+        updated = store.update(patch)
+        payload = {
+            "ok": True,
+            "settings_path": str(target_path),
+            "updated_keys": list(dict.fromkeys(updated_keys)),
+            "settings": updated.to_dict(),
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Updated {len(payload['updated_keys'])} setting(s) in {target_path}:")
+            for k in payload["updated_keys"]:
+                if k.startswith("entity_policies."):
+                    lbl = k.split(".", 1)[1]
+                    print(f"  {k} = {updated.entity_policies.get(lbl)!r}")
+                elif k in ("preset", "normie_preset"):
+                    print(f"  {k} = {updated.normie_preset!r} (posture={updated.posture!r})")
+                else:
+                    print(f"  {k} = {json.dumps(updated.to_dict().get(k), ensure_ascii=False)}")
+        return 0
+
+    if action == "strip":
+        strip_act = str(args.strip_action)
+        if strip_act == "list":
+            _is_persisted(settings_path)
+            store = ControlCenterStore(path=settings_path)
+            terms = list(store.get().custom_strip_terms)
+            payload = {
+                "settings_path": path_label,
+                "custom_strip_terms": terms,
+                "count": len(terms),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            elif not terms:
+                print("No custom strip terms configured.")
+            else:
+                for term in terms:
+                    print(f"- {term}")
+            return 0
+
+        target_path = _require_persistent_path(f"strip {strip_act}")
+        store = ControlCenterStore(path=target_path)
+        existing = list(store.get().custom_strip_terms)
+        clean_inputs = [t.strip() for t in (args.terms or ()) if isinstance(t, str) and t.strip()]
+        if not clean_inputs or len(clean_inputs) != len(args.terms or ()):
+            raise ControlCenterValidationError("All strip terms must be non-empty strings.")
+
+        if strip_act == "add":
+            prev_lower = {t.lower() for t in existing}
+            updated = store.update({"custom_strip_terms": [*existing, *clean_inputs]})
+            added = [t for t in updated.custom_strip_terms if t.lower() not in prev_lower]
+            payload = {
+                "ok": True,
+                "settings_path": str(target_path),
+                "added": added,
+                "custom_strip_terms": list(updated.custom_strip_terms),
+                "count": len(updated.custom_strip_terms),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Added {len(added)} strip term(s); total configured: {len(updated.custom_strip_terms)}."
+                )
+            return 0
+
+        if strip_act == "remove":
+            remove_lower = {t.lower() for t in clean_inputs}
+            remaining = [t for t in existing if t.lower() not in remove_lower]
+            removed = [t for t in existing if t.lower() in remove_lower]
+            removed_lower = {t.lower() for t in removed}
+            not_found = [t for t in clean_inputs if t.lower() not in removed_lower]
+            updated = store.update({"custom_strip_terms": remaining})
+            payload = {
+                "ok": True,
+                "settings_path": str(target_path),
+                "removed": removed,
+                "not_found": not_found,
+                "custom_strip_terms": list(updated.custom_strip_terms),
+                "count": len(updated.custom_strip_terms),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Removed {len(removed)} strip term(s); total configured: {len(updated.custom_strip_terms)}."
+                )
+            return 0
+
+        raise ContractValidationError(f"Unsupported strip action: {strip_act!r}.")
+
+    if action == "strict":
+        strict_act = str(args.strict_action)
+        if strict_act == "list":
+            _is_persisted(settings_path)
+            store = ControlCenterStore(path=settings_path)
+            patterns = list(store.get().mirror_strict_allowlist)
+            payload = {
+                "settings_path": path_label,
+                "mirror_strict_allowlist": patterns,
+                "count": len(patterns),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            elif not patterns:
+                print("No mirror_strict_allowlist patterns configured.")
+            else:
+                for pat in patterns:
+                    print(f"- {pat}")
+            return 0
+
+        target_path = _require_persistent_path(f"strict {strict_act}")
+        store = ControlCenterStore(path=target_path)
+        existing = list(store.get().mirror_strict_allowlist)
+        raw_patterns = [p.strip() for p in (args.patterns or ()) if isinstance(p, str) and p.strip()]
+        if not raw_patterns or len(raw_patterns) != len(args.patterns or ()):
+            raise ControlCenterValidationError("All strict allowlist patterns must be non-empty strings.")
+        normalized_inputs = list(
+            ControlCenterSettings(mirror_strict_allowlist=tuple(raw_patterns)).mirror_strict_allowlist
+        )
+
+        if strict_act == "allow":
+            prev_set = set(existing)
+            updated = store.update({"mirror_strict_allowlist": [*existing, *normalized_inputs]})
+            allowed = [p for p in updated.mirror_strict_allowlist if p not in prev_set]
+            payload = {
+                "ok": True,
+                "settings_path": str(target_path),
+                "allowed": allowed,
+                "mirror_strict_allowlist": list(updated.mirror_strict_allowlist),
+                "count": len(updated.mirror_strict_allowlist),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Allowed {len(allowed)} STRICT pattern(s); total configured: {len(updated.mirror_strict_allowlist)}."
+                )
+            return 0
+
+        if strict_act == "deny":
+            deny_set = set(normalized_inputs)
+            remaining = [p for p in existing if p not in deny_set]
+            removed = [p for p in existing if p in deny_set]
+            not_found = [p for p in normalized_inputs if p not in set(removed)]
+            updated = store.update({"mirror_strict_allowlist": remaining})
+            payload = {
+                "ok": True,
+                "settings_path": str(target_path),
+                "removed": removed,
+                "not_found": not_found,
+                "mirror_strict_allowlist": list(updated.mirror_strict_allowlist),
+                "count": len(updated.mirror_strict_allowlist),
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Removed {len(removed)} STRICT allowlist pattern(s); "
+                    f"total configured: {len(updated.mirror_strict_allowlist)}."
+                )
+            return 0
+
+        raise ContractValidationError(f"Unsupported strict action: {strict_act!r}.")
+
+    if action == "reset":
+        if not bool(getattr(args, "confirm", False)):
+            raise ContractValidationError(
+                "Refusing to reset Control Center settings without explicit --confirm flag."
+            )
+        target_path = _require_persistent_path("reset")
+        store = ControlCenterStore(path=target_path)
+        reset_settings = store.reset()
+        payload = {
+            "ok": True,
+            "reset": True,
+            "settings_path": str(target_path),
+            "settings": reset_settings.to_dict(),
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Reset Control Center settings to defaults in {target_path}.")
+        return 0
+
+    raise ContractValidationError(f"Unsupported config action: {action!r}.")
+
+
 def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     """Dispatch a v2 subcommand; returns `None` if `args.command` is a v1 command."""
     cmd = getattr(args, "command", None)
     if cmd not in V2_COMMANDS:
         return None
     try:
+        if cmd == "config":
+            return _run_config(args)
         if cmd == "init":
             return _run_init(args)
         if cmd == "mcp":
@@ -3616,6 +4460,7 @@ __all__ = [
     "V2_COMMANDS",
     "VAULT_SHARING_WARNING",
     "V2RuntimeConfig",
+    "build_control_settings_schema",
     "build_default_audit_ledger",
     "build_default_availability",
     "build_default_dispatcher",

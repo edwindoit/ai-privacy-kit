@@ -3418,6 +3418,484 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertEqual(saved_state["settings"]["reconciler_review_mode"], "always")
             self.assertNotIn(srv.control_token, raw_save.decode("utf-8"))
 
+    def test_live_mirrors_ttl_cache_and_invalidation_paths(self) -> None:
+        from gateway.core import proxy as proxy_mod
+        from gateway.core.masked_mirror import (
+            MirrorProjectRegistry,
+            StagedProposal,
+            StagedProposalFile,
+            StagedProposalStore,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            src_a = root / "repo-alpha"
+            src_a.mkdir(parents=True, exist_ok=True)
+            (src_a / "notes.md").write_text("# Alpha Notes\n\nAll public synthetic text.\n", encoding="utf-8")
+            src_b = root / "repo-beta"
+            src_b.mkdir(parents=True, exist_ok=True)
+            (src_b / "readme.md").write_text("# Beta Repo\n\nSynthetic content.\n", encoding="utf-8")
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                mirrors_cache_ttl_s=15.0,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                hdrs = {
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Origin": f"http://127.0.0.1:{srv.port}",
+                }
+                # Onboard first project
+                st_onb, _, raw_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_a), "project_id": "repo-alpha"}).encode("utf-8"),
+                )
+                self.assertEqual(st_onb, 200, raw_onb.decode("utf-8"))
+
+                walk_calls = 0
+                orig_count = proxy_mod._count_locked_secret_files
+
+                def _counting_walk(path: Path) -> int:
+                    nonlocal walk_calls
+                    walk_calls += 1
+                    return orig_count(path)
+
+                with mock.patch.object(proxy_mod, "_count_locked_secret_files", side_effect=_counting_walk):
+                    # 1. Two consecutive GET /v1/control/mirrors -> 1 disk walk (cache hit on 2nd)
+                    st1, _, b1 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    st2, _, b2 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st1, 200)
+                    self.assertEqual(st2, 200)
+                    self.assertEqual(json.loads(b1)["project_count"], 1)
+                    self.assertEqual(json.loads(b2)["project_count"], 1)
+                    self.assertEqual(walk_calls, 1)
+
+                    # 2. ?refresh=1 bypasses/invalidates cache -> triggers walk #2
+                    st_ref, _, _ = _http_raw_request(
+                        "127.0.0.1", srv.port, "GET", "/v1/control/mirrors?refresh=1"
+                    )
+                    self.assertEqual(st_ref, 200)
+                    self.assertEqual(walk_calls, 2)
+
+                    # Immediate follow-up GET hits refreshed cache (still 2)
+                    st_hit, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_hit, 200)
+                    self.assertEqual(walk_calls, 2)
+
+                    # 3. POST /v1/control/settings invalidates cache -> walk #3
+                    st_set, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/settings",
+                        headers=hdrs,
+                        body=json.dumps({"reconciler_review_mode": "off"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_set, 200)
+                    # Note: POST /v1/control/settings returns full control_state which calls _list_live_mirrors once
+                    self.assertGreaterEqual(walk_calls, 3)
+                    after_settings_walks = walk_calls
+
+                    # 4. POST /v1/control/config/rollback invalidates cache
+                    st_rb, _, _ = _http_raw_request(
+                        "127.0.0.1", srv.port, "POST", "/v1/control/config/rollback", headers=hdrs, body=b"{}"
+                    )
+                    self.assertEqual(st_rb, 200)
+                    self.assertGreater(walk_calls, after_settings_walks)
+                    after_rb_walks = walk_calls
+
+                    # 5. POST /v1/control/config/reset invalidates cache
+                    st_rs, _, _ = _http_raw_request(
+                        "127.0.0.1", srv.port, "POST", "/v1/control/config/reset", headers=hdrs, body=b"{}"
+                    )
+                    self.assertEqual(st_rs, 200)
+                    self.assertGreater(walk_calls, after_rb_walks)
+                    after_rs_walks = walk_calls
+
+                    # 6. POST /v1/control/mirrors/sync invalidates cache
+                    st_sync, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/sync",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "repo-alpha"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_sync, 200)
+                    before_get_after_sync = walk_calls
+                    st_g3, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_g3, 200)
+                    self.assertEqual(walk_calls, before_get_after_sync + 1)
+
+                    # 7. POST /v1/control/mirrors/onboard invalidates cache
+                    st_onb2, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps({"source_path": str(src_b), "project_id": "repo-beta"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_onb2, 200)
+                    before_get_after_onb2 = walk_calls
+                    st_g4, _, b_g4 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_g4, 200)
+                    self.assertEqual(json.loads(b_g4)["project_count"], 2)
+                    self.assertEqual(walk_calls, before_get_after_onb2 + 2)  # 2 projects walked
+
+                    # 8. POST /v1/control/proposals/<id>/apply invalidates cache
+                    # Disable reconciler review first so apply runs without local LLM
+                    _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/settings",
+                        headers=hdrs,
+                        body=json.dumps({"reconciler_review_mode": "off"}).encode("utf-8"),
+                    )
+                    pstore = StagedProposalStore(proposals_dir)
+                    prop = StagedProposal(
+                        proposal_id="prop_cafe1234",
+                        created_at="2026-12-24T12:00:00Z",
+                        project_ids=("repo-alpha",),
+                        files=(
+                            StagedProposalFile(
+                                project_id="repo-alpha",
+                                real_relpath="added.md",
+                                mirror_relpath="added.md",
+                                action="added",
+                                status="ready",
+                                added_lines=1,
+                                removed_lines=0,
+                                file_mode=0o644,
+                                diff_preview="+ # Added\n",
+                                restored_content="# Added\n",
+                                masked_content="# Added\n",
+                                base_source_sha256=None,
+                            ),
+                        ),
+                    )
+                    pstore.save(prop)
+                    # Warm cache first
+                    _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    walks_before_apply = walk_calls
+                    st_app, _, raw_app = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/proposals/prop_cafe1234/apply",
+                        headers=hdrs,
+                        body=b"{}",
+                    )
+                    self.assertEqual(st_app, 200, raw_app.decode("utf-8"))
+                    st_g5, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_g5, 200)
+                    self.assertEqual(walk_calls, walks_before_apply + 2)
+
+                    # 9. External Registry file (mtime_ns, size) change invalidates cache automatically
+                    reg_file = mirrors_root / MirrorProjectRegistry.FILENAME
+                    reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+                    reg_file.write_text(json.dumps(reg_data, indent=4) + "\n", encoding="utf-8")
+                    walks_before_ext = walk_calls
+                    st_g6, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_g6, 200)
+                    self.assertEqual(walk_calls, walks_before_ext + 2)
+
+                    # 10. POST /v1/control/mirrors/remove invalidates cache
+                    walks_before_rm = walk_calls
+                    st_rm, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/remove",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "repo-beta"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_rm, 200)
+                    st_g7, _, b_g7 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_g7, 200)
+                    self.assertEqual(json.loads(b_g7)["project_count"], 1)
+                    self.assertEqual(walk_calls, walks_before_rm + 1)
+            finally:
+                srv.shutdown()
+
+    def test_control_state_slim_and_lean_dashboard_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            ledger = AuditLedger(ledger_path)
+            decision = RoutingDecision(
+                tier=Tier.TIER_1_LOCAL,
+                preset=Preset.LOCAL,
+                reason="Kept strictly local.",
+                leaves_machine_summary="Zero bytes left this machine.",
+                fallback_policy="none",
+                estimated_max_cost_usd=0.0,
+                detected_sensitivity=SensitivityLevel.MEDIUM,
+                selected_model="local-reader",
+            )
+            for idx in range(75):
+                rec = build_audit_record(
+                    request_id=f"req_lean_{idx:03d}",
+                    trace_id=f"tr_lean_{idx:03d}",
+                    timestamp_iso=f"2026-12-24T10:{idx // 60:02d}:{idx % 60:02d}Z",
+                    routing=decision,
+                    outcome="ok",
+                    egress_bytes=0,
+                    latency_ms=10.0,
+                    entities_masked_counts={"PERSON": 1},
+                )
+                ledger.record(rec)
+
+            cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=ledger_path)
+            srv = PrivacyProxyServer(cfg, ledger=ledger)
+            srv.start()
+            try:
+                # 1. GET /v1/control/state?slim=1 omits heavy analytics and shield_events
+                st_slim, hdrs_slim, body_slim = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/state?slim=1"
+                )
+                self.assertEqual(st_slim, 200)
+                self.assertEqual(hdrs_slim.get("cache-control"), "no-store")
+                slim_data = json.loads(body_slim.decode("utf-8"))
+                self.assertNotIn("analytics", slim_data)
+                self.assertNotIn("shield_events", slim_data)
+                for expected_key in (
+                    "settings",
+                    "capabilities",
+                    "recommendations",
+                    "advisor",
+                    "model_health",
+                    "mirror_status",
+                ):
+                    self.assertIn(expected_key, slim_data)
+
+                # 2. Default GET /v1/control/state remains 100% backward-compatible
+                st_full, _, body_full = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                self.assertEqual(st_full, 200)
+                full_data = json.loads(body_full.decode("utf-8"))
+                self.assertIn("analytics", full_data)
+                self.assertIn("shield_events", full_data)
+                self.assertEqual(full_data["analytics"]["kpis"]["total_requests"], 75)
+                self.assertEqual(len(full_data["analytics"]["recent_events"]), 75)
+
+                # 3. GET /dashboard does NOT duplicate analytics/shield_events inside control_state
+                #    and caps initial recent_events cleanly at <= 60 while keeping full KPI totals!
+                st_dash, _, body_dash = _http_raw_request("127.0.0.1", srv.port, "GET", "/dashboard")
+                self.assertEqual(st_dash, 200)
+                match = re.search(
+                    r'<script id="dashboard-data" type="application/json">(.*?)</script>',
+                    body_dash.decode("utf-8"),
+                    re.S,
+                )
+                self.assertIsNotNone(match)
+                assert match is not None
+                dash_payload = json.loads(match.group(1))
+                self.assertNotIn("analytics", dash_payload["control_state"])
+                self.assertNotIn("shield_events", dash_payload["control_state"])
+                self.assertEqual(dash_payload["analytics"]["kpis"]["total_requests"], 75)
+                self.assertLessEqual(len(dash_payload["analytics"]["recent_events"]), 60)
+                self.assertEqual(len(dash_payload["analytics"]["recent_events"]), 60)
+            finally:
+                srv.shutdown()
+
+    def test_control_activity_auth_pagination_and_thread_grouping(self) -> None:
+        class _EchoAirlockDispatcher:
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                return UpstreamResult(
+                    provider_id="synthetic-frontier",
+                    model=request.model,
+                    content=f"Ack: {request.messages[-1]['content']}",
+                    input_tokens=20,
+                    output_tokens=10,
+                    actual_cost_usd=0.0,
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+            )
+            avail = TierAvailability(
+                local_available=True,
+                frontier_available=True,
+                airlock_model="frontier-airlock",
+                pricing={
+                    "frontier-airlock": ModelPricing(
+                        model="frontier-airlock",
+                        input_usd_per_1m=2.0,
+                        output_usd_per_1m=8.0,
+                        provider="frontier",
+                    )
+                },
+            )
+            srv = PrivacyProxyServer(cfg, availability=avail, dispatcher=_EchoAirlockDispatcher())
+            srv.start()
+            try:
+                tok = srv.control_token
+                auth_hdrs = {"X-Privacy-Control-Token": tok}
+
+                # 1. Auth & security guards: 403 without token, 403 on cross-site / non-loopback, 405 on POST
+                st_notok, hdrs_notok, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/activity")
+                self.assertEqual(st_notok, 403)
+                self.assertEqual(hdrs_notok.get("cache-control"), "no-store")
+
+                st_remote, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/activity",
+                    headers={**auth_hdrs, "X-Forwarded-For": "203.0.113.55"},
+                )
+                self.assertEqual(st_remote, 403)
+
+                st_post, hdrs_post, _ = _http_raw_request(
+                    "127.0.0.1", srv.port, "POST", "/v1/control/activity", headers=auth_hdrs, body=b"{}"
+                )
+                self.assertEqual(st_post, 405)
+                self.assertEqual(hdrs_post.get("allow"), "GET")
+
+                st_bad_lim, _, _ = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity?limit=201", headers=auth_hdrs
+                )
+                self.assertEqual(st_bad_lim, 400)
+
+                # 2. Send 2 turns sharing one session_id + 1 standalone turn without session_id
+                shared_session = "sess_thread_alpha_1234567890"
+                turn1_body = json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/frontier-airlock",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Email Elena Lindqvist (elena@northstar.example) regarding Q1.",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                st_t1, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"X-Privacy-Session": shared_session},
+                    body=turn1_body,
+                )
+                self.assertEqual(st_t1, 200)
+
+                turn2_body = json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/frontier-airlock",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Also rotate key sk-proj-syntheticKey1234567890abcd for Elena Lindqvist.",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                st_t2, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers={"X-Privacy-Session": shared_session},
+                    body=turn2_body,
+                )
+                self.assertEqual(st_t2, 200)
+
+                solo_body = json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/frontier-airlock",
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": "Check contact Marcus Sterling (marcus@acme.example).",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                st_solo, hdrs_solo, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=solo_body,
+                )
+                self.assertEqual(st_solo, 200)
+                solo_trace_id = hdrs_solo["x-privacy-trace-id"]
+
+                # 3. Fetch GET /v1/control/activity with valid control token
+                st_act, hdrs_act, raw_act = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity", headers=auth_hdrs
+                )
+                self.assertEqual(st_act, 200, raw_act.decode("utf-8"))
+                self.assertEqual(hdrs_act.get("cache-control"), "no-store")
+                act = json.loads(raw_act.decode("utf-8"))
+
+                self.assertEqual(act["analytics"]["total_events"], 3)
+                self.assertEqual(len(act["analytics"]["recent_events"]), 3)
+                self.assertEqual(len(act["shield_events"]), 3)
+                self.assertEqual(act["total_threads"], 2)
+                self.assertEqual(len(act["threads"]), 2)
+
+                # Sorted newest-first: solo turn (3rd request) is first, shared_session (turns 1+2) is second
+                self.assertEqual(act["threads"][0]["thread_key"], solo_trace_id)
+                self.assertEqual(act["threads"][0]["request_count"], 1)
+
+                grouped = act["threads"][1]
+                self.assertEqual(grouped["thread_key"], shared_session)
+                self.assertEqual(grouped["request_count"], 2)
+                self.assertGreater(grouped["total_bytes_outbound"], 0)
+                self.assertGreaterEqual(grouped["total_items_protected"], 3)
+                self.assertGreaterEqual(grouped["permanently_removed"].get("SECRET", 0), 1)
+                self.assertGreaterEqual(grouped["reversibly_masked"].get("PERSON", 0), 1)
+                self.assertIn("frontier-airlock", grouped["models"])
+                self.assertIn("airlock_cloud", grouped["verdicts"])
+                self.assertTrue(grouped["leak_guard_passed"])
+                self.assertTrue(grouped["started_at"])
+                self.assertTrue(grouped["last_at"])
+                self.assertLessEqual(grouped["started_at"], grouped["last_at"])
+                self.assertNotIn(str(Path.home()), grouped["label"])
+                self.assertNotIn(str(Path(td)), grouped["label"])
+                self.assertEqual(len(grouped["events"]), 2)
+                all_hidden_origs = {
+                    hi["original"]
+                    for ev in grouped["events"]
+                    for hi in ev["hidden_items"]
+                }
+                self.assertIn("Elena Lindqvist", all_hidden_origs)
+                self.assertIn("elena@northstar.example", all_hidden_origs)
+                self.assertIn("sk-proj-syntheticKey1234567890abcd", all_hidden_origs)
+
+                # 4. Pagination slice works cleanly
+                st_p1, _, raw_p1 = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity?limit=1&offset=1", headers=auth_hdrs
+                )
+                self.assertEqual(st_p1, 200)
+                p1 = json.loads(raw_p1.decode("utf-8"))
+                self.assertEqual(p1["limit"], 1)
+                self.assertEqual(p1["offset"], 1)
+                self.assertEqual(p1["analytics"]["total_events"], 3)
+                self.assertEqual(len(p1["analytics"]["recent_events"]), 1)
+                self.assertEqual(len(p1["threads"]), 1)
+                self.assertEqual(p1["threads"][0]["thread_key"], shared_session)
+            finally:
+                srv.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

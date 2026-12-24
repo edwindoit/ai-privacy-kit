@@ -2370,5 +2370,187 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(target_file.read_text(encoding="utf-8"), "KEEP_ME")
 
 
+class TestConfigCLI(unittest.TestCase):
+    def _run_cli(self, argv: list[str], *, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        if env is not None:
+            with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(out), redirect_stderr(err):
+                rc = v2_cli.main(argv)
+        else:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = v2_cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_config_show_schema_set_strip_strict_reset_and_security(self) -> None:
+        from gateway.core.control_center import CONTROL_CENTER_SCHEMA_VERSION, ControlCenterSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+
+            # 1. `config show --json` works before file exists (uses env var too)
+            rc, out, err = self._run_cli(
+                ["config", "show", "--json"],
+                env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)},
+            )
+            self.assertEqual(rc, 0, err)
+            show_data = json.loads(out)
+            self.assertEqual(show_data["schema_version"], CONTROL_CENTER_SCHEMA_VERSION)
+            self.assertEqual(show_data["settings_path"], str(settings_path))
+            self.assertFalse(show_data["persisted"])
+            self.assertEqual(show_data["settings"]["posture"], "balanced")
+
+            # 2. `config schema --json` covers 100% of ControlCenterSettings fields
+            rc, out, err = self._run_cli(["config", "--settings-path", str(settings_path), "schema", "--json"])
+            self.assertEqual(rc, 0, err)
+            schema_data = json.loads(out)
+            self.assertEqual(schema_data["schema_version"], CONTROL_CENTER_SCHEMA_VERSION)
+            expected_fields = set(ControlCenterSettings().to_dict().keys()) - {"schema_version", "updated_at"}
+            self.assertEqual(set(schema_data["fields"].keys()), expected_fields)
+            self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["type"], "integer")
+            self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["min"], 2)
+            self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["max"], 16)
+            self.assertIn("block_and_notify", schema_data["fields"]["strict_file_policy"]["allowed"])
+
+            # 3. `config set` atomically updates booleans, ints, floats, strings, JSON arrays, and dotted entity_policies
+            rc, out, err = self._run_cli([
+                "config",
+                "set",
+                "--settings-path",
+                str(settings_path),
+                "entity_policies.ORG=strip",
+                "entity_policies.DATE=allow",
+                "sandbox_allow_exec=false",
+                "sandbox_max_turns=12",
+                "strict_chunk_prune_threshold=0.14",
+                "strict_file_policy=block_and_notify",
+                'browser_allowed_domains=["example.com","docs.example.org"]',
+                "--json",
+            ])
+            self.assertEqual(rc, 0, err)
+            set_data = json.loads(out)
+            self.assertTrue(set_data["ok"])
+            self.assertEqual(set_data["settings"]["entity_policies"]["ORG"], "strip")
+            self.assertEqual(set_data["settings"]["entity_policies"]["DATE"], "allow")
+            self.assertEqual(set_data["settings"]["entity_policies"]["PERSON"], "mask")
+            self.assertFalse(set_data["settings"]["sandbox_allow_exec"])
+            self.assertEqual(set_data["settings"]["sandbox_max_turns"], 12)
+            self.assertEqual(set_data["settings"]["strict_chunk_prune_threshold"], 0.14)
+            self.assertEqual(set_data["settings"]["strict_file_policy"], "block_and_notify")
+            self.assertEqual(
+                set_data["settings"]["browser_allowed_domains"],
+                ["example.com", "docs.example.org"],
+            )
+            # Persisted atomically with 0600 mode
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+
+            # 4. Fail-closed rejections: unknown key, invalid enum, invalid int, hard-locked entity floor
+            before_bytes = settings_path.read_bytes()
+            for bad_assign in (
+                "unknown_key_xyz=1",
+                "strict_file_policy=not_a_real_policy",
+                "sandbox_max_turns=999",
+                "sandbox_allow_exec=not_a_bool",
+                "entity_policies.SECRET=allow",
+                "entity_policies.UNKNOWN_CAT=mask",
+                "local_chat_url=https://evil.example/v1",
+                "missing_equals_sign",
+            ):
+                rc_bad, _, err_bad = self._run_cli([
+                    "config",
+                    "set",
+                    "--settings-path",
+                    str(settings_path),
+                    bad_assign,
+                ])
+                self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_assign!r}, got {rc_bad}")
+                self.assertTrue(err_bad.strip(), f"Expected error message for {bad_assign!r}")
+            self.assertEqual(settings_path.read_bytes(), before_bytes)
+
+            # 5. `config strip list|add|remove`
+            rc, out, err = self._run_cli(["config", "strip", "add", "Project Orion", "Codename Vega", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            strip_add = json.loads(out)
+            self.assertEqual(strip_add["count"], 2)
+            self.assertEqual(strip_add["custom_strip_terms"], ["Project Orion", "Codename Vega"])
+
+            rc, out, err = self._run_cli(["config", "strip", "list", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["custom_strip_terms"], ["Project Orion", "Codename Vega"])
+
+            rc, out, err = self._run_cli(["config", "strip", "remove", "project orion", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            strip_rm = json.loads(out)
+            self.assertEqual(strip_rm["removed"], ["Project Orion"])
+            self.assertEqual(strip_rm["custom_strip_terms"], ["Codename Vega"])
+
+            # 6. `config strict list|allow|deny` (plus fail-closed traversal/absolute path rejection)
+            rc, out, err = self._run_cli(["config", "strict", "allow", "journal/work-notes.md", "finance/*.md", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            strict_allow = json.loads(out)
+            self.assertEqual(strict_allow["mirror_strict_allowlist"], ["journal/work-notes.md", "finance/*.md"])
+
+            rc_bad_pat, _, _ = self._run_cli(["config", "strict", "allow", "../escape.md", "--settings-path", str(settings_path)])
+            self.assertEqual(rc_bad_pat, 2)
+            rc_abs_pat, _, _ = self._run_cli(["config", "strict", "allow", "/etc/passwd", "--settings-path", str(settings_path)])
+            self.assertEqual(rc_abs_pat, 2)
+
+            rc, out, err = self._run_cli(["config", "strict", "list", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["mirror_strict_allowlist"], ["journal/work-notes.md", "finance/*.md"])
+
+            rc, out, err = self._run_cli(["config", "strict", "deny", "./journal/work-notes.md", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            strict_deny = json.loads(out)
+            self.assertEqual(strict_deny["removed"], ["journal/work-notes.md"])
+            self.assertEqual(strict_deny["mirror_strict_allowlist"], ["finance/*.md"])
+
+            # 7. `config reset` refuses without --confirm, resets cleanly with --confirm (0600)
+            rc_no_confirm, _, err_no_confirm = self._run_cli([
+                "config",
+                "reset",
+                "--settings-path",
+                str(settings_path),
+            ])
+            self.assertEqual(rc_no_confirm, 2)
+            self.assertIn("--confirm", err_no_confirm)
+            # Settings remain unchanged after refused reset
+            rc, out, _ = self._run_cli(["config", "show", "--settings-path", str(settings_path), "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["settings"]["entity_policies"]["ORG"], "strip")
+
+            rc_reset, out_reset, err_reset = self._run_cli([
+                "config",
+                "reset",
+                "--confirm",
+                "--settings-path",
+                str(settings_path),
+                "--json",
+            ])
+            self.assertEqual(rc_reset, 0, err_reset)
+            reset_data = json.loads(out_reset)
+            self.assertTrue(reset_data["reset"])
+            self.assertEqual(reset_data["settings"]["entity_policies"]["ORG"], "mask")
+            self.assertEqual(reset_data["settings"]["custom_strip_terms"], [])
+            self.assertEqual(reset_data["settings"]["mirror_strict_allowlist"], [])
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+
+            # 8. Symlink settings_path fails closed on read and write
+            victim = root / "victim.json"
+            victim.write_text("DO_NOT_TOUCH", encoding="utf-8")
+            sym_path = root / "state" / "link-settings.json"
+            sym_path.symlink_to(victim)
+            rc_sym_set, _, _ = self._run_cli([
+                "config",
+                "set",
+                "--settings-path",
+                str(sym_path),
+                "sandbox_allow_exec=false",
+            ])
+            self.assertEqual(rc_sym_set, 2)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_TOUCH")
+
+
 if __name__ == "__main__":
     unittest.main()
