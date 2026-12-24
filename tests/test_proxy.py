@@ -4818,6 +4818,10 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "/v1/control/proposals",
                     "/v1/control/activity",
                     "/v1/control/mirrors/preview?project=demo-vault&path=health/checkup.md",
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
                 ):
                     st_ok, _, raw_ok = _http_raw_request(
                         "127.0.0.1",
@@ -4868,17 +4872,34 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st_setup, 200)
                 self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">', raw_setup.decode("utf-8"))
 
-                # CRITICAL AUTH INVARIANT: tailnet GET /v1/control/mirrors WITHOUT token -> 403 invalid_control_token!
-                st_notok, _, raw_notok = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "GET",
+                # CRITICAL AUTH INVARIANT: tailnet GET on control/audit routes WITHOUT token -> 403 invalid_control_token!
+                ts_no_token_hdrs = {
+                    k: v for k, v in ts_auth_hdrs.items() if k != "X-Privacy-Control-Token"
+                }
+                for path in (
                     "/v1/control/mirrors",
-                    host_header=ts_host,
-                    headers={"X-Forwarded-For": "100.64.10.20"},
-                )
-                self.assertEqual(st_notok, 403, raw_notok.decode("utf-8"))
-                self.assertEqual(json.loads(raw_notok.decode("utf-8"))["error"]["code"], "invalid_control_token")
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_notok, _, raw_notok = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers=ts_no_token_hdrs,
+                    )
+                    self.assertEqual(
+                        st_notok,
+                        403,
+                        f"Expected 403 for unauthenticated tailnet GET {path}: {raw_notok.decode('utf-8')}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_notok.decode("utf-8"))["error"]["code"],
+                        "invalid_control_token",
+                    )
 
                 # Tailscale Funnel header -> 403 loopback_only AND zero control token in /dashboard & /setup!
                 funnel_hdrs = {**ts_auth_hdrs, "Tailscale-Funnel-Request": "?1"}

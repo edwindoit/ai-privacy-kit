@@ -2829,14 +2829,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         return "GET, POST"
 
     def _enforce_loopback_only(self) -> None:
-        if not self._is_trusted_control_request():
-            raise _HttpRequestError(
-                403,
-                "forbidden",
-                "loopback_only",
-                "This Privacy Shield endpoint is restricted to local loopback or private Tailscale tailnet requests.",
-                close_connection=True,
-            )
+        if self._is_local_loopback_request():
+            return
+        if self._is_trusted_tailnet_control_request():
+            self._enforce_control_token_guard()
+            return
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "loopback_only",
+            "This Privacy Shield endpoint is restricted to local loopback or private Tailscale tailnet requests.",
+            close_connection=True,
+        )
 
     def _enforce_json_content_type(self) -> None:
         ct_headers = self.headers.get_all("Content-Type") or []
@@ -4041,7 +4045,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "refresh",
             error_code="invalid_refresh",
         )
-        if force_refresh or not self._is_local_loopback_request():
+        if force_refresh:
             self._enforce_control_token_guard()
         if self._state.mirrors_root is None:
             self._send_json(200, {"configured": False, "mirrors": [], "project_count": 0})
