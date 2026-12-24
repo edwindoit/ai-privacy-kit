@@ -649,7 +649,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_live_reads_send_the_control_token_and_previews_send_nothing(self) -> None:
         lists = _js_block("// ---- Live lists", "// ---- Pending edits ----")
-        self.assertIn('request(controlApiBase + "/" + kind + query, undefined, true)', lists)
+        self.assertIn('request(controlApiBase + "/" + kind + query)', lists)
         self.assertIn('if (!liveWritable) first = controlApiBase && !ON_THIS_COMPUTER ? "remote" : "preview";', lists)
         # The gateway decides who may read the lists, so a page on a private Tailscale address asks too.
         self.assertNotIn('else if (!ON_THIS_COMPUTER) first = "remote";', lists)
@@ -657,15 +657,51 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('show only on this computer or over your private Tailscale network (not on public links)."', lists)
         self.assertNotIn("show only on the computer that runs Privacy Shield", _DASHBOARD_JS)
         self.assertIn("if (NO_LIST[list.state] || list.busy) return Promise.resolve();", lists)
-        self.assertRegex(_DASHBOARD_JS, r'/mirrors/preview\?project=.*undefined, true\)')
+        self.assertRegex(_DASHBOARD_JS, r'/mirrors/preview\?project=.*encodeURIComponent\(path\)\)')
         for route in ("/mirrors/onboard", "/mirrors/sync", "/mirrors/remove"):
             self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
-        self.assertIn('if (guarded && liveWritable) opts.headers = { "X-Privacy-Control-Token": controlToken };', _DASHBOARD_JS)
+        self.assertIn('if (controlToken) opts.headers = { "X-Privacy-Control-Token": controlToken };', _DASHBOARD_JS)
+
+    def test_request_attaches_control_token_automatically_to_all_get_reads(self) -> None:
+        req_fn = _js_block("function request(", "function postFirst(")
+        self.assertIn("function request(url, body) {", req_fn)
+        self.assertNotIn("guarded", req_fn)
+        self.assertEqual(_DASHBOARD_JS.count("fetch("), 1)
+        self.assertEqual(req_fn.count("fetch("), 1)
+        header_line = 'if (controlToken) opts.headers = { "X-Privacy-Control-Token": controlToken };'
+        self.assertIn(header_line, req_fn)
+        # Token header for GET reads is attached before the POST branch and is not gated on liveWritable.
+        token_pos = req_fn.index(header_line)
+        post_pos = req_fn.index("if (body !== undefined) {")
+        self.assertLess(token_pos, post_pos)
+        self.assertNotIn("liveWritable", req_fn[:post_pos])
+        self.assertNotIn("undefined, true", _DASHBOARD_JS)
+        # All same-origin GET reads (/v1/control/models/probe, /v1/control/state?slim=1, /v1/audit/recent,
+        # /v1/control/capabilities, /v1/control/mirrors, /v1/control/proposals, /v1/control/mirrors/preview,
+        # and /v1/control/activity) flow through request().
+        self.assertIn('var STATE_URL = controlApiBase + (usesApiBase ? "/dashboard" : "/state");', _DASHBOARD_JS)
+        for call in (
+            'request(controlApiBase + "/models/probe")',
+            'request(controlApiBase ? STATE_URL + (slim && !usesApiBase ? "?slim=1" : "") : state.live_api_path + "?limit=500")',
+            'request(controlApiBase + "/capabilities")',
+            'request(controlApiBase + "/" + kind + query)',
+            'request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path))',
+            'request(controlApiBase + ACTIVITY_ROUTE)',
+        ):
+            self.assertIn(call, _DASHBOARD_JS)
+        live_payload = _page_payload(
+            render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32)
+        )
+        self.assertEqual(live_payload["live_api_path"], "/v1/audit/recent")
+        self.assertEqual(live_payload["control_api_base"], "/v1/control")
+        self.assertEqual(live_payload["control_token"], "t" * 32)
+        self.assertIn("questions about Extra sensitive files stop", _js_block("function renderHealth() {", "function buildLocalLlm() {"))
+        self.assertNotIn("questions about Private Files stop", _DASHBOARD_JS)
 
     def test_activity_uses_the_gateway_threads_or_groups_its_own_log(self) -> None:
         threads = _js_block("// ---- Activity: threads ----", "// ---- Activity: numbers")
         self.assertIn('var ACTIVITY_ROUTE = "/activity?limit=50";', threads)
-        self.assertIn("request(controlApiBase + ACTIVITY_ROUTE, undefined, true)", threads)
+        self.assertIn("request(controlApiBase + ACTIVITY_ROUTE)", threads)
         self.assertIn('err.status === 404 || err.status === 403 ? "embedded"', threads)
         self.assertIn("if (activity.threads) {", threads)
         self.assertIn('["thread_key", "thread_id", "session_id"]', threads)

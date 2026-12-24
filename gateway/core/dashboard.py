@@ -2204,11 +2204,11 @@ _DASHBOARD_JS = r"""
   }
   function showError(err) { showToast(err.message, true); }
 
-  // `guarded` adds the control token to a read, for lists that hold local paths and file text.
-  function request(url, body, guarded) {
+  // Attaches the control token to every same-origin request whenever this live page has one.
+  function request(url, body) {
     var opts = { credentials: "same-origin" };
     if (demoLists) return demoAnswer(url, body);
-    if (guarded && liveWritable) opts.headers = { "X-Privacy-Control-Token": controlToken };
+    if (controlToken) opts.headers = { "X-Privacy-Control-Token": controlToken };
     if (body !== undefined) {
       if (!liveWritable) {
         return Promise.reject(new Error("This page is a preview. Open the dashboard in your own Privacy Shield to do this."));
@@ -2364,7 +2364,7 @@ _DASHBOARD_JS = r"""
   function engineRow(label, pill, id) { return el("div", { class: "engine-head" }, [el(id ? "label" : "span", { "for": id || null, text: label }), pill]); }
 
   function loadCapabilities() {
-    return request(controlApiBase + "/capabilities", undefined, true).then(function (data) {
+    return request(controlApiBase + "/capabilities").then(function (data) {
       ctrl.capabilities = data;
       syncControls();
       renderTips();
@@ -2560,7 +2560,7 @@ _DASHBOARD_JS = r"""
     var version = list.version, query = list.rescan ? "?refresh=1" : "";
     list.busy = true;
     list.rescan = false;
-    return request(controlApiBase + "/" + kind + query, undefined, true).then(function (data) {
+    return request(controlApiBase + "/" + kind + query).then(function (data) {
       list.busy = false;
       // An apply, reject, sync or remove finished in the meantime, or you pressed Refresh, so this answer is old.
       if (version !== list.version || list.rescan) return loadList(kind);
@@ -3210,7 +3210,7 @@ _DASHBOARD_JS = r"""
       box.textContent = "This is a preview page, so there is no note to read. In your own Privacy Shield, the text of the note shows here.";
       return;
     }
-    request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path), undefined, true).then(function (data) {
+    request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path)).then(function (data) {
       if (ticket !== noteTicket) return;
       stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Labeled Normal: the masked copy gets this file, with names masked." : (data.is_strict ? "Labeled Extra sensitive (STRICT). You choose what happens with it in Stage 4." : "Normal file: the masked copy gets it, with names masked.")) +
         (data.truncated ? " Only the first 32 KB is shown." : "");
@@ -3403,7 +3403,7 @@ _DASHBOARD_JS = r"""
     var chat = healthOf("local_chat"), checked = (ctrl.model_health || {}).checked_at;
     fill(byId("llm-status"), [healthLine("local_chat"), checked ? el("span", { text: "Checked " + friendlyTime(checked) }) : null]);
     byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
-      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Private Files stop, with 0 bytes sent.");
+      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Extra sensitive files stop, with 0 bytes sent.");
     byId("probe-btn").setAttribute("aria-disabled", String(probing));
     if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1).map(function (s) {
       return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
@@ -3870,7 +3870,7 @@ _DASHBOARD_JS = r"""
   function loadActivity() {
     if (!liveWritable || activity.busy || activity.state === "embedded") return Promise.resolve();
     activity.busy = true;
-    return request(controlApiBase + ACTIVITY_ROUTE, undefined, true).then(function (data) {
+    return request(controlApiBase + ACTIVITY_ROUTE).then(function (data) {
       activity.busy = false;
       activity.state = Array.isArray(data.threads) ? "ready" : "embedded";
       activity.threads = Array.isArray(data.threads) ? data.threads : null;
