@@ -1864,6 +1864,511 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
                 ])
             self.assertEqual(rc_rej2, 2)
 
+    def test_review_blocked_and_clean_apply_helpers_and_error_status_fail_closed(self) -> None:
+        from types import SimpleNamespace
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.masked_mirror import MirrorApplyResult
+        from gateway.core.reconciler_review import LocalReconcilerReviewer, LocalReviewResult
+
+        # 1. Unit tests for _is_review_blocked
+        self.assertFalse(v2_cli._is_review_blocked(None))
+        self.assertFalse(v2_cli._is_review_blocked(SimpleNamespace(status="ok", verdict="clean")))
+        self.assertFalse(v2_cli._is_review_blocked(SimpleNamespace(status="ok", verdict="warnings")))
+        self.assertFalse(v2_cli._is_review_blocked(SimpleNamespace(status="skipped_policy", verdict="skipped")))
+        self.assertFalse(v2_cli._is_review_blocked(SimpleNamespace(status="skipped_unavailable", verdict="skipped")))
+        self.assertTrue(v2_cli._is_review_blocked(SimpleNamespace(status="ok", verdict="blockers")))
+        self.assertTrue(v2_cli._is_review_blocked(SimpleNamespace(status="ok", verdict="block")))
+        self.assertTrue(v2_cli._is_review_blocked(SimpleNamespace(status="error", verdict="skipped")))
+        self.assertTrue(v2_cli._is_review_blocked(SimpleNamespace(status="unknown_status", verdict="clean")))
+        self.assertTrue(v2_cli._is_review_blocked(SimpleNamespace(status="ok", verdict="unexpected")))
+
+        # 2. Unit tests for _is_clean_apply
+        self.assertFalse(v2_cli._is_clean_apply({}))
+        self.assertFalse(v2_cli._is_clean_apply({"p": MirrorApplyResult(project_id="p", dry_run=False)}))
+        self.assertFalse(
+            v2_cli._is_clean_apply({
+                "p": MirrorApplyResult(project_id="p", dry_run=False, applied_files=("a.py",), skipped_files=("b.py",))
+            })
+        )
+        self.assertFalse(
+            v2_cli._is_clean_apply({
+                "p": MirrorApplyResult(project_id="p", dry_run=False, applied_files=("a.py",), conflict_files=("b.py",))
+            })
+        )
+        self.assertFalse(
+            v2_cli._is_clean_apply({
+                "p": MirrorApplyResult(project_id="p", dry_run=False, applied_files=("a.py",), strict_blocked_files=("b.py",))
+            })
+        )
+        self.assertTrue(
+            v2_cli._is_clean_apply({
+                "p": MirrorApplyResult(project_id="p", dry_run=False, applied_files=("a.py",))
+            })
+        )
+        self.assertTrue(
+            v2_cli._is_clean_apply({
+                "p": MirrorApplyResult(project_id="p", dry_run=False, deleted_files=("old.py",))
+            })
+        )
+
+        # 3. End-to-end: review status="error" downgrades auto_apply to staged proposal & blocks proposals apply without --force
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            proj_src = root / "demo-code"
+            proj_src.mkdir()
+            (proj_src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            cc_store = ControlCenterStore(path=settings_path)
+            cc_store.update({
+                "sandbox_edit_approval": "auto_apply",
+                "reconciler_review_mode": "always",
+                "local_chat_url": "http://127.0.0.1:8080",
+                "local_chat_model": "local-review-test",
+            })
+
+            with redirect_stdout(io.StringIO()):
+                rc_onb = v2_cli.main([
+                    "mirror", "onboard", str(proj_src),
+                    "--project-id", "demo-code",
+                    "--profile", "code",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--no-verify-sandbox",
+                    "--json",
+                ])
+            self.assertEqual(rc_onb, 0)
+
+            class _OkEditResult:
+                status = "ok"
+                final_answer = "Edited app.py"
+                edited_files = ("app.py",)
+                error = ""
+
+                def to_audit_dict(self) -> dict[str, Any]:
+                    return {"status": "ok", "edited_files": ["app.py"]}
+
+            class _EditingAgent:
+                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
+                    self._ws = workspaces[0]
+
+                def run(self, prompt: str) -> _OkEditResult:
+                    (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+                    return _OkEditResult()
+
+            error_review = LocalReviewResult(
+                status="error",
+                verdict="skipped",
+                model="local-review-test",
+                endpoint_label="primary",
+                findings=(),
+                conflict_resolutions=(),
+                summary="Local review returned malformed output.",
+                elapsed_ms=12.0,
+                bytes_sent_to_cloud=0,
+                triggers=("always",),
+                error="Invalid JSON payload from reviewer",
+            )
+            error_reviewer = mock.Mock(spec=LocalReconcilerReviewer)
+            error_reviewer.review.return_value = error_review
+
+            # mirror ask with auto_apply MUST NOT apply when review status == "error" — downgrades to staged proposal!
+            out_ask = io.StringIO()
+            with (
+                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=error_reviewer),
+                redirect_stdout(out_ask),
+            ):
+                rc_ask = v2_cli.main([
+                    "mirror", "ask", "Set VALUE=99",
+                    "--project-id", "demo-code",
+                    "--allow-edits",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--proposals-dir", str(proposals_dir),
+                    "--no-web-search",
+                    "--json",
+                ])
+            self.assertEqual(rc_ask, 0)
+            ask_data = json.loads(out_ask.getvalue())
+            self.assertIn("proposal_id", ask_data)
+            self.assertNotIn("auto_applied", ask_data)
+            self.assertEqual(ask_data["review"]["status"], "error")
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+            prop_id = ask_data["proposal_id"]
+
+            # proposals apply without --force MUST fail closed with exit code 2 and print summary/error
+            out_blk_txt = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=error_reviewer),
+                redirect_stdout(out_blk_txt),
+            ):
+                rc_blk_txt = v2_cli.main([
+                    "proposals", "apply", prop_id,
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                ])
+            self.assertEqual(rc_blk_txt, 2)
+            txt_blk = out_blk_txt.getvalue()
+            self.assertIn("Local review returned malformed output.", txt_blk)
+            self.assertIn("Invalid JSON payload from reviewer", txt_blk)
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            # proposals apply --force succeeds and cleans up proposal
+            out_force = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=error_reviewer),
+                redirect_stdout(out_force),
+            ):
+                rc_force = v2_cli.main([
+                    "proposals", "apply", prop_id,
+                    "--force",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc_force, 0)
+            self.assertTrue(json.loads(out_force.getvalue())["deleted"])
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 99\n")
+
+    def test_staged_proposal_retained_on_skipped_or_noop_apply_and_failed_mirror_ask_discards_cow(self) -> None:
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.masked_mirror import MirrorApplyResult, StagedProposalStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            proj_src = root / "demo-code"
+            proj_src.mkdir()
+            (proj_src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            cc_store = ControlCenterStore(path=settings_path)
+            cc_store.update({
+                "sandbox_edit_approval": "auto_apply",
+                "reconciler_review_mode": "off",
+            })
+
+            with redirect_stdout(io.StringIO()):
+                rc_onb = v2_cli.main([
+                    "mirror", "onboard", str(proj_src),
+                    "--project-id", "demo-code",
+                    "--profile", "code",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--no-verify-sandbox",
+                    "--json",
+                ])
+            self.assertEqual(rc_onb, 0)
+
+            # 1. Failed / leak-blocked mirror ask MUST discard CoW edits (never stage or auto-apply)
+            for fail_status in ("error", "blocked_leak", "blocked_policy", "max_turns"):
+                class _FailedEditResult:
+                    status = fail_status
+                    final_answer = ""
+                    edited_files = ("app.py",)
+                    error = f"Turn failed with {fail_status}"
+
+                    def to_audit_dict(self) -> dict[str, Any]:
+                        return {"status": self.status, "edited_files": ["app.py"]}
+
+                class _FailingAgent:
+                    def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
+                        self._ws = workspaces[0]
+
+                    def run(self, prompt: str) -> _FailedEditResult:
+                        (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 666\n", encoding="utf-8")
+                        return _FailedEditResult()
+
+                out_fail = io.StringIO()
+                with (
+                    mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _FailingAgent),
+                    redirect_stdout(out_fail),
+                ):
+                    rc_fail = v2_cli.main([
+                        "mirror", "ask", "Attempt edit",
+                        "--project-id", "demo-code",
+                        "--allow-edits",
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", str(settings_path),
+                        "--proposals-dir", str(proposals_dir),
+                        "--no-web-search",
+                        "--json",
+                    ])
+                self.assertEqual(rc_fail, 1)
+                fail_payload = json.loads(out_fail.getvalue())
+                self.assertNotIn("proposal_id", fail_payload)
+                self.assertNotIn("auto_applied", fail_payload)
+                self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+                self.assertEqual(StagedProposalStore(proposals_dir).list_active(), [])
+
+            # 2. If apply_staged_proposal returns skipped_files or 0 applied/deleted files, proposal MUST NOT be deleted
+            class _OkEditResult:
+                status = "ok"
+                final_answer = "Edited app.py"
+                edited_files = ("app.py",)
+                error = ""
+
+                def to_audit_dict(self) -> dict[str, Any]:
+                    return {"status": "ok", "edited_files": ["app.py"]}
+
+            class _EditingAgent:
+                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
+                    self._ws = workspaces[0]
+
+                def run(self, prompt: str) -> _OkEditResult:
+                    (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+                    return _OkEditResult()
+
+            skipped_map = {
+                "demo-code": MirrorApplyResult(
+                    project_id="demo-code",
+                    dry_run=False,
+                    applied_files=(),
+                    deleted_files=(),
+                    skipped_files=("app.py",),
+                )
+            }
+            out_skip_ask = io.StringIO()
+            with (
+                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
+                mock.patch("gateway.core.masked_mirror.apply_staged_proposal", return_value=skipped_map),
+                redirect_stdout(out_skip_ask),
+            ):
+                rc_skip_ask = v2_cli.main([
+                    "mirror", "ask", "Edit app.py",
+                    "--project-id", "demo-code",
+                    "--allow-edits",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--proposals-dir", str(proposals_dir),
+                    "--no-web-search",
+                    "--json",
+                ])
+            self.assertEqual(rc_skip_ask, 0)
+            skip_ask_data = json.loads(out_skip_ask.getvalue())
+            # Proposal MUST remain retained because apply had skipped_files / 0 applied!
+            self.assertIn("proposal_id", skip_ask_data)
+            prop_id = skip_ask_data["proposal_id"]
+            self.assertIsNotNone(StagedProposalStore(proposals_dir).load(prop_id))
+
+            # proposals apply returning skipped_files or empty no-op MUST retain proposal and return exit code 2
+            for fake_res_map in (
+                skipped_map,
+                {"demo-code": MirrorApplyResult(project_id="demo-code", dry_run=False)},
+            ):
+                out_app_ret = io.StringIO()
+                with (
+                    mock.patch("gateway.core.masked_mirror.apply_staged_proposal", return_value=fake_res_map),
+                    redirect_stdout(out_app_ret),
+                ):
+                    rc_ret = v2_cli.main([
+                        "proposals", "apply", prop_id,
+                        "--proposals-dir", str(proposals_dir),
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", str(settings_path),
+                        "--no-review",
+                        "--json",
+                    ])
+                self.assertEqual(rc_ret, 2)
+                ret_data = json.loads(out_app_ret.getvalue())
+                self.assertFalse(ret_data["applied"])
+                self.assertFalse(ret_data["deleted"])
+                self.assertIsNotNone(StagedProposalStore(proposals_dir).load(prop_id))
+
+    def test_mcp_live_settings_provider_thread_safety_and_live_browser_allowed_domains(self) -> None:
+        import subprocess
+        import threading
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+        from gateway.core.control_center import ControlCenterStore
+
+        self.assertIn("extra_deny_paths", v2_cli.build_default_mcp_server.__doc__ or "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            audit_path = root / "state" / "audit.v2.jsonl"
+
+            cc_store = ControlCenterStore(path=settings_path)
+            cc_store.update({
+                "posture": "balanced",
+                "browser_interaction_mode": "read_only",
+                "browser_allowed_domains": ["docs.example"],
+            })
+
+            # 1. Thread-safety check on _build_live_control_settings_provider under concurrent reads + updates
+            provider = v2_cli._build_live_control_settings_provider(settings_path)
+            errors: list[BaseException] = []
+            stop_evt = threading.Event()
+
+            def _reader() -> None:
+                try:
+                    for _ in range(40):
+                        s = provider()
+                        assert isinstance(s.browser_allowed_domains, tuple)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def _writer() -> None:
+                try:
+                    for i in range(10):
+                        dom = "docs.example" if i % 2 == 0 else "other.example"
+                        cc_store.update({"browser_allowed_domains": [dom]})
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    stop_evt.set()
+
+            threads = [threading.Thread(target=_reader) for _ in range(4)]
+            threads.append(threading.Thread(target=_writer))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+            self.assertEqual(errors, [])
+
+            # Reset to docs.example for live browser_allowed_domains check
+            cc_store.update({"browser_allowed_domains": ["docs.example"]})
+
+            # 2. build_default_mcp_server propagates live browser_allowed_domains into build_generic_web_browse_fn
+            fake_driver = LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                binary_path="/fake/bin/browse",
+                summary="Synthetic OpenCode Browse CLI",
+            )
+
+            def _fake_subprocess_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                tool = argv[1]
+                if tool == "navigate":
+                    args_in = json.loads(argv[3])
+                    if args_in["url"].endswith("/redir-evil"):
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout=b'{"tab": 5, "url": "https://evil.example/x", "title": "Evil"}', stderr=b""
+                        )
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=json.dumps({"tab": 4, "url": args_in["url"], "title": "OK"}).encode("utf-8"), stderr=b""
+                    )
+                if tool == "snapshot":
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=b'{"url": "https://docs.example/page", "title": "OK", "snapshot": "content"}', stderr=b""
+                    )
+                if tool == "tabs":
+                    return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+                return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"unknown")
+
+            with mock.patch("gateway.core.browser_agent._is_regular_executable", return_value=True):
+                server = v2_cli.build_default_mcp_server(
+                    settings_path=settings_path,
+                    mirrors_root=mirrors_root,
+                    proposals_dir=proposals_dir,
+                    audit_log_path=audit_path,
+                    browser_driver_info=fake_driver,
+                )
+                browse_fn = server._handlers._web_browse_fn
+                assert browse_fn is not None
+
+                with mock.patch("gateway.core.browser_agent.subprocess.run", side_effect=_fake_subprocess_run):
+                    ok_res = browse_fn("https://docs.example/page", "Read", interaction_mode="read_only")
+                    self.assertTrue(ok_res["ok"])
+
+                    # Redirect to domain outside browser_allowed_domains fails closed!
+                    redir_res = browse_fn("https://docs.example/redir-evil", "Read", interaction_mode="read_only")
+                    self.assertFalse(redir_res["ok"])
+
+                    # Live update of control-center.json updates allowed_domains without restarting MCP server
+                    cc_store.update({"browser_allowed_domains": ["other.example"]})
+                    now_blocked = browse_fn("https://docs.example/page", "Read", interaction_mode="read_only")
+                    self.assertFalse(now_blocked["ok"])
+
+    def test_init_force_overwrites_corrupt_regular_settings_but_refuses_symlinks(self) -> None:
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+
+        fake_drv = LocalBrowserDriverInfo(
+            available=False,
+            driver_kind="none",
+            binary_path=None,
+            summary="Not installed.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            settings_path.write_text("{corrupt json!!!", encoding="utf-8")
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+
+            # 1. Without --force, corrupted settings file fails closed
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_no_force = v2_cli.main([
+                    "init",
+                    "--yes",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertNotEqual(rc_no_force, 0)
+            self.assertEqual(settings_path.read_text(encoding="utf-8"), "{corrupt json!!!")
+
+            # 2. With --force, corrupted regular settings file is atomically overwritten with valid 0600 settings
+            out_force = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stdout(out_force),
+            ):
+                rc_force = v2_cli.main([
+                    "init",
+                    "--yes",
+                    "--force",
+                    "--preset", "balanced",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc_force, 0)
+            data_force = json.loads(out_force.getvalue())
+            self.assertEqual(data_force["settings_action"], "overwritten")
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+            parsed = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertIn("settings", parsed)
+
+            # 3. Symlink settings_path MUST STILL fail closed even with --force!
+            target_file = root / "victim.json"
+            target_file.write_text("KEEP_ME", encoding="utf-8")
+            sym_settings = root / "state" / "symlink-settings.json"
+            sym_settings.symlink_to(target_file)
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_sym = v2_cli.main([
+                    "init",
+                    "--yes",
+                    "--force",
+                    "--settings-path", str(sym_settings),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc_sym, 2)
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "KEEP_ME")
+
 
 if __name__ == "__main__":
     unittest.main()

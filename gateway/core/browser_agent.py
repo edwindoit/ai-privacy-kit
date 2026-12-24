@@ -3077,13 +3077,13 @@ class GenericBrowseCliTransport:
         parsed = self._parse_optional_json(raw)
         if not isinstance(parsed, Mapping):
             raise BrowserAgentError("Browser CLI `navigate` returned unexpected non-JSON output.")
+        tab_val = parsed.get("tab")
+        if tab_val is not None and not isinstance(tab_val, bool) and isinstance(tab_val, (str, int)):
+            self._tab_id = tab_val
         if parsed.get("challenge"):
             raise BrowserPolicyError(
                 "Target page presented a CAPTCHA or anti-bot challenge (not bypassed)."
             )
-        tab_val = parsed.get("tab")
-        if tab_val is not None and not isinstance(tab_val, bool) and isinstance(tab_val, (str, int)):
-            self._tab_id = tab_val
         nav_url = str(parsed.get("url") or clean_url).strip()
         if nav_url:
             validate_browser_url(nav_url, self._policy)
@@ -3096,7 +3096,8 @@ class GenericBrowseCliTransport:
             if not self._initial_url:
                 raise BrowserAgentError("No active browser tab or initial_url configured.")
             self._navigate_url(self._initial_url)
-        assert self._tab_id is not None
+        if self._tab_id is None:
+            raise BrowserAgentError("Browser CLI `navigate` did not return an active tab ID.")
 
         raw = self._run_cli("snapshot", {"tab": self._tab_id, "maxItems": 120})
         parsed = self._parse_optional_json(raw)
@@ -3107,6 +3108,10 @@ class GenericBrowseCliTransport:
         elements: tuple[dict[str, Any], ...] = ()
 
         if isinstance(parsed, Mapping):
+            if parsed.get("challenge"):
+                raise BrowserPolicyError(
+                    "Target page presented a CAPTCHA or anti-bot challenge (not bypassed)."
+                )
             if parsed.get("url"):
                 url = str(parsed["url"]).strip()
             if parsed.get("title"):
@@ -3181,10 +3186,15 @@ def build_generic_web_browse_fn(
     driver_info: LocalBrowserDriverInfo | None = None,
     *,
     policy: BrowserSafetyPolicy | None = None,
+    policy_provider: Callable[[], BrowserSafetyPolicy] | None = None,
     timeout_s: float = DEFAULT_BROWSE_CLI_TIMEOUT_S,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
 ) -> Callable[..., dict[str, Any]] | None:
     """Build a portable read-only `web_browse_fn` for `PrivacyMcpHandlers` when `browse` is installed."""
+    if policy is not None and not isinstance(policy, BrowserSafetyPolicy):
+        raise ContractValidationError("policy must be a BrowserSafetyPolicy instance or None.")
+    if policy_provider is not None and not callable(policy_provider):
+        raise ContractValidationError("policy_provider must be callable or None.")
     info = driver_info if driver_info is not None else discover_local_browser_driver()
     if not info.available or info.driver_kind != "opencode_browse" or not info.binary_path:
         return None
@@ -3209,12 +3219,24 @@ def build_generic_web_browse_fn(
                 "bytes_outbound": 0,
             }
         try:
+            if policy_provider is not None:
+                call_policy = policy_provider()
+                if not isinstance(call_policy, BrowserSafetyPolicy):
+                    raise ContractValidationError(
+                        "policy_provider must return a BrowserSafetyPolicy instance."
+                    )
+            else:
+                call_policy = eff_policy
+            if not call_policy.read_only:
+                raise BrowserPolicyError(
+                    "Generic Browse CLI transport requires a read-only BrowserSafetyPolicy."
+                )
             with GenericBrowseCliTransport(
                 binary_path,
                 initial_url=url,
                 read_only=True,
                 timeout_s=timeout_s,
-                policy=eff_policy,
+                policy=call_policy,
                 runner=runner,
             ) as transport:
                 snap = transport.get_snapshot()

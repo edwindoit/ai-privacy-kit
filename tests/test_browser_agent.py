@@ -1812,6 +1812,132 @@ class LocalBrowserDiscoveryAndBrowseCliTests(unittest.TestCase):
         denied_res = browse_fn("https://docs.example/guide", "Click submit", interaction_mode="interactive_auto")
         self.assertFalse(denied_res["ok"])
 
+    def test_generic_browse_cli_transport_challenge_tab_cleanup_missing_tab_and_live_policy_provider(self) -> None:
+        # 1. Challenge returned on navigate MUST still record tab_id so close() tears down the tab (no leak!)
+        nav_chal_calls: list[list[str]] = []
+
+        def _nav_challenge_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nav_chal_calls.append(list(argv))
+            tool = argv[1]
+            if tool == "navigate":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b'{"tab": 77, "url": "https://docs.example/gate", "challenge": true}', stderr=b""
+                )
+            if tool == "tabs":
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"unexpected")
+
+        with self.assertRaises(BrowserPolicyError):
+            with GenericBrowseCliTransport(
+                "/fake/bin/browse",
+                initial_url="https://docs.example/gate",
+                runner=_nav_challenge_runner,
+            ) as t_nav_chal:
+                t_nav_chal.get_snapshot()
+
+        close_calls = [c for c in nav_chal_calls if c[1] == "tabs"]
+        self.assertEqual(len(close_calls), 1)
+        self.assertEqual(json.loads(close_calls[0][3]), {"action": "close", "tab": 77})
+
+        # 2. Missing tab ID from navigate raises explicit BrowserAgentError (not AssertionError)
+        def _missing_tab_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b'{"url": "https://docs.example/guide", "title": "No Tab"}', stderr=b""
+            )
+
+        t_no_tab = GenericBrowseCliTransport(
+            "/fake/bin/browse",
+            initial_url="https://docs.example/guide",
+            runner=_missing_tab_runner,
+        )
+        with self.assertRaises(BrowserAgentError):
+            t_no_tab.get_snapshot()
+
+        # 3. Challenge returned on snapshot MUST raise BrowserPolicyError and still close the tab cleanly
+        snap_chal_calls: list[list[str]] = []
+
+        def _snap_challenge_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            snap_chal_calls.append(list(argv))
+            tool = argv[1]
+            if tool == "navigate":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b'{"tab": 88, "url": "https://docs.example/page", "title": "Page"}', stderr=b""
+                )
+            if tool == "snapshot":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b'{"url": "https://docs.example/page", "challenge": true}', stderr=b""
+                )
+            if tool == "tabs":
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"unexpected")
+
+        with self.assertRaises(BrowserPolicyError):
+            with GenericBrowseCliTransport(
+                "/fake/bin/browse",
+                initial_url="https://docs.example/page",
+                runner=_snap_challenge_runner,
+            ) as t_snap_chal:
+                t_snap_chal.get_snapshot()
+
+        snap_close_calls = [c for c in snap_chal_calls if c[1] == "tabs"]
+        self.assertEqual(len(snap_close_calls), 1)
+        self.assertEqual(json.loads(snap_close_calls[0][3]), {"action": "close", "tab": 88})
+
+        # 4. build_generic_web_browse_fn(policy_provider=...) enforces live allowed_domains per call (including redirects)
+        info = LocalBrowserDriverInfo(
+            available=True,
+            driver_kind="opencode_browse",
+            binary_path="/fake/bin/browse",
+            summary="OpenCode Browse CLI",
+        )
+        with self.assertRaises(ContractValidationError):
+            build_generic_web_browse_fn(info, policy_provider="not-callable")  # type: ignore[arg-type]
+
+        current_domains: list[str] = ["docs.example"]
+        live_calls: list[list[str]] = []
+
+        def _live_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            live_calls.append(list(argv))
+            tool = argv[1]
+            if tool == "navigate":
+                args_in = json.loads(argv[3])
+                if args_in["url"].endswith("/redirect"):
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=b'{"tab": 91, "url": "https://other.example/landed", "title": "Other"}', stderr=b""
+                    )
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"tab": 90, "url": args_in["url"], "title": "Allowed"}).encode("utf-8"), stderr=b""
+                )
+            if tool == "snapshot":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=b'{"url": "https://docs.example/ok", "title": "Allowed", "snapshot": "hello"}', stderr=b""
+                )
+            if tool == "tabs":
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"unexpected")
+
+        browse_fn = build_generic_web_browse_fn(
+            info,
+            policy_provider=lambda: BrowserSafetyPolicy(read_only=True, allowed_domains=tuple(current_domains)),
+            runner=_live_runner,
+        )
+        assert browse_fn is not None
+
+        res_ok = browse_fn("https://docs.example/ok", "Read", interaction_mode="read_only")
+        self.assertTrue(res_ok["ok"])
+
+        # Redirect from allowed domain to disallowed domain fails closed AND closes tab 91
+        res_redir = browse_fn("https://docs.example/redirect", "Read", interaction_mode="read_only")
+        self.assertFalse(res_redir["ok"])
+        self.assertTrue(
+            any(c[1] == "tabs" and json.loads(c[3]).get("tab") == 91 for c in live_calls)
+        )
+
+        # Updating domains dynamically blocks docs.example on the very next call without rebuilding browse_fn
+        current_domains[:] = ["other.example"]
+        res_blocked = browse_fn("https://docs.example/ok", "Read", interaction_mode="read_only")
+        self.assertFalse(res_blocked["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

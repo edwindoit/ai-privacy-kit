@@ -28,6 +28,7 @@ import socket
 import sqlite3
 import stat
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,6 +56,7 @@ from .core.contracts import (
 from .core.control_center import (
     ControlCenterSettings,
     ControlCenterStore,
+    ControlCenterValidationError,
     NORMIE_PRESETS,
     VALID_NORMIE_PRESETS,
 )
@@ -301,33 +303,35 @@ def _load_persisted_control_settings(settings_path: Path | None) -> ControlCente
 def _build_live_control_settings_provider(
     settings_path: Path | None,
 ) -> Callable[[], ControlCenterSettings]:
-    """Return a live-reloading `ControlCenterSettings` provider that fails closed on symlinks."""
+    """Return a thread-safe live-reloading `ControlCenterSettings` provider that fails closed on symlinks."""
     if settings_path is None:
         default_settings = ControlCenterSettings()
         return lambda: default_settings
 
+    lock = threading.Lock()
     cache: dict[str, Any] = {"sig": None, "settings": ControlCenterSettings()}
 
     def _provider() -> ControlCenterSettings:
-        try:
-            st = os.lstat(settings_path)
-        except FileNotFoundError:
-            cache["sig"] = None
-            cache["settings"] = ControlCenterSettings()
+        with lock:
+            try:
+                st = os.lstat(settings_path)
+            except FileNotFoundError:
+                cache["sig"] = None
+                cache["settings"] = ControlCenterSettings()
+                return cache["settings"]
+            except OSError as exc:
+                raise TelemetrySecurityError(
+                    f"Refusing to inspect control center settings {settings_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise TelemetrySecurityError(
+                    f"Refusing symlink or non-regular control center settings path: {settings_path}"
+                )
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if cache["sig"] != sig:
+                cache["settings"] = ControlCenterStore(path=settings_path).get()
+                cache["sig"] = sig
             return cache["settings"]
-        except OSError as exc:
-            raise TelemetrySecurityError(
-                f"Refusing to inspect control center settings {settings_path}: {exc}"
-            ) from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise TelemetrySecurityError(
-                f"Refusing symlink or non-regular control center settings path: {settings_path}"
-            )
-        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        if cache["sig"] != sig:
-            cache["settings"] = ControlCenterStore(path=settings_path).get()
-            cache["sig"] = sig
-        return cache["settings"]
 
     return _provider
 
@@ -1558,7 +1562,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         "--audit-log",
         dest="audit_log_path",
         default=None,
-        help="Path to 0600 audit ledger JSONL.",
+        help="Path to 0600 audit ledger JSONL (its parent directory is added to sandbox deny paths).",
     )
     mcp_p.add_argument(
         "--allow-edits",
@@ -2518,7 +2522,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 web_search_client=ws_client,
             )
             res = agent.run(args.prompt)
-            if eff_edit_approval in ("ask", "auto_apply"):
+            if res.status == "ok" and eff_edit_approval in ("ask", "auto_apply"):
                 pstore = StagedProposalStore(proposals_dir)
                 staged_proposal = stage_mirror_diff_as_proposal(
                     {clone_cfg.project_id: clone_cfg},
@@ -2531,24 +2535,16 @@ def _run_mirror(args: argparse.Namespace) -> int:
                         settings=eff_settings,
                         rt_cfg=rt_cfg,
                     )
-                    if eff_edit_approval == "auto_apply":
-                        review_blocked = (
-                            review_res is not None
-                            and str(getattr(review_res, "verdict", "")).lower() in ("blockers", "block")
+                    if eff_edit_approval == "auto_apply" and not _is_review_blocked(review_res):
+                        applied_map = apply_staged_proposal(
+                            staged_proposal,
+                            {cfg.project_id: cfg},
+                            force_conflicts=False,
                         )
-                        if not review_blocked:
-                            applied_map = apply_staged_proposal(
-                                staged_proposal,
-                                {cfg.project_id: cfg},
-                                force_conflicts=False,
-                            )
-                            auto_applied_results = {k: v.to_dict() for k, v in applied_map.items()}
-                            has_issues = any(
-                                r.conflict_files or r.strict_blocked_files for r in applied_map.values()
-                            )
-                            if not has_issues:
-                                pstore.delete(staged_proposal.proposal_id)
-                                staged_proposal = None
+                        auto_applied_results = {k: v.to_dict() for k, v in applied_map.items()}
+                        if _is_clean_apply(applied_map):
+                            pstore.delete(staged_proposal.proposal_id)
+                            staged_proposal = None
 
         if args.json:
             payload = dict(res.to_audit_dict())
@@ -2566,9 +2562,14 @@ def _run_mirror(args: argparse.Namespace) -> int:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(res.final_answer or f"[status={res.status}] {res.error}")
-            if review_res is not None and getattr(review_res, "status", "") == "ok":
-                print()
-                print(format_local_review_markdown(review_res))
+            if review_res is not None and getattr(review_res, "status", "") in ("ok", "error"):
+                try:
+                    md = format_local_review_markdown(review_res)
+                except ContractValidationError:
+                    md = ""
+                if md:
+                    print()
+                    print(md)
             if staged_proposal is not None:
                 print(
                     f"\n---\nStaged {len(staged_proposal.files)} file edit(s) cleanly from an isolated CoW clone.\n"
@@ -2823,8 +2824,15 @@ def build_default_mcp_server(
     browser_driver_info: Any = None,
     web_browse_fn: Callable[..., Any] | None = None,
 ) -> Any:
-    """Build a ready-to-run portable `PrivacyMcpServer` backed by persisted settings & mirrors."""
+    """Build a ready-to-run portable `PrivacyMcpServer` backed by persisted settings & mirrors.
+
+    Note: `audit_log_path` is not written to directly by this MCP server; its parent
+    directory is added to `extra_deny_paths` (alongside mirror state, proposals, and
+    Control Center settings directories) so sandboxed tools cannot read or modify local
+    audit ledgers or gateway state.
+    """
     from .core.browser_agent import (  # noqa: PLC0415
+        BrowserSafetyPolicy,
         build_generic_web_browse_fn,
         discover_local_browser_driver,
     )
@@ -2879,7 +2887,13 @@ def build_default_mcp_server(
     eff_browse_fn = web_browse_fn
     if eff_browse_fn is None:
         drv = browser_driver_info if browser_driver_info is not None else discover_local_browser_driver()
-        eff_browse_fn = build_generic_web_browse_fn(drv)
+        eff_browse_fn = build_generic_web_browse_fn(
+            drv,
+            policy_provider=lambda: BrowserSafetyPolicy(
+                read_only=True,
+                allowed_domains=tuple(settings_provider().browser_allowed_domains),
+            ),
+        )
 
     deny_paths: list[Path] = [
         resolved_mirrors / "state",
@@ -2948,6 +2962,40 @@ def _build_reconciler_reviewer(
         model=model,
         allow_tailscale=allow_ts,
     )
+
+
+def _is_review_blocked(review_res: Any) -> bool:
+    """Return True if a local reconciler review result must block apply (fail-closed)."""
+    if review_res is None:
+        return False
+    status = str(getattr(review_res, "status", "") or "").strip().lower()
+    verdict = str(getattr(review_res, "verdict", "") or "").strip().lower()
+    if verdict in ("blockers", "block") or status == "error":
+        return True
+    if status not in ("ok", "skipped_policy", "skipped_unavailable"):
+        return True
+    if verdict not in ("clean", "warnings", "skipped"):
+        return True
+    return False
+
+
+def _is_clean_apply(results: Mapping[str, Any]) -> bool:
+    """Return True only when at least one file applied/deleted with zero conflicts, blocks, or skips."""
+    if not results:
+        return False
+    any_changed = any(
+        bool(getattr(r, "applied_files", ()) or getattr(r, "deleted_files", ()))
+        for r in results.values()
+    )
+    has_issues = any(
+        bool(
+            getattr(r, "conflict_files", ())
+            or getattr(r, "strict_blocked_files", ())
+            or getattr(r, "skipped_files", ())
+        )
+        for r in results.values()
+    )
+    return any_changed and not has_issues
 
 
 def _run_reconciler_review_for_proposal(
@@ -3066,7 +3114,13 @@ def _run_init(args: argparse.Namespace) -> int:
             patch["local_chat_url"] = chosen_llm_url
         if chosen_model:
             patch["local_chat_model"] = chosen_model
-        store = ControlCenterStore(path=settings_path)
+        if settings_existed and bool(args.force):
+            try:
+                store = ControlCenterStore(path=settings_path)
+            except (ValueError, ControlCenterValidationError):
+                store = ControlCenterStore(path=settings_path, load_existing=False)
+        else:
+            store = ControlCenterStore(path=settings_path)
         effective_settings = store.update(patch)
         settings_action = "overwritten" if settings_existed else "created"
 
@@ -3308,8 +3362,7 @@ def _run_proposals(args: argparse.Namespace) -> int:
                 settings=cc_settings,
                 rt_cfg=rt_cfg,
             )
-            verdict = str(getattr(review_res, "verdict", "")).lower() if review_res is not None else ""
-            if verdict in ("blockers", "block") and not bool(args.force):
+            if _is_review_blocked(review_res) and not bool(args.force):
                 out_block = {
                     "proposal_id": proposal.proposal_id,
                     "applied": False,
@@ -3320,9 +3373,20 @@ def _run_proposals(args: argparse.Namespace) -> int:
                 if args.json:
                     print(json.dumps(out_block, ensure_ascii=False, indent=2))
                 else:
-                    print(format_local_review_markdown(review_res))
+                    try:
+                        md = format_local_review_markdown(review_res)
+                    except ContractValidationError:
+                        md = ""
+                    if md:
+                        print(md)
+                    summary_txt = str(getattr(review_res, "summary", "") or "").strip()
+                    error_txt = str(getattr(review_res, "error", "") or "").strip()
+                    if summary_txt and summary_txt not in md:
+                        print(f"Review summary: {summary_txt}")
+                    if error_txt and error_txt not in md:
+                        print(f"Review error: {error_txt}")
                     print(
-                        f"\nBlocked applying {proposal.proposal_id} due to local reconciler blocker(s). "
+                        f"\nBlocked applying {proposal.proposal_id} due to local reconciler review. "
                         f"Inspect with `proposals show {proposal.proposal_id}` or re-run with `--force`."
                     )
                 return 2
@@ -3332,9 +3396,7 @@ def _run_proposals(args: argparse.Namespace) -> int:
             project_configs,
             force_conflicts=bool(args.force),
         )
-        has_conflicts = any(bool(r.conflict_files) for r in results.values())
-        has_strict_blocked = any(bool(r.strict_blocked_files) for r in results.values())
-        clean_apply = not has_conflicts and not has_strict_blocked
+        clean_apply = _is_clean_apply(results)
         deleted = store.delete(proposal.proposal_id) if clean_apply else False
 
         out_apply: dict[str, Any] = {
@@ -3350,19 +3412,26 @@ def _run_proposals(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(out_apply, ensure_ascii=False, indent=2))
         else:
-            if review_res is not None and getattr(review_res, "status", "") == "ok":
-                print(format_local_review_markdown(review_res))
-                print()
+            if review_res is not None and getattr(review_res, "status", "") in ("ok", "error"):
+                try:
+                    md = format_local_review_markdown(review_res)
+                except ContractValidationError:
+                    md = ""
+                if md:
+                    print(md)
+                    print()
             for pid, res in results.items():
                 print(
                     f"Applied [{pid}]: applied={len(res.applied_files)} deleted={len(res.deleted_files)} "
-                    f"conflicts={len(res.conflict_files)} strict_blocked={len(res.strict_blocked_files)}"
+                    f"skipped={len(res.skipped_files)} conflicts={len(res.conflict_files)} "
+                    f"strict_blocked={len(res.strict_blocked_files)}"
                 )
             if deleted:
                 print(f"Cleaned up applied proposal {proposal.proposal_id}.")
             else:
                 print(
-                    f"Proposal {proposal.proposal_id} retained due to unresolved conflicts or STRICT exclusions."
+                    f"Proposal {proposal.proposal_id} retained due to unresolved conflicts, "
+                    f"STRICT exclusions, skipped files, or no applied changes."
                 )
         return 0 if clean_apply else 2
 

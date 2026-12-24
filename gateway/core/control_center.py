@@ -1496,6 +1496,7 @@ class ControlCenterStore:
         path: Path | str | None = None,
         *,
         defaults: ControlCenterSettings | None = None,
+        load_existing: bool = True,
     ) -> None:
         self._path: Path | None = Path(path).expanduser() if path is not None else None
         self._defaults: ControlCenterSettings = defaults if defaults is not None else ControlCenterSettings()
@@ -1505,8 +1506,12 @@ class ControlCenterStore:
         if self._path is not None:
             should_load = False
             try:
-                os.lstat(self._path)
-                should_load = True
+                st = os.lstat(self._path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise TelemetrySecurityError(
+                        f"Refusing symlink or non-regular control center settings path: {self._path}"
+                    )
+                should_load = bool(load_existing)
             except FileNotFoundError:
                 should_load = False
             except OSError as exc:
