@@ -100,7 +100,7 @@ DEFAULT_PROPOSAL_MAX_BYTES = 20_000_000
 DEFAULT_PROPOSAL_MAX_AGE_SECONDS = 7 * 86400.0
 _PROPOSAL_ID_RE = re.compile(r"^prop_[a-f0-9]{8}$")
 _PROPOSAL_ID_INLINE_RE = re.compile(r"\b(prop_[a-f0-9]{8})\b")
-_PROPOSAL_ID_LABELED_RE = re.compile(r"Proposal\s+ID\s*:\s*`?(prop_[a-f0-9]{8})`?", re.IGNORECASE)
+_PROPOSAL_ID_LABELED_RE = re.compile(r"(?i:Proposal\s+ID)\s*:\s*`?(prop_[a-f0-9]{8})\b`?")
 
 HARD_SAFETY_FLOOR_LABELS: tuple[str, ...] = (
     "SECRET",
@@ -1236,7 +1236,6 @@ def _open_dir_nofollow(path: Path, *, label: str = "directory") -> int:
         try:
             st = os.fstat(fd)
             if not stat.S_ISDIR(st.st_mode):
-                os.close(fd)
                 raise MirrorSecurityError(f"{label} is not a directory: {path}")
         except Exception:
             try:
@@ -3923,9 +3922,9 @@ def apply_mirror_diff(
     selected_set: set[str] | None = None
     if selected_paths is not None:
         selected_set = {
-            p.replace("\\", "/").strip().lstrip("./")
+            norm
             for p in selected_paths
-            if isinstance(p, str) and p.strip()
+            if isinstance(p, str) and (norm := _normalize_filter_relpath(p))
         }
 
     applied_files: list[str] = []
@@ -5137,10 +5136,73 @@ def onboard_project_mirror(
 # ---------------------------------------------------------------------------
 
 
+def _list_mirror_special_files(root: Path) -> frozenset[str]:
+    """Return relative POSIX paths of non-regular, non-directory, non-symlink entries (FIFOs, sockets, devices)."""
+    if not root.exists() or not root.is_dir():
+        return frozenset()
+    reject_symlinks(root, error_cls=MirrorSecurityError, label="mirror_root")
+    found: set[str] = set()
+    if hasattr(os, "fwalk"):
+        for cur, dirs, files, dirfd in os.fwalk(root, follow_symlinks=False):
+            cur_path = Path(cur)
+            keep_dirs: list[str] = []
+            for dname in dirs:
+                try:
+                    st = os.lstat(dname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    keep_dirs.append(dname)
+                elif not stat.S_ISLNK(st.st_mode) and not stat.S_ISREG(st.st_mode):
+                    found.add((cur_path / dname).relative_to(root).as_posix())
+            dirs[:] = keep_dirs
+            for fname in files:
+                try:
+                    st = os.lstat(fname, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISDIR(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                ):
+                    found.add((cur_path / fname).relative_to(root).as_posix())
+    else:
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            cur_path = Path(cur)
+            keep_dirs = []
+            for dname in dirs:
+                dpath = cur_path / dname
+                try:
+                    st = os.lstat(dpath)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    keep_dirs.append(dname)
+                elif not stat.S_ISLNK(st.st_mode) and not stat.S_ISREG(st.st_mode):
+                    found.add(dpath.relative_to(root).as_posix())
+            dirs[:] = keep_dirs
+            for fname in files:
+                fpath = cur_path / fname
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    and not stat.S_ISDIR(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                ):
+                    found.add(fpath.relative_to(root).as_posix())
+    return frozenset(found)
+
+
 def _validate_clone_prefix(prefix: str) -> str:
-    """Validate a CoW clone directory prefix; reject separators, traversal, and control chars."""
+    """Validate a CoW clone directory prefix; reject leading dashes, separators, traversal, and control chars."""
     if not isinstance(prefix, str) or not prefix:
         raise MirrorSecurityError("Clone prefix must be a non-empty string.")
+    if prefix.startswith("-"):
+        raise MirrorSecurityError(f"Unsafe clone prefix rejected: {prefix!r}")
     if any(ch in prefix for ch in ("/", "\\", "\x00")) or ".." in prefix:
         raise MirrorSecurityError(f"Unsafe clone prefix rejected: {prefix!r}")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix):
@@ -5254,9 +5316,15 @@ def create_cow_mirror_clone(
 
     if list_mirror_symlinks(src):
         raise MirrorSecurityError(f"Refusing to clone mirror_root containing symlinks: {src}")
+    if _list_mirror_special_files(src):
+        raise MirrorSecurityError(f"Refusing to clone mirror_root containing special files: {src}")
 
     if clone_base_dir is None:
-        base_dir = Path(os.path.realpath(tempfile.gettempdir())) / "ai-privacy-kit-cow-clones"
+        uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+        base_dir = (
+            Path(os.path.realpath(tempfile.gettempdir()))
+            / f"ai-privacy-kit-cow-clones{uid_suffix}"
+        )
     else:
         if not isinstance(clone_base_dir, (Path, str)) or not str(clone_base_dir).strip():
             raise ContractValidationError("clone_base_dir must be a non-empty Path or str.")
@@ -5269,8 +5337,11 @@ def create_cow_mirror_clone(
         raise MirrorSecurityError("clone_base_dir must not equal or reside inside mirror_root.")
 
     _ensure_dir_nofollow(base_dir, mode=0o700, label="clone_base_dir")
+    base_real = Path(os.path.realpath(str(base_dir)))
+    if base_real == src_real or _is_subpath(base_real, src_real):
+        raise MirrorSecurityError("clone_base_dir must not equal or reside inside mirror_root.")
 
-    clone_path = base_dir / f"{safe_prefix}{secrets.token_hex(8)}"
+    clone_path = base_real / f"{safe_prefix}{secrets.token_hex(8)}"
     clone_real = Path(os.path.realpath(str(clone_path)))
     if (
         clone_real == src_real
@@ -5283,7 +5354,7 @@ def create_cow_mirror_clone(
     try:
         if sys.platform == "darwin" and os.path.isfile("/bin/cp"):
             res = subprocess.run(
-                ["/bin/cp", "-cR", str(src_real), str(clone_path)],
+                ["/bin/cp", "-cRp", "--", str(src_real), str(clone_path)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -5292,12 +5363,12 @@ def create_cow_mirror_clone(
             if res.returncode == 0:
                 cloned = True
             else:
-                _safe_rmtree_nofollow(clone_path, allowed_parent=base_dir)
+                _safe_rmtree_nofollow(clone_path, allowed_parent=base_real)
         elif sys.platform.startswith("linux"):
             cp_bin = shutil.which("cp") or ("/bin/cp" if os.path.isfile("/bin/cp") else None)
             if cp_bin:
                 res = subprocess.run(
-                    [cp_bin, "--reflink=auto", "-a", str(src_real), str(clone_path)],
+                    [cp_bin, "--reflink=auto", "-a", "--", str(src_real), str(clone_path)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -5306,22 +5377,39 @@ def create_cow_mirror_clone(
                 if res.returncode == 0:
                     cloned = True
                 else:
-                    _safe_rmtree_nofollow(clone_path, allowed_parent=base_dir)
+                    _safe_rmtree_nofollow(clone_path, allowed_parent=base_real)
 
         if not cloned:
             if list_mirror_symlinks(src_real):
                 raise MirrorSecurityError(f"Refusing to clone mirror_root containing symlinks: {src}")
+            if _list_mirror_special_files(src_real):
+                raise MirrorSecurityError(
+                    f"Refusing to clone mirror_root containing special files: {src}"
+                )
             shutil.copytree(src_real, clone_path, symlinks=False, ignore_dangling_symlinks=True)
 
         clone_fd = _open_dir_nofollow(clone_path, label="cow clone dir")
         try:
             os.fchmod(clone_fd, 0o700)
+            try:
+                os.utime(clone_fd, None)
+            except (NotImplementedError, TypeError, OSError):
+                if os.utime in os.supports_follow_symlinks:
+                    os.utime(clone_path, None, follow_symlinks=False)
+                else:
+                    reject_symlinks(clone_path, error_cls=MirrorSecurityError, label="cow clone dir")
+                    os.utime(clone_path, None)
         finally:
             os.close(clone_fd)
 
+        if list_mirror_symlinks(clone_path):
+            raise MirrorSecurityError(f"Refusing CoW clone containing symlinks: {clone_path}")
+        if _list_mirror_special_files(clone_path):
+            raise MirrorSecurityError(f"Refusing CoW clone containing special files: {clone_path}")
+
         yield clone_path
     finally:
-        _safe_rmtree_nofollow(clone_path, allowed_parent=base_dir)
+        _safe_rmtree_nofollow(clone_path, allowed_parent=base_real)
 
 
 def cleanup_stale_cow_clones(
@@ -5461,7 +5549,17 @@ class StagedProposalFile:
             raise ContractValidationError("added_lines must be a non-negative integer.")
         if isinstance(self.removed_lines, bool) or not isinstance(self.removed_lines, int) or self.removed_lines < 0:
             raise ContractValidationError("removed_lines must be a non-negative integer.")
+        if isinstance(self.file_mode, bool) or not isinstance(self.file_mode, int) or self.file_mode < 0:
+            raise ContractValidationError("file_mode must be a non-negative integer.")
         object.__setattr__(self, "file_mode", _sanitize_file_mode(self.file_mode, default=0o644))
+        if self.conflict_reason is not None and not isinstance(self.conflict_reason, str):
+            raise ContractValidationError("conflict_reason must be a string or None.")
+        if not isinstance(self.diff_preview, str):
+            raise ContractValidationError("diff_preview must be a string.")
+        if self.restored_content is not None and not isinstance(self.restored_content, str):
+            raise ContractValidationError("restored_content must be a string or None.")
+        if self.masked_content is not None and not isinstance(self.masked_content, str):
+            raise ContractValidationError("masked_content must be a string or None.")
         if self.base_source_sha256 is not None:
             if not isinstance(self.base_source_sha256, str) or not re.fullmatch(
                 r"[a-f0-9]{64}", self.base_source_sha256
@@ -5504,24 +5602,51 @@ class StagedProposalFile:
     def from_storage_dict(cls, data: Mapping[str, Any]) -> StagedProposalFile:
         if not isinstance(data, Mapping):
             raise MirrorConflictError("Invalid staged proposal file record.")
+
+        def _req_str(key: str, *, default: str | None = None) -> str:
+            if key not in data:
+                if default is not None:
+                    return default
+                raise ValueError(f"Missing required string field {key!r}.")
+            val = data[key]
+            if not isinstance(val, str):
+                raise ValueError(f"Field {key!r} must be a string.")
+            return val
+
+        def _opt_str(key: str) -> str | None:
+            val = data.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise ValueError(f"Field {key!r} must be a string or null.")
+            return val
+
+        def _req_int(key: str, *, default: int) -> int:
+            if key not in data:
+                return default
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Field {key!r} must be an integer.")
+            return val
+
         try:
-            action_raw = str(data.get("action") or "")
+            action_raw = _req_str("action")
             if action_raw not in ("modified", "added", "deleted"):
                 raise MirrorConflictError(f"Unsupported staged file action: {action_raw!r}")
             return cls(
-                project_id=str(data.get("project_id") or ""),
-                real_relpath=str(data.get("real_relpath") or ""),
-                mirror_relpath=str(data.get("mirror_relpath") or ""),
+                project_id=_req_str("project_id"),
+                real_relpath=_req_str("real_relpath"),
+                mirror_relpath=_req_str("mirror_relpath"),
                 action=action_raw,  # type: ignore[arg-type]
-                status=str(data.get("status") or "ready"),
-                conflict_reason=str(data["conflict_reason"]) if data.get("conflict_reason") is not None else None,
-                added_lines=int(data.get("added_lines", 0) or 0),
-                removed_lines=int(data.get("removed_lines", 0) or 0),
-                file_mode=int(data.get("file_mode", 0o644) or 0o644),
-                diff_preview=str(data.get("diff_preview") or ""),
-                restored_content=str(data["restored_content"]) if data.get("restored_content") is not None else None,
-                masked_content=str(data["masked_content"]) if data.get("masked_content") is not None else None,
-                base_source_sha256=str(data["base_source_sha256"]) if data.get("base_source_sha256") is not None else None,
+                status=_req_str("status", default="ready"),
+                conflict_reason=_opt_str("conflict_reason"),
+                added_lines=_req_int("added_lines", default=0),
+                removed_lines=_req_int("removed_lines", default=0),
+                file_mode=_req_int("file_mode", default=0o644),
+                diff_preview=_req_str("diff_preview", default=""),
+                restored_content=_opt_str("restored_content"),
+                masked_content=_opt_str("masked_content"),
+                base_source_sha256=_opt_str("base_source_sha256"),
             )
         except (ContractValidationError, MirrorSecurityError, TypeError, ValueError) as exc:
             raise MirrorConflictError(f"Corrupted staged proposal file entry: {exc}") from exc
@@ -5590,10 +5715,15 @@ class StagedProposal:
         if data.get("schema_version") != STAGED_PROPOSAL_SCHEMA_VERSION:
             raise MirrorConflictError("Unsupported staged proposal schema_version.")
         pid_raw = data.get("proposal_id")
+        if not isinstance(pid_raw, str):
+            raise MirrorConflictError("Corrupted staged proposal payload: proposal_id must be a string.")
         try:
-            _validate_proposal_id(str(pid_raw or ""))
+            _validate_proposal_id(pid_raw)
         except MirrorSecurityError as exc:
             raise MirrorConflictError(str(exc)) from exc
+        created_raw = data.get("created_at")
+        if not isinstance(created_raw, str):
+            raise MirrorConflictError("Corrupted staged proposal payload: created_at must be a string.")
         raw_files = data.get("files")
         parsed_files: list[StagedProposalFile] = []
         if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes, bytearray)):
@@ -5609,14 +5739,18 @@ class StagedProposal:
         else:
             raise MirrorConflictError("Invalid files field in staged proposal.")
 
-        raw_pids = data.get("project_ids") or ()
+        raw_pids = data.get("project_ids")
+        if raw_pids is None:
+            raw_pids = ()
         if not isinstance(raw_pids, Sequence) or isinstance(raw_pids, (str, bytes, bytearray)):
             raise MirrorConflictError("Invalid project_ids field in staged proposal.")
+        if any(not isinstance(p, str) for p in raw_pids):
+            raise MirrorConflictError("Invalid project_ids entry in staged proposal: expected string.")
         try:
             return cls(
-                proposal_id=str(pid_raw),
-                created_at=str(data.get("created_at") or ""),
-                project_ids=tuple(str(p) for p in raw_pids),
+                proposal_id=pid_raw,
+                created_at=created_raw,
+                project_ids=tuple(raw_pids),
                 files=tuple(parsed_files),
             )
         except (ContractValidationError, MirrorSecurityError) as exc:
@@ -5730,7 +5864,13 @@ class StagedProposalStore:
             loaded = self.load(pid)
             if loaded is not None:
                 proposals.append(loaded)
-        proposals.sort(key=lambda p: (p.created_at, p.proposal_id), reverse=True)
+        proposals.sort(
+            key=lambda p: (
+                ts if (ts := _parse_iso_timestamp_seconds(p.created_at)) is not None else float("-inf"),
+                p.proposal_id,
+            ),
+            reverse=True,
+        )
         return proposals
 
     def gc_expired(self, *, max_age_seconds: float = DEFAULT_PROPOSAL_MAX_AGE_SECONDS) -> int:
@@ -5809,10 +5949,14 @@ def _extract_turn_text(turn: Mapping[str, Any]) -> str:
 def _find_proposal_id_in_text(text: str) -> str | None:
     if not isinstance(text, str) or not text:
         return None
-    labeled = _PROPOSAL_ID_LABELED_RE.findall(text)
+    labeled = [
+        cand for cand in _PROPOSAL_ID_LABELED_RE.findall(text) if _PROPOSAL_ID_RE.fullmatch(cand)
+    ]
     if labeled:
         return labeled[-1]
-    inline = _PROPOSAL_ID_INLINE_RE.findall(text)
+    inline = [
+        cand for cand in _PROPOSAL_ID_INLINE_RE.findall(text) if _PROPOSAL_ID_RE.fullmatch(cand)
+    ]
     if inline:
         return inline[-1]
     return None
@@ -5842,6 +5986,17 @@ def extract_proposal_id_from_turns(
     return None
 
 
+def _normalize_filter_relpath(raw: str) -> str:
+    """Normalize a filter/selection relative path without stripping leading dotfiles (e.g. `.gitignore`)."""
+    p = raw.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.lstrip("/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
 def _normalize_session_edited_filter(
     session_edited_files: Mapping[str, Sequence[str]] | Sequence[str] | None,
 ) -> tuple[dict[str, set[str]] | None, set[str] | None]:
@@ -5854,18 +6009,18 @@ def _normalize_session_edited_filter(
             if not pid or isinstance(vals, (str, bytes, bytearray)):
                 continue
             per_proj[pid] = {
-                p.replace("\\", "/").strip().lstrip("./")
+                norm
                 for p in vals
-                if isinstance(p, str) and p.strip()
+                if isinstance(p, str) and (norm := _normalize_filter_relpath(p))
             }
         return per_proj, None
     if isinstance(session_edited_files, Sequence) and not isinstance(
         session_edited_files, (str, bytes, bytearray)
     ):
         global_set = {
-            p.replace("\\", "/").strip().lstrip("./")
+            norm
             for p in session_edited_files
-            if isinstance(p, str) and p.strip()
+            if isinstance(p, str) and (norm := _normalize_filter_relpath(p))
         }
         return None, global_set
     raise ContractValidationError(
@@ -6018,9 +6173,9 @@ def apply_staged_proposal(
     selected_set: set[str] | None = None
     if selected_paths is not None:
         selected_set = {
-            p.replace("\\", "/").strip().lstrip("./")
+            norm
             for p in selected_paths
-            if isinstance(p, str) and p.strip()
+            if isinstance(p, str) and (norm := _normalize_filter_relpath(p))
         }
 
     grouped = proposal.files_by_project()
@@ -6125,7 +6280,13 @@ def apply_staged_proposal(
                 )
                 deleted_files.append(safe_real)
             else:
-                content_bytes = (sf.restored_content or "").encode("utf-8")
+                if sf.restored_content is None:
+                    conflict_files.append(safe_real)
+                    warnings.append(
+                        "Skipped staged file because restored_content is missing."
+                    )
+                    continue
+                content_bytes = sf.restored_content.encode("utf-8")
                 if current_exists and current_mode is not None:
                     target_mode = _sanitize_file_mode(current_mode, default=0o644)
                 else:

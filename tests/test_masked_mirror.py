@@ -6,10 +6,12 @@ import ast
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2429,8 +2431,8 @@ class CowMirrorCloneTests(unittest.TestCase):
                     self.assertEqual((fb_clone / "note.md").read_text(encoding="utf-8"), "hello\n")
                     self.assertEqual(stat.S_IMODE(os.lstat(fb_clone).st_mode), 0o700)
 
-            # Reject unsafe prefixes.
-            for bad_prefix in ("", "../evil-", "a/b-", "a\\b-", "bad\x00-", ".", ".."):
+            # Reject unsafe prefixes (including leading dashes).
+            for bad_prefix in ("", "../evil-", "a/b-", "a\\b-", "bad\x00-", ".", "..", "-rf", "-evil-", "--"):
                 with self.assertRaises(MirrorSecurityError):
                     with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix=bad_prefix):
                         pass
@@ -2455,6 +2457,141 @@ class CowMirrorCloneTests(unittest.TestCase):
                 with create_cow_mirror_clone(mir, clone_base_dir=clones):
                     pass
             (mir / "bad_inner_link").unlink()
+
+    def test_cow_clone_refreshes_mtime_so_active_clone_survives_stale_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-cow-mtime-") as td:
+            root = Path(td).resolve()
+            mir = root / "mir"
+            clones = root / "clones"
+            mir.mkdir()
+            (mir / "doc.md").write_text("active\n", encoding="utf-8")
+
+            # Age mirror_root mtime by 2 days so naive cp -p / copytree would copy an old timestamp.
+            two_days_ago = time.time() - (2 * 86400.0)
+            os.utime(mir, (two_days_ago, two_days_ago))
+
+            # Native cp path.
+            with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix="run-") as clone_dir:
+                self.assertGreaterEqual(os.lstat(clone_dir).st_mtime, time.time() - 60.0)
+                removed = cleanup_stale_cow_clones(clones, prefix="run-", max_age_seconds=3600.0)
+                self.assertEqual(removed, 0)
+                self.assertTrue(clone_dir.is_dir())
+                self.assertEqual((clone_dir / "doc.md").read_text(encoding="utf-8"), "active\n")
+
+            # shutil.copytree fallback path.
+            fake_fail = subprocess.CompletedProcess(
+                args=["/bin/cp"], returncode=1, stdout="", stderr="ENOTSUP"
+            )
+            with mock.patch("gateway.core.masked_mirror.subprocess.run", return_value=fake_fail):
+                with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix="run-") as fb_clone:
+                    self.assertGreaterEqual(os.lstat(fb_clone).st_mtime, time.time() - 60.0)
+                    removed = cleanup_stale_cow_clones(clones, prefix="run-", max_age_seconds=3600.0)
+                    self.assertEqual(removed, 0)
+                    self.assertTrue(fb_clone.is_dir())
+                    self.assertEqual((fb_clone / "doc.md").read_text(encoding="utf-8"), "active\n")
+
+    def test_cow_clone_fifo_rejection_cp_args_post_clone_symlink_and_uid_default_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-cow-hardening-") as td:
+            root = Path(td).resolve()
+            mir = root / "mir"
+            clones = root / "clones"
+            outside = root / "outside"
+            mir.mkdir()
+            outside.mkdir()
+            (mir / "doc.md").write_text("ok\n", encoding="utf-8")
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("intact\n", encoding="utf-8")
+
+            # FIFO inside mirror_root must be rejected before cloning.
+            if hasattr(os, "mkfifo"):
+                fifo_path = mir / "named.pipe"
+                os.mkfifo(fifo_path)
+                try:
+                    with self.assertRaises(MirrorSecurityError):
+                        with create_cow_mirror_clone(mir, clone_base_dir=clones):
+                            pass
+                finally:
+                    fifo_path.unlink()
+
+            # Verify cp receives "--" before path operands (and -cRp on macOS) and yields canonical absolute path.
+            real_run = subprocess.run
+            seen_cmds: list[list[str]] = []
+
+            def _recording_run(cmd, *args, **kwargs):
+                seen_cmds.append(list(cmd))
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch("gateway.core.masked_mirror.subprocess.run", side_effect=_recording_run):
+                with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix="run-") as clone_dir:
+                    self.assertTrue(clone_dir.is_absolute())
+                    self.assertEqual(clone_dir, Path(os.path.realpath(str(clone_dir))))
+            if seen_cmds:
+                self.assertIn("--", seen_cmds[0])
+                dash_idx = seen_cmds[0].index("--")
+                self.assertEqual(len(seen_cmds[0]) - dash_idx - 1, 2)
+                if sys.platform == "darwin":
+                    self.assertEqual(seen_cmds[0][:3], ["/bin/cp", "-cRp", "--"])
+
+            # Post-clone symlink TOCTOU check: if cp output contains a symlink, fail closed and clean up clone.
+            injected_clone_paths: list[Path] = []
+
+            def _inject_symlink_after_cp(cmd, *args, **kwargs):
+                dst = Path(cmd[-1])
+                injected_clone_paths.append(dst)
+                shutil.copytree(cmd[-2], dst)
+                (dst / "raced_link").symlink_to(outside)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch(
+                "gateway.core.masked_mirror.subprocess.run", side_effect=_inject_symlink_after_cp
+            ):
+                with self.assertRaises(MirrorSecurityError):
+                    with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix="run-"):
+                        pass
+            if injected_clone_paths:
+                self.assertFalse(injected_clone_paths[0].exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "intact\n")
+
+            # Default clone_base_dir includes per-UID suffix when os.getuid is available.
+            with create_cow_mirror_clone(mir, clone_base_dir=None, prefix="uidcheck-") as default_clone:
+                if hasattr(os, "getuid"):
+                    self.assertEqual(
+                        default_clone.parent.name,
+                        f"ai-privacy-kit-cow-clones-{os.getuid()}",
+                    )
+
+    def test_open_dir_nofollow_does_not_double_close_non_dir_fd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-open-dir-") as td:
+            root = Path(td).resolve()
+            regular = root / "not_a_dir.txt"
+            regular.write_text("x", encoding="utf-8")
+
+            open_fds: set[int] = set()
+            double_closed: list[int] = []
+            real_open = os.open
+            real_close = os.close
+
+            def _tracking_open(*args, **kwargs) -> int:
+                fd = real_open(*args, **kwargs)
+                open_fds.add(fd)
+                return fd
+
+            def _tracking_close(fd: int) -> None:
+                if fd not in open_fds:
+                    double_closed.append(fd)
+                else:
+                    open_fds.remove(fd)
+                real_close(fd)
+
+            # Force os.O_DIRECTORY off so the fstat S_ISDIR guard executes.
+            with mock.patch("os.open", side_effect=_tracking_open), mock.patch(
+                "os.close", side_effect=_tracking_close
+            ):
+                with mock.patch.object(os, "O_DIRECTORY", 0, create=True):
+                    with self.assertRaises(MirrorSecurityError):
+                        masked_mirror._open_dir_nofollow(regular, label="test dir")
+            self.assertEqual(double_closed, [])
+            self.assertEqual(open_fds, set())
 
     def test_cleanup_stale_cow_clones_sweeps_only_aged_matching_dirs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mir-cow-gc-") as td:
@@ -2643,6 +2780,251 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                 latest_text="ok",
             )
         )
+        # Case-insensitive label matches lowercase ID, but uppercase IDs and overlong/suffixed IDs are rejected.
+        self.assertEqual(
+            extract_proposal_id_from_turns(
+                [{"role": "assistant", "content": "proposal id: `prop_abcdef12`"}],
+                latest_text="",
+            ),
+            "prop_abcdef12",
+        )
+        for bad_text in (
+            "Proposal ID: PROP_ABCDEF12",
+            "Proposal ID: prop_ABCDEF12",
+            "Proposal ID: prop_123456789999",
+            "Proposal ID: `prop_123456789999`",
+            "Proposal ID: prop_12345678_extra",
+            "Proposal ID: `prop_12345678_extra`",
+            "Inline PROP_ABCDEF12 or prop_123456789999 or prop_12345678_extra",
+        ):
+            self.assertIsNone(
+                extract_proposal_id_from_turns(
+                    [{"role": "assistant", "content": bad_text}],
+                    latest_text="",
+                ),
+                msg=f"Should reject invalid proposal ID in {bad_text!r}",
+            )
+
+    def test_proposal_store_list_active_sorts_chronologically_with_fractional_seconds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-prop-sort-") as td:
+            root = Path(td).resolve()
+            store = StagedProposalStore(root / "proposals")
+
+            p_earlier = StagedProposal(
+                proposal_id="prop_aaaaaaaa",
+                created_at="2026-12-24T10:00:00Z",
+                project_ids=("proj-alpha",),
+                files=(),
+            )
+            p_later = StagedProposal(
+                proposal_id="prop_bbbbbbbb",
+                created_at="2026-12-24T10:00:00.999999Z",
+                project_ids=("proj-alpha",),
+                files=(),
+            )
+            p_tz_earlier = StagedProposal(
+                proposal_id="prop_cccccccc",
+                created_at="2026-12-24T11:59:59+02:00",
+                project_ids=("proj-alpha",),
+                files=(),
+            )
+            for prop in (p_earlier, p_later, p_tz_earlier):
+                store.save(prop)
+
+            ordered = [p.proposal_id for p in store.list_active()]
+            self.assertEqual(ordered, ["prop_bbbbbbbb", "prop_aaaaaaaa", "prop_cccccccc"])
+
+    def test_staged_proposal_refuses_null_restored_content_and_coerced_json_types(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-prop-null-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            proposals_dir = root / "proposals"
+            (src / "notes").mkdir(parents=True)
+            keep_file = src / "notes" / "keep.md"
+            keep_file.write_text("original important data\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="proj-null",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            base_sha = masked_mirror.hashlib.sha256(b"original important data\n").hexdigest()
+            null_prop = StagedProposal(
+                proposal_id="prop_11223344",
+                created_at=masked_mirror.utc_now_iso(),
+                project_ids=(cfg.project_id,),
+                files=(
+                    StagedProposalFile(
+                        project_id=cfg.project_id,
+                        real_relpath="notes/keep.md",
+                        mirror_relpath="notes/keep.md",
+                        action="modified",
+                        status="ready",
+                        restored_content=None,
+                        masked_content=None,
+                        base_source_sha256=base_sha,
+                    ),
+                    StagedProposalFile(
+                        project_id=cfg.project_id,
+                        real_relpath="notes/new_null.md",
+                        mirror_relpath="notes/new_null.md",
+                        action="added",
+                        status="ready",
+                        restored_content=None,
+                        masked_content=None,
+                        base_source_sha256=None,
+                    ),
+                ),
+            )
+
+            for force in (False, True):
+                res_map = apply_staged_proposal(null_prop, {cfg.project_id: cfg}, force_conflicts=force)
+                res = res_map[cfg.project_id]
+                self.assertEqual(res.applied_files, ())
+                self.assertEqual(set(res.conflict_files), {"notes/keep.md", "notes/new_null.md"})
+                # Real file MUST NOT be truncated and added file MUST NOT be created.
+                self.assertEqual(keep_file.read_text(encoding="utf-8"), "original important data\n")
+                self.assertFalse((src / "notes" / "new_null.md").exists())
+
+            # Strict JSON type validation in StagedProposalFile.from_storage_dict and store.load.
+            valid_record = {
+                "project_id": "proj-null",
+                "real_relpath": "notes/keep.md",
+                "mirror_relpath": "notes/keep.md",
+                "action": "modified",
+                "status": "ready",
+                "conflict_reason": None,
+                "added_lines": 1,
+                "removed_lines": 0,
+                "file_mode": 0o644,
+                "diff_preview": "+hi\n",
+                "restored_content": "hi\n",
+                "masked_content": "hi\n",
+                "base_source_sha256": base_sha,
+            }
+            # Sanity check valid payload succeeds.
+            self.assertEqual(StagedProposalFile.from_storage_dict(valid_record).file_mode, 0o644)
+
+            corrupted_variants = [
+                {**valid_record, "file_mode": True},
+                {**valid_record, "file_mode": "420"},
+                {**valid_record, "added_lines": True},
+                {**valid_record, "removed_lines": False},
+                {**valid_record, "restored_content": {"nested": "dict"}},
+                {**valid_record, "restored_content": ["list", "payload"]},
+                {**valid_record, "masked_content": ["bad"]},
+                {**valid_record, "base_source_sha256": 12345},
+            ]
+            store = StagedProposalStore(proposals_dir)
+            proposals_dir.mkdir(parents=True, exist_ok=True)
+            for idx, bad_rec in enumerate(corrupted_variants):
+                with self.assertRaises(MirrorConflictError, msg=f"Variant {idx} should fail closed"):
+                    StagedProposalFile.from_storage_dict(bad_rec)
+                bad_pid = f"prop_{idx:08x}"
+                payload = {
+                    "schema_version": STAGED_PROPOSAL_SCHEMA_VERSION,
+                    "proposal_id": bad_pid,
+                    "created_at": masked_mirror.utc_now_iso(),
+                    "project_ids": ["proj-null"],
+                    "files": [bad_rec],
+                }
+                (proposals_dir / f"{bad_pid}.json").write_text(
+                    json.dumps(payload), encoding="utf-8"
+                )
+                with self.assertRaises(MirrorConflictError, msg=f"Store load variant {idx} should fail closed"):
+                    store.load(bad_pid)
+
+    def test_dotfile_filters_preserved_in_stage_apply_and_apply_mirror_diff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-dotfiles-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            clones = root / "clones"
+            proposals_dir = root / "proposals"
+            (src / ".github" / "workflows").mkdir(parents=True)
+
+            gitignore = src / ".gitignore"
+            ci_yml = src / ".github" / "workflows" / "ci.yml"
+            other = src / "README.md"
+            gitignore.write_text("*.pyc\n", encoding="utf-8")
+            ci_yml.write_text("name: CI\n", encoding="utf-8")
+            other.write_text("# Docs\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="proj-dots",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+            prop_store = StagedProposalStore(proposals_dir)
+
+            # Stage and apply dotfiles via StagedProposal filters (with leading ./ and / prefixes).
+            with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone_dir:
+                clone_cfg = ProjectMirrorConfig(
+                    project_id=cfg.project_id,
+                    source_root=cfg.source_root,
+                    mirror_root=clone_dir,
+                    state_dir=cfg.state_dir,
+                    profile=cfg.profile,
+                )
+                (clone_dir / ".gitignore").write_text("*.pyc\n.venv/\n", encoding="utf-8")
+                (clone_dir / ".github" / "workflows" / "ci.yml").write_text(
+                    "name: CI v2\n", encoding="utf-8"
+                )
+                (clone_dir / "README.md").write_text("# Docs v2\n", encoding="utf-8")
+
+                prop = stage_mirror_diff_as_proposal(
+                    {cfg.project_id: clone_cfg},
+                    store=prop_store,
+                    session_edited_files={
+                        cfg.project_id: ["./.gitignore", ".github/workflows/ci.yml"]
+                    },
+                )
+                self.assertIsNotNone(prop)
+                assert prop is not None
+                self.assertEqual(
+                    {f.real_relpath for f in prop.files},
+                    {".gitignore", ".github/workflows/ci.yml"},
+                )
+
+            apply_res = apply_staged_proposal(
+                prop,
+                {cfg.project_id: cfg},
+                selected_paths=("./.gitignore", "/.github/workflows/ci.yml"),
+            )[cfg.project_id]
+            self.assertEqual(
+                set(apply_res.applied_files),
+                {".gitignore", ".github/workflows/ci.yml"},
+            )
+            self.assertEqual(gitignore.read_text(encoding="utf-8"), "*.pyc\n.venv/\n")
+            self.assertEqual(ci_yml.read_text(encoding="utf-8"), "name: CI v2\n")
+            self.assertEqual(other.read_text(encoding="utf-8"), "# Docs\n")
+
+            # Also verify apply_mirror_diff preserves dotfiles in selected_paths.
+            (mir / ".gitignore").write_text("*.pyc\n.venv/\ndist/\n", encoding="utf-8")
+            (mir / ".github" / "workflows" / "ci.yml").write_text("name: CI v3\n", encoding="utf-8")
+            (mir / "README.md").write_text("# Docs v3\n", encoding="utf-8")
+            direct_res = apply_mirror_diff(
+                cfg,
+                selected_paths=("./.gitignore", ".github/workflows/ci.yml"),
+            )
+            self.assertEqual(
+                set(direct_res.applied_files),
+                {".gitignore", ".github/workflows/ci.yml"},
+            )
+            self.assertEqual(direct_res.skipped_files, ("README.md",))
+            self.assertEqual(gitignore.read_text(encoding="utf-8"), "*.pyc\n.venv/\ndist/\n")
+            self.assertEqual(ci_yml.read_text(encoding="utf-8"), "name: CI v3\n")
+            self.assertEqual(other.read_text(encoding="utf-8"), "# Docs\n")
 
     def test_stage_apply_conflict_detection_and_multi_turn_reoverlay(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mir-option-a-") as td:
