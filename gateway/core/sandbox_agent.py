@@ -266,6 +266,16 @@ _VALID_TOOLS = frozenset(
 )
 _ESCAPED_TOKEN_RE = re.compile(r"<<([A-Z]+(?:\\_?[A-Z]+)*)\\_([0-9a-f]+)\\_([1-9]\d{0,4})>>")
 _PCT_ENCODED_BYTE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_URI_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _quote_preserving_uri_scheme(value: str, *, safe: str) -> str:
+    """Percent-encode `value` while preserving any leading URI scheme prefix (`scheme://`)."""
+    m = _URI_SCHEME_PREFIX_RE.match(value)
+    if m is not None:
+        prefix = m.group(0)
+        return prefix + urllib.parse.quote(value[len(prefix) :], safe=safe)
+    return urllib.parse.quote(value, safe=safe)
 
 
 def _replace_with_url_variants(
@@ -273,33 +283,42 @@ def _replace_with_url_variants(
     mapping: Mapping[str, str],
     *,
     quote_safe: str,
+    word_boundary: bool = False,
 ) -> str:
     """Replace mapped mirror refs/relpaths/stems across raw, `%20`, and full percent-encoded forms."""
     if not text or not mapping:
         return text
+    has_pct = "%" in text
     pairs: dict[str, str] = {}
     for mir, real in mapping.items():
         if not mir or mir == real:
             continue
         pairs[mir] = real
-    if "%" in text:
-        for mir, real in mapping.items():
-            if not mir or mir == real:
-                continue
-            enc_space_mir = mir.replace(" ", "%20")
-            if enc_space_mir != mir:
-                enc_space_real = real.replace(" ", "%20")
-                if enc_space_mir != enc_space_real and enc_space_mir not in pairs:
-                    pairs[enc_space_mir] = enc_space_real
-            enc_full_mir = urllib.parse.quote(mir, safe=quote_safe)
-            if enc_full_mir != mir:
-                enc_full_real = urllib.parse.quote(real, safe=quote_safe)
-                if enc_full_mir != enc_full_real and enc_full_mir not in pairs:
-                    pairs[enc_full_mir] = enc_full_real
+        if not has_pct:
+            continue
+        enc_space_mir = mir.replace(" ", "%20")
+        if enc_space_mir != mir:
+            enc_space_real = real.replace(" ", "%20")
+            if enc_space_mir != enc_space_real and enc_space_mir not in pairs and enc_space_mir not in mapping:
+                pairs[enc_space_mir] = enc_space_real
+        enc_full_mir = _quote_preserving_uri_scheme(mir, safe=quote_safe)
+        if enc_full_mir != mir:
+            enc_full_real = _quote_preserving_uri_scheme(real, safe=quote_safe)
+            if enc_full_mir != enc_full_real and enc_full_mir not in pairs and enc_full_mir not in mapping:
+                pairs[enc_full_mir] = enc_full_real
     cur = text
     for src in sorted(pairs.keys(), key=len, reverse=True):
-        if src in cur:
-            cur = cur.replace(src, pairs[src])
+        if src not in cur:
+            continue
+        dst = pairs[src]
+        if word_boundary:
+            cur = re.sub(
+                rf"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{{2}})){re.escape(src)}(?!\w)",
+                lambda _m, _dst=dst: _dst,
+                cur,
+            )
+        else:
+            cur = cur.replace(src, dst)
     return cur
 SANDBOX_AGENT_SYSTEM_PREFIX = (
     "You are an autonomous frontier assistant working inside privacy-masked local mirror workspaces."
@@ -2265,7 +2284,7 @@ class MaskedSandboxAgent:
                     if bare_rx is not None
                     else store.mirror_stem_to_real_stem
                 )
-                cur = _replace_with_url_variants(cur, stem_map, quote_safe="")
+                cur = _replace_with_url_variants(cur, stem_map, quote_safe="", word_boundary=True)
             # Also restore any bare (angle-bracket-stripped) filename-embedded tokens copied into prose
             # or percent-encoded URLs (e.g. `%20LOC_<nonce>_182`), scoped strictly to this store's nonce.
             if bare_rx is not None and store.session_nonce in cur:
@@ -2284,11 +2303,8 @@ class MaskedSandboxAgent:
                     next_pct = _src[end : end + 3] if end + 3 <= len(_src) else ""
                     after_pct = bool(_PCT_ENCODED_BYTE_RE.fullmatch(prev_pct))
                     before_pct = bool(_PCT_ENCODED_BYTE_RE.fullmatch(next_pct))
-                    if after_pct and before_pct:
-                        return urllib.parse.quote(real_val, safe="")
                     if after_pct or before_pct:
-                        pct_token = prev_pct if after_pct else next_pct
-                        if pct_token != "%20":
+                        if (after_pct and prev_pct != "%20") or (before_pct and next_pct != "%20"):
                             return urllib.parse.quote(real_val, safe="")
                         return real_val.replace(" ", "%20")
                     return real_val

@@ -2706,6 +2706,133 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 res.final_answer,
             )
 
+    def test_url_rehydration_uri_scheme_symmetry_and_stem_boundary(self) -> None:
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory(prefix="apk-url-edge-") as td:
+            tmp = Path(td)
+            v_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="synth-url-edge-vault",
+                profile="vault",
+                files={"readme.md": "Plain synthetic note without named entities.\n"},
+            )
+            store = ProjectPseudonymStore.load(v_cfg.state_dir, v_cfg.project_id)
+            nonce = store.session_nonce
+            self.assertTrue(nonce)
+
+            loc_1_wrapped = store._vault.get_or_create("North Star", "LOC")
+            loc_1_bare = loc_1_wrapped.strip("<>")
+            self.assertTrue(loc_1_bare.endswith("_1"), f"Expected _1 token, got {loc_1_bare}")
+
+            loc_cafe_wrapped = store._vault.get_or_create("Café North", "LOC")
+            loc_cafe_bare = loc_cafe_wrapped.strip("<>")
+            person_wrapped = store._vault.get_or_create("Clara Vance", "PERSON")
+            person_bare = person_wrapped.strip("<>")
+
+            unreg_12_bare = f"{loc_1_bare}2"
+            self.assertNotIn(f"<<{unreg_12_bare}>>", store.mask_to_real)
+
+            mir_stem_1 = f"2026 Note {loc_1_bare}"
+            real_stem_1 = "2026 Note North Star"
+            store.real_stem_to_mirror_stem[real_stem_1] = mir_stem_1
+            store.mirror_stem_to_real_stem[mir_stem_1] = real_stem_1
+            store.save()
+
+            sess = store.build_airlock_session(v_cfg)
+            agent = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=lambda _s, _m: json.dumps({"final_answer": "ok"}),
+                config=SandboxAgentConfig(max_turns=2, allow_unsandboxed_fallback=(sys.platform != "darwin")),
+            )
+
+            file_mir = f"file:///mirror/vault/docs/Brief (2026) {person_bare}.md"
+            file_real = "file:///workspace/vault/docs/Brief (2026) Clara Vance.md"
+            rel_mir = f"vault/docs/Plan (Q1) {person_bare}.md"
+            rel_file_real = "file:///workspace/vault/docs/Plan (Q1) Clara Vance.md"
+            path_map = {
+                file_mir: file_real,
+                rel_mir: rel_file_real,
+            }
+
+            file_mir_space = file_mir.replace(" ", "%20")
+            file_mir_full = "file://" + urllib.parse.quote(file_mir[len("file://") :], safe="/")
+            rel_mir_space = rel_mir.replace(" ", "%20")
+            rel_mir_full = urllib.parse.quote(rel_mir, safe="/")
+
+            masked_answer = "\n".join(
+                [
+                    # 1. `file:// -> file://` and `rel -> file://` with spaces & parentheses
+                    f"- [FileRaw]({file_mir})",
+                    f"- [FileSpace]({file_mir_space})",
+                    f"- [FileFull]({file_mir_full})",
+                    f"- [RelToFileSpace]({rel_mir_space})",
+                    f"- [RelToFileFull]({rel_mir_full})",
+                    # 2. Symmetric `%20TOKEN%20` vs `%20TOKEN` vs `TOKEN%20` for non-ASCII `real_val`
+                    f"- [CafeMid](vault/meetings/2026-12-22%20{loc_cafe_bare}%20Recap.md)",
+                    f"- [CafeEnd](vault/meetings/2026-12-22%20{loc_cafe_bare}.md)",
+                    f"- [CafeStart](vault/meetings/{loc_cafe_bare}%20Brief.md)",
+                    f"- [CafeParens](vault/meetings/2026-12-22%20%28{loc_cafe_bare}%29.md)",
+                    f"- [CafeMixedPct](vault/meetings/2026-12-22%20{loc_cafe_bare}%29.md)",
+                    f"- [CafeProse](Visit {loc_cafe_bare} today)",
+                    # 3. Stem `_1` vs unregistered `_12` inside `%20`-encoded URLs and prose
+                    f"- [Stem1](vault/2026%20Note%20{loc_1_bare}.md)",
+                    f"- [Stem1PctLeft](vault/dir%202026%20Note%20{loc_1_bare}.md)",
+                    f"- [Stem1PctRight](vault/2026%20Note%20{loc_1_bare}%20Extra.md)",
+                    f"- [Unreg12Url](vault/2026%20Note%20{unreg_12_bare}.md)",
+                    f"- Prose12: 2026 Note {unreg_12_bare} vs Prose1: 2026 Note {loc_1_bare}",
+                ]
+            )
+
+            restored, unresolved = agent._rehydrate_answer(
+                masked_answer,
+                stores={"vault": store},
+                sessions={"vault": sess},
+                path_map=path_map,
+            )
+            self.assertEqual(unresolved, ())
+
+            # URI scheme `file://` must be preserved verbatim, never percent-encoded to `file%3A`.
+            self.assertNotIn("file%3A", restored)
+            self.assertNotIn("file%3a", restored)
+            self.assertIn(f"[FileRaw]({file_real})", restored)
+            self.assertIn(
+                "[FileSpace](file:///workspace/vault/docs/Brief%20(2026)%20Clara%20Vance.md)",
+                restored,
+            )
+            self.assertIn(
+                "[FileFull](file:///workspace/vault/docs/Brief%20%282026%29%20Clara%20Vance.md)",
+                restored,
+            )
+            self.assertIn(
+                "[RelToFileSpace](file:///workspace/vault/docs/Plan%20(Q1)%20Clara%20Vance.md)",
+                restored,
+            )
+            self.assertIn(
+                "[RelToFileFull](file:///workspace/vault/docs/Plan%20%28Q1%29%20Clara%20Vance.md)",
+                restored,
+            )
+
+            # Symmetric `%20` handling for non-ASCII `Café North`, vs full quote when adjacent to non-`%20` `%XX`.
+            self.assertIn("[CafeMid](vault/meetings/2026-12-22%20Café%20North%20Recap.md)", restored)
+            self.assertIn("[CafeEnd](vault/meetings/2026-12-22%20Café%20North.md)", restored)
+            self.assertIn("[CafeStart](vault/meetings/Café%20North%20Brief.md)", restored)
+            self.assertIn("[CafeParens](vault/meetings/2026-12-22%20%28Caf%C3%A9%20North%29.md)", restored)
+            self.assertIn("[CafeMixedPct](vault/meetings/2026-12-22%20Caf%C3%A9%20North%29.md)", restored)
+            self.assertIn("[CafeProse](Visit Café North today)", restored)
+
+            # Stem `_1` restores cleanly across URL/prose boundaries without corrupting `_12`.
+            self.assertIn("[Stem1](vault/2026%20Note%20North%20Star.md)", restored)
+            self.assertIn("[Stem1PctLeft](vault/dir%202026%20Note%20North%20Star.md)", restored)
+            self.assertIn("[Stem1PctRight](vault/2026%20Note%20North%20Star%20Extra.md)", restored)
+            self.assertIn(f"[Unreg12Url](vault/2026%20Note%20{unreg_12_bare}.md)", restored)
+            self.assertNotIn("North%20Star2", restored)
+            self.assertNotIn("North Star2", restored)
+            self.assertIn(
+                f"Prose12: 2026 Note {unreg_12_bare} vs Prose1: 2026 Note North Star",
+                restored,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
