@@ -76,7 +76,7 @@ MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
 MIN_SANDBOX_SUBAGENT_MAX_PARALLEL = 1
-MAX_SANDBOX_SUBAGENT_MAX_PARALLEL = 3
+MAX_SANDBOX_SUBAGENT_MAX_PARALLEL = 5
 DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL = 3
 MAX_EXTRA_SYSTEM_PROMPT_CHARS = 2000
 MAX_SANDBOX_TEXT_CHARS = 32_000
@@ -2385,9 +2385,8 @@ def compute_recommendations(
     shadow_summary: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate prioritized, plain-English setup recommendations with safe one-click patches."""
+    del analytics  # Passive historical log counters belong in Activity, not setup tips.
     recs: list[dict[str, Any]] = []
-    kpis = analytics.get("kpis") if isinstance(analytics.get("kpis"), Mapping) else {}
-    block_reasons = analytics.get("block_reasons") if isinstance(analytics.get("block_reasons"), Sequence) else ()
 
     # 1. Permissive direct-PII policies warning (PERSON / EMAIL / PHONE set to allow).
     exposed_direct = [
@@ -2400,108 +2399,159 @@ def compute_recommendations(
                 "id": "re_enable_direct_pii_masking",
                 "severity": "high",
                 "category": "privacy_rules",
-                "title": f"Direct PII masking is off for {', '.join(exposed_direct)}",
+                "stage": "masker",
+                "title": f"Direct personal info masking is off for {', '.join(exposed_direct)}",
                 "detail": (
-                    f"{', '.join(exposed_direct)} is currently set to 'Allow', which lets those values "
-                    "leave your machine unmasked on cloud requests. Switching back to 'Mask' protects "
-                    "them while restoring answers cleanly."
+                    f"Now: {', '.join(exposed_direct)} values are set to Allow and can leave your device "
+                    "unmasked in cloud prompts. -> With this upgrade: Privacy Shield masks them with safe "
+                    "placeholders and restores answers locally."
                 ),
-                "impact": "Eliminates direct PII exposure with near-zero quality loss.",
+                "impact": "Stops direct personal data exposure while keeping answers readable.",
                 "action_label": "Restore Masking for Direct PII",
                 "patch": {"entity_policies": {lbl: "mask" for lbl in exposed_direct}},
             }
         )
 
-    # 2. Leak guard triggered on recent traffic -> recommend stricter review / custom strip terms.
-    leak_blocks = sum(
-        int(r.get("count", 0))
-        for r in block_reasons
-        if isinstance(r, Mapping) and str(r.get("code") or "") == "outbound_leak_blocked"
-    )
-    if leak_blocks > 0 and not settings.require_confirmation_gate:
+    # 2. Private Files blocked on disabled Zero-Data-Retention API.
+    if settings.strict_file_policy == "route_zdr" and not settings.openweight_zdr_enabled:
         recs.append(
             {
-                "id": "enable_confirm_gate_after_leaks",
-                "severity": "high",
+                "id": "strict_route_zdr_disabled",
+                "severity": "medium",
                 "category": "privacy_rules",
-                "title": f"Outbound leak guard stopped {leak_blocks} request(s)",
+                "stage": "projects",
+                "title": "Private File questions are paused",
                 "detail": (
-                    "The fail-closed leak guard caught unmasked sensitive data before it reached the cloud. "
-                    "Turn on the review-before-send confirmation gate so you can inspect and strip payloads first."
+                    "Now: questions touching health, tax, or legal notes stop with no answer because "
+                    "Zero-Data-Retention API is off. -> With this upgrade: switch to Local LLM "
+                    "(0 cloud bytes) or turn on OpenRouter ZDR so Private Files can be answered safely."
                 ),
-                "impact": "Lets you catch sensitive phrasing and add custom strip words before sending.",
-                "action_label": "Enable Confirmation Gate",
-                "patch": {"require_confirmation_gate": True},
-            }
-        )
-    elif leak_blocks > 0:
-        recs.append(
-            {
-                "id": "review_leak_blocks",
-                "severity": "medium",
-                "category": "audit",
-                "title": f"Leak guard stopped {leak_blocks} outbound request(s)",
-                "detail": (
-                    "Your safety floor blocked raw sensitive items before cloud dispatch. "
-                    "Add recurring client names, project codenames, or private labels to your Never-Send "
-                    "Word List so they strip smoothly without triggering hard blocks."
-                ),
-                "impact": "Fewer interrupted turns while keeping 0% leak rate.",
-                "action_label": "Switch to Strict Posture",
-                "patch": {"posture": "strict"} if settings.posture != "strict" else None,
+                "impact": "Restores answers on Private Files with 0 cloud bytes.",
+                "action_label": "Use Local LLM for Private Files",
+                "patch": {"strict_file_policy": "auto_local"},
             }
         )
 
-    # 3. Strict-classified traffic going to cloud frequently.
-    strict_total = int(kpis.get("strict_total") or 0)
-    strict_zero_pct = float(kpis.get("strict_zero_egress_pct") or 100.0)
-    if strict_total >= 5 and strict_zero_pct < 70.0 and settings.posture != "lockdown":
+    # 3. Private Files blocked completely -> offer Local LLM (0 cloud bytes) or ZDR.
+    if settings.strict_file_policy == "block_and_notify":
+        if str(settings.local_chat_url or "").strip():
+            detail_strict = (
+                "Now: questions touching health, tax, or legal notes are blocked with no answer. "
+                "-> With this upgrade: switch to Local LLM (0 cloud bytes) or a Zero-Data-Retention API "
+                "so private notes can be answered safely on your device."
+            )
+        else:
+            detail_strict = (
+                "Now: questions touching health, tax, or legal notes are blocked with no answer. "
+                "-> With this upgrade: connect a Local LLM (0 cloud bytes) or turn on a "
+                "Zero-Data-Retention API so private notes can be answered safely."
+            )
         recs.append(
             {
-                "id": "tighten_strict_pruning",
-                "severity": "medium",
-                "category": "thresholds",
-                "title": f"Only {strict_zero_pct:.0f}% of strict requests stayed 100% local",
-                "detail": (
-                    f"{strict_total} requests touched strictly sensitive topics, and some were sent through "
-                    "Airlock to cloud models. Raise strict-doc pruning to 0.10 or switch to Strict / Lockdown "
-                    "posture to keep more sensitive notes on-device."
-                ),
-                "impact": "Reduces cloud exposure for health, financial, and personal notes.",
-                "action_label": "Raise Strict Pruning (0.10)",
-                "patch": {"strict_chunk_prune_threshold": 0.10, "require_confirmation_gate": True},
+                "id": "strict_files_use_local_llm",
+                "severity": "info",
+                "category": "privacy_rules",
+                "stage": "projects",
+                "title": "Private Files are blocked completely",
+                "detail": detail_strict,
+                "impact": "Lets you get answers from private notes with 0 bytes sent to standard cloud AI.",
+                "action_label": "Switch to Local LLM (0 cloud bytes)",
+                "patch": {"strict_file_policy": "auto_local"},
             }
         )
 
-    # 4. Airlock mode recommendation (typed_token beats plausible_surrogate in benchmarks).
+    # 4. Review & Apply local second-check off while Sandbox edits are allowed.
+    if settings.reconciler_review_mode == "off" and settings.sandbox_allow_edits:
+        recs.append(
+            {
+                "id": "enable_local_review_checker",
+                "severity": "medium",
+                "category": "review",
+                "stage": "review",
+                "title": "Review & Apply local check is off",
+                "detail": (
+                    "Now: Sandbox edits go straight to approval without a local second check. "
+                    "-> With this upgrade: turn on Auto local review so risky diffs are checked "
+                    "on your device first."
+                ),
+                "impact": "Catches risky or unintended changes locally before you apply them.",
+                "action_label": "Turn On Auto Local Review",
+                "patch": {"reconciler_review_mode": "auto"},
+            }
+        )
+
+    # 5. Automatic Masked Mirrors off (outside Lockdown).
+    if not settings.mirror_auto_onboard_projects and settings.posture != "lockdown":
+        recs.append(
+            {
+                "id": "enable_auto_masked_mirrors",
+                "severity": "info",
+                "category": "projects",
+                "stage": "projects",
+                "title": "Automatic Masked Mirrors are off",
+                "detail": (
+                    "Now: every new project folder must be added by hand. "
+                    "-> With this upgrade: turn on automatic Masked Mirrors so new projects are "
+                    "protected on first use."
+                ),
+                "impact": "Protects new project folders automatically before AI reads them.",
+                "action_label": "Enable Auto Masked Mirrors",
+                "patch": {"mirror_auto_onboard_projects": True},
+            }
+        )
+
+    # 6. Read-only parallel subagents off (outside Lockdown).
+    if not settings.sandbox_allow_subagents and settings.posture != "lockdown":
+        recs.append(
+            {
+                "id": "enable_readonly_subagents",
+                "severity": "info",
+                "category": "agents",
+                "stage": "agents",
+                "title": "Read-only subagents are off",
+                "detail": (
+                    "Now: only one AI works at a time. -> With this upgrade: allow read-only "
+                    "subagents in the Sandbox for parallel research and cross-model reviews."
+                ),
+                "impact": "Speeds up research and second-opinion checks while staying read-only.",
+                "action_label": "Allow Read-Only Subagents",
+                "patch": {"sandbox_allow_subagents": True},
+            }
+        )
+
+    # 7. Placeholder style recommendation (Typed Tokens vs Plausible Surrogates).
     if settings.airlock_mode == "plausible_surrogate":
         recs.append(
             {
                 "id": "prefer_typed_token_mode",
                 "severity": "medium",
                 "category": "privacy_rules",
-                "title": "Switch Airlock to Typed Tokens for higher privacy & cleaner restore",
+                "stage": "masker",
+                "title": "Switch placeholder style to Typed Tokens",
                 "detail": (
-                    "In the 12-scenario synthetic benchmark, Typed Tokens outperformed Plausible Surrogates "
-                    "on both privacy and answer accuracy because placeholders never collide with real names."
+                    "Now: Privacy Shield swaps names for realistic fake names that can collide with "
+                    "real text or confuse answers. -> With this upgrade: Typed Tokens use clear "
+                    "placeholders that protect privacy and restore answers cleanly."
                 ),
-                "impact": "Higher privacy score and zero surrogate name confusion.",
+                "impact": "Higher privacy accuracy with zero fake-name confusion.",
                 "action_label": "Use Typed Tokens",
                 "patch": {"airlock_mode": "typed_token"},
             }
         )
 
-    # 5. Empty Never-Send Word List.
+    # 8. Empty Never-Send Word List.
     if not settings.custom_strip_terms:
         recs.append(
             {
                 "id": "add_custom_strip_terms",
                 "severity": "info",
                 "category": "privacy_rules",
-                "title": "Add your top confidential project or client names to Never-Send Words",
+                "stage": "masker",
+                "title": "Add confidential names to your Never-Send Word List",
                 "detail": (
-                    "Your Never-Send Word List is empty. Adding internal codenames, family names, or "
-                    "private account labels guarantees they are permanently stripped on every turn."
+                    "Now: your Never-Send Word List is empty, so custom codenames rely on generic "
+                    "Entity Masker rules. -> With this upgrade: add confidential project, client, or "
+                    "family names so Privacy Shield removes them permanently on every turn."
                 ),
                 "impact": "Catches domain-specific terms no generic detector knows.",
                 "action_label": None,
@@ -2509,29 +2559,10 @@ def compute_recommendations(
             }
         )
 
-    # 5b. Explicit route_zdr selected while openweight_zdr_enabled is off -> fail-closed advisory.
-    if settings.strict_file_policy == "route_zdr" and not settings.openweight_zdr_enabled:
-        recs.append(
-            {
-                "id": "strict_route_zdr_disabled",
-                "severity": "medium",
-                "category": "privacy_rules",
-                "title": "STRICT ZDR routing is selected, but Zero-Data-Retention cloud is off",
-                "detail": (
-                    "strict_file_policy is set to 'route_zdr', but Private Open-Weight (ZDR) is currently "
-                    "disabled. STRICT files fail closed (blocked) until ZDR is enabled and configured, or "
-                    "you switch back to 'auto_local' / 'block_and_notify'."
-                ),
-                "impact": "Clarifies why STRICT files stay blocked until ZDR is explicitly enabled.",
-                "action_label": "Use Local On-Device for STRICT",
-                "patch": {"strict_file_policy": "auto_local"},
-            }
-        )
-
-    # 6. Local model endpoint health advisories.
+    # 9. Local model endpoint health advisories.
     if isinstance(health_status, Mapping):
         for key, label in (
-            ("local_chat", "Local Chat / Distiller"),
+            ("local_chat", "Local LLM"),
             ("local_embed", "Local Embedding Server"),
             ("local_rerank", "Local Reranker Server"),
         ):
@@ -2542,19 +2573,20 @@ def compute_recommendations(
                         "id": f"check_{key}_offline",
                         "severity": "medium" if key == "local_chat" else "info",
                         "category": "models",
+                        "stage": "tools",
                         "title": f"{label} is currently unreachable",
                         "detail": (
-                            f"Probe to {svc.get('url') or 'local endpoint'} returned offline. "
-                            "Local-only privacy stays fail-closed, but vault distillation or hybrid search "
-                            "will fall back to fast lexical excerpts until the server wakes up."
+                            f"Now: {label} ({svc.get('url') or 'local endpoint'}) is offline, so "
+                            "local answers and Safe Tools search fall back to basic matching. "
+                            f"-> With this upgrade: start {label} to restore full on-device quality."
                         ),
-                        "impact": "Restores higher local retrieval recall and distilled briefs.",
+                        "impact": "Restores full local search recall and on-device answers.",
                         "action_label": None,
                         "patch": None,
                     }
                 )
 
-    # 7. Optional live Shadow A/B host insights.
+    # 10. Optional live comparison insights.
     if isinstance(shadow_summary, Mapping) and int(shadow_summary.get("total_runs") or 0) > 0:
         unrestored = int(shadow_summary.get("unrestored_placeholder_runs") or 0)
         mean_recall = shadow_summary.get("mean_vault_recall_pct")
@@ -2564,10 +2596,12 @@ def compute_recommendations(
                     "id": "shadow_unrestored_tokens",
                     "severity": "high",
                     "category": "ab_lab",
-                    "title": f"{unrestored} live Shadow A/B run(s) had unrestored placeholders",
+                    "stage": "masker",
+                    "title": f"{unrestored} live comparison run(s) had unrestored placeholders",
                     "detail": (
-                        "Some replies returned raw Airlock tokens without full restoration. "
-                        "Use Typed Tokens and keep extra system instructions clear about preserving placeholders."
+                        "Now: some replies returned raw placeholders instead of restored names. "
+                        "-> With this upgrade: switch to Typed Tokens so Privacy Shield restores "
+                        "every placeholder cleanly."
                     ),
                     "impact": "Eliminates broken placeholders in real replies.",
                     "action_label": "Use Typed Tokens",
@@ -2580,13 +2614,15 @@ def compute_recommendations(
                     "id": "shadow_recall_noise_floor",
                     "severity": "info",
                     "category": "thresholds",
-                    "title": f"Live Shadow A/B vault recall is {mean_recall:.1f}%",
+                    "stage": "tools",
+                    "title": f"Local search recall is {mean_recall:.1f}%",
                     "detail": (
-                        "Lowering the reranker noise floor to 0.005 lets secondary relevant notes pass through "
-                        "while keeping strict-note pruning intact."
+                        "Now: the local search cutoff filters out some secondary notes on multi-file "
+                        "questions. -> With this upgrade: relax the cutoff to 0.005 so Safe Tools "
+                        "keep helpful context while Private Files stay protected."
                     ),
-                    "impact": "Improves context completeness on multi-file questions.",
-                    "action_label": "Set Noise Floor to 0.005",
+                    "impact": "Improves answer completeness on multi-file questions.",
+                    "action_label": "Set Search Cutoff to 0.005",
                     "patch": {"reranker_noise_floor": 0.005},
                 }
             )
@@ -2597,10 +2633,11 @@ def compute_recommendations(
                 "id": "all_checks_healthy",
                 "severity": "info",
                 "category": "health",
-                "title": "Your privacy setup looks balanced and healthy",
+                "stage": "shield",
+                "title": "Your Privacy Shield setup looks balanced and healthy",
                 "detail": (
-                    "All hard safety locks are active, direct PII masking is enabled, and no high-severity "
-                    "issues were detected in your recent audit log. Try the A/B Lab to benchmark candidate changes."
+                    "Now: Privacy Shield, Masked Mirrors, Sandbox, Safe Tools, and Review & Apply "
+                    "are all configured cleanly with no urgent issues."
                 ),
                 "impact": "Zero action required.",
                 "action_label": None,

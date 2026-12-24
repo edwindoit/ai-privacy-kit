@@ -3313,9 +3313,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "request_count": 0,
                     "total_bytes_outbound": 0,
                     "total_items_protected": 0,
+                    "private_messages_filtered": 0,
+                    "table_rows_kept_local": 0,
+                    "kept_local_turns": 0,
+                    "sent_turns": 0,
+                    "blocked_turns": 0,
                     "permanently_removed": {},
                     "reversibly_masked": {},
+                    "permanently_removed_counts": {},
+                    "reversibly_masked_counts": {},
                     "models": [],
+                    "products": [],
+                    "sensitivities": [],
                     "verdicts": [],
                     "leak_guard_passed": True,
                     "events": [],
@@ -3333,8 +3342,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             *,
             items_protected: int,
             bytes_outbound: int,
+            private_messages_filtered: int,
+            table_rows_kept_local: int,
             model: str,
             verdict: str,
+            sensitivity: str,
             leak_ok: bool,
             timestamp: str,
             summary: str,
@@ -3344,6 +3356,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             b["request_count"] += 1
             b["total_bytes_outbound"] += bytes_outbound
             b["total_items_protected"] += items_protected
+            b["private_messages_filtered"] += private_messages_filtered
+            b["table_rows_kept_local"] += table_rows_kept_local
+            if verdict == "blocked":
+                b["blocked_turns"] += 1
+            elif verdict in ("kept_local", "schema_sql"):
+                b["kept_local_turns"] += 1
+            elif verdict == "airlock_cloud" or (verdict != "error" and bytes_outbound > 0):
+                b["sent_turns"] += 1
             for k, v in perm_counts.items():
                 if v > 0:
                     b["permanently_removed"][k] = b["permanently_removed"].get(k, 0) + v
@@ -3352,6 +3372,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     b["reversibly_masked"][k] = b["reversibly_masked"].get(k, 0) + v
             if model and model not in b["models"]:
                 b["models"].append(model)
+            if product and product not in b["products"]:
+                b["products"].append(product)
+            if sensitivity and sensitivity != "unknown" and sensitivity not in b["sensitivities"]:
+                b["sensitivities"].append(sensitivity)
             if verdict and verdict not in b["verdicts"]:
                 b["verdicts"].append(verdict)
             if not leak_ok:
@@ -3389,20 +3413,35 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         hidden_items.append(dict(hi))
 
             ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
-            model = sanitize_audit_text(str(ev.get("selected_model") or ""), max_length=96)
+            model = self._scrub_warning(
+                sanitize_audit_text(str(ev.get("selected_model") or ""), max_length=96)
+            )
             verdict = sanitize_audit_text(str(ev.get("verdict") or "unknown"), max_length=32)
-            product = sanitize_audit_text(str(ev.get("product") or ""), max_length=32)
+            product = self._scrub_warning(
+                sanitize_audit_text(str(ev.get("product") or ""), max_length=32)
+            )
+            sensitivity = sanitize_audit_text(
+                str(ev.get("sensitivity") or "unknown"), max_length=24
+            ).lower()
             bytes_out = _safe_nonneg_int(ev.get("bytes_outbound", 0))
-            perm_map = {
-                str(k): _safe_nonneg_int(v)
-                for k, v in (ev.get("permanently_removed") or {}).items()
-                if _safe_nonneg_int(v) > 0
-            }
-            rev_map = {
-                str(k): _safe_nonneg_int(v)
-                for k, v in (ev.get("reversibly_masked") or {}).items()
-                if _safe_nonneg_int(v) > 0
-            }
+            private_msgs_filtered = _safe_nonneg_int(ev.get("private_messages_filtered", 0))
+            table_rows_local = _safe_nonneg_int(ev.get("table_rows_kept_local", 0))
+            raw_perm = ev.get("permanently_removed")
+            perm_map: dict[str, int] = {}
+            if isinstance(raw_perm, Mapping):
+                for k, v in raw_perm.items():
+                    cnt = _safe_nonneg_int(v)
+                    lbl = sanitize_audit_text(str(k), max_length=32).upper()
+                    if lbl and cnt > 0:
+                        perm_map[lbl] = perm_map.get(lbl, 0) + cnt
+            raw_rev = ev.get("reversibly_masked")
+            rev_map: dict[str, int] = {}
+            if isinstance(raw_rev, Mapping):
+                for k, v in raw_rev.items():
+                    cnt = _safe_nonneg_int(v)
+                    lbl = sanitize_audit_text(str(k), max_length=32).upper()
+                    if lbl and cnt > 0:
+                        rev_map[lbl] = rev_map.get(lbl, 0) + cnt
             items_prot = _safe_nonneg_int(ev.get("items_protected", 0))
             leak_ok = bool(ev.get("leak_guard_passed", True))
             clean_summary = self._scrub_warning(ev.get("summary") or "")
@@ -3415,10 +3454,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "status": sanitize_audit_text(str(ev.get("status") or "unknown"), max_length=40),
                 "tier": sanitize_audit_text(str(ev.get("tier") or "unknown"), max_length=40),
                 "preset": sanitize_audit_text(str(ev.get("preset") or "unknown"), max_length=32),
-                "sensitivity": sanitize_audit_text(str(ev.get("sensitivity") or "unknown"), max_length=24),
+                "sensitivity": sensitivity,
                 "product": product,
                 "model": model,
+                "selected_model": model,
                 "bytes_outbound": bytes_out,
+                "private_messages_filtered": private_msgs_filtered,
+                "table_rows_kept_local": table_rows_local,
                 "items_protected": items_prot,
                 "permanently_removed": perm_map,
                 "reversibly_masked": rev_map,
@@ -3433,8 +3475,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 rev_map,
                 items_protected=items_prot,
                 bytes_outbound=bytes_out,
+                private_messages_filtered=private_msgs_filtered,
+                table_rows_kept_local=table_rows_local,
                 model=model,
                 verdict=verdict,
+                sensitivity=sensitivity,
                 leak_ok=leak_ok,
                 timestamp=ts,
                 summary=clean_summary,
@@ -3469,8 +3514,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             items_prot = sum(perm_map.values()) + sum(rev_map.values())
             bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
             ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
-            model = sanitize_audit_text(str(sh.get("model") or ""), max_length=96)
-            product = sanitize_audit_text(str(sh.get("product") or "connector"), max_length=32)
+            model = self._scrub_warning(
+                sanitize_audit_text(str(sh.get("model") or ""), max_length=96)
+            )
+            product = self._scrub_warning(
+                sanitize_audit_text(str(sh.get("product") or "connector"), max_length=32)
+            )
             verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
             clean_summary = self._scrub_warning(sh.get("summary") or "")
 
@@ -3485,7 +3534,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "sensitivity": "unknown",
                 "product": product,
                 "model": model,
+                "selected_model": model,
                 "bytes_outbound": bytes_out,
+                "private_messages_filtered": 0,
+                "table_rows_kept_local": 0,
                 "items_protected": items_prot,
                 "permanently_removed": perm_map,
                 "reversibly_masked": rev_map,
@@ -3500,8 +3552,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 rev_map,
                 items_protected=items_prot,
                 bytes_outbound=bytes_out,
+                private_messages_filtered=0,
+                table_rows_kept_local=0,
                 model=model,
                 verdict=verdict,
+                sensitivity="unknown",
                 leak_ok=True,
                 timestamp=ts,
                 summary=clean_summary,
@@ -3516,6 +3571,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 head_name = b["models"][0] if b["models"] else (latest_prod or "Activity")
                 raw_label = f"{head_name} ({b['request_count']} turn(s))"
             b["label"] = self._scrub_warning(raw_label)
+            b["permanently_removed_counts"] = dict(b["permanently_removed"])
+            b["reversibly_masked_counts"] = dict(b["reversibly_masked"])
             threads.append(b)
 
         threads.sort(
@@ -3557,7 +3614,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         all_recent = list(full_analytics.get("recent_events") or ())
         total_events = len(all_recent)
         analytics_out = dict(full_analytics)
-        analytics_out["recent_events"] = all_recent[offset : offset + limit]
+        scrubbed_recent: list[dict[str, Any]] = []
+        for ev in all_recent[offset : offset + limit]:
+            if isinstance(ev, Mapping):
+                ev_copy = dict(ev)
+                if "summary" in ev_copy:
+                    ev_copy["summary"] = self._scrub_warning(ev_copy.get("summary") or "")
+                if isinstance(ev_copy.get("warnings"), list):
+                    ev_copy["warnings"] = [self._scrub_warning(w) for w in ev_copy["warnings"]]
+                scrubbed_recent.append(ev_copy)
+        analytics_out["recent_events"] = scrubbed_recent
         analytics_out["total_events"] = total_events
         analytics_out["limit"] = limit
         analytics_out["offset"] = offset

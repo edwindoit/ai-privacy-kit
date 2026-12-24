@@ -4193,6 +4193,186 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_activity_kept_local_breakdown_metadata_and_zero_pii_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                auth_hdrs = {"X-Privacy-Control-Token": srv.control_token}
+                sid_local = "sess_local_breakdown_01"
+                sid_mixed = "sess_mixed_turns_02"
+                fake_host_path = str(Path(td) / "secret-folder" / "tax-2026.csv")
+
+                # 1. Local comms turn (kept_local) with private_messages_filtered and stripped secret
+                dec_comms = RoutingDecision(
+                    tier=Tier.TIER_1_LOCAL,
+                    preset=Preset.LOCAL,
+                    reason="Handled locally",
+                    leaves_machine_summary=f"Kept 100% local for {fake_host_path}; filtered private messages.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=SensitivityLevel.STRICT,
+                    selected_model="local-reader",
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_local_1",
+                        trace_id="tr_local_1",
+                        timestamp_iso="2026-12-24T10:00:00Z",
+                        routing=dec_comms,
+                        outcome="ok",
+                        egress_bytes=0,
+                        latency_ms=12.0,
+                        entities_masked_counts={"PERSON": 2, "SECRET": 1},
+                        provider_calls_metadata=[
+                            {
+                                "session_id": sid_local,
+                                "product": "private_connector",
+                                "private_messages_filtered": 18,
+                                "permanently_removed_counts": {"IBAN": 1},
+                            }
+                        ],
+                    )
+                )
+
+                # 2. Local SQL table turn (schema_sql) on the SAME thread with table_rows_kept_local
+                dec_sql = RoutingDecision(
+                    tier=Tier.TIER_0_SCHEMA_EXEC,
+                    preset=Preset.SAFE_FRONTIER,
+                    reason="Schema-only SQL locally",
+                    leaves_machine_summary="0 raw table rows left this machine.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=SensitivityLevel.HIGH,
+                    selected_model="local-sql",
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_local_2",
+                        trace_id="tr_local_2",
+                        timestamp_iso="2026-12-24T10:01:00Z",
+                        routing=dec_sql,
+                        outcome="ok",
+                        egress_bytes=0,
+                        latency_ms=8.0,
+                        entities_masked_counts={"EMAIL": 3},
+                        provider_calls_metadata=[
+                            {
+                                "session_id": sid_local,
+                                "product": "schema_sql",
+                                "table_rows_kept_local": 420,
+                            }
+                        ],
+                    )
+                )
+
+                # 3. Mixed thread: 1 cloud sent turn + 1 blocked turn
+                dec_cloud = RoutingDecision(
+                    tier=Tier.TIER_3A_AIRLOCK,
+                    preset=Preset.SAFE_FRONTIER,
+                    reason="Masked cloud turn",
+                    leaves_machine_summary="Masked prompt sent to cloud.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.01,
+                    detected_sensitivity=SensitivityLevel.MEDIUM,
+                    selected_model="frontier-airlock",
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_mix_1",
+                        trace_id="tr_mix_1",
+                        timestamp_iso="2026-12-24T10:02:00Z",
+                        routing=dec_cloud,
+                        outcome="ok",
+                        egress_bytes=256,
+                        latency_ms=40.0,
+                        entities_masked_counts={"PERSON": 1},
+                        provider_calls_metadata=[{"session_id": sid_mixed, "product": "airlock_proxy"}],
+                    )
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_mix_2",
+                        trace_id="tr_mix_2",
+                        timestamp_iso="2026-12-24T10:03:00Z",
+                        routing=dec_cloud,
+                        outcome="blocked_leak",
+                        egress_bytes=0,
+                        latency_ms=3.0,
+                        leak_guard_passed=False,
+                        entities_masked_counts={},
+                        provider_calls_metadata=[{"session_id": sid_mixed, "product": "airlock_proxy"}],
+                    )
+                )
+
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity", headers=auth_hdrs
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+                raw_text = raw.decode("utf-8")
+                # Zero host path leakage anywhere in payload
+                self.assertNotIn(fake_host_path, raw_text)
+                self.assertNotIn("secret-folder", raw_text)
+                self.assertNotIn("tax-2026.csv", raw_text)
+
+                act = json.loads(raw_text)
+                by_key = {t["thread_key"]: t for t in act["threads"]}
+
+                loc_t = by_key[sid_local]
+                self.assertEqual(loc_t["request_count"], 2)
+                self.assertEqual(loc_t["total_bytes_outbound"], 0)
+                self.assertEqual(loc_t["private_messages_filtered"], 18)
+                self.assertEqual(loc_t["table_rows_kept_local"], 420)
+                self.assertEqual(loc_t["kept_local_turns"], 2)
+                self.assertEqual(loc_t["sent_turns"], 0)
+                self.assertEqual(loc_t["blocked_turns"], 0)
+                self.assertEqual(loc_t["products"], ["private_connector", "schema_sql"])
+                self.assertEqual(loc_t["sensitivities"], ["strict", "high"])
+                self.assertEqual(loc_t["permanently_removed_counts"], {"SECRET": 1, "IBAN": 1})
+                self.assertEqual(loc_t["reversibly_masked_counts"], {"PERSON": 2, "EMAIL": 3})
+                self.assertEqual(loc_t["permanently_removed"], loc_t["permanently_removed_counts"])
+                self.assertEqual(loc_t["reversibly_masked"], loc_t["reversibly_masked_counts"])
+
+                ev0, ev1 = loc_t["events"]
+                self.assertEqual(ev0["verdict"], "kept_local")
+                self.assertEqual(ev0["product"], "private_connector")
+                self.assertEqual(ev0["sensitivity"], "strict")
+                self.assertEqual(ev0["selected_model"], "local-reader")
+                self.assertEqual(ev0["bytes_outbound"], 0)
+                self.assertEqual(ev0["private_messages_filtered"], 18)
+                self.assertEqual(ev0["table_rows_kept_local"], 0)
+                self.assertEqual(ev0["items_protected"], 4)
+                self.assertEqual(ev0["permanently_removed"], {"SECRET": 1, "IBAN": 1})
+                self.assertEqual(ev0["reversibly_masked"], {"PERSON": 2})
+                self.assertIn("[LOCAL_PATH_REDACTED]", ev0["summary"])
+
+                self.assertEqual(ev1["verdict"], "schema_sql")
+                self.assertEqual(ev1["product"], "schema_sql")
+                self.assertEqual(ev1["sensitivity"], "high")
+                self.assertEqual(ev1["selected_model"], "local-sql")
+                self.assertEqual(ev1["table_rows_kept_local"], 420)
+                self.assertEqual(ev1["private_messages_filtered"], 0)
+                self.assertEqual(ev1["reversibly_masked"], {"EMAIL": 3})
+
+                mix_t = by_key[sid_mixed]
+                self.assertEqual(mix_t["request_count"], 2)
+                self.assertEqual(mix_t["kept_local_turns"], 0)
+                self.assertEqual(mix_t["sent_turns"], 1)
+                self.assertEqual(mix_t["blocked_turns"], 1)
+                self.assertEqual(mix_t["products"], ["airlock_proxy"])
+                self.assertEqual(mix_t["sensitivities"], ["medium"])
+                self.assertEqual(mix_t["reversibly_masked_counts"], {"PERSON": 1})
+                self.assertFalse(mix_t["leak_guard_passed"])
+            finally:
+                srv.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

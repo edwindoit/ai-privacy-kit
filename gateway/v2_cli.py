@@ -3822,7 +3822,7 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "integer",
             "min": MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
             "max": MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
-            "description": "Maximum parallel sandbox subagents.",
+            "description": "Maximum parallel sandbox subagents (1-5, default 3).",
         },
         "sandbox_prefer_deterministic_tables": {
             "type": "boolean",

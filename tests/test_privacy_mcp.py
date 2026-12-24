@@ -3994,6 +3994,76 @@ class PrivacyMcpSpawnSubagentTests(unittest.TestCase):
         self.assertIn("subagent_error:RuntimeError", res_partial.text)
         self.assertIn("Good summary", res_partial.text)
 
+    def test_fan_out_parallel_cap_five_honored_and_six_rejected_fail_closed(self) -> None:
+        from gateway.core.privacy_mcp import MAX_SUBAGENT_PARALLEL_HARD_CAP
+
+        self.assertEqual(MAX_SUBAGENT_PARALLEL_HARD_CAP, 5)
+
+        # Default setting remains 3 in schema
+        h_default = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_subagents=True),
+            spawn_subagent_fn=lambda req: SubagentResult(
+                summary=f"ok {req.role}", model_used=req.model_profile, role=req.role
+            ),
+        )
+        default_tools = {t["name"]: t for t in h_default.list_tools()}
+        self.assertEqual(default_tools["spawn_subagent"]["inputSchema"]["properties"]["tasks"]["maxItems"], 3)
+
+        # Configured to 5 -> schema maxItems is 5, genuine 5-way parallel fan-out works, 6 rejected fail-closed
+        barrier5 = threading.Barrier(5, timeout=5.0)
+        seen_roles: list[str] = []
+        seen_lock = threading.Lock()
+
+        def spawn_five(req: SubagentRequest) -> SubagentResult:
+            with seen_lock:
+                seen_roles.append(req.role)
+            if req.role.startswith("p5-"):
+                barrier5.wait()
+            return SubagentResult(
+                summary=f"Done {req.role}",
+                model_used=req.model_profile,
+                role=req.role,
+                bytes_outbound=0 if req.model_profile == "local" else 32,
+            )
+
+        h_five = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_allow_subagents=True, sandbox_subagent_max_parallel=5),
+            spawn_subagent_fn=spawn_five,
+        )
+        five_tools = {t["name"]: t for t in h_five.list_tools()}
+        self.assertEqual(five_tools["spawn_subagent"]["inputSchema"]["properties"]["tasks"]["maxItems"], 5)
+
+        res5 = h_five.call_tool(
+            "spawn_subagent",
+            {
+                "tasks": [
+                    {"role": f"p5-{i}", "task": f"Parallel inspect #{i}", "target_model": "local"}
+                    for i in range(5)
+                ]
+            },
+        )
+        self.assertTrue(res5.ok, res5.text)
+        self.assertFalse(res5.is_error)
+        self.assertEqual(len(seen_roles), 5)
+        self.assertEqual(h_five.subagents_spawned_count, 5)
+
+        res6 = h_five.call_tool(
+            "spawn_subagent",
+            {
+                "tasks": [
+                    {"role": f"over-{i}", "task": f"Too many #{i}", "target_model": "local"}
+                    for i in range(6)
+                ]
+            },
+        )
+        self.assertTrue(res6.is_error)
+        payload6 = json.loads(res6.text)
+        self.assertEqual(payload6["status"], "blocked")
+        self.assertEqual(payload6["error"], "subagent_max_parallel_exceeded")
+        self.assertEqual(payload6["max_parallel"], 5)
+        self.assertEqual(payload6["requested"], 6)
+        self.assertEqual(len(seen_roles), 5)  # zero extra spawned
+
 
 class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
     def _make_vision_reader(

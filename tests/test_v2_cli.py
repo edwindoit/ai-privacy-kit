@@ -2411,6 +2411,10 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["type"], "integer")
             self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["min"], 2)
             self.assertEqual(schema_data["fields"]["sandbox_max_turns"]["max"], 16)
+            self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["type"], "integer")
+            self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["min"], 1)
+            self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["max"], 5)
+            self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["default"], 3)
             self.assertIn("block_and_notify", schema_data["fields"]["strict_file_policy"]["allowed"])
 
             # 3. `config set` atomically updates booleans, ints, floats, strings, JSON arrays, and dotted entity_policies
@@ -2423,6 +2427,7 @@ class TestConfigCLI(unittest.TestCase):
                 "entity_policies.DATE=allow",
                 "sandbox_allow_exec=false",
                 "sandbox_max_turns=12",
+                "sandbox_subagent_max_parallel=5",
                 "strict_chunk_prune_threshold=0.14",
                 "strict_file_policy=block_and_notify",
                 'browser_allowed_domains=["example.com","docs.example.org"]',
@@ -2436,6 +2441,7 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(set_data["settings"]["entity_policies"]["PERSON"], "mask")
             self.assertFalse(set_data["settings"]["sandbox_allow_exec"])
             self.assertEqual(set_data["settings"]["sandbox_max_turns"], 12)
+            self.assertEqual(set_data["settings"]["sandbox_subagent_max_parallel"], 5)
             self.assertEqual(set_data["settings"]["strict_chunk_prune_threshold"], 0.14)
             self.assertEqual(set_data["settings"]["strict_file_policy"], "block_and_notify")
             self.assertEqual(
@@ -2451,6 +2457,8 @@ class TestConfigCLI(unittest.TestCase):
                 "unknown_key_xyz=1",
                 "strict_file_policy=not_a_real_policy",
                 "sandbox_max_turns=999",
+                "sandbox_subagent_max_parallel=6",
+                "sandbox_subagent_max_parallel=0",
                 "sandbox_allow_exec=not_a_bool",
                 "entity_policies.SECRET=allow",
                 "entity_policies.UNKNOWN_CAT=mask",

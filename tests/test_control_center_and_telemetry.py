@@ -28,7 +28,9 @@ from gateway.core.control_center import (  # noqa: E402
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL,
     HARD_LOCKED_STRIP_ENTITIES,
+    MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
     STRICT_FILE_POLICY_METADATA,
     VALID_BROWSER_INTERACTION_MODES,
@@ -41,6 +43,7 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
     VALID_STRICT_FILE_POLICIES,
+    compute_recommendations,
     resolve_effective_strict_file_policy,
 )
 from gateway.core.telemetry import (  # noqa: E402
@@ -373,8 +376,12 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             self.assertEqual(reloaded.desktop_control_mode, "interactive_confirm")
 
     def test_subagent_policy_controls_validation_and_lockdown_clamping(self) -> None:
-        # Defaults & valid values 1..3
-        for max_p in (1, 2, 3):
+        self.assertEqual(DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL, 3)
+        self.assertEqual(MAX_SANDBOX_SUBAGENT_MAX_PARALLEL, 5)
+        self.assertEqual(ControlCenterSettings().sandbox_subagent_max_parallel, 3)
+
+        # Defaults & valid values 1..5
+        for max_p in (1, 2, 3, 4, 5):
             cfg = ControlCenterSettings.from_dict(
                 {"sandbox_allow_subagents": True, "sandbox_subagent_max_parallel": max_p}
             )
@@ -389,8 +396,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_bool!r}"):
                 ControlCenterSettings.from_dict({"sandbox_allow_subagents": bad_bool})
 
-        # Reject bools, non-ints, and out-of-range values for sandbox_subagent_max_parallel (1..3 hard cap)
-        for bad_max in (True, False, 0, -1, 4, 10, 2.5, "2", None):
+        # Reject bools, non-ints, and out-of-range values for sandbox_subagent_max_parallel (1..5 hard cap)
+        for bad_max in (True, False, 0, -1, 6, 10, 2.5, "2", None):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_max!r}"):
                 ControlCenterSettings.from_dict({"sandbox_subagent_max_parallel": bad_max})
 
@@ -403,6 +410,108 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertFalse(ControlCenterSettings.default_for_posture("lockdown").sandbox_allow_subagents)
         self.assertTrue(ControlCenterSettings.default_for_preset("balanced").sandbox_allow_subagents)
         self.assertTrue(ControlCenterSettings.default_for_preset("full_assistant").sandbox_allow_subagents)
+
+    def test_compute_recommendations_actionable_now_to_upgrade_and_plain_terms(self) -> None:
+        import re
+
+        retired_re = re.compile(
+            r"airlock|control center|reconciler|hard safety floor|always stripped|name scorer|"
+            r"clean room|masked sandbox|privacy mcp|sidecar|mirror diff|staged proposal|egress|"
+            r"re-?hydrat|\b(?:your|the|this|own) gateway\b|STRICT (?:notes?|work|routing|files?)",
+            re.I,
+        )
+        noisy_analytics = {
+            "kpis": {"strict_total": 12, "strict_zero_egress_pct": 25.0},
+            "block_reasons": [{"code": "outbound_leak_blocked", "count": 7}],
+        }
+
+        # 1. Obscure math tips & passive historical log counters are NOT emitted
+        s_clean = ControlCenterSettings(
+            custom_strip_terms=("ProjectKestrel",),
+            strict_file_policy="auto_local",
+            reconciler_review_mode="auto",
+            mirror_auto_onboard_projects=True,
+            sandbox_allow_subagents=True,
+            airlock_mode="typed_token",
+        )
+        recs_clean = compute_recommendations(noisy_analytics, s_clean)
+        clean_ids = {r["id"] for r in recs_clean}
+        self.assertEqual(clean_ids, {"all_checks_healthy"})
+        for forbidden_id in (
+            "tighten_strict_pruning",
+            "enable_confirm_gate_after_leaks",
+            "review_leak_blocks",
+            "leak_guard_stopped",
+        ):
+            self.assertNotIn(forbidden_id, clean_ids)
+
+        # 2. Private Files paused on disabled ZDR + off toggles + plausible_surrogate
+        s_needs_upgrades = ControlCenterSettings(
+            posture="balanced",
+            strict_file_policy="route_zdr",
+            openweight_zdr_enabled=False,
+            reconciler_review_mode="off",
+            sandbox_allow_edits=True,
+            mirror_auto_onboard_projects=False,
+            sandbox_allow_subagents=False,
+            airlock_mode="plausible_surrogate",
+            custom_strip_terms=(),
+        )
+        recs = compute_recommendations(noisy_analytics, s_needs_upgrades)
+        by_id = {r["id"]: r for r in recs}
+
+        expected_ids = {
+            "strict_route_zdr_disabled",
+            "enable_local_review_checker",
+            "enable_auto_masked_mirrors",
+            "enable_readonly_subagents",
+            "prefer_typed_token_mode",
+            "add_custom_strip_terms",
+        }
+        self.assertTrue(expected_ids.issubset(by_id.keys()), by_id.keys())
+
+        # Check backward-compatible keys, Now -> With this upgrade format, stage hint, valid patches, zero jargon
+        required_keys = {"id", "severity", "category", "title", "detail", "impact", "action_label", "patch", "stage"}
+        for rec in recs:
+            self.assertTrue(required_keys.issubset(rec.keys()), rec)
+            self.assertIn("Now:", rec["detail"], rec["id"])
+            self.assertIn("With this upgrade:", rec["detail"], rec["id"])
+            for txt_key in ("title", "detail", "impact", "action_label"):
+                val = rec.get(txt_key)
+                if val:
+                    self.assertNotRegex(val, retired_re, f"{rec['id']}.{txt_key} matched retired jargon: {val}")
+            if rec["patch"] is not None:
+                patched = s_needs_upgrades.apply_patch(rec["patch"])
+                self.assertIsInstance(patched, ControlCenterSettings)
+
+        self.assertEqual(by_id["strict_route_zdr_disabled"]["patch"], {"strict_file_policy": "auto_local"})
+        self.assertEqual(by_id["enable_local_review_checker"]["patch"], {"reconciler_review_mode": "auto"})
+        self.assertEqual(by_id["enable_auto_masked_mirrors"]["patch"], {"mirror_auto_onboard_projects": True})
+        self.assertEqual(by_id["enable_readonly_subagents"]["patch"], {"sandbox_allow_subagents": True})
+        self.assertEqual(by_id["prefer_typed_token_mode"]["patch"], {"airlock_mode": "typed_token"})
+
+        # 3. Private Files blocked completely -> suggests Local LLM (0 cloud bytes)
+        s_block_strict = ControlCenterSettings(
+            strict_file_policy="block_and_notify",
+            custom_strip_terms=("ProjectKestrel",),
+        )
+        recs_block = compute_recommendations({}, s_block_strict)
+        by_id_block = {r["id"]: r for r in recs_block}
+        self.assertIn("strict_files_use_local_llm", by_id_block)
+        self.assertEqual(by_id_block["strict_files_use_local_llm"]["patch"], {"strict_file_policy": "auto_local"})
+        self.assertIn("Local LLM (0 cloud bytes)", by_id_block["strict_files_use_local_llm"]["detail"])
+
+        # 4. Lockdown does NOT suggest turning on Auto Masked Mirrors or Subagents
+        s_lockdown = ControlCenterSettings.default_for_posture("lockdown")
+        recs_lock = compute_recommendations({}, s_lockdown)
+        lock_ids = {r["id"] for r in recs_lock}
+        self.assertNotIn("enable_auto_masked_mirrors", lock_ids)
+        self.assertNotIn("enable_readonly_subagents", lock_ids)
+        for rec in recs_lock:
+            for txt_key in ("title", "detail", "impact", "action_label"):
+                val = rec.get(txt_key)
+                if val:
+                    self.assertNotRegex(val, retired_re)
 
 
 class LocalShieldEventLogTests(unittest.TestCase):
