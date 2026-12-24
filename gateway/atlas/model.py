@@ -531,6 +531,29 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Heuristic domain cues complement explicit caller sensitivity tags"],
     },
     {
+        "id": "core/person_scorer.py",
+        "rel_path": "core/person_scorer.py",
+        "name": "7-Language Stdlib PERSON Context Scorer",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency 2-layer hand-weighted PERSON context scorer (`MultiLangPersonScorer`) "
+            "supporting 7 languages (EN, NL, DE, FR, ES, IT, PT) with compact `zlib`-compressed "
+            "clean lexicons, multi-language surname particles, safe lowercase casual-chat detection, "
+            "strict code/tech/eponym/institutional anti-rules, and an O(N) `extra_known_names` hook."
+        ),
+        "inputs": ["Raw text, optional `preserve_code_syntax` flag, and optional `extra_known_names`"],
+        "outputs": ["Calibrated `(start, end, text, confidence)` PERSON span tuples"],
+        "guarantees": [
+            "100% Python stdlib with zero third-party packages, zero regex backtracking, and strictly acyclic imports",
+            "Skips fenced/inline code, CamelCase/snake_case identifiers, URLs, emails, eponyms, institutions, and tech brands",
+            "Clean original/Public-Domain/CC0 lexicon provenance documented in `DATA_LICENSES.md`",
+        ],
+        "caveats": ["Pairs with `core/airlock.py` structured detectors and optional `extra_known_names` for domain-specific rare names"],
+    },
+    {
         "id": "core/airlock.py",
         "rel_path": "core/airlock.py",
         "name": "Bidirectional Airlock & StreamRehydrator",
