@@ -204,7 +204,7 @@ _LOCAL_PATH_REDACTED_CI_RE = re.compile(r"\[local_path_redacted\]", re.IGNORECAS
 _ALLOWED_ACTIVITY_SENSITIVITIES: frozenset[str] = frozenset(
     {"strict", "high", "medium", "low", "public", "unknown"}
 )
-_SAFE_ACTIVITY_ENTITY_LABEL_RE = re.compile(r"^[A-Z0-9_.-]{1,32}$")
+_SAFE_ACTIVITY_ENTITY_LABEL_RE = re.compile(r"^[A-Z0-9][A-Z0-9_.-]{0,31}$")
 _MAX_ACTIVITY_ENTITY_LABELS = 64
 _STRICT_GROUP_ORDER: tuple[str, ...] = ("health", "tax_payroll", "legal_hr", "personal", "other")
 _SECRET_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
@@ -2929,7 +2929,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if not scrubbed or "_REDACTED]" in scrubbed:
                 continue
             lbl = scrubbed.strip().upper()
-            if not _SAFE_ACTIVITY_ENTITY_LABEL_RE.fullmatch(lbl):
+            if ".." in lbl or not _SAFE_ACTIVITY_ENTITY_LABEL_RE.fullmatch(lbl):
                 continue
             if lbl in out:
                 out[lbl] += raw_v
@@ -2941,7 +2941,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self,
         raw_entries: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Return shallow copies of audit entries with host paths scrubbed before analytics truncation."""
+        """Return shallow copies of audit entries with host paths and count maps scrubbed before analytics."""
         prepared: list[dict[str, Any]] = []
         for raw in raw_entries:
             if not isinstance(raw, Mapping):
@@ -2949,7 +2949,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             entry = dict(raw)
             if isinstance(entry.get("selected_model"), str):
                 entry["selected_model"] = self._scrub_activity_field(
-                    entry["selected_model"], max_length=96
+                    entry["selected_model"], max_length=64
                 )
             if isinstance(entry.get("leaves_machine_summary"), str):
                 entry["leaves_machine_summary"] = self._scrub_activity_field(
@@ -2969,6 +2969,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     if isinstance(w, str)
                     and (clean := self._scrub_activity_field(w, max_length=180))
                 ]
+            for count_key in (
+                "entities_masked_counts",
+                "permanently_removed",
+                "reversibly_masked",
+            ):
+                if count_key in entry:
+                    entry[count_key] = self._sanitize_activity_count_map(entry.get(count_key))
             routing_raw = entry.get("routing")
             if isinstance(routing_raw, Mapping):
                 routing_copy = dict(routing_raw)
@@ -2994,6 +3001,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             c_copy["provider_id"] = self._scrub_activity_field(
                                 c_copy["provider_id"], max_length=48
                             )
+                        for call_count_key in (
+                            "permanently_removed_counts",
+                            "reversibly_masked_counts",
+                            "entities_masked_counts",
+                        ):
+                            if call_count_key in c_copy:
+                                c_copy[call_count_key] = self._sanitize_activity_count_map(
+                                    c_copy.get(call_count_key)
+                                )
                         calls_copy.append(c_copy)
                     else:
                         calls_copy.append(call)
@@ -3555,7 +3571,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         hidden_items.append(dict(hi))
 
             ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
-            model = self._scrub_activity_field(ev.get("selected_model") or "", max_length=96)
+            model = self._scrub_activity_field(ev.get("selected_model") or "", max_length=64)
             verdict = sanitize_audit_text(str(ev.get("verdict") or "unknown"), max_length=32)
             product = self._scrub_activity_field(ev.get("product") or "", max_length=32)
             sensitivity = _normalize_activity_sensitivity(ev.get("sensitivity"))
@@ -3638,7 +3654,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             items_prot = sum(perm_map.values()) + sum(rev_map.values())
             bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
             ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
-            model = self._scrub_activity_field(sh.get("model") or "", max_length=96)
+            model = self._scrub_activity_field(sh.get("model") or "", max_length=64)
             product = self._scrub_activity_field(sh.get("product") or "connector", max_length=32)
             verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
             clean_summary = self._scrub_activity_field(sh.get("summary") or "", max_length=240)
@@ -3741,7 +3757,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 ev_copy = dict(ev)
                 if "selected_model" in ev_copy:
                     ev_copy["selected_model"] = self._scrub_activity_field(
-                        ev_copy.get("selected_model") or "", max_length=96
+                        ev_copy.get("selected_model") or "", max_length=64
                     )
                 if "product" in ev_copy:
                     ev_copy["product"] = self._scrub_activity_field(

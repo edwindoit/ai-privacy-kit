@@ -128,11 +128,13 @@ _FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset({
 # can never be smuggled inside a count map.
 _ENTITY_COUNT_MAP_KEYS: frozenset[str] = frozenset({
     "permanently_removed_counts",
+    "reversibly_masked_counts",
     "entities_masked_counts",
     "permanently_removed",
     "reversibly_masked",
 })
 _SAFE_ENTITY_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_STRICT_ENTITY_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 
 
 class TelemetryError(CoreGatewayError):
@@ -217,8 +219,11 @@ def _sanitize_entity_count_map(value: Mapping[str, Any]) -> dict[str, int]:
             continue
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             continue
-        label = _SAFE_ENTITY_LABEL_RE.sub("_", k.strip()).strip("._-")[:48]
-        if not label:
+        label = k.strip()
+        if not label or ".." in label or not _STRICT_ENTITY_LABEL_RE.fullmatch(label):
+            continue
+        scrubbed = sanitize_audit_text(label, max_length=0)
+        if not scrubbed or "_REDACTED]" in scrubbed or scrubbed != label:
             continue
         out[label] = v
     return out

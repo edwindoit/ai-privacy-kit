@@ -4637,16 +4637,21 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st, 200, raw.decode("utf-8"))
                 raw_text = raw.decode("utf-8")
 
-                # Zero path/corrupt sensitivity fragments anywhere in response.
+                # Zero path/mangled-label/corrupt sensitivity fragments anywhere in response
+                # (threads OR analytics), checked case-insensitively.
+                raw_lower = raw_text.lower()
                 for forbidden in (
                     "alice",
-                    "secret-counts.txt",
+                    "secret-counts",
                     "corrupt-sens",
+                    "etc_passwd",
                     "etc/passwd",
-                    "SPACE KEY",
+                    "space_key",
+                    "space key",
                     "bogus_level_xyz",
+                    "a" * 20,
                 ):
-                    self.assertNotIn(forbidden, raw_text)
+                    self.assertNotIn(forbidden, raw_lower)
 
                 act = json.loads(raw_text)
                 analytics = act["analytics"]
