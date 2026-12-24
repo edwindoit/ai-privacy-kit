@@ -75,7 +75,16 @@ from .telemetry import (
     utc_now_iso,
 )
 from .vault_index import (
+    _STRICT_DUTCH_HARD_BODY_RE,
+    _WORK_GOVERNANCE_CUE_RE,
+    _has_hard_strict_content,
+    _has_strong_b2b_work_context,
     classify_text_sensitivity,
+    has_sk_secret_token,
+    has_valid_iban,
+    is_valid_iban,
+    iter_sk_secret_token_spans,
+    iter_valid_iban_spans,
     parse_frontmatter,
 )
 
@@ -270,33 +279,41 @@ _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "recept",
     "patient",
 })
-_STRICT_FILENAME_TOKENS: frozenset[str] = frozenset({
+_STRICT_FILENAME_HARD_TOKENS: frozenset[str] = frozenset({
     "diary",
+    "dagboek",
     "journal",
     "private",
+    "persoonlijk",
     "payroll",
+    "salaris",
+    "salarisstrook",
+    "loonstrook",
     "tax",
     "taxes",
-    "secrets",
-    "secret",
-    "credentials",
-    # Dutch + bilingual medical/financial/personal filename terms
-    "persoonlijk",
-    "bloed",
-    "bloedonderzoek",
-    "medisch",
-    "gezondheid",
-    "huisarts",
-    "ziekenhuis",
     "belasting",
-    "fiscaal",
+    "belastingaangifte",
     "paspoort",
     "bsn",
-    "salaris",
+    "bloed",
+    "bloedonderzoek",
+    "secret",
+    "secrets",
+})
+_STRICT_FILENAME_SOFT_TOKENS: frozenset[str] = frozenset({
+    "huisarts",
+    "ziekenhuis",
+    "patient",
+    "medisch",
+    "gezondheid",
     "diagnose",
     "recept",
-    "patient",
+    "fiscaal",
+    "credentials",
 })
+_STRICT_FILENAME_TOKENS: frozenset[str] = (
+    _STRICT_FILENAME_HARD_TOKENS | _STRICT_FILENAME_SOFT_TOKENS
+)
 # Hard-locked secret/credential file indicators that MUST NEVER be un-stricted via `strict_allowlist`.
 _HARD_LOCKED_SECRET_PATH_TOKENS: frozenset[str] = frozenset({
     "secret",
@@ -361,7 +378,7 @@ _HARD_LOCKED_SECRET_COMPOUND_RE = re.compile(
     r")(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
-MAX_STRICT_ALLOWLIST_ENTRIES = 100
+MAX_STRICT_ALLOWLIST_ENTRIES = 1000
 _PATH_TOKEN_SPLIT_RE = re.compile(r"[^0-9a-z]+")
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -380,11 +397,28 @@ STANDARD_SENSITIVE_HOME_RELDIRS: tuple[str, ...] = (
     ".private-agent",
 )
 
-# Dutch medical/tax body indicators that classify OCR or note bodies as STRICT even under generic filenames.
-_STRICT_DUTCH_BODY_RE = re.compile(
+_CREDENTIAL_STEM_TOKENS: frozenset[str] = frozenset({
+    "credential",
+    "credentials",
+})
+_HARD_LOCKED_NON_CREDENTIAL_TOKENS: frozenset[str] = (
+    _HARD_LOCKED_SECRET_PATH_TOKENS - _CREDENTIAL_STEM_TOKENS
+)
+_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"\b(?:client[_-]?secret|api[_-]?key|api[_-]?secret|access[_-]?token|"
+    r"refresh[_-]?token|auth[_-]?token|secret[_-]?key|private[_-]?key|"
+    r"password|passwd|pwd|wachtwoord|passphrase|bearer[_-]?token|"
+    r"signing[_-]?key|master[_-]?key|encryption[_-]?key)"
+    r"[ \t]*[:=][ \t]*\S",
+    re.IGNORECASE,
+)
+_MARKDOWN_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown"})
+# Domain-ambiguous Dutch body indicators: STRICT when no strong B2B work/governance cues
+# exist; calibrated to HIGH (not STRICT) in B2B work/governance notes unless hard PII/secrets exist.
+_STRICT_DUTCH_SOFT_BODY_RE = re.compile(
     r"\b(?:"
-    r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
-    r"medisch|gezondheid|recept|patiënt|zorgverzekering"
+    r"pati[eë]nt(?:en)?|huisarts(?:en)?|ziekenhuis|ziekenhuizen|"
+    r"gezondheid|medisch(?:e)?|recept(?:en)?|fiscaal|fiscale|zorgverzekering"
     r")\b",
     re.IGNORECASE,
 )
@@ -476,7 +510,7 @@ _PROVIDER_SECRET_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
     r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
     r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|whsec_[A-Za-z0-9+/=_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
@@ -600,21 +634,7 @@ _SENSITIVE_CODE_PREFIXES: frozenset[str] = frozenset({
     "mfa",
 })
 
-# ISO 13616 IBAN lengths for MOD-97 verification.
-_IBAN_LENGTHS: Mapping[str, int] = {
-    "AL": 28, "AD": 24, "AT": 20, "AZ": 28, "BH": 22, "BY": 28, "BE": 16, "BA": 20,
-    "BR": 29, "BG": 22, "CR": 22, "HR": 21, "CY": 28, "CZ": 24, "DK": 18, "DO": 28,
-    "TL": 23, "EE": 20, "FO": 18, "FI": 18, "FR": 27, "GE": 22, "DE": 22, "GI": 23,
-    "GR": 27, "GL": 18, "GT": 28, "HU": 28, "IS": 26, "IQ": 23, "IE": 22, "IL": 23,
-    "IT": 27, "JO": 30, "KZ": 20, "XK": 20, "KW": 30, "LV": 21, "LB": 28, "LI": 21,
-    "LT": 20, "LU": 20, "MK": 19, "MT": 31, "MR": 27, "MU": 30, "MC": 27, "MD": 24,
-    "ME": 22, "NL": 18, "NO": 15, "PK": 24, "PS": 29, "PL": 28, "PT": 25, "QA": 29,
-    "RO": 24, "LC": 32, "SM": 27, "ST": 25, "SA": 24, "RS": 22, "SC": 31, "SK": 24,
-    "SI": 19, "ES": 24, "SE": 24, "CH": 21, "TN": 24, "TR": 26, "UA": 29, "AE": 23,
-    "GB": 22, "VA": 22, "VG": 24,
-}
 _HSEP = r"[ \t\u00a0-]"
-_IBAN_START_RE = re.compile(rf"(?<![A-Za-z0-9])([A-Za-z]{{2}}\d{{2}})(?={_HSEP}?[A-Za-z0-9])")
 _CARD_CANDIDATE_RE = re.compile(
     rf"(?<![A-Za-z0-9._/#-])(?<!\d:)((?:\d{_HSEP}?){{12,18}}\d)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
 )
@@ -1075,35 +1095,68 @@ def _is_hard_locked_secret_file(
     if _HARD_LOCKED_SECRET_COMPOUND_RE.search(norm_rel.lower()):
         return True
 
-    # Check every directory segment and filename stem token against hard-locked secret tokens.
-    path_tokens: set[str] = set()
+    # Check every directory segment against hard-locked secret tokens (ALWAYS hard-locked).
+    dir_tokens: set[str] = set()
     for seg in path_obj.parts[:-1]:
         low = seg.lower()
-        path_tokens.add(low)
+        dir_tokens.add(low)
         for tok in _PATH_TOKEN_SPLIT_RE.split(low):
             if tok:
-                path_tokens.add(tok)
-    if path_obj.stem:
-        low_stem = path_obj.stem.lower()
-        path_tokens.add(low_stem)
-        for tok in _PATH_TOKEN_SPLIT_RE.split(low_stem):
-            if tok:
-                path_tokens.add(tok)
-    if path_tokens & _HARD_LOCKED_SECRET_PATH_TOKENS:
+                dir_tokens.add(tok)
+    if dir_tokens & _HARD_LOCKED_SECRET_PATH_TOKENS:
         return True
 
+    # Check filename stem tokens against hard-locked secret tokens.
+    # Non-Markdown files (`.json`, `.yaml`, `.yml`, `.toml`, `.ini`, `.conf`, `.cfg`, `.env`, `.txt`,
+    # etc.) with `credential`/`credentials` in filename/stem stay unconditionally hard-locked.
+    # Multi-word Markdown B2B technical/architecture notes (`.md`/`.markdown`) mentioning
+    # `credential`/`credentials` are exempt ONLY when outside secret/credential folders,
+    # with non-empty content, zero credential assignments (`client_secret=`/`password=`/`api_key=`),
+    # zero hard secrets, and >= 2 distinct B2B cues (including >= 1 strong technical/governance term).
+    stem_tokens: set[str] = set()
+    stem_parts: list[str] = []
+    if path_obj.stem:
+        low_stem = path_obj.stem.lower()
+        stem_tokens.add(low_stem)
+        for tok in _PATH_TOKEN_SPLIT_RE.split(low_stem):
+            if tok:
+                stem_tokens.add(tok)
+                stem_parts.append(tok)
+    if stem_tokens & _HARD_LOCKED_NON_CREDENTIAL_TOKENS:
+        return True
+
+    has_cred_stem = bool(stem_tokens & _CREDENTIAL_STEM_TOKENS)
+
     # Check frontmatter tags and embedded PEM private keys in file content.
+    tags_str = ""
     if raw_text:
         if _PEM_COMPLETE_RE.search(raw_text) or _PEM_TRUNCATED_RE.search(raw_text):
             return True
         fm, _ = parse_frontmatter(raw_text)
-        for tag in fm.get("tags") or ():
+        fm_tags = fm.get("tags") or ()
+        tags_str = " ".join(str(t) for t in fm_tags)
+        for tag in fm_tags:
             low_t = str(tag).strip().lower().lstrip("#")
             if low_t in _HARD_LOCKED_SECRET_PATH_TOKENS:
                 return True
             for tok in _PATH_TOKEN_SPLIT_RE.split(low_t):
                 if tok in _HARD_LOCKED_SECRET_PATH_TOKENS:
                     return True
+
+    if has_cred_stem:
+        if ext_low not in _MARKDOWN_DOC_EXTENSIONS or len(stem_parts) < 2:
+            return True
+        if not raw_text or not raw_text.strip():
+            return True
+        if (
+            _CREDENTIAL_ASSIGNMENT_RE.search(raw_text)
+            or _LABELED_SECRET_RE.search(raw_text)
+            or _has_provider_secret(raw_text)
+            or _has_hard_strict_content(raw_text, rel_path=norm_rel)
+        ):
+            return True
+        if not _has_strong_b2b_work_context(f"{norm_rel}\n{tags_str}\n{raw_text}"):
+            return True
     return False
 
 
@@ -1474,25 +1527,13 @@ def _unlink_regular_file_nofollow(target: Path, *, stop_prune_at: Path | None = 
 # ---------------------------------------------------------------------------
 
 
-def _is_valid_iban(candidate: str) -> bool:
-    cleaned = re.sub(r"[ \t\u00a0-]+", "", candidate).upper()
-    if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isalnum():
+_is_valid_iban = is_valid_iban
+
+
+def _has_provider_secret(text: str) -> bool:
+    if not text:
         return False
-    cc = cleaned[:2]
-    expected_len = _IBAN_LENGTHS.get(cc)
-    if expected_len is None or len(cleaned) != expected_len:
-        return False
-    if not (cc.isalpha() and cleaned[2:4].isdigit()):
-        return False
-    rearranged = cleaned[4:] + cleaned[:4]
-    remainder = 0
-    for ch in rearranged:
-        if ch.isdigit():
-            remainder = (remainder * 10 + int(ch)) % 97
-        else:
-            val = ord(ch) - 55
-            remainder = (remainder * 100 + val) % 97
-    return remainder == 1
+    return bool(_PROVIDER_SECRET_RE.search(text) or has_sk_secret_token(text))
 
 
 def _is_valid_luhn(candidate: str) -> bool:
@@ -1570,7 +1611,7 @@ def _matches_secret_when_unquoted(raw_segment: str) -> bool:
         return False
     decoded = _unquote_deep(raw_segment, passes=2)
     return bool(
-        _PROVIDER_SECRET_RE.search(decoded)
+        _has_provider_secret(decoded)
         or _PEM_COMPLETE_RE.search(decoded)
         or _PEM_TRUNCATED_RE.search(decoded)
         or _has_unescaped_userinfo(decoded)
@@ -1626,7 +1667,7 @@ def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
             if had_userinfo and ui:
                 updated = f"{ui.group(1)}[AUTH_REDACTED]@{url_body[ui.end():]}"
                 changed = True
-            if _PROVIDER_SECRET_RE.search(_unquote_deep(updated, passes=2)):
+            if _has_provider_secret(_unquote_deep(updated, passes=2)):
                 updated = "[SECRET_REDACTED]"
                 changed = True
             if changed:
@@ -1649,7 +1690,7 @@ def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
             new_path = "/".join(segs)
 
         base_url = f"{parsed.scheme}://{netloc}{new_path}"
-        if _PROVIDER_SECRET_RE.search(_unquote_deep(base_url, passes=2)):
+        if _has_provider_secret(_unquote_deep(base_url, passes=2)):
             base_url = "[SECRET_REDACTED]"
             changed = True
 
@@ -1846,9 +1887,22 @@ def hard_redact_mirror_text(
 
     out = _PCT_TOKEN_RE.sub(_repl_pct, out)
 
-    # 4. Provider secret tokens (API keys, PATs, Slack/GitHub/AWS/JWT).
+    # 4. Provider secret tokens (API keys, PATs, Slack/GitHub/AWS/JWT) and unprefixed sk- secrets.
     out, n = _PROVIDER_SECRET_RE.subn("[SECRET_REDACTED]", out)
     _bump("SECRET", n)
+    sk_spans = iter_sk_secret_token_spans(out)
+    if sk_spans:
+        sk_parts: list[str] = []
+        sk_pos = 0
+        for s_start, s_end in sk_spans:
+            if s_start < sk_pos:
+                continue
+            sk_parts.append(out[sk_pos:s_start])
+            sk_parts.append("[SECRET_REDACTED]")
+            _bump("SECRET")
+            sk_pos = s_end
+        sk_parts.append(out[sk_pos:])
+        out = "".join(sk_parts)
 
     # 5. Bearer / Basic auth headers.
     def _repl_auth(m: re.Match[str]) -> str:
@@ -1891,40 +1945,16 @@ def hard_redact_mirror_text(
 
     out = _LABELED_SECRET_RE.sub(_repl_labeled, out)
 
-    # 7. ISO 13616 MOD-97 validated IBANs.
-    iban_parts: list[str] = []
-    pos = 0
-    length = len(out)
-    for m in _IBAN_START_RE.finditer(out):
-        start = m.start()
-        if start < pos:
-            continue
-        cc = m.group(1)[:2].upper()
-        target_len = _IBAN_LENGTHS.get(cc)
-        if not target_len:
-            continue
-        i = m.end()
-        alnum = 4
-        ok = True
-        while i < length and alnum < target_len:
-            ch = out[i]
-            if ch.isalnum() and ch.isascii():
-                alnum += 1
-                i += 1
-            elif ch in " \t\u00a0-" and i + 1 < length and out[i + 1].isalnum() and out[i + 1].isascii():
-                i += 1
-            else:
-                ok = False
-                break
-        if not ok or alnum != target_len or (i < length and out[i].isalnum()):
-            continue
-        cand = out[start:i]
-        if _is_valid_iban(cand):
+    # 7. ISO 13616 MOD-97 validated IBANs (reusing canonical `core.router.iter_valid_iban_spans`).
+    iban_spans = iter_valid_iban_spans(out)
+    if iban_spans:
+        iban_parts: list[str] = []
+        pos = 0
+        for start, end in iban_spans:
             iban_parts.append(out[pos:start])
             iban_parts.append("[IBAN_REDACTED]")
             _bump("IBAN")
-            pos = i
-    if iban_parts:
+            pos = end
         iban_parts.append(out[pos:])
         out = "".join(iban_parts)
 
@@ -2005,6 +2035,9 @@ def hard_redact_mirror_text(
 
 def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
     """Classify a vault note's sensitivity combining frontmatter, folder/tags, and text content."""
+    if rel_path and _is_hard_locked_secret_file(rel_path, text):
+        return SensitivityLevel.STRICT
+
     fm, body = parse_frontmatter(text)
     best = SensitivityLevel.LOW
 
@@ -2041,18 +2074,50 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
                 if tok:
                     tag_tokens.add(tok)
 
+    base_low = path_obj.name.lower() if path_obj.name else ""
+    ext_low = path_obj.suffix.lower() if path_obj.suffix else ""
+    is_hard_secret_filename = bool(
+        base_low
+        and (
+            base_low in _HARD_LOCKED_SECRET_BASENAMES
+            or base_low == ".env"
+            or base_low.startswith(".env.")
+            or ext_low in _HARD_LOCKED_SECRET_EXTENSIONS
+        )
+    )
     is_strict_folder = bool(dir_tokens & _STRICT_FOLDER_TOKENS)
-    if is_strict_folder or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_TOKENS):
+    if (
+        is_strict_folder
+        or is_hard_secret_filename
+        or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS)
+    ):
         return SensitivityLevel.STRICT
 
     probe_body = body or text
-    if probe_body and _STRICT_DUTCH_BODY_RE.search(probe_body):
+    if probe_body and _has_hard_strict_content(probe_body, rel_path=rel_path):
         return SensitivityLevel.STRICT
+
+    tags_str = " ".join(str(t) for t in (fm.get("tags") or ()))
+    work_probe = f"{rel_path}\n{tags_str}\n{probe_body}"
+    has_work_cue = _has_strong_b2b_work_context(work_probe)
+
+    if (stem_tokens | tag_tokens) & _STRICT_FILENAME_SOFT_TOKENS:
+        if not has_work_cue:
+            return SensitivityLevel.STRICT
+        if SensitivityLevel.HIGH.rank > best.rank:
+            best = SensitivityLevel.HIGH
+
+    if probe_body and _STRICT_DUTCH_SOFT_BODY_RE.search(probe_body):
+        if not has_work_cue:
+            return SensitivityLevel.STRICT
+        if SensitivityLevel.HIGH.rank > best.rank:
+            best = SensitivityLevel.HIGH
 
     text_sens = classify_text_sensitivity(
         probe_body,
         rel_path=rel_path,
         is_strict_folder=is_strict_folder,
+        work_context=has_work_cue,
     )
     return text_sens if text_sens.rank > best.rank else best
 
@@ -3328,22 +3393,34 @@ def sync_project_mirror(
         raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
         # Vault profile sensitivity classification & STRICT exclusion handling.
+        # Check hard-locked secret/credential files UNCONDITIONALLY before sensitivity checks
+        # so hard-locked files can never be downgraded or bypassed via strict_allowlist.
+        is_hard_locked = False
         if config.profile == "vault":
-            sensitivity = classify_note_sensitivity(rel, raw_text)
+            is_hard_locked = _is_hard_locked_secret_file(
+                rel,
+                raw_text,
+                src_path=src_path,
+                source_root=config.source_root,
+            )
+            sensitivity = (
+                SensitivityLevel.STRICT
+                if is_hard_locked
+                else classify_note_sensitivity(rel, raw_text)
+            )
         else:
             sensitivity = SensitivityLevel.MEDIUM
 
         is_strict_allowlisted = False
-        if config.profile == "vault" and sensitivity == SensitivityLevel.STRICT and config.exclude_strict:
+        if (
+            config.profile == "vault"
+            and (is_hard_locked or sensitivity == SensitivityLevel.STRICT)
+            and config.exclude_strict
+        ):
             if (
-                config.strict_allowlist
+                not is_hard_locked
+                and config.strict_allowlist
                 and _matches_strict_allowlist(rel, config.strict_allowlist)
-                and not _is_hard_locked_secret_file(
-                    rel,
-                    raw_text,
-                    src_path=src_path,
-                    source_root=config.source_root,
-                )
             ):
                 is_strict_allowlisted = True
             else:

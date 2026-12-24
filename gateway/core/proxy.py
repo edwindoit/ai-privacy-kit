@@ -45,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1018,8 +1019,25 @@ def _scrub_mirror_warning(
     return _truncate_activity_text(scrubbed, max_length=240)
 
 
+def _fold_ascii_lower(text: str) -> str:
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+
+
 def _classify_strict_group(relpath: str) -> str:
-    tokens = {tok for tok in re.split(r"[^a-z0-9]+", relpath.lower()) if tok}
+    parts = [p for p in relpath.split("/") if p]
+    dir_tokens = {
+        tok
+        for part in parts[:-1]
+        for tok in re.split(r"[^a-z0-9]+", _fold_ascii_lower(part))
+        if tok
+    }
+    if dir_tokens:
+        for group in _STRICT_GROUP_ORDER:
+            if group == "other":
+                continue
+            if dir_tokens & _STRICT_GROUP_TOKENS[group]:
+                return group
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", _fold_ascii_lower(relpath)) if tok}
     for group in _STRICT_GROUP_ORDER:
         if group == "other":
             continue
@@ -1028,7 +1046,7 @@ def _classify_strict_group(relpath: str) -> str:
     return "other"
 
 
-def _group_strict_paths(relpaths: Sequence[str], *, max_items: int = 500) -> dict[str, list[str]]:
+def _group_strict_paths(relpaths: Sequence[str], *, max_items: int = 2000) -> dict[str, list[str]]:
     buckets: dict[str, list[str]] = {k: [] for k in _STRICT_GROUP_ORDER}
     seen: set[str] = set()
     for raw in relpaths:
@@ -1465,6 +1483,47 @@ def load_bearer_token(
         return validate_bearer_token_strength(bearer_token)
 
     return None
+
+
+def _parse_client_ip(raw_ip: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP literal (stripping optional IPv6 brackets / zone IDs and unwrapping IPv4-mapped IPv6)."""
+    if isinstance(raw_ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        ip = raw_ip
+    elif isinstance(raw_ip, str):
+        s = raw_ip.strip()
+        if not s:
+            return None
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        if "%" in s:
+            s = s.split("%", 1)[0]
+        if not s:
+            return None
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError:
+            return None
+    else:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_tailscale_ip(ip: Any) -> bool:
+    """Return True if `ip` is in Tailscale RFC 6598 CGNAT (`100.64.0.0/10`) or ULA (`fd7a:115c:a1e0::/48`)."""
+    parsed = _parse_client_ip(ip)
+    if parsed is None:
+        return False
+    if isinstance(parsed, ipaddress.IPv4Address):
+        return parsed in _TAILSCALE_CGNAT_V4
+    return parsed in _TAILSCALE_ULA_V6
+
+
+def _is_loopback_ip(ip: Any) -> bool:
+    """Return True if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or IPv4-mapped loopback)."""
+    parsed = _parse_client_ip(ip)
+    return parsed is not None and parsed.is_loopback
 
 
 def validate_bind_host(host: str, *, allow_tailscale_bind: bool = False) -> tuple[str, Literal["loopback", "tailscale"]]:
@@ -2954,14 +3013,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         return "GET, POST"
 
     def _enforce_loopback_only(self) -> None:
-        if not self._is_local_loopback_request():
-            raise _HttpRequestError(
-                403,
-                "forbidden",
-                "loopback_only",
-                "This Control Center endpoint is restricted to local loopback requests only.",
-                close_connection=True,
-            )
+        if self._is_local_loopback_request():
+            return
+        if self._is_trusted_tailnet_control_request():
+            self._enforce_control_token_guard()
+            return
+        raise _HttpRequestError(
+            403,
+            "forbidden",
+            "loopback_only",
+            "This Privacy Shield endpoint is restricted to local loopback or private Tailscale tailnet requests.",
+            close_connection=True,
+        )
 
     def _enforce_json_content_type(self) -> None:
         ct_headers = self.headers.get_all("Content-Type") or []
@@ -3058,7 +3121,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
 
     def _enforce_control_write_guard(self) -> None:
-        """Backward-compatible alias for `_enforce_control_token_guard()`."""
+        """Enforce trusted control access (loopback or private tailnet) + CSRF/control-token guard."""
+        self._enforce_loopback_only()
         self._enforce_control_token_guard()
 
     def _read_guarded_control_json(
@@ -3223,61 +3287,155 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self._invalidate_mirrors_cache()
         return settings
 
+    def _all_request_headers(self, name: str) -> list[str]:
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            return list(get_all(name) or [])
+        if isinstance(self.headers, Mapping):
+            low_name = name.lower()
+            return [str(v) for k, v in self.headers.items() if str(k).lower() == low_name]
+        return []
+
+    def _has_disallowed_proxy_headers(self) -> bool:
+        """Return True if Tailscale Funnel or RFC 7239 Forwarded headers are present."""
+        return bool(
+            self._all_request_headers("Tailscale-Funnel-Request")
+            or self._all_request_headers("Forwarded")
+        )
+
+    def _extract_validated_forwarded_ips(
+        self,
+    ) -> tuple[bool, list[ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+        """Parse and validate ALL X-Forwarded-For and X-Real-IP headers and comma-separated entries.
+
+        Returns `(True, ips)` if headers are absent or every entry is a valid IP with zero
+        duplicates or empty entries; returns `(False, [])` on any duplicate, empty, or malformed entry.
+        """
+        ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+        for hdr_name in ("X-Forwarded-For", "X-Real-IP"):
+            hdr_vals = self._all_request_headers(hdr_name)
+            if len(hdr_vals) > 1:
+                return False, []
+            for raw_val in hdr_vals:
+                if not raw_val or not raw_val.strip():
+                    return False, []
+                entries = raw_val.split(",") if hdr_name == "X-Forwarded-For" else [raw_val]
+                for entry in entries:
+                    cand = entry.strip()
+                    if not cand:
+                        return False, []
+                    parsed = _parse_client_ip(cand)
+                    if parsed is None:
+                        return False, []
+                    ips.append(parsed)
+        return True, ips
+
     def _is_local_loopback_request(self) -> bool:
         """Return True only for direct local loopback requests without remote proxy/host indicators."""
+        if self._has_disallowed_proxy_headers():
+            return False
+
         addr = getattr(self, "client_address", None)
         if not isinstance(addr, (tuple, list)) or not addr:
             return False
-        raw_ip = str(addr[0] or "").strip()
-        if not raw_ip:
-            return False
-        if "%" in raw_ip:
-            raw_ip = raw_ip.split("%", 1)[0]
-        try:
-            ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            return False
-        check_ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
-        if not check_ip.is_loopback:
+        if not _is_loopback_ip(addr[0]):
             return False
 
-        for hdr in ("X-Forwarded-For", "X-Real-IP"):
-            val = (self.headers.get(hdr) or "").strip()
-            if val:
-                first = val.split(",", 1)[0].strip()
-                if "%" in first:
-                    first = first.split("%", 1)[0]
-                try:
-                    fwd_ip = ipaddress.ip_address(first)
-                except ValueError:
-                    return False
-                fwd_check = (
-                    fwd_ip.ipv4_mapped
-                    if isinstance(fwd_ip, ipaddress.IPv6Address) and fwd_ip.ipv4_mapped is not None
-                    else fwd_ip
-                )
-                if not fwd_check.is_loopback:
-                    return False
+        fwd_ok, fwd_ips = self._extract_validated_forwarded_ips()
+        if not fwd_ok:
+            return False
+        if any(not _is_loopback_ip(ip) for ip in fwd_ips):
+            return False
 
-        host_hdr = (self.headers.get("Host") or "").strip()
-        if host_hdr:
-            parsed_h = _parse_host_header(host_hdr)
-            if parsed_h is None:
-                return False
-            h_only = parsed_h[0]
-            if h_only not in ("localhost", "127.0.0.1", "::1"):
-                try:
-                    hip = ipaddress.ip_address(h_only)
-                except ValueError:
+        host_headers = self._all_request_headers("Host")
+        if len(host_headers) > 1:
+            return False
+        if host_headers:
+            host_hdr = host_headers[0].strip()
+            if host_hdr:
+                parsed_h = _parse_host_header(host_hdr)
+                if parsed_h is None:
                     return False
-                hip_check = (
-                    hip.ipv4_mapped
-                    if isinstance(hip, ipaddress.IPv6Address) and hip.ipv4_mapped is not None
-                    else hip
-                )
-                if not hip_check.is_loopback:
+                h_only = parsed_h[0]
+                if h_only not in ("localhost", "127.0.0.1", "::1") and not _is_loopback_ip(h_only):
                     return False
         return True
+
+    def _is_trusted_tailnet_control_request(self) -> bool:
+        """Return True ONLY for fail-closed private Tailscale tailnet control requests.
+
+        Requires ALL of the following simultaneously:
+        1. Zero Tailscale Funnel (`Tailscale-Funnel-Request`) or RFC 7239 `Forwarded` headers.
+        2. Explicit server opt-in (`allow_tailscale_bind=True` or non-empty `allowed_host_headers`).
+        3. Single `Host` header passing `validate_host_header(...)` whose host is a valid
+           `*.ts.net` hostname or Tailscale IP (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`).
+        4. Peer socket IP (`client_address[0]`) is loopback (local `tailscale serve`) or
+           a Tailscale IP (direct tailnet bind).
+        5. Every IP present in `X-Forwarded-For` or `X-Real-IP` (no duplicates, no empty/unparseable
+           segments) is strictly loopback or a Tailscale IP. When peer is loopback (behind
+           `tailscale serve`), at least one forwarded IP MUST be a valid Tailscale IP so a local
+           reverse proxy/tunnel that strips forwarding headers cannot pass fail-open.
+        """
+        # 1. Fail closed immediately on Tailscale Funnel or RFC 7239 Forwarded headers.
+        if self._has_disallowed_proxy_headers():
+            return False
+
+        # 2. Explicit server opt-in required (default ProxyConfig remains strictly loopback-only).
+        if not (self._state.config.allow_tailscale_bind or bool(self._state.config.allowed_host_headers)):
+            return False
+
+        # 3. Single validated Tailscale Host header (`*.ts.net` or Tailscale IP).
+        host_headers = self._all_request_headers("Host")
+        if len(host_headers) != 1:
+            return False
+        if not validate_host_header(
+            host_headers,
+            bind_host=self._state.bind_host,
+            bind_port=self._bound_port(),
+            allow_tailscale_bind=self._state.config.allow_tailscale_bind,
+            extra_allowed_hosts=self._state.config.allowed_host_headers,
+        ):
+            return False
+        parsed_host = _parse_host_header(host_headers[0])
+        if parsed_host is None:
+            return False
+        host_only = parsed_host[0]
+        if not (_TS_NET_HOST_RE.fullmatch(host_only) or _is_tailscale_ip(host_only)):
+            return False
+
+        # Optional X-Forwarded-Host must not contradict the validated Host header.
+        xfh_headers = self._all_request_headers("X-Forwarded-Host")
+        if len(xfh_headers) > 1:
+            return False
+        if xfh_headers:
+            parsed_xfh = _parse_host_header(xfh_headers[0])
+            if parsed_xfh is None or parsed_xfh[0] != host_only:
+                return False
+
+        # 4. Valid peer socket IP (loopback for local `tailscale serve` or direct Tailscale IP).
+        addr = getattr(self, "client_address", None)
+        if not isinstance(addr, (tuple, list)) or not addr:
+            return False
+        peer_raw = str(addr[0] or "").strip()
+        peer_is_loopback = _is_loopback_ip(peer_raw)
+        peer_is_tailscale = _is_tailscale_ip(peer_raw)
+        if not (peer_is_loopback or peer_is_tailscale):
+            return False
+
+        # 5. Validate ALL forwarded client IP headers (fail closed on duplicate/malformed/untrusted IP).
+        fwd_ok, fwd_ips = self._extract_validated_forwarded_ips()
+        if not fwd_ok:
+            return False
+        if any(not (_is_loopback_ip(ip) or _is_tailscale_ip(ip)) for ip in fwd_ips):
+            return False
+        if peer_is_loopback and not any(_is_tailscale_ip(ip) for ip in fwd_ips):
+            return False
+
+        return True
+
+    def _is_trusted_control_request(self) -> bool:
+        """Return True for direct local loopback or fail-closed private Tailscale tailnet requests."""
+        return self._is_local_loopback_request() or self._is_trusted_tailnet_control_request()
 
     def _discover_browser_driver_cached(
         self,
@@ -3676,7 +3834,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         if norm_sf not in seen_sf:
                             seen_sf.add(norm_sf)
                             strict_excluded_files.append(norm_sf)
-                            if len(strict_excluded_files) >= 500:
+                            if len(strict_excluded_files) >= 2000:
                                 break
                     strict_excluded_files.sort()
             except Exception:
@@ -3685,7 +3843,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             seen_live: set[str] = set()
             for m in live_mirrors:
                 for rel in m.get("strict_excluded_files") or ():
-                    if rel not in seen_live and len(seen_live) < 500:
+                    if rel not in seen_live and len(seen_live) < 2000:
                         seen_live.add(rel)
             strict_excluded_files = sorted(seen_live)
         mirror_status: dict[str, Any] | None = None
@@ -5553,6 +5711,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/audit/recent":
+                    self._enforce_loopback_only()
                     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
                     limit = DEFAULT_RECENT_LIMIT
                     if "limit" in qs and qs["limit"]:
@@ -5597,11 +5756,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         include_analytics=False,
                         include_shield_events=True,
                     )
+                    live_dash_token = (
+                        self._state.control_token
+                        if self._is_trusted_control_request() and self._state.control_token
+                        else ""
+                    )
                     html_doc = render_dashboard_html(
                         entries,
                         live_api_path="/v1/audit/recent",
                         control_api_base="/v1/control",
-                        control_token=self._state.control_token,
+                        control_token=live_dash_token,
                         control_state=ctrl_state,
                         max_events=DEFAULT_DASHBOARD_INITIAL_EVENTS,
                         analytics=dash_analytics,
@@ -5618,7 +5782,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     html_doc, guide_csp = loaded
                     live_token = (
                         self._state.control_token
-                        if self._is_local_loopback_request() and self._state.control_token
+                        if self._is_trusted_control_request() and self._state.control_token
                         else None
                     )
                     html_doc = _inject_architecture_guide_control_token(html_doc, live_token)
@@ -5626,6 +5790,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/state":
+                    self._enforce_loopback_only()
                     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
                     slim = self._parse_optional_bool_query(
                         qs,
@@ -5648,6 +5813,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path == "/v1/control/models/probe":
+                    self._enforce_loopback_only()
                     settings = self._state.control_store.get()
                     health = probe_local_endpoints(settings, timeout_s=2.0)
                     self._state.last_model_health = health

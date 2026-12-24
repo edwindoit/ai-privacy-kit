@@ -2048,6 +2048,111 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
             (SensitivityLevel.MEDIUM, SensitivityLevel.HIGH),
         )
 
+    def test_strict_calibration_iban_sk_slug_dutch_b2b_and_clinical_boundaries(self) -> None:
+        from gateway.core.contracts import RequestEnvelope
+        from gateway.core.router import _has_sk_secret_token, _has_valid_iban, classify_sensitivity
+
+        # 1. IBAN checksum validation: reject SKUs / invalid country / bad checksum; keep real IBANs STRICT.
+        self.assertFalse(_has_valid_iban("Hardware SKU FN101EUSGBD1BNLX shipped today."))
+        self.assertFalse(_has_valid_iban("Invalid checksum NL00ABNA0417164300 and country ZZ91ABNA0417164300."))
+        self.assertTrue(_has_valid_iban("Transfer to NL91ABNA0417164300"))
+        self.assertTrue(_has_valid_iban("Spaced IBAN NL91 ABNA 0417 1643 00"))
+        self.assertTrue(_has_valid_iban("Double-spaced OCR IBAN NL91  ABNA  0417  1643  00"))
+        self.assertTrue(_has_valid_iban("German IBAN DE89370400440532013000"))
+        self.assertTrue(_has_valid_iban("UK IBAN GB29NWBK60161331926819"))
+
+        # 2. sk- URL-slug false positive vs real OpenAI/Anthropic/Stripe/multi-hyphen keys.
+        self.assertFalse(_has_sk_secret_token("https://news.example/sk-hynix-completes-worlds-first-hbm4-dev"))
+        self.assertFalse(_has_sk_secret_token("https://news.example/sk-hynix-announcement"))
+        self.assertTrue(_has_sk_secret_token("Legacy key sk-1234567890abcdef1234"))
+        self.assertTrue(_has_sk_secret_token("Mixed key sk-AbCdEf1234567890GhIj"))
+        self.assertTrue(_has_sk_secret_token("Org key sk-org-project-1234567890abcdef"))
+        self.assertTrue(_has_sk_secret_token("Prod key sk-prod-key-9f8e7d6c5b4a3210"))
+        self.assertTrue(_has_sk_secret_token("Admin token sk-admin-token-1234567890abcdef"))
+
+        # Hardware / semiconductor news note with SKU + sk-hynix URL slug is LOW (NOT STRICT).
+        hw_note = (
+            "Hardware news: https://news.example/sk-hynix-completes-worlds-first-hbm4-dev "
+            "and laptop SKU FN101EUSGBD1BNLX.\n"
+        )
+        self.assertEqual(
+            classify_sensitivity(RequestEnvelope(request_id="req-hw", prompt=hw_note)),
+            SensitivityLevel.LOW,
+        )
+        self.assertEqual(
+            classify_text_sensitivity(hw_note, rel_path="knowledge/hardware-news.md"),
+            SensitivityLevel.LOW,
+        )
+
+        # Real secrets & IBANs stay STRICT even alongside work governance cues.
+        for secret_sample in (
+            "Architecture note with NL91ABNA0417164300",
+            "Architecture note with NL91  ABNA  0417  1643  00",
+            "Architecture note with DE89370400440532013000",
+            "Architecture note with sk-proj-syntheticTestKeyValue1234567890",
+            "Architecture note with sk-ant-api03-syntheticKey1234567890",
+            "Architecture note with sk-svcacct-syntheticKey1234567890",
+            "Architecture note with sk-org-project-1234567890abcdef",
+            "Architecture note with sk-prod-key-9f8e7d6c5b4a3210",
+            "Architecture note with sk-admin-token-1234567890abcdef",
+            "Architecture note with sk-AbCd1234567890EfGhIjKl",
+            "Architecture note with sk-1234567890abcdef123456",
+            "Architecture note with BSN 123456782",
+        ):
+            self.assertEqual(
+                classify_text_sensitivity(secret_sample, rel_path="planning/spec.md"),
+                SensitivityLevel.STRICT,
+                f"Expected STRICT for {secret_sample!r}",
+            )
+
+        # 3. Dutch B2B healthcare-IT & undated technical/research notes discussing pathology/lab results.
+        dutch_b2b = (
+            "# Afstemming Werkgroep Gegevensuitwisseling\n"
+            "Overleg met leverancier over koppeling tussen huisarts, ziekenhuis en medisch portaal "
+            "voor de patiënt binnen de informatiestandaard, architectuur en migratie-beproeving.\n"
+        )
+        self.assertEqual(
+            classify_text_sensitivity(dutch_b2b, rel_path="projects/werkgroep-koppeling.md"),
+            SensitivityLevel.HIGH,
+        )
+
+        undated_pathology_spec = (
+            "# Computational Pathology Architecture\n"
+            "FHIR API gateway specification for digital pathology workflow and lab results "
+            "interoperability benchmark dataset across hospital systems.\n"
+        )
+        self.assertEqual(
+            classify_text_sensitivity(
+                undated_pathology_spec, rel_path="knowledge/computational-pathology-spec.md"
+            ),
+            SensitivityLevel.HIGH,
+        )
+
+        # 4. Personal clinical / medical / Dutch tax notes and single-everyday-word notes ALWAYS stay STRICT!
+        for personal_sample, rpath in (
+            ("Mijn bloedonderzoek liet ferritin 18 ng/mL zien.", "notes/checkup.md"),
+            ("Ferritin 18 ng/mL in recent FHIR dashboard export.", "projects/export.md"),
+            ("Pathology report follow-up scheduled for Thursday.", "notes/clinic.md"),
+            ("My lab results from the FHIR patient portal came back positive for hepatitis.", "projects/fhir-api-gateway-spec.md"),
+            ("Personal notes from my GP visit.", "health/notes.md"),
+            (
+                "Vandaag overleg gehad met de huisarts over de diagnose en het nieuwe recept. Volgende week naar het ziekenhuis.",
+                "notes/huisarts.md",
+            ),
+            (
+                "My diagnosis is severe depression and prescription changed. Checked patient portal for planning next visit.",
+                "notes/visit.md",
+            ),
+            ("Voorbereiding belastingaangifte 2026 met overleg.", "notes/tax.md"),
+            ("Uitslag bloedonderzoek besproken tijdens overleg.", "notes/labs.md"),
+            ("Mijn huisarts gesproken tijdens overleg.", "notes/gp.md"),
+        ):
+            self.assertEqual(
+                classify_text_sensitivity(personal_sample, rel_path=rpath),
+                SensitivityLevel.STRICT,
+                f"Expected STRICT for ({rpath!r}, {personal_sample!r})",
+            )
+
     def test_wave1_multi_turn_airlock_continuity_and_contextualized_search(self) -> None:
         (self.vault / "reports").mkdir()
         (self.vault / "reports" / "northstar-december-hours.md").write_text(

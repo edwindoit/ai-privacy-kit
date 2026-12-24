@@ -5560,6 +5560,391 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertIn("placeholder", item)
                 self.assertIn("label", item)
 
+    def test_tailscale_tailnet_fail_closed_control_access_and_strict_display_cap(self) -> None:
+        from gateway.core.proxy import _group_strict_paths, _is_tailscale_ip
+        from gateway.core.telemetry import LocalHiddenItem, LocalShieldEvent
+
+        # 1. Unit checks for _is_tailscale_ip and _group_strict_paths (>500 cap + diacritic folding)
+        self.assertTrue(_is_tailscale_ip("100.64.10.20"))
+        self.assertTrue(_is_tailscale_ip("::ffff:100.64.10.20"))
+        self.assertTrue(_is_tailscale_ip("fd7a:115c:a1e0::1"))
+        self.assertTrue(_is_tailscale_ip("[fd7a:115c:a1e0::1]"))
+        self.assertFalse(_is_tailscale_ip("127.0.0.1"))
+        self.assertFalse(_is_tailscale_ip("192.168.1.50"))
+        self.assertFalse(_is_tailscale_ip("203.0.113.5"))
+        self.assertFalse(_is_tailscale_ip("not-an-ip"))
+
+        many_strict = [f"health/lab-{i:04d}.md" for i in range(650)] + [
+            "notes/pati\u00ebnt-overview.md",
+            "notes/priv\u00e9-reflection.md",
+            "tax/return-2026.md",
+            "legal/contract.md",
+            "misc/item.md",
+        ]
+        grouped = _group_strict_paths(many_strict)
+        self.assertEqual(len(grouped["health"]), 651)
+        self.assertIn("notes/pati\u00ebnt-overview.md", grouped["health"])
+        self.assertIn("notes/priv\u00e9-reflection.md", grouped["personal"])
+        self.assertIn("tax/return-2026.md", grouped["tax_payroll"])
+        self.assertIn("legal/contract.md", grouped["legal_hr"])
+        self.assertIn("misc/item.md", grouped["other"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            vault_dir = root / "vault"
+            (vault_dir / "health").mkdir(parents=True)
+            (vault_dir / "health" / "checkup.md").write_text(
+                "Ferritin 18 ng/mL personal checkup.\n", encoding="utf-8"
+            )
+            ts_host = "demo-host.example-tailnet.ts.net:8445"
+            ts_origin = f"https://{ts_host}"
+
+            # 2. Server with default config (no allow_tailscale_bind, no allowed_host_headers) rejects *.ts.net
+            default_cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "default_audit.jsonl",
+                control_settings_path=root / "default_control.json",
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+            )
+            with PrivacyProxyServer(default_cfg) as default_srv:
+                st_def, _, raw_def = _http_raw_request(
+                    "127.0.0.1",
+                    default_srv.port,
+                    "GET",
+                    "/v1/control/mirrors",
+                    host_header=ts_host,
+                    headers={
+                        "X-Forwarded-For": "100.64.10.20",
+                        "X-Privacy-Control-Token": default_srv.control_token,
+                    },
+                )
+                self.assertEqual(st_def, 403, raw_def.decode("utf-8"))
+
+            # 3. Server with explicit Tailscale Serve Host allowlist
+            ts_cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "ts_audit.jsonl",
+                control_settings_path=root / "ts_control.json",
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                allowed_host_headers=(ts_host,),
+            )
+            with PrivacyProxyServer(ts_cfg) as srv:
+                # Seed a local shield event with raw original to ensure tailnet does NOT leak originals.
+                srv._state.shield_event_log.record(
+                    LocalShieldEvent(
+                        event_id="ev_tailnet_1",
+                        product="sandbox",
+                        summary="Protected 1 item.",
+                        hidden_items=(
+                            LocalHiddenItem(
+                                label="PERSON",
+                                original="TopSecretLocalOriginalName",
+                                placeholder="<<PERSON_1>>",
+                                action="masked",
+                            ),
+                        ),
+                    )
+                )
+
+                # Direct loopback still works (including GET /v1/control/mirrors without token)
+                st_lb_onb, _, raw_lb_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                    body=json.dumps({"source_path": str(vault_dir), "project_id": "demo-vault", "profile": "vault"}).encode("utf-8"),
+                )
+                self.assertEqual(st_lb_onb, 200, raw_lb_onb.decode("utf-8"))
+
+                st_lb_mir, _, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_lb_mir, 200)
+
+                # Trusted tailscale serve request WITH valid control token -> 200 OK across all control endpoints
+                ts_auth_hdrs = {
+                    "X-Forwarded-For": "100.64.10.20",
+                    "Origin": ts_origin,
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                for path in (
+                    "/v1/control/mirrors",
+                    "/v1/control/proposals",
+                    "/v1/control/activity",
+                    "/v1/control/mirrors/preview?project=demo-vault&path=health/checkup.md",
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_ok, _, raw_ok = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers=ts_auth_hdrs,
+                    )
+                    self.assertEqual(st_ok, 200, f"Expected 200 for tailnet GET {path}, got {st_ok}: {raw_ok.decode('utf-8')}")
+                    if path == "/v1/control/activity":
+                        # Raw originals remain loopback-only unless expose_local_shield_originals=True
+                        self.assertNotIn("TopSecretLocalOriginalName", raw_ok.decode("utf-8"))
+
+                # POST /v1/control/config works over tailnet with valid token + same-origin
+                st_cfg_ok, _, raw_cfg_ok = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    host_header=ts_host,
+                    headers={**ts_auth_hdrs, "Content-Type": "application/json"},
+                    body=json.dumps({"mirror_strict_allowlist": ["health/checkup.md"]}).encode("utf-8"),
+                )
+                self.assertEqual(st_cfg_ok, 200, raw_cfg_ok.decode("utf-8"))
+
+                # /dashboard and /setup inject control_token on trusted tailnet
+                st_dash, _, raw_dash = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/dashboard",
+                    host_header=ts_host,
+                    headers={"X-Forwarded-For": "100.64.10.20"},
+                )
+                self.assertEqual(st_dash, 200)
+                self.assertIn(srv.control_token, raw_dash.decode("utf-8"))
+                self.assertNotIn("TopSecretLocalOriginalName", raw_dash.decode("utf-8"))
+
+                st_setup, _, raw_setup = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/setup",
+                    host_header=ts_host,
+                    headers={"X-Forwarded-For": "100.64.10.20"},
+                )
+                self.assertEqual(st_setup, 200)
+                self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">', raw_setup.decode("utf-8"))
+
+                # CRITICAL AUTH INVARIANT: tailnet GET on control/audit routes WITHOUT token -> 403 invalid_control_token!
+                ts_no_token_hdrs = {
+                    k: v for k, v in ts_auth_hdrs.items() if k != "X-Privacy-Control-Token"
+                }
+                for path in (
+                    "/v1/control/mirrors",
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_notok, _, raw_notok = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers=ts_no_token_hdrs,
+                    )
+                    self.assertEqual(
+                        st_notok,
+                        403,
+                        f"Expected 403 for unauthenticated tailnet GET {path}: {raw_notok.decode('utf-8')}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_notok.decode("utf-8"))["error"]["code"],
+                        "invalid_control_token",
+                    )
+
+                # Tailscale Funnel header -> 403 loopback_only AND zero control token in /dashboard & /setup!
+                funnel_hdrs = {**ts_auth_hdrs, "Tailscale-Funnel-Request": "?1"}
+                for path in ("/v1/control/mirrors", "/v1/control/proposals", "/v1/control/activity"):
+                    st_fn, _, raw_fn = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers=funnel_hdrs,
+                    )
+                    self.assertEqual(st_fn, 403, f"Funnel must be blocked on {path}")
+                    self.assertEqual(json.loads(raw_fn.decode("utf-8"))["error"]["code"], "loopback_only")
+
+                st_fn_cfg, _, raw_fn_cfg = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    host_header=ts_host,
+                    headers={**funnel_hdrs, "Content-Type": "application/json"},
+                    body=json.dumps({"posture": "fast"}).encode("utf-8"),
+                )
+                self.assertEqual(st_fn_cfg, 403)
+                self.assertEqual(json.loads(raw_fn_cfg.decode("utf-8"))["error"]["code"], "loopback_only")
+
+                for ui_path in ("/dashboard", "/setup"):
+                    st_ui_fn, _, raw_ui_fn = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        ui_path,
+                        host_header=ts_host,
+                        headers={"X-Forwarded-For": "100.64.10.20", "Tailscale-Funnel-Request": "?1"},
+                    )
+                    self.assertEqual(st_ui_fn, 200)
+                    self.assertNotIn(srv.control_token, raw_ui_fn.decode("utf-8"))
+
+                # Public IP, LAN IP, mixed untrusted X-Forwarded-For, or malformed IP -> 403 loopback_only & zero token!
+                for bad_xff in ("203.0.113.5", "192.168.1.50", "100.64.10.20, 203.0.113.5", "not-an-ip"):
+                    st_bad, _, raw_bad = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/mirrors",
+                        host_header=ts_host,
+                        headers={**ts_auth_hdrs, "X-Forwarded-For": bad_xff},
+                    )
+                    self.assertEqual(st_bad, 403, f"Expected 403 for X-Forwarded-For={bad_xff!r}")
+                    self.assertEqual(json.loads(raw_bad.decode("utf-8"))["error"]["code"], "loopback_only")
+
+                    st_ui_bad, _, raw_ui_bad = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/dashboard",
+                        host_header=ts_host,
+                        headers={"X-Forwarded-For": bad_xff},
+                    )
+                    self.assertEqual(st_ui_bad, 200)
+                    self.assertNotIn(srv.control_token, raw_ui_bad.decode("utf-8"))
+
+                # Loopback peer + Host: *.ts.net with NO X-Forwarded-For / X-Real-IP MUST fail closed
+                # (prevents local reverse proxy/tunnel that strips forwarding headers from passing!).
+                for path in (
+                    "/v1/control/mirrors",
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_no_xff, _, raw_no_xff = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        path,
+                        host_header=ts_host,
+                        headers={"X-Privacy-Control-Token": srv.control_token},
+                    )
+                    self.assertEqual(st_no_xff, 403, f"Missing X-Forwarded-For must be 403 on {path}")
+                    self.assertEqual(
+                        json.loads(raw_no_xff.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                for ui_path in ("/dashboard", "/setup"):
+                    st_ui_no_xff, _, raw_ui_no_xff = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        ui_path,
+                        host_header=ts_host,
+                    )
+                    self.assertEqual(st_ui_no_xff, 200)
+                    self.assertNotIn(srv.control_token, raw_ui_no_xff.decode("utf-8"))
+
+                # Funnel + remote XFF MUST return 403 loopback_only on all control/audit read endpoints!
+                funnel_remote_hdrs = {
+                    "Tailscale-Funnel-Request": "?1",
+                    "X-Forwarded-For": "203.0.113.5",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                for guarded_read_path in (
+                    "/v1/control/state",
+                    "/v1/control/capabilities",
+                    "/v1/control/models/probe",
+                    "/v1/audit/recent",
+                ):
+                    st_fn_rd, _, raw_fn_rd = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        guarded_read_path,
+                        host_header=ts_host,
+                        headers=funnel_remote_hdrs,
+                    )
+                    self.assertEqual(
+                        st_fn_rd,
+                        403,
+                        f"Funnel must return 403 on {guarded_read_path}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_fn_rd.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                # Direct loopback peer with chained remote IP in X-Forwarded-For or Funnel header -> 403!
+                for bad_loopback_hdrs in (
+                    {"X-Forwarded-For": "127.0.0.1, 203.0.113.5"},
+                    {"Tailscale-Funnel-Request": "?1"},
+                    {"Forwarded": "for=127.0.0.1"},
+                ):
+                    st_lb, _, raw_lb = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/state",
+                        headers=bad_loopback_hdrs,
+                    )
+                    self.assertEqual(
+                        st_lb,
+                        403,
+                        f"Loopback guard must reject {bad_loopback_hdrs!r}",
+                    )
+                    self.assertEqual(
+                        json.loads(raw_lb.decode("utf-8"))["error"]["code"],
+                        "loopback_only",
+                    )
+
+                    st_lb_ui, _, raw_lb_ui = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/dashboard",
+                        headers=bad_loopback_hdrs,
+                    )
+                    self.assertEqual(st_lb_ui, 200)
+                    self.assertNotIn(srv.control_token, raw_lb_ui.decode("utf-8"))
+
+                # Duplicate X-Forwarded-For headers MUST be rejected by both loopback and tailnet guards.
+                import socket as _socket
+
+                with _socket.create_connection(("127.0.0.1", srv.port), timeout=5.0) as sock:
+                    req_raw = (
+                        f"GET /v1/control/state HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"X-Forwarded-For: 127.0.0.1\r\n"
+                        f"X-Forwarded-For: 127.0.0.1\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(req_raw)
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+                    self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
+                    self.assertIn("loopback_only", raw_resp)
+
 
 if __name__ == "__main__":
     unittest.main()
