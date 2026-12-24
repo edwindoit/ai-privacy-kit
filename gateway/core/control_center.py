@@ -2434,18 +2434,23 @@ def compute_recommendations(
 
     # 3. Private Files blocked completely -> offer Local LLM (0 cloud bytes) or ZDR.
     if settings.strict_file_policy == "block_and_notify":
-        if str(settings.local_chat_url or "").strip():
+        has_local_chat = bool(str(settings.local_chat_url or "").strip())
+        if has_local_chat:
             detail_strict = (
                 "Now: questions touching health, tax, or legal notes are blocked with no answer. "
                 "-> With this upgrade: switch to Local LLM (0 cloud bytes) or a Zero-Data-Retention API "
                 "so private notes can be answered safely on your device."
             )
+            action_label_strict: str | None = "Switch to Local LLM (0 cloud bytes)"
+            patch_strict: dict[str, Any] | None = {"strict_file_policy": "auto_local"}
         else:
             detail_strict = (
                 "Now: questions touching health, tax, or legal notes are blocked with no answer. "
                 "-> With this upgrade: connect a Local LLM (0 cloud bytes) or turn on a "
                 "Zero-Data-Retention API so private notes can be answered safely."
             )
+            action_label_strict = None
+            patch_strict = None
         recs.append(
             {
                 "id": "strict_files_use_local_llm",
@@ -2455,8 +2460,8 @@ def compute_recommendations(
                 "title": "Private Files are blocked completely",
                 "detail": detail_strict,
                 "impact": "Lets you get answers from private notes with 0 bytes sent to standard cloud AI.",
-                "action_label": "Switch to Local LLM (0 cloud bytes)",
-                "patch": {"strict_file_policy": "auto_local"},
+                "action_label": action_label_strict,
+                "patch": patch_strict,
             }
         )
 

@@ -199,6 +199,13 @@ _PREVIEW_ALLOWED_EXTS: frozenset[str] = frozenset({".md", ".markdown", ".txt", "
 _ABS_PATH_SCRUB_RE = re.compile(
     r"(?:[A-Za-z]:\\[^\s'\"<>|]+|~\/[^\s'\"<>|]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]*)"
 )
+_LOCAL_PATH_REDACTED_MARKER = "[LOCAL_PATH_REDACTED]"
+_LOCAL_PATH_REDACTED_CI_RE = re.compile(r"\[local_path_redacted\]", re.IGNORECASE)
+_ALLOWED_ACTIVITY_SENSITIVITIES: frozenset[str] = frozenset(
+    {"strict", "high", "medium", "low", "public", "unknown"}
+)
+_SAFE_ACTIVITY_ENTITY_LABEL_RE = re.compile(r"^[A-Z0-9_.-]{1,32}$")
+_MAX_ACTIVITY_ENTITY_LABELS = 64
 _STRICT_GROUP_ORDER: tuple[str, ...] = ("health", "tax_payroll", "legal_hr", "personal", "other")
 _SECRET_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -783,6 +790,31 @@ def _extract_audit_session_id(entry: Mapping[str, Any]) -> str:
     return ""
 
 
+def _truncate_activity_text(text: str, *, max_length: int) -> str:
+    """Apply `sanitize_audit_text` and cap length without slicing `[LOCAL_PATH_REDACTED]`."""
+    cleaned = sanitize_audit_text(text, max_length=0)
+    if max_length <= 0 or len(cleaned) <= max_length:
+        return cleaned
+    marker = _LOCAL_PATH_REDACTED_MARKER
+    cut = max(1, max_length - 3)
+    for match in re.finditer(re.escape(marker), cleaned):
+        if match.start() < cut < match.end():
+            if match.start() == 0:
+                return marker if len(marker) <= max_length else ""
+            cut = match.start()
+            break
+    prefix = cleaned[:cut].rstrip()
+    if not prefix:
+        return marker if len(marker) <= max_length else ""
+    return prefix + "..."
+
+
+def _normalize_activity_sensitivity(raw: Any) -> str:
+    """Restrict activity sensitivity strings to the known allowlist."""
+    val = str(raw or "").strip().lower()
+    return val if val in _ALLOWED_ACTIVITY_SENSITIVITIES else "unknown"
+
+
 def _scrub_mirror_warning(
     raw: Any,
     *,
@@ -818,14 +850,14 @@ def _scrub_mirror_warning(
     scrubbed = text
     re_flags = re.IGNORECASE if sys.platform == "darwin" else 0
     for r_str in unique_roots:
-        scrubbed = re.sub(re.escape(r_str), "[LOCAL_PATH_REDACTED]", scrubbed, flags=re_flags)
-    scrubbed = _ABS_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", scrubbed)
+        scrubbed = re.sub(re.escape(r_str), _LOCAL_PATH_REDACTED_MARKER, scrubbed, flags=re_flags)
+    scrubbed = _ABS_PATH_SCRUB_RE.sub(_LOCAL_PATH_REDACTED_MARKER, scrubbed)
     scrubbed = re.sub(
         r"(?:\[LOCAL_PATH_REDACTED\])+(?:/\[LOCAL_PATH_REDACTED\])*",
-        "[LOCAL_PATH_REDACTED]",
+        _LOCAL_PATH_REDACTED_MARKER,
         scrubbed,
     )
-    return sanitize_audit_text(scrubbed, max_length=240)
+    return _truncate_activity_text(scrubbed, max_length=240)
 
 
 def _classify_strict_group(relpath: str) -> str:
@@ -2865,6 +2897,110 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ),
         )
 
+    def _scrub_activity_field(self, raw: Any, *, max_length: int = 240) -> str:
+        """Scrub host paths/secrets FIRST, then cap length without splitting `[LOCAL_PATH_REDACTED]`."""
+        if raw is None:
+            return ""
+        text = str(raw)
+        if not text.strip():
+            return ""
+        scrubbed = self._scrub_warning(text)
+        if not scrubbed:
+            return ""
+        scrubbed = _LOCAL_PATH_REDACTED_CI_RE.sub(_LOCAL_PATH_REDACTED_MARKER, scrubbed)
+        return _truncate_activity_text(scrubbed, max_length=max_length)
+
+    def _sanitize_activity_count_map(
+        self,
+        raw: Any,
+        *,
+        max_keys: int = _MAX_ACTIVITY_ENTITY_LABELS,
+    ) -> dict[str, int]:
+        """Scrub entity-count labels, reject invalid/path-like keys and bad counts, and cap distinct labels."""
+        if not isinstance(raw, Mapping) or max_keys <= 0:
+            return {}
+        out: dict[str, int] = {}
+        for raw_k, raw_v in raw.items():
+            if not isinstance(raw_k, str):
+                continue
+            if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v <= 0:
+                continue
+            scrubbed = self._scrub_warning(raw_k)
+            if not scrubbed or "_REDACTED]" in scrubbed:
+                continue
+            lbl = scrubbed.strip().upper()
+            if not _SAFE_ACTIVITY_ENTITY_LABEL_RE.fullmatch(lbl):
+                continue
+            if lbl in out:
+                out[lbl] += raw_v
+            elif len(out) < max_keys:
+                out[lbl] = raw_v
+        return out
+
+    def _prepare_activity_entries(
+        self,
+        raw_entries: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Return shallow copies of audit entries with host paths scrubbed before analytics truncation."""
+        prepared: list[dict[str, Any]] = []
+        for raw in raw_entries:
+            if not isinstance(raw, Mapping):
+                continue
+            entry = dict(raw)
+            if isinstance(entry.get("selected_model"), str):
+                entry["selected_model"] = self._scrub_activity_field(
+                    entry["selected_model"], max_length=96
+                )
+            if isinstance(entry.get("leaves_machine_summary"), str):
+                entry["leaves_machine_summary"] = self._scrub_activity_field(
+                    entry["leaves_machine_summary"], max_length=240
+                )
+            if isinstance(entry.get("provider_ids"), list):
+                entry["provider_ids"] = [
+                    clean
+                    for p in entry["provider_ids"]
+                    if isinstance(p, str)
+                    and (clean := self._scrub_activity_field(p, max_length=48))
+                ]
+            if isinstance(entry.get("warnings"), list):
+                entry["warnings"] = [
+                    clean
+                    for w in entry["warnings"]
+                    if isinstance(w, str)
+                    and (clean := self._scrub_activity_field(w, max_length=180))
+                ]
+            routing_raw = entry.get("routing")
+            if isinstance(routing_raw, Mapping):
+                routing_copy = dict(routing_raw)
+                bt_raw = routing_copy.get("blocked_tiers")
+                if isinstance(bt_raw, Mapping):
+                    routing_copy["blocked_tiers"] = {
+                        clean_k: self._scrub_activity_field(bt_v, max_length=140)
+                        for bt_k, bt_v in bt_raw.items()
+                        if (clean_k := self._scrub_activity_field(bt_k, max_length=40))
+                    }
+                entry["routing"] = routing_copy
+            calls_raw = entry.get("provider_calls_metadata")
+            if isinstance(calls_raw, Sequence) and not isinstance(calls_raw, (str, bytes)):
+                calls_copy: list[Any] = []
+                for call in calls_raw:
+                    if isinstance(call, Mapping):
+                        c_copy = dict(call)
+                        if isinstance(c_copy.get("product"), str):
+                            c_copy["product"] = self._scrub_activity_field(
+                                c_copy["product"], max_length=32
+                            )
+                        if isinstance(c_copy.get("provider_id"), str):
+                            c_copy["provider_id"] = self._scrub_activity_field(
+                                c_copy["provider_id"], max_length=48
+                            )
+                        calls_copy.append(c_copy)
+                    else:
+                        calls_copy.append(call)
+                entry["provider_calls_metadata"] = calls_copy
+            prepared.append(entry)
+        return prepared
+
     def _invalidate_mirrors_cache(self) -> None:
         """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
         self._state.invalidate_mirrors_cache()
@@ -3366,10 +3502,16 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 b["sent_turns"] += 1
             for k, v in perm_counts.items():
                 if v > 0:
-                    b["permanently_removed"][k] = b["permanently_removed"].get(k, 0) + v
+                    if k in b["permanently_removed"]:
+                        b["permanently_removed"][k] += v
+                    elif len(b["permanently_removed"]) < _MAX_ACTIVITY_ENTITY_LABELS:
+                        b["permanently_removed"][k] = v
             for k, v in rev_counts.items():
                 if v > 0:
-                    b["reversibly_masked"][k] = b["reversibly_masked"].get(k, 0) + v
+                    if k in b["reversibly_masked"]:
+                        b["reversibly_masked"][k] += v
+                    elif len(b["reversibly_masked"]) < _MAX_ACTIVITY_ENTITY_LABELS:
+                        b["reversibly_masked"][k] = v
             if model and model not in b["models"]:
                 b["models"].append(model)
             if product and product not in b["products"]:
@@ -3413,38 +3555,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         hidden_items.append(dict(hi))
 
             ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
-            model = self._scrub_warning(
-                sanitize_audit_text(str(ev.get("selected_model") or ""), max_length=96)
-            )
+            model = self._scrub_activity_field(ev.get("selected_model") or "", max_length=96)
             verdict = sanitize_audit_text(str(ev.get("verdict") or "unknown"), max_length=32)
-            product = self._scrub_warning(
-                sanitize_audit_text(str(ev.get("product") or ""), max_length=32)
-            )
-            sensitivity = sanitize_audit_text(
-                str(ev.get("sensitivity") or "unknown"), max_length=24
-            ).lower()
+            product = self._scrub_activity_field(ev.get("product") or "", max_length=32)
+            sensitivity = _normalize_activity_sensitivity(ev.get("sensitivity"))
             bytes_out = _safe_nonneg_int(ev.get("bytes_outbound", 0))
             private_msgs_filtered = _safe_nonneg_int(ev.get("private_messages_filtered", 0))
             table_rows_local = _safe_nonneg_int(ev.get("table_rows_kept_local", 0))
-            raw_perm = ev.get("permanently_removed")
-            perm_map: dict[str, int] = {}
-            if isinstance(raw_perm, Mapping):
-                for k, v in raw_perm.items():
-                    cnt = _safe_nonneg_int(v)
-                    lbl = sanitize_audit_text(str(k), max_length=32).upper()
-                    if lbl and cnt > 0:
-                        perm_map[lbl] = perm_map.get(lbl, 0) + cnt
-            raw_rev = ev.get("reversibly_masked")
-            rev_map: dict[str, int] = {}
-            if isinstance(raw_rev, Mapping):
-                for k, v in raw_rev.items():
-                    cnt = _safe_nonneg_int(v)
-                    lbl = sanitize_audit_text(str(k), max_length=32).upper()
-                    if lbl and cnt > 0:
-                        rev_map[lbl] = rev_map.get(lbl, 0) + cnt
+            perm_map = self._sanitize_activity_count_map(ev.get("permanently_removed"))
+            rev_map = self._sanitize_activity_count_map(ev.get("reversibly_masked"))
             items_prot = _safe_nonneg_int(ev.get("items_protected", 0))
             leak_ok = bool(ev.get("leak_guard_passed", True))
-            clean_summary = self._scrub_warning(ev.get("summary") or "")
+            clean_summary = self._scrub_activity_field(ev.get("summary") or "", max_length=240)
 
             event_record: dict[str, Any] = {
                 "trace_id": tid,
@@ -3501,27 +3623,25 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             hidden_items = [
                 dict(hi) for hi in (sh.get("hidden_items") or ()) if isinstance(hi, Mapping)
             ]
-            perm_map: dict[str, int] = {}
-            rev_map: dict[str, int] = {}
+            raw_perm_counts: dict[str, int] = {}
+            raw_rev_counts: dict[str, int] = {}
             for hi in hidden_items:
-                lbl = sanitize_audit_text(str(hi.get("label") or ""), max_length=32).upper()
-                if not lbl:
+                raw_lbl = hi.get("label")
+                if not isinstance(raw_lbl, str) or not raw_lbl.strip():
                     continue
                 if str(hi.get("action") or "masked").lower() == "stripped":
-                    perm_map[lbl] = perm_map.get(lbl, 0) + 1
+                    raw_perm_counts[raw_lbl] = raw_perm_counts.get(raw_lbl, 0) + 1
                 else:
-                    rev_map[lbl] = rev_map.get(lbl, 0) + 1
+                    raw_rev_counts[raw_lbl] = raw_rev_counts.get(raw_lbl, 0) + 1
+            perm_map = self._sanitize_activity_count_map(raw_perm_counts)
+            rev_map = self._sanitize_activity_count_map(raw_rev_counts)
             items_prot = sum(perm_map.values()) + sum(rev_map.values())
             bytes_out = _safe_nonneg_int(sh.get("bytes_outbound", 0))
             ts = sanitize_audit_text(str(sh.get("timestamp") or ""), max_length=40)
-            model = self._scrub_warning(
-                sanitize_audit_text(str(sh.get("model") or ""), max_length=96)
-            )
-            product = self._scrub_warning(
-                sanitize_audit_text(str(sh.get("product") or "connector"), max_length=32)
-            )
+            model = self._scrub_activity_field(sh.get("model") or "", max_length=96)
+            product = self._scrub_activity_field(sh.get("product") or "connector", max_length=32)
             verdict = "kept_local" if bytes_out == 0 else "airlock_cloud"
-            clean_summary = self._scrub_warning(sh.get("summary") or "")
+            clean_summary = self._scrub_activity_field(sh.get("summary") or "", max_length=240)
 
             event_record = {
                 "trace_id": ev_id,
@@ -3607,9 +3727,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
         eff_entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
+        prepared_entries = self._prepare_activity_entries(eff_entries)
         full_analytics = compute_dashboard_analytics(
-            eff_entries,
-            max_events=len(eff_entries) if eff_entries else 1,
+            prepared_entries,
+            max_events=len(prepared_entries) if prepared_entries else 1,
         )
         all_recent = list(full_analytics.get("recent_events") or ())
         total_events = len(all_recent)
@@ -3618,12 +3739,80 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         for ev in all_recent[offset : offset + limit]:
             if isinstance(ev, Mapping):
                 ev_copy = dict(ev)
+                if "selected_model" in ev_copy:
+                    ev_copy["selected_model"] = self._scrub_activity_field(
+                        ev_copy.get("selected_model") or "", max_length=96
+                    )
+                if "product" in ev_copy:
+                    ev_copy["product"] = self._scrub_activity_field(
+                        ev_copy.get("product") or "", max_length=32
+                    )
+                if "sensitivity" in ev_copy:
+                    ev_copy["sensitivity"] = _normalize_activity_sensitivity(
+                        ev_copy.get("sensitivity")
+                    )
+                if isinstance(ev_copy.get("providers"), list):
+                    ev_copy["providers"] = [
+                        clean_p
+                        for p in ev_copy["providers"]
+                        if (clean_p := self._scrub_activity_field(p, max_length=48))
+                    ]
+                if isinstance(ev_copy.get("blocked_tiers"), Mapping):
+                    ev_copy["blocked_tiers"] = {
+                        clean_k: self._scrub_activity_field(bt_v, max_length=140)
+                        for bt_k, bt_v in ev_copy["blocked_tiers"].items()
+                        if (clean_k := self._scrub_activity_field(bt_k, max_length=40))
+                    }
                 if "summary" in ev_copy:
-                    ev_copy["summary"] = self._scrub_warning(ev_copy.get("summary") or "")
+                    ev_copy["summary"] = self._scrub_activity_field(
+                        ev_copy.get("summary") or "", max_length=240
+                    )
                 if isinstance(ev_copy.get("warnings"), list):
-                    ev_copy["warnings"] = [self._scrub_warning(w) for w in ev_copy["warnings"]]
+                    ev_copy["warnings"] = [
+                        clean_w
+                        for w in ev_copy["warnings"]
+                        if (clean_w := self._scrub_activity_field(w, max_length=180))
+                    ]
+                if "permanently_removed" in ev_copy:
+                    ev_copy["permanently_removed"] = self._sanitize_activity_count_map(
+                        ev_copy.get("permanently_removed")
+                    )
+                if "reversibly_masked" in ev_copy:
+                    ev_copy["reversibly_masked"] = self._sanitize_activity_count_map(
+                        ev_copy.get("reversibly_masked")
+                    )
                 scrubbed_recent.append(ev_copy)
         analytics_out["recent_events"] = scrubbed_recent
+        for agg_key, max_len in (("by_product", 32), ("by_provider", 48)):
+            raw_agg = analytics_out.get(agg_key)
+            if isinstance(raw_agg, Mapping):
+                reagg: dict[str, int] = {}
+                for k, v in raw_agg.items():
+                    cnt = _safe_nonneg_int(v)
+                    if cnt <= 0:
+                        continue
+                    clean_k = self._scrub_activity_field(k, max_length=max_len)
+                    if clean_k:
+                        reagg[clean_k] = reagg.get(clean_k, 0) + cnt
+                analytics_out[agg_key] = reagg
+        raw_by_sens = analytics_out.get("by_sensitivity")
+        if isinstance(raw_by_sens, Mapping):
+            reagg_sens: dict[str, int] = {}
+            for k, v in raw_by_sens.items():
+                cnt = _safe_nonneg_int(v)
+                if cnt <= 0:
+                    continue
+                norm_s = _normalize_activity_sensitivity(k)
+                reagg_sens[norm_s] = reagg_sens.get(norm_s, 0) + cnt
+            analytics_out["by_sensitivity"] = reagg_sens
+        if "permanently_removed_by_type" in analytics_out:
+            analytics_out["permanently_removed_by_type"] = self._sanitize_activity_count_map(
+                analytics_out.get("permanently_removed_by_type")
+            )
+        if "reversibly_masked_by_type" in analytics_out:
+            analytics_out["reversibly_masked_by_type"] = self._sanitize_activity_count_map(
+                analytics_out.get("reversibly_masked_by_type")
+            )
         analytics_out["total_events"] = total_events
         analytics_out["limit"] = limit
         analytics_out["offset"] = offset

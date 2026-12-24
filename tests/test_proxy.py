@@ -4373,6 +4373,325 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_activity_scrubs_host_paths_on_all_fields_and_aggregates(self) -> None:
+        from gateway.core.proxy import _truncate_activity_text
+
+        # Truncation helper must never split [LOCAL_PATH_REDACTED].
+        split_candidate = "prefix-model-name [LOCAL_PATH_REDACTED] trailing-info"
+        capped = _truncate_activity_text(split_candidate, max_length=28)
+        self.assertLessEqual(len(capped), 28)
+        self.assertNotIn("[LOCAL_PA", capped)
+        self.assertEqual(capped, "prefix-model-name...")
+        exact_marker = _truncate_activity_text("[LOCAL_PATH_REDACTED] trailing", max_length=22)
+        self.assertEqual(exact_marker, "[LOCAL_PATH_REDACTED]")
+
+        with tempfile.TemporaryDirectory() as td:
+            spaced_root = Path(td) / "My Private Workspace"
+            spaced_root.mkdir(parents=True, exist_ok=True)
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+                mirrors_root=spaced_root,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                auth_hdrs = {"X-Privacy-Control-Token": srv.control_token}
+                user_root = "/".join(["", "Users", "alice", "private-models"])
+                model_path = f"{user_root}/qwen.gguf"
+                product_path = f"{user_root}/product-runner"
+                provider_path = f"{user_root}/provider-local"
+                blocked_path = f"{user_root}/blocked-tier.gguf"
+                spaced_model = str(spaced_root / "models" / "secret-weights.gguf")
+                spaced_product = str(spaced_root / "tools" / "secret-product-tool")
+                spaced_provider = str(spaced_root / "providers" / "secret-provider")
+
+                dec1 = RoutingDecision(
+                    tier=Tier.TIER_1_LOCAL,
+                    preset=Preset.LOCAL,
+                    reason="Local path model",
+                    leaves_machine_summary=f"Used {model_path} locally.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=SensitivityLevel.STRICT,
+                    selected_model=model_path,
+                    blocked_tiers={"tier3a_airlock": f"Blocked cloud fallback for {blocked_path}"},
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_path_1",
+                        trace_id="tr_path_1",
+                        timestamp_iso="2026-12-24T11:00:00Z",
+                        routing=dec1,
+                        outcome="ok",
+                        egress_bytes=0,
+                        latency_ms=10.0,
+                        warnings=[f"Fallback skipped {blocked_path}"],
+                        provider_calls_metadata=[
+                            {
+                                "session_id": "sess_path_scrub_01",
+                                "product": product_path,
+                                "provider_id": provider_path,
+                            }
+                        ],
+                    )
+                )
+
+                # Second entry with a space-containing known_root longer than field truncation limits.
+                dec2 = RoutingDecision(
+                    tier=Tier.TIER_1_LOCAL,
+                    preset=Preset.LOCAL,
+                    reason="Space-root path model",
+                    leaves_machine_summary=f"Ran {spaced_model} locally.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.0,
+                    detected_sensitivity=SensitivityLevel.HIGH,
+                    selected_model=spaced_model,
+                    blocked_tiers={"tier1_local": f"Checked {spaced_model}"},
+                )
+                srv.ledger.record(
+                    build_audit_record(
+                        request_id="req_path_2",
+                        trace_id="tr_path_2",
+                        timestamp_iso="2026-12-24T11:01:00Z",
+                        routing=dec2,
+                        outcome="ok",
+                        egress_bytes=0,
+                        latency_ms=9.0,
+                        provider_calls_metadata=[
+                            {
+                                "session_id": "sess_path_scrub_01",
+                                "product": spaced_product,
+                                "provider_id": spaced_provider,
+                            }
+                        ],
+                    )
+                )
+
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity", headers=auth_hdrs
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+                raw_text = raw.decode("utf-8")
+
+                # Zero raw path fragments anywhere in the entire payload (threads OR analytics).
+                for forbidden in (
+                    "alice",
+                    "private-models",
+                    "qwen.gguf",
+                    "product-runner",
+                    "provider-local",
+                    "blocked-tier.gguf",
+                    "My Private Workspace",
+                    "secret-weights.gguf",
+                    "secret-product-tool",
+                    "secret-provider",
+                ):
+                    self.assertNotIn(forbidden, raw_text)
+
+                act = json.loads(raw_text)
+                analytics = act["analytics"]
+                self.assertEqual(analytics["by_product"], {"[LOCAL_PATH_REDACTED]": 2})
+                self.assertEqual(analytics["by_provider"], {"[LOCAL_PATH_REDACTED]": 2})
+                self.assertEqual(len(analytics["recent_events"]), 2)
+                for ev in analytics["recent_events"]:
+                    self.assertEqual(ev["selected_model"], "[LOCAL_PATH_REDACTED]")
+                    self.assertEqual(ev["product"], "[LOCAL_PATH_REDACTED]")
+                    self.assertEqual(ev["providers"], ["[LOCAL_PATH_REDACTED]"])
+                    for bt_val in ev["blocked_tiers"].values():
+                        self.assertIn("[LOCAL_PATH_REDACTED]", bt_val)
+
+                self.assertEqual(len(act["threads"]), 1)
+                thread = act["threads"][0]
+                self.assertEqual(thread["models"], ["[LOCAL_PATH_REDACTED]"])
+                self.assertEqual(thread["products"], ["[LOCAL_PATH_REDACTED]"])
+                for tev in thread["events"]:
+                    self.assertEqual(tev["selected_model"], "[LOCAL_PATH_REDACTED]")
+                    self.assertEqual(tev["product"], "[LOCAL_PATH_REDACTED]")
+            finally:
+                srv.shutdown()
+
+    def test_activity_sanitizes_count_maps_caps_labels_and_allowlists_sensitivity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ledger_path = Path(td) / "audit.v2.jsonl"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                default_preset=Preset.SAFE_FRONTIER,
+                audit_ledger_path=ledger_path,
+            )
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                auth_hdrs = {"X-Privacy-Control-Token": srv.control_token}
+                bad_path_key = "/".join(["", "Users", "alice", "secret-counts.txt"])
+                corrupt_sens = "/".join(["", "Users", "alice", "corrupt-sens"])
+
+                oversized_rev: dict[str, Any] = {
+                    bad_path_key: 4,
+                    "../etc/passwd": 2,
+                    "SPACE KEY": 3,
+                    "A" * 40: 2,
+                    "BOOL_TRUE": True,
+                    "BOOL_FALSE": False,
+                    "NEG_VAL": -7,
+                    "ZERO_VAL": 0,
+                    "FLOAT_VAL": 2.5,
+                    "STR_VAL": "9",
+                    "person": 2,
+                    "PERSON": 3,
+                    "EU.IBAN-1": 1,
+                }
+                oversized_rev.update({f"REV_{i:03d}": 1 for i in range(105)})
+                oversized_perm: dict[str, Any] = {
+                    bad_path_key: 5,
+                    "SECRET": 2,
+                    "BAD_BOOL": True,
+                    "NEG_PERM": -3,
+                }
+                oversized_perm.update({f"PERM_{i:03d}": 1 for i in range(105)})
+
+                # Write corrupted/oversized audit entries directly to the ledger JSONL.
+                corrupt_entry_1 = {
+                    "schema_version": "gateway_audit.v2",
+                    "trace_id": "tr_corrupt_1",
+                    "request_id": "req_corrupt_1",
+                    "timestamp": "2026-12-24T12:00:00Z",
+                    "pipeline_name": "privacy_proxy_v2",
+                    "preset": "local",
+                    "selected_tier": "tier1_local",
+                    "sensitivity": corrupt_sens,
+                    "selected_model": "local-reader",
+                    "status": "ok",
+                    "bytes_outbound": 0,
+                    "leak_guard_passed": True,
+                    "entities_masked_counts": oversized_rev,
+                    "provider_calls_metadata": [
+                        {
+                            "session_id": "sess_corrupt_01",
+                            "product": "private_connector",
+                            "permanently_removed_counts": oversized_perm,
+                        }
+                    ],
+                }
+                # Two more entries on the SAME thread with 40 disjoint valid labels each (80 total > 64 cap).
+                thread_cap_entry_1 = {
+                    "schema_version": "gateway_audit.v2",
+                    "trace_id": "tr_cap_1",
+                    "request_id": "req_cap_1",
+                    "timestamp": "2026-12-24T12:01:00Z",
+                    "pipeline_name": "privacy_proxy_v2",
+                    "preset": "local",
+                    "selected_tier": "tier1_local",
+                    "sensitivity": "HIGH",
+                    "selected_model": "local-reader",
+                    "status": "ok",
+                    "bytes_outbound": 0,
+                    "leak_guard_passed": True,
+                    "entities_masked_counts": {f"TA_{i:02d}": 1 for i in range(40)},
+                    "provider_calls_metadata": [
+                        {
+                            "session_id": "sess_cap_thread_02",
+                            "product": "private_connector",
+                            "permanently_removed_counts": {f"PA_{i:02d}": 1 for i in range(40)},
+                        }
+                    ],
+                }
+                thread_cap_entry_2 = {
+                    "schema_version": "gateway_audit.v2",
+                    "trace_id": "tr_cap_2",
+                    "request_id": "req_cap_2",
+                    "timestamp": "2026-12-24T12:02:00Z",
+                    "pipeline_name": "privacy_proxy_v2",
+                    "preset": "local",
+                    "selected_tier": "tier1_local",
+                    "sensitivity": "bogus_level_xyz",
+                    "selected_model": "local-reader",
+                    "status": "ok",
+                    "bytes_outbound": 0,
+                    "leak_guard_passed": True,
+                    "entities_masked_counts": {f"TB_{i:02d}": 1 for i in range(40)},
+                    "provider_calls_metadata": [
+                        {
+                            "session_id": "sess_cap_thread_02",
+                            "product": "private_connector",
+                            "permanently_removed_counts": {f"PB_{i:02d}": 1 for i in range(40)},
+                        }
+                    ],
+                }
+                ledger_path.write_text(
+                    "\n".join(
+                        json.dumps(e)
+                        for e in (corrupt_entry_1, thread_cap_entry_1, thread_cap_entry_2)
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/activity", headers=auth_hdrs
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+                raw_text = raw.decode("utf-8")
+
+                # Zero path/corrupt sensitivity fragments anywhere in response.
+                for forbidden in (
+                    "alice",
+                    "secret-counts.txt",
+                    "corrupt-sens",
+                    "etc/passwd",
+                    "SPACE KEY",
+                    "bogus_level_xyz",
+                ):
+                    self.assertNotIn(forbidden, raw_text)
+
+                act = json.loads(raw_text)
+                analytics = act["analytics"]
+                allowed_sens = {"strict", "high", "medium", "low", "public", "unknown"}
+                self.assertTrue(set(analytics["by_sensitivity"].keys()).issubset(allowed_sens))
+                self.assertLessEqual(len(analytics["permanently_removed_by_type"]), 64)
+                self.assertLessEqual(len(analytics["reversibly_masked_by_type"]), 64)
+
+                safe_label_re = re.compile(r"^[A-Z0-9_.-]{1,32}$")
+                for ev in analytics["recent_events"]:
+                    self.assertIn(ev["sensitivity"], allowed_sens)
+                    self.assertLessEqual(len(ev["permanently_removed"]), 64)
+                    self.assertLessEqual(len(ev["reversibly_masked"]), 64)
+                    for m in (ev["permanently_removed"], ev["reversibly_masked"]):
+                        for k, v in m.items():
+                            self.assertRegex(k, safe_label_re)
+                            self.assertIsInstance(v, int)
+                            self.assertNotIsInstance(v, bool)
+                            self.assertGreater(v, 0)
+
+                by_key = {t["thread_key"]: t for t in act["threads"]}
+                corrupt_t = by_key["sess_corrupt_01"]
+                self.assertEqual(corrupt_t["sensitivities"], [])
+                self.assertEqual(corrupt_t["events"][0]["sensitivity"], "unknown")
+                self.assertEqual(len(corrupt_t["permanently_removed"]), 64)
+                self.assertEqual(len(corrupt_t["reversibly_masked"]), 64)
+                self.assertEqual(len(corrupt_t["events"][0]["permanently_removed"]), 64)
+                self.assertEqual(len(corrupt_t["events"][0]["reversibly_masked"]), 64)
+                self.assertEqual(corrupt_t["reversibly_masked"]["PERSON"], 5)
+                self.assertEqual(corrupt_t["reversibly_masked"]["EU.IBAN-1"], 1)
+                self.assertEqual(corrupt_t["permanently_removed"]["SECRET"], 2)
+                for bad_k in ("BOOL_TRUE", "BOOL_FALSE", "NEG_VAL", "ZERO_VAL", "FLOAT_VAL", "STR_VAL"):
+                    self.assertNotIn(bad_k, corrupt_t["reversibly_masked"])
+
+                cap_t = by_key["sess_cap_thread_02"]
+                self.assertEqual(cap_t["sensitivities"], ["high"])
+                self.assertEqual([ev["sensitivity"] for ev in cap_t["events"]], ["high", "unknown"])
+                # Thread-level aggregated maps must also enforce the 64-key cap (40 + 40 -> capped at 64).
+                self.assertEqual(len(cap_t["permanently_removed"]), 64)
+                self.assertEqual(len(cap_t["reversibly_masked"]), 64)
+                self.assertEqual(len(cap_t["permanently_removed_counts"]), 64)
+                self.assertEqual(len(cap_t["reversibly_masked_counts"]), 64)
+            finally:
+                srv.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

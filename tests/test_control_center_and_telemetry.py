@@ -501,6 +501,18 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(by_id_block["strict_files_use_local_llm"]["patch"], {"strict_file_policy": "auto_local"})
         self.assertIn("Local LLM (0 cloud bytes)", by_id_block["strict_files_use_local_llm"]["detail"])
 
+        # 3b. When local_chat_url is empty, strict_files_use_local_llm sets patch=None (opens config instead of blind switch)
+        s_block_strict_no_local = ControlCenterSettings(
+            strict_file_policy="block_and_notify",
+            local_chat_url="",
+            custom_strip_terms=("ProjectKestrel",),
+        )
+        recs_block_no_local = compute_recommendations({}, s_block_strict_no_local)
+        by_id_block_no_local = {r["id"]: r for r in recs_block_no_local}
+        self.assertIn("strict_files_use_local_llm", by_id_block_no_local)
+        self.assertIsNone(by_id_block_no_local["strict_files_use_local_llm"]["patch"])
+        self.assertIn("connect a Local LLM (0 cloud bytes)", by_id_block_no_local["strict_files_use_local_llm"]["detail"])
+
         # 4. Lockdown does NOT suggest turning on Auto Masked Mirrors or Subagents
         s_lockdown = ControlCenterSettings.default_for_posture("lockdown")
         recs_lock = compute_recommendations({}, s_lockdown)
