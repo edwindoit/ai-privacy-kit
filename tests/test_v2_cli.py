@@ -1241,5 +1241,629 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertIn("blood panel", blocked_after_rotate)
 
 
+class TestConvergencePhase2FriendCli(unittest.TestCase):
+    """End-to-end tests for `mcp`, `init`, `proposals`, and CoW/Reconciler `mirror ask`."""
+
+    @staticmethod
+    def _cl_frame(obj: dict[str, Any]) -> bytes:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+    @staticmethod
+    def _parse_cl_frames(buf: bytes) -> list[dict[str, Any]]:
+        frames: list[dict[str, Any]] = []
+        pos = 0
+        while pos < len(buf):
+            sep = buf.find(b"\r\n\r\n", pos)
+            if sep == -1:
+                break
+            hdr = buf[pos:sep].decode("ascii")
+            cl = int(hdr.split(":", 1)[1].strip())
+            body_start = sep + 4
+            body = buf[body_start : body_start + cl]
+            frames.append(json.loads(body.decode("utf-8")))
+            pos = body_start + cl
+        return frames
+
+    def test_mcp_stdio_server_initialize_list_call_reload_and_framing(self) -> None:
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+        from gateway.core.control_center import ControlCenterStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            audit_path = root / "state" / "audit.v2.jsonl"
+            proj_src = root / "proj"
+            proj_src.mkdir()
+            (proj_src / "expenses.csv").write_text(
+                "category,amount\nTravel,120.50\nMeals,45.00\nTravel,79.50\n",
+                encoding="utf-8",
+            )
+
+            # Persist settings and onboard project mirror
+            cc_store = ControlCenterStore(path=settings_path)
+            cc_store.update({"posture": "balanced", "browser_interaction_mode": "read_only"})
+
+            out_onb = io.StringIO()
+            with redirect_stdout(out_onb):
+                rc_onb = v2_cli.main([
+                    "mirror", "onboard", str(proj_src),
+                    "--project-id", "demo-proj",
+                    "--profile", "code",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--no-verify-sandbox",
+                    "--json",
+                ])
+            self.assertEqual(rc_onb, 0)
+
+            # 1. Content-Length framed stdio test via build_default_mcp_server with discovered browse CLI
+            fake_driver = LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                binary_path="/fake/bin/browse",
+                summary="Synthetic OpenCode Browse CLI",
+            )
+            server = v2_cli.build_default_mcp_server(
+                settings_path=settings_path,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                audit_log_path=audit_path,
+                allow_edits=False,
+                project_ids=["demo-proj"],
+                browser_driver_info=fake_driver,
+            )
+
+            req_bytes = b"".join([
+                self._cl_frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+                self._cl_frame({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                self._cl_frame({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                self._cl_frame({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "analyze_table",
+                        "arguments": {
+                            "workspace": "demo-proj",
+                            "path": "expenses.csv",
+                            "question": "Inspect expense columns",
+                        },
+                    },
+                }),
+                self._cl_frame({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "propose_action",
+                        "arguments": {
+                            "kind": "git_commit",
+                            "title": "Commit expense report update",
+                            "command_preview": "git commit -m 'update'",
+                        },
+                    },
+                }),
+            ])
+            in_buf = io.BytesIO(req_bytes)
+            out_buf = io.BytesIO()
+            rc_srv = server.serve_stdio(stdin=in_buf, stdout=out_buf)
+            self.assertEqual(rc_srv, 0)
+            frames = self._parse_cl_frames(out_buf.getvalue())
+            by_id = {f["id"]: f for f in frames if "id" in f}
+
+            self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
+            tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
+            self.assertIn("analyze_table", tool_names)
+            self.assertIn("propose_action", tool_names)
+            self.assertIn("web_search", tool_names)
+            self.assertIn("web_fetch", tool_names)
+            self.assertIn("web_browse", tool_names)
+            self.assertNotIn("desktop_act", tool_names)  # Honestly un-bundled!
+            self.assertNotIn("sandbox_exec", tool_names)  # read_only because --allow-edits not set
+
+            table_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
+            self.assertTrue(table_payload["ok"])
+            self.assertEqual(table_payload["raw_rows_sent"], 0)
+            self.assertEqual(table_payload["mode"], "schema_only")
+
+            prop_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
+            self.assertEqual(prop_payload["error_code"], "requires_confirmation")
+            self.assertTrue(prop_payload["requires_confirmation"])
+
+            # 2. Live reload of persisted settings hides web_search without restarting server
+            cc_store.update({"web_search_policy_mode": "off"})
+            reloaded = server.handle_message({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+            assert reloaded is not None
+            reloaded_names = {t["name"] for t in reloaded["result"]["tools"]}
+            self.assertNotIn("web_search", reloaded_names)
+            self.assertNotIn("web_browse", reloaded_names)
+
+            # 3. CLI `v2_cli.main(["mcp", ...])` works cleanly in NDJSON mode + fails closed on malformed & oversized frames
+            oversized_frame = '{"jsonrpc":"2.0","id":12,"method":"ping","params":{"pad":"' + ("a" * (1024 * 1024 + 64)) + '"}}\n'
+            ndjson_in = io.StringIO(
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}) + "\n"
+                + "{not valid json\n"
+                + oversized_frame
+                + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}) + "\n"
+            )
+            ndjson_out = io.StringIO()
+            with (
+                mock.patch.object(sys, "stdin", ndjson_in),
+                mock.patch.object(sys, "stdout", ndjson_out),
+                mock.patch(
+                    "gateway.core.browser_agent.discover_local_browser_driver",
+                    return_value=LocalBrowserDriverInfo(available=False, driver_kind="none", binary_path=None, summary="none"),
+                ),
+            ):
+                rc_cli = v2_cli.main([
+                    "mcp",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--audit-log-path", str(audit_path),
+                ])
+            self.assertEqual(rc_cli, 0)
+            out_lines = [json.loads(line) for line in ndjson_out.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(out_lines), 4)
+            self.assertEqual(out_lines[0]["id"], 10)
+            self.assertEqual(out_lines[1]["error"]["code"], -32700)
+            self.assertEqual(out_lines[2]["error"]["code"], -32600)
+            self.assertEqual(out_lines[3]["id"], 11)
+
+    def test_init_wizard_loopback_probe_settings_mcp_configs_and_launchagent(self) -> None:
+        import http.server
+        import threading
+        import xml.etree.ElementTree as ET
+        from gateway.core.browser_agent import LocalBrowserDriverInfo
+
+        # 1. Verify loopback LLM probe against real ephemeral loopback mock server & reject non-loopback
+        class _ModelsHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "local-qwen-synthetic"}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _ModelsHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = int(srv.server_address[1])
+            found = v2_cli.detect_local_llm_servers(
+                timeout_s=0.5,
+                targets=[("Synthetic Local", f"http://127.0.0.1:{port}")],
+            )
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["selected_model"], "local-qwen-synthetic")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5.0)
+
+        with self.assertRaises(EgressBlockedError):
+            v2_cli.detect_local_llm_servers(targets=[("Bad", "https://api.example.com")])
+
+        # 2. Full non-interactive init with mocked probes (zero real port touches)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            # Include '&' in path to verify XML escaping in LaunchAgent plist!
+            plist_path = root / "agents & plist" / "com.ai-privacy-kit.gateway.plist"
+            sample_repo = root / "sample-repo"
+            sample_repo.mkdir()
+            (sample_repo / "README.md").write_text("# Sample Repo\nHello synthetic world.\n", encoding="utf-8")
+
+            fake_llms = [
+                {
+                    "name": "llama-server / MLX",
+                    "base_url": "http://127.0.0.1:8080",
+                    "reachable": True,
+                    "models": ["qwen-local-demo"],
+                    "selected_model": "qwen-local-demo",
+                }
+            ]
+            fake_drv = LocalBrowserDriverInfo(
+                available=False,
+                driver_kind="none",
+                binary_path=None,
+                summary="Not installed.",
+            )
+
+            out_init = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=fake_llms),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stdout(out_init),
+            ):
+                rc1 = v2_cli.main([
+                    "init",
+                    "--non-interactive",
+                    "--preset", "balanced",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--onboard", str(sample_repo),
+                    "--no-verify-sandbox",
+                    "--write-launchagent", str(plist_path),
+                    "--json",
+                ])
+            self.assertEqual(rc1, 0)
+            data1 = json.loads(out_init.getvalue())
+            self.assertEqual(data1["status"], "ok")
+            self.assertEqual(data1["settings_action"], "created")
+            self.assertEqual(data1["local_llm_url"], "http://127.0.0.1:8080")
+            self.assertEqual(data1["local_model"], "qwen-local-demo")
+            self.assertEqual(len(data1["onboarded_projects"]), 1)
+            self.assertEqual(data1["urls"]["setup"], "http://127.0.0.1:8787/setup")
+            self.assertEqual(data1["urls"]["dashboard"], "http://127.0.0.1:8787/dashboard")
+            self.assertEqual(set(data1["mcp_configs"].keys()), {"claude_code", "codex", "opencode", "t3_code_antigravity"})
+
+            # Settings file is strictly 0600
+            self.assertTrue(settings_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+
+            # LaunchAgent plist is strictly 0600 and valid XML with serve --port 8787
+            self.assertTrue(plist_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(plist_path).st_mode), 0o600)
+            plist_xml = plist_path.read_text(encoding="utf-8")
+            parsed_plist = ET.fromstring(plist_xml)
+            strings = [el.text or "" for el in parsed_plist.findall(".//string")]
+            self.assertIn("com.ai-privacy-kit.gateway", strings)
+            self.assertIn("serve", strings)
+            self.assertIn("8787", strings)
+
+            # 3. Re-running init WITHOUT --force MUST NOT clobber existing settings
+            out_keep = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stdout(out_keep),
+            ):
+                rc2 = v2_cli.main([
+                    "init",
+                    "--yes",
+                    "--preset", "maximum_privacy",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc2, 0)
+            data2 = json.loads(out_keep.getvalue())
+            self.assertEqual(data2["settings_action"], "kept_existing")
+            self.assertEqual(data2["local_model"], "qwen-local-demo")
+
+            # 4. Re-running init WITH --force updates persisted settings & plain text shows setup/dashboard URLs
+            out_force = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stdout(out_force),
+            ):
+                rc3 = v2_cli.main([
+                    "init",
+                    "--yes",
+                    "--force",
+                    "--preset", "maximum_privacy",
+                    "--local-llm-url", "http://127.0.0.1:11434",
+                    "--local-model", "llama3-local",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                ])
+            self.assertEqual(rc3, 0)
+            txt3 = out_force.getvalue()
+            self.assertIn("http://127.0.0.1:8787/setup", txt3)
+            self.assertIn("http://127.0.0.1:8787/dashboard", txt3)
+            self.assertIn("[Claude Code]", txt3)
+            self.assertIn("[Codex]", txt3)
+            self.assertIn("[OpenCode]", txt3)
+            self.assertIn("[T3 Code / Antigravity]", txt3)
+
+            # 5. Interactive TTY wizard path prompts cleanly and writes 0600 settings
+            tty_settings = root / "state-tty" / "control-center.json"
+            out_tty = io.StringIO()
+            prompts = iter(["full_assistant", "http://127.0.0.1:1234", "lmstudio-demo", ""])
+            fake_tty_stdin = mock.Mock()
+            fake_tty_stdin.isatty.return_value = True
+            with (
+                mock.patch.object(sys, "stdin", fake_tty_stdin),
+                mock.patch("builtins.input", side_effect=lambda _prompt="": next(prompts)),
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                redirect_stdout(out_tty),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_tty = v2_cli.main([
+                    "init",
+                    "--settings-path", str(tty_settings),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc_tty, 0)
+            self.assertTrue(tty_settings.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(tty_settings).st_mode), 0o600)
+            tty_payload = json.loads(out_tty.getvalue())
+            self.assertEqual(tty_payload["preset"], "full_assistant")
+            self.assertEqual(tty_payload["local_llm_url"], "http://127.0.0.1:1234")
+            self.assertEqual(tty_payload["local_model"], "lmstudio-demo")
+
+    def test_proposals_cli_and_cow_reconciler_mirror_ask(self) -> None:
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.reconciler_review import LocalReconcilerReviewer
+
+        self.assertEqual(
+            v2_cli.default_proposals_dir(),
+            Path.home() / ".local" / "state" / "ai-privacy-kit" / "staged-proposals",
+        )
+        self.assertEqual(
+            v2_cli.resolve_proposals_dir(None, env={"AI_PRIVACY_KIT_PROPOSALS_DIR": "/tmp/custom-props"}),
+            Path("/tmp/custom-props"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            proj_src = root / "demo-code"
+            proj_src.mkdir()
+            (proj_src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            cc_store = ControlCenterStore(path=settings_path)
+            cc_store.update({
+                "sandbox_edit_approval": "ask",
+                "reconciler_review_mode": "always",
+                "local_chat_url": "http://127.0.0.1:8080",
+                "local_chat_model": "local-review-test",
+            })
+
+            out_onb = io.StringIO()
+            with redirect_stdout(out_onb):
+                rc_onb = v2_cli.main([
+                    "mirror", "onboard", str(proj_src),
+                    "--project-id", "demo-code",
+                    "--profile", "code",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--no-verify-sandbox",
+                    "--json",
+                ])
+            self.assertEqual(rc_onb, 0)
+
+            canonical_mirror = mirrors_root / "worktrees" / "demo-code"
+            canonical_app_before = (canonical_mirror / "app.py").read_text(encoding="utf-8")
+
+            # Fake SandboxAgent that edits app.py AND creates an executable +x script inside the CoW clone
+            observed_mirror_roots: list[Path] = []
+
+            class _FakeEditResult:
+                status = "ok"
+                final_answer = "Updated app.py and added deploy script."
+                edited_files = ("app.py", "run.sh")
+                error = ""
+
+                def to_audit_dict(self) -> dict[str, Any]:
+                    return {"status": "ok", "edited_files": list(self.edited_files)}
+
+            class _EditingAgent:
+                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
+                    self._ws = workspaces[0]
+
+                def run(self, prompt: str) -> _FakeEditResult:
+                    mroot = Path(self._ws.config.mirror_root)
+                    observed_mirror_roots.append(mroot)
+                    (mroot / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+                    script_p = mroot / "run.sh"
+                    fd = os.open(str(script_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                    try:
+                        os.fchmod(fd, 0o755)
+                        os.write(fd, b"#!/bin/sh\necho ok\n")
+                    finally:
+                        os.close(fd)
+                    return _FakeEditResult()
+
+            clean_reviewer = LocalReconcilerReviewer(
+                base_url="http://127.0.0.1:8080",
+                model="local-review-test",
+                llm_fn=lambda *_: json.dumps({
+                    "verdict": "clean",
+                    "summary": "Looks safe.",
+                    "findings": [],
+                    "conflict_resolutions": [],
+                }),
+            )
+
+            out_ask = io.StringIO()
+            with (
+                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=clean_reviewer),
+                redirect_stdout(out_ask),
+            ):
+                rc_ask = v2_cli.main([
+                    "mirror", "ask", "Update VALUE and add run.sh",
+                    "--project-id", "demo-code",
+                    "--allow-edits",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--proposals-dir", str(proposals_dir),
+                    "--no-web-search",
+                ])
+            self.assertEqual(rc_ask, 0)
+            ask_txt = out_ask.getvalue()
+            self.assertIn("Proposal ID: prop_", ask_txt)
+            self.assertIn("privacy-gateway-v2 proposals apply prop_", ask_txt)
+
+            # CoW isolation invariant: agent ran in a clone != canonical_mirror, and canonical mirror stayed clean!
+            self.assertEqual(len(observed_mirror_roots), 1)
+            self.assertNotEqual(observed_mirror_roots[0].resolve(), canonical_mirror.resolve())
+            self.assertEqual((canonical_mirror / "app.py").read_text(encoding="utf-8"), canonical_app_before)
+            self.assertFalse((canonical_mirror / "run.sh").exists())
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            # 1. proposals list
+            out_list = io.StringIO()
+            with redirect_stdout(out_list):
+                rc_list = v2_cli.main([
+                    "proposals", "list",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc_list, 0)
+            listed = json.loads(out_list.getvalue())["proposals"]
+            self.assertEqual(len(listed), 1)
+            prop_id = listed[0]["proposal_id"]
+            self.assertEqual(listed[0]["files_count"], 2)
+            self.assertIn("0755(+x)", listed[0]["mode_summary"])
+
+            # 2. proposals show
+            out_show = io.StringIO()
+            with redirect_stdout(out_show):
+                rc_show = v2_cli.main([
+                    "proposals", "show", prop_id,
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc_show, 0)
+            shown = json.loads(out_show.getvalue())
+            shown_by_path = {f["real_relpath"]: f for f in shown["files"]}
+            self.assertIn("VALUE = 42", shown_by_path["app.py"]["diff_preview"])
+            self.assertEqual(shown_by_path["run.sh"]["file_mode"], "0o755")
+
+            # 3. proposals apply FAILS CLOSED on blocker review verdict without --force (proposal retained!)
+            blocking_reviewer = LocalReconcilerReviewer(
+                base_url="http://127.0.0.1:8080",
+                model="local-review-test",
+                llm_fn=lambda *_: json.dumps({
+                    "verdict": "blockers",
+                    "summary": "Review blocked risky script.",
+                    "findings": [
+                        {
+                            "severity": "blocker",
+                            "path": "run.sh",
+                            "summary": "Verify executable script before applying.",
+                            "suggestion": "Inspect run.sh carefully.",
+                        }
+                    ],
+                    "conflict_resolutions": [],
+                }),
+            )
+            out_blk = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=blocking_reviewer),
+                redirect_stdout(out_blk),
+            ):
+                rc_blk = v2_cli.main([
+                    "proposals", "apply", prop_id,
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc_blk, 2)
+            blk_data = json.loads(out_blk.getvalue())
+            self.assertFalse(blk_data["applied"])
+            self.assertTrue(blk_data["blocked_by_review"])
+            self.assertFalse(blk_data["deleted"])
+            # Real files still untouched!
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertFalse((proj_src / "run.sh").exists())
+
+            # 4. proposals apply with --force succeeds, preserves +x 0755 mode, and deletes proposal after clean apply!
+            out_app = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=blocking_reviewer),
+                redirect_stdout(out_app),
+            ):
+                rc_app = v2_cli.main([
+                    "proposals", "apply", prop_id,
+                    "--force",
+                    "--proposals-dir", str(proposals_dir),
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--json",
+                ])
+            self.assertEqual(rc_app, 0)
+            app_data = json.loads(out_app.getvalue())
+            self.assertTrue(app_data["applied"])
+            self.assertTrue(app_data["deleted"])
+            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+            self.assertTrue((proj_src / "run.sh").is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(proj_src / "run.sh").st_mode), 0o755)
+
+            # Verify proposal was deleted cleanly
+            out_list2 = io.StringIO()
+            with redirect_stdout(out_list2):
+                v2_cli.main(["proposals", "list", "--proposals-dir", str(proposals_dir), "--json"])
+            self.assertEqual(json.loads(out_list2.getvalue())["proposals"], [])
+
+            # 5. Stage another proposal and test `proposals reject`
+            out_ask2 = io.StringIO()
+            with (
+                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
+                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=clean_reviewer),
+                redirect_stdout(out_ask2),
+            ):
+                # Change source so editing agent produces a fresh diff
+                (proj_src / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+                v2_cli.main([
+                    "mirror", "sync",
+                    "--project-id", "demo-code",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                ])
+                out_ask2.truncate(0)
+                out_ask2.seek(0)
+                rc_ask2 = v2_cli.main([
+                    "mirror", "ask", "Edit again",
+                    "--project-id", "demo-code",
+                    "--allow-edits",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(settings_path),
+                    "--proposals-dir", str(proposals_dir),
+                    "--no-web-search",
+                    "--json",
+                ])
+            self.assertEqual(rc_ask2, 0)
+            prop_id2 = json.loads(out_ask2.getvalue())["proposal_id"]
+
+            out_rej = io.StringIO()
+            with redirect_stdout(out_rej):
+                rc_rej = v2_cli.main([
+                    "proposals", "reject", prop_id2,
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc_rej, 0)
+            self.assertTrue(json.loads(out_rej.getvalue())["deleted"])
+            # Rejecting again fails closed
+            err_rej = io.StringIO()
+            with redirect_stderr(err_rej):
+                rc_rej2 = v2_cli.main([
+                    "proposals", "reject", prop_id2,
+                    "--proposals-dir", str(proposals_dir),
+                ])
+            self.assertEqual(rc_rej2, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

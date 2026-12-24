@@ -29,8 +29,13 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import random
 import re
+import shutil
+import stat
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -2709,6 +2714,536 @@ class LocalBrowserAgent:
         )
 
 
+# ---------------------------------------------------------------------------
+# Generic Local Browser Driver Discovery & Read-Only Browse CLI Transport
+# ---------------------------------------------------------------------------
+
+DEFAULT_BROWSE_CLI_TIMEOUT_S = 20.0
+DEFAULT_BROWSE_CLI_MAX_OUTPUT_BYTES = 256 * 1024
+DEFAULT_BROWSE_CLI_MAX_PNG_BYTES = 8 * 1024 * 1024
+_PNG_MAGIC_HEADER = b"\x89PNG\r\n\x1a\n"
+_BROWSE_OUTLINE_REF_RE = re.compile(
+    r'^\s*[-*]\s+(?P<role>[A-Za-z][A-Za-z0-9_-]*)(?:\s+"(?P<name>[^"]*)")?[^\n]*?\[ref=(?P<ref>[A-Za-z0-9_-]+)\b'
+)
+_BROWSE_ALLOWED_READONLY_ACTIONS: frozenset[str] = frozenset({"navigate", "scroll"})
+
+
+@dataclass(frozen=True)
+class LocalBrowserDriverInfo:
+    """Discovery summary for an optional local browser automation CLI."""
+
+    available: bool
+    driver_kind: str
+    binary_path: str | None = None
+    summary: str = ""
+
+    def __post_init__(self) -> None:
+        _require_bool(self.available, "LocalBrowserDriverInfo.available")
+        if not isinstance(self.driver_kind, str) or not self.driver_kind.strip():
+            raise ContractValidationError("LocalBrowserDriverInfo.driver_kind must be a non-empty string.")
+        if self.binary_path is not None and not isinstance(self.binary_path, str):
+            raise ContractValidationError("LocalBrowserDriverInfo.binary_path must be a string or None.")
+        if not isinstance(self.summary, str):
+            raise ContractValidationError("LocalBrowserDriverInfo.summary must be a string.")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "driver_kind": self.driver_kind,
+            "binary_path": self.binary_path,
+            "summary": self.summary,
+        }
+
+
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_home_local_browse(home_dir: Path) -> str | None:
+    """Return resolved `~/.local/bin/browse` path only if regular executable and non-symlink-escape."""
+    try:
+        home_real = Path(os.path.realpath(str(home_dir)))
+    except OSError:
+        return None
+    local_dir = home_dir / ".local"
+    bin_dir = local_dir / "bin"
+    candidate = bin_dir / "browse"
+    for ancestor in (local_dir, bin_dir):
+        try:
+            ast_st = os.lstat(ancestor)
+        except OSError:
+            return None
+        if stat.S_ISLNK(ast_st.st_mode) or not stat.S_ISDIR(ast_st.st_mode):
+            return None
+        try:
+            anc_real = Path(os.path.realpath(str(ancestor)))
+        except OSError:
+            return None
+        if not _is_within_dir(anc_real, home_real):
+            return None
+    try:
+        cand_st = os.lstat(candidate)
+    except OSError:
+        return None
+    if stat.S_ISLNK(cand_st.st_mode) or not stat.S_ISREG(cand_st.st_mode):
+        return None
+    if not os.access(candidate, os.X_OK):
+        return None
+    try:
+        cand_real = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None
+    if not _is_within_dir(cand_real, home_real):
+        return None
+    return str(cand_real)
+
+
+def _is_regular_executable(path_str: str) -> bool:
+    if not path_str or any(ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+        return False
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path_str, os.X_OK)
+
+
+def discover_local_browser_driver(
+    *,
+    path_env: str | None = None,
+    home_dir: Path | str | None = None,
+) -> LocalBrowserDriverInfo:
+    """Detect an installed generic local browser CLI (`browse` or `playwright`) safely.
+
+    Checks in order:
+    1. OpenCode Browse CLI on `PATH` (`shutil.which("browse")`) — rejecting symlink escapes
+       when the match is under `~/.local/bin/browse`.
+    2. `~/.local/bin/browse` if it is a regular executable with no symlink escape.
+    3. Playwright CLI on `PATH` (`shutil.which("playwright")`).
+    """
+    eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    home_local_browse = eff_home / ".local" / "bin" / "browse"
+
+    which_browse = shutil.which("browse", path=path_env)
+    if which_browse:
+        same_as_home_local = False
+        try:
+            same_as_home_local = os.path.abspath(which_browse) == os.path.abspath(str(home_local_browse))
+        except OSError:
+            same_as_home_local = False
+        if same_as_home_local:
+            safe_home_bin = _validate_home_local_browse(eff_home)
+            if safe_home_bin is not None:
+                return LocalBrowserDriverInfo(
+                    available=True,
+                    driver_kind="opencode_browse",
+                    binary_path=safe_home_bin,
+                    summary="OpenCode Browse CLI detected for local read-only web_browse.",
+                )
+        elif _is_regular_executable(which_browse):
+            return LocalBrowserDriverInfo(
+                available=True,
+                driver_kind="opencode_browse",
+                binary_path=which_browse,
+                summary="OpenCode Browse CLI detected for local read-only web_browse.",
+            )
+
+    safe_home_bin = _validate_home_local_browse(eff_home)
+    if safe_home_bin is not None:
+        return LocalBrowserDriverInfo(
+            available=True,
+            driver_kind="opencode_browse",
+            binary_path=safe_home_bin,
+            summary="OpenCode Browse CLI detected for local read-only web_browse.",
+        )
+
+    which_playwright = shutil.which("playwright", path=path_env)
+    if which_playwright and _is_regular_executable(which_playwright):
+        return LocalBrowserDriverInfo(
+            available=True,
+            driver_kind="playwright_cli",
+            binary_path=which_playwright,
+            summary="Playwright CLI detected (interactive driver optional).",
+        )
+
+    return LocalBrowserDriverInfo(
+        available=False,
+        driver_kind="none",
+        binary_path=None,
+        summary="No local browser CLI found (install OpenCode Browse `browse` or Playwright CLI to enable local web_browse).",
+    )
+
+
+def _parse_browse_outline_elements(outline: str) -> tuple[dict[str, Any], ...]:
+    elements: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for line in (outline or "").splitlines():
+        m = _BROWSE_OUTLINE_REF_RE.match(line)
+        if not m:
+            continue
+        ref = m.group("ref").strip()
+        if not ref or ref in seen:
+            continue
+        seen.add(ref)
+        elements.append(
+            {
+                "ref": ref,
+                "role": m.group("role").strip().lower(),
+                "name": (m.group("name") or "").strip(),
+            }
+        )
+        if len(elements) >= 200:
+            break
+    return tuple(elements)
+
+
+def _read_bounded_png_nofollow(path: Path, *, max_bytes: int = DEFAULT_BROWSE_CLI_MAX_PNG_BYTES) -> bytes:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise BrowserAgentError(f"Failed to open browser screenshot safely: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BrowserAgentError("Browser screenshot output is not a regular file.")
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            raise BrowserAgentError(
+                f"Browser screenshot size ({st.st_size} bytes) is empty or exceeds {max_bytes} bytes."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            piece = os.read(fd, min(65536, limit - total))
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+        if total > max_bytes:
+            raise BrowserAgentError(f"Browser screenshot exceeds {max_bytes} bytes.")
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if not raw.startswith(_PNG_MAGIC_HEADER):
+        raise BrowserAgentError("Browser screenshot output is not a valid PNG image.")
+    return raw
+
+
+class GenericBrowseCliTransport:
+    """Stdlib-only read-only `BrowserTransport` backed by the generic OpenCode Browse CLI.
+
+    Enforces `shell=False`, strict subprocess timeout, bounded output size, fail-closed
+    error handling, URL policy validation, and read-only mode (blocking mutating actions).
+    """
+
+    def __init__(
+        self,
+        binary_path: str | Path | None = None,
+        *,
+        initial_url: str | None = None,
+        tab_id: str | int | None = None,
+        read_only: bool = True,
+        timeout_s: float = DEFAULT_BROWSE_CLI_TIMEOUT_S,
+        max_output_bytes: int = DEFAULT_BROWSE_CLI_MAX_OUTPUT_BYTES,
+        viewport_width: int = 1280,
+        viewport_height: int = 720,
+        group: str = "ai-privacy-kit",
+        policy: BrowserSafetyPolicy | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+    ) -> None:
+        self.read_only = _require_bool(read_only, "GenericBrowseCliTransport.read_only")
+        self.timeout_s = _require_positive_timeout(timeout_s)
+        self.max_output_bytes = _require_int(
+            max_output_bytes,
+            "GenericBrowseCliTransport.max_output_bytes",
+            minimum=1024,
+            maximum=4 * 1024 * 1024,
+        )
+        self.viewport_width = _require_int(viewport_width, "viewport_width", minimum=1)
+        self.viewport_height = _require_int(viewport_height, "viewport_height", minimum=1)
+        if not isinstance(group, str) or not group.strip():
+            raise ContractValidationError("group must be a non-empty string.")
+        self.group = sanitize_audit_text(group, max_length=64)
+        self._policy = policy if policy is not None else BrowserSafetyPolicy(read_only=self.read_only)
+        if not isinstance(self._policy, BrowserSafetyPolicy):
+            raise ContractValidationError("policy must be a BrowserSafetyPolicy instance.")
+        if runner is not None and not callable(runner):
+            raise ContractValidationError("runner must be callable or None.")
+        self._runner = runner
+
+        resolved_bin: str | None
+        if binary_path is not None:
+            resolved_bin = str(binary_path).strip()
+        else:
+            info = discover_local_browser_driver()
+            if not info.available or info.driver_kind != "opencode_browse" or not info.binary_path:
+                raise BrowserAgentError(
+                    "OpenCode Browse CLI (`browse`) is not available on this machine."
+                )
+            resolved_bin = info.binary_path
+
+        if not resolved_bin or any(ord(ch) < 32 or ord(ch) == 127 for ch in resolved_bin):
+            raise BrowserAgentError("Invalid browser CLI binary path.")
+        if self._runner is None and not _is_regular_executable(resolved_bin):
+            raise BrowserAgentError("Configured browser CLI binary is missing or not executable.")
+
+        self.binary_path = resolved_bin
+        self._tab_id: str | int | None = tab_id
+        self._current_url: str = ""
+        self._current_title: str = ""
+        self._initial_url: str | None = None
+        if initial_url is not None:
+            self._initial_url = validate_browser_url(initial_url, self._policy)
+
+    @property
+    def tab_id(self) -> str | int | None:
+        return self._tab_id
+
+    def __enter__(self) -> GenericBrowseCliTransport:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _run_cli(self, tool: str, args_obj: Mapping[str, Any], *, extra_flags: Sequence[str] = ()) -> bytes:
+        argv = [
+            self.binary_path,
+            tool,
+            "--json",
+            json.dumps(dict(args_obj), ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+            *extra_flags,
+        ]
+        run_fn = self._runner or subprocess.run
+        try:
+            proc = run_fn(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout_s,
+                check=False,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BrowserAgentError(
+                f"Browser CLI `{tool}` timed out after {self.timeout_s:.1f}s."
+            ) from exc
+        except OSError as exc:
+            raise BrowserAgentError(f"Browser CLI `{tool}` failed to execute: {exc}") from exc
+
+        raw_out = proc.stdout if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or "").encode("utf-8")
+        raw_err = proc.stderr if isinstance(proc.stderr, (bytes, bytearray)) else str(proc.stderr or "").encode("utf-8")
+        if len(raw_out) > self.max_output_bytes:
+            raise BrowserAgentError(
+                f"Browser CLI `{tool}` output exceeded limit ({self.max_output_bytes} bytes)."
+            )
+        if int(proc.returncode) != 0:
+            err_snip = sanitize_audit_text(
+                raw_err[:1024].decode("utf-8", errors="replace").strip(),
+                max_length=200,
+            )
+            raise BrowserAgentError(
+                f"Browser CLI `{tool}` exited with code {proc.returncode}"
+                + (f": {err_snip}" if err_snip else ".")
+            )
+        return bytes(raw_out)
+
+    def _parse_optional_json(self, raw: bytes) -> Any:
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def _navigate_url(self, url: str) -> dict[str, Any]:
+        clean_url = validate_browser_url(url, self._policy)
+        payload: dict[str, Any] = {"url": clean_url}
+        if self._tab_id is not None:
+            payload["tab"] = self._tab_id
+        else:
+            payload["group"] = self.group
+            if self.read_only:
+                payload["readOnly"] = True
+        raw = self._run_cli("navigate", payload)
+        parsed = self._parse_optional_json(raw)
+        if not isinstance(parsed, Mapping):
+            raise BrowserAgentError("Browser CLI `navigate` returned unexpected non-JSON output.")
+        if parsed.get("challenge"):
+            raise BrowserPolicyError(
+                "Target page presented a CAPTCHA or anti-bot challenge (not bypassed)."
+            )
+        tab_val = parsed.get("tab")
+        if tab_val is not None and not isinstance(tab_val, bool) and isinstance(tab_val, (str, int)):
+            self._tab_id = tab_val
+        nav_url = str(parsed.get("url") or clean_url).strip()
+        if nav_url:
+            validate_browser_url(nav_url, self._policy)
+            self._current_url = nav_url
+        self._current_title = str(parsed.get("title") or "").strip()
+        return dict(parsed)
+
+    def get_snapshot(self) -> BrowserSnapshot:
+        if self._tab_id is None:
+            if not self._initial_url:
+                raise BrowserAgentError("No active browser tab or initial_url configured.")
+            self._navigate_url(self._initial_url)
+        assert self._tab_id is not None
+
+        raw = self._run_cli("snapshot", {"tab": self._tab_id, "maxItems": 120})
+        parsed = self._parse_optional_json(raw)
+
+        url = self._current_url or (self._initial_url or "")
+        title = self._current_title
+        outline = ""
+        elements: tuple[dict[str, Any], ...] = ()
+
+        if isinstance(parsed, Mapping):
+            if parsed.get("url"):
+                url = str(parsed["url"]).strip()
+            if parsed.get("title"):
+                title = str(parsed["title"]).strip()
+            raw_outline = parsed.get("snapshot") or parsed.get("outline") or parsed.get("text") or ""
+            outline = str(raw_outline)
+            raw_elems = parsed.get("elements")
+            if isinstance(raw_elems, list):
+                elements = tuple(dict(el) for el in raw_elems[:200] if isinstance(el, Mapping))
+            if not elements and outline:
+                elements = _parse_browse_outline_elements(outline)
+        elif isinstance(parsed, str):
+            outline = parsed
+            elements = _parse_browse_outline_elements(outline)
+        else:
+            raise BrowserAgentError("Browser CLI `snapshot` returned empty output.")
+
+        if url:
+            validate_browser_url(url, self._policy)
+            self._current_url = url
+        self._current_title = title
+        return BrowserSnapshot(
+            url=url,
+            title=title,
+            viewport_width=self.viewport_width,
+            viewport_height=self.viewport_height,
+            elements=elements,
+            text_outline=outline,
+            tab_id=self._tab_id,
+        )
+
+    def execute_action(self, action: BrowserAction) -> dict[str, Any]:
+        if not isinstance(action, BrowserAction):
+            raise ContractValidationError("action must be a BrowserAction instance.")
+        if self.read_only and action.kind not in _BROWSE_ALLOWED_READONLY_ACTIONS:
+            raise BrowserPolicyError(
+                f"GenericBrowseCliTransport is read-only; action {action.kind!r} is blocked."
+            )
+        if action.kind == "navigate":
+            return self._navigate_url(action.url or "")
+        if action.kind == "scroll":
+            if self._tab_id is None:
+                raise BrowserAgentError("Cannot scroll without an active browser tab.")
+            raw = self._run_cli("scroll", {"tab": self._tab_id, "deltaY": int(action.delta_y)})
+            parsed = self._parse_optional_json(raw)
+            return dict(parsed) if isinstance(parsed, Mapping) else {"ok": True}
+        raise BrowserPolicyError(
+            f"GenericBrowseCliTransport does not support mutating action {action.kind!r}."
+        )
+
+    def take_screenshot_png(self) -> tuple[bytes, int, int]:
+        if self._tab_id is None:
+            raise BrowserAgentError("Cannot take screenshot without an active browser tab.")
+        with tempfile.TemporaryDirectory(prefix="ai-privacy-kit-shot-") as tmp_dir:
+            out_path = Path(tmp_dir) / "viewport.png"
+            self._run_cli("screenshot", {"tab": self._tab_id}, extra_flags=("--output", str(out_path)))
+            png_bytes = _read_bounded_png_nofollow(out_path)
+            return (png_bytes, self.viewport_width, self.viewport_height)
+
+    def close(self) -> None:
+        if self._tab_id is None:
+            return
+        tab_to_close = self._tab_id
+        self._tab_id = None
+        try:
+            self._run_cli("tabs", {"action": "close", "tab": tab_to_close})
+        except Exception:
+            return
+
+
+def build_generic_web_browse_fn(
+    driver_info: LocalBrowserDriverInfo | None = None,
+    *,
+    policy: BrowserSafetyPolicy | None = None,
+    timeout_s: float = DEFAULT_BROWSE_CLI_TIMEOUT_S,
+    runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+) -> Callable[..., dict[str, Any]] | None:
+    """Build a portable read-only `web_browse_fn` for `PrivacyMcpHandlers` when `browse` is installed."""
+    info = driver_info if driver_info is not None else discover_local_browser_driver()
+    if not info.available or info.driver_kind != "opencode_browse" or not info.binary_path:
+        return None
+    binary_path = info.binary_path
+    eff_policy = policy if policy is not None else BrowserSafetyPolicy(read_only=True)
+
+    def _web_browse(
+        url: str,
+        goal: str,
+        *,
+        interaction_mode: str = "read_only",
+    ) -> dict[str, Any]:
+        mode = str(interaction_mode or "read_only").strip().lower()
+        if mode != "read_only":
+            return {
+                "ok": False,
+                "status": "error",
+                "error": (
+                    "Generic Browse CLI transport supports read_only mode only; "
+                    "set browser_interaction_mode='read_only' or attach a dedicated interactive driver."
+                ),
+                "bytes_outbound": 0,
+            }
+        try:
+            with GenericBrowseCliTransport(
+                binary_path,
+                initial_url=url,
+                read_only=True,
+                timeout_s=timeout_s,
+                policy=eff_policy,
+                runner=runner,
+            ) as transport:
+                snap = transport.get_snapshot()
+                parts: list[str] = []
+                if snap.title:
+                    parts.append(f"Title: {snap.title}")
+                if snap.url:
+                    parts.append(f"URL: {snap.url}")
+                body = snap.text_outline.strip()
+                if body:
+                    parts.append("")
+                    parts.append(body)
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "text": "\n".join(parts).strip() or "(empty page)",
+                    "bytes_outbound": 0,
+                }
+        except (BrowserPolicyError, BrowserAgentError, ContractValidationError) as exc:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": sanitize_audit_text(str(exc), max_length=200),
+                "bytes_outbound": 0,
+            }
+
+    return _web_browse
+
+
 __all__ = [
     "ActionSafetyDecision",
     "BrowserAction",
@@ -2725,20 +3260,27 @@ __all__ = [
     "BrowserTransport",
     "CanvasHandoffMode",
     "DEFAULT_ALLOWED_SCHEMES",
+    "DEFAULT_BROWSE_CLI_MAX_OUTPUT_BYTES",
+    "DEFAULT_BROWSE_CLI_MAX_PNG_BYTES",
+    "DEFAULT_BROWSE_CLI_TIMEOUT_S",
     "DEFAULT_CANVAS_DOMAINS",
     "DEFAULT_IRREVERSIBLE_KEYWORDS",
     "DEFAULT_UPLOAD_KEYWORDS",
     "DriverFn",
     "EyesFn",
     "FocusLockFn",
+    "GenericBrowseCliTransport",
     "LocalBrowserAgent",
+    "LocalBrowserDriverInfo",
     "LocalOpenAIBrowserDriver",
     "LocalOpenAIBrowserEyes",
     "SNAPSHOT_CLOSE_TAG",
     "SNAPSHOT_OPEN_TAG",
     "SafetyDecisionKind",
     "action_signature",
+    "build_generic_web_browse_fn",
     "check_action_safety",
+    "discover_local_browser_driver",
     "is_canvas_app_url",
     "parse_browser_action",
     "parse_eyes_coordinates",

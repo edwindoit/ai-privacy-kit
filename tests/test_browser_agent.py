@@ -12,9 +12,13 @@ import base64
 import http.server
 import json
 import math
+import os
 import re
 import socket
+import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -36,13 +40,17 @@ from gateway.core.browser_agent import (  # noqa: E402
     BrowserStepLog,
     BrowserTransport,
     DEFAULT_IRREVERSIBLE_KEYWORDS,
+    GenericBrowseCliTransport,
     LocalBrowserAgent,
+    LocalBrowserDriverInfo,
     LocalOpenAIBrowserDriver,
     LocalOpenAIBrowserEyes,
     SNAPSHOT_CLOSE_TAG,
     SNAPSHOT_OPEN_TAG,
     action_signature,
+    build_generic_web_browse_fn,
     check_action_safety,
+    discover_local_browser_driver,
     is_canvas_app_url,
     parse_browser_action,
     parse_eyes_coordinates,
@@ -1606,6 +1614,203 @@ class InteractiveModesAndFocusLockTests(unittest.TestCase):
         )
         dec_sp_ic = check_action_safety(BrowserAction(kind="press", key="Space"), snap_safe_focus, pol_confirm)
         self.assertEqual(dec_sp_ic.decision, "needs_confirmation")
+
+
+class LocalBrowserDiscoveryAndBrowseCliTests(unittest.TestCase):
+    """Test stdlib-only local browser driver discovery and read-only GenericBrowseCliTransport."""
+
+    @staticmethod
+    def _write_exec_file(path: Path, *, mode: int = 0o755) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            os.fchmod(fd, mode)
+            os.write(fd, b"#!/bin/sh\nexit 0\n")
+        finally:
+            os.close(fd)
+
+    def test_discover_local_browser_driver_precedence_and_symlink_escape_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            empty_path = root / "empty_bin"
+            empty_path.mkdir()
+
+            # 1. Nothing installed -> none
+            none_info = discover_local_browser_driver(path_env=str(empty_path), home_dir=fake_home)
+            self.assertFalse(none_info.available)
+            self.assertEqual(none_info.driver_kind, "none")
+            self.assertIsNone(none_info.binary_path)
+
+            # 2. Playwright on PATH -> playwright_cli
+            pw_bin_dir = root / "pw_bin"
+            self._write_exec_file(pw_bin_dir / "playwright")
+            pw_info = discover_local_browser_driver(path_env=str(pw_bin_dir), home_dir=fake_home)
+            self.assertTrue(pw_info.available)
+            self.assertEqual(pw_info.driver_kind, "playwright_cli")
+            self.assertTrue(str(pw_info.binary_path).endswith("playwright"))
+            self.assertIsNone(build_generic_web_browse_fn(pw_info))
+
+            # 3. Symlink escape at ~/.local/bin/browse MUST be rejected fail-closed!
+            outside_target = root / "outside_browse"
+            self._write_exec_file(outside_target)
+            home_bin = fake_home / ".local" / "bin"
+            home_bin.mkdir(parents=True)
+            sym_browse = home_bin / "browse"
+            sym_browse.symlink_to(outside_target)
+            esc_info = discover_local_browser_driver(
+                path_env=f"{home_bin}{os.pathsep}{empty_path}",
+                home_dir=fake_home,
+            )
+            self.assertFalse(esc_info.available)
+            self.assertEqual(esc_info.driver_kind, "none")
+
+            # 4. Regular non-executable ~/.local/bin/browse is rejected
+            sym_browse.unlink()
+            self._write_exec_file(sym_browse, mode=0o644)
+            non_exec = discover_local_browser_driver(path_env=str(empty_path), home_dir=fake_home)
+            self.assertFalse(non_exec.available)
+
+            # 5. Regular executable ~/.local/bin/browse is detected as opencode_browse
+            self._write_exec_file(sym_browse, mode=0o755)
+            ok_home = discover_local_browser_driver(path_env=str(empty_path), home_dir=fake_home)
+            self.assertTrue(ok_home.available)
+            self.assertEqual(ok_home.driver_kind, "opencode_browse")
+            self.assertEqual(Path(ok_home.binary_path or "").resolve(), sym_browse.resolve())
+            self.assertEqual(ok_home.to_dict()["driver_kind"], "opencode_browse")
+
+            # 6. `browse` on PATH takes precedence over playwright
+            path_bin = root / "path_bin"
+            self._write_exec_file(path_bin / "browse")
+            ok_path = discover_local_browser_driver(
+                path_env=f"{path_bin}{os.pathsep}{pw_bin_dir}",
+                home_dir=fake_home,
+            )
+            self.assertTrue(ok_path.available)
+            self.assertEqual(ok_path.driver_kind, "opencode_browse")
+            self.assertEqual(Path(ok_path.binary_path or "").name, "browse")
+
+    def test_generic_browse_cli_transport_readonly_safety_and_web_browse_fn(self) -> None:
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def _fake_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            calls.append((list(argv), dict(kwargs)))
+            self.assertIs(kwargs.get("shell"), False)
+            self.assertGreater(float(kwargs.get("timeout", 0)), 0.0)
+            tool = argv[1]
+            if tool == "navigate":
+                body = json.dumps({
+                    "tab": 42,
+                    "url": "https://docs.example/guide",
+                    "title": "Synthetic Guide",
+                }).encode("utf-8")
+                return subprocess.CompletedProcess(argv, 0, stdout=body, stderr=b"")
+            if tool == "snapshot":
+                outline = (
+                    '- heading "Synthetic Guide"\n'
+                    '- link "Overview" [ref=e1]\n'
+                    '- button "Next Section" [ref=e2]\n'
+                )
+                body = json.dumps({"url": "https://docs.example/guide", "title": "Synthetic Guide", "snapshot": outline}).encode("utf-8")
+                return subprocess.CompletedProcess(argv, 0, stdout=body, stderr=b"")
+            if tool == "scroll":
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            if tool == "screenshot":
+                out_idx = argv.index("--output") + 1
+                Path(argv[out_idx]).write_bytes(_TINY_PNG)
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            if tool == "tabs":
+                return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true}', stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"unknown tool")
+
+        with GenericBrowseCliTransport(
+            "/fake/bin/browse",
+            initial_url="https://docs.example/guide",
+            read_only=True,
+            timeout_s=5.0,
+            runner=_fake_runner,
+        ) as transport:
+            self.assertIsInstance(transport, BrowserTransport)
+            snap = transport.get_snapshot()
+            self.assertEqual(snap.url, "https://docs.example/guide")
+            self.assertEqual(snap.title, "Synthetic Guide")
+            self.assertEqual(snap.tab_id, 42)
+            self.assertEqual(len(snap.elements), 2)
+            self.assertEqual(snap.elements[0]["ref"], "e1")
+
+            # Read-only scroll is allowed
+            transport.execute_action(BrowserAction(kind="scroll", delta_y=400))
+
+            # Screenshot reads valid PNG via O_NOFOLLOW
+            png, vw, vh = transport.take_screenshot_png()
+            self.assertEqual(png, _TINY_PNG)
+            self.assertEqual((vw, vh), (1280, 720))
+
+            # Mutating actions MUST fail closed in read-only mode
+            with self.assertRaises(BrowserPolicyError):
+                transport.execute_action(BrowserAction(kind="click_ref", ref="e2"))
+
+        # Context manager closes opened tab cleanly
+        self.assertTrue(any(argv[1] == "tabs" for argv, _ in calls))
+
+        # Challenge / anti-bot page fails closed (never bypassed)
+        def _challenge_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=b'{"tab": 7, "url": "https://docs.example/gate", "challenge": true}', stderr=b""
+            )
+
+        t_chal = GenericBrowseCliTransport(
+            "/fake/bin/browse",
+            initial_url="https://docs.example/gate",
+            runner=_challenge_runner,
+        )
+        with self.assertRaises(BrowserPolicyError):
+            t_chal.get_snapshot()
+
+        # Oversized stdout, timeout, non-zero exit, and missing binary fail closed
+        def _huge_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"x" * 2048, stderr=b"")
+
+        t_huge = GenericBrowseCliTransport(
+            "/fake/bin/browse",
+            initial_url="https://docs.example/guide",
+            max_output_bytes=1024,
+            runner=_huge_runner,
+        )
+        with self.assertRaises(BrowserAgentError):
+            t_huge.get_snapshot()
+
+        def _timeout_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            raise subprocess.TimeoutExpired(argv, 1.0)
+
+        t_to = GenericBrowseCliTransport(
+            "/fake/bin/browse",
+            initial_url="https://docs.example/guide",
+            runner=_timeout_runner,
+        )
+        with self.assertRaises(BrowserAgentError):
+            t_to.get_snapshot()
+
+        with self.assertRaises(BrowserAgentError):
+            GenericBrowseCliTransport("/nonexistent/path/to/browse")
+
+        # build_generic_web_browse_fn wires read-only web_browse cleanly and refuses interactive modes
+        info = LocalBrowserDriverInfo(
+            available=True,
+            driver_kind="opencode_browse",
+            binary_path="/fake/bin/browse",
+            summary="OpenCode Browse CLI",
+        )
+        browse_fn = build_generic_web_browse_fn(info, runner=_fake_runner)
+        assert browse_fn is not None
+        ok_res = browse_fn("https://docs.example/guide", "Read guide", interaction_mode="read_only")
+        self.assertTrue(ok_res["ok"])
+        self.assertIn("Synthetic Guide", ok_res["text"])
+        self.assertEqual(ok_res["bytes_outbound"], 0)
+
+        denied_res = browse_fn("https://docs.example/guide", "Click submit", interaction_mode="interactive_auto")
+        self.assertFalse(denied_res["ok"])
 
 
 if __name__ == "__main__":

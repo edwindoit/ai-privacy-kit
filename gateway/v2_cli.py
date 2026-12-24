@@ -23,11 +23,17 @@ import json
 import os
 import re
 import secrets
+import shutil
+import socket
 import sqlite3
 import stat
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from xml.sax.saxutils import escape as xml_escape
 
 from .atlas import cli as atlas_cli
 from .core.airlock import AirlockConfig, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
@@ -35,6 +41,7 @@ from .core.contracts import (
     AUDIT_SCHEMA_VERSION,
     ContractValidationError,
     CoreGatewayError,
+    EgressBlockedError,
     FORCED_LOCAL_FALLBACK,
     ModelPricing,
     Preset,
@@ -45,8 +52,18 @@ from .core.contracts import (
     normalize_preset,
     normalize_sensitivity,
 )
-from .core.control_center import ControlCenterSettings, ControlCenterStore
-from .core.egress import SpendGuard, enforce_local_fallback_policy
+from .core.control_center import (
+    ControlCenterSettings,
+    ControlCenterStore,
+    NORMIE_PRESETS,
+    VALID_NORMIE_PRESETS,
+)
+from .core.egress import (
+    SpendGuard,
+    build_safe_opener,
+    enforce_local_fallback_policy,
+    validate_egress_url,
+)
 from .core.dashboard import (
     DASHBOARD_SCHEMA_VERSION,
     build_synthetic_demo_entries,
@@ -97,6 +114,16 @@ DEFAULT_AUDIT_LEDGER_RELPATH = Path(".local/state/ai-privacy-kit/audit.v2.jsonl"
 DEFAULT_CONTROL_SETTINGS_RELPATH = Path(".local/state/ai-privacy-kit/control-center.json")
 DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
 DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
+DEFAULT_PROPOSALS_RELPATH = Path(".local/state/ai-privacy-kit/staged-proposals")
+DEFAULT_LAUNCHAGENT_LABEL = "com.ai-privacy-kit.gateway"
+DEFAULT_LAUNCHAGENT_RELPATH = Path("Library/LaunchAgents/com.ai-privacy-kit.gateway.plist")
+DEFAULT_LOCAL_LLM_PROBE_TARGETS: tuple[tuple[str, str], ...] = (
+    ("llama-server / MLX", "http://127.0.0.1:8080"),
+    ("Ollama", "http://127.0.0.1:11434"),
+    ("LM Studio", "http://127.0.0.1:1234"),
+)
+DEFAULT_LLM_PROBE_TIMEOUT_S = 0.4
+MAX_PROBE_RESPONSE_BYTES = 64 * 1024
 
 DEFAULT_MAX_COST_USD = 0.50
 DEFAULT_MAX_ATTEMPTS = 2
@@ -105,6 +132,9 @@ DEFAULT_MAX_PARALLEL_CALLS = 4
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
+    "init",
+    "mcp",
+    "proposals",
     "route",
     "airlock",
     "restore",
@@ -179,6 +209,47 @@ def default_mirrors_root() -> Path:
     return Path.home() / DEFAULT_MIRRORS_RELPATH
 
 
+def default_proposals_dir() -> Path:
+    return Path.home() / DEFAULT_PROPOSALS_RELPATH
+
+
+def resolve_proposals_dir(
+    raw: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve staged proposals directory via flag, `AI_PRIVACY_KIT_PROPOSALS_DIR`, or default."""
+    if raw is not None:
+        if isinstance(raw, Path):
+            return raw.expanduser()
+        cleaned = str(raw).strip()
+        if cleaned:
+            return Path(cleaned).expanduser()
+    source: Mapping[str, str] = os.environ if env is None else env
+    env_raw = (source.get("AI_PRIVACY_KIT_PROPOSALS_DIR") or "").strip()
+    if env_raw:
+        return Path(env_raw).expanduser()
+    return default_proposals_dir()
+
+
+def _resolve_mirrors_root(
+    raw: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if raw is not None:
+        if isinstance(raw, Path):
+            return raw.expanduser()
+        cleaned = str(raw).strip()
+        if cleaned:
+            return Path(cleaned).expanduser()
+    source: Mapping[str, str] = os.environ if env is None else env
+    env_raw = (source.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
+    if env_raw:
+        return Path(env_raw).expanduser()
+    return default_mirrors_root()
+
+
 def default_vault_db_path() -> Path:
     return Path.home() / DEFAULT_VAULT_DB_RELPATH
 
@@ -225,6 +296,40 @@ def _load_persisted_control_settings(settings_path: Path | None) -> ControlCente
             f"Refusing symlink or non-regular control center settings path: {settings_path}"
         )
     return ControlCenterStore(path=settings_path).get()
+
+
+def _build_live_control_settings_provider(
+    settings_path: Path | None,
+) -> Callable[[], ControlCenterSettings]:
+    """Return a live-reloading `ControlCenterSettings` provider that fails closed on symlinks."""
+    if settings_path is None:
+        default_settings = ControlCenterSettings()
+        return lambda: default_settings
+
+    cache: dict[str, Any] = {"sig": None, "settings": ControlCenterSettings()}
+
+    def _provider() -> ControlCenterSettings:
+        try:
+            st = os.lstat(settings_path)
+        except FileNotFoundError:
+            cache["sig"] = None
+            cache["settings"] = ControlCenterSettings()
+            return cache["settings"]
+        except OSError as exc:
+            raise TelemetrySecurityError(
+                f"Refusing to inspect control center settings {settings_path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise TelemetrySecurityError(
+                f"Refusing symlink or non-regular control center settings path: {settings_path}"
+            )
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if cache["sig"] != sig:
+            cache["settings"] = ControlCenterStore(path=settings_path).get()
+            cache["sig"] = sig
+        return cache["settings"]
+
+    return _provider
 
 
 def build_mirror_strict_excluded_provider(
@@ -1359,11 +1464,157 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
                 mp.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute inside masked sandbox.")
             if act_name == "ask":
                 mp.add_argument("prompt", help="Question or task for MaskedSandboxAgent.")
-                mp.add_argument("--allow-edits", action="store_true", help="Allow proposed edits inside the masked mirror (review with `mirror diff` / `mirror apply`).")
+                mp.add_argument("--allow-edits", action="store_true", help="Allow proposed edits inside the masked mirror (staged as a reviewable proposal).")
                 mp.add_argument("--max-turns", type=int, default=None, help="Max multi-turn tool steps (defaults to persisted Control Center setting or 8).")
                 mp.add_argument("--no-web-search", action="store_true", help="Disable privacy-stripped public web search.")
                 mp.add_argument("--preset", choices=("auto", "local", "safe-frontier"), default=None)
+                mp.add_argument(
+                    "--proposals-dir",
+                    default=None,
+                    help="Directory for staged proposals (defaults to AI_PRIVACY_KIT_PROPOSALS_DIR or ~/.local/state/ai-privacy-kit/staged-proposals).",
+                )
         mp.add_argument("--json", action="store_true", help="Output JSON.")
+
+    ini = sub.add_parser(
+        "init",
+        help="Interactive (or --non-interactive) friend onboarding wizard: detects local LLM/browser, writes 0600 settings, prints MCP configs.",
+    )
+    ini.add_argument("--non-interactive", action="store_true", help="Skip interactive TTY prompts and use flags/defaults.")
+    ini.add_argument("--yes", "-y", action="store_true", help="Accept detected defaults without interactive prompts.")
+    ini.add_argument(
+        "--preset",
+        choices=VALID_NORMIE_PRESETS,
+        default=None,
+        help="Privacy preset to apply (balanced, full_assistant, maximum_privacy; default: balanced).",
+    )
+    ini.add_argument("--local-llm-url", default=None, help="Explicit loopback/Tailscale local OpenAI-compatible LLM base URL.")
+    ini.add_argument("--local-model", default=None, help="Explicit local chat model ID.")
+    ini.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON (defaults to ~/.local/state/ai-privacy-kit/control-center.json).",
+    )
+    ini.add_argument(
+        "--mirrors-root",
+        default=None,
+        help="Base directory for onboarded masked mirrors (defaults to ~/.local/state/ai-privacy-kit/mirrors).",
+    )
+    ini.add_argument(
+        "--proposals-dir",
+        default=None,
+        help="Directory for staged edit proposals (defaults to ~/.local/state/ai-privacy-kit/staged-proposals).",
+    )
+    ini.add_argument(
+        "--onboard",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Local repository or vault directory to onboard into a masked mirror (repeatable).",
+    )
+    ini.add_argument(
+        "--no-verify-sandbox",
+        action="store_true",
+        help="Skip live OS Seatbelt verification probe when onboarding mirrors.",
+    )
+    ini.add_argument(
+        "--write-launchagent",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Write a 0600 macOS LaunchAgent plist for `serve --port 8787` "
+            "(defaults to ~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist; never runs launchctl)."
+        ),
+    )
+    ini.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing control-center.json settings instead of preserving them.",
+    )
+    ini.add_argument("--json", action="store_true", help="Output onboarding summary as JSON.")
+
+    mcp_p = sub.add_parser(
+        "mcp",
+        help="Run the portable stdlib-only Privacy MCP JSON-RPC 2.0 server over stdio.",
+    )
+    mcp_p.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON (or ':memory:' for ephemeral defaults).",
+    )
+    mcp_p.add_argument(
+        "--mirrors-root",
+        default=None,
+        help="Base directory for onboarded masked mirrors.",
+    )
+    mcp_p.add_argument(
+        "--proposals-dir",
+        default=None,
+        help="Directory for staged edit proposals.",
+    )
+    mcp_p.add_argument(
+        "--audit-log-path",
+        "--audit-log",
+        dest="audit_log_path",
+        default=None,
+        help="Path to 0600 audit ledger JSONL.",
+    )
+    mcp_p.add_argument(
+        "--allow-edits",
+        action="store_true",
+        help="Enable non-read-only sandbox execution tools when also permitted by Control Center settings.",
+    )
+    mcp_p.add_argument(
+        "--project-id",
+        "--project",
+        dest="project_id",
+        action="append",
+        default=None,
+        help="Mount only the specified onboarded mirror project ID(s) (repeatable; defaults to all onboarded projects).",
+    )
+
+    prop = sub.add_parser(
+        "proposals",
+        help="Inspect, review, apply, or reject staged masked-mirror edit proposals.",
+    )
+    prop_sub = prop.add_subparsers(dest="proposals_action", required=True)
+    for pact_name, pact_help in (
+        ("list", "List active staged edit proposals."),
+        ("show", "Show unmasked diffs, file modes, and conflict status for a staged proposal."),
+        ("apply", "Run optional local reconciler review and apply a staged proposal back to real files."),
+        ("reject", "Delete a staged proposal without modifying real files."),
+    ):
+        pp = prop_sub.add_parser(pact_name, help=pact_help)
+        pp.add_argument(
+            "--proposals-dir",
+            default=None,
+            help="Directory for staged proposals (defaults to AI_PRIVACY_KIT_PROPOSALS_DIR or ~/.local/state/ai-privacy-kit/staged-proposals).",
+        )
+        pp.add_argument(
+            "--mirrors-root",
+            default=None,
+            help="Base directory for onboarded masked mirrors.",
+        )
+        pp.add_argument(
+            "--settings-path",
+            default=None,
+            help="Path to 0600 Control Center JSON (or ':memory:' for ephemeral defaults).",
+        )
+        if pact_name in ("show", "apply", "reject"):
+            pp.add_argument("proposal_id", help="Staged proposal ID (e.g. prop_xxxxxxxx).")
+        if pact_name == "apply":
+            pp.add_argument(
+                "--force",
+                action="store_true",
+                help="Override local reconciler blockers and 3-way file conflicts (never overrides STRICT exclusions).",
+            )
+            pp.add_argument(
+                "--no-review",
+                action="store_true",
+                help="Skip the local LLM reconciler review step.",
+            )
+        pp.add_argument("--json", action="store_true", help="Output JSON.")
 
     vis = sub.add_parser(
         "vision",
@@ -2154,6 +2405,14 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 print(res.stderr, end="", file=sys.stderr)
         return int(res.returncode)
     if action == "ask":
+        from .core.masked_mirror import (  # noqa: PLC0415
+            StagedProposal,
+            StagedProposalStore,
+            apply_staged_proposal,
+            create_cow_mirror_clone,
+            stage_mirror_diff_as_proposal,
+        )
+        from .core.reconciler_review import format_local_review_markdown  # noqa: PLC0415
         from .core.sandbox_agent import (  # noqa: PLC0415
             MaskedSandboxAgent,
             SandboxAgentConfig,
@@ -2162,6 +2421,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
         from .core.web_search import PrivacyWebSearchClient, WebSearchConfig  # noqa: PLC0415
 
         rt_cfg = load_runtime_config()
+        proposals_dir = resolve_proposals_dir(getattr(args, "proposals_dir", None))
         if cc_settings is not None:
             overrides: dict[str, Any] = {}
             if args.max_turns is not None:
@@ -2187,12 +2447,15 @@ def _run_mirror(args: argparse.Namespace) -> int:
             ws_policy = cc_settings.web_search_policy_mode
             ws_backend = cc_settings.web_search_backend
             ws_searxng = cc_settings.searxng_url or None
+            eff_settings = cc_settings
         else:
             preset = normalize_preset(args.preset or "safe-frontier")
             max_turns_val = max(1, min(16, int(args.max_turns if args.max_turns is not None else 8)))
+            edit_mode = "ask" if bool(args.allow_edits) else "read_only"
             agent_cfg = SandboxAgentConfig(
                 max_turns=max_turns_val,
                 allow_edits=bool(args.allow_edits),
+                edit_approval_mode=edit_mode,
                 allow_web_search=bool(not args.no_web_search and preset != Preset.LOCAL),
                 preset=preset,
             )
@@ -2201,6 +2464,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             ws_policy = "auto_minimize"
             ws_backend = "duckduckgo"
             ws_searxng = None
+            eff_settings = ControlCenterSettings()
 
         use_frontier = bool(rt_cfg.frontier_url and preset != Preset.LOCAL)
         endpoint_url = _normalize_chat_completions_url(rt_cfg.frontier_url) if use_frontier and rt_cfg.frontier_url else local_url
@@ -2208,8 +2472,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
         api_key = os.environ.get(rt_cfg.frontier_api_key_env, "").strip() if (use_frontier and rt_cfg.frontier_api_key_env) else ""
 
         def _cli_llm_turn(sys_prompt: str, messages: Sequence[Mapping[str, str]]) -> str:
-            import urllib.request  # noqa: PLC0415
-
             body = json.dumps(
                 {
                     "model": model_id,
@@ -2241,26 +2503,870 @@ def _run_mirror(args: argparse.Namespace) -> int:
                     searxng_base_url=ws_searxng,
                 )
             )
-        agent = MaskedSandboxAgent(
-            [SandboxWorkspace(cfg.project_id, cfg)],
-            llm_fn=_cli_llm_turn,
-            config=agent_cfg,
-            web_search_client=ws_client,
-        )
-        res = agent.run(args.prompt)
+
+        staged_proposal: StagedProposal | None = None
+        review_res: Any = None
+        auto_applied_results: dict[str, Any] | None = None
+        eff_edit_approval = agent_cfg.edit_approval_mode or ("ask" if agent_cfg.allow_edits else "read_only")
+
+        with create_cow_mirror_clone(cfg.mirror_root) as clone_dir:
+            clone_cfg = dataclasses.replace(cfg, mirror_root=clone_dir)
+            agent = MaskedSandboxAgent(
+                [SandboxWorkspace(clone_cfg.project_id, clone_cfg)],
+                llm_fn=_cli_llm_turn,
+                config=agent_cfg,
+                web_search_client=ws_client,
+            )
+            res = agent.run(args.prompt)
+            if eff_edit_approval in ("ask", "auto_apply"):
+                pstore = StagedProposalStore(proposals_dir)
+                staged_proposal = stage_mirror_diff_as_proposal(
+                    {clone_cfg.project_id: clone_cfg},
+                    store=pstore,
+                    session_edited_files=res.edited_files or None,
+                )
+                if staged_proposal is not None:
+                    review_res = _run_reconciler_review_for_proposal(
+                        staged_proposal,
+                        settings=eff_settings,
+                        rt_cfg=rt_cfg,
+                    )
+                    if eff_edit_approval == "auto_apply":
+                        review_blocked = (
+                            review_res is not None
+                            and str(getattr(review_res, "verdict", "")).lower() in ("blockers", "block")
+                        )
+                        if not review_blocked:
+                            applied_map = apply_staged_proposal(
+                                staged_proposal,
+                                {cfg.project_id: cfg},
+                                force_conflicts=False,
+                            )
+                            auto_applied_results = {k: v.to_dict() for k, v in applied_map.items()}
+                            has_issues = any(
+                                r.conflict_files or r.strict_blocked_files for r in applied_map.values()
+                            )
+                            if not has_issues:
+                                pstore.delete(staged_proposal.proposal_id)
+                                staged_proposal = None
+
         if args.json:
             payload = dict(res.to_audit_dict())
             payload["final_answer"] = res.final_answer
+            payload["cow_isolated"] = True
+            if staged_proposal is not None:
+                payload["proposal_id"] = staged_proposal.proposal_id
+                payload["proposal"] = staged_proposal.to_dict()
+                payload["proposals_dir"] = str(proposals_dir)
+                payload["apply_command"] = f"privacy-gateway-v2 proposals apply {staged_proposal.proposal_id}"
+            if review_res is not None:
+                payload["review"] = review_res.to_dict()
+            if auto_applied_results is not None:
+                payload["auto_applied"] = auto_applied_results
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(res.final_answer or f"[status={res.status}] {res.error}")
-            if res.edited_files:
+            if review_res is not None and getattr(review_res, "status", "") == "ok":
+                print()
+                print(format_local_review_markdown(review_res))
+            if staged_proposal is not None:
                 print(
-                    f"\n---\nProposed {len(res.edited_files)} edit(s) inside masked mirror. "
-                    f"Inspect with `mirror diff --project {cfg.project_id}` and apply with `mirror apply --project {cfg.project_id}`."
+                    f"\n---\nStaged {len(staged_proposal.files)} file edit(s) cleanly from an isolated CoW clone.\n"
+                    f"Proposal ID: {staged_proposal.proposal_id}\n"
+                    f"Inspect: privacy-gateway-v2 proposals show {staged_proposal.proposal_id}\n"
+                    f"Apply:   privacy-gateway-v2 proposals apply {staged_proposal.proposal_id}"
                 )
+            elif auto_applied_results is not None:
+                print("\n---\nAuto-applied verified edits from isolated CoW clone back to source workspace.")
         return 0 if res.status == "ok" else 1
     raise ContractValidationError(f"Unsupported mirror action: {action!r}.")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Local LLM Discovery, MCP Configs, LaunchAgent, Init, MCP & Proposals
+# ---------------------------------------------------------------------------
+
+
+def _probe_loopback_llm_url(base_url: str, *, timeout_s: float = DEFAULT_LLM_PROBE_TIMEOUT_S) -> list[str] | None:
+    """Probe a strictly loopback OpenAI-compatible or Ollama server with short timeout."""
+    validated = validate_egress_url(base_url, allowed_hosts=())
+    parsed = urllib.parse.urlsplit(validated)
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise EgressBlockedError(f"Auto-detection only probes loopback hosts, refusing {host!r}.")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            pass
+    except OSError:
+        return None
+
+    opener = build_safe_opener()
+    read_timeout = max(timeout_s, min(1.5, timeout_s * 3.0))
+    root = validated.rstrip("/")
+    models: list[str] = []
+
+    try:
+        req = urllib.request.Request(f"{root}/v1/models", method="GET", headers={"Accept": "application/json"})
+        with opener.open(req, timeout=read_timeout) as resp:
+            raw = resp.read(MAX_PROBE_RESPONSE_BYTES + 1)
+            if len(raw) <= MAX_PROBE_RESPONSE_BYTES:
+                parsed_json = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed_json, Mapping) and isinstance(parsed_json.get("data"), list):
+                    for item in parsed_json["data"][:32]:
+                        if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                            mid = item["id"].strip()
+                            if mid and mid not in models:
+                                models.append(mid)
+    except Exception:
+        pass
+
+    if not models:
+        try:
+            req_ol = urllib.request.Request(f"{root}/api/tags", method="GET", headers={"Accept": "application/json"})
+            with opener.open(req_ol, timeout=read_timeout) as resp_ol:
+                raw_ol = resp_ol.read(MAX_PROBE_RESPONSE_BYTES + 1)
+                if len(raw_ol) <= MAX_PROBE_RESPONSE_BYTES:
+                    parsed_ol = json.loads(raw_ol.decode("utf-8", errors="replace"))
+                    if isinstance(parsed_ol, Mapping) and isinstance(parsed_ol.get("models"), list):
+                        for item in parsed_ol["models"][:32]:
+                            if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+                                mname = item["name"].strip()
+                                if mname and mname not in models:
+                                    models.append(mname)
+        except Exception:
+            pass
+
+    return models
+
+
+def detect_local_llm_servers(
+    *,
+    timeout_s: float = DEFAULT_LLM_PROBE_TIMEOUT_S,
+    targets: Sequence[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Safely probe loopback local LLM servers (llama-server/MLX, Ollama, LM Studio)."""
+    probe_targets = DEFAULT_LOCAL_LLM_PROBE_TARGETS if targets is None else targets
+    detected: list[dict[str, Any]] = []
+    for name, base_url in probe_targets:
+        models = _probe_loopback_llm_url(base_url, timeout_s=timeout_s)
+        if models is not None:
+            detected.append(
+                {
+                    "name": name,
+                    "base_url": base_url,
+                    "reachable": True,
+                    "models": list(models),
+                    "selected_model": models[0] if models else DEFAULT_LOCAL_MODEL,
+                }
+            )
+    return detected
+
+
+def build_mcp_client_configs(
+    *,
+    settings_path: Path | None = None,
+    mirrors_root: Path | None = None,
+    proposals_dir: Path | None = None,
+    command: str | None = None,
+) -> dict[str, Any]:
+    """Generate ready-to-paste MCP client config snippets for Claude Code, Codex, OpenCode, and T3 Code."""
+    if command is not None and command.strip():
+        cmd = command.strip()
+        args: list[str] = ["mcp"]
+    else:
+        cli_bin = shutil.which("privacy-gateway-v2")
+        if cli_bin:
+            cmd = "privacy-gateway-v2"
+            args = ["mcp"]
+        else:
+            cmd = sys.executable
+            args = ["-m", "gateway.v2_cli", "mcp"]
+
+    if settings_path is not None and settings_path != default_control_settings_path():
+        args.extend(["--settings-path", str(settings_path)])
+    if mirrors_root is not None and mirrors_root != default_mirrors_root():
+        args.extend(["--mirrors-root", str(mirrors_root)])
+    if proposals_dir is not None and proposals_dir != default_proposals_dir():
+        args.extend(["--proposals-dir", str(proposals_dir)])
+
+    std_entry = {"command": cmd, "args": list(args)}
+    std_mcp_servers = {"mcpServers": {"ai-privacy-kit": std_entry}}
+    codex_args_toml = ", ".join(json.dumps(a) for a in args)
+    codex_toml = (
+        "[mcp_servers.ai-privacy-kit]\n"
+        f"command = {json.dumps(cmd)}\n"
+        f"args = [{codex_args_toml}]\n"
+    )
+    return {
+        "claude_code": std_mcp_servers,
+        "codex": {
+            "mcpServers": {"ai-privacy-kit": std_entry},
+            "toml": codex_toml,
+        },
+        "opencode": {
+            "mcp": {
+                "ai-privacy-kit": {
+                    "type": "local",
+                    "command": [cmd, *args],
+                    "enabled": True,
+                }
+            }
+        },
+        "t3_code_antigravity": std_mcp_servers,
+    }
+
+
+def write_launchagent_plist(
+    plist_path: Path | str,
+    *,
+    program_arguments: Sequence[str],
+    label: str = DEFAULT_LAUNCHAGENT_LABEL,
+    log_dir: Path | None = None,
+) -> Path:
+    """Atomically write an XML-escaped `0600` macOS LaunchAgent plist (never runs launchctl)."""
+    if not isinstance(label, str) or not label.strip():
+        raise ContractValidationError("LaunchAgent label must be a non-empty string.")
+    if not program_arguments or any(not isinstance(a, str) or not a.strip() for a in program_arguments):
+        raise ContractValidationError("LaunchAgent program_arguments must be non-empty strings.")
+    for item in (label, *program_arguments):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+            raise ContractValidationError("LaunchAgent values must not contain control characters.")
+
+    target = Path(plist_path).expanduser()
+    eff_log_dir = log_dir if log_dir is not None else (Path.home() / ".local/state/ai-privacy-kit/logs")
+    stdout_log = str(eff_log_dir / "gateway.stdout.log")
+    stderr_log = str(eff_log_dir / "gateway.stderr.log")
+
+    args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in program_arguments)
+    plist_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "  <key>Label</key>\n"
+        f"  <string>{xml_escape(label.strip())}</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        f"{args_xml}\n"
+        "  </array>\n"
+        "  <key>RunAtLoad</key>\n"
+        "  <true/>\n"
+        "  <key>KeepAlive</key>\n"
+        "  <true/>\n"
+        "  <key>StandardOutPath</key>\n"
+        f"  <string>{xml_escape(stdout_log)}</string>\n"
+        "  <key>StandardErrorPath</key>\n"
+        f"  <string>{xml_escape(stderr_log)}</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+    blob = plist_xml.encode("utf-8")
+
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        target,
+        create_missing=True,
+        error_cls=TelemetrySecurityError,
+        label="LaunchAgent plist",
+    )
+    try:
+        try:
+            st = os.lstat(leaf_name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise TelemetrySecurityError(
+                    f"Refusing symlink or non-regular LaunchAgent target: {target}"
+                )
+        except FileNotFoundError:
+            pass
+
+        tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(blob)
+            written = 0
+            while written < len(blob):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write persisting LaunchAgent plist")
+                written += n
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+        os.close(fd)
+        os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        return target
+    finally:
+        os.close(parent_fd)
+
+
+def build_default_mcp_server(
+    *,
+    settings_path: Path | str | None = None,
+    mirrors_root: Path | str | None = None,
+    proposals_dir: Path | str | None = None,
+    audit_log_path: Path | str | None = None,
+    allow_edits: bool = False,
+    project_ids: Sequence[str] | None = None,
+    browser_driver_info: Any = None,
+    web_browse_fn: Callable[..., Any] | None = None,
+) -> Any:
+    """Build a ready-to-run portable `PrivacyMcpServer` backed by persisted settings & mirrors."""
+    from .core.browser_agent import (  # noqa: PLC0415
+        build_generic_web_browse_fn,
+        discover_local_browser_driver,
+    )
+    from .core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
+    from .core.privacy_mcp import PrivacyMcpHandlers, PrivacyMcpServer  # noqa: PLC0415
+
+    resolved_settings = resolve_control_settings_path(settings_path)
+    resolved_mirrors = _resolve_mirrors_root(mirrors_root)
+    resolved_proposals = resolve_proposals_dir(proposals_dir)
+    resolved_audit = (
+        Path(audit_log_path).expanduser()
+        if audit_log_path is not None
+        else default_audit_ledger_path()
+    )
+
+    # Validate settings path eagerly if it already exists so symlinks fail closed at startup.
+    settings_provider = _build_live_control_settings_provider(resolved_settings)
+    _ = settings_provider()
+
+    workspaces: list[Any] = []
+    registry_path = resolved_mirrors / MirrorProjectRegistry.FILENAME
+    requested_pids = [p.strip() for p in (project_ids or ()) if isinstance(p, str) and p.strip()]
+    try:
+        reg_st = os.lstat(registry_path)
+    except FileNotFoundError:
+        reg_st = None
+    except OSError as exc:
+        raise TelemetrySecurityError(f"Refusing to inspect mirror registry {registry_path}: {exc}") from exc
+
+    if reg_st is not None:
+        if stat.S_ISLNK(reg_st.st_mode) or not stat.S_ISREG(reg_st.st_mode):
+            raise TelemetrySecurityError(
+                f"Refusing symlink or non-regular mirror registry: {registry_path}"
+            )
+        reg = MirrorProjectRegistry.load_or_create(resolved_mirrors)
+        if requested_pids:
+            for pid in requested_pids:
+                entry = reg.get(pid)
+                if entry is None:
+                    raise ContractValidationError(
+                        f"Project {pid!r} is not onboarded in {registry_path}."
+                    )
+                workspaces.append(entry.to_config())
+        else:
+            for entry in reg.list_entries():
+                workspaces.append(entry.to_config())
+    elif requested_pids:
+        raise ContractValidationError(
+            f"Requested project(s) {requested_pids} not found; no mirror registry at {registry_path}."
+        )
+
+    eff_browse_fn = web_browse_fn
+    if eff_browse_fn is None:
+        drv = browser_driver_info if browser_driver_info is not None else discover_local_browser_driver()
+        eff_browse_fn = build_generic_web_browse_fn(drv)
+
+    deny_paths: list[Path] = [
+        resolved_mirrors / "state",
+        resolved_proposals,
+        resolved_audit.parent,
+    ]
+    if resolved_settings is not None:
+        deny_paths.append(resolved_settings.parent)
+
+    read_only = not bool(allow_edits)
+    handlers = PrivacyMcpHandlers(
+        settings_provider=settings_provider,
+        workspaces=workspaces,
+        web_browse_fn=eff_browse_fn,
+        extra_deny_paths=deny_paths,
+        read_only=read_only,
+        hide_unconfigured_tools=True,
+    )
+    return PrivacyMcpServer(
+        handlers,
+        extra_deny_paths=deny_paths,
+        read_only=read_only,
+    )
+
+
+def _run_mcp(args: argparse.Namespace) -> int:
+    server = build_default_mcp_server(
+        settings_path=args.settings_path,
+        mirrors_root=args.mirrors_root,
+        proposals_dir=args.proposals_dir,
+        audit_log_path=args.audit_log_path,
+        allow_edits=bool(args.allow_edits),
+        project_ids=args.project_id,
+    )
+    in_stream = getattr(sys.stdin, "buffer", sys.stdin)
+    out_stream = getattr(sys.stdout, "buffer", sys.stdout)
+    return int(server.serve_stdio(stdin=in_stream, stdout=out_stream))
+
+
+def _build_reconciler_reviewer(
+    settings: ControlCenterSettings,
+    rt_cfg: V2RuntimeConfig,
+) -> Any:
+    """Build a strictly local `LocalReconcilerReviewer` if enabled and configured."""
+    from .core.reconciler_review import LocalReconcilerReviewer  # noqa: PLC0415
+
+    if settings.reconciler_review_mode == "off":
+        return None
+    raw_url = (settings.local_chat_url or "").strip()
+    if not raw_url:
+        env_override = (
+            os.environ.get("AI_PRIVACY_KIT_LOCAL_URL")
+            or os.environ.get("LOCAL_LLM_BASE_URL")
+            or os.environ.get("LLAMA_SERVER_URL")
+            or ""
+        ).strip()
+        raw_url = env_override
+    if not raw_url:
+        return None
+    parsed = urllib.parse.urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    allow_ts = host not in ("127.0.0.1", "localhost", "::1")
+    model = (settings.local_chat_model or "").strip() or rt_cfg.local_model
+    return LocalReconcilerReviewer(
+        base_url=raw_url,
+        model=model,
+        allow_tailscale=allow_ts,
+    )
+
+
+def _run_reconciler_review_for_proposal(
+    proposal: Any,
+    *,
+    settings: ControlCenterSettings,
+    rt_cfg: V2RuntimeConfig,
+    reviewer: Any = None,
+) -> Any:
+    """Run local reconciler review over all files in `proposal` when enabled."""
+    from .core.reconciler_review import ReconcilerFileInput  # noqa: PLC0415
+
+    if settings.reconciler_review_mode == "off":
+        return None
+    eff_reviewer = reviewer if reviewer is not None else _build_reconciler_reviewer(settings, rt_cfg)
+    if eff_reviewer is None:
+        return None
+    file_inputs = [
+        ReconcilerFileInput(
+            relpath=sf.real_relpath,
+            action=sf.action,
+            status=sf.status,
+            conflict_reason=sf.conflict_reason or "",
+            proposed_content_excerpt=(sf.restored_content or "")[:4000],
+            diff_excerpt=(sf.diff_preview or "")[:4000],
+            file_mode=sf.file_mode,
+        )
+        for sf in proposal.files
+    ]
+    return eff_reviewer.review(file_inputs, mode=settings.reconciler_review_mode)
+
+
+def _run_init(args: argparse.Namespace) -> int:
+    from .core.browser_agent import discover_local_browser_driver  # noqa: PLC0415
+    from .core.masked_mirror import onboard_project_mirror  # noqa: PLC0415
+
+    interactive = not bool(args.non_interactive) and not bool(args.yes) and sys.stdin.isatty()
+    detected_llms = detect_local_llm_servers()
+    browser_info = discover_local_browser_driver()
+
+    chosen_preset = args.preset or "balanced"
+    chosen_llm_url = (args.local_llm_url or "").strip()
+    chosen_model = (args.local_model or "").strip()
+    onboard_dirs: list[str] = list(args.onboard or ())
+
+    if not chosen_llm_url and detected_llms:
+        chosen_llm_url = str(detected_llms[0]["base_url"])
+        if not chosen_model:
+            chosen_model = str(detected_llms[0]["selected_model"])
+
+    if interactive:
+        prompt_out = sys.stderr if args.json else sys.stdout
+        print("AI Privacy Kit — Interactive Setup", file=prompt_out)
+        print("Detected local LLM servers:", file=prompt_out)
+        if detected_llms:
+            for srv in detected_llms:
+                print(
+                    f"  - {srv['name']}: {srv['base_url']} (models: {', '.join(srv['models']) or 'none listed'})",
+                    file=prompt_out,
+                )
+        else:
+            print("  - None detected on 127.0.0.1:8080, :11434, or :1234.", file=prompt_out)
+        print(f"Local browser driver: {browser_info.driver_kind} ({browser_info.summary})", file=prompt_out)
+        try:
+            raw_p = input(f"Privacy preset [{'/'.join(VALID_NORMIE_PRESETS)}] (default: {chosen_preset}): ").strip().lower()
+            if raw_p:
+                if raw_p not in VALID_NORMIE_PRESETS:
+                    raise ContractValidationError(
+                        f"Unsupported preset {raw_p!r}; choose from {', '.join(VALID_NORMIE_PRESETS)}."
+                    )
+                chosen_preset = raw_p
+            url_default = chosen_llm_url or "http://127.0.0.1:8080"
+            raw_u = input(f"Local LLM base URL (default: {url_default}): ").strip()
+            chosen_llm_url = raw_u or url_default
+            model_default = chosen_model or DEFAULT_LOCAL_MODEL
+            raw_m = input(f"Local chat model ID (default: {model_default}): ").strip()
+            chosen_model = raw_m or model_default
+            if not onboard_dirs:
+                raw_dir = input("Optional repository or vault directory to onboard now (Enter to skip): ").strip()
+                if raw_dir:
+                    onboard_dirs.append(raw_dir)
+        except EOFError:
+            pass
+
+    if chosen_preset not in VALID_NORMIE_PRESETS:
+        raise ContractValidationError(
+            f"Unsupported preset {chosen_preset!r}; choose from {', '.join(VALID_NORMIE_PRESETS)}."
+        )
+
+    settings_path = resolve_control_settings_path(args.settings_path)
+    if settings_path is None:
+        raise ContractValidationError("`init` requires a persistent --settings-path (not ':memory:').")
+    mirrors_root = _resolve_mirrors_root(args.mirrors_root)
+    proposals_dir = resolve_proposals_dir(args.proposals_dir)
+
+    settings_existed = False
+    try:
+        st = os.lstat(settings_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise TelemetrySecurityError(
+                f"Refusing symlink or non-regular control center settings path: {settings_path}"
+            )
+        settings_existed = True
+    except FileNotFoundError:
+        settings_existed = False
+    except OSError as exc:
+        raise TelemetrySecurityError(f"Refusing to inspect settings path {settings_path}: {exc}") from exc
+
+    if settings_existed and not bool(args.force):
+        store = ControlCenterStore(path=settings_path)
+        effective_settings = store.get()
+        settings_action = "kept_existing"
+    else:
+        patch: dict[str, Any] = dict(NORMIE_PRESETS[chosen_preset]["patch"])
+        if chosen_llm_url:
+            patch["local_chat_url"] = chosen_llm_url
+        if chosen_model:
+            patch["local_chat_model"] = chosen_model
+        store = ControlCenterStore(path=settings_path)
+        effective_settings = store.update(patch)
+        settings_action = "overwritten" if settings_existed else "created"
+
+    onboarded_reports: list[dict[str, Any]] = []
+    for raw_dir in onboard_dirs:
+        rep = onboard_project_mirror(
+            raw_dir,
+            mirrors_root=mirrors_root,
+            profile="auto",
+            exclude_strict=bool(effective_settings.mirror_exclude_strict),
+            strict_allowlist=tuple(effective_settings.mirror_strict_allowlist),
+            custom_strip_terms=tuple(effective_settings.custom_strip_terms),
+            verify_sandbox=not bool(args.no_verify_sandbox),
+        )
+        onboarded_reports.append(rep.to_dict())
+
+    launchagent_written: str | None = None
+    if args.write_launchagent is not None:
+        plist_target = (
+            Path(args.write_launchagent).expanduser()
+            if str(args.write_launchagent).strip()
+            else (Path.home() / DEFAULT_LAUNCHAGENT_RELPATH)
+        )
+        cli_bin = shutil.which("privacy-gateway-v2")
+        if cli_bin:
+            prog_args = [cli_bin, "serve", "--port", str(DEFAULT_PROXY_PORT)]
+        else:
+            prog_args = [sys.executable, "-m", "gateway.v2_cli", "serve", "--port", str(DEFAULT_PROXY_PORT)]
+        if settings_path != default_control_settings_path():
+            prog_args.extend(["--settings-path", str(settings_path)])
+        if mirrors_root != default_mirrors_root():
+            prog_args.extend(["--mirrors-root", str(mirrors_root)])
+        written_plist = write_launchagent_plist(
+            plist_target,
+            program_arguments=prog_args,
+        )
+        launchagent_written = str(written_plist)
+
+    mcp_configs = build_mcp_client_configs(
+        settings_path=settings_path,
+        mirrors_root=mirrors_root,
+        proposals_dir=proposals_dir,
+    )
+    setup_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/setup"
+    dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/dashboard"
+
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "preset": chosen_preset,
+        "settings_path": str(settings_path),
+        "settings_action": settings_action,
+        "mirrors_root": str(mirrors_root),
+        "proposals_dir": str(proposals_dir),
+        "detected_local_llms": detected_llms,
+        "local_llm_url": effective_settings.local_chat_url,
+        "local_model": effective_settings.local_chat_model,
+        "browser_driver": browser_info.to_dict(),
+        "desktop_driver": {
+            "available": False,
+            "status": "optional_driver",
+            "summary": "Optional driver: desktop_act is un-bundled and stays disabled until configured.",
+        },
+        "onboarded_projects": onboarded_reports,
+        "launchagent_path": launchagent_written,
+        "mcp_configs": mcp_configs,
+        "urls": {
+            "setup": setup_url,
+            "dashboard": dashboard_url,
+        },
+    }
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("AI Privacy Kit initialization complete.")
+        print(f"  Settings ({settings_action}): {settings_path} (preset={chosen_preset})")
+        if settings_action == "kept_existing":
+            print("  Note: existing settings were preserved; pass --force to overwrite.")
+        print(f"  Local LLM: {effective_settings.local_chat_url} (model={effective_settings.local_chat_model})")
+        print(f"  Browser driver: {browser_info.driver_kind} — {browser_info.summary}")
+        print("  Desktop driver: Optional driver (not bundled).")
+        if onboarded_reports:
+            print(f"  Onboarded mirrors: {len(onboarded_reports)}")
+        if launchagent_written:
+            print(f"  LaunchAgent plist written (0600): {launchagent_written}")
+            print(f"  To load manually: launchctl bootstrap gui/$(id -u) {launchagent_written}")
+        print()
+        print("MCP client snippets:")
+        for client_label, key in (
+            ("Claude Code", "claude_code"),
+            ("Codex", "codex"),
+            ("OpenCode", "opencode"),
+            ("T3 Code / Antigravity", "t3_code_antigravity"),
+        ):
+            print(f"\n[{client_label}]")
+            print(json.dumps(mcp_configs[key], ensure_ascii=False, indent=2))
+        print()
+        print("Next steps:")
+        print(f"  1. Start the local gateway: privacy-gateway-v2 serve --port {DEFAULT_PROXY_PORT}")
+        print(f"  2. Open Setup Wizard:       {setup_url}")
+        print(f"  3. Open Privacy Dashboard:  {dashboard_url}")
+        if not onboarded_reports:
+            print("  4. Onboard a folder:        privacy-gateway-v2 mirror onboard <dir>")
+    return 0
+
+
+def _summarize_proposal_modes(files: Sequence[Any]) -> str:
+    exec_count = sum(1 for sf in files if (int(sf.file_mode) & 0o111) != 0)
+    reg_count = len(files) - exec_count
+    parts: list[str] = []
+    if reg_count:
+        parts.append(f"{reg_count}x0644")
+    if exec_count:
+        parts.append(f"{exec_count}x0755(+x)")
+    return ", ".join(parts) or "none"
+
+
+def _run_proposals(args: argparse.Namespace) -> int:
+    from .core.masked_mirror import (  # noqa: PLC0415
+        MirrorProjectRegistry,
+        StagedProposalStore,
+        apply_staged_proposal,
+    )
+    from .core.reconciler_review import format_local_review_markdown  # noqa: PLC0415
+
+    proposals_dir = resolve_proposals_dir(getattr(args, "proposals_dir", None))
+    mirrors_root = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
+    settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
+    cc_settings = _load_persisted_control_settings(settings_path) or ControlCenterSettings()
+    store = StagedProposalStore(proposals_dir)
+    action = args.proposals_action
+
+    if action == "list":
+        active = store.list_active()
+        items: list[dict[str, Any]] = []
+        for prop in active:
+            conflict_cnt = sum(
+                1 for sf in prop.files if sf.status in ("conflict", "unresolved_placeholders", "strict_blocked")
+            )
+            items.append(
+                {
+                    "proposal_id": prop.proposal_id,
+                    "created_at": prop.created_at,
+                    "project_ids": list(prop.project_ids),
+                    "files_count": len(prop.files),
+                    "mode_summary": _summarize_proposal_modes(prop.files),
+                    "conflict_count": conflict_cnt,
+                }
+            )
+        if args.json:
+            print(json.dumps({"proposals_dir": str(proposals_dir), "proposals": items}, ensure_ascii=False, indent=2))
+        elif not items:
+            print("No active staged proposals.")
+        else:
+            for item in items:
+                projs = ",".join(item["project_ids"])
+                print(
+                    f"- {item['proposal_id']} | projects={projs} | files={item['files_count']} "
+                    f"| modes={item['mode_summary']} | conflicts={item['conflict_count']} "
+                    f"| created={item['created_at']}"
+                )
+        return 0
+
+    prop_id = str(args.proposal_id).strip()
+    if action == "reject":
+        deleted = store.delete(prop_id)
+        if not deleted:
+            raise ContractValidationError(f"Proposal not found: {prop_id!r}.")
+        if args.json:
+            print(json.dumps({"proposal_id": prop_id, "deleted": True}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Rejected and deleted staged proposal {prop_id}.")
+        return 0
+
+    proposal = store.load(prop_id)
+    if proposal is None:
+        raise ContractValidationError(f"Proposal not found: {prop_id!r}.")
+
+    if action == "show":
+        files_out: list[dict[str, Any]] = []
+        for sf in proposal.files:
+            files_out.append(
+                {
+                    "project_id": sf.project_id,
+                    "real_relpath": sf.real_relpath,
+                    "mirror_relpath": sf.mirror_relpath,
+                    "action": sf.action,
+                    "status": sf.status,
+                    "conflict_reason": sf.conflict_reason,
+                    "file_mode": oct(sf.file_mode),
+                    "file_mode_int": sf.file_mode,
+                    "added_lines": sf.added_lines,
+                    "removed_lines": sf.removed_lines,
+                    "diff_preview": sf.diff_preview,
+                }
+            )
+        payload = {
+            "proposal_id": proposal.proposal_id,
+            "created_at": proposal.created_at,
+            "project_ids": list(proposal.project_ids),
+            "files_count": len(proposal.files),
+            "mode_summary": _summarize_proposal_modes(proposal.files),
+            "files": files_out,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Proposal {proposal.proposal_id} (created={proposal.created_at}, "
+                f"projects={','.join(proposal.project_ids)}, files={len(proposal.files)}, "
+                f"modes={payload['mode_summary']})"
+            )
+            for f in files_out:
+                conflict_note = f" conflict={f['conflict_reason']}" if f["conflict_reason"] else ""
+                print(
+                    f"\n--- [{f['project_id']}] {f['action'].upper()} {f['real_relpath']} "
+                    f"(mode={f['file_mode']} status={f['status']}{conflict_note}) ---"
+                )
+                if f["diff_preview"]:
+                    print(f["diff_preview"])
+        return 0
+
+    if action == "apply":
+        reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+        project_configs: dict[str, Any] = {}
+        for pid in proposal.project_ids:
+            entry = reg.get(pid)
+            if entry is None:
+                raise ContractValidationError(
+                    f"Project {pid!r} referenced by {proposal.proposal_id} is not registered in {reg.registry_path}."
+                )
+            project_configs[pid] = entry.to_config()
+
+        rt_cfg = load_runtime_config()
+        review_res = None
+        if not bool(args.no_review):
+            review_res = _run_reconciler_review_for_proposal(
+                proposal,
+                settings=cc_settings,
+                rt_cfg=rt_cfg,
+            )
+            verdict = str(getattr(review_res, "verdict", "")).lower() if review_res is not None else ""
+            if verdict in ("blockers", "block") and not bool(args.force):
+                out_block = {
+                    "proposal_id": proposal.proposal_id,
+                    "applied": False,
+                    "deleted": False,
+                    "blocked_by_review": True,
+                    "review": review_res.to_dict(),
+                }
+                if args.json:
+                    print(json.dumps(out_block, ensure_ascii=False, indent=2))
+                else:
+                    print(format_local_review_markdown(review_res))
+                    print(
+                        f"\nBlocked applying {proposal.proposal_id} due to local reconciler blocker(s). "
+                        f"Inspect with `proposals show {proposal.proposal_id}` or re-run with `--force`."
+                    )
+                return 2
+
+        results = apply_staged_proposal(
+            proposal,
+            project_configs,
+            force_conflicts=bool(args.force),
+        )
+        has_conflicts = any(bool(r.conflict_files) for r in results.values())
+        has_strict_blocked = any(bool(r.strict_blocked_files) for r in results.values())
+        clean_apply = not has_conflicts and not has_strict_blocked
+        deleted = store.delete(proposal.proposal_id) if clean_apply else False
+
+        out_apply: dict[str, Any] = {
+            "proposal_id": proposal.proposal_id,
+            "applied": clean_apply,
+            "deleted": deleted,
+            "blocked_by_review": False,
+            "results": {pid: res.to_dict() for pid, res in results.items()},
+        }
+        if review_res is not None:
+            out_apply["review"] = review_res.to_dict()
+
+        if args.json:
+            print(json.dumps(out_apply, ensure_ascii=False, indent=2))
+        else:
+            if review_res is not None and getattr(review_res, "status", "") == "ok":
+                print(format_local_review_markdown(review_res))
+                print()
+            for pid, res in results.items():
+                print(
+                    f"Applied [{pid}]: applied={len(res.applied_files)} deleted={len(res.deleted_files)} "
+                    f"conflicts={len(res.conflict_files)} strict_blocked={len(res.strict_blocked_files)}"
+                )
+            if deleted:
+                print(f"Cleaned up applied proposal {proposal.proposal_id}.")
+            else:
+                print(
+                    f"Proposal {proposal.proposal_id} retained due to unresolved conflicts or STRICT exclusions."
+                )
+        return 0 if clean_apply else 2
+
+    raise ContractValidationError(f"Unsupported proposals action: {action!r}.")
 
 
 def _run_vision(args: argparse.Namespace) -> int:
@@ -2334,6 +3440,12 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     if cmd not in V2_COMMANDS:
         return None
     try:
+        if cmd == "init":
+            return _run_init(args)
+        if cmd == "mcp":
+            return _run_mcp(args)
+        if cmd == "proposals":
+            return _run_proposals(args)
         if cmd == "route":
             return _run_route(args)
         if cmd == "airlock":
@@ -2406,12 +3518,17 @@ __all__ = [
     "DEFAULT_EMBED_DIM",
     "DEFAULT_EMBED_MODEL",
     "DEFAULT_EMBED_URL",
+    "DEFAULT_LAUNCHAGENT_LABEL",
+    "DEFAULT_LAUNCHAGENT_RELPATH",
+    "DEFAULT_LLM_PROBE_TIMEOUT_S",
+    "DEFAULT_LOCAL_LLM_PROBE_TARGETS",
     "DEFAULT_LOCAL_LLM_URL",
     "DEFAULT_LOCAL_MODEL",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_MAX_COST_USD",
     "DEFAULT_MAX_PARALLEL_CALLS",
     "DEFAULT_MIRRORS_RELPATH",
+    "DEFAULT_PROPOSALS_RELPATH",
     "DEFAULT_RERANK_MODEL",
     "DEFAULT_RERANK_URL",
     "DEFAULT_VAULT_DB_RELPATH",
@@ -2426,24 +3543,30 @@ __all__ = [
     "build_default_audit_ledger",
     "build_default_availability",
     "build_default_dispatcher",
+    "build_default_mcp_server",
     "build_default_pricing",
     "build_default_proxy_server",
     "build_default_router",
     "build_default_spend_guard",
+    "build_mcp_client_configs",
     "build_mirror_status_provider",
     "build_mirror_strict_excluded_provider",
     "build_v2_parser",
     "default_audit_ledger_path",
     "default_control_settings_path",
     "default_mirrors_root",
+    "default_proposals_dir",
     "default_vault_db_path",
+    "detect_local_llm_servers",
     "dispatch_v2_command",
     "get_vault_index_stats",
     "load_runtime_config",
     "main",
     "register_v2_subparsers",
     "resolve_control_settings_path",
+    "resolve_proposals_dir",
     "restore_airlock_text",
+    "write_launchagent_plist",
 ]
 
 
