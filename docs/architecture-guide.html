@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:,">
 <title>Privacy Shield architecture</title>
-<meta name="description" content="Seven interactive steps that build the AI Privacy Kit privacy loop piece by piece: folders, mirror, connectors, gateway, agent and local reconciler.">
+<meta name="description" content="Seven interactive steps that build the AI Privacy Kit privacy loop piece by piece: folders, Masked Mirror, Sandbox, Safe Tools, final checks, your agent, and Review & Apply.">
 <style>
 /* Fallback palette (same family as dashboard.html). Host theme variables win when present. */
 :where(:root) {
@@ -422,13 +422,13 @@ footer { margin-top: 24px; font-size: 13.5px; color: var(--dim); }
         <div><div class="copy"><pre class="cmd" id="cmd1" tabindex="0" aria-label="Install commands">pip install -e .
 privacy-gateway-v2 init
 privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cmd1">Copy</button></div>
-          <p class="cost gap" data-demo><code>init</code> asks a few questions and saves your choices in <code>control-center.json</code>. Only your user account can read that file (<code>0600</code>). <code>serve</code> starts the Gateway. Then open <code>http://127.0.0.1:8787/setup</code>.</p>
+          <p class="cost gap" data-demo><code>init</code> asks a few questions and saves your choices in <code>control-center.json</code>. Only your user account can read that file (<code>0600</code>). <code>serve</code> starts Privacy Shield. Then open <code>http://127.0.0.1:8787/setup</code>.</p>
           <p class="cost gap" data-live><b>Installed and running.</b> Your choices are saved in <code>control-center.json</code>. Only your user account can read that file (<code>0600</code>).</p></div>
         <div class="fyis">
-          <div class="fyi"><span data-ic="user"></span><div><b>Entity Masker</b> <span data-i="names"></span> <span data-p="names"></span><br>Built-in pseudonymizer — swaps people, emails, phones, amounts, dates, and IDs for stand-ins like <span class="tok">PERSON_1</span>, and restores them on your device.</div></div>
+          <div class="fyi"><span data-ic="user"></span><div><b>Entity Masker</b> <span data-i="names"></span> <span data-p="names"></span><br>Finds people in 7 languages. Swaps names, emails, phones, amounts and dates for stand-ins like <span class="tok">PERSON_1</span>, and puts the real details back on your device.</div></div>
         </div>
         <div class="prot">
-          <div class="hd"><span data-ic="lock"></span><h3>Hard Safety Floor</h3><span data-i="protected"></span></div>
+          <div class="hd"><span data-ic="lock"></span><h3>Always Blocked</h3><span data-i="protected"></span></div>
           <dl><div><dt>Secret files are never copied</dt><dd><code>.env</code>, <code>.pem</code>, <code>.key</code> and other credential files.</dd></div>
             <div><dt>Secrets inside normal files are always stripped</dt><dd>Keys and passwords, IBANs, card numbers, national IDs and local paths.</dd></div></dl>
           <div><label for="word"><b>Add your own words to strip</b> <span class="dim">(optional)</span></label>
@@ -440,19 +440,19 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
 
     <section data-step="2" aria-labelledby="h2s" hidden>
       <div class="intro"><h2 id="h2s" tabindex="-1">2. Add your first project</h2>
-        <p>Pick one folder to start — you can add more anytime from T3 Code, your AI agent, or the Admin Panel.</p></div>
+        <p>Pick one folder to start — you can add more anytime from T3 Code, your AI agent, or the Privacy Shield dashboard.</p></div>
       <div class="body">
         <div class="picker"><p id="fl">Your projects on this computer</p><ul id="folders" aria-labelledby="fl"></ul>
           <div data-demo><button class="btn sm" type="button" id="addf"><span data-ic="plus"></span><span id="addt">Select folder…</span></button> <span class="cost" id="fnote" role="status"></span></div>
           <div data-live><form id="aform"><label for="apath">Add a folder</label><div class="add"><input id="apath" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="~/Projects/my-notes"><button class="btn sm" type="submit" id="abtn"></button></div></form><p class="cost gap" id="amsg" role="status">Type the full path, or start with <code>~</code>. The kit then builds its masked copy at once.</p></div></div>
-        <div><div class="sub"><div class="hd"><span data-ic="lock"></span><h3 id="lockh">Always blocked (Hard Safety Floor)</h3><span data-i="protected"></span></div><small>Never copied · no override</small></div><div class="chips" id="locked" role="group" aria-labelledby="lockh"></div></div>
-        <div id="sensbox"><div class="sub"><div class="hd"><h3>Sensitive notes found</h3><span data-i="strict"></span></div><small>Click a file name to read it</small></div><div id="sens"></div>
+        <div><div class="sub"><div class="hd"><span data-ic="lock"></span><h3 id="lockh">Always Blocked</h3><span data-i="protected"></span></div><small>Never copied · no override</small></div><div class="chips" id="locked" role="group" aria-labelledby="lockh"></div></div>
+        <div id="sensbox"><div class="sub"><div class="hd"><h3>Private Files found</h3><span data-i="strict"></span></div><small>Click a file name to read it</small></div><div id="sens"></div>
           <p class="cost gap" id="senscost" role="status"></p></div>
       </div>
     </section>
 
     <section data-step="3" aria-labelledby="h3s" hidden>
-      <div class="intro"><h2 id="h3s" tabindex="-1">3. Configure mirror and sandbox</h2>
+      <div class="intro"><h2 id="h3s" tabindex="-1">3. Set up your Masked Mirror and Sandbox</h2>
         <p>The <b>Masked Mirror</b> is a copy of your folders with private details replaced. The <b>Sandbox</b> is a locked room around it. The agent works in there.</p></div>
       <div class="body">
         <div><div class="sub"><h3>Included automatically</h3></div>
@@ -460,22 +460,22 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
             <div class="fyi"><span data-ic="sync"></span><div><b>Incremental sync</b> <span data-i="sync"></span><br>Later runs update only the files that changed.</div></div>
             <div class="fyi"><span data-ic="user"></span><div><b>Entity Masker</b> <span data-p="names"></span><br>Swaps private details in your files for stand-ins.</div></div>
             <div class="fyi"><span data-ic="map"></span><div><b>Restore map</b> <span data-i="map"></span><br>Links <span class="tok">PERSON_1</span> to the real name. It stays on your device.</div></div>
-            <div class="fyi"><span data-ic="box"></span><div><b>OS Sandbox boundaries</b> <span data-i="sandbox"></span><br>macOS enforces the walls: no internet, no other files.</div></div>
+            <div class="fyi"><span data-ic="box"></span><div><b>Sandbox walls</b> <span data-i="sandbox"></span><br>macOS enforces them: no internet, no other files.</div></div>
             <div class="fyi"><span data-ic="diff"></span><div><b>A fresh copy for each turn</b> <span data-i="turn"></span><br>Threads work side by side and never mix their changes.</div></div>
           </div></div>
         <div><div class="sub"><div class="hd"><h3 id="entl">What gets masked</h3><span data-i="masking"></span></div><small>Mask = stand-in · Strip = removed · Allow = readable</small></div><div class="ents" id="ents" role="group" aria-labelledby="entl"></div>
           <p class="cost gap" id="entcost" role="status"></p></div>
         <fieldset aria-label="When the agent edits a file"><div class="sub"><h3>When the agent edits a file</h3></div><div class="grid three" id="edit"></div></fieldset>
-        <div class="final"><h3 id="buildh">Last step: build your mirror</h3><p class="cost" id="buildp"></p>
-          <div class="build"><label class="selw" id="scopew" hidden>Folder <span><select id="scope"></select></span></label><button class="btn go big" type="button" id="build" aria-describedby="buildp"><span data-ic="mirror"></span><span id="buildt">Build Mirror</span></button><span class="dim" id="bstate" role="status"></span><pre class="cmd" id="blog" hidden></pre></div></div>
+        <div class="final"><h3 id="buildh">Last step: build your Masked Mirror</h3><p class="cost" id="buildp"></p>
+          <div class="build"><label class="selw" id="scopew" hidden>Folder <span><select id="scope"></select></span></label><button class="btn go big" type="button" id="build" aria-describedby="buildp"><span data-ic="mirror"></span><span id="buildt">Build Masked Mirror</span></button><span class="dim" id="bstate" role="status"></span><pre class="cmd" id="blog" hidden></pre></div></div>
       </div>
     </section>
 
     <section data-step="4" aria-labelledby="h4s" hidden>
-      <div class="intro"><h2 id="h4s" tabindex="-1">4. Add connectors and local models</h2>
-        <p>Agents also need live accounts and tools. Each connector masks its results on your device first.</p></div>
+      <div class="intro"><h2 id="h4s" tabindex="-1">4. Add Safe Tools and local models</h2>
+        <p>Agents also need live accounts and tools. <b>Safe Tools</b> mask their results on your device first.</p></div>
       <div class="body">
-        <div><div class="sub"><h3>Tools</h3><small id="tools" role="status"></small></div><ul class="cons" id="inc"></ul></div>
+        <div><div class="sub"><h3>Safe Tools</h3><small id="tools" role="status"></small></div><ul class="cons" id="inc"></ul></div>
         <div><div class="sub"><h3>Your accounts and history</h3><small>You connect these</small></div><ul class="cons" id="opt"></ul></div>
         <div><div class="sub"><h3>Local LLM</h3><small>Optional</small></div><div id="llm4">
           <details class="llm" id="llmset"><summary><span data-ic="chip"></span><span>Install &amp; Connect a Local LLM<small id="llmsum"></small></span></summary><ol>
@@ -484,7 +484,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
             <li><h4>Connect it</h4><div class="fields"><label>Local address<input id="lurl" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://127.0.0.1:11434"></label><label>Model name<input id="lmodel" type="text" maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="qwen3:8b"></label></div>
               <div class="build"><button class="btn sm" type="button" id="probe"><span data-ic="link"></span>Test Connection</button><button class="btn sm" type="button" id="luse">Use the values from steps 1 and 2</button></div>
               <p class="cost" id="pstate" role="status"></p><ul class="probe" id="plog"></ul><div class="chips" id="lfound" role="group" aria-label="Models found at this address"></div></li>
-            <li><h4>Start the Gateway with the same model</h4><p class="cost" id="lservep"></p><div class="copy" id="lservebox"><pre class="cmd" id="lserve" tabindex="0" aria-label="Command to start the Gateway"></pre><button class="btn sm" type="button" data-copy="lserve">Copy</button></div></li>
+            <li><h4>Start Privacy Shield with the same model</h4><p class="cost" id="lservep"></p><div class="copy" id="lservebox"><pre class="cmd" id="lserve" tabindex="0" aria-label="Command to start Privacy Shield"></pre><button class="btn sm" type="button" data-copy="lserve">Copy</button></div></li>
           </ol></details></div></div>
         <fieldset aria-label="Common built-in actions"><div class="sub"><div class="hd"><h3>Common built-in actions</h3><span data-i="act"></span></div><small>Included out of the box</small></div>
           <ul class="acts"><li><code>run_tests</code> — run project tests</li><li><code>run_verify</code> — run repo checks</li><li><code>create_task</code> — add a task</li><li><code>update_task</code> — change a task</li></ul>
@@ -499,14 +499,14 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     </section>
 
     <section data-step="5" aria-labelledby="h5s" hidden>
-      <div class="intro"><h2 id="h5s" tabindex="-1">5. The Gateway: final checks and routing</h2>
-        <p>A thin layer on <code>127.0.0.1:8787</code>. Your files are already masked, so it has only two jobs.</p></div>
+      <div class="intro"><h2 id="h5s" tabindex="-1">5. Privacy Shield: final checks</h2>
+        <p>Privacy Shield listens on <code>127.0.0.1:8787</code>, on your device only. Your files are already masked, so it has two jobs left.</p></div>
       <div class="body">
         <div><div class="sub"><div class="hd"><h3>Job 1: Mask and leak-check your prompt</h3><span data-i="guard"></span></div></div>
           <dl class="demo"><dt>You type</dt><dd>Dear <span class="real">Alex Demo</span>, your refund goes to <span class="real">NL00 DEMO 0123 4567 89</span><span id="typed" hidden> with key <span class="real">ghp_…</span></span></dd><dt>Goes out</dt><dd id="sent" role="status"></dd></dl>
           <p class="gap"><button class="btn sm" type="button" id="leak" aria-pressed="false"></button></p></div>
-        <fieldset aria-label="Route for sensitive work"><div class="sub"><div class="hd"><h3>Job 2: Route sensitive (<code>STRICT</code>) work</h3><span data-i="route"></span></div></div>
-          <p class="cost" style="margin-bottom:8px">“What did my last blood test say?” matches a STRICT note. Pick what happens then:</p>
+        <fieldset aria-label="Route for Private Files"><div class="sub"><div class="hd"><h3>Job 2: Handle Private Files (<code>STRICT</code>)</h3><span data-i="route"></span></div></div>
+          <p class="cost" style="margin-bottom:8px">“What did my last blood test say?” matches one of your Private Files. Pick what happens then:</p>
           <p class="cost" id="llmlock" style="margin-bottom:8px" hidden><b>Maximum Privacy</b> turns off the two options that let text leave your device.</p>
           <div class="grid" id="llm"></div></fieldset>
         <div><div id="llmx"></div><div class="gap" id="llm5" hidden></div></div>
@@ -515,28 +515,28 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
 
     <section data-step="6" aria-labelledby="h6s" hidden>
       <div class="intro"><h2 id="h6s" tabindex="-1">6. Connect your app and run the agent</h2>
-        <p>Keep the app you like. It gets the masked tools through one small config.</p></div>
+        <p>Keep the app you like. It gets the Safe Tools through one small config.</p></div>
       <div class="body">
         <fieldset aria-label="Your AI app"><div class="sub"><div class="hd"><h3>Your AI app</h3><span data-i="mcp"></span></div></div><div class="grid" id="app"></div></fieldset>
         <div><p class="cost" id="mcpt" style="margin-bottom:6px"></p><button class="btn" type="button" data-copy="mcp">Copy config</button>
           <details class="raw gap"><summary id="mcps"></summary><pre class="cmd py" id="mcp" tabindex="0" aria-label="MCP config"></pre></details>
           <p class="cost"><code>privacy-gateway-v2 init</code> prints this config too, with your own storage paths.</p></div>
-        <div class="fyi warn"><span data-ic="warn"></span><div><b>Use the masked tools only.</b> MCP adds them to your app. It does not lock the app's own file tools, so turn those off or open the app in an empty folder.</div></div>
+        <div class="fyi warn"><span data-ic="warn"></span><div><b>Use the Safe Tools only.</b> The config adds them to your app. It does not lock the app's own file tools, so turn those off or open the app in an empty folder.</div></div>
         <div><div class="sub"><div class="hd"><h3>What happens during a run</h3><span data-i="run"></span></div><small>Example</small></div><ol class="how" id="run"></ol></div>
         <p class="cost">In a terminal, <code>privacy-gateway-v2 proposals list</code> shows the edits that wait for you.</p>
       </div>
     </section>
 
     <section data-step="7" aria-labelledby="h7s" hidden>
-      <div class="intro"><h2 id="h7s" tabindex="-1">7. Local Reconciler</h2>
-        <p>The <b>Privacy Shield Local Reconciler</b> brings the work back. It is part of the gateway on your device. <span data-i="reconciler"></span></p></div>
+      <div class="intro"><h2 id="h7s" tabindex="-1">7. Review &amp; Apply</h2>
+        <p><b>Review &amp; Apply</b> brings the work back. It restores real details and shows you what changed, all on your device. <span data-i="reconciler"></span></p></div>
       <div class="body">
         <div data-live><div class="sub"><div class="hd"><h3 id="pendl">Pending edits</h3></div><button class="btn sm" type="button" id="reload"><span data-ic="sync"></span>Refresh</button></div><div class="props" id="props" role="region" aria-labelledby="pendl"></div></div>
         <ol class="how" id="back"></ol>
         <fieldset aria-label="Local Review Agent" id="revbox"><div class="sub"><div class="hd"><h3>Local Review Agent</h3><span data-i="review"></span></div><small>Optional · 0 cloud bytes</small></div><div class="grid three" id="review"></div><p class="cost gap" id="revnote" role="status"></p></fieldset>
         <fieldset aria-label="Git commits and pushes"><div class="sub"><div class="hd"><h3>Git commits and pushes</h3><span data-i="git"></span></div></div><div class="grid" id="git"></div><p class="cost gap" id="gitnote" role="status"></p></fieldset>
         <div class="final"><h3>Last step: start using it</h3><p class="cost" data-live>Saves your choices, then gives you a first question for your AI.</p><p class="cost" data-demo>Shows the first question for your AI. This demo saves nothing.</p>
-          <div class="build"><button class="btn go big" type="button" id="save"></button><a class="btn" id="dash" href="/dashboard"><span data-ic="gear"></span>Fine-tune in Admin Panel</a><button class="btn" type="button" id="undo" data-live>Discard changes</button></div>
+          <div class="build"><button class="btn go big" type="button" id="save"></button><a class="btn" id="dash" href="/dashboard"><span data-ic="gear"></span>Fine-tune in the dashboard</a><button class="btn" type="button" id="undo" data-live>Discard changes</button></div>
           <p class="cost" id="savemsg" role="status" data-live></p>
           <div id="ready" hidden><h3 id="readyh" tabindex="-1">You're ready — try asking your AI:</h3>
             <div class="copy gap"><pre class="cmd" id="ask1" tabindex="0" aria-label="First question for your AI"></pre><button class="btn sm" type="button" data-copy="ask1">Copy</button></div>
@@ -557,15 +557,15 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       <li><b>Missed names.</b> The built-in Entity Masker covers 7 languages, but a rare name can still pass. Add it to your strip words. For names in non-Latin scripts, see the optional nightly check behind the (i) next to Entity Masker in step 1.</li>
       <li><b>Metadata.</b> The provider sees your account, the time and the message size.</li>
       <li><b>Your own approvals.</b> If you approve a send or a push, it happens.</li>
-      <li><b>Apps that go around it.</b> An app or agent CLI with its own link to a provider skips the Gateway checks. The mirror, sandbox and masked connectors still limit what a sandboxed one can read.</li>
+      <li><b>Apps that go around it.</b> An app or agent CLI with its own link to a provider skips the Privacy Shield checks. The Masked Mirror, Sandbox and Safe Tools still limit what a sandboxed one can read.</li>
       <li><b>A hacked computer.</b> Malware that runs as you can read what you can read.</li></ul></div></details>
     <details><summary><span data-ic="web"></span>Why is a signed-in page masked, but public search only cleaned?</summary><div class="ans">
       <p>Signed-in pages and messages return <em>your</em> data and other people's data. That is always masked before the agent sees it.</p>
       <p>A public page holds nothing private. The risk is what goes into the query, so private details come out of the query before it is sent. You can also turn search off.</p></div></details>
     <details><summary><span data-ic="chip"></span>When does the Local LLM or ZDR engine take over?</summary><div class="ans">
-      <p>When the notes that match your question are all <code>STRICT</code>. The question then skips the cloud model. If no engine answers, the request stops. It never falls back to the cloud model.</p>
+      <p>When the notes that match your question are all Private Files. The question then skips the cloud model. If no engine answers, the request stops. It never falls back to the cloud model.</p>
       <p>With <b>Approve case by case</b>, no engine takes over. The request stops and names the notes, and you decide per note.</p>
-      <p>If only some matches are <code>STRICT</code>, those are left out and the rest is used masked.</p>
+      <p>If only some matches are Private Files, those are left out and the rest is used masked.</p>
       <p>This works on <em>files</em>. Sensitive facts you type yourself go out masked, unless you use the <code>local</code> preset.</p></div></details>
     <details><summary><span data-ic="stop"></span>How does the Leak Guard block a leak?</summary><div class="ans">
       <p>Masking runs first. The guard then scans the final message for keys, IBANs, ID numbers and every real value that should have been replaced. One hit stops the request with error 403 and 0 bytes sent. A false alarm also stops it.</p></div></details>
@@ -574,15 +574,15 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       <li><b>Spreadsheets:</b> column names and totals, no raw rows.</li>
       <li><b>Web search:</b> the cleaned query. A website also sees your IP address.</li>
       <li><b>ZDR API, if you connect one:</b> the questions and text you route to it.</li></ul></div></details>
-    <details><summary><span data-ic="lock"></span>Which notes count as sensitive?</summary><div class="ans">
-      <p>Notes in health, medical, tax, payroll or journal folders are <code>STRICT</code>: the mirror gets an empty stub. Notes in a folder named “finance” are masked, not locked. Add <code>sensitivity: strict</code> at the top of a note to lock it yourself.</p>
-      <p>You can allow a STRICT note, masked. You cannot allow a secret file such as <code>.env</code>.</p></div></details>
+    <details><summary><span data-ic="lock"></span>Which notes are Private Files?</summary><div class="ans">
+      <p>Notes in health, medical, tax, payroll or journal folders are Private Files (<code>STRICT</code>): the Masked Mirror gets an empty stub. Notes in a folder named “finance” are masked, not locked. Add <code>sensitivity: strict</code> at the top of a note to lock it yourself.</p>
+      <p>You can allow a Private File, masked. A secret file such as <code>.env</code> is Always Blocked.</p></div></details>
     <details><summary><span data-ic="box"></span>Can the agent escape the Sandbox?</summary><div class="ans">
       <p>Not by clever prompting. The macOS kernel enforces it. A kernel bug could break any sandbox, which is why the files inside are masked too. On systems without this sandbox, the kit refuses to run commands.</p></div></details>
-    <details><summary><span data-ic="diff"></span>When does the Local Reconciler refuse an edit?</summary><div class="ans">
-      <p>When your real file changed since the last sync, when a placeholder cannot be restored, when the edit touches a stripped secret, or when the file is <code>STRICT</code>. You then see the conflict and your real file stays as it was. You can force an edit over a conflict. You cannot force one into a <code>STRICT</code> file.</p>
+    <details><summary><span data-ic="diff"></span>When does Review &amp; Apply refuse an edit?</summary><div class="ans">
+      <p>When your real file changed since the last sync, when a placeholder cannot be restored, when the edit touches a stripped secret, or when the file is a Private File. You then see the conflict and your real file stays as it was. You can force an edit over a conflict. You cannot force one into a Private File.</p>
       <p>If the Local Review Agent is on, it first tries to settle a conflict about a hidden path. All other conflicts still stop.</p></div></details>
-    <details><summary><span data-ic="chip"></span>Why have a Local Review Agent inside the Reconciler?</summary><div class="ans">
+    <details><summary><span data-ic="chip"></span>Why have a Local Review Agent in Review &amp; Apply?</summary><div class="ans">
       <p>The cloud agent works on masked files, so it cannot see your real paths, hooks or device settings. An edit can look right to it and still break something on your device. A local model checks the edit against your real files, with 0 cloud bytes, and tells you what it found before you apply.</p></div></details>
     <details><summary><span data-ic="ask"></span>How can I check that it works?</summary><div class="ans">
       <p>Open the mirror folder and read exactly what the agent reads. After a real question, open “What Privacy Shield Hid” in the dashboard. You can also paste made-up text in the dashboard test box, which sends nothing.</p></div></details>
@@ -626,12 +626,12 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     names: ["Entity Masker", "Plain Python inside the kit: no AI model and no extra download. It works in 7 languages. It masks Will Smith, but not “Will you”, and leaves code words such as FastAPI and React as they are.", "The list of real values stays on your device. Keys, IBANs, card numbers and national IDs get no stand-in: they are always removed.", "Optional: add GLiNER, a local model of about 1.9 GB, as a nightly check for rare names and non-Latin scripts. It runs on your device and never slows down live chat."],
     turn: ["A fresh copy for each turn", "Each turn starts in an instant copy of your clean mirror. This takes about 0.2 seconds. Unchanged files use no extra disk space.", "After the turn, the kit saves only the files that this thread changed, as one patch (prop_…). So threads never collide, and the mirror sync never has to wait."],
     review: ["Local Review Agent", "Your own Local LLM checks an edit against your real, unmasked files. For example Muse Glimmer 30B. Nothing goes to the cloud.", "Auto starts it when an edit hits a hidden path, such as [LOCAL_PATH_REDACTED], or changes a risky file: install.sh, hooks or guards.", "It settles path conflicts and finds problems that the cloud agent could not see. If your Local LLM is asleep, this check is skipped."],
-    protected: ["Hard Safety Floor", "One rule, always on. No setting, preset or prompt can turn it off.", "Stripped secrets are gone for good: they are not in the restore map, so nothing can bring them back into a reply."],
-    strict: ["STRICT notes", "Notes in folders such as health, tax or payroll are locked by default. The mirror gets an empty stub, so the cloud model cannot read them.", "Allow masked copies the note with names and contact details replaced. The facts in it can then reach the cloud model."],
+    protected: ["Always Blocked", "One rule, always on. No setting, preset or prompt can turn it off.", "Stripped secrets are gone for good: they are not in the restore map, so nothing can bring them back into a reply."],
+    strict: ["Private Files", "Notes in folders such as health, tax or payroll are locked by default. Settings and note headers call them strict. The Masked Mirror gets an empty stub, so the cloud model cannot read them.", "Allow masked copies the note with names and contact details replaced. The facts in it can then reach the cloud model."],
     masking: ["What gets masked", "Mask: the agent sees a placeholder such as PERSON_1, and you get the real value back. Strip: the detail is removed for good. Allow: the agent sees the real value.", "In code files, names stay readable so the code still runs. Secrets, emails and phones still come out. PDFs and images are not copied."],
     sync: ["Incremental sync", "The mirror keeps a fingerprint of every file. A new sync skips files that did not change, so it is fast after the first run."],
-    map: ["Restore map", "A private file outside the mirror. The agent cannot open it. The Local Reconciler uses it in step 7 to put real names back."],
-    sandbox: ["The Sandbox", "macOS enforces the walls, not the agent's instructions. Inside: the mirror and offline tools.", "Outside: the internet, your other files, the clipboard, Keychain and other apps. The agent reaches live data only through the masked connectors in step 4."],
+    map: ["Restore map", "A private file outside the mirror. The agent cannot open it. Review & Apply uses it in step 7 to put real names back."],
+    sandbox: ["The Sandbox", "macOS enforces the walls, not the agent's instructions. Inside: the mirror and offline tools.", "Outside: the internet, your other files, the clipboard, Keychain and other apps. The agent reaches live data only through the Safe Tools in step 4."],
     table: ["Spreadsheets (Local SQL)", "CSV and Excel files stay on your device. The agent sends one read-only SQL query and SQLite runs it here, offline.", "Only masked totals and counts go back to the cloud model. 0 raw rows leave."],
     exec: ["Sandbox Test Runner", "Lets the agent run your project's unit tests, such as pytest or unittest, to check its own code edits.", "Tests run offline inside the Sandbox, for up to 60 seconds. They have no internet and cannot open your other files."],
     img: ["Images and screenshots", "A vision model or OCR on your device turns the picture into text. Only the masked text goes on. 0 pixels leave."],
@@ -641,14 +641,14 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     comms: ["Messages & Calendar", "Lets the agent look up a chat, mail or appointment when a task needs it. Results are masked first. It reads only: it cannot send.", "Personal channels are searched only when a task needs them."],
     bridge: ["Why a local bridge?", "Hosted aggregators route all your Gmail, Slack and WhatsApp through one third-party cloud company.", "A local bridge like Omnilord pulls messages straight to your device via direct, non-AI pathways first. So only your local masker or local model reads them."],
     threads: ["Past AI threads", "Finds earlier AI chats, so you do not have to explain things twice. You choose which history to connect. Results are masked."],
-    act: ["Common built-in actions", "These 4 actions run on your real project, outside the Sandbox. The Sandbox Test Runner above is separate: it tests only the masked copy. Add your own actions below.", "Your host setup links them to your test runner and task app. Until then, each action is saved as a proposal.", "Commits and pushes have their own setting in step 7."],
-    mcp: ["Privacy MCP server", "privacy-gateway-v2 mcp starts a small local server. Your app gets 12 masked tools from it. It uses the settings and folders that you saved here.", "It runs on your device and has no network port."],
+    act: ["Common built-in actions", "These 4 actions run on your real project, outside the Sandbox. The Sandbox Test Runner above is separate: it tests only the masked copy. Add your own actions below.", "Your host setup links them to your test runner and task app. Until then, each action waits for you and does not run.", "Commits and pushes have their own setting in step 7."],
+    mcp: ["Safe Tools", "privacy-gateway-v2 mcp starts a small local MCP server. Your app gets the 12 Safe Tools from it, and every result is masked. It uses the settings and folders that you saved here.", "It runs on your device and has no network port."],
     own: ["Your own connectors and actions", "A connector plugs your function into one of the 12 fixed tool names, such as search_comms. An action goes through propose_action with a name you choose.", "Your own action names always wait for your OK, also with Permit automatically. Your host setup runs them after you approve."],
     guard: ["Mask, then check", "A new prompt is not in the mirror, so it is masked here. The Leak Guard then scans the finished message once more.", "If a key, IBAN or real name is still in it, the request stops with 0 bytes sent."],
-    route: ["Sensitive routing", "Applies when every note that matches your question is STRICT. The request never falls back to the cloud model by itself."],
+    route: ["Questions about Private Files", "Applies when every note that matches your question is a Private File. The request never falls back to the cloud model by itself."],
     run: ["Where the agent works", "The agent has no path to your real folders. It reads, tests and edits only the masked copy. Step 7 brings its edits back."],
-    reconciler: ["Privacy Shield Local Reconciler", "The return leg of the loop. It runs on your device, inside the same local gateway you started in step 1. Each set of edits waits as a proposal (prop_…) until you apply or reject it."],
-    git: ["Git commits and pushes", "Git runs on your real project, after the Local Reconciler has applied the edits. The agent has no git password or key.", "A force-push always asks, whatever you pick."],
+    reconciler: ["Review & Apply", "The way back in the loop. It runs on your device, inside the Privacy Shield you started in step 1. Each set of edits gets an ID (prop_…) and waits until you apply or reject it."],
+    git: ["Git commits and pushes", "Git runs on your real project, after Review & Apply has applied the edits. The agent has no git password or key.", "A force-push always asks, whatever you pick."],
     config: ["Your settings", "These are real ControlCenterSettings fields. You can set the same choices in the live dashboard.", "Your folders and drivers live in your host setup, not in this file."]
   };
 
@@ -691,7 +691,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       local: ["chip", "Local LLM on your device", "0 cloud bytes. Weaker than a frontier model.", { strict_file_policy: "auto_local", openweight_zdr_enabled: false }],
       zdr: ["zdr", "Zero-Data-Retention API", "Stronger, but the text leaves your device. For example OpenRouter ZDR or Venice AI.", { strict_file_policy: "route_zdr", openweight_zdr_enabled: true, openweight_zdr_model: "z-ai/glm-5.3" }],
       ask: ["ask", "Approve case by case", "The request stops until you allow that one note.", { strict_file_policy: "ask_case_by_case", openweight_zdr_enabled: false }],
-      block: ["stop", "Block STRICT", "Strictest. Nothing leaves. It tells you which notes matched.", { strict_file_policy: "block_and_notify", openweight_zdr_enabled: false }] },
+      block: ["stop", "Block Private Files", "Strictest. Nothing leaves. It tells you which notes matched.", { strict_file_policy: "block_and_notify", openweight_zdr_enabled: false }] },
     act: {
       ask: ["eye", "Ask every time", "You approve every action before it runs. Trade-off: safest, but pauses work.", { sandbox_action_approval: "ask_always" }],
       auto: ["bolt", "Permit automatically", "These 4 safe actions run without asking; anything else still asks. Trade-off: faster workflow, still blocks risky actions.", { sandbox_action_approval: "auto_safe" }],
@@ -754,8 +754,8 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   };
   /* Local LLM guide. Memory: label, model, note, then the model name in each app and the llama.cpp download. */
   var RAM = {
-    8: ["8 GB", "Qwen 3 8B", "Uses about 5 GB. Good for short STRICT answers. Close other large apps first.", { ollama: "qwen3:8b", lms: "qwen/qwen3-8b", llama: "qwen3-8b" }, "Qwen/Qwen3-8B-GGUF:Q4_K_M"],
-    16: ["16 GB", "Gemma 4 12B", "Uses about 8 GB. Good for STRICT answers and summaries.", { ollama: "gemma4:12b", lms: "google/gemma-4-12b", llama: "gemma-4-12b" }, "ggml-org/gemma-4-12B-it-GGUF:Q4_0"],
+    8: ["8 GB", "Qwen 3 8B", "Uses about 5 GB. Good for short answers about Private Files. Close other large apps first.", { ollama: "qwen3:8b", lms: "qwen/qwen3-8b", llama: "qwen3-8b" }, "Qwen/Qwen3-8B-GGUF:Q4_K_M"],
+    16: ["16 GB", "Gemma 4 12B", "Uses about 8 GB. Good for answers and summaries of Private Files.", { ollama: "gemma4:12b", lms: "google/gemma-4-12b", llama: "gemma-4-12b" }, "ggml-org/gemma-4-12B-it-GGUF:Q4_0"],
     24: ["24 GB", "Gemma 4 26B", "Uses about 16 GB. Reasons better over several notes.", { ollama: "gemma4:26b-a4b-it-qat", lms: "google/gemma-4-26b-a4b-qat", llama: "gemma-4-26b" }, "ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_0"],
     32: ["32 GB+", "Muse Glimmer 30B", "Uses about 19 GB. Strongest here, and a good fit for the Local Review Agent in step 7.", { ollama: "muse-glimmer:30b", lms: "meta/muse-glimmer", llama: "muse-glimmer-30b" }, "ggml-org/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M"]
   };
@@ -956,7 +956,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   }
   var asked = 0;
   function preview(file, project) {
-    var box = $("md"), id = ++asked, stay = "STRICT: this note stays out of the mirror.", may = "Allowed: the mirror gets a masked copy.";
+    var box = $("md"), id = ++asked, stay = "Private File: this note stays out of the Masked Mirror.", may = "Allowed: the Masked Mirror gets a masked copy.";
     closePop(); $("mt").textContent = file; $("mstate").textContent = allow[file] ? may : stay; box.textContent = "";
     $("modal").showModal(); $("mx").focus({ focusVisible: false });
     if (!live) { NOTES.forEach(function (g) { g.f.forEach(function (f) { if (f[0] === file) markdown(box, f[1]); }); }); box.scrollTop = 0; return; }
@@ -965,7 +965,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       if (id !== asked) return;
       box.textContent = "";
       if (!r.ok) { $("mstate").textContent = "Not shown"; box.appendChild(el("p", why(r), "err-t")); return; }
-      $("mstate").textContent = !r.data.is_strict ? "This note is not STRICT." : r.data.is_allowlisted ? may : stay;
+      $("mstate").textContent = !r.data.is_strict ? "This note is not a Private File." : r.data.is_allowlisted ? may : stay;
       markdown(box, String(r.data.content || "").replace(/\r\n?/g, "\n"));
       if (r.data.truncated) box.appendChild(el("p", "This is the first part. The note is too long to show in full.", "dim"));
       if (!r.data.content) box.appendChild(el("p", "This note is empty.", "dim"));
@@ -986,17 +986,17 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     var n = live ? 2 : 3;
     return ["Set up Privacy Shield (ai-privacy-kit) for me. Do everything in the terminal. I do not want to use a web page.", "",
       "Rules: do not open or print my private files; use only folder paths. Ask me before you add a folder or loosen a privacy setting. Do not edit the settings file by hand.", ""].concat(first, [
-      n++ + ". Ask me which folder to protect first. Then run `" + cli + "mirror onboard <path>`.",
+      n++ + ". Ask me which folder to protect first. Then run `" + cli + "mirror onboard <path>`. This builds the Masked Mirror: a copy with private details replaced.",
       n++ + ". Ask me what I want to change. `" + cli + "config schema` lists every setting and its allowed values. Change them with:",
       "   - `" + cli + "config set ...` for any setting",
       "   - `" + cli + "config strip ...` for words that must always be removed",
-      "   - `" + cli + "config strict ...` for notes that must stay locked",
+      "   - `" + cli + "config strict ...` for Private Files: notes that must stay locked",
       "   Add `--help` to see the exact arguments. If `config` does not exist, update ai-privacy-kit first.",
       "   Then run `" + cli + "mirror sync --all`.",
-      n++ + ". If I want a Local LLM, set local_chat_url and local_chat_model. Also start the Gateway with AI_PRIVACY_KIT_LOCAL_URL and AI_PRIVACY_KIT_LOCAL_MODEL set to the same values."],
+      n++ + ". If I want a Local LLM, set local_chat_url and local_chat_model. Also start Privacy Shield with AI_PRIVACY_KIT_LOCAL_URL and AI_PRIVACY_KIT_LOCAL_MODEL set to the same values."],
       live ? [] : [n++ + ". Start `" + cli + "serve` in the background. Check that " + home + '/health shows "status": "ok".'],
-      [n++ + ". Add the MCP server to my AI app: command `privacy-gateway-v2`, argument `mcp`.",
-      n + ". Tell me in plain words what you set, what is masked and what is always blocked."]).join("\n");
+      [n++ + ". Add the Safe Tools to my AI app as an MCP server: command `privacy-gateway-v2`, argument `mcp`.",
+      n + ". Tell me in plain words what you set, what stays hidden and what is Always Blocked. Also tell me that `" + cli + "proposals list` shows edits that wait for Review & Apply."]).join("\n");
   }
   document.addEventListener("click", function (e) {
     if (!e.target.closest("[data-agent]")) return;
@@ -1046,39 +1046,39 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   function ghost(r, t) { return '<g class="ghost">' + rect(r) + txt(r[0] + r[2] / 2, r[1] + r[3] / 2 + 4, "", t, "middle") + "</g>"; }
   function pill(small) {
     var p = L.pill, o = leak ? ["stop", "Leak found", "0 bytes sent", "shut", "Leak · 0 bytes"] : ROUTE[S.llm], mid = p[1] + p[3] / 2, tone = { risk: "a", shut: "r" }[o[3]] || "m";
-    return '<g class="' + o[3] + '">' + rect(p, "sp", 10) + use(o[0], p[0] + 9, mid - 8, 16, tone) + (small ? txt(p[0] + 32, mid - 4, "s", leak ? "Prompt" : "STRICT work") + txt(p[0] + 32, mid + 13, "h", o[4] || o[1]) :
-      txt(p[0] + 32, mid + 4, "s", leak ? "Prompt" : "STRICT") + txt(p[0] + 84, mid + 4, "h", o[1]) + txt(p[0] + p[2] - 11, mid + 4, "s", o[2], "end")) + "</g>";
+    return '<g class="' + o[3] + '">' + rect(p, "sp", 10) + use(o[0], p[0] + 9, mid - 8, 16, tone) + (small ? txt(p[0] + 32, mid - 4, "s", leak ? "Prompt" : "Private Files") + txt(p[0] + 32, mid + 13, "h", o[4] || o[1]) :
+      txt(p[0] + 32, mid + 4, "s", leak ? "Prompt" : "Private Files") + txt(p[0] + (leak ? 84 : 108), mid + 4, "h", o[1]) + txt(p[0] + p[2] - 11, mid + 4, "s", o[2], "end")) + "</g>";
   }
   var CAPS = {
     1: function () { return "The outer frame is Privacy Shield, on your own device. Each shield badge you see later is a place where it masks."; },
     2: function () { var n = names().length; return live ? (n ? plural(n, "folder") + " protected. The agent gets the masked copy, never the original." : "No folders yet. Add one to start your mirror.") : plural(n, "folder") + " selected. Nothing is copied or sent yet."; },
-    3: function () { return built ? "The masked copy sits in the Sandbox. Your originals stay in your folders." : live ? "Add a folder in step 2 to light up this part of the loop." : "Press Build Mirror to light up this part of the loop."; },
-    4: function () { return "Folders and connectors are both your private data. Both pass a shield badge before they enter the Sandbox."; },
-    5: function () { return leak ? "Blocked. The Gateway stopped the message and sent 0 bytes." : max() ? "Maximum Privacy: the Gateway uses only your Local LLM. 0 bytes go to the cloud." : "The Gateway checks everything that goes to the cloud agent. " + { local: "STRICT work stays with your Local LLM.", zdr: "STRICT work goes to your ZDR API, outside your device.", ask: "STRICT work waits for your OK per note.", block: "STRICT work stops here.", masked: "STRICT work goes to the cloud model, masked." }[S.llm]; },
-    6: function () { return max() ? "Maximum Privacy: your Local LLM does the work. The cloud agent is not used." : "The agent reaches in through the Gateway. It sees placeholders for everything you masked."; },
-    7: function () { return is("edit", "read") ? "Edits are read-only, so no files come back. Replies still get real names back on your device." : "Loop closed: Masked Mirror, Local Reconciler, your folders. Real names come back only on your device."; }
+    3: function () { return built ? "The masked copy sits in the Sandbox. Your originals stay in your folders." : live ? "Add a folder in step 2 to light up this part of the loop." : "Press Build Masked Mirror to light up this part of the loop."; },
+    4: function () { return "Folders and Safe Tools both bring in your private data. Both pass a shield badge before they enter the Sandbox."; },
+    5: function () { return leak ? "Blocked. Privacy Shield stopped the message and sent 0 bytes." : max() ? "Maximum Privacy: Privacy Shield uses only your Local LLM. 0 bytes go to the cloud." : "Privacy Shield checks everything that goes to the cloud agent. " + { local: "Private Files stay with your Local LLM.", zdr: "Private Files go to your ZDR API, outside your device.", ask: "Private Files wait for your OK per note.", block: "Private Files stop here.", masked: "Private Files go to the cloud model, masked." }[S.llm]; },
+    6: function () { return max() ? "Maximum Privacy: your Local LLM does the work. The cloud agent is not used." : "The agent reaches in through Privacy Shield. It sees placeholders for everything you masked."; },
+    7: function () { return is("edit", "read") ? "Edits are read-only, so no files come back. Replies still get real names back on your device." : "Loop closed: Masked Mirror, Review & Apply, your folders. Real names come back only on your device."; }
   };
   function draw(enter) {
     var small = L === SLIM, read = is("edit", "read"), list = names(), n = list.length, lines = !n ? ["none yet"] : n > 2 ? [list[0], "+ " + (n - 1) + " more"] : list;
     var h = grp(1, rect(L.dev, "frame", 14) + use("shield", L.ttl[0], L.ttl[1] - 14, 18, "m") + txt(L.ttl[0] + 24, L.ttl[1], "h", "Privacy Shield · on your device") +
-      rect(L.prot, "tag", 11) + use("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m") + txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always stripped: keys, IDs")) + badge(1, L.dev);
+      rect(L.prot, "tag", 11) + use("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m") + txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always Blocked: keys, IDs")) + badge(1, L.dev);
     h += step < 2 ? ghost(L.proj, "Your folders") : '<g id="names">' + grp(2, box(2, L.proj, "folder", "Your folders", lines.map(function () { return ""; }))) + "</g>";
     if (shown(3)) {
       h += grp(3, rect(L.jail, "jail", 12) + use("box", L.jt[0], L.jt[1] - 13, 16, "b") + txt(L.jt[0] + 21, L.jt[1], "j", "Sandbox") + txt(L.jx[0] + (small ? 0 : 16), L.jx[1], "x", small ? "✕ internet" : "✕ internet\u00a0\u00a0 ✕ other files") + badge(3, L.jail) +
-        box(0, L.mir, "mirror", "Masked Mirror", [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[mask.PERSON], !strictFiles().length ? "no STRICT notes" : strictLeft() ? "STRICT left out" : "notes masked"]));
+        box(0, L.mir, "mirror", "Masked Mirror", [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[mask.PERSON], !strictFiles().length ? "no Private Files" : strictLeft() ? "Private Files left out" : "notes masked"]));
     } else h += ghost(L.jail, "Sandbox with Masked Mirror");
     if (shown(4)) {
-      h += grp(4, box(4, L.con, "plug", "Connectors", []) + [["table", on.table], ["term", execOn()], ["image", on.img], ["find", on.web], ["web", browserOn()], ["desk", on.desk], ["chat", commsOn()], ["act", !is("act", "off")]].map(function (c, i) { var p = L.ico(i); return use(c[0], p[0], p[1], p[2], c[1] ? "" : "o"); }).join("") +
-        box(0, L.res, "plug", small ? "Results" : "Connector results", small ? ["live data,", "masked"] : ["live data, masked the same way"]));
-    } else h += ghost(L.con, "Connectors") + (shown(3) ? ghost(L.res, "Connector results") : "");
+      h += grp(4, box(4, L.con, "plug", "Safe Tools", []) + [["table", on.table], ["term", execOn()], ["image", on.img], ["find", on.web], ["web", browserOn()], ["desk", on.desk], ["chat", commsOn()], ["act", !is("act", "off")]].map(function (c, i) { var p = L.ico(i); return use(c[0], p[0], p[1], p[2], c[1] ? "" : "o"); }).join("") +
+        box(0, L.res, "plug", small ? "Results" : "Safe Tools results", small ? ["live data,", "masked"] : ["live data, masked the same way"]));
+    } else h += ghost(L.con, "Safe Tools") + (shown(3) ? ghost(L.res, "Safe Tools results") : "");
     h += edge("copy") + edge("conn");
     if (shown(5)) {
       h += grp(5, box(0, L.you, "user", "You", [step < 6 ? "your app" : APP[S.app][small ? 1 : 0]]));
-      h += '<g class="' + (step === 5 ? "now " : "") + (leak ? "stop" : "") + '">' + box(5, L.gw, "gate", "Gateway", small ? ["masks + leak-checks"] : []) + (small ? "" : txt(L.gw[0] + 98, L.gw[1] + 22, "s", "masks + leak-checks every prompt")) + pill(small) + "</g>" + edge("ask");
-    } else h += ghost(L.gw, "Gateway") + ghost(L.you, "You");
+      h += '<g class="' + (step === 5 ? "now " : "") + (leak ? "stop" : "") + '">' + box(5, L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : []) + (small ? "" : txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")) + pill(small) + "</g>" + edge("ask");
+    } else h += ghost(L.gw, "Final checks") + ghost(L.you, "You");
     h += txt(L.out[0], L.out[1], "s", "Outside your device");
     h += shown(6) ? grp(6, max() ? ghost(L.ag, "Cloud agent not used · 0 bytes") : box(6, L.ag, "cloud", "Cloud Frontier Agent", ["thinks in the cloud, works in your Sandbox"])) + edge("work") + edge("call") + (max() ? "" : edge("cloud")) : ghost(L.ag, "Cloud Frontier Agent");
-    h += shown(7) ? grp(7, box(7, L.rec, "loop", "Local Reconciler", read ? ["real names back,", "replies only"] : [small ? "names back · +x safe" : "restores names · +x safe", is("edit", "ask") ? "applies edits you OK" : "applies edits"]) + (reviewOn() ? use("chip", L.rec[0] + 11, L.rec[1] + 62, 14, "m") + txt(L.rec[0] + 30, L.rec[1] + 73, "s", small ? "local review" : "local review check") : "")) + (read ? "" : edge("ret") + edge("home")) + edge("reply") : ghost(L.rec, "Local Reconciler");
+    h += shown(7) ? grp(7, box(7, L.rec, "loop", "Review & Apply", read ? ["real names back,", "replies only"] : [small ? "names back · +x safe" : "restores names · +x safe", is("edit", "ask") ? "applies edits you OK" : "applies edits"]) + (reviewOn() ? use("chip", L.rec[0] + 11, L.rec[1] + 62, 14, "m") + txt(L.rec[0] + 30, L.rec[1] + 73, "s", small ? "local review" : "local review check") : "")) + (read ? "" : edge("ret") + edge("home")) + edge("reply") : ghost(L.rec, "Review & Apply");
     $("arch").innerHTML = '<svg class="arch' + (enter ? " enter" : "") + '" viewBox="0 0 ' + L.w + " " + L.h + '" role="img" aria-labelledby="cap"><defs>' + [["aa", "dim"], ["an", "main"]].map(function (m) { return '<marker id="' + m[0] + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--' + m[1] + ')"/></marker>'; }).join("") + "</defs>" + h + "</svg>";
     /* Folder names can come from the gateway, so they go in as text, never as markup. */
     each("#names .s", function (t, i) { t.textContent = clip(lines[i], small ? 20 : 32); });
@@ -1134,7 +1134,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   }
   function seg(host, label, files) {
     var g = host.appendChild(el("div", null, "seg")); g.setAttribute("role", "group"); g.setAttribute("aria-label", label);
-    [["Keep STRICT", false], ["Allow masked", true]].forEach(function (o) {
+    [["Keep private", false], ["Allow masked", true]].forEach(function (o) {
       var b = g.appendChild(el("button", o[0])); b.type = "button"; segs.push([b, files, o[1]]);
       b.addEventListener("click", function () { files.forEach(function (f) { if (o[1]) allow[f] = true; else delete allow[f]; }); dirty(); render(false); });
     });
@@ -1158,20 +1158,20 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
         });
         box.appendChild(ul);
       });
-      if (!gs.length) $("sens").appendChild(el("p", srv.mirrors.length ? "No STRICT notes found in your folders." : "Add a folder first.", "cost"));
+      if (!gs.length) $("sens").appendChild(el("p", srv.mirrors.length ? "No Private Files found in your folders." : "Add a folder first.", "cost"));
     }
     segs.forEach(function (s) {
       var k = s[1].filter(function (f) { return allow[f]; }).length;
       if (s.length === 3) s[0].setAttribute("aria-pressed", String(s[2] ? k === s[1].length : k === 0)); else s[0].textContent = k && k < s[1].length ? " · " + k + " allowed" : "";
     });
-    $("senscost").textContent = live && srv.settings.mirror_exclude_strict === false ? "Warning: mirror_exclude_strict is off in your settings, so STRICT notes are copied too, masked." :
+    $("senscost").textContent = live && srv.settings.mirror_exclude_strict === false ? "Warning: mirror_exclude_strict is off in your settings, so Private Files are copied too, masked." :
       live && n > 100 ? "You can allow 100 notes at most. You now have " + n + "." :
-      n ? "Trade-off: the facts in an allowed note reach the cloud model, with names masked." + (live ? " An allowed path counts for all your folders." : "") : "STRICT notes stay out of the mirror. The cloud model cannot use them.";
+      n ? "Trade-off: the facts in an allowed note reach the cloud model, with names masked." + (live ? " An allowed path counts for all your folders." : "") : "Private Files stay out of the Masked Mirror. The cloud model cannot use them.";
   }
   function buildLog() {
     var a = allowed().length, files = sum(chosen(), "n") - strictLeft();
     return [chosen().map(function (p) { return "mirror onboard " + p.p; }).join("\n"), files + " files masked and leak-checked",
-      strictFiles().length ? strictLeft() + " STRICT notes left out" + (a ? ", " + a + " allowed masked" : "") : "no STRICT notes found", "Sandbox ready: mirror open, everything else closed"];
+      strictFiles().length ? plural(strictLeft(), "Private File") + " left out" + (a ? ", " + a + " allowed masked" : "") : "no Private Files found", "Sandbox ready: Masked Mirror open, everything else closed"];
   }
   function stopBuild() { clearTimeout(timer); timer = 0; }
   function build() {
@@ -1186,8 +1186,8 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   function drawBuild(todo) {
     var none = live && !srv.mirrors.length, touched = live && ["entity_policies", "custom_strip_terms", "mirror_strict_allowlist", "preset"].some(function (k) { return k in todo; });
     var due = !live ? !built : !none && (!built || touched || stale), n = changes();
-    $("buildt").textContent = live ? "Build & Sync Mirror" : built ? "Build again" : "Build Mirror";
-    $("buildh").textContent = due || none ? "Last step: build your mirror" : "Your mirror is ready"; $("build").classList.toggle("go", due || none);
+    $("buildt").textContent = live ? "Build & Sync Masked Mirror" : built ? "Build again" : "Build Masked Mirror";
+    $("buildh").textContent = due || none ? "Last step: build your Masked Mirror" : "Your Masked Mirror is ready"; $("build").classList.toggle("go", due || none);
     $("buildp").textContent = (live && n ? "Saves " + plural(n, "change") + " first. " : "") + (due || none ? "Makes the masked copy of your project on this device. Your real files do not change, and nothing is sent." : "Build it again after you change what gets masked. Only changed files are copied.");
     /* One green button at a time: Next turns green when the mirror is ready. */
     $("next").classList.toggle("go", step !== LAST && !(step === 3 && due));
@@ -1208,10 +1208,10 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     $("ramt").textContent = m[1] + ". " + m[2];
     if (fresh("runs", [ram, runner])) RUN[runner][2](m).forEach(function (s, i) { $("runs").appendChild(el("p", s[0])); if (s[1]) command($("runs"), "run" + i, s[1]); });
     put("lurl", lc.url); put("lmodel", lc.model); $("luse").hidden = same(lc, rec()); $("probe").disabled = !!busy;
-    $("llmsum").textContent = live ? (lc.url ? "Now set to " + lc.model + " at " + lc.url : "No address set yet") : "Answers STRICT questions on your device, with 0 cloud bytes.";
+    $("llmsum").textContent = live ? (lc.url ? "Now set to " + lc.model + " at " + lc.url : "No address set yet") : "Answers questions about Private Files on your device, with 0 cloud bytes.";
     /* This text goes into a shell, so it is shown only when both values are plain. */
     var ok = /^https?:\/\/[\w.:[\]-]+(\/[\w.\/-]*)?$/.test(lc.url) && /^[\w.:\/@-]{1,128}$/.test(lc.model); $("lservebox").hidden = !ok;
-    $("lservep").textContent = ok ? "The Gateway reads its own copy of the address when it starts. Stop it, then start it like this:" : "Fill in a local address and a model name first.";
+    $("lservep").textContent = ok ? "Privacy Shield reads its own copy of the address when it starts. Stop it, then start it like this:" : "Fill in a local address and a model name first.";
     $("lserve").textContent = ok ? "AI_PRIVACY_KIT_LOCAL_URL=" + lc.url + " \\\nAI_PRIVACY_KIT_LOCAL_MODEL=" + lc.model + " \\\nprivacy-gateway-v2 serve" : "";
   }
   /* A new memory size or app also fills in the address, but never over values that you typed yourself. */
@@ -1226,9 +1226,9 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     if (!fresh("checks", [live, ready, list, old, S.app])) return;
     var row = function (good, text, label, to) { var li = $("checks").appendChild(el("li", null, good ? "" : "todo")); li.appendChild(icon(good ? "check" : "info")); box = li.appendChild(el("div", text)); if (label) box.appendChild(el("br")), box.appendChild(button(label, function () { go(to, true); })); };
     if (live) {
-      row(ready.ok, ready.ok ? "Gateway: it answers on this device." : "Gateway: " + ready.why);
+      row(ready.ok, ready.ok ? "Privacy Shield: it answers on this device." : "Privacy Shield: " + ready.why);
       if (!list.length) row(false, "Project: none yet.", "Add your first project", 2); else if (old) row(false, "Project: your mirror still uses the old settings.", "Sync it in step 3", 3); else row(true, "Project: " + plural(list.length, "masked copy", "masked copies") + " ready.");
-    } else row(false, "This is a demo. In Live Mode this list also checks your Gateway and your project.");
+    } else row(false, "This is a demo. In Live Mode this list also checks Privacy Shield and your project.");
     row(false, "App: " + (APPCHECK[S.app] ? "run this in a terminal. The list must show ai-privacy-kit." : "open the MCP settings of " + app + ". The list must show ai-privacy-kit."));
     if (APPCHECK[S.app]) command(box, "appcheck", APPCHECK[S.app]);
     box.appendChild(button("Not in the list? Add it in step 6", function () { go(6, true); }));
@@ -1287,17 +1287,17 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     $("typed").hidden = !leak;
     $("sent").innerHTML = leak ? '<span class="bad">Blocked. 0 bytes sent.</span><br>The guard found a key (<code>ghp_…</code>) that masking missed.' : "Dear " + who + ', your refund goes to <span class="cut">IBAN removed</span>';
     $("leak").textContent = leak ? "Clear" : "Simulate a missed API key"; $("leak").setAttribute("aria-pressed", String(leak));
-    $("llmx").innerHTML = { local: '<div class="fyi">' + ic("chip") + "<div><b>Needs a Local LLM.</b> The guide below helps you install and connect one. If it does not run, STRICT work stops with 0 bytes sent.</div></div>",
-      zdr: '<div class="fyi warn">' + ic("warn") + "<div><b>Needs an adapter.</b> The kit saves this choice, but does not call a ZDR provider itself. You add the call and API key in your host setup. Until then, STRICT work is blocked with 0 bytes sent.</div></div>",
+    $("llmx").innerHTML = { local: '<div class="fyi">' + ic("chip") + "<div><b>Needs a Local LLM.</b> The guide below helps you install and connect one. If it does not run, questions about Private Files stop with 0 bytes sent.</div></div>",
+      zdr: '<div class="fyi warn">' + ic("warn") + "<div><b>Needs an adapter.</b> The kit saves this choice, but does not call a ZDR provider itself. You add the call and API key in your host setup. Until then, questions about Private Files are blocked with 0 bytes sent.</div></div>",
       ask: '<div class="fyi warn">' + ic("warn") + "<div><b>What your OK means.</b> Names and contact details are masked, but the facts in the note reach the cloud model.<br><b>How it works today.</b> The request stops with 0 bytes sent and names the matching notes. You set a note to “Allow masked” in step 2 and ask again. That OK stays until you take it back.</div></div>",
       block: '<div class="fyi">' + ic("stop") + "<div><b>Nothing leaves, nothing is answered.</b> You can still allow one note at a time in step 2.</div></div>",
-      masked: '<div class="fyi warn">' + ic("warn") + "<div><b>Your saved choice is “Mask and allow cloud”.</b> STRICT notes go to the cloud model, masked. You set this in the dashboard. Pick one of the four options above to replace it.</div></div>" }[S.llm];
+      masked: '<div class="fyi warn">' + ic("warn") + "<div><b>Your saved choice is “Mask and allow cloud”.</b> Private Files go to the cloud model, masked. You set this in the dashboard. Pick one of the four options above to replace it.</div></div>" }[S.llm];
 
     $("mcpt").textContent = MCP[S.app][0]; $("mcp").textContent = MCP[S.app][1]; $("mcps").textContent = "View generated config " + (S.app === "codex" ? "TOML" : "JSON") + " (optional)";
     var li = function (t, d) { return '<li><div><b class="t">' + t + "</b><br>" + d + "</div></li>"; };
     $("run").innerHTML = li("You ask in " + plain(PICK.app[S.app][1]), '<span class="ex">“Move the call with ' + real("Alex Demo") + ' to Tuesday”</span>') +
       li("It reads masked files", "Only files in the Masked Mirror. " + (pm === "mask" ? "Names are placeholders such as " + who + "." : pm === "strip" ? "Names are removed, because you chose Strip in step 3." : "Names are readable, because you chose Allow in step 3.")) +
-      li("It calls masked connectors", '<span class="ex">' + (commsOn() && chan.cal ? "<code>get_calendar</code> → call with " + who + " on " + day : on.table ? "<code>analyze_table</code> → 14 open invoices" : "Only the tools you switched on in step 4.") + "</span>") +
+      li("It calls Safe Tools", '<span class="ex">' + (commsOn() && chan.cal ? "<code>get_calendar</code> → call with " + who + " on " + day : on.table ? "<code>analyze_table</code> → 14 open invoices" : "Only the tools you switched on in step 4.") + "</span>") +
       (read ? li("It suggests, but does not edit", "Read-only is on in step 3.") : li("It edits files inside the Masked Mirror", "Your real file has not changed yet.").replace(/<\/div><\/li>$/, '<div class="diff gap"><div class="h">mirror: planning.md</div><div class="m">- Call ' + who + ' on Monday</div><div class="p">+ Call ' + who + " on Tuesday</div></div></div></li>"));
     $("back").innerHTML = li("Restores streaming chat replies", (pm === "mask" ? '<span class="ex">' + who + " → " + real("Alex Demo") + "</span>" : "") + (pm === "strip" ? "Masked details come back on your screen while the reply streams in. Stripped ones, such as names, do not. " : "Real names appear on your screen while the reply streams in. ") + "Every hidden item is listed in <code>/dashboard</code>.") +
       (read ? li("Syncs the Masked Mirror to your real project", "Nothing to sync: edits are read-only.") : li("Always-on checks", "These run on every edit: put real names back, keep scripts runnable (<code>+x</code>), and look for leftover placeholders and conflicts." + (pm === "strip" ? " Stripped names cannot be put back." : "")).replace(/<\/div><\/li>$/, pm === "strip" ? "</div></li>" : '<div class="diff gap"><div class="h">real project: planning.md</div><div class="m">- Call ' + real("Alex Demo") + ' on Monday</div><div class="p">+ Call ' + real("Alex Demo") + " on Tuesday</div></div></div></li>") +
@@ -1330,10 +1330,10 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   }
   function why(r) {
     var e = r.data.error || {};
-    if (!r.status) return "The Gateway does not answer. Check that it still runs, then try again.";
-    if (e.code === "invalid_control_token") return "The Gateway has restarted. Reload this page to connect again.";
-    if (e.code === "loopback_only") return "This works only in a browser on the device that runs the Gateway.";
-    return e.message ? String(e.message) : "The Gateway refused this (HTTP " + r.status + ").";
+    if (!r.status) return "Privacy Shield does not answer. Check that it still runs, then try again.";
+    if (e.code === "invalid_control_token") return "Privacy Shield has restarted. Reload this page to connect again.";
+    if (e.code === "loopback_only") return "This works only in a browser on the device that runs Privacy Shield.";
+    return e.message ? String(e.message) : "Privacy Shield refused this (HTTP " + r.status + ").";
   }
   var toastT = 0;
   function toast(text, bad) { var t = $("toast"); clearTimeout(toastT); t.textContent = text; t.className = bad ? "err" : ""; t.hidden = false; toastT = setTimeout(function () { t.hidden = true; }, bad ? 9000 : 4000); }
@@ -1357,11 +1357,11 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   function loadMirrors() {
     return api("mirrors").then(function (r) {
       srv.mirrors = r.ok && Array.isArray(r.data.mirrors) ? r.data.mirrors : [];
-      srv.note = !r.ok ? why(r) : r.data.configured === false ? "This Gateway has no mirror storage. Start it with privacy-gateway-v2 serve." : "";
+      srv.note = !r.ok ? why(r) : r.data.configured === false ? "Privacy Shield has no storage for the Masked Mirror. Start it with privacy-gateway-v2 serve." : "";
     });
   }
   function say(id, text, bad) { $(id).textContent = text; $(id).classList.toggle("err-t", !!bad); }
-  var counts = function (s) { return [plural(+s.synced_files || 0, "file") + " synced", (+s.unchanged_files || 0) + " unchanged", (+s.strict_excluded_count || 0) + " STRICT left out", plural(+((s.project || s).locked_secret_files_count) || 0, "secret file") + " left out"].join(", ") + " (" + ((+s.elapsed_ms || 0) / 1000).toFixed(1) + " s)"; };
+  var counts = function (s) { return [plural(+s.synced_files || 0, "file") + " synced", (+s.unchanged_files || 0) + " unchanged", plural(+s.strict_excluded_count || 0, "Private File") + " left out", plural(+((s.project || s).locked_secret_files_count) || 0, "secret file") + " left out"].join(", ") + " (" + ((+s.elapsed_ms || 0) / 1000).toFixed(1) + " s)"; };
   function addFolder() {
     var path = $("apath").value.trim(); if (busy) return; if (!path) { say("amsg", "Type a folder path first.", true); $("apath").focus(); return; }
     save().then(function (ok) {
@@ -1420,7 +1420,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   function loadProps() {
     return api("proposals").then(function (r) {
       var box = $("props"); box.textContent = "";
-      if (!r.ok || r.data.configured === false) { box.appendChild(el("p", r.ok ? "This Gateway has no storage for edits. Start it with privacy-gateway-v2 serve." : why(r), "cost" + (r.ok ? "" : " err-t"))); return; }
+      if (!r.ok || r.data.configured === false) { box.appendChild(el("p", r.ok ? "Privacy Shield has no storage for edits. Start it with privacy-gateway-v2 serve." : why(r), "cost" + (r.ok ? "" : " err-t"))); return; }
       var list = Array.isArray(r.data.proposals) ? r.data.proposals : [];
       if (!list.length) { var e = box.appendChild(el("div", null, "empty")); e.appendChild(icon("check")); e.appendChild(el("span", "All caught up — 0 pending edits")); }
       list.forEach(function (p) { box.appendChild(propCard(p)); });
@@ -1462,7 +1462,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       if (d.blocked_by_review && rev.summary) box.appendChild(el("p", rev.summary));
       arr(rev.findings).forEach(function (f) { item((f.path ? f.path + ": " : "") + f.summary + (f.suggestion ? " " + f.suggestion : "")); });
       clash.forEach(function (f) { item(f + ": your real file changed, or a detail could not be put back."); });
-      lock.forEach(function (f) { item(f + ": STRICT. This file is never changed."); });
+      lock.forEach(function (f) { item(f + ": this is a Private File. It is never changed."); });
       skip.forEach(function (f) { item(f + ": skipped."); });
       if (!clash.length && !d.blocked_by_review) warns.forEach(item);
       if (!d.blocked_by_review && !clash.length && !lock.length && !skip.length) box.appendChild(el("p", why(r)));
@@ -1487,7 +1487,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   }
 
   /* ---------- Steps and events ---------- */
-  var NAMES = [["shield", "Install"], ["folder", "Project"], ["mirror", "Mirror and Sandbox"], ["plug", "Connectors"], ["gate", "Gateway"], ["play", "Run"], ["loop", "Reconciler"]];
+  var NAMES = [["shield", "Install"], ["folder", "Project"], ["mirror", "Mirror and Sandbox"], ["plug", "Safe Tools"], ["gate", "Final checks"], ["play", "Run"], ["loop", "Review & Apply"]];
   $("steps").innerHTML = NAMES.map(function (n, i) { return '<li><button type="button" data-go="' + (i + 1) + '" aria-label="Step ' + (i + 1) + ", " + n[1] + '">' + ic(n[0]) + "<span>" + (i + 1) + ". " + n[1] + "</span></button></li>"; }).join("");
   function go(n, move) {
     stopBuild(); closePop(); leak = false; ready = null; step = Math.max(1, Math.min(LAST, n));
@@ -1559,33 +1559,33 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
       ["vision_reader.py", "Reads images with a local vision model or offline Tesseract OCR.", "If both fail, image_policy_mode decides."],
       ["contracts.py", "Shared types, tiers, presets and fail-closed errors.", "Imports no other gateway module."]]],
     ["Mirror and Sandbox", [
-      ["masked_mirror.py", "Syncs the masked copy, gives each turn a fresh copy, does the Local Reconciler diffs and builds the macOS Seatbelt profile.", "Refuses to run commands without Seatbelt."],
+      ["masked_mirror.py", "Syncs the masked copy, gives each turn a fresh copy, prepares the diffs for Review & Apply and builds the macOS Seatbelt profile.", "Refuses to run commands without Seatbelt."],
       ["sandbox_agent.py", "Built-in fallback agent (Portable Loop) with its own tool loop over the mirror.", "Checks each turn. 8 turns and 900 seconds by default."],
       ["reconciler_review.py", "Asks your Local LLM to check edits against your real files.", "0 cloud bytes. Skipped if no Local LLM runs."],
       ["rules_inheritance.py", "Passes your workspace rules to the agent after a local cleanup.", "Rules cannot weaken the privacy contract."]]],
-    ["Connectors", [
+    ["Safe Tools", [
       ["privacy_mcp.py", "Serves the 12 tools and masks every result.", "Messages, calendar, threads and browser plug in from your host."],
       ["web_search.py", "Cleans a query, then searches DuckDuckGo, SearXNG or Brave.", "Sends 0 bytes if a private detail survives."],
       ["browser_agent.py", "Reads and operates pages, driven by a local model.", "Irreversible steps need approval of that exact action."],
       ["desktop_agent.py", "Reads app windows through the accessibility tree.", "Off by default. Password values are stripped."]]],
-    ["Gateway", [
+    ["Privacy Shield final checks", [
       ["proxy.py", "OpenAI- and Anthropic-compatible endpoint, dashboard, this guide and its live setup calls.", "Loopback by default. Refuses LAN and public binds."],
       ["router.py", "Classifies a request and picks local SQL, local LLM or masked cloud.", "The local preset never falls back to cloud."],
       ["airlock.py", "Swaps identifiers for placeholders and back. Runs the leak check. Can also use the optional GLiNER add-on.", "Clues in context can still point to a person."],
       ["vault_gate.py", "Condenses notes locally and shows a manifest before sending.", "The package stays in memory and works once."],
       ["egress.py", "Checks destinations, refuses redirects and reserves budget.", "Unknown prices are refused."]]],
     ["Control and visibility", [
-      ["control_center.py", "Validates and stores settings. Runs the local test box.", "Refuses changes to the Hard Safety Floor."],
+      ["control_center.py", "Validates and stores settings. Runs the local test box.", "Refuses changes to the Always Blocked rules."],
       ["dashboard.py", "Draws the dashboard as one self-contained page.", "Loads nothing from the internet."],
       ["telemetry.py", "Keeps call metadata and the local list of hidden items.", "The audit log never stores prompts or replies."],
       ["atlas/", "Generates a map of modules, data flows and threats from the source.", "Its check fails if a live module is missing."]]],
-    ["12 Local Privacy MCP tools", [
+    ["Safe Tools reference (12 Local Privacy MCP tools)", [
       ["search_comms", "Searches messages.", "comms_personal_mode"], ["get_calendar", "Reads upcoming events.", "Read-only"], ["search_threads", "Finds past AI threads.", "Read-only"],
       ["web_search", "Searches the public web with a cleaned query.", "web_search_policy_mode"], ["web_fetch", "Reads one public page.", "web_search_policy_mode"],
       ["web_browse", "Reads or operates a page in the local browser.", "browser_interaction_mode, with web access on"], ["analyze_table", "Runs totals on a table.", "sandbox_prefer_deterministic_tables"],
-      ["read_image", "Returns masked text from an image.", "STRICT images are refused"], ["desktop_act", "Reads or operates an app window.", "desktop_control_mode"],
+      ["read_image", "Returns masked text from an image.", "Images marked as Private Files are refused"], ["desktop_act", "Reads or operates an app window.", "desktop_control_mode"],
       ["sandbox_exec", "Runs one offline command, up to 60 seconds.", "sandbox_allow_exec, edits not read-only"], ["propose_action", "Proposes a task, check or commit.", "sandbox_action_approval, sandbox_git_mode"],
-      ["spawn_subagent", "Runs read-only cross-model research and review child fan-out in the shared Airlock session (max depth 1, max 3 parallel).", "sandbox_allow_subagents, read-only"]]]
+      ["spawn_subagent", "Runs read-only cross-model research and review child fan-out in the same masked session (max depth 1, max 3 parallel).", "sandbox_allow_subagents, read-only"]]]
   ];
   $("ref").innerHTML = REF.map(function (g) { return "<h3>" + g[0] + "</h3>" + g[1].map(function (r) { return '<div class="row"><code>' + r[0] + "</code><div>" + r[1] + '</div><div class="dim">' + r[2] + "</div></div>"; }).join(""); }).join("");
 
