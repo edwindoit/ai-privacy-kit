@@ -1502,8 +1502,19 @@ class ControlCenterStore:
         self._lock = threading.Lock()
         self._history: list[dict[str, Any]] = []
         self._current: ControlCenterSettings = self._defaults
-        if self._path is not None and self._path.exists():
-            self._load_locked()
+        if self._path is not None:
+            should_load = False
+            try:
+                os.lstat(self._path)
+                should_load = True
+            except FileNotFoundError:
+                should_load = False
+            except OSError as exc:
+                raise TelemetrySecurityError(
+                    f"Refusing to inspect control center settings {self._path}: {exc}"
+                ) from exc
+            if should_load:
+                self._load_locked()
 
     @property
     def path(self) -> Path | None:

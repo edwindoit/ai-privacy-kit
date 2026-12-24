@@ -67,7 +67,7 @@ from .core.proxy import (
 )
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
-from .core.telemetry import AuditLedger, open_parent_dir_nofollow
+from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow
 from .core.vault_index import (
     LocalEmbeddingClient,
     LocalRerankerClient,
@@ -190,11 +190,11 @@ def resolve_control_settings_path(
 ) -> Path | None:
     """Resolve Control Center settings path with `:memory:` ephemeral support."""
     if raw is not None:
-        if isinstance(raw, Path):
-            return raw.expanduser()
         cleaned = str(raw).strip()
         if cleaned == ":memory:":
             return None
+        if isinstance(raw, Path):
+            return raw.expanduser()
         if cleaned:
             return Path(cleaned).expanduser()
     source: Mapping[str, str] = os.environ if env is None else env
@@ -213,9 +213,17 @@ def _load_persisted_control_settings(settings_path: Path | None) -> ControlCente
     if settings_path is None:
         return None
     try:
-        os.lstat(settings_path)
+        st = os.lstat(settings_path)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise TelemetrySecurityError(
+            f"Refusing to inspect control center settings {settings_path}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise TelemetrySecurityError(
+            f"Refusing symlink or non-regular control center settings path: {settings_path}"
+        )
     return ControlCenterStore(path=settings_path).get()
 
 
@@ -361,15 +369,11 @@ class V2RuntimeConfig:
         if not isinstance(self.audit_ledger_path, Path):
             object.__setattr__(self, "audit_ledger_path", Path(self.audit_ledger_path))
         if self.control_settings_path is not None:
-            if isinstance(self.control_settings_path, str):
-                cleaned_ctrl = self.control_settings_path.strip()
-                object.__setattr__(
-                    self,
-                    "control_settings_path",
-                    None if cleaned_ctrl == ":memory:" else Path(cleaned_ctrl).expanduser(),
-                )
-            elif not isinstance(self.control_settings_path, Path):
-                object.__setattr__(self, "control_settings_path", Path(self.control_settings_path))
+            object.__setattr__(
+                self,
+                "control_settings_path",
+                resolve_control_settings_path(self.control_settings_path, env={}),
+            )
         if not isinstance(self.mirrors_root, Path):
             object.__setattr__(self, "mirrors_root", Path(self.mirrors_root))
         if not isinstance(self.vault_db_path, Path):
@@ -1630,8 +1634,6 @@ def _run_serve(args: argparse.Namespace) -> int:
     server = build_default_proxy_server(
         runtime_cfg,
         proxy_config=proxy_cfg,
-        strict_excluded_files_provider=build_mirror_strict_excluded_provider(mirrors_root),
-        mirror_status_provider=build_mirror_status_provider(mirrors_root),
     )
     summary = {
         "status": "ok",
@@ -1947,10 +1949,11 @@ def _run_mirror(args: argparse.Namespace) -> int:
         sync_project_mirror,
     )
 
+    env_mirrors_raw = (os.environ.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
     mirrors_root = (
         Path(args.mirrors_root).expanduser()
         if getattr(args, "mirrors_root", None)
-        else default_mirrors_root()
+        else (Path(env_mirrors_raw).expanduser() if env_mirrors_raw else default_mirrors_root())
     )
     settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
     cc_settings = _load_persisted_control_settings(settings_path)
@@ -1975,13 +1978,36 @@ def _run_mirror(args: argparse.Namespace) -> int:
 
     action = args.mirror_action
     if action == "onboard":
+        merged_strip = tuple(
+            dict.fromkeys(
+                [
+                    *(args.strip or ()),
+                    *(cc_settings.custom_strip_terms if cc_settings is not None else ()),
+                ]
+            )
+        )
+        strict_allowlist = (
+            tuple(cc_settings.mirror_strict_allowlist)
+            if cc_settings is not None
+            else ()
+        )
+        exclude_strict = (
+            False
+            if bool(args.include_strict)
+            else (
+                bool(cc_settings.mirror_exclude_strict)
+                if cc_settings is not None
+                else True
+            )
+        )
         rep = onboard_project_mirror(
             args.target_path,
             mirrors_root=mirrors_root,
             project_id=args.project_id,
             profile=args.profile,
-            exclude_strict=not bool(args.include_strict),
-            custom_strip_terms=tuple(args.strip or ()),
+            exclude_strict=exclude_strict,
+            strict_allowlist=strict_allowlist,
+            custom_strip_terms=merged_strip,
             verify_sandbox=not bool(args.no_verify_sandbox),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
@@ -2099,10 +2125,18 @@ def _run_mirror(args: argparse.Namespace) -> int:
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
         return 0
     if action == "rotate":
-        store = ProjectPseudonymStore.load_or_create(cfg.state_dir, cfg.project_id, airlock_mode=cfg.airlock_mode)
+        rotate_cfg = _apply_control_settings_to_mirror(
+            cfg,
+            include_strict_flag=bool(args.include_strict),
+        )
+        store = ProjectPseudonymStore.load_or_create(
+            rotate_cfg.state_dir,
+            rotate_cfg.project_id,
+            airlock_mode=rotate_cfg.airlock_mode,
+        )
         store.rotate()
-        res = sync_project_mirror(cfg, force_full=True)
-        reg.upsert(cfg, res)
+        res = sync_project_mirror(rotate_cfg, force_full=True)
+        reg.upsert(rotate_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror rotated to generation {res.generation}: synced={res.synced_files}")
         return 0

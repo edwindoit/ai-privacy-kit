@@ -191,6 +191,12 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             self.assertEqual(st2.get().reconciler_review_mode, "off")
             self.assertEqual(st2.get().strict_file_policy, "ask_case_by_case")
 
+            # Dangling symlink at control_settings_path must fail closed on read (never silently return defaults).
+            dangling_path = Path(td) / "dangling-cc.json"
+            dangling_path.symlink_to(Path(td) / "does-not-exist.json")
+            with self.assertRaises(TelemetrySecurityError):
+                ControlCenterStore(path=dangling_path)
+
         # Valid mirror_strict_allowlist normalization and deduplication
         allow_cfg = ControlCenterSettings.from_dict(
             {"mirror_strict_allowlist": ["./health/summary.md", "journal/2026-*.md", "health/summary.md"]}

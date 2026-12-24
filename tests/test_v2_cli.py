@@ -1117,6 +1117,129 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertEqual(captured_configs[0].max_turns, 5)
             self.assertIn("ProjectKestrel", captured_configs[0].custom_strip_terms)
 
+    def test_mirror_onboard_and_rotate_honor_persisted_settings_env_and_dangling_symlink_refusal(self) -> None:
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.telemetry import TelemetrySecurityError
+
+        # 1. Path normalization: Path(":memory:") -> None; empty string -> default_control_settings_path()
+        self.assertIsNone(v2_cli.resolve_control_settings_path(Path(":memory:")))
+        self.assertEqual(
+            v2_cli.V2RuntimeConfig(control_settings_path="").control_settings_path,
+            v2_cli.default_control_settings_path(),
+        )
+        self.assertIsNone(
+            v2_cli.V2RuntimeConfig(control_settings_path=Path(":memory:")).control_settings_path
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "env-mirrors"
+            vault_src = root / "vault-src"
+            vault_src.mkdir(parents=True)
+            (vault_src / "notes.md").write_text(
+                "# Summary\nProjectKestrel and CliOnlyToken and LaterRotateToken.\n",
+                encoding="utf-8",
+            )
+            (vault_src / "health").mkdir()
+            (vault_src / "health" / "allowed-strict.md").write_text(
+                "---\nsensitivity: strict\n---\nAllowed strict note for ProjectKestrel.\n",
+                encoding="utf-8",
+            )
+            (vault_src / "health" / "blocked-strict.md").write_text(
+                "---\nsensitivity: strict\n---\nPrivate strict blood panel.\n",
+                encoding="utf-8",
+            )
+
+            # 2. Dangling symlink at control_settings_path must fail closed on read and in CLI.
+            dangling_link = root / "dangling-settings.json"
+            dangling_link.symlink_to(root / "missing-target.json")
+            with self.assertRaises(TelemetrySecurityError):
+                v2_cli._load_persisted_control_settings(dangling_link)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_sym = cli.main([
+                    "mirror", "list",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", str(dangling_link),
+                ])
+            self.assertNotEqual(rc_sym, 0)
+
+            # 3. Persist Control Center settings and run mirror onboard WITHOUT --mirrors-root (using env var).
+            store = ControlCenterStore(path=settings_path)
+            store.update({
+                "custom_strip_terms": ["ProjectKestrel"],
+                "mirror_exclude_strict": True,
+                "mirror_strict_allowlist": ["health/allowed-strict.md"],
+            })
+
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_onb = io.StringIO()
+                with redirect_stdout(out_onb):
+                    rc_onb = cli.main([
+                        "mirror", "onboard", str(vault_src),
+                        "--project-id", "env-vault",
+                        "--profile", "vault",
+                        "--strip", "CliOnlyToken",
+                        "--settings-path", str(settings_path),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+            self.assertEqual(rc_onb, 0)
+            onb_data = json.loads(out_onb.getvalue())
+            mirror_dir = mirrors_root / "worktrees" / "env-vault"
+            self.assertTrue(mirror_dir.is_dir(), "AI_PRIVACY_KIT_MIRRORS_ROOT must be honored by mirror onboard")
+            notes_mirrored = (mirror_dir / "notes.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", notes_mirrored)
+            self.assertNotIn("CliOnlyToken", notes_mirrored)
+            self.assertIn("LaterRotateToken", notes_mirrored)
+            # Allowlisted strict note synced, non-allowlisted strict note excluded
+            allowed_mirrored = (mirror_dir / "health" / "allowed-strict.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", allowed_mirrored)
+            self.assertIn("Allowed strict note", allowed_mirrored)
+            blocked_mirrored = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
+            self.assertNotIn("blood panel", blocked_mirrored)
+            self.assertEqual(onb_data["sync"]["strict_excluded_count"], 1)
+
+            # 3b. Explicit --include-strict overrides persisted mirror_exclude_strict=True on onboard.
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_inc = io.StringIO()
+                with redirect_stdout(out_inc):
+                    rc_inc = cli.main([
+                        "mirror", "onboard", str(vault_src),
+                        "--project-id", "env-vault-inc",
+                        "--profile", "vault",
+                        "--include-strict",
+                        "--settings-path", str(settings_path),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+            self.assertEqual(rc_inc, 0)
+            self.assertEqual(json.loads(out_inc.getvalue())["sync"]["strict_excluded_count"], 0)
+
+            # 4. Update persisted settings and run mirror rotate (also via AI_PRIVACY_KIT_MIRRORS_ROOT env).
+            store.update({
+                "custom_strip_terms": ["ProjectKestrel", "LaterRotateToken"],
+                "mirror_exclude_strict": False,
+            })
+            with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
+                out_rot = io.StringIO()
+                with redirect_stdout(out_rot):
+                    rc_rot = cli.main([
+                        "mirror", "rotate",
+                        "--project-id", "env-vault",
+                        "--settings-path", str(settings_path),
+                        "--json",
+                    ])
+            self.assertEqual(rc_rot, 0)
+            rot_data = json.loads(out_rot.getvalue())
+            self.assertEqual(rot_data["strict_excluded_count"], 0)
+            notes_after_rotate = (mirror_dir / "notes.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", notes_after_rotate)
+            self.assertNotIn("LaterRotateToken", notes_after_rotate)
+            blocked_after_rotate = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
+            self.assertIn("blood panel", blocked_after_rotate)
+
 
 if __name__ == "__main__":
     unittest.main()

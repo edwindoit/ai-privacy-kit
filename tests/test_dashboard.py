@@ -41,6 +41,7 @@ from gateway.core import control_center  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     _DASHBOARD_JS,
+    _sanitize_exported_control_state,
     build_synthetic_demo_entries,
     build_synthetic_shield_events,
     compute_dashboard_analytics,
@@ -1496,6 +1497,38 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     self.assertIn("script-src 'sha256-", hdrs_setup.get("content-security-policy", ""))
             finally:
                 srv.shutdown()
+
+    def test_sanitize_exported_control_state_strips_mirror_status(self) -> None:
+        raw_state = {
+            "settings": {
+                "posture": "balanced",
+                "custom_strip_terms": ["SecretClientAlpha"],
+                "mirror_strict_allowlist": ["health/annual-labs.md"],
+            },
+            "mirror_status": {
+                "last_sync_at": "2026-12-24T10:00:00Z",
+                "project_count": 1,
+                "projects": [
+                    {"name": "private-vault-alpha", "project_id": "private-vault-alpha", "status": "ready", "files": 12}
+                ],
+            },
+            "nested": {
+                "Mirror_Status": {"projects": [{"name": "nested-secret-repo"}]},
+                "safe_key": "ok",
+            },
+            "strict_excluded_files": ["health/private-note.md"],
+        }
+        cleaned = _sanitize_exported_control_state(raw_state)
+        self.assertNotIn("mirror_status", cleaned)
+        self.assertNotIn("Mirror_Status", cleaned["nested"])
+        self.assertEqual(cleaned["nested"]["safe_key"], "ok")
+        self.assertEqual(cleaned["settings"]["posture"], "balanced")
+        self.assertEqual(cleaned["settings"]["custom_strip_terms"], [])
+        self.assertEqual(cleaned["settings"]["mirror_strict_allowlist"], [])
+        self.assertEqual(cleaned["strict_excluded_files"], [])
+        serialized = json.dumps(cleaned)
+        self.assertNotIn("private-vault-alpha", serialized)
+        self.assertNotIn("nested-secret-repo", serialized)
 
 
 if __name__ == "__main__":

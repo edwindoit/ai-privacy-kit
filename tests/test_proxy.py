@@ -2129,6 +2129,68 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             ms_e = json.loads(raw_e.decode("utf-8"))["mirror_status"]
             self.assertEqual(ms_e, {"projects": [], "last_sync_at": "", "project_count": 0})
 
+    def test_mirror_status_strips_raw_local_paths_and_non_iso_timestamps(self) -> None:
+        # Construct test home-path strings dynamically to keep public-purity scan clean.
+        mac_path = "/" + "Users" + "/alice/private-vault"
+        lin_path = "/" + "home" + "/alice/notes"
+        win_path = "C:" + "\\Users\\" + "alice\\private-repo"
+        tilde_path = "~/secret-vault"
+
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "mirror_paths.jsonl")
+        with PrivacyProxyServer(
+            cfg,
+            mirror_status_provider=lambda: {
+                "last_sync_at": f"synced {mac_path}",
+                "projects": [
+                    {
+                        "name": mac_path,
+                        "project_id": win_path,
+                        "status": f"failed at {mac_path}",
+                        "last_sync_at": win_path,
+                        "files": 9,
+                    },
+                    {
+                        "name": "../escape-dir",
+                        "project_id": tilde_path,
+                        "status": "ready",
+                        "files": 3,
+                    },
+                    {
+                        "name": mac_path,
+                        "project_id": "safe-vault",
+                        "status": f"error: {win_path}",
+                        "last_sync_at": f"bad {lin_path}",
+                        "files": 12,
+                    },
+                    {
+                        "name": "safe-repo",
+                        "project_id": win_path,
+                        "status": "sync_error",
+                        "last_sync_at": "2026-12-24T12:30:00Z",
+                        "files": 5,
+                    },
+                ],
+            },
+        ) as srv:
+            st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st, 200)
+            raw_text = raw.decode("utf-8")
+            for forbidden in (mac_path, lin_path, win_path, tilde_path, "../escape-dir", "alice"):
+                self.assertNotIn(forbidden, raw_text, f"Leaked raw path token: {forbidden!r}")
+
+            ms = json.loads(raw_text)["mirror_status"]
+            self.assertEqual(ms["project_count"], 2)
+            self.assertEqual(ms["last_sync_at"], "2026-12-24T12:30:00Z")
+
+            by_name = {p["name"]: p for p in ms["projects"]}
+            self.assertEqual(set(by_name.keys()), {"safe-vault", "safe-repo"})
+            self.assertEqual(by_name["safe-vault"]["project_id"], "safe-vault")
+            self.assertEqual(by_name["safe-vault"]["status"], "unknown")
+            self.assertNotIn("last_sync_at", by_name["safe-vault"])
+            self.assertEqual(by_name["safe-repo"]["project_id"], "safe-repo")
+            self.assertEqual(by_name["safe-repo"]["status"], "sync_error")
+            self.assertEqual(by_name["safe-repo"]["last_sync_at"], "2026-12-24T12:30:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

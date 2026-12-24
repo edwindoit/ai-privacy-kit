@@ -25,6 +25,7 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import hashlib
 import hmac
 import http.server
@@ -340,6 +341,79 @@ def _load_architecture_guide_html(
     return _load_packaged_architecture_guide_html(max_bytes=max_bytes)
 
 
+_ISO8601_TIMESTAMP_RE = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?"
+    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"
+)
+_MIRROR_STATUS_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"(?:^|[\s'\"(\[])[A-Za-z]:")
+
+
+def _sanitize_mirror_ident(raw: Any, *, max_length: int = 80) -> str:
+    """Validate and return a safe non-path mirror identifier, or '' if unsafe."""
+    if not isinstance(raw, str):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or len(cleaned) > max_length
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "~" in cleaned
+        or ".." in cleaned
+        or _WIN_DRIVE_PREFIX_RE.search(cleaned)
+    ):
+        return ""
+    safe = sanitize_audit_text(cleaned, max_length=max_length).strip()
+    if (
+        not safe
+        or "/" in safe
+        or "\\" in safe
+        or "~" in safe
+        or ".." in safe
+        or _WIN_DRIVE_PREFIX_RE.search(safe)
+    ):
+        return ""
+    return safe
+
+
+def _sanitize_mirror_status_token(raw: Any, *, default: str) -> str:
+    """Restrict mirror status to a safe non-path token."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        return "unknown"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return "unknown"
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    low = cleaned.lower()
+    if _MIRROR_STATUS_TOKEN_RE.fullmatch(low):
+        return low
+    return "unknown"
+
+
+def _sanitize_iso8601_timestamp(raw: Any) -> str:
+    """Validate a strict ISO-8601 timestamp with timezone, or return ''."""
+    if not isinstance(raw, str):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 40 or not _ISO8601_TIMESTAMP_RE.fullmatch(cleaned):
+        return ""
+    iso_for_parse = re.sub(r"(\.\d{6})\d+", r"\1", cleaned)
+    try:
+        datetime.fromisoformat(iso_for_parse)
+    except ValueError:
+        return ""
+    return cleaned
+
+
 def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
     """Normalize and sanitize read-only mirror status metadata (zero raw paths or secrets)."""
     if raw is None:
@@ -350,9 +424,7 @@ def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
         cand = raw.get("projects")
         if isinstance(cand, Sequence) and not isinstance(cand, (str, bytes, bytearray)):
             raw_projects = cand
-        raw_ts = raw.get("last_sync_at")
-        if isinstance(raw_ts, str):
-            top_last_sync = sanitize_audit_text(raw_ts, max_length=40)
+        top_last_sync = _sanitize_iso8601_timestamp(raw.get("last_sync_at"))
     elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
         raw_projects = raw
     else:
@@ -364,16 +436,17 @@ def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
             break
         if not isinstance(item, Mapping):
             continue
-        raw_name = item.get("name") or item.get("project_id") or ""
-        if not isinstance(raw_name, str) or not raw_name.strip():
+        clean_name = _sanitize_mirror_ident(item.get("name"))
+        clean_pid = _sanitize_mirror_ident(item.get("project_id"))
+        if not clean_name and not clean_pid:
             continue
-        clean_name = sanitize_audit_text(raw_name, max_length=80)
         if not clean_name:
-            continue
-        raw_pid = item.get("project_id") or raw_name
-        clean_pid = sanitize_audit_text(str(raw_pid), max_length=80) or clean_name
-        raw_status = item.get("status") or ("ready" if item.get("last_sync_at") else "onboarded")
-        clean_status = sanitize_audit_text(str(raw_status), max_length=40) or "ready"
+            clean_name = clean_pid
+        if not clean_pid:
+            clean_pid = clean_name
+        clean_item_ts = _sanitize_iso8601_timestamp(item.get("last_sync_at"))
+        default_status = "ready" if clean_item_ts else "onboarded"
+        clean_status = _sanitize_mirror_status_token(item.get("status"), default=default_status)
         raw_files = item.get("files") if item.get("files") is not None else item.get("files_synced", 0)
         entry: dict[str, Any] = {
             "name": clean_name,
@@ -389,9 +462,8 @@ def _sanitize_mirror_status(raw: Any) -> dict[str, Any] | None:
         mode_v = str(item.get("mode") or "").strip().lower()
         if mode_v in ("persistent", "ephemeral"):
             entry["mode"] = mode_v
-        item_ts = item.get("last_sync_at")
-        if isinstance(item_ts, str) and item_ts.strip():
-            entry["last_sync_at"] = sanitize_audit_text(item_ts, max_length=40)
+        if clean_item_ts:
+            entry["last_sync_at"] = clean_item_ts
         projects.append(entry)
 
     last_sync_at = top_last_sync or max(
