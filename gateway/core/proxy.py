@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import hmac
+import html
 import http.server
 import importlib.resources
 import ipaddress
@@ -180,6 +181,12 @@ _IDENTIFIER_HINT_RE = re.compile(
     r"|(?<!\d)\+[1-9]\d{0,2}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}(?!\d))"
 )
 _INLINE_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
+_CONTROL_TOKEN_META_RE = re.compile(
+    r"""<meta\b[^>]*\bname\s*=\s*(?:"privacy-control-token"|'privacy-control-token'|privacy-control-token)(?=[\s/>])[^>]*>[ \t]*\r?\n?""",
+    re.IGNORECASE,
+)
+_HEAD_CLOSE_RE = re.compile(r"</head\s*>", re.IGNORECASE)
+_SAFE_CONTROL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,256}$")
 _SAFE_MIRROR_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PROPOSAL_ACTION_PATH_RE = re.compile(r"^/v1/control/proposals/([^/]+)/(apply|reject)$")
 _PREVIEW_ALLOWED_EXTS: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".rst"})
@@ -460,6 +467,7 @@ def _architecture_guide_csp_header(html_doc: str) -> str:
         script_src = "'none'"
     return (
         f"default-src 'none'; "
+        f"connect-src 'self'; "
         f"img-src 'self' data:; "
         f"style-src 'unsafe-inline'; "
         f"script-src {script_src}; "
@@ -467,6 +475,35 @@ def _architecture_guide_csp_header(html_doc: str) -> str:
         f"form-action 'none'; "
         f"frame-ancestors 'self'"
     )
+
+
+def _inject_architecture_guide_control_token(html_doc: str, control_token: str | None) -> str:
+    """Strip any pre-existing control-token meta tag and inject a fresh one before ``</head>``.
+
+    Preserves every ``<script>...</script>`` block verbatim so the strict SHA-256 CSP
+    hash stays identical. When ``control_token`` is ``None`` or empty (for example on
+    non-loopback requests), only strips any pre-existing tag and injects nothing.
+    """
+    parts: list[str] = []
+    last = 0
+    for match in _INLINE_SCRIPT_RE.finditer(html_doc):
+        parts.append(_CONTROL_TOKEN_META_RE.sub("", html_doc[last : match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(_CONTROL_TOKEN_META_RE.sub("", html_doc[last:]))
+    cleaned = "".join(parts)
+
+    if not isinstance(control_token, str):
+        return cleaned
+    tok = control_token.strip()
+    if not tok or not _SAFE_CONTROL_TOKEN_RE.fullmatch(tok):
+        return cleaned
+
+    head_close = _HEAD_CLOSE_RE.search(cleaned)
+    if head_close is None:
+        return cleaned
+    meta_tag = f'<meta name="privacy-control-token" content="{html.escape(tok, quote=True)}">\n'
+    return cleaned[: head_close.start()] + meta_tag + cleaned[head_close.start() :]
 
 
 def _default_docs_guide_path() -> Path:
@@ -4010,6 +4047,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             404, "not_found", "not_found", "Architecture guide not found."
                         )
                     html_doc, guide_csp = loaded
+                    live_token = (
+                        self._state.control_token
+                        if self._is_local_loopback_request() and self._state.control_token
+                        else None
+                    )
+                    html_doc = _inject_architecture_guide_control_token(html_doc, live_token)
                     self._send_html(200, html_doc, csp=guide_csp, frame_options="SAMEORIGIN")
                     return
 
