@@ -2052,6 +2052,83 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             self.assertGreater(entry["actual_cost_usd"], 0.0)
             self.assertGreater(entry["bytes_outbound"], 0)
 
+    def test_live_mirror_status_strict_providers_and_setup_alias(self) -> None:
+        # 1. Dict-shaped mirror_status_provider + strict_excluded_files_provider sanitize unsafe paths/fields.
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "mirror_prov.jsonl")
+        with PrivacyProxyServer(
+            cfg,
+            strict_excluded_files_provider=lambda: ["health/labs.md", "../escape.md", ".git/config"],
+            mirror_status_provider=lambda: {
+                "last_sync_at": "2026-12-24T10:00:00Z",
+                "projects": [
+                    {
+                        "name": "alpha-vault",
+                        "project_id": "alpha-vault",
+                        "profile": "vault",
+                        "status": "ready",
+                        "files": 42,
+                        "strict_excluded_count": 3,
+                        "blocked_files_count": 1,
+                        "source_root": "/should/never/appear",
+                        "mirror_root": "/also/stripped",
+                    }
+                ],
+            },
+        ) as srv:
+            st, _, raw = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st, 200)
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertEqual(payload["strict_excluded_files"], ["health/labs.md"])
+            ms = payload["mirror_status"]
+            self.assertEqual(ms["last_sync_at"], "2026-12-24T10:00:00Z")
+            self.assertEqual(ms["project_count"], 1)
+            self.assertEqual(len(ms["projects"]), 1)
+            proj = ms["projects"][0]
+            self.assertEqual(proj["name"], "alpha-vault")
+            self.assertEqual(proj["files"], 42)
+            self.assertEqual(proj["strict_excluded_count"], 3)
+            self.assertNotIn("source_root", proj)
+            self.assertNotIn("mirror_root", proj)
+
+            # GET /setup serves identical guide HTML + strict SHA-256 CSP as GET /guide
+            st_g, hdrs_g, body_g = _http_raw_request("127.0.0.1", srv.port, "GET", "/guide")
+            st_s, hdrs_s, body_s = _http_raw_request("127.0.0.1", srv.port, "GET", "/setup")
+            self.assertEqual(st_g, 200)
+            self.assertEqual(st_s, 200)
+            self.assertEqual(body_s, body_g)
+            self.assertEqual(hdrs_s.get("content-security-policy"), hdrs_g.get("content-security-policy"))
+            self.assertIn("script-src 'sha256-", hdrs_s.get("content-security-policy", ""))
+
+            st_sp, hdrs_sp, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/setup", body=b"{}")
+            self.assertEqual(st_sp, 405)
+            self.assertEqual(hdrs_sp.get("allow"), "GET")
+
+        # 2. List-shaped mirror_status_provider is normalized cleanly and provider errors fail safely.
+        cfg_list = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "mirror_list.jsonl")
+        with PrivacyProxyServer(
+            cfg_list,
+            mirror_status_provider=lambda: [
+                {"project_id": "beta-code", "profile": "code", "files_synced": 17, "last_sync_at": "2026-12-24T11:00:00Z"}
+            ],
+        ) as srv_list:
+            st_l, _, raw_l = _http_raw_request("127.0.0.1", srv_list.port, "GET", "/v1/control/state")
+            self.assertEqual(st_l, 200)
+            ms_l = json.loads(raw_l.decode("utf-8"))["mirror_status"]
+            self.assertEqual(ms_l["project_count"], 1)
+            self.assertEqual(ms_l["last_sync_at"], "2026-12-24T11:00:00Z")
+            self.assertEqual(ms_l["projects"][0]["name"], "beta-code")
+            self.assertEqual(ms_l["projects"][0]["files"], 17)
+
+        cfg_err = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "mirror_err.jsonl")
+        with PrivacyProxyServer(
+            cfg_err,
+            mirror_status_provider=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        ) as srv_err:
+            st_e, _, raw_e = _http_raw_request("127.0.0.1", srv_err.port, "GET", "/v1/control/state")
+            self.assertEqual(st_e, 200)
+            ms_e = json.loads(raw_e.decode("utf-8"))["mirror_status"]
+            self.assertEqual(ms_e, {"projects": [], "last_sync_at": "", "project_count": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

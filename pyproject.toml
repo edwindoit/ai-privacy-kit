@@ -17,3 +17,6 @@ privacy-gateway-v2 = "gateway.v2_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["gateway*"]
+
+[tool.setuptools.package-data]
+gateway = ["assets/*.html"]

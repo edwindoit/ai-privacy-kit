@@ -992,7 +992,7 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
         for raw_k, raw_v in value.items():
             k = str(raw_k)
             k_low = k.strip().lower()
-            if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low == "shield_events":
+            if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low in ("shield_events", "mirror_status"):
                 continue
             if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "strict_excluded_files"):
                 out[k] = []
@@ -1579,7 +1579,17 @@ _DASHBOARD_JS = r"""
       controls: [{ key: "strict_file_policy", label: "When a question matches a STRICT file", options: [
         { values: ["auto_local"], label: "Answer locally on this Mac (Recommended)", hint: "Zero bytes leave this Mac. Matching strict notes are answered 100% on-device.", badges: ["device"] },
         { values: ["block_and_notify"], label: "Hide & tell me", hint: "Stops immediately and tells you which files are strict so you can allowlist specific ones.", badges: ["device", "ask"] },
+        { values: ["route_zdr"], label: "Route STRICT to ZDR API", hint: "Explicit opt-in: sends matching STRICT files to your configured Zero-Data-Retention API when enabled; fails closed if ZDR is off.", badges: ["namesSent"] },
+        { values: ["ask_case_by_case"], label: "Ask case by case", hint: "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send.", badges: ["ask", "masked"] },
         { values: ["allow_masked"], label: "Mask & allow cloud", hint: "Personal names, emails, and IDs are masked before cloud; secrets and keys always stay blocked.", badges: ["masked"] }
+      ] }]
+    },
+    {
+      title: "Local Reconciler Review", desc: "Decides when the on-device reconciler pauses for your review before returning or applying restored changes.",
+      controls: [{ key: "reconciler_review_mode", label: "When should the local reconciler pause for review?", options: [
+        { values: ["auto"], label: "Auto", hint: "Recommended. Reconciles safe updates automatically and pauses when conflicts or sensitive diffs need review.", badges: ["device", "auto"] },
+        { values: ["always"], label: "Always", hint: "Always pauses so you review every reconciled change on this device first.", badges: ["device", "ask"] },
+        { values: ["off"], label: "Off", hint: "Skips reconciler review pauses; hard secret locks and outbound leak guards stay active.", badges: ["off"] }
       ] }]
     },
     {
@@ -1646,7 +1656,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only",
         sandbox_git_mode: "off", sandbox_action_approval: "ask_always", sandbox_harness_mode: "portable", mirror_auto_onboard_projects: false,
-        strict_file_policy: "auto_local", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
+        strict_file_policy: "block_and_notify", reconciler_review_mode: "always", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
         web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only"
       }
     },
@@ -1659,7 +1669,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: true, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "ask",
         sandbox_git_mode: "ask", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
+        strict_file_policy: "auto_local", reconciler_review_mode: "auto", comms_personal_mode: "on_demand", browser_interaction_mode: "read_only", desktop_control_mode: "off",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
       }
     },
@@ -1672,7 +1682,7 @@ _DASHBOARD_JS = r"""
         require_confirmation_gate: false, openweight_zdr_enabled: false, sandbox_prefer_deterministic_tables: true,
         sandbox_allow_exec: true, sandbox_allow_edits: true, sandbox_edit_approval: "auto_apply",
         sandbox_git_mode: "auto_commit", sandbox_action_approval: "auto_safe", mirror_auto_onboard_projects: true,
-        strict_file_policy: "auto_local", comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
+        strict_file_policy: "auto_local", reconciler_review_mode: "auto", comms_personal_mode: "on_demand", browser_interaction_mode: "interactive_confirm", desktop_control_mode: "interactive_confirm",
         web_search_policy_mode: "auto_minimize", image_policy_mode: "balanced", browser_canvas_handoff_mode: "ask_cloud_handoff"
       }
     }
@@ -3078,6 +3088,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "mirror_auto_onboard_projects": True,
             "mirror_strict_allowlist": [],
             "strict_file_policy": "auto_local",
+            "reconciler_review_mode": "auto",
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_edit_approval": "ask",
@@ -3134,7 +3145,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                     "title": "Option 2 · Private Open-Weight (ZDR)",
                     "badge": "ZDR · No Training",
                     "privacy_grade": "Strong (7.5/10)",
-                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes) sent to Zero-Data-Retention open-weight inference.",
+                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
                     "best_for": [
                         "Fast self-contained prose, editing & launch copy",
                         "Low-cost quick queries without placeholder masking friction",
@@ -3162,7 +3173,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                 },
             ],
             "benchmarks": [
-                {"surface": "STRICT Personal / Health Notes", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked (Policy)", "masked_frontier": "Auto-routed -> Local 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Always keep STRICT records on-device; never upload to remote open-weight or frontier APIs."},
+                {"surface": "STRICT Personal / Health Notes", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)", "masked_frontier": "Auto-routed -> Local 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled."},
                 {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
                 {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
