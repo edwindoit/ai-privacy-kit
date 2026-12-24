@@ -29,13 +29,24 @@ from gateway.core.masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
     ProjectPseudonymStore,
+    STAGED_PROPOSAL_SCHEMA_VERSION,
     STANDARD_SENSITIVE_HOME_RELDIRS,
+    StagedProposal,
+    StagedProposalFile,
+    StagedProposalStore,
     apply_mirror_diff,
+    apply_staged_proposal,
     build_seatbelt_sandbox_profile,
     classify_note_sensitivity,
+    cleanup_stale_cow_clones,
+    create_cow_mirror_clone,
+    extract_proposal_id_from_turns,
+    generate_proposal_id,
     hard_redact_mirror_text,
     inspect_mirror_diff,
+    reoverlay_staged_proposal,
     run_in_masked_sandbox,
+    stage_mirror_diff_as_proposal,
     sync_project_mirror,
 )
 
@@ -2212,6 +2223,681 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 SensitivityLevel.STRICT,
                 f"classify_note_sensitivity failed on: {sample!r}",
             )
+
+
+class FileModePreservationTests(unittest.TestCase):
+    """P0: Verify `apply_mirror_diff` and `inspect_mirror_diff` preserve executable and safe file modes."""
+
+    @staticmethod
+    def _write_with_mode(path: Path, content: bytes, mode: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            os.write(fd, content)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+
+    def test_apply_mirror_diff_preserves_existing_modes_and_sets_new_script_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-modes-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+
+            hook_src = src / "hooks" / "git-guard-hook"
+            owner_exec_src = src / "hooks" / "private-tool.sh"
+            private_cfg_src = src / "config" / "local.conf"
+            normal_doc_src = src / "README.md"
+            overbroad_src = src / "scripts" / "wide.sh"
+
+            self._write_with_mode(hook_src, b"#!/usr/bin/env sh\necho v1\n", 0o755)
+            self._write_with_mode(owner_exec_src, b"#!/usr/bin/env sh\necho priv1\n", 0o700)
+            self._write_with_mode(private_cfg_src, b"mode = 1\n", 0o600)
+            self._write_with_mode(normal_doc_src, b"# Docs v1\n", 0o644)
+            self._write_with_mode(overbroad_src, b"#!/usr/bin/env sh\necho wide1\n", 0o777)
+
+            cfg = ProjectMirrorConfig(
+                project_id="mode-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            # Modify all existing files inside the mirror.
+            (mir / "hooks" / "git-guard-hook").write_text("#!/usr/bin/env sh\necho v2\n", encoding="utf-8")
+            (mir / "hooks" / "private-tool.sh").write_text("#!/usr/bin/env sh\necho priv2\n", encoding="utf-8")
+            (mir / "config" / "local.conf").write_text("mode = 2\n", encoding="utf-8")
+            (mir / "README.md").write_text("# Docs v2\n", encoding="utf-8")
+            (mir / "scripts" / "wide.sh").write_text("#!/usr/bin/env sh\necho wide2\n", encoding="utf-8")
+
+            # Add 4 new files in mirror:
+            # 1) shebang script without +x bit in mirror -> must become 0o755
+            self._write_with_mode(
+                mir / "bin" / "new-shebang-cli",
+                b"#!/usr/bin/env python3\nprint('ok')\n",
+                0o600,
+            )
+            # 2) +x script without shebang -> must become 0o755
+            self._write_with_mode(
+                mir / "bin" / "new-exec-tool",
+                b"echo no-shebang-but-exec\n",
+                0o700,
+            )
+            # 3) normal .md file -> must become 0o644
+            self._write_with_mode(
+                mir / "docs" / "notes.md",
+                b"# Notes\nPlain markdown.\n",
+                0o600,
+            )
+            # 4) normal .py module (no shebang, no +x) -> must become 0o644
+            self._write_with_mode(
+                mir / "pkg" / "helper.py",
+                b"def add(a, b):\n    return a + b\n",
+                0o600,
+            )
+
+            report = inspect_mirror_diff(cfg)
+            by_rel = {f.real_relpath: f for f in report.files}
+            self.assertEqual(by_rel["hooks/git-guard-hook"].file_mode, 0o755)
+            self.assertEqual(by_rel["hooks/private-tool.sh"].file_mode, 0o700)
+            self.assertEqual(by_rel["config/local.conf"].file_mode, 0o600)
+            self.assertEqual(by_rel["README.md"].file_mode, 0o644)
+            self.assertEqual(by_rel["scripts/wide.sh"].file_mode, 0o755)
+            self.assertEqual(by_rel["bin/new-shebang-cli"].file_mode, 0o755)
+            self.assertEqual(by_rel["bin/new-exec-tool"].file_mode, 0o755)
+            self.assertEqual(by_rel["docs/notes.md"].file_mode, 0o644)
+            self.assertEqual(by_rel["pkg/helper.py"].file_mode, 0o644)
+
+            apply_res = apply_mirror_diff(cfg)
+            self.assertEqual(len(apply_res.conflict_files), 0)
+            self.assertEqual(len(apply_res.applied_files), 9)
+
+            self.assertEqual(stat.S_IMODE(os.lstat(hook_src).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.lstat(owner_exec_src).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(private_cfg_src).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(normal_doc_src).st_mode), 0o644)
+            # Overbroad 0o777 clamped safely to 0o755 (never widens beyond 0o755).
+            self.assertEqual(stat.S_IMODE(os.lstat(overbroad_src).st_mode), 0o755)
+
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "bin" / "new-shebang-cli").st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "bin" / "new-exec-tool").st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "docs" / "notes.md").st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "pkg" / "helper.py").st_mode), 0o644)
+
+            # Setuid/setgid/sticky bits are always stripped by _sanitize_file_mode.
+            self.assertEqual(masked_mirror._sanitize_file_mode(0o4755), 0o755)
+            self.assertEqual(masked_mirror._sanitize_file_mode(0o2750), 0o750)
+            self.assertEqual(masked_mirror._sanitize_file_mode(0o1644), 0o644)
+            self.assertEqual(masked_mirror._sanitize_file_mode(0o7777), 0o755)
+
+
+class CowMirrorCloneTests(unittest.TestCase):
+    """Verify `create_cow_mirror_clone` isolation, cleanup, security rejections, and stale sweep."""
+
+    def test_cow_clone_isolates_edits_preserves_git_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-cow-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            clones = root / "clones"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="cow-iso",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            captured_clone_path: Path | None = None
+            with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix="run-") as clone_dir:
+                captured_clone_path = clone_dir
+                self.assertTrue(clone_dir.is_dir())
+                self.assertTrue((clone_dir / ".git").is_dir())
+                self.assertEqual(stat.S_IMODE(os.lstat(clones).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.lstat(clone_dir).st_mode), 0o700)
+
+                # Mutate clone only; canonical mirror must remain untouched.
+                (clone_dir / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+                (clone_dir / "added.py").write_text("NEW = True\n", encoding="utf-8")
+                self.assertEqual((mir / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+                self.assertFalse((mir / "added.py").exists())
+
+                # inspect_mirror_diff works identically against the clone.
+                clone_cfg = ProjectMirrorConfig(
+                    project_id=cfg.project_id,
+                    source_root=cfg.source_root,
+                    mirror_root=clone_dir,
+                    state_dir=cfg.state_dir,
+                    profile=cfg.profile,
+                )
+                rep = inspect_mirror_diff(clone_cfg)
+                self.assertEqual({f.real_relpath for f in rep.files}, {"app.py", "added.py"})
+
+            assert captured_clone_path is not None
+            self.assertFalse(captured_clone_path.exists())
+            self.assertEqual((mir / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+    def test_cow_clone_cleanup_on_exception_and_symlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-cow-sec-") as td:
+            root = Path(td).resolve()
+            mir = root / "mir"
+            clones = root / "clones"
+            outside = root / "outside"
+            mir.mkdir()
+            outside.mkdir()
+            (mir / "note.md").write_text("hello\n", encoding="utf-8")
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("do-not-delete\n", encoding="utf-8")
+
+            leaked_path: Path | None = None
+            with self.assertRaises(RuntimeError):
+                with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone_dir:
+                    leaked_path = clone_dir
+                    # Create an adversarial symlink pointing outside the clone + a read-only subdir.
+                    (clone_dir / "escape_link").symlink_to(outside)
+                    ro_sub = clone_dir / "ro_sub"
+                    ro_sub.mkdir()
+                    (ro_sub / "inner.txt").write_text("x", encoding="utf-8")
+                    fd = os.open(str(ro_sub), os.O_RDONLY)
+                    try:
+                        os.fchmod(fd, 0o500)
+                    finally:
+                        os.close(fd)
+                    raise RuntimeError("simulated crash")
+
+            assert leaked_path is not None
+            self.assertFalse(leaked_path.exists())
+            # Target outside clone MUST be completely untouched.
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete\n")
+
+            # Fallback to shutil.copytree when cp fails.
+            fake_fail = subprocess.CompletedProcess(args=["/bin/cp"], returncode=1, stdout="", stderr="ENOTSUP")
+            with mock.patch("gateway.core.masked_mirror.subprocess.run", return_value=fake_fail):
+                with create_cow_mirror_clone(mir, clone_base_dir=clones) as fb_clone:
+                    self.assertEqual((fb_clone / "note.md").read_text(encoding="utf-8"), "hello\n")
+                    self.assertEqual(stat.S_IMODE(os.lstat(fb_clone).st_mode), 0o700)
+
+            # Reject unsafe prefixes.
+            for bad_prefix in ("", "../evil-", "a/b-", "a\\b-", "bad\x00-", ".", ".."):
+                with self.assertRaises(MirrorSecurityError):
+                    with create_cow_mirror_clone(mir, clone_base_dir=clones, prefix=bad_prefix):
+                        pass
+
+            # Reject cloning into mirror_root or a subdirectory of mirror_root.
+            with self.assertRaises(MirrorSecurityError):
+                with create_cow_mirror_clone(mir, clone_base_dir=mir):
+                    pass
+            with self.assertRaises(MirrorSecurityError):
+                with create_cow_mirror_clone(mir, clone_base_dir=mir / "sub"):
+                    pass
+
+            # Reject symlink mirror_root and symlink inside mirror_root.
+            mir_link = root / "mir_link"
+            mir_link.symlink_to(mir)
+            with self.assertRaises(MirrorSecurityError):
+                with create_cow_mirror_clone(mir_link, clone_base_dir=clones):
+                    pass
+
+            (mir / "bad_inner_link").symlink_to(outside)
+            with self.assertRaises(MirrorSecurityError):
+                with create_cow_mirror_clone(mir, clone_base_dir=clones):
+                    pass
+            (mir / "bad_inner_link").unlink()
+
+    def test_cleanup_stale_cow_clones_sweeps_only_aged_matching_dirs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-cow-gc-") as td:
+            root = Path(td).resolve()
+            clones = root / "clones"
+            outside = root / "outside"
+            clones.mkdir()
+            outside.mkdir()
+            (outside / "safe.txt").write_text("safe", encoding="utf-8")
+
+            stale_dir = clones / "mirror-run-old1"
+            fresh_dir = clones / "mirror-run-new1"
+            other_dir = clones / "unrelated-old"
+            symlink_entry = clones / "mirror-run-link"
+
+            stale_dir.mkdir()
+            (stale_dir / "file.txt").write_text("stale", encoding="utf-8")
+            fresh_dir.mkdir()
+            (fresh_dir / "file.txt").write_text("fresh", encoding="utf-8")
+            other_dir.mkdir()
+            symlink_entry.symlink_to(outside)
+
+            old_ts = 1_600_000_000
+            os.utime(stale_dir, (old_ts, old_ts))
+            os.utime(other_dir, (old_ts, old_ts))
+
+            removed = cleanup_stale_cow_clones(clones, prefix="mirror-run-", max_age_seconds=3600.0)
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale_dir.exists())
+            self.assertTrue(fresh_dir.is_dir())
+            self.assertTrue(other_dir.is_dir())
+            self.assertTrue(symlink_entry.is_symlink())
+            self.assertTrue((outside / "safe.txt").is_file())
+
+
+class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
+    """Verify Option A per-thread `StagedProposalStore`, extraction, staging, apply, and re-overlay."""
+
+    def test_proposal_store_roundtrip_permissions_traversal_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-prop-store-") as td:
+            root = Path(td).resolve()
+            proposals_dir = root / "proposals"
+            store = StagedProposalStore(proposals_dir)
+
+            pid = generate_proposal_id()
+            self.assertRegex(pid, r"^prop_[a-f0-9]{8}$")
+
+            sf = StagedProposalFile(
+                project_id="proj-alpha",
+                real_relpath="bin/tool.sh",
+                mirror_relpath="bin/tool.sh",
+                action="added",
+                status="ready",
+                conflict_reason=None,
+                added_lines=2,
+                removed_lines=0,
+                file_mode=0o755,
+                diff_preview="+#!/usr/bin/env sh\n+echo hi\n",
+                restored_content="#!/usr/bin/env sh\necho hi\n",
+                masked_content="#!/usr/bin/env sh\necho hi\n",
+                base_source_sha256=None,
+            )
+            prop = StagedProposal(
+                proposal_id=pid,
+                created_at="2026-12-24T10:00:00Z",
+                project_ids=("proj-alpha",),
+                files=(sf,),
+            )
+
+            saved_path = store.save(prop)
+            self.assertEqual(stat.S_IMODE(os.lstat(proposals_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(saved_path).st_mode), 0o600)
+
+            # Metadata-only to_dict never exposes raw file contents.
+            meta_json = json.dumps(prop.to_dict())
+            self.assertNotIn("echo hi", meta_json)
+
+            loaded = store.load(pid)
+            self.assertEqual(loaded, prop)
+            self.assertEqual(store.list_active(), [prop])
+
+            # Non-existent valid ID returns None.
+            self.assertIsNone(store.load("prop_00000000"))
+
+            # Strict path-traversal and malformed proposal_id rejection.
+            for bad_id in (
+                "../etc/passwd",
+                "prop_1234",
+                "prop_ABCDEF12",
+                "prop_12345678.json",
+                "prop_12345678/x",
+                "prop_12345678\x00",
+                "other_12345678",
+                "",
+            ):
+                with self.assertRaises(MirrorSecurityError):
+                    store.load(bad_id)
+                with self.assertRaises(MirrorSecurityError):
+                    store.delete(bad_id)
+                with self.assertRaises(MirrorSecurityError):
+                    StagedProposal(
+                        proposal_id=bad_id,
+                        created_at="2026-12-24T10:00:00Z",
+                        project_ids=("proj-alpha",),
+                        files=(),
+                    )
+
+            # GC removes mtime-aged and created_at-aged proposals while preserving fresh ones.
+            old_pid = "prop_deadbeef"
+            old_prop = StagedProposal(
+                proposal_id=old_pid,
+                created_at="2020-01-01T00:00:00Z",
+                project_ids=("proj-alpha",),
+                files=(sf,),
+            )
+            old_path = store.save(old_prop)
+            self.assertTrue(old_path.is_file())
+
+            # Make `saved_path` explicitly fresh so only `old_prop` expires.
+            fresh_prop = StagedProposal(
+                proposal_id=pid,
+                created_at=masked_mirror.utc_now_iso(),
+                project_ids=("proj-alpha",),
+                files=(sf,),
+            )
+            # Saving fresh_prop auto-runs gc_expired(7 days), which sweeps old_prop!
+            store.save(fresh_prop)
+            self.assertFalse(old_path.exists())
+            self.assertIsNotNone(store.load(pid))
+
+            # Explicit mtime aging + gc_expired.
+            aged_pid = "prop_cafebabe"
+            aged_prop = StagedProposal(
+                proposal_id=aged_pid,
+                created_at=masked_mirror.utc_now_iso(),
+                project_ids=("proj-alpha",),
+                files=(sf,),
+            )
+            aged_path = store.save(aged_prop)
+            os.utime(aged_path, (1_600_000_000, 1_600_000_000))
+            swept = store.gc_expired(max_age_seconds=3600.0)
+            self.assertEqual(swept, 1)
+            self.assertIsNone(store.load(aged_pid))
+            self.assertIsNotNone(store.load(pid))
+
+            # Delete removes proposal cleanly.
+            self.assertTrue(store.delete(pid))
+            self.assertFalse(store.delete(pid))
+            self.assertEqual(store.list_active(), [])
+
+    def test_extract_proposal_id_from_turns(self) -> None:
+        turns = [
+            {"role": "user", "content": "Please edit notes/a.md"},
+            {"role": "assistant", "content": "Staged edits.\nProposal ID: `prop_1111aaaa`"},
+            {"role": "user", "content": "Actually also update notes/b.md (ignore prop_00001111)"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Updated staging.\nProposal ID: `prop_2222bbbb`"},
+                ],
+            },
+            {"role": "user", "content": "Looks good, mention prop_9999ffff in a user turn"},
+        ]
+        # Explicit ID in latest_text wins over everything.
+        self.assertEqual(
+            extract_proposal_id_from_turns(turns, latest_text="apply prop_3333cccc"),
+            "prop_3333cccc",
+        )
+        # Without explicit ID in latest_text, picks most recent assistant turn (ignoring user turn).
+        self.assertEqual(
+            extract_proposal_id_from_turns(turns, latest_text="apply"),
+            "prop_2222bbbb",
+        )
+        # Inline proposal ID without label in assistant turn also matches.
+        self.assertEqual(
+            extract_proposal_id_from_turns(
+                [{"role": "assistant", "content": "Ready to apply prop_abcdef01 when approved."}],
+                latest_text="go ahead",
+            ),
+            "prop_abcdef01",
+        )
+        # Returns None if no proposal ID present anywhere.
+        self.assertIsNone(
+            extract_proposal_id_from_turns(
+                [{"role": "assistant", "content": "No edits were made."}],
+                latest_text="ok",
+            )
+        )
+
+    def test_stage_apply_conflict_detection_and_multi_turn_reoverlay(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-option-a-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            clones = root / "clones"
+            proposals_dir = root / "proposals"
+            src.mkdir()
+
+            # Real repo files: a vault/code mix with an executable hook, normal file, and deletable file.
+            hook_file = src / "bin" / "guard-hook"
+            FileModePreservationTests._write_with_mode(
+                hook_file,
+                b"#!/usr/bin/env sh\n# Maintainer: alice.mercer@example.com\necho v1\n",
+                0o755,
+            )
+            doc_file = src / "notes" / "plan.md"
+            FileModePreservationTests._write_with_mode(
+                doc_file,
+                b"# Plan\nContact alice.mercer@example.com for details.\n",
+                0o644,
+            )
+            obsolete_file = src / "notes" / "obsolete.md"
+            FileModePreservationTests._write_with_mode(
+                obsolete_file,
+                b"Remove me.\n",
+                0o644,
+            )
+
+            canonical_cfg = ProjectMirrorConfig(
+                project_id="workspace-main",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(canonical_cfg)
+            prop_store = StagedProposalStore(proposals_dir)
+
+            # 0 edits -> stage_mirror_diff_as_proposal returns None and writes nothing.
+            with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone0:
+                clone0_cfg = ProjectMirrorConfig(
+                    project_id=canonical_cfg.project_id,
+                    source_root=canonical_cfg.source_root,
+                    mirror_root=clone0,
+                    state_dir=canonical_cfg.state_dir,
+                    profile=canonical_cfg.profile,
+                )
+                self.assertIsNone(
+                    stage_mirror_diff_as_proposal(
+                        {canonical_cfg.project_id: clone0_cfg},
+                        store=prop_store,
+                    )
+                )
+                self.assertEqual(prop_store.list_active(), [])
+
+            # Turn 1: Edit inside CoW clone #1, add an executable tool (+x without shebang), delete obsolete.md.
+            with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone1:
+                clone1_cfg = ProjectMirrorConfig(
+                    project_id=canonical_cfg.project_id,
+                    source_root=canonical_cfg.source_root,
+                    mirror_root=clone1,
+                    state_dir=canonical_cfg.state_dir,
+                    profile=canonical_cfg.profile,
+                )
+                hook_mir_text = (clone1 / "bin" / "guard-hook").read_text(encoding="utf-8")
+                self.assertNotIn("alice.mercer@example.com", hook_mir_text)
+                (clone1 / "bin" / "guard-hook").write_text(
+                    hook_mir_text.replace("echo v1", "echo v2"),
+                    encoding="utf-8",
+                )
+                FileModePreservationTests._write_with_mode(
+                    clone1 / "bin" / "sb-errors",
+                    b"echo error-summary\n",
+                    0o700,
+                )
+                (clone1 / "notes" / "obsolete.md").unlink()
+
+                prop1 = stage_mirror_diff_as_proposal(
+                    {canonical_cfg.project_id: clone1_cfg},
+                    store=prop_store,
+                )
+                self.assertIsNotNone(prop1)
+                assert prop1 is not None
+                p1_by_rel = {f.real_relpath: f for f in prop1.files}
+                self.assertEqual(set(p1_by_rel.keys()), {"bin/guard-hook", "bin/sb-errors", "notes/obsolete.md"})
+                self.assertEqual(p1_by_rel["bin/guard-hook"].file_mode, 0o755)
+                self.assertIsNotNone(p1_by_rel["bin/guard-hook"].base_source_sha256)
+                self.assertEqual(p1_by_rel["bin/sb-errors"].file_mode, 0o755)
+                self.assertIsNone(p1_by_rel["bin/sb-errors"].base_source_sha256)
+                self.assertEqual(p1_by_rel["notes/obsolete.md"].action, "deleted")
+
+            # Canonical mirror is completely untouched after Turn 1 clone exits!
+            self.assertIn("echo v1", (mir / "bin" / "guard-hook").read_text(encoding="utf-8"))
+            self.assertFalse((mir / "bin" / "sb-errors").exists())
+            self.assertTrue((mir / "notes" / "obsolete.md").is_file())
+
+            # Turn 2: Fresh CoW clone #2 re-overlays prop1 and adds a follow-up edit to notes/plan.md.
+            with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone2:
+                clone2_cfg = ProjectMirrorConfig(
+                    project_id=canonical_cfg.project_id,
+                    source_root=canonical_cfg.source_root,
+                    mirror_root=clone2,
+                    state_dir=canonical_cfg.state_dir,
+                    profile=canonical_cfg.profile,
+                )
+                loaded_p1 = prop_store.load(prop1.proposal_id)
+                assert loaded_p1 is not None
+                overlaid = reoverlay_staged_proposal(loaded_p1, {canonical_cfg.project_id: clone2_cfg})
+                self.assertEqual(overlaid, 3)
+
+                # Turn 1's edits are present in clone #2 (including +x on sb-errors and deletion of obsolete.md).
+                self.assertIn("echo v2", (clone2 / "bin" / "guard-hook").read_text(encoding="utf-8"))
+                self.assertTrue((clone2 / "bin" / "sb-errors").is_file())
+                self.assertTrue((os.lstat(clone2 / "bin" / "sb-errors").st_mode & 0o100) != 0)
+                self.assertFalse((clone2 / "notes" / "obsolete.md").exists())
+
+                # Turn 2 makes an additional edit to notes/plan.md.
+                plan_mir_text = (clone2 / "notes" / "plan.md").read_text(encoding="utf-8")
+                (clone2 / "notes" / "plan.md").write_text(
+                    plan_mir_text + "Step 2 added in follow-up turn.\n",
+                    encoding="utf-8",
+                )
+                prop2 = stage_mirror_diff_as_proposal(
+                    {canonical_cfg.project_id: clone2_cfg},
+                    store=prop_store,
+                )
+                assert prop2 is not None
+                self.assertEqual(
+                    {f.real_relpath for f in prop2.files},
+                    {"bin/guard-hook", "bin/sb-errors", "notes/obsolete.md", "notes/plan.md"},
+                )
+
+            # Simulate an external real-disk edit to notes/plan.md BEFORE applying prop2!
+            doc_file.write_text("# Plan\nExternal edit on disk!\n", encoding="utf-8")
+
+            apply_results = apply_staged_proposal(
+                prop2,
+                {canonical_cfg.project_id: canonical_cfg},
+                force_conflicts=False,
+            )
+            res = apply_results[canonical_cfg.project_id]
+            # notes/plan.md MUST be detected as a base_source_sha256 conflict and NOT overwritten!
+            self.assertEqual(res.conflict_files, ("notes/plan.md",))
+            self.assertEqual(doc_file.read_text(encoding="utf-8"), "# Plan\nExternal edit on disk!\n")
+
+            # Other non-conflicting files applied cleanly with preserved +x and unmasked email!
+            self.assertEqual(set(res.applied_files), {"bin/guard-hook", "bin/sb-errors"})
+            self.assertEqual(res.deleted_files, ("notes/obsolete.md",))
+            self.assertEqual(stat.S_IMODE(os.lstat(hook_file).st_mode), 0o755)
+            self.assertIn("alice.mercer@example.com", hook_file.read_text(encoding="utf-8"))
+            self.assertIn("echo v2", hook_file.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(os.lstat(src / "bin" / "sb-errors").st_mode), 0o755)
+            self.assertFalse(obsolete_file.exists())
+
+            # Explicit force_conflicts=True applies the conflicted file too.
+            forced_results = apply_staged_proposal(
+                prop2,
+                {canonical_cfg.project_id: canonical_cfg},
+                selected_paths=("notes/plan.md",),
+                force_conflicts=True,
+            )
+            forced_res = forced_results[canonical_cfg.project_id]
+            self.assertEqual(forced_res.applied_files, ("notes/plan.md",))
+            self.assertIn("Step 2 added in follow-up turn.", doc_file.read_text(encoding="utf-8"))
+            self.assertIn("alice.mercer@example.com", doc_file.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(os.lstat(doc_file).st_mode), 0o644)
+
+    def test_staged_proposal_strict_block_symlink_rejection_and_session_filter(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-option-a-sec-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            clones = root / "clones"
+            proposals_dir = root / "proposals"
+            (src / "health").mkdir(parents=True)
+            (src / "notes").mkdir(parents=True)
+
+            strict_file = src / "health" / "diary.md"
+            strict_file.write_text("Private medical note.\n", encoding="utf-8")
+            note_a = src / "notes" / "a.md"
+            note_a.write_text("# A\nv1\n", encoding="utf-8")
+            note_b = src / "notes" / "b.md"
+            note_b.write_text("# B\nv1\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="vault-sec",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="vault",
+                exclude_strict=True,
+            )
+            sync_project_mirror(cfg)
+            prop_store = StagedProposalStore(proposals_dir)
+
+            with create_cow_mirror_clone(mir, clone_base_dir=clones) as clone_dir:
+                clone_cfg = ProjectMirrorConfig(
+                    project_id=cfg.project_id,
+                    source_root=cfg.source_root,
+                    mirror_root=clone_dir,
+                    state_dir=cfg.state_dir,
+                    profile=cfg.profile,
+                    exclude_strict=cfg.exclude_strict,
+                )
+                (clone_dir / "health" / "diary.md").write_text("Attempted overwrite.\n", encoding="utf-8")
+                (clone_dir / "notes" / "a.md").write_text("# A\nv2\n", encoding="utf-8")
+                (clone_dir / "notes" / "b.md").write_text("# B\nv2\n", encoding="utf-8")
+
+                # session_edited_files filters to only health/diary.md and notes/a.md (excluding notes/b.md).
+                prop = stage_mirror_diff_as_proposal(
+                    {cfg.project_id: clone_cfg},
+                    store=prop_store,
+                    session_edited_files={cfg.project_id: ["health/diary.md", "notes/a.md"]},
+                )
+                assert prop is not None
+                self.assertEqual({f.real_relpath for f in prop.files}, {"health/diary.md", "notes/a.md"})
+                strict_sf = next(f for f in prop.files if f.real_relpath == "health/diary.md")
+                self.assertEqual(strict_sf.status, "strict_blocked")
+
+            # STRICT file MUST stay blocked even when force_conflicts=True!
+            res_map = apply_staged_proposal(prop, {cfg.project_id: cfg}, force_conflicts=True)
+            res = res_map[cfg.project_id]
+            self.assertEqual(res.strict_blocked_files, ("health/diary.md",))
+            self.assertEqual(res.applied_files, ("notes/a.md",))
+            self.assertEqual(strict_file.read_text(encoding="utf-8"), "Private medical note.\n")
+            self.assertEqual(note_a.read_text(encoding="utf-8"), "# A\nv2\n")
+            self.assertEqual(note_b.read_text(encoding="utf-8"), "# B\nv1\n")
+
+            # Symlink target in source_root MUST raise MirrorSecurityError during apply_staged_proposal.
+            outside = root / "outside.txt"
+            outside.write_text("outside", encoding="utf-8")
+            sym_target = src / "notes" / "sym.md"
+            sym_target.symlink_to(outside)
+            sym_prop = StagedProposal(
+                proposal_id="prop_12345678",
+                created_at=masked_mirror.utc_now_iso(),
+                project_ids=(cfg.project_id,),
+                files=(
+                    StagedProposalFile(
+                        project_id=cfg.project_id,
+                        real_relpath="notes/sym.md",
+                        mirror_relpath="notes/sym.md",
+                        action="added",
+                        restored_content="pwned\n",
+                        masked_content="pwned\n",
+                    ),
+                ),
+            )
+            with self.assertRaises(MirrorSecurityError):
+                apply_staged_proposal(sym_prop, {cfg.project_id: cfg})
+            self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
 
 
 if __name__ == "__main__":
