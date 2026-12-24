@@ -83,11 +83,11 @@ DEFAULT_MAX_FINDINGS = 50
 DEFAULT_RISKY_REVIEW_PATTERNS: tuple[str, ...] = (
     "install.sh",
     "Makefile",
-    "hooks",
     "hook",
     "guard",
     "settings.json",
     "owners/",
+    "policies/",
     "rules/",
     "bin/",
     ".github/workflows/",
@@ -101,13 +101,23 @@ DEFAULT_RISKY_REVIEW_PATTERNS: tuple[str, ...] = (
     "reconciler_review.py",
 )
 
-# Stray Airlock placeholder (`<<PERSON_1>>`, `<<PERSON_a1b2c3_1>>`, `<<ORG_2>>`, etc.)
-# and permanent redaction markers (`[LOCAL_PATH_REDACTED]`, `[SECRET_REDACTED]`, `[_REDACTED]`, etc.).
-_STRAY_AIRLOCK_TOKEN_RE = re.compile(r"<<[A-Z][A-Z0-9_]*(?:_[A-Za-z0-9]+)*>>")
-_STRAY_REDACT_MARKER_RE = re.compile(r"\[[A-Z0-9_]*_REDACTED(?:_\d+)?\]")
+# Stray Airlock placeholder (`<<PERSON_1>>`, `<<PERSON_a1b2c3_1>>`, `<<ENTITY_a-b>>`, etc.)
+# and permanent redaction / strict-exclusion markers (`[REDACTED]`, `[LOCAL_PATH_REDACTED]`,
+# `[SECRET_REDACTED]`, `[_REDACTED]`, `[STRICT_EXCLUDED — ...]`, etc.).
+_STRAY_AIRLOCK_TOKEN_RE = re.compile(r"<<[A-Z][A-Z0-9_]*_[A-Za-z0-9_-]+>>")
+_STRAY_REDACT_MARKER_RE = re.compile(
+    r"\[(?:[A-Z0-9_]*REDACTED[A-Z0-9_]*|STRICT_EXCLUDED[^\]\r\n]*)\]",
+    re.IGNORECASE,
+)
 
-_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
+_LEADING_THINK_BLOCK_RE = re.compile(
+    r"^\s*<think\b[^>]*>.*?</think>\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+_LEADING_UNCLOSED_THINK_RE = re.compile(
+    r"^\s*<think\b[^>]*>.*$",
+    re.IGNORECASE | re.DOTALL,
+)
 _OUTER_FENCE_RE = re.compile(
     r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$",
     re.IGNORECASE | re.DOTALL,
@@ -235,11 +245,64 @@ def _require_int(
     return value
 
 
+def _validate_safe_relpath(relpath: str, *, field_name: str = "relpath") -> str:
+    """Validate and normalize a repository-relative POSIX path fail-closed."""
+    if not isinstance(relpath, str) or not relpath.strip():
+        raise ContractValidationError(f"{field_name} must be a non-empty relative path.")
+    if "\x00" in relpath:
+        raise ContractValidationError(f"{field_name} must not contain NUL bytes.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in relpath):
+        raise ContractValidationError(f"{field_name} must not contain control characters.")
+
+    norm = relpath.strip().replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise ContractValidationError(f"{field_name} must be a relative path, got {relpath!r}.")
+
+    parts: list[str] = []
+    for part in norm.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ContractValidationError(
+                f"{field_name} must not contain parent traversal '..': {relpath!r}."
+            )
+        if part.lower() == ".git":
+            raise ContractValidationError(
+                f"{field_name} must not target .git internals: {relpath!r}."
+            )
+        parts.append(part)
+
+    if not parts:
+        raise ContractValidationError(
+            f"{field_name} must resolve to a non-empty relative path, got {relpath!r}."
+        )
+    return "/".join(parts)
+
+
 def _normalize_relpath(relpath: str) -> str:
-    cleaned = relpath.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned.lstrip("/")
+    return _validate_safe_relpath(relpath, field_name="relpath")
+
+
+def _sanitize_finding_path(raw_path: str) -> str:
+    cleaned = "".join(ch for ch in raw_path if 32 <= ord(ch) != 127)
+    return cleaned.strip()
+
+
+def _normalize_risky_path_patterns(patterns: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(patterns, (str, bytes)) or not isinstance(patterns, Sequence):
+        raise ContractValidationError(
+            "risky_path_patterns must be a sequence of pattern strings, not a bare string/bytes."
+        )
+    cleaned: list[str] = []
+    for idx, pat in enumerate(patterns):
+        if not isinstance(pat, str):
+            raise ContractValidationError(
+                f"risky_path_patterns[{idx}] must be a string, got {type(pat).__name__}."
+            )
+        trimmed = pat.strip()
+        if trimmed:
+            cleaned.append(trimmed)
+    return tuple(cleaned)
 
 
 def _resolve_chat_completions_url(base_url: str) -> str:
@@ -291,9 +354,7 @@ class ReconcilerFileInput:
     file_mode: int = 0o644
 
     def __post_init__(self) -> None:
-        relpath = _require_non_empty_str(self.relpath, "relpath")
-        if "\x00" in relpath:
-            raise ContractValidationError("relpath must not contain NUL bytes.")
+        relpath = _validate_safe_relpath(self.relpath, field_name="relpath")
         action = _require_non_empty_str(self.action, "action")
         status = _require_non_empty_str(self.status, "status").lower()
         for field_name in (
@@ -344,7 +405,7 @@ class LocalReviewFinding:
             raise ContractValidationError("suggestion must be a string.")
 
         object.__setattr__(self, "severity", sev)
-        object.__setattr__(self, "path", self.path.strip())
+        object.__setattr__(self, "path", _sanitize_finding_path(self.path))
         object.__setattr__(self, "summary", summary)
         object.__setattr__(self, "suggestion", self.suggestion.strip())
 
@@ -366,7 +427,7 @@ class LocalConflictResolution:
     explanation: str
 
     def __post_init__(self) -> None:
-        path = _require_non_empty_str(self.path, "path")
+        path = _validate_safe_relpath(self.path, field_name="path")
         if not isinstance(self.resolved_content, str):
             raise ContractValidationError("resolved_content must be a string.")
         explanation = _require_non_empty_str(self.explanation, "explanation")
@@ -574,6 +635,7 @@ def should_run_local_review(
         )
     norm_mode = mode.strip().lower()
     _require_int(bulk_change_threshold, "bulk_change_threshold", minimum=1)
+    norm_patterns = _normalize_risky_path_patterns(risky_path_patterns)
 
     if not isinstance(files, Sequence):
         raise ContractValidationError("files must be a sequence of ReconcilerFileInput.")
@@ -597,7 +659,7 @@ def should_run_local_review(
             else:
                 reasons.append(f"conflict:{item.relpath}")
 
-        matched_pat = _first_matching_risky_pattern(item.relpath, risky_path_patterns)
+        matched_pat = _first_matching_risky_pattern(item.relpath, norm_patterns)
         if matched_pat is not None:
             reasons.append(f"risky_path:{item.relpath} ({matched_pat})")
 
@@ -619,6 +681,17 @@ def should_run_local_review(
 def _escape_untrusted_text(text: str) -> str:
     cleaned = _CTRL_CHARS_RE.sub("", text)
     return _DELIMITER_BREAKOUT_RE.sub("[ESCAPED_TAG]", cleaned)
+
+
+def _sanitize_attr_value(text: str) -> str:
+    escaped = _escape_untrusted_text(text)
+    return (
+        escaped.replace("\r", "")
+        .replace("\n", "")
+        .replace("<", "")
+        .replace(">", "")
+        .replace('"', "")
+    )
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -647,22 +720,32 @@ def build_local_review_prompts(
     injection in repository files cannot hijack the review.
     """
     _require_int(max_prompt_chars, "max_prompt_chars", minimum=500)
+    norm_patterns = _normalize_risky_path_patterns(risky_path_patterns)
 
     header_lines: list[str] = ["Review the proposed workspace edits below."]
     if triggers:
-        safe_triggers = ", ".join(_one_line(t, max_chars=120) for t in triggers[:10])
+        safe_triggers = ", ".join(
+            _one_line(_escape_untrusted_text(t), max_chars=120) for t in triggers[:10]
+        )
         header_lines.append(f"Triggers: {safe_triggers}")
     if context_note and context_note.strip():
-        safe_note = _escape_untrusted_text(_truncate_text(context_note.strip(), 600))
+        safe_note = _truncate_text(_escape_untrusted_text(context_note.strip()), 600)
         header_lines.append(f"Context: {safe_note}")
 
     header_lines.append("Changed files:")
     for item in files:
         mode_oct = oct(item.file_mode)
-        reason_part = f" conflict_reason={_one_line(item.conflict_reason, max_chars=80)}" if item.conflict_reason else ""
+        reason_part = (
+            f" conflict_reason={_one_line(_escape_untrusted_text(item.conflict_reason), max_chars=80)}"
+            if item.conflict_reason
+            else ""
+        )
+        safe_header_path = _one_line(_escape_untrusted_text(item.relpath), max_chars=240)
+        safe_header_action = _one_line(_escape_untrusted_text(item.action), max_chars=80)
+        safe_header_status = _one_line(_escape_untrusted_text(item.status), max_chars=80)
         header_lines.append(
-            f"- {_escape_untrusted_text(item.relpath)} "
-            f"(action={item.action}, status={item.status}, mode={mode_oct}{reason_part})"
+            f"- {safe_header_path} "
+            f"(action={safe_header_action}, status={safe_header_status}, mode={mode_oct}{reason_part})"
         )
 
     header_text = "\n".join(header_lines)
@@ -673,7 +756,7 @@ def build_local_review_prompts(
     def _priority_key(item: ReconcilerFileInput) -> tuple[int, str]:
         if item.status == "conflict":
             return (0, item.relpath)
-        if _first_matching_risky_pattern(item.relpath, risky_path_patterns) is not None:
+        if _first_matching_risky_pattern(item.relpath, norm_patterns) is not None:
             return (1, item.relpath)
         if (item.file_mode & 0o100) != 0:
             return (2, item.relpath)
@@ -691,11 +774,13 @@ def build_local_review_prompts(
         if remaining < 120:
             break
 
-        safe_path = _escape_untrusted_text(item.relpath).replace('"', "'")
-        safe_reason = _escape_untrusted_text(item.conflict_reason).replace('"', "'")
+        safe_path = _sanitize_attr_value(item.relpath)
+        safe_action = _sanitize_attr_value(item.action)
+        safe_status = _sanitize_attr_value(item.status)
+        safe_reason = _sanitize_attr_value(item.conflict_reason)
         open_tag = (
-            f'\n\n<untrusted_file_diff path="{safe_path}" action="{item.action}" '
-            f'status="{item.status}"'
+            f'\n\n<untrusted_file_diff path="{safe_path}" action="{safe_action}" '
+            f'status="{safe_status}"'
             + (f' conflict_reason="{safe_reason}"' if safe_reason else "")
             + ">\n"
         )
@@ -744,15 +829,31 @@ def build_local_review_prompts(
 
 
 def _strip_think_blocks(text: str) -> str:
-    cleaned = _THINK_BLOCK_RE.sub("", text)
-    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = text
+    while True:
+        next_cleaned = _LEADING_THINK_BLOCK_RE.sub("", cleaned, count=1)
+        if next_cleaned == cleaned:
+            break
+        cleaned = next_cleaned
+    if _LEADING_UNCLOSED_THINK_RE.match(cleaned):
+        cleaned = ""
     return cleaned.strip()
 
 
 def _extract_strict_json_object(raw_text: str) -> dict[str, Any]:
-    """Strip optional `<think>` blocks and markdown fences, then parse strict JSON object."""
+    """Parse strict JSON directly first, or strip leading `<think>` blocks and markdown fences."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise LocalReviewParseError("Local review model returned empty output.")
+
+    stripped = raw_text.strip()
+    try:
+        direct = parse_strict_json(stripped)
+    except ValueError:
+        direct = None
+    else:
+        if not isinstance(direct, dict):
+            raise LocalReviewParseError("Local review response must be a JSON object.")
+        return direct
 
     cleaned = _strip_think_blocks(raw_text)
     if not cleaned:
@@ -838,7 +939,7 @@ def parse_local_review_response(
         findings.append(
             LocalReviewFinding(
                 severity=sev.strip().lower(),  # type: ignore[arg-type]
-                path=path.strip(),
+                path=_sanitize_finding_path(path),
                 summary=item_summary.strip(),
                 suggestion=suggestion.strip(),
             )
@@ -853,7 +954,8 @@ def parse_local_review_response(
     conflicted_norm_map: dict[str, str] = {}
     for cp in conflicted_paths:
         if isinstance(cp, str) and cp.strip():
-            conflicted_norm_map[_normalize_relpath(cp)] = cp.strip()
+            norm_cp = _validate_safe_relpath(cp, field_name="conflicted_paths")
+            conflicted_norm_map[norm_cp] = norm_cp
 
     resolutions: list[LocalConflictResolution] = []
     seen_res_paths: set[str] = set()
@@ -875,12 +977,26 @@ def parse_local_review_response(
                 f"conflict_resolutions[{idx}].explanation must be a non-empty string."
             )
 
-        norm_path = _normalize_relpath(raw_path)
+        try:
+            norm_path = _validate_safe_relpath(raw_path, field_name="conflict_resolution.path")
+        except ContractValidationError:
+            findings.append(
+                LocalReviewFinding(
+                    severity="warning",
+                    path=_sanitize_finding_path(raw_path),
+                    summary=(
+                        "Rejected local conflict resolution because path is not a safe relative path."
+                    ),
+                    suggestion="Only safe repository-relative conflicted paths may receive resolutions.",
+                )
+            )
+            continue
+
         if norm_path not in conflicted_norm_map:
             findings.append(
                 LocalReviewFinding(
                     severity="warning",
-                    path=raw_path.strip(),
+                    path=_sanitize_finding_path(raw_path),
                     summary=(
                         "Rejected local conflict resolution because this file is not in conflict."
                     ),
@@ -1137,9 +1253,7 @@ class LocalReconcilerReviewer:
         self.temperature = temp_val
         self.enable_thinking = enable_thinking
         self.allow_tailscale = allow_tailscale
-        self.risky_path_patterns = tuple(
-            p.strip() for p in risky_path_patterns if isinstance(p, str) and p.strip()
-        )
+        self.risky_path_patterns = _normalize_risky_path_patterns(risky_path_patterns)
         self._llm_fn = llm_fn
 
         primary_url = validate_local_endpoint_url(
@@ -1172,7 +1286,7 @@ class LocalReconcilerReviewer:
             fb_key = (
                 load_secret_key(api_key=fallback_api_key, api_key_file=fallback_api_key_file)
                 if (fallback_api_key is not None or fallback_api_key_file is not None)
-                else primary_key
+                else None
             )
             endpoints.append(
                 _PreparedReviewEndpoint(
@@ -1266,7 +1380,22 @@ class LocalReconcilerReviewer:
                 f"Local review endpoint {endpoint.label} returned HTTP {code} for model {model!r}.",
                 unreachable=False,
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise LocalReviewTransportError(
+                f"Local review endpoint {endpoint.label} timed out for model {model!r}: {exc}",
+                unreachable=False,
+            ) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise LocalReviewTransportError(
+                    f"Local review endpoint {endpoint.label} timed out for model {model!r}: {exc.reason}",
+                    unreachable=False,
+                ) from exc
+            raise LocalReviewTransportError(
+                f"Local review endpoint {endpoint.label} unreachable ({type(exc).__name__}): {exc}",
+                unreachable=True,
+            ) from exc
+        except OSError as exc:
             raise LocalReviewTransportError(
                 f"Local review endpoint {endpoint.label} unreachable ({type(exc).__name__}): {exc}",
                 unreachable=True,
@@ -1330,7 +1459,7 @@ class LocalReconcilerReviewer:
         eff_patterns = (
             self.risky_path_patterns
             if risky_path_patterns is None
-            else tuple(p for p in risky_path_patterns if isinstance(p, str) and p.strip())
+            else _normalize_risky_path_patterns(risky_path_patterns)
         )
 
         triggered, triggers = should_run_local_review(
@@ -1378,6 +1507,7 @@ class LocalReconcilerReviewer:
                 except LocalReviewTransportError as exc:
                     last_error = str(exc)
                     continue
+                any_endpoint_reachable = True
 
             endpoint_unreachable = False
             for model_name in endpoint.models:
@@ -1409,7 +1539,11 @@ class LocalReconcilerReviewer:
                         break
                     any_endpoint_reachable = True
                     continue
-                except (ConnectionError, TimeoutError, OSError) as exc:
+                except TimeoutError as exc:
+                    any_endpoint_reachable = True
+                    last_error = f"Model {model_name!r} timed out: {exc}"
+                    continue
+                except (ConnectionError, OSError) as exc:
                     last_error = f"Local review endpoint {endpoint.label} unreachable: {exc}"
                     endpoint_unreachable = True
                     break
