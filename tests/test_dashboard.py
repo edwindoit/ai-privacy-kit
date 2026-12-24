@@ -299,8 +299,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(
             re.findall(r'\{ short: "([^"]+)"', stages),
             [
-                "Entity Masker", "Projects & STRICT", "Mirror & Sandbox", "Connectors & Local LLM",
-                "Gateway & STRICT", "AI Apps & Subagents", "Local Reconciler",
+                "Entity Masker", "Projects & Private Files", "Masked Mirror & Sandbox", "Safe Tools & Local LLM",
+                "Privacy Shield: final checks", "AI Apps & Subagents", "Review & Apply",
             ],
         )
         loop = _js_block("function drawLoop() {", "function markLoop() {")
@@ -309,6 +309,34 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('role: "button", tabindex: "0"', loop)
         self.assertIn('"keydown"', loop)
         self.assertIn('"All stages"', _DASHBOARD_JS)
+
+    def test_page_uses_the_same_plain_terms_as_setup(self) -> None:
+        markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
+        markup = re.sub(r"<style>.*?</style>", "", markup, flags=re.S)
+        visible = html.unescape(re.sub(r"<[^>]+>", " ", markup))
+        # Text the script writes: string literals with a space or a capital letter, not keys or class names.
+        code = re.sub(r"^\s*//.*$", "", _DASHBOARD_JS, flags=re.M)
+        code = code.replace(_js_block("var PLAIN_TERMS = [", "];"), "")
+        spoken = [t for t in re.findall(r'"((?:[^"\\\n]|\\.)*)"', code) if re.search(r"[A-Z ]", t)]
+        payload = _page_payload(self.demo)
+        spoken += [ev["summary"] for ev in payload["analytics"]["recent_events"]]
+        spoken += [ev["selected_model"] for ev in payload["analytics"]["recent_events"]]
+        spoken += [reason["label"] for reason in payload["analytics"]["block_reasons"]]
+        spoken += [rec[key] for rec in payload["control_state"]["recommendations"] for key in ("title", "detail", "impact")]
+        retired = re.compile(
+            r"airlock|control center|reconciler|hard safety floor|always stripped|name scorer|clean room|masked sandbox|"
+            r"privacy mcp|sidecar|mirror diff|staged proposal|egress|re-?hydrat|\b(?:your|the|this|own) gateway\b|"
+            r"STRICT (?:notes?|work|routing|files?)", re.I
+        )
+        for text in [visible, *spoken]:
+            self.assertNotRegex(text, retired)
+        for term in ("Privacy Shield", "Masked Mirror", "Sandbox", "Safe Tools", "Review & Apply", "Entity Masker", "Always Blocked", "Private Files"):
+            self.assertIn(term, visible)
+
+    def test_stage_buttons_use_two_rows_so_none_is_cut_off(self) -> None:
+        rule = re.search(r"\.stage-nav \{([^}]*)\}", self.demo).group(1)
+        self.assertIn("grid-template-columns: repeat(4, auto)", rule)
+        self.assertNotIn("overflow", rule)
 
     def test_every_element_the_script_needs_exists_once(self) -> None:
         markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
@@ -355,7 +383,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # The patch is made at the click, so an old tip cannot bring back old masking choices.
         self.assertIn("save(safePatch(rec.patch)", tips)
         self.assertIn("Object.assign({}, ctrl.settings.entity_policies, out.entity_policies)", tips)
-        for text in ("waiting in Local Reconciler", "Sync needed on ", "Local LLM offline \\u2014 fallback active"):
+        for text in ("waiting in Review & Apply", "Sync needed on ", "Local LLM offline \\u2014 fallback active"):
             self.assertIn(text, tips)
 
     def test_each_choice_shows_its_trade_off(self) -> None:
@@ -417,10 +445,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             re.findall(r'values: \["(\w+)"\], label: "([^"]+)"', gateway)[:4],
             [
                 ("auto_local", "Local LLM"), ("route_zdr", "Zero-Data-Retention API"),
-                ("ask_case_by_case", "Approve case by case"), ("block_and_notify", "Block STRICT"),
+                ("ask_case_by_case", "Approve case by case"), ("block_and_notify", "Block Private Files"),
             ],
         )
-        # Sending STRICT notes to the cloud is shown here only when it is already on.
+        # Sending Private Files to the cloud is shown here only when it is already on.
         self.assertRegex(gateway, r'values: \["allow_masked"\][^\n]*rare: true')
         self.assertIn('liveText("Model", "openweight_zdr_model"', _DASHBOARD_JS)
         self.assertIn('key: "openweight_zdr_enabled"', _DASHBOARD_JS)
@@ -508,7 +536,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_older_settings_without_new_keys_still_render(self) -> None:
         payload = _page_payload(render_dashboard_html([], control_state={"settings": {"posture": "balanced"}}))
         self.assertEqual(payload["control_state"]["settings"], {"posture": "balanced"})
-        self.assertIn("Your gateway version does not offer this yet.", _DASHBOARD_JS)
+        self.assertIn("Your Privacy Shield version does not offer this yet.", _DASHBOARD_JS)
 
     def test_setup_wizard_link_follows_the_page_kind(self) -> None:
         live = render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32)
@@ -570,7 +598,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('err.status === 404 || err.status === 403 ? "embedded"', threads)
         self.assertIn("if (activity.threads) {", threads)
         self.assertIn('["thread_key", "thread_id", "session_id"]', threads)
-        self.assertIn('" sent (masked)" : "0 B sent (kept local)"', _DASHBOARD_JS)
+        self.assertIn('"Sent with details hidden" : "0 bytes sent"', _DASHBOARD_JS)
         self.assertNotIn("masked egress", self.demo.lower())
         for part in ("thread-search", "thread-list", "thread-detail", "timeline-box", "block-reasons", "log-body"):
             self.assertIn(f'id="{part}"', self.demo)
@@ -1525,16 +1553,16 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Portable Loop",
             "Native Antigravity (Fast)",
             "Auto (Recommended)",
-            "STRICT routing",
+            "Questions about Private Files",
             "Zero-Data-Retention API",
             "Approve case by case",
-            "Block STRICT",
+            "Block Private Files",
             "Mask and send to cloud",
-            "Local Reconciler Review",
+            "Review & Apply",
             "Local Review Agent",
-            "Sensitive notes found",
-            "Always blocked (Hard Safety Floor)",
-            "Keep STRICT",
+            "Private Files found",
+            "Always Blocked",
+            "Keep private",
             "Allow masked",
             "Time for each task",
             "Fast (120s)",

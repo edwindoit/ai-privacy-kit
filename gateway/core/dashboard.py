@@ -70,18 +70,18 @@ REVERSIBLE_MASK_LABELS: frozenset[str] = frozenset({
 })
 
 _BLOCK_REASON_LABELS: dict[str, str] = {
-    "outbound_leak_blocked": "Outbound Leak Guard Blocked",
+    "outbound_leak_blocked": "Leak Check Stopped It",
     "outbound_sha256_mismatch": "Manifest SHA-256 Mismatch Blocked",
     "local_only_policy": "Local-Only Preset Blocked Cloud",
     "sql_policy_violation": "Unsafe SQL Blocked Locally",
     "vault_security_error": "Symlink / Path Boundary Refused",
-    "upstream_egress_blocked": "Untrusted Egress Host Blocked",
-    "local_egress_blocked": "Local Egress Policy Blocked",
+    "upstream_egress_blocked": "Unknown Cloud Address Blocked",
+    "local_egress_blocked": "Blocked by Your Local-Only Rule",
     "private_chat_refused": "Private Chat Policy Refused",
     "budget_exceeded": "Spend Budget Cap Blocked",
-    "approval_not_found": "Expired / Unknown Airlock Approval",
+    "approval_not_found": "Approval Expired or Unknown",
     "invalid_vault_target_model": "Disallowed Target Model Blocked",
-    "strict_tier_blocked": "Strict Sensitivity Cloud Block",
+    "strict_tier_blocked": "Private File Kept from the Cloud",
 }
 
 
@@ -501,7 +501,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "strict",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": [],
             "entities_masked_counts": {},
             "bytes_outbound": 0,
@@ -509,11 +509,11 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 420.5,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; outbound leak guard blocked unmasked secret before dispatch.",
+            "leaves_machine_summary": "0 bytes left this computer. The leak check found a secret and stopped the request.",
             "status": "blocked_leak",
             "error_code": "outbound_leak_blocked",
             "leak_guard_passed": False,
-            "warnings": ["Blocked before any cloud bytes left this host."],
+            "warnings": ["Stopped before anything was sent."],
             "provider_calls_metadata": [
                 {
                     "product": "vault_airlock",
@@ -546,7 +546,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 2840.2,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only sanitized table schema and 3 synthetic sample rows sent; 0 real rows left this machine and SQL executed locally.",
+            "leaves_machine_summary": "Only the table layout and 3 made-up rows were sent. No real rows left, and the totals were worked out here.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -580,7 +580,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 18400.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 bytes left this machine; daily work digest summarized locally and personal chats dropped before inference.",
+            "leaves_machine_summary": "0 bytes left this computer. The daily summary was made here, without your personal chats.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -597,7 +597,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0004_airlock_staged",
+            "trace_id": "demo_0004_waits_for_review",
             "timestamp": _ts(1, 14, 12),
             "request_id": "req_demo_004",
             "pipeline_name": "privacy_proxy_v2",
@@ -605,7 +605,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "high",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": ["local-vault-gate"],
             "entities_masked_counts": {"PERSON": 7, "EMAIL": 4, "AMOUNT": 6, "DATE": 5, "LOC": 3},
             "bytes_outbound": 0,
@@ -613,7 +613,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 4120.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; Departure Manifest staged locally for user review.",
+            "leaves_machine_summary": "0 bytes left this computer. The masked text waits for your OK.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -630,7 +630,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0005_airlock_strip",
+            "trace_id": "demo_0005_word_strip",
             "timestamp": _ts(1, 14, 13),
             "request_id": "req_demo_005",
             "pipeline_name": "privacy_proxy_v2",
@@ -638,7 +638,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "high",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-sonnet",
+            "selected_model": "masked-sonnet",
             "provider_ids": ["local-vault-gate"],
             "entities_masked_counts": {"PERSON": 7, "EMAIL": 4, "AMOUNT": 6, "DATE": 5, "LOC": 3},
             "bytes_outbound": 0,
@@ -646,7 +646,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 28.4,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; custom strip terms applied locally before approval.",
+            "leaves_machine_summary": "0 bytes left this computer. Your Never-Send Words were removed before approval.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -664,7 +664,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0006_airlock_send",
+            "trace_id": "demo_0006_masked_send",
             "timestamp": _ts(1, 14, 14),
             "request_id": "req_demo_006",
             "pipeline_name": "privacy_proxy_v2",
@@ -680,7 +680,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 6210.5,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only user-approved hard-redacted and pseudonymized payload left this machine; re-hydrated locally.",
+            "leaves_machine_summary": "Only the masked text you approved was sent. Real details were put back on this computer.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -706,7 +706,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "strict",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "vault-airlock-opus",
+            "selected_model": "masked-opus",
             "provider_ids": [],
             "entities_masked_counts": {},
             "bytes_outbound": 0,
@@ -714,7 +714,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 12.1,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; local-only preset refused cloud send command.",
+            "leaves_machine_summary": "0 bytes left this computer. Your local-only setting refused the cloud.",
             "status": "blocked_policy",
             "error_code": "local_only_policy",
             "leak_guard_passed": True,
@@ -746,7 +746,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 2110.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 real table rows left this machine; restricted SQLite guard blocked unsafe PRAGMA statement.",
+            "leaves_machine_summary": "No real rows left this computer. An unsafe table query was stopped.",
             "status": "blocked_policy",
             "error_code": "sql_policy_violation",
             "leak_guard_passed": True,
@@ -779,7 +779,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 14200.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "0 bytes left this machine; work messages queried locally and Airlock-pseudonymized for downstream cloud agent.",
+            "leaves_machine_summary": "0 bytes left this computer. Work messages were searched and masked here.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -812,7 +812,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 8410.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; user chose 'local' to answer strictly on-device.",
+            "leaves_machine_summary": "0 bytes left this computer. You chose an answer from your Local LLM.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -829,7 +829,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
         },
         {
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "trace_id": "demo_0011_airlock_cloud",
+            "trace_id": "demo_0011_masked_cloud",
             "timestamp": _ts(6, 13, 5),
             "request_id": "req_demo_011",
             "pipeline_name": "privacy_proxy_v2",
@@ -845,7 +845,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 5180.0,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Only hard-redacted and pseudonymized text left this machine; 27 entities masked locally and restored on stream.",
+            "leaves_machine_summary": "Only masked text was sent. 27 hidden details were put back on this computer.",
             "status": "ok",
             "error_code": None,
             "leak_guard_passed": True,
@@ -878,7 +878,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "actual_cost_usd": 0.0,
             "latency_ms": 4.2,
             "fallback_policy": "none",
-            "leaves_machine_summary": "Zero bytes left this machine; hard-excluded private chat query refused by Layer-1 policy.",
+            "leaves_machine_summary": "0 bytes left this computer. A question about a private chat was refused.",
             "status": "blocked_policy",
             "error_code": "private_chat_refused",
             "leak_guard_passed": True,
@@ -1366,15 +1366,15 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .status-strip span { display: inline-flex; align-items: center; gap: 6px; }
 .is-good { color: var(--good); } .is-ask { color: var(--ask); } .is-warn { color: var(--warn); } .is-idle { color: var(--muted); }
 
-.stage-nav { position: sticky; top: 0; z-index: 8; display: flex; gap: 4px; margin: 0 0 12px; padding: 8px 0; overflow-x: auto; scrollbar-width: none; background: var(--bg); }
-.stage-nav::-webkit-scrollbar { display: none; }
-.stage-nav button { flex: none; min-height: 34px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 99px; background: var(--bg); color: var(--muted); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.stage-nav { position: sticky; top: 0; z-index: 8; display: grid; grid-template-columns: repeat(4, auto); gap: 4px; margin: 0 0 12px; padding: 8px 0; background: var(--bg); }
+.stage-nav button { min-height: 34px; padding: 4px 7px; border: 1px solid var(--border); border-radius: 99px; background: var(--bg); color: var(--muted); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
 .stage-nav button:hover { color: var(--text); border-color: var(--accent); }
 .stage-nav button[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: var(--accent-ink); }
 .stage-nav button.spy { color: var(--accent); border-color: var(--accent); }
 .stage-nav button:focus-visible { outline-offset: -3px; }
 
-.stage { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px 20px 4px; scroll-margin-top: 56px; }
+.stage { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 18px 20px 4px; }
+.stage, .stage h2, .stage h3 { scroll-margin-top: 100px; }
 .stage + .stage { margin-top: 18px; }
 .stage-head { display: grid; grid-template-columns: 28px 1fr; gap: 0 11px; margin-bottom: 14px; }
 .stage-head .num { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-size: 14px; font-weight: 700; }
@@ -1639,6 +1639,7 @@ footer.foot { margin-top: 30px; color: var(--muted); font-size: 13px; display: f
   .header-actions .btn { min-height: 36px; padding: 5px 9px; font-size: 13px; }
   .tab-btn { flex: 1 1 auto; padding: 6px 4px; font-size: 14.5px; }
   .loop { padding: 6px; }
+  .stage-nav button { padding: 4px 5px; font-size: 12px; line-height: 1.2; white-space: normal; }
   .stage { padding: 15px 14px 2px; }
   .kpi { padding: 11px 12px; } .big-num { font-size: 21px; }
   .set .seg:not(.seg-s) { grid-auto-flow: row; } .set .seg:not(.seg-s) button { text-align: left; padding: 8px 11px; }
@@ -1700,6 +1701,16 @@ _DASHBOARD_JS = r"""
     error: { label: "Error", cls: "b-error" }
   };
 
+  // Plain words for internal values. The audit log and other server text can still use the internal names.
+  var TIER_WORDS = { tier0_schema_exec: "Table layout only", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
+  var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Private (STRICT)" };
+  var PROMISE_WORDS = { local_zero_egress: "0 bytes sent", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
+  var STEP_WORDS = { staged: "waits for your OK", strip: "words removed", send: "sent after your OK", local: "answered here", cancel: "cancelled" };
+  var PLAIN_TERMS = [
+    [/\bAirlock-pseudonymized\b/g, "masked"], [/\b(?:Local )?Airlock\b/g, "Privacy Shield"], [/\bControl Center\b/g, "Privacy Shield"],
+    [/\blocal reconciler review\b/gi, "Local review"], [/\bstaged proposal\b/gi, "pending changes"], [/\bre-hydrated\b/gi, "restored"]
+  ];
+
   var LABEL_WORDS = {
     PERSON: "Names", EMAIL: "Email addresses", PHONE: "Phone numbers", ORG: "Companies", LOC: "Places",
     DATE: "Dates", AMOUNT: "Amounts", SECRET: "Passwords and keys", IBAN: "Bank accounts",
@@ -1725,13 +1736,13 @@ _DASHBOARD_JS = r"""
   // The seven stages of the loop. The numbers are the same as on the /setup page.
   var STAGES = [
     null,
-    { short: "Entity Masker", chip: "Masker", cap: "The outer frame is Privacy Shield, on your own device. Stage 1 sets what it masks, strips or allows." },
-    { short: "Projects & STRICT", chip: "Projects", cap: "Your AI gets a masked copy of these folders, never the originals. STRICT notes stay out." },
-    { short: "Mirror & Sandbox", chip: "Sandbox", cap: "The AI works on the masked copy in a closed Sandbox: no internet and no other files." },
-    { short: "Connectors & Local LLM", chip: "Connectors", cap: "Connectors are private data too. Their results pass a shield before they enter the Sandbox." },
-    { short: "Gateway & STRICT", chip: "Gateway", cap: "The Gateway masks and leak-checks everything that goes to the cloud. Here you choose where STRICT work goes." },
-    { short: "AI Apps & Subagents", chip: "Apps", cap: "Your AI app reaches in through the Gateway. It sees placeholders for everything you mask." },
-    { short: "Local Reconciler", chip: "Reconciler", cap: "Edits come back here. Real names return, and your files change only by the rule you choose." }
+    { short: "Entity Masker", chip: "Masker", cap: "The outer frame is Privacy Shield, on your own device. Stage 1 sets what it masks, strips or allows, and shows what is Always Blocked." },
+    { short: "Projects & Private Files", chip: "Projects", cap: "Your AI gets a masked copy of these folders, never the originals. Private Files stay out." },
+    { short: "Masked Mirror & Sandbox", chip: "Sandbox", cap: "The AI works on the Masked Mirror in a closed Sandbox: no internet and no other files." },
+    { short: "Safe Tools & Local LLM", chip: "Safe Tools", cap: "Safe Tools bring in private data too. Their results are masked before they enter the Sandbox." },
+    { short: "Privacy Shield: final checks", chip: "Final checks", cap: "Privacy Shield masks and leak-checks everything that goes to the cloud. Here you choose what happens with Private Files." },
+    { short: "AI Apps & Subagents", chip: "Apps", cap: "Your AI app works through Privacy Shield. It sees placeholders for everything you mask." },
+    { short: "Review & Apply", chip: "Review & Apply", cap: "Edits come back here. Real details are restored, and your files change only by the rule you choose." }
   ];
 
   // Lockdown is enforced by the gateway, so these choices cannot change while it is on.
@@ -1750,14 +1761,14 @@ _DASHBOARD_JS = r"""
   var CARDS = {
     folders: [
       {
-        title: "New folders and STRICT notes",
+        title: "New folders and Private Files",
         controls: [
           { key: "mirror_auto_onboard_projects", type: "switch", label: "Set up new projects automatically",
             on: "A masked copy is made for any project folder you ask about. Trade-off: less setup, but you do not pick each folder yourself.",
             off: "You add each project folder yourself. Trade-off: full control, with one more step for each folder." },
-          { key: "mirror_exclude_strict", type: "switch", label: "Keep STRICT notes out of the masked copy",
-            on: "Health, tax, legal and diary notes are left out. Trade-off: your AI cannot use them until you allow one.",
-            off: "Every STRICT note is in the masked copy. Trade-off: names are masked, but the facts in the notes can reach the cloud AI." }
+          { key: "mirror_exclude_strict", type: "switch", label: "Keep Private Files out of the masked copy",
+            on: "Health, tax, legal and diary notes (STRICT) are left out. Trade-off: your AI cannot use them until you allow one.",
+            off: "Every Private File is in the masked copy. Trade-off: names are masked, but the facts in the notes can reach the cloud AI." }
         ]
       }
     ],
@@ -1800,7 +1811,7 @@ _DASHBOARD_JS = r"""
           { values: ["on_demand"], label: "Only when I ask", trade: "Opened for your question only, then masked. Masked text can reach the cloud.", p: 2, c: 3 },
           { values: ["ask_first"], label: "Ask me first", trade: "You approve each look. One more click each time.", p: 3, c: 2 }
         ] }],
-        care: { setup: "Link your chat app once in your connector setup, on this computer.", keep: "A phone can sign a linked device out after some weeks. Link it again when chats stop coming in.", limit: "Your AI reads messages. It never sends one by itself." }
+        care: { setup: "Link your chat app once, on this computer.", keep: "A phone can sign a linked device out after some weeks. Link it again when chats stop coming in.", limit: "Your AI reads messages. It never sends one by itself." }
       },
       {
         title: "Web Search", icon: "find", desc: "Public facts from the internet.",
@@ -1847,13 +1858,13 @@ _DASHBOARD_JS = r"""
     ],
     gateway: [
       {
-        title: "STRICT routing", desc: "What happens when a question matches a private, health, diary, legal or tax note.",
-        controls: [{ key: "strict_file_policy", label: "STRICT routing", view: "picks", two: true, options: [
+        title: "Questions about Private Files", desc: "What happens when a question matches a health, diary, legal, tax or other private note (STRICT).",
+        controls: [{ key: "strict_file_policy", label: "Questions about Private Files", view: "picks", two: true, options: [
           { values: ["auto_local"], label: "Local LLM", icon: "chip", trade: "0 cloud bytes. Weaker answers than a frontier model.", p: 3, c: 2 },
           { values: ["route_zdr"], label: "Zero-Data-Retention API", icon: "zdr", trade: "Stronger answers, but names may be sent. The provider promises not to keep them.", p: 1, c: 3 },
           { values: ["ask_case_by_case"], label: "Approve case by case", icon: "ask", trade: "Work stops until you allow that one note.", p: 2, c: 1 },
-          { values: ["block_and_notify"], label: "Block STRICT", icon: "stop", trade: "Nothing leaves. You see which notes matched, and get no answer from them.", p: 3, c: 1 },
-          { values: ["allow_masked"], label: "Mask and send to cloud", icon: "cloud", rare: true, trade: "Names are masked, but the facts in STRICT notes reach the cloud AI.", p: 1, c: 3 }
+          { values: ["block_and_notify"], label: "Block Private Files", icon: "stop", trade: "Nothing leaves. You see which notes matched, and get no answer from them.", p: 3, c: 1 },
+          { values: ["allow_masked"], label: "Mask and send to cloud", icon: "cloud", rare: true, trade: "Names are masked, but the facts in Private Files reach the cloud AI.", p: 1, c: 3 }
         ] }]
       }
     ],
@@ -1890,11 +1901,11 @@ _DASHBOARD_JS = r"""
     ],
     review: [
       {
-        title: "Local Review Agent", desc: "Local Reconciler Review: a model on this device checks AI edits before they reach your real files. It sends 0 bytes to the cloud.",
+        title: "Local Review Agent", desc: "A model on this device checks AI edits before Review & Apply changes your real files. It sends 0 bytes to the cloud.",
         controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", view: "picks", options: [
           { values: ["auto"], label: "Auto", icon: "bot", trade: "Checks edits that are risky, large or in conflict. Small edits go faster.", p: 2, c: 3 },
           { values: ["always"], label: "Always", icon: "shield", trade: "Checks each edit. You wait a little longer.", p: 3, c: 2 },
-          { values: ["off"], label: "Off", icon: "stop", trade: "No model check. Conflict, secret and STRICT protection stay on.", p: 1, c: 3 }
+          { values: ["off"], label: "Off", icon: "stop", trade: "No model check. Conflict, secret and Private File protection stay on.", p: 1, c: 3 }
         ] }]
       },
       {
@@ -1940,9 +1951,9 @@ _DASHBOARD_JS = r"""
   // These match the presets that the gateway itself enforces. They live in the Danger Zone, because each one changes many settings.
   var PRESETS = [
     { id: "maximum_privacy", title: "Maximum Privacy", posture: "lockdown", desc: "Everything stays on this computer.",
-      effects: ["Cloud AI, web search, personal chats, browser, desktop control, git and subagents go off.", "Your AI cannot change files or run code.", "STRICT notes are blocked."] },
+      effects: ["Cloud AI, web search, personal chats, browser, desktop control, git and subagents go off.", "Your AI cannot change files or run code.", "Private Files are blocked."] },
     { id: "balanced", title: "Balanced (Recommended)", posture: "balanced", desc: "Cloud AI helps you, and sees only stand-ins.",
-      effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "STRICT work stays with your Local LLM."] },
+      effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "Questions about Private Files stay with your Local LLM."] },
     { id: "full_assistant", title: "Full Assistant", posture: "fast", desc: "Does the most for you.",
       effects: ["Cloud AI can read company names, places, dates and amounts.", "Safe edits and commits happen without asking.", "It may click in websites and apps, with your approval."] },
     { id: "strict", title: "Strict", posture: "strict", desc: "You confirm each cloud message.",
@@ -2068,10 +2079,12 @@ _DASHBOARD_JS = r"""
   }
   function words(label) { return LABEL_WORDS[label] || String(label || "").replace(/_/g, " ").toLowerCase(); }
   function badge(id) { return el("span", { class: "badge " + BADGES[id].cls, text: BADGES[id].text }); }
+  function plain(text) { return PLAIN_TERMS.reduce(function (t, p) { return t.replace(p[0], p[1]); }, String(text || "")); }
+  function product(id) { return PRODUCT_WORDS[id] || String(id || "Request").replace(/_/g, " "); }
   function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, n - 1) + "\u2026" : text; }
   function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
   function sum(map) { return Object.keys(map || {}).reduce(function (n, k) { return n + Number(map[k] || 0); }, 0); }
-  function sentText(bytes) { return Number(bytes) ? fmtBytes(bytes) + " sent (masked)" : "0 B sent (kept local)"; }
+  function sentText(bytes) { return Number(bytes) ? "Sent with details hidden" : "0 bytes sent"; }
 
   // Privacy and Convenience dots, with the same meaning in text for screen readers.
   function cue(p, c) {
@@ -2123,7 +2136,7 @@ _DASHBOARD_JS = r"""
     if (guarded && liveWritable) opts.headers = { "X-Privacy-Control-Token": controlToken };
     if (body !== undefined) {
       if (!liveWritable) {
-        return Promise.reject(new Error("This page is a preview. Open the dashboard on your own gateway to do this."));
+        return Promise.reject(new Error("This page is a preview. Open the dashboard in your own Privacy Shield to do this."));
       }
       opts.method = "POST";
       opts.headers = { "Content-Type": "application/json", "X-Privacy-Control-Token": controlToken };
@@ -2132,13 +2145,13 @@ _DASHBOARD_JS = r"""
     return fetch(url, opts).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
         if (resp.ok) return data;
-        var err = new Error((data && data.error && data.error.message) || ("The gateway answered with error " + resp.status + "."));
+        var err = new Error(plain(data && data.error && data.error.message) || ("Privacy Shield answered with error " + resp.status + "."));
         err.status = resp.status;
         err.data = data;
         throw err;
       });
     }, function () {
-      throw new Error("Cannot reach your local gateway. Check that it is running.");
+      throw new Error("Cannot reach Privacy Shield. Check that it is running.");
     });
   }
 
@@ -2146,7 +2159,7 @@ _DASHBOARD_JS = r"""
   function postFirst(urls, body) {
     var url = urls.filter(function (u, i) { return !missingRoutes[u] && urls.indexOf(u) === i; })[0];
     if (!url) {
-      var none = new Error("Your gateway version does not support this yet.");
+      var none = new Error("Your Privacy Shield version does not support this yet.");
       none.status = 404;
       return Promise.reject(none);
     }
@@ -2198,7 +2211,7 @@ _DASHBOARD_JS = r"""
       var kept = Object.keys(patch).filter(function (k) {
         return typeof patch[k] !== "object" && has(data.settings, k) && !sameValue(k, data.settings[k], patch[k]);
       });
-      if (kept.length && !pendingSaves) showToast("Saved, but your gateway kept a stricter choice for one or more settings.", false, undoLast);
+      if (kept.length && !pendingSaves) showToast("Saved, but Privacy Shield kept a stricter choice for one or more settings.", false, undoLast);
       else showToast(opts.message || "Saved", false, undoLast);
     }, function (err) {
       pendingSaves -= 1;
@@ -2232,7 +2245,7 @@ _DASHBOARD_JS = r"""
   // ---- Setting controls ----
 
   function lockReason(key) {
-    if (!supports(key)) return "Your gateway version does not offer this yet.";
+    if (!supports(key)) return "Your Privacy Shield version does not offer this yet.";
     if (ctrl.settings.posture === "lockdown" && LOCKED_IN_LOCKDOWN[key] === true) {
       return "Locked by Maximum Privacy. Choose another protection level in Advanced, Danger Zone to change it.";
     }
@@ -2375,7 +2388,7 @@ _DASHBOARD_JS = r"""
       else if (code === "loopback_only") list.state = "remote";
       else {
         list.state = "error";
-        list.error = err.status === 403 ? "Your gateway restarted. Reload this page to connect again." : err.message;
+        list.error = err.status === 403 ? "Privacy Shield restarted. Reload this page to connect again." : err.message;
       }
       renderLists();
     });
@@ -2389,10 +2402,10 @@ _DASHBOARD_JS = r"""
   function emptyBox(text) { return el("div", { class: "empty", text: text }); }
   function listMessage(list, what) {
     return {
-      preview: "Open the dashboard on your own gateway to see " + what + " here.",
-      remote: "For your safety, " + what + " show only on the computer that runs your gateway.",
-      unsupported: "Your gateway version does not show " + what + " yet.",
-      off: "This gateway has no storage set for " + what + ".",
+      preview: "Open the dashboard in your own Privacy Shield to see " + what + " here.",
+      remote: "For your safety, " + what + " show only on the computer that runs Privacy Shield.",
+      unsupported: "Your Privacy Shield version does not show " + what + " yet.",
+      off: "Privacy Shield has no storage set for " + what + ".",
       loading: "Loading\u2026",
       error: list.error
     }[list.state] || "";
@@ -2402,7 +2415,7 @@ _DASHBOARD_JS = r"""
 
   var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
   var CONFLICT_WORDS = {
-    strict_excluded_file: "This file is STRICT. The sandbox can never change it.",
+    strict_excluded_file: "This is a Private File. The Sandbox can never change it.",
     real_file_modified_since_sync: "Your real file changed after the last sync.",
     real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
     real_file_modified_since_staging: "Your real file changed after your AI made this edit.",
@@ -2410,7 +2423,7 @@ _DASHBOARD_JS = r"""
     real_file_created_since_staging: "A real file with this name was made after your AI made this edit.",
     real_file_already_exists: "A real file with this name already exists.",
     ambiguous_redacted_region_edited: "The edit touches a removed secret.",
-    unresolved_placeholders: "A stand-in could not be changed back to the real value."
+    unresolved_placeholders: "The real details could not be put back for a stand-in."
   };
 
   function editState(id) { return editUi[id] || (editUi[id] = { open: Object.create(null), busy: "", result: null }); }
@@ -2497,7 +2510,7 @@ _DASHBOARD_JS = r"""
         ]);
       })) : null,
       res.conflicts.length ? el("p", { text: "In conflict: " + res.conflicts.join(", ") }) : null,
-      res.strict.length ? el("p", { text: "STRICT, never changed: " + res.strict.join(", ") }) : null,
+      res.strict.length ? el("p", { text: "Private Files, never changed: " + res.strict.join(", ") }) : null,
       res.notes.length ? el("ul", { class: "muted" }, res.notes.map(function (n) { return el("li", { text: n }); })) : null,
       res.canForce ? el("div", { class: "row-head" }, [
         el("span", { class: "muted", text: "Force writes these edits despite review findings or file conflicts. Your own later changes can be lost." }),
@@ -2665,7 +2678,7 @@ _DASHBOARD_JS = r"""
       ]),
       el("div", { class: "facts" }, [
         fact(m.tracked_files, "file tracked", "files tracked"), fact(m.locked_secret_files_count, "secret file locked", "secret files locked"),
-        fact(m.strict_excluded_count, "STRICT file left out", "STRICT files left out"),
+        fact(m.strict_excluded_count, "Private File left out", "Private Files left out"),
         el("span", { text: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet" })
       ]),
       ui.note && (ui.bad || ui.busy || !choicesChanged(id)) ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
@@ -2712,7 +2725,7 @@ _DASHBOARD_JS = r"""
       busy = true;
       button.textContent = "Adding\u2026";
       button.setAttribute("aria-disabled", "true");
-      say("The gateway makes a masked copy. A large folder can take a minute.");
+      say("Privacy Shield makes a masked copy. A large folder can take a minute.");
       saveQueue.then(function () {
         var choices = maskingChoices();
         return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: kind.value }).then(function (data) {
@@ -2829,7 +2842,7 @@ _DASHBOARD_JS = r"""
         if (left) showToast("A pattern still allows " + plural(left, "file", "files") + ". Remove the pattern to lock them.", false);
         return;
       }
-      saveList(list, (allow ? "Allowed masked: " : "Kept strict: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
+      saveList(list, (allow ? "Allowed masked: " : "Kept private: ") + name + (left ? ". A pattern still allows " + plural(left, "file", "files") : ""));
     }
 
     function addPattern() {
@@ -2844,17 +2857,17 @@ _DASHBOARD_JS = r"""
         showToast("This pattern is already on your list.", false);
         return;
       }
-      if (saveList(list.concat(norm), "Added strict exception: " + norm)) patInput.value = "";
+      if (saveList(list.concat(norm), "Allowed masked: " + norm)) patInput.value = "";
     }
 
     var foundEl = el("span", { class: "badge b-off" });
-    host.appendChild(el("section", { class: "set", "aria-label": "Sensitive notes found", "data-setting": "mirror_strict_allowlist" }, [
+    host.appendChild(el("section", { class: "set", "aria-label": "Private Files found", "data-setting": "mirror_strict_allowlist" }, [
       el("div", { class: "soft", "data-floor": "files" }, [
-        el("div", { class: "set-head" }, [icon("lock"), "Always blocked (Hard Safety Floor)"]),
+        el("div", { class: "set-head" }, [icon("lock"), "Always Blocked"]),
         el("p", { text: "Passwords, .env files, keys, certificates and symlinks never enter a masked copy. You cannot allow them here." })
       ]),
-      el("div", { class: "set-head" }, [icon("note"), el("h3", { text: "Sensitive notes found" }), foundEl]),
-      el("p", { class: "set-desc", text: "STRICT notes stay out of the masked copy. Trade-off: allow a note and your AI can use it with names masked, but the facts in it can reach the cloud." }),
+      el("div", { class: "set-head" }, [icon("note"), el("h3", { text: "Private Files found" }), el("span", { class: "etag mono", text: "STRICT" }), foundEl]),
+      el("p", { class: "set-desc", text: "Private Files stay out of the masked copy. Trade-off: allow a note and your AI can use it with names masked, but the facts in it can reach the cloud." }),
       listEl,
       el("div", { class: "control-label", text: "Allow by path or wildcard" }),
       el("div", { class: "inline-form" }, [patInput, addBtn]),
@@ -2890,8 +2903,8 @@ _DASHBOARD_JS = r"""
     }
 
     function choice(key, label, strictOn, allowOn, onpick, lockedBy) {
-      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep strict or allow masked: " + label }, [
-        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep STRICT", onclick: function () { onpick(false); } }),
+      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Keep private or allow masked: " + label }, [
+        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(strictOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Keep private", onclick: function () { onpick(false); } }),
         el("button", { type: "button", "data-k": "allow:" + key, "data-value": "allow", "aria-pressed": String(allowOn), disabled: !supports("mirror_strict_allowlist"), text: "Allow masked", onclick: function () { onpick(true); } })
       ]);
     }
@@ -2916,7 +2929,7 @@ _DASHBOARD_JS = r"""
       foundEl.textContent = plural(rows.length, "note", "notes");
       patInput.disabled = addBtn.disabled = !supports("mirror_strict_allowlist");
       if (ctrl.settings.mirror_exclude_strict === false) {
-        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep STRICT notes out\u201d is off, so every STRICT note is now in the masked copy." }));
+        nodes.push(el("p", { class: "inline-note bad", text: "\u201cKeep Private Files out\u201d is off, so every Private File is now in the masked copy." }));
       }
       STRICT_GROUPS.forEach(function (g) {
         var inGroup = rows.filter(function (r) { return r.group === g.id; });
@@ -2934,12 +2947,12 @@ _DASHBOARD_JS = r"""
           open ? inGroup.map(function (r) { return fileRow(r, list); }) : null
         ].reduce(function (all, part) { return all.concat(part); }, [])));
       });
-      if (!rows.length) nodes.push(live.mirrors.state === "loading" ? skeleton() : el("p", { class: "card-hint", text: "No STRICT notes found in your folders." }));
+      if (!rows.length) nodes.push(live.mirrors.state === "loading" ? skeleton() : el("p", { class: "card-hint", text: "No Private Files found in your folders." }));
       fillKeep(listEl, nodes);
       fillKeep(chipsEl, list.filter(isPattern).map(function (entry) {
         return el("span", { class: "word-chip" }, [el("span", { class: "mono", text: entry }), el("button", {
           type: "button", "data-k": "pattern:" + entry, "aria-label": "Remove pattern " + entry, text: "\u00d7",
-          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept strict: " + entry); }
+          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Kept private: " + entry); }
         })]);
       }));
     };
@@ -2972,12 +2985,12 @@ _DASHBOARD_JS = r"""
     if (!byId("note-modal").open) byId("note-modal").showModal();
     byId("note-close").focus();
     if ((!liveWritable && !demoLists) || !folder) {
-      box.textContent = "This is a preview page, so there is no note to read. On your own gateway, the text of the note shows here.";
+      box.textContent = "This is a preview page, so there is no note to read. In your own Privacy Shield, the text of the note shows here.";
       return;
     }
     request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path), undefined, true).then(function (data) {
       if (ticket !== noteTicket) return;
-      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "STRICT: this note stays out of the masked copy." : "Not STRICT: this note is in the masked copy.")) +
+      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Allowed: the masked copy gets this note, with names masked." : (data.is_strict ? "Private File (STRICT): this note stays out of the masked copy." : "Not a Private File: this note is in the masked copy.")) +
         (data.truncated ? " Only the first 32 KB is shown." : "");
       fill(box, data.content ? noteLines(String(data.content)) : el("p", { class: "muted", text: "This note is empty." }), true);
       box.scrollTop = 0;
@@ -3030,8 +3043,8 @@ _DASHBOARD_JS = r"""
     }
 
     var root = byId("masking-root");
-    root.appendChild(el("section", { class: "set", "aria-label": "Hard Safety Floor" }, el("div", { class: "soft", "data-floor": "values" }, [
-      el("div", { class: "set-head" }, [icon("lock"), "Hard Safety Floor: always stripped"]), el("p", { text: "These are removed for good before anything leaves. No setting can change this." }), el("div", { style: "height:8px" }), floorEl
+    root.appendChild(el("section", { class: "set", "aria-label": "Always Blocked" }, el("div", { class: "soft", "data-floor": "values" }, [
+      el("div", { class: "set-head" }, [icon("lock"), "Always Blocked"]), el("p", { text: "These are removed for good before anything leaves. No setting can change this." }), el("div", { style: "height:8px" }), floorEl
     ])));
     root.appendChild(el("section", { class: "set", "aria-label": "Never-Send Words", "data-setting": "custom_strip_terms" }, [
       el("h3", { id: "words-title", tabindex: "-1", text: "Never-Send Words" }),
@@ -3107,7 +3120,7 @@ _DASHBOARD_JS = r"""
 
   function probeModels(quiet) {
     if (!controlApiBase) {
-      if (!quiet) showToast(state.is_demo ? "Preview only. These are example results." : "Open the dashboard on your own gateway to test this.", false);
+      if (!quiet) showToast(state.is_demo ? "Preview only. These are example results." : "Open the dashboard in your own Privacy Shield to test this.", false);
       return Promise.resolve();
     }
     probing = true;
@@ -3125,7 +3138,7 @@ _DASHBOARD_JS = r"""
     var chat = healthOf("local_chat"), checked = (ctrl.model_health || {}).checked_at;
     fill(byId("llm-status"), [healthLine("local_chat"), el("span", { class: "small muted", text: checked ? "Checked " + friendlyTime(checked) : "" })]);
     byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
-      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network." }[chat.status] || "Start your model app, then test again. Until then STRICT work stops, with 0 bytes sent.");
+      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network." }[chat.status] || "Start your model app, then test again. Until then questions about Private Files stop, with 0 bytes sent.");
     byId("probe-btn").setAttribute("aria-disabled", String(probing));
     if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1).map(function (s) {
       return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
@@ -3163,8 +3176,8 @@ _DASHBOARD_JS = r"""
     syncers.push(function () {
       var s = ctrl.settings, llm = healthOf("local_chat").status, off = s.strict_file_policy === "route_zdr" && s.openweight_zdr_enabled === false;
       var noLlm = s.strict_file_policy === "auto_local" && llm && llm !== "online" && llm !== "loading";
-      fill(warn, off ? [el("p", { text: "STRICT work is blocked now, because the Zero-Data-Retention provider is off. Allow it below to use this route." })]
-        : (noLlm ? [el("p", { text: "Your Local LLM does not answer. STRICT work stops with 0 bytes sent until it runs." })] : []));
+      fill(warn, off ? [el("p", { text: "Questions about Private Files are blocked now, because the Zero-Data-Retention provider is off. Allow it below to use this route." })]
+        : (noLlm ? [el("p", { text: "Your Local LLM does not answer. Questions about Private Files stop with 0 bytes sent until it runs." })] : []));
       warn.hidden = !off && !noLlm;
     });
   }
@@ -3251,7 +3264,7 @@ _DASHBOARD_JS = r"""
       small: small,
       folders: !names.length ? [live.mirrors.state === "loading" ? "loading\u2026" : "no folders yet"] : (names.length > 2 ? [clip(names[0], max), "+ " + (names.length - 1) + " more"] : names.map(function (n) { return clip(n, max); })),
       stale: stale,
-      mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], s.mirror_exclude_strict === false ? "STRICT included" : (strict ? plural(strict, "STRICT note", "STRICT notes") + " out" : "STRICT left out")],
+      mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], s.mirror_exclude_strict === false ? "Private Files included" : (strict ? plural(strict, "Private File", "Private Files") + " out" : "Private Files left out")],
       tools: [on("sandbox_prefer_deterministic_tables"), on("sandbox_allow_exec"), on("image_policy_mode"), on("web_search_policy_mode"), on("browser_interaction_mode"), on("desktop_control_mode"), on("comms_personal_mode"), on("sandbox_action_approval")],
       route: route, llm: healthOf("local_chat").status, local: localOnly(),
       agent: on("sandbox_allow_subagents") ? (small ? "+ up to " + (s.sandbox_subagent_max_parallel || 1) + " read-only subagents" : "works in your Sandbox, + up to " + (s.sandbox_subagent_max_parallel || 1) + " subagents") : (small ? "works in your Sandbox" : "thinks in the cloud, works in your Sandbox"),
@@ -3297,17 +3310,17 @@ _DASHBOARD_JS = r"""
     });
     svg.appendChild(defs);
 
-    svg.appendChild(node(1, "Hard Safety Floor, Never-Send Words and Entity Masker", [
+    svg.appendChild(node(1, "Always Blocked, Never-Send Words and Entity Masker", [
       rect(L.dev, "frame", 14), glyph("shield", L.ttl[0], L.ttl[1] - 14, 18, "m"), txt(L.ttl[0] + 24, L.ttl[1], "h", "Privacy Shield \u00b7 on your device"),
-      rect(L.prot, "tag", 11), glyph("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m"), txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always stripped: " + (f.words ? "keys, " + plural(f.words, "word", "words") : "keys, IDs"))
+      rect(L.prot, "tag", 11), glyph("lock", L.prot[0] + 7, L.prot[1] + 4, 14, "m"), txt(L.prot[0] + 26, L.prot[1] + 16, "s", "Always Blocked: " + (f.words ? "keys, " + plural(f.words, "word", "words") : "keys, IDs"))
     ].concat(num(1, L.dev))));
     svg.appendChild(node(2, "Folders: " + f.folders.join(", ") + (f.stale ? ". Sync needed" : ""), box(L.proj, "folder", "Your folders", f.folders, 2).concat(f.stale ? [txt(L.proj[0] + L.proj[2] - 11, L.proj[1] + (small ? 71 : 22), "w8", small ? "sync" : "sync needed", "end")] : [])));
     svg.appendChild(node(3, "Masked Mirror in a closed Sandbox", [
       rect(L.jail, "jail", 12), glyph("box", L.jt[0], L.jt[1] - 13, 16, "b"), txt(L.jt[0] + 21, L.jt[1], "j", "Sandbox"), txt(L.jx[0], L.jx[1], "x", small ? "\u2715 internet" : "\u2715 internet\u00a0\u00a0 \u2715 other files")
     ].concat(num(3, L.jail), box(L.mir, "mirror", "Masked Mirror", f.mirror))));
-    svg.appendChild(node(4, "Connectors, built-in actions and Local LLM", box(L.con, "plug", "Connectors", [], 4).concat(
+    svg.appendChild(node(4, "Safe Tools, built-in actions and Local LLM", box(L.con, "plug", "Safe Tools", [], 4).concat(
       ["table", "term", "image", "find", "web", "desk", "chat", "act"].map(function (name, i) { var p = L.ico(i); return glyph(name, p[0], p[1], p[2], f.tools[i] ? "" : "o"); }),
-      box(L.res, "plug", small ? "Results" : "Connector results", small ? ["live data,", "masked"] : ["live data, masked the same way"]))));
+      box(L.res, "plug", small ? "Results" : "Safe Tools results", small ? ["live data,", "masked"] : ["live data, masked the same way"]))));
 
     var r = ROUTES[f.route] || ROUTES.auto_local, p = L.pill, mid = p[1] + p[3] / 2;
     var down = f.route === "auto_local" && f.llm && f.llm !== "online" && f.llm !== "loading";
@@ -3315,13 +3328,13 @@ _DASHBOARD_JS = r"""
     var tone = { risk: "a", shut: "r" }[r[3]] || "m", pill = svgEl("g", { class: r[3] });
     pill.appendChild(rect(p, "sp", 10));
     pill.appendChild(glyph(r[0], p[0] + 9, mid - 8, 16, tone));
-    (small ? [txt(p[0] + 32, mid - 4, "s", down ? "STRICT \u00b7 offline" : "STRICT work"), txt(p[0] + 32, mid + 13, "h", r[1])]
-      : [txt(p[0] + 32, mid + 4, "s", "STRICT"), txt(p[0] + 84, mid + 4, "h", r[1]), txt(p[0] + p[2] - 11, mid + 4, "s", r[2], "end")]).forEach(function (t) { pill.appendChild(t); });
-    svg.appendChild(node(5, "STRICT work: " + r[1] + ", " + r[2], box(L.gw, "gate", "Gateway", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 98, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill])));
+    (small ? [txt(p[0] + 32, mid - 4, "s", "Private Files"), txt(p[0] + 32, mid + 13, "h", r[1] + (down ? " offline" : ""))]
+      : [txt(p[0] + 32, mid + 4, "s", "Private Files"), txt(p[0] + 108, mid + 4, "h", r[1]), txt(p[0] + p[2] - 11, mid + 4, "s", r[2], "end")]).forEach(function (t) { pill.appendChild(t); });
+    svg.appendChild(node(5, "Private Files: " + r[1] + ", " + r[2], box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill])));
     svg.appendChild(node(6, "Your AI app and the cloud agent", box(L.you, "user", "You", ["your app"]).concat(f.local
       ? box(L.ag, "cloud", "Cloud agent not used", ["0 bytes leave this computer"], 6) : box(L.ag, "cloud", "Cloud Frontier Agent", [f.agent], 6))));
-    svg.appendChild(node(7, f.waiting ? plural(f.waiting, "edit waits", "edits wait") + " for you" : "No edits wait", box(L.rec, "loop", "Local Reconciler", [
-      f.waiting ? [plural(f.waiting, "edit", "edits") + " waiting", "w8"] : (f.edit === "read_only" ? "read-only, replies only" : "restores real names"),
+    svg.appendChild(node(7, f.waiting ? plural(f.waiting, "edit waits", "edits wait") + " for you" : "No edits wait", box(L.rec, "loop", "Review & Apply", [
+      f.waiting ? [plural(f.waiting, "edit", "edits") + " waiting", "w8"] : (f.edit === "read_only" ? "read-only, replies only" : "restores real details"),
       f.review ? "local review on" : "local review off"
     ], 7)));
     svg.appendChild(txt(L.out[0], L.out[1], "s", "Outside your device"));
@@ -3370,8 +3383,6 @@ _DASHBOARD_JS = r"""
     all(".stage").forEach(function (s) { s.hidden = Boolean(n) && Number(s.getAttribute("data-stage")) !== n; });
     markLoop();
     setHash(n ? "stage-" + n : "");
-    var chip = byId("stage-nav").querySelector('[data-stage="' + n + '"]'), nav = byId("stage-nav");
-    nav.scrollTo({ left: chip.offsetLeft - 60, behavior: smooth() });
     if (!scroll) return;
     var top = byId("stages").getBoundingClientRect().top;
     if (top < 0 || top > window.innerHeight * 0.55) byId("stages").scrollIntoView({ block: "start", behavior: smooth() });
@@ -3418,7 +3429,7 @@ _DASHBOARD_JS = r"""
     var tips = [], s = ctrl.settings, edits = live.proposals.items.length;
     function add(id, tone, title, text, label, run, sig) { tips.push({ id: id, tone: tone, title: title, text: text, label: label, run: run, sig: String(sig === undefined ? title : sig) }); }
 
-    if (edits) add("edits", "is-ask", plural(edits, "pending edit", "pending edits") + " waiting in Local Reconciler", "Your real files change only after you apply them.", "Review edits", function () { goTo(7, "pending-title"); }, live.proposals.items.map(function (p) { return p.proposal_id; }).join());
+    if (edits) add("edits", "is-ask", plural(edits, "pending edit", "pending edits") + " waiting in Review & Apply", "Your real files change only after you apply them.", "Review edits", function () { goTo(7, "pending-title"); }, live.proposals.items.map(function (p) { return p.proposal_id; }).join());
 
     var stale = live.mirrors.items.filter(needsSync).map(function (m) { return m.project_id; });
     if (stale.length) {
@@ -3427,16 +3438,16 @@ _DASHBOARD_JS = r"""
     }
     var llm = healthOf("local_chat").status;
     if (llm === "offline" || llm === "blocked" || llm === "degraded") {
-      add("llm", "is-warn", "Local LLM offline \u2014 fallback active", s.strict_file_policy === "auto_local" || !s.strict_file_policy ? "STRICT work stops safely with 0 bytes sent. Other work continues, masked." : "Work that needs your Local LLM stops safely with 0 bytes sent.",
+      add("llm", "is-warn", "Local LLM offline \u2014 fallback active", s.strict_file_policy === "auto_local" || !s.strict_file_policy ? "Questions about Private Files stop safely with 0 bytes sent. Other work continues, masked." : "Work that needs your Local LLM stops safely with 0 bytes sent.",
         "Fix connection", function () { goTo(4, "local-llm-title"); }, llm);
     }
     if (s.strict_file_policy === "route_zdr" && s.openweight_zdr_enabled === false) {
-      add("zdr", "is-ask", "STRICT work is blocked", "You chose a Zero-Data-Retention API, but that provider is off.", "Open STRICT routing", function () { goTo(5, "stage-5-title"); }, "off");
+      add("zdr", "is-ask", "Questions about Private Files are blocked", "You chose a Zero-Data-Retention API, but that provider is off.", "Open Private Files route", function () { goTo(5, "stage-5-title"); }, "off");
     }
     (ctrl.recommendations || []).forEach(function (rec) {
       var id = String(rec.id || "");
       if (/^check_local_chat|^strict_route_zdr|^all_checks|^open_live/.test(id)) return;
-      var patch = safePatch(rec.patch), tone = rec.severity === "high" ? "is-warn" : (rec.severity === "medium" ? "is-ask" : "is-good"), title = String(rec.title || "Suggestion").replace(/\(s\)/g, /^1\b/.test(rec.title) ? "" : "s"), text = String(rec.impact || rec.detail || "");
+      var patch = safePatch(rec.patch), tone = rec.severity === "high" ? "is-warn" : (rec.severity === "medium" ? "is-ask" : "is-good"), title = plain(rec.title || "Suggestion").replace(/\(s\)/g, /^1\b/.test(rec.title) ? "" : "s"), text = plain(rec.impact || rec.detail);
       if (patch) add(id, tone, title, text, String(rec.action_label || "Apply"), function () { save(safePatch(rec.patch), { message: title }); });
       else if (id === "review_leak_blocks") add(id, tone, title, "Look at what was stopped. Nothing left this computer.", "See stopped requests", showStopped);
       else if (id === "add_custom_strip_terms") add(id, tone, title, text, "Add words", function () { goTo(1, "words-title"); });
@@ -3444,7 +3455,7 @@ _DASHBOARD_JS = r"""
       else if (/^shadow/.test(id)) add(id, tone, title, text, "See answer quality", function () { openAdvanced("quality"); });
       else add(id, tone, title, text, "Open settings", function () { openAdvanced("routing"); });
     });
-    if (s.posture === "lockdown") add("lockdown", "is-good", "Maximum Privacy is on", "Cloud AI and most connectors are off, and some choices are locked.", "Change protection level", function () { openAdvanced("danger"); }, "on");
+    if (s.posture === "lockdown") add("lockdown", "is-good", "Maximum Privacy is on", "Cloud AI and most Safe Tools are off, and some choices are locked.", "Change protection level", function () { openAdvanced("danger"); }, "on");
     return tips;
   }
 
@@ -3480,7 +3491,7 @@ _DASHBOARD_JS = r"""
   var selectedThread = "";
   var threadLimit = 30;
   var PRODUCT_WORDS = {
-    sandbox: "Notes, code and files", connector: "Messages, web and apps", ops: "Background work", vault_airlock: "Notes", private_connector: "Private messages",
+    sandbox: "Notes, code and files", connector: "Messages, web and apps", ops: "Background work", vault_airlock: "Notes", airlock_proxy: "Questions from your AI apps", private_connector: "Private messages",
     private_ops: "Background work", schema_sql: "Tables"
   };
 
@@ -3522,7 +3533,7 @@ _DASHBOARD_JS = r"""
     if (latency === undefined) latency = more.latency_ms;
     return {
       trace: String(firstOf(ev, ["trace_id", "event_id"]) || ""), time: String(firstOf(ev, ["timestamp", "created_at"]) || ""), model: String(firstOf(ev, ["model", "selected_model"]) || more.selected_model || ""),
-      verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: String(ev.summary || ev.status || ""),
+      verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: plain(ev.summary || ev.status),
       question: String(ev.question || ""), code: String(ev.error_code || more.error_code || ""), leakOk: ev.leak_guard_passed !== false, perm: perm, rev: rev, hidden: hidden, group: String(firstOf(ev, ["thread_key", "thread_id", "session_id"]) || "")
     };
   }
@@ -3544,7 +3555,7 @@ _DASHBOARD_JS = r"""
     var asked = turns.filter(function (t) { return t.question; }).pop(), title = String(firstOf(given, ["label", "title"]) || "");
     if (asked) title = asked.question;
     else if (!title || turns.some(function (t) { return t.summary === title; })) {
-      title = (PRODUCT_WORDS[last.product] || String(last.product || "Request").replace(/_/g, " ")) + (last.code ? ": " + last.code.replace(/_/g, " ") : (last.model ? " with " + last.model : ""));
+      title = product(last.product) + (last.code ? ": " + last.code.replace(/_/g, " ") : (last.model ? " with " + last.model : ""));
     }
     return {
       key: String(firstOf(given, ["thread_key", "thread_id"]) || (turns[0] || {}).group || (turns[0] || {}).trace || "thread"),
@@ -3643,7 +3654,7 @@ _DASHBOARD_JS = r"""
         el("h3", { id: "thread-title", tabindex: "-1", text: t.label }),
         el("div", { class: "facts" }, [
           el("span", { text: friendlyTime(t.start) + (t.count > 1 && t.start !== t.last ? " to " + friendlyTime(t.last) : "") }), el("span", { text: plural(t.count, "turn", "turns") }),
-          el("span", { text: PRODUCT_WORDS[t.product] || t.product.replace(/_/g, " ") }), el("span", null, el("strong", { text: sentText(t.bytes) })), leakBadge(t)
+          el("span", { text: product(t.product) }), el("span", null, el("strong", { text: sentText(t.bytes) })), leakBadge(t)
         ])
       ]),
       nPerm || nRev ? el("p", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : el("p", { class: "muted small", text: "No private details were found in this thread." }),
@@ -3653,16 +3664,16 @@ _DASHBOARD_JS = r"""
         gone.length ? el("ul", { class: "swap-list", style: "margin-top:9px" }, gone.map(swapRow)) : null
       ]) : null,
       nRev ? el("div", { "data-part": "masked" }, [
-        el("h4", { text: plural(nRev, "item", "items") + " masked, then restored here" }), el("div", { class: "tags" }, countTags(t.rev, "rev")),
+        el("h4", { text: plural(nRev, "item", "items") + " masked, then put back here" }), el("div", { class: "tags" }, countTags(t.rev, "rev")),
         masked.length ? el("ul", { class: "swap-list", style: "margin-top:9px" }, masked.map(swapRow)) : null
       ]) : null,
-      nPerm + nRev && !gone.length && !masked.length ? el("p", { class: "small muted", text: "Only counts are stored for this thread. Your gateway keeps the values in memory for recent questions only." }) : null,
+      nPerm + nRev && !gone.length && !masked.length ? el("p", { class: "small muted", text: "Only counts are stored for this thread. Privacy Shield keeps the values in memory for recent questions only." }) : null,
       el("div", null, [el("h4", { text: t.count > 1 ? "Turns" : "Request" }), el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
-        el("thead", null, el("tr", null, ["Time", "Model", "Result", "Sent (masked)", "Latency"].map(function (h) { return el("th", { text: h }); }))),
+        el("thead", null, el("tr", null, ["Time", "Model", "Result", "Hidden details", "Latency"].map(function (h) { return el("th", { text: h }); }))),
         el("tbody", null, t.turns.map(function (x) {
           return el("tr", { title: x.trace }, [
             el("td", { class: "nowrap", text: friendlyTime(x.time) }), el("td", { text: x.model || "none" }), el("td", null, verdictBadge(x.verdict)),
-            el("td", { class: "nowrap", text: fmtBytes(x.bytes) }), el("td", { class: "nowrap", text: x.latency == null ? "-" : fmtNum(Math.round(x.latency)) + " ms" })
+            el("td", { class: "nowrap", text: fmtNum(sum(x.perm) + sum(x.rev)) }), el("td", { class: "nowrap", text: x.latency == null ? "-" : fmtNum(Math.round(x.latency)) + " ms" })
           ]);
         }))
       ]))])
@@ -3679,7 +3690,7 @@ _DASHBOARD_JS = r"""
     byId("blur-label").textContent = revealed ? "Hide real values" : "Reveal real values";
     byId("clear-shield-btn").hidden = !(Array.isArray(state.shield_events) && state.shield_events.length);
     byId("thread-count").textContent = shown.length === threads.length ? plural(threads.length, "thread", "threads") : shown.length + " of " + plural(threads.length, "thread", "threads");
-    byId("thread-note").textContent = (activity.threads ? "Your gateway groups these by conversation." : "Grouped by app and time, because this log holds no conversation IDs.") +
+    byId("thread-note").textContent = (activity.threads ? "Privacy Shield groups these by conversation." : "Grouped by app and time, because this log holds no conversation IDs.") +
       (any ? " Real values stay on this computer." : "");
     all("[data-thread-filter]").forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-thread-filter") === threadFilter); b.setAttribute("aria-pressed", String(b.getAttribute("data-thread-filter") === threadFilter)); });
 
@@ -3694,7 +3705,7 @@ _DASHBOARD_JS = r"""
         onclick: function () { selectedThread = now && narrow() ? "" : t.key; renderThreads(); }
       }, [
         el("b", { text: clip(t.label, 110) }), el("time", { datetime: t.last, text: friendlyTime(t.last) }),
-        el("span", { class: "meta" }, [routeBadge(threadRoute(t)), el("span", { text: plural(t.items, "item", "items") + " hidden" }), el("span", { text: sentText(t.bytes) }), t.count > 1 ? el("span", { text: plural(t.count, "turn", "turns") }) : null, leakBadge(t)])
+        el("span", { class: "meta" }, [routeBadge(threadRoute(t)), el("span", { text: plural(t.items, "item", "items") + " hidden" }), t.count > 1 ? el("span", { text: plural(t.count, "turn", "turns") }) : null, leakBadge(t)])
       ]));
       if (slim && now) nodes.push(el("div", { class: "thread-detail" }, threadDetail(t)));
     });
@@ -3756,7 +3767,7 @@ _DASHBOARD_JS = r"""
 
   function renderEntityBars() {
     var a = state.analytics || {}, nodes = [];
-    var groups = [["Stripped for good", a.permanently_removed_by_type || {}, "c-blocked"], ["Masked, then restored on this computer", a.reversibly_masked_by_type || {}, "c-local"]];
+    var groups = [["Stripped for good", a.permanently_removed_by_type || {}, "c-blocked"], ["Masked, then put back on this computer", a.reversibly_masked_by_type || {}, "c-local"]];
     var max = 1;
     groups.forEach(function (g) { Object.keys(g[1]).forEach(function (k) { max = Math.max(max, g[1][k]); }); });
     groups.forEach(function (g) {
@@ -3789,9 +3800,8 @@ _DASHBOARD_JS = r"""
       ]);
     }) : el("p", { class: "muted small", text: "Nothing was stopped." }));
 
-    var tiers = { tier0_schema_exec: "Table layout only", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
     var nodes = [];
-    [["", a.by_tier, tiers], ["By product", a.by_product, PRODUCT_WORDS], ["By sensitivity", a.by_sensitivity, {}], ["By provider", a.by_provider, {}]].forEach(function (g) {
+    [["", a.by_tier, TIER_WORDS], ["By product", a.by_product, PRODUCT_WORDS], ["By sensitivity", a.by_sensitivity, LEVEL_WORDS], ["By provider", a.by_provider, {}]].forEach(function (g) {
       var keys = Object.keys(g[1] || {});
       if (!keys.length) return;
       if (g[0]) nodes.push(el("div", { class: "group-title", text: g[0] }));
@@ -3802,8 +3812,8 @@ _DASHBOARD_JS = r"""
     var k = a.kpis || {};
     fill(byId("kpi-grid"), [
       kpi("Private items hidden", fmtNum(k.total_items_protected), fmtNum(k.permanently_removed_total) + " stripped, " + fmtNum(k.reversibly_masked_total) + " masked"),
-      kpi("Kept local", fmtNum(k.zero_egress_requests) + " of " + fmtNum(k.total_requests), "requests with 0 B sent"),
-      kpi("Sent (masked)", fmtBytes(k.total_bytes_outbound), "text without your private details"),
+      kpi("Kept local", fmtNum(k.zero_egress_requests) + " of " + fmtNum(k.total_requests), "requests with 0 bytes sent"),
+      kpi("Sent to the cloud", fmtNum(Number(k.total_requests || 0) - Number(k.zero_egress_requests || 0)) + " of " + fmtNum(k.total_requests), "requests with private details hidden"),
       kpi("Stopped", fmtNum(k.hard_blocked_requests), (k.leak_guard_pass_pct == null ? 100 : k.leak_guard_pass_pct) + "% passed the leak check")
     ]);
   }
@@ -3847,20 +3857,19 @@ _DASHBOARD_JS = r"""
         })),
         el("td", null, el("span", { class: "badge " + vm.cls, text: vm.label })),
         el("td", null, el("div", { class: "tags" }, tags)),
-        el("td", { class: "nowrap", text: fmtBytes(ev.bytes_outbound) }),
-        el("td", { text: ev.summary || ev.status })
+        el("td", { text: plain(ev.summary || ev.status) })
       ]));
       if (open) {
-        rows.push(el("tr", null, el("td", { colspan: "5" }, el("dl", { class: "receipt" }, [
-          ["Trace ID", ev.trace_id], ["Sensitivity", ev.sensitivity], ["Route and guarantee", ev.tier + ", " + (ev.trust_guarantee || "none")],
+        rows.push(el("tr", null, el("td", { colspan: "4" }, el("dl", { class: "receipt" }, [
+          ["Trace ID", ev.trace_id], ["Sensitivity", LEVEL_WORDS[ev.sensitivity] || ev.sensitivity], ["Route and guarantee", (TIER_WORDS[ev.tier] || ev.tier) + ", " + (PROMISE_WORDS[ev.trust_guarantee] || ev.trust_guarantee || "none")],
           ["Model and providers", (ev.selected_model || "none") + ", " + ((ev.providers || []).join(", ") || "none")],
-          ["Product and step", ev.product + (ev.gate_action ? ", " + ev.gate_action : "")], ["Time taken", Math.round(ev.latency_ms || 0) + " ms"],
+          ["Product and step", product(ev.product) + (ev.gate_action ? ", " + (STEP_WORDS[ev.gate_action] || ev.gate_action) : "")], ["Text sent", fmtBytes(ev.bytes_outbound)], ["Time taken", Math.round(ev.latency_ms || 0) + " ms"],
           ["Stop code", ev.error_code || "none"], ["Leak check", ev.leak_guard_passed ? "Passed" : "Failed, request stopped"],
-          ["Notes", ((ev.warnings || []).join("; ") || "none") + (Object.keys(ev.blocked_tiers || {}).length ? " " + JSON.stringify(ev.blocked_tiers) : "")]
+          ["Notes", [].concat((ev.warnings || []).map(plain), Object.keys(ev.blocked_tiers || {}).map(function (k) { return (TIER_WORDS[k] || k) + ": " + String(ev.blocked_tiers[k]).replace(/_/g, " "); })).join("; ") || "none"]
         ].map(function (p) { return el("div", null, [el("dt", { text: p[0] }), el("dd", { text: String(p[1] || "-") })]); })))));
       }
     });
-    if (!rows.length) rows.push(el("tr", null, el("td", { colspan: "5", class: "muted", text: "No requests match these filters." })));
+    if (!rows.length) rows.push(el("tr", null, el("td", { colspan: "4", class: "muted", text: "No requests match these filters." })));
     fillKeep(byId("log-body"), rows);
     byId("log-more").hidden = shown.length <= logLimit;
   }
@@ -3987,7 +3996,7 @@ _DASHBOARD_JS = r"""
     fill(byId("bench-body"), rows.map(function (r) {
       return el("tr", null, [
         el("td", { text: r.surface || "" }), el("td", { text: r.local || "-" }), el("td", { text: r.openweight_zdr || "-" }), el("td", { text: r.masked_frontier || "-" }),
-        el("td", null, [el("strong", { text: r.winner_label || r.winner || "" }), el("div", { class: "card-hint", text: r.guidance || "" })])
+        el("td", null, [el("strong", { text: r.winner_label || r.winner || "" }), el("div", { class: "card-hint", text: plain(r.guidance) })])
       ]);
     }));
   }
@@ -4004,7 +4013,7 @@ _DASHBOARD_JS = r"""
       var counts = countTags(r.permanently_removed_counts || {}, "perm").concat(countTags(r.reversibly_masked_counts || {}, "rev"));
       if (r.clinical_guard_triggered) counts.push(el("span", { class: "etag local-data", text: "Health values protected" }));
       result = el("div", { class: "stack" }, [
-        el("div", null, [statPair("Route", r.routed_tier || "-"), statPair("Sensitivity", r.detected_sensitivity || "-"), statPair("Would be sent (masked)", fmtBytes(r.outbound_bytes))]),
+        el("div", null, [statPair("Route", TIER_WORDS[r.routed_tier] || r.routed_tier || "-"), statPair("Sensitivity", LEVEL_WORDS[r.detected_sensitivity] || r.detected_sensitivity || "-"), statPair("Would be sent (masked)", fmtBytes(r.outbound_bytes))]),
         el("div", { class: "tags" }, counts),
         el("div", { class: "grid-2" }, [
           el("div", null, [el("h4", { text: "What would leave this computer" }), el("div", { class: "pre-box", text: r.masked_outbound_preview || "Nothing" })]),
@@ -4037,7 +4046,7 @@ _DASHBOARD_JS = r"""
 
   function abChart(a, b) {
     var svg = svgEl("svg", { viewBox: "0 0 540 150", class: "chart", role: "img", "aria-label": "Comparison of current and candidate settings" });
-    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Strict kept here %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
+    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Private kept here %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
       var y = 10 + i * 35;
       svg.appendChild(svgEl("text", { x: 126, y: y + 14, "text-anchor": "end" }, m[0]));
       [[a, "c-cloud", 0], [b, "c-local", 12]].forEach(function (s) {
@@ -4059,7 +4068,7 @@ _DASHBOARD_JS = r"""
     if (ab && ab.a && ab.b) {
       var d = ab.delta || {};
       result = el("div", { class: "stack" }, [
-        el("p", null, [el("strong", { text: ab.verdict || "" })]),
+        el("p", null, [el("strong", { text: plain(ab.verdict) })]),
         el("div", { class: "legend" }, [el("span", null, [el("i", { class: "swatch c-cloud" }), ab.label_a || "Current"]), el("span", null, [el("i", { class: "swatch c-local" }), ab.label_b || "Candidate"])]),
         el("div", { class: "grid-2" }, [abChart(ab.a, ab.b), el("div", null, [
           statPair("Privacy change", String(d.privacy_score || 0)), statPair("Usefulness change", String(d.utility_score || 0)),
@@ -4069,7 +4078,7 @@ _DASHBOARD_JS = r"""
         el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
           el("thead", null, el("tr", null, ["Example", "Current route", "Candidate route", "Current privacy / use", "Candidate privacy / use"].map(function (t) { return el("th", { text: t }); }))),
           el("tbody", null, (ab.diffs || []).map(function (row) {
-            return el("tr", null, [el("td", { text: row.title }), el("td", { text: row.a.tier + ", " + fmtBytes(row.a.outbound_bytes) }), el("td", { text: row.b.tier + ", " + fmtBytes(row.b.outbound_bytes) }),
+            return el("tr", null, [el("td", { text: row.title }), el("td", { text: (TIER_WORDS[row.a.tier] || row.a.tier) + ", " + fmtBytes(row.a.outbound_bytes) }), el("td", { text: (TIER_WORDS[row.b.tier] || row.b.tier) + ", " + fmtBytes(row.b.outbound_bytes) }),
               el("td", { text: row.a.privacy_score + " / " + row.a.utility_score }), el("td", { text: row.b.privacy_score + " / " + row.b.utility_score })]);
           }))
         ]))
@@ -4104,7 +4113,7 @@ _DASHBOARD_JS = r"""
           liveSelect("Where questions go", "default_preset", [["local", "This computer only"], ["safe-frontier", "Masked cloud"], ["auto", "Automatic, by sensitivity"]], "Trade-off: this computer sends 0 bytes, the cloud gives stronger answers."),
           liveSelect("Preferred AI", "preferred_privacy_option", [["local_only", "Local LLM"], ["openweight_zdr", "Zero-Data-Retention cloud"], ["masked_frontier", "Masked frontier AI"]], "Local LLM keeps all work here, and 0 bytes go to the cloud. The other two set what the advice prefers."),
           liveText("Cloud model", "default_cloud_target", "Receives masked text only.", function () { return chat.cloud_targets || []; }),
-          liveSelect("STRICT route, all choices", "strict_file_policy", [["auto_local", "Local LLM"], ["route_zdr", "Zero-Data-Retention API"], ["ask_case_by_case", "Approve case by case"], ["block_and_notify", "Block STRICT"], ["allow_masked", "Mask and send to cloud"]], "The last choice sends the facts in STRICT notes to the cloud, with names masked."),
+          liveSelect("Route for Private Files, all choices", "strict_file_policy", [["auto_local", "Local LLM"], ["route_zdr", "Zero-Data-Retention API"], ["ask_case_by_case", "Approve case by case"], ["block_and_notify", "Block Private Files"], ["allow_masked", "Mask and send to cloud"]], "The last choice sends the facts in Private Files to the cloud, with names masked."),
           liveSelect("Style of stand-ins", "airlock_mode", [["typed_token", "Labels, such as <<PERSON_1>>"], ["plausible_surrogate", "Realistic fake names"]], "Trade-off: labels are the safest, fake names read more naturally.")
         ]),
         liveCheck("Shift dates", "enable_date_perturbation", "Dates move a little before they leave. Medical results never change.", "Dates are masked by your Entity Masker choice only."),
@@ -4112,8 +4121,8 @@ _DASHBOARD_JS = r"""
       ]),
       section("prompt", "Extra instruction for your AI", "Added to each question", promptField()),
       section("limits", "Detection limits", "When a text counts as too personal", el("div", { class: "fields" }, [
-        liveRange("Strict note cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related strict notes."),
-        liveRange("Search noise floor", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
+        liveRange("Private File cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related Private Files."),
+        liveRange("Search match cutoff", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
         liveRange("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, "Small clues together can identify a person."),
         liveRange("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, "Must be higher than the warning number.")
       ])),
@@ -4148,7 +4157,7 @@ _DASHBOARD_JS = r"""
       section("simulator", "Privacy simulator", "See what would leave, with 0 bytes sent", el("div", { id: "sim-root", class: "stack" })),
       section("ab", "A/B lab", "Compare settings on 12 made-up examples", el("div", { id: "ab-root", class: "stack" })),
       section("floor", "Protections that are always on", "No setting can change these", (ctrl.locked_invariants || []).map(function (inv) {
-        return el("div", null, [el("strong", { text: String(inv.label || "") }), el("div", { class: "field-help", text: String(inv.detail || "") })]);
+        return el("div", null, [el("strong", { text: plain(inv.label) }), el("div", { class: "field-help", text: plain(inv.detail) })]);
       })),
       section("rollback", "Rollback", "Go back up to 10 saved changes", rollbackView())
     ]));
@@ -4228,7 +4237,7 @@ _DASHBOARD_JS = r"""
     var reset = el("button", { type: "button", class: "btn-warn", id: "reset-btn", text: "Reset defaults", onclick: function () {
       var s = ctrl.settings, effects = ["Every setting on this page goes back to its safe default."];
       if (textList(s.custom_strip_terms).length) effects.push(plural(textList(s.custom_strip_terms).length, "Never-Send Word is", "Never-Send Words are") + " removed from your list.");
-      if (textList(s.mirror_strict_allowlist).length) effects.push(plural(textList(s.mirror_strict_allowlist).length, "allowed STRICT note or pattern goes", "allowed STRICT notes or patterns go") + " back to STRICT.");
+      if (textList(s.mirror_strict_allowlist).length) effects.push(plural(textList(s.mirror_strict_allowlist).length, "allowed Private File or pattern is", "allowed Private Files or patterns are") + " locked again.");
       if (s.extra_system_prompt) effects.push("Your extra instruction is removed.");
       confirmIn(resetRow, "Reset all settings?", effects.concat("Your folders, files, pending edits and log do not change. You can undo this in Rollback."), "Yes, reset all settings", resetDefaults, reset);
     } });
@@ -4278,7 +4287,7 @@ _DASHBOARD_JS = r"""
       list.proposals = list.proposals.filter(function (p) { return p !== item; });
       return ok({ applied_files: edit[2] === "apply" ? item.files.map(function (f) { return f.relpath; }) : [], proposal_deleted: true });
     }
-    return fail(400, "This is a demo. Open the dashboard on your own gateway to do this.");
+    return fail(400, "This is a demo. Open the dashboard in your own Privacy Shield to do this.");
   }
 
   // ---- Page ----
@@ -4430,7 +4439,7 @@ _DASHBOARD_JS = r"""
 
 
 def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, Any]:
-    """Static read-only Control Center preview metadata used when rendering offline exports."""
+    """Static read-only dashboard preview metadata used when rendering offline exports."""
     kpis = analytics.get("kpis") if isinstance(analytics.get("kpis"), Mapping) else {}
     recs: list[dict[str, Any]] = []
     if int(kpis.get("hard_blocked_requests") or 0) > 0:
@@ -4451,8 +4460,8 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "id": "open_live_control_center",
             "severity": "info",
             "category": "setup",
-            "title": "Open the dashboard on your own gateway to save changes",
-            "detail": "Start the local gateway and open /dashboard. There you can save settings, check local models and test text.",
+            "title": "Open the dashboard in your own Privacy Shield to save changes",
+            "detail": "Start Privacy Shield and open /dashboard. There you can save settings, check local models and test text.",
             "impact": "All controls work, and everything stays on your computer.",
             "action_label": None,
             "patch": None,
@@ -4533,7 +4542,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
             "active_option": "masked_frontier",
             "summary_headline": (
                 "Choose the highest-privacy option that still meets your quality bar: "
-                "Local 0 B for STRICT notes & connectors, Masked Frontier for complex multi-file coding & vault synthesis, "
+                "Local 0 B for Private Files & Safe Tools, Masked Frontier for complex multi-file coding & vault synthesis, "
                 "and Open-Weight ZDR for fast budget text tasks."
             ),
             "options": [
@@ -4545,12 +4554,12 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                     "privacy_grade": "Maximum (10/10)",
                     "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
                     "best_for": [
-                        "STRICT personal, health, finance & HR notes",
+                        "Private Files: personal, health, finance & HR notes",
                         "Web Search synthesis & PII-scrubbed fact lookup",
                         "Vision/OCR document reading (0 raw pixels out)",
                         "Interactive Web Browse & AX+SoM Desktop UI control",
                     ],
-                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.",
+                    "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for Safe Tools and private records.",
                     "settings_patch": {"preferred_privacy_option": "local_only", "posture": "lockdown", "openweight_zdr_enabled": False},
                     "active": False,
                 },
@@ -4560,7 +4569,7 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                     "title": "Option 2 · Private Open-Weight (ZDR)",
                     "badge": "ZDR · No Training",
                     "privacy_grade": "Strong (7.5/10)",
-                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
+                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero Private Files, unless you choose that route) sent to Zero-Data-Retention open-weight inference.",
                     "best_for": [
                         "Fast self-contained prose, editing & launch copy",
                         "Low-cost quick queries without placeholder masking friction",
@@ -4573,24 +4582,24 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
                 {
                     "id": "masked_frontier",
                     "rank": 3,
-                    "title": "Option 3 · Masked Frontier Sandbox",
-                    "badge": "Airlock + Seatbelt",
+                    "title": "Option 3 · Masked Frontier",
+                    "badge": "Privacy Shield + Sandbox",
                     "privacy_grade": "High (8.8/10)",
-                    "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
+                    "leaves_machine": "Only masked text from the Masked Mirror leaves (0 raw secrets, 0 raw pixels, 0 Private Files); real details are restored locally.",
                     "best_for": [
                         "Complex multi-repo coding, debugging & architecture reviews",
                         "Cross-note knowledge vault synthesis & project planning",
                         "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
                     ],
-                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).",
+                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Private Files go to Option 1 Local (0 B).",
                     "settings_patch": {"preferred_privacy_option": "masked_frontier", "posture": "balanced", "openweight_zdr_enabled": False},
                     "active": True,
                 },
             ],
             "benchmarks": [
-                {"surface": "STRICT Personal / Health Notes", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)", "masked_frontier": "Auto-routed -> Local 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled."},
+                {"surface": "Private Files (health, tax, diary)", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Goes to your Local LLM, 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default Private Files stay on this computer or are blocked. They go to a Zero-Data-Retention API only when you choose that route."},
                 {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
-                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers."},
+                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints beat direct open-weight while masking all personal identifiers."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
                 {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Optional canvas handoff", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
                 {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Vision ZDR · raw pixels out", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
@@ -4600,14 +4609,14 @@ def _default_preview_control_state(analytics: Mapping[str, Any]) -> dict[str, An
         "posture_presets": {
             "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
             "strict": {"title": "Strict (Review Before Send)", "tagline": "Confirm every cloud payload, strip contact details, mask names/dates/amounts.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.10, "reranker_noise_floor": 0.008, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "balanced": {"title": "Balanced (Recommended Airlock)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
             "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "require_confirmation_gate": False, "strict_chunk_prune_threshold": 0.05, "reranker_noise_floor": 0.005, "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
         },
         "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
         "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],
         "locked_invariants": [
             {"id": "hard_secret_redaction", "label": "Secrets, IBANs, National IDs, Cards & Local Paths", "status": "LOCKED · Always Strip", "detail": "Permanently removed before any cloud handoff."},
-            {"id": "outbound_leak_guard", "label": "Fail-Closed Outbound Leak Guard", "status": "LOCKED · Always On", "detail": "Independent scanner blocks outbound requests if any raw secret survives."},
+            {"id": "outbound_leak_guard", "label": "Leak check before every send", "status": "LOCKED · Always On", "detail": "A second scan stops the request with 0 bytes sent if a secret is still in it."},
             {"id": "local_only_no_fallback", "label": "Zero Cloud Fallback on Local-Only Calls", "status": "LOCKED · fallback=none", "detail": "Local-only tiers never silently escalate to cloud."},
             {"id": "metadata_only_audit", "label": "Zero-PII Metadata Audit Ledger (0600)", "status": "LOCKED · Metadata Only", "detail": "Audit receipts never persist raw prompts, replies, or PII."},
         ],
@@ -4647,7 +4656,7 @@ def render_dashboard_html(
     shield_events: Sequence[Mapping[str, Any]] | None = None,
     analytics: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render the self-contained, CSP-hardened Control Center (Configure, Activity, Advanced).
+    """Render the self-contained, CSP-hardened dashboard (Configure, Activity, Advanced).
 
     `shield_events` (or `control_state["shield_events"]`) holds real before/after values, so it is
     embedded only in the live page. Snapshots get counts, and demos get synthetic examples.
@@ -4743,7 +4752,7 @@ def render_dashboard_html(
         if safe_ctrl_token
         else (
             '<p class="preview-note">This is a preview with example settings. You can try every control, '
-            "but nothing is saved. Open the dashboard on your own gateway to make real changes.</p>"
+            "but nothing is saved. Open the dashboard in your own Privacy Shield to make real changes.</p>"
         )
     )
 
@@ -4797,12 +4806,12 @@ def render_dashboard_html(
         <div id="stage-nav" class="stage-nav" role="group" aria-label="Choose a stage"></div>
 
         <section class="stage" data-stage="1" aria-labelledby="stage-1-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">1</span><h2 id="stage-1-title" tabindex="-1">Entity Masker &amp; Floor</h2><p>What the cloud AI sees in place of your private details.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">1</span><h2 id="stage-1-title" tabindex="-1">Entity Masker &amp; Always Blocked</h2><p>What the cloud AI sees in place of your private details.</p></div>
           <div id="masking-root"></div>
         </section>
 
         <section class="stage" data-stage="2" aria-labelledby="stage-2-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">2</span><h2 id="stage-2-title" tabindex="-1">Projects &amp; STRICT</h2><p>Your AI works in a masked copy of each folder, never in the original.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">2</span><h2 id="stage-2-title" tabindex="-1">Projects &amp; Private Files</h2><p>Your AI works in a masked copy of each folder, never in the original.</p></div>
           <div class="set">
             <div class="set-head"><h3 id="folders-title" tabindex="-1">Protected folders</h3></div>
             <div id="folders-root" class="feed control"></div>
@@ -4813,7 +4822,7 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="3" aria-labelledby="stage-3-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">3</span><h2 id="stage-3-title" tabindex="-1">Mirror &amp; Sandbox</h2><p>A closed work area with no internet and no access to your other files.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">3</span><h2 id="stage-3-title" tabindex="-1">Masked Mirror &amp; Sandbox</h2><p>A closed work area with no internet and no access to your other files.</p></div>
           <div class="set"><div class="soft">
             <div class="set-head">A fresh copy for every turn <span class="badge b-device">Copy-on-write</span></div>
             <p>Each turn starts from a clean copy of the Masked Mirror. A failed or bad run leaves nothing behind.</p>
@@ -4822,10 +4831,10 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="4" aria-labelledby="stage-4-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Connectors &amp; Local LLM</h2><p>What your AI may look at outside your files. All results are masked first.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Safe Tools &amp; Local LLM</h2><p>What your AI may look at outside your files. All results are masked first.</p></div>
           <div class="set" aria-label="Local LLM">
             <div class="set-head"><h3 id="local-llm-title" tabindex="-1">Local LLM</h3><button id="probe-btn" class="btn" type="button">Test Connection</button></div>
-            <p class="set-desc">Answers STRICT questions on this computer. Trade-off: 0 bytes sent, but weaker answers than a frontier model.</p>
+            <p class="set-desc">Answers questions about Private Files on this computer. Trade-off: 0 bytes sent, but weaker answers than a frontier model.</p>
             <div id="llm-status" class="status-strip" style="border:0;padding:0" role="status"></div>
             <p id="llm-help" class="inline-note"></p>
             <div id="local-llm-root"></div>
@@ -4835,7 +4844,7 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="5" aria-labelledby="stage-5-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">5</span><h2 id="stage-5-title" tabindex="-1">Gateway &amp; STRICT Routing</h2><p>The last check before the cloud. The leak check always runs, and a failed check sends 0 bytes.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">5</span><h2 id="stage-5-title" tabindex="-1">Privacy Shield: final checks</h2><p>The last check before the cloud. The leak check always runs, and a failed check sends 0 bytes.</p></div>
           <div id="gateway-cards"></div>
           <div id="zdr-cards"></div>
           <div id="gate-cards"></div>
@@ -4847,7 +4856,7 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="7" aria-labelledby="stage-7-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">7</span><h2 id="stage-7-title" tabindex="-1">Local Reconciler</h2><p>Puts real names back on this computer, checks for conflicts, and updates your files.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">7</span><h2 id="stage-7-title" tabindex="-1">Review &amp; Apply</h2><p>Puts real details back on this computer, checks for conflicts, and updates your files.</p></div>
           <div class="set">
             <div class="set-head"><h3 id="pending-title" tabindex="-1">Pending Edits</h3><span id="pending-count" class="badge b-ask" hidden></span><button id="pending-refresh" class="btn" type="button">Check for edits</button></div>
             <p class="set-desc">Edits your AI made in a masked copy. Your real files change only when you apply them.</p>
@@ -4922,7 +4931,7 @@ def render_dashboard_html(
           <button class="chip" data-filter="perm_stripped" type="button">Stripped for good</button>
           <button class="chip" data-filter="airlock_cloud" type="button">Sent (masked)</button>
           <button class="chip" data-filter="schema_sql" type="button">Table layout only</button>
-          <button class="chip" data-filter="strict" type="button">STRICT</button>
+          <button class="chip" data-filter="strict" type="button">Private (STRICT)</button>
         </div>
         <div class="inline-form">
           <input id="search-input" class="text-input" type="search" aria-label="Search the log" placeholder="Search the log">
@@ -4931,7 +4940,7 @@ def render_dashboard_html(
       </div>
       <div class="table-wrap">
         <table class="log">
-          <thead><tr><th>Time (UTC)</th><th>Result</th><th>Hidden</th><th>Sent (masked)</th><th>What left this computer</th></tr></thead>
+          <thead><tr><th>Time (UTC)</th><th>Result</th><th>Hidden details</th><th>What left this computer</th></tr></thead>
           <tbody id="log-body"></tbody>
         </table>
       </div>
@@ -4968,7 +4977,7 @@ def render_dashboard_html(
 <dialog id="agent-modal" aria-labelledby="agent-title">
   <div class="note-head"><h2 id="agent-title">Let your AI agent edit this</h2><button id="agent-close" class="btn" type="button">Close</button></div>
   <div class="note-body">
-    <p>Paste this in your AI app and say what you want to change. The same safety rules apply: the Hard Safety Floor cannot be switched off.</p>
+    <p>Paste this in your AI app and say what you want to change. The same safety rules apply: what is Always Blocked stays blocked.</p>
     <div id="agent-copy-root"></div>
     <p class="field-help">Press Refresh on this page to see the change. Undo is in Advanced, Rollback.</p>
   </div>
