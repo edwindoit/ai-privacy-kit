@@ -51,6 +51,8 @@ from gateway.core.dashboard import (  # noqa: E402
     load_ledger_dashboard_entries,
     render_dashboard_html,
 )
+from gateway.core.desktop_agent import DesktopAgentConfig  # noqa: E402
+from gateway.core.privacy_mcp import PRIVACY_MCP_SERVER_NAME  # noqa: E402
 from gateway.core.proxy import (  # noqa: E402
     PrivacyProxyServer,
     ProxyConfig,
@@ -261,9 +263,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_harness_mode": {"portable", "native_antigravity", "auto"},
         "strict_file_policy": {"auto_local", "block_and_notify", "route_zdr", "ask_case_by_case", "allow_masked"},
         "reconciler_review_mode": {"auto", "always", "off"},
-        "sandbox_max_wall_seconds": {120, 300, 900},
-        "sandbox_max_turns": {4, 8, 16},
-        "sandbox_subagent_max_parallel": {1, 2, 3},
     }
     EXPECTED_SWITCHES = {
         "enable_ocr_fallback",
@@ -300,7 +299,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             re.findall(r'\{ short: "([^"]+)"', stages),
             [
                 "Entity Masker", "Projects & Private Files", "Masked Mirror & Sandbox", "Safe Tools & Local LLM",
-                "Privacy Shield: final checks", "AI Apps & Subagents", "Review & Apply",
+                "Privacy Shield: final checks", "Agents & Subagents", "Review & Apply",
             ],
         )
         loop = _js_block("function drawLoop() {", "function markLoop() {")
@@ -389,7 +388,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_each_choice_shows_its_trade_off(self) -> None:
         cards = _js_block("var CARDS = {", "var PRESETS = [")
         options = re.findall(r"\{ values: \[.*?\}(?=,?\n)", cards)
-        self.assertGreater(len(options), 40)
+        self.assertGreater(len(options), 35)
         for option in options:
             self.assertIn("trade: ", option)
         for key in (
@@ -461,7 +460,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "posture", "default_preset", "preferred_privacy_option", "airlock_mode", "strict_file_policy",
             "extra_system_prompt", "strict_chunk_prune_threshold", "reranker_noise_floor",
             "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
-            "sandbox_max_turns", "sandbox_max_wall_seconds", "mirror_mode", "web_search_backend", "searxng_url",
+            "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "web_search_backend", "searxng_url",
             "browser_canvas_handoff_mode", "browser_allowed_domains", "local_digest_model", "default_cloud_target",
         ):
             self.assertIn(f'"{key}"', advanced)
@@ -565,7 +564,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         starts.append(self.demo.index('id="raw-config"'))
         for number, roots in enumerate(
             (
-                ("masking-root",), ("folders-root", "folder-form-root", "strict-allowlist-root", "folder-cards"), ("mirror-cards",),
+                ("masking-root",), ("folders-root", "folder-form-root", "folder-cards", "strict-master-root", "strict-allowlist-root"), ("mirror-cards",),
                 ("probe-btn", "local-llm-root", "connector-cards"), ("gateway-cards", "zdr-cards", "gate-cards"), ("apps-root",),
                 ("pending-root", "review-cards"),
             )
@@ -583,7 +582,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_live_reads_send_the_control_token_and_previews_send_nothing(self) -> None:
         lists = _js_block("// ---- Live lists", "// ---- Pending edits ----")
-        self.assertIn('request(controlApiBase + "/" + kind, undefined, true)', lists)
+        self.assertIn('request(controlApiBase + "/" + kind + query, undefined, true)', lists)
         self.assertIn('if (!liveWritable) first = "preview";', lists)
         self.assertIn("if (NO_LIST[list.state] || list.busy) return Promise.resolve();", lists)
         self.assertRegex(_DASHBOARD_JS, r'/mirrors/preview\?project=.*undefined, true\)')
@@ -618,6 +617,107 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             [], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32, is_demo=True
         )
         self.assertNotIn("demo_lists", _page_payload(live))
+
+    def test_agents_stage_has_no_apps_and_no_subagent_number(self) -> None:
+        self.assertIn('{ short: "Agents & Subagents", chip: "Agents"', _DASHBOARD_JS)
+        self.assertIn(">Agents &amp; Subagents</h2>", self.demo)
+        self.assertNotIn("AI Apps", self.demo)
+        agents = _js_block("    apps: [", "    review: [")
+        self.assertNotIn("sandbox_subagent_max_parallel", agents)
+        self.assertIn('label: "Allow subagents"', agents)
+        self.assertIn("adjustable in Advanced", agents)
+        advanced = _js_block("function buildAdvanced() {", "function rollbackView() {")
+        self.assertIn('liveRange("Max parallel subagents", "sandbox_subagent_max_parallel", 1, 5, 1', advanced)
+
+    def test_work_limits_are_only_in_advanced(self) -> None:
+        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        for key in ("sandbox_max_wall_seconds", "sandbox_max_turns", "Work limits"):
+            self.assertNotIn(key, cards)
+        self.assertIn('label: "Let the frontier agent run code and tests inside the Masked Mirror"', cards)
+
+    def test_masker_uses_two_columns_and_one_on_a_phone(self) -> None:
+        rules = re.findall(r"\.mask-grid \{ ([^}]*)\}", self.demo)
+        self.assertIn("repeat(2, minmax(0, 1fr))", rules[0])
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", rules[1])
+
+    def test_master_switch_is_above_the_private_files_and_turns_the_list_off(self) -> None:
+        self.assertLess(self.demo.index('id="strict-master-root"'), self.demo.index('id="strict-allowlist-root"'))
+        self.assertIn('title: "Keep Private Files out of the Masked Mirror", cls: "master"', _DASHBOARD_JS)
+        block = _js_block("function buildStrictAllowlist() {", "// ---- Note preview ----")
+        self.assertIn("exceptions.inert = off;", block)
+        self.assertIn("offEl.hidden = !off;", block)
+        self.assertIn("Master switch is off \\u2014 all Private Files are copied (masked) into the Masked Mirror", block)
+
+    def test_personal_chats_go_from_strict_to_open(self) -> None:
+        chats = _js_block('{ key: "comms_personal_mode"', "] }]")
+        self.assertEqual(
+            re.findall(r'values: \["(\w+)"\], label: "([^"]+)".*p: (\d), c: (\d)', chats),
+            [("off", "Never", "3", "1"), ("ask_first", "Ask each time", "3", "2"), ("on_demand", "Allow (masked)", "2", "3")],
+        )
+
+    def test_desktop_control_copy_matches_what_the_safety_gate_asks(self) -> None:
+        card = _js_block('title: "Desktop Control"', 'title: "Spreadsheets & Data"')
+        self.assertRegex(card, r'label: "Use, with approval".*p: 2, c: 3')
+        self.assertIn("Screenshots never leave this computer.", card)
+        for part in ("Screen Recording", "Accessibility", "macOS update"):
+            self.assertIn(part, card)
+        # The gate asks for risky steps only, so the page must not promise an OK for every click.
+        self.assertFalse(DesktopAgentConfig().confirm_all_mutations)
+        self.assertIn("you also approve risky steps", card)
+        self.assertNotIn("every click", card)
+
+    def test_private_file_route_guide_and_zero_retention_steps(self) -> None:
+        self.assertIn('"Which should I choose?"', _DASHBOARD_JS)
+        guide = _js_block("var ZDR_MODELS = [", "function buildGateway() {")
+        for part in (
+            "OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "AI_PRIVACY_KIT_ZDR_API_KEY", "Allow this provider",
+            "deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro",
+        ):
+            self.assertIn(part, guide)
+        # The kit does not call a provider itself, the same as the setup page says.
+        self.assertIn("your host setup makes the call with this key", guide)
+
+    def test_kept_local_threads_say_what_stayed(self) -> None:
+        threads = _js_block("// ---- What stayed on this computer ----", "function narrow() {")
+        self.assertIn("Kept 100% on your device \\u00b7 0 bytes sent to cloud", threads)
+        self.assertIn("kept ? keptBox(t) :", threads)
+        for part in ("stayed local", "kept local", "private details", "Handled by", "Sensitivity", "Why it stayed local: "):
+            self.assertIn(part, threads)
+        # The AI agent reads the masked result of a Privacy Shield tool, so those threads get other words.
+        self.assertIn("Your AI agent got only the masked result.", threads)
+        self.assertIn(f'"{PRIVACY_MCP_SERVER_NAME}"', threads)
+        turns = _js_block("function normalizeTurn(", "function buildThreads() {")
+        for key in ("permanently_removed_counts", "reversibly_masked_counts", "table_rows_kept_local", "private_messages_filtered", "items_protected"):
+            self.assertIn(f'"{key}"' if key != "items_protected" else "ev.items_protected", turns)
+        self.assertIn('title = plain(firstOf(given, ["label", "title"]))', turns)
+
+    def test_tips_show_now_and_the_upgrade_and_skip_old_notes(self) -> None:
+        tips = _js_block("// ---- Tips & Optimizations ----", "// ---- Activity: threads ----")
+        for part in ('text: "Now"', "With this upgrade", "tighten_strict_pruning", "leak_guard_stopped", "leak guard stopped"):
+            self.assertIn(part, tips)
+        for label in ("Open Private Files", "Turn on Auto Review", "Turn on Auto Mirrors", "Open browser setup"):
+            self.assertIn(f'"{label}"', tips)
+        recs = control_center.compute_recommendations(
+            {
+                "kpis": {"strict_total": 9, "strict_zero_egress_pct": 10.0},
+                "block_reasons": [{"code": "outbound_leak_blocked", "count": 3}],
+            },
+            control_center.ControlCenterSettings(),
+        )
+        words = set(re.findall(r"^    (\w+): \[", _js_block("var TIP_WORDS = {", "\n  };"), re.M))
+        skipped = re.compile(r"^(?:" + re.search(r"NOT_A_TIP = /\^\(\?:([^)]*)\)/", tips).group(1) + ")")
+        for rec in recs:
+            self.assertTrue(rec["id"] in words or skipped.match(rec["id"]), rec["id"])
+
+    def test_refresh_forces_a_mirror_scan_and_activity_polls_the_slim_state(self) -> None:
+        self.assertIn('list.rescan ? "?refresh=1" : ""', _DASHBOARD_JS)
+        self.assertIn('loadList("mirrors", true);', _js_block('refreshBtn.addEventListener("click"', "setInterval("))
+        poll = _js_block("setInterval(function () {", "}, 15000);")
+        self.assertIn('var slim = activeTab === "activity" && activity.state === "ready";', poll)
+        self.assertIn("refreshLive(slim)", poll)
+        self.assertIn('slim && !usesApiBase ? "?slim=1" : ""', _DASHBOARD_JS)
+        # The totals then come from the activity answer.
+        self.assertIn("state.analytics = mergeAnalytics(data.analytics)", _DASHBOARD_JS)
 
     def test_script_never_writes_markup(self) -> None:
         self.assertNotRegex(self.demo[: self.demo.index('<script id="dashboard-data"')], r"<[^>]*\son[a-z]+\s*=")
@@ -1565,9 +1665,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Keep private",
             "Allow masked",
             "Time for each task",
-            "Fast (120s)",
-            "Standard (300s)",
-            "Generous (900s \\u00b7 Recommended)",
+            "Turns for each task",
+            "Max parallel subagents",
         ):
             self.assertIn(label, _DASHBOARD_JS, f"Missing Sandbox UI control label: {label}")
 
