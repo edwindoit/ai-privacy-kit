@@ -1410,6 +1410,29 @@ class PrivacyControlCenterTests(unittest.TestCase):
             finally:
                 srv.shutdown()
 
+    def test_architecture_guide_dual_mode_static_contract(self) -> None:
+        raw = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
+        self.assertLess(len(raw), 200 * 1024)
+        html_doc = raw.decode("utf-8")
+        scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
+        self.assertEqual(len(scripts), 1)
+        script = scripts[0]
+        markup = html_doc.replace(script, "")
+        self.assertIsNone(re.search(r"<[^>]*\son[a-z]+\s*=", markup, re.IGNORECASE))
+        for url in re.findall(r"https?://[^\s\"'<>)]+", html_doc):
+            self.assertTrue(url.startswith("http://127.0.0.1:"), f"External URL in guide: {url}")
+        # The control token lives in memory only, and every live call is same-origin.
+        self.assertEqual(re.findall(r"\bfetch\(([^,]+),", script), ['"/v1/control/" + path'])
+        for forbidden in ("localStorage", "sessionStorage", "document.cookie", "insertAdjacentHTML", "eval("):
+            self.assertNotIn(forbidden, script)
+        # The choices map 1:1 to the settings schema.
+        for policy in ("auto_local", "route_zdr", "ask_case_by_case", "block_and_notify"):
+            self.assertIn(f'strict_file_policy: "{policy}"', script)
+        for review_mode in ("auto", "always", "off"):
+            self.assertIn(f'reconciler_review_mode: "{review_mode}"', script)
+        for preset_id in ("maximum_privacy", "balanced", "full_assistant"):
+            self.assertIn(f'id: "{preset_id}"', script)
+
     def test_architecture_guide_endpoints_csp_and_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
