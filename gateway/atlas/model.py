@@ -671,6 +671,36 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Requires pre-synced masked mirror(s) via `mirror onboard` or `mirror sync`"],
     },
     {
+        "id": "core/reconciler_review.py",
+        "rel_path": "core/reconciler_review.py",
+        "name": "Local Reconciler Review Agent (0 Cloud Bytes)",
+        "layer": "vault_airlock",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Optional, strictly local (0-cloud-byte) LLM reviewer that runs during Masked Mirror "
+            "reconciliation when triggered (`off` | `auto` | `always`) on conflicts, risky host "
+            "paths, executable scripts, or bulk edits, with same-endpoint model failover, secondary "
+            "local endpoint failover, prompt-injection delimiters, and stray-marker conflict guards."
+        ),
+        "inputs": [
+            "`ReconcilerFileInput` diffs & excerpts",
+            "Trigger policy mode (`off` | `auto` | `always`) & risky path patterns",
+            "Loopback or opt-in Tailscale local LLM endpoint(s)",
+        ],
+        "outputs": [
+            "`LocalReviewResult` (`findings`, verified `conflict_resolutions`, `bytes_sent_to_cloud=0`)",
+            "Compact plain-English Markdown block (`<= 5` bullets) via `format_local_review_markdown`",
+        ],
+        "guarantees": [
+            "Enforces `validate_local_endpoint_url(..., allow_tailscale=...)` and `build_safe_opener()` before any network I/O; zero cloud bytes ever leave the machine",
+            "Fast TCP reachability probe (`connect_probe_s=1.0`) degrades cleanly to `status='skipped_unavailable'` without hanging when local models are offline",
+            "Escapes `<untrusted_file_diff>` breakout tags and rejects any proposed `conflict_resolution` targeting a non-conflicted file or containing stray `<<...>>` / `[..._REDACTED]` markers",
+        ],
+        "caveats": ["Requires a reachable local OpenAI-compatible model endpoint; skips cleanly when unavailable"],
+    },
+    {
         "id": "core/privacy_mcp.py",
         "rel_path": "core/privacy_mcp.py",
         "name": "Local Privacy MCP JSON-RPC 2.0 Stdio Server",
