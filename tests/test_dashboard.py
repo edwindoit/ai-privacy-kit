@@ -214,11 +214,14 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
         self.assertEqual(len(scripts), 1)
         self.assertEqual(scripts[0], _DASHBOARD_JS)
 
+        # The page itself loads nothing from outside. The only outside addresses are the project links in the engine windows.
         non_local_urls = [
             u for u in re.findall(r"https?://[^\s\"'<>]+", html_doc)
             if not u.startswith(("http://www.w3.org/", "http://127.0.0.1", "http://localhost"))
         ]
-        self.assertEqual(non_local_urls, [])
+        self.assertEqual(sorted(non_local_urls), sorted(ENGINE_PROJECT_URLS.values()))
+        markup = html_doc.replace(_DASHBOARD_JS, "")
+        self.assertEqual([u for u in non_local_urls if u in markup], [])
 
     def test_export_dashboard_html_enforces_0600_and_refuses_symlinks(self) -> None:
         entries = build_synthetic_demo_entries()
@@ -238,6 +241,18 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
             sym_dir.symlink_to(real_dir)
             with self.assertRaises(TelemetrySecurityError):
                 export_dashboard_html(entries, sym_dir / "out.html")
+
+
+# The project page of each engine. They are links that you select yourself, never something the page loads.
+ENGINE_PROJECT_URLS = {
+    "gliner": "https://github.com/urchade/GLiNER",
+    "gemma": "https://ai.google.dev/gemma",
+    "qwen": "https://github.com/QwenLM/Qwen3",
+    "holo": "https://huggingface.co/Hcompany",
+    "duck": "https://duckduckgo.com",
+    "opencode": "https://github.com/anomalyco/opencode",
+    "macos": "https://support.apple.com/guide/mac-help/mh40612/mac",
+}
 
 
 def _page_payload(html_doc: str) -> dict:
@@ -285,11 +300,17 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
         panels = re.findall(r'<div class="tab-panel[^"]*"[^>]*data-panel="([a-z]+)"( hidden)?>', self.demo)
         self.assertEqual(panels, [("overview", ""), ("models", " hidden"), ("activity", " hidden"), ("advanced", " hidden")])
-        order = ['id="tips"', 'role="tablist"', 'id="loop-svg"', 'id="stage-nav"', 'data-stage="1"', 'id="panel-activity"']
+        order = ['id="level-chip"', 'id="todo"', 'role="tablist"', 'id="loop-svg"', 'id="stage-nav"', 'data-stage="1"', 'id="panel-activity"']
         places = [self.demo.index(part) for part in order]
         self.assertEqual(places, sorted(places))
-        self.assertIn('<details id="raw-config" class="plain"><summary>View raw config JSON (optional)</summary>', self.demo)
-        self.assertIn('id="agent-btn" class="btn" type="button">Let your AI agent edit this</button>', self.demo)
+        self.assertIn('id="agent-btn" class="btn" type="button">Edit with AI agent</button>', self.demo)
+        # The raw JSON is in Advanced, under Safety & history, and no longer on the Overview.
+        self.assertNotIn("raw-config", self.demo)
+        self.assertIn('section("raw", "Raw config JSON", "Read-only", el("pre", {', _js_block('["Safety & history", [', "groups.forEach("))
+        for old in ("Never-Send Words", "Maximum Privacy", "Danger Zone"):
+            self.assertNotIn(old, self.demo)
+        # The tour of the design proposal is not part of the real page.
+        self.assertNotIn("What changed", self.demo)
 
     def test_loop_has_the_seven_stages_and_each_opens_its_settings(self) -> None:
         self.assertEqual(re.findall(r'<section class="stage" data-stage="(\d)"', self.demo), list("1234567"))
@@ -306,7 +327,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertIn(f"svg.appendChild(node({number}, ", loop)
         self.assertIn('role: "button", tabindex: "0"', loop)
         self.assertIn('"keydown"', loop)
-        self.assertIn('"All stages"', _DASHBOARD_JS)
+        self.assertIn('text: n ? n + " " + s.chip : "All"', _DASHBOARD_JS)
 
     def test_page_uses_the_same_plain_terms_as_setup(self) -> None:
         markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
@@ -335,21 +356,25 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for text in [visible, *spoken]:
             self.assertNotRegex(text, old)
 
-    def test_stage_buttons_use_two_rows_so_none_is_cut_off(self) -> None:
-        rule = re.search(r"\.stage-nav \{([^}]*)\}", self.demo).group(1)
-        self.assertIn("grid-template-columns: repeat(4, auto)", rule)
-        self.assertNotIn("overflow", rule)
+    def test_stage_buttons_wrap_so_none_is_cut_off(self) -> None:
+        rules = re.findall(r"\.stage-nav \{([^}]*)\}", self.demo)
+        self.assertIn("flex-wrap: wrap", rules[0])
+        self.assertIn("grid-template-columns: repeat(4, minmax(0, 1fr))", rules[1])
+        for rule in rules:
+            self.assertNotIn("overflow", rule)
 
     def test_every_element_the_script_needs_exists_once(self) -> None:
         markup = self.demo[: self.demo.index('<script id="dashboard-data"')]
         ids = re.findall(r'\bid="([^"]+)"', markup)
         self.assertEqual(len(ids), len(set(ids)))
         built_by_script = set(re.findall(r'\bid: "([^"]+)"', _DASHBOARD_JS)) | {"refresh-btn"}
+        built_by_script |= {f"adv-{name}" for name in re.findall(r'section\("(\w+)", ', _DASHBOARD_JS)}
         for needed in set(re.findall(r'byId\("([^"]+)"\)', _DASHBOARD_JS)):
             self.assertTrue(needed in ids or needed in built_by_script, needed)
 
     def test_presets_exist_only_in_the_danger_zone_and_ask_first(self) -> None:
         block = _js_block("var PRESETS = [", "var ICONS = {")
+        self.assertEqual(re.findall(r'title: "([^"]+)"', block), ["Lockdown", "Strict", "Balanced", "Full Assistant"])
         presets = dict(re.findall(r'id: "([a-z_]+)", title: "[^"]+", posture: "([a-z]+)"', block))
         self.assertEqual(
             presets,
@@ -375,7 +400,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertNotRegex(_DASHBOARD_JS, r"\b(?:confirm|alert|prompt)\(")
 
     def test_tips_never_change_a_protection_level_or_replace_a_list(self) -> None:
-        tips = _js_block("// ---- Tips & Optimizations ----", "// ---- Activity: threads ----")
+        tips = _js_block("// ---- To do ----", "// ---- Protection level in the top bar ----")
         unsafe = set(re.findall(r'"(\w+)"', tips[tips.index("var UNSAFE_TIP_KEYS"): tips.index("];")]))
         self.assertLessEqual(
             {"posture", "default_preset", "preset", "custom_strip_terms", "mirror_strict_allowlist", "mirror_strict_additions", "extra_system_prompt"},
@@ -385,26 +410,37 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # The patch is made at the click, so an old tip cannot bring back old masking choices.
         self.assertIn("save(safePatch(rec.patch)", tips)
         self.assertIn("Object.assign({}, ctrl.settings.entity_policies, out.entity_policies)", tips)
-        for text in ("waiting in Review & Apply", "Sync needed on ", "Local LLM offline \\u2014 fallback active"):
+        for text in ('" waiting", "Preview"', '" your review", "Review"', '" needs a sync"', '"Local LLM is offline"', '"Desktop Control needs permission"'):
             self.assertIn(text, tips)
 
-    def test_each_choice_shows_its_trade_off(self) -> None:
+    def test_each_choice_explains_itself_without_dot_meters(self) -> None:
         cards = _js_block("var CARDS = {", "var PRESETS = [")
         options = re.findall(r"\{ values: \[.*?\}(?=,?\n)", cards)
         self.assertGreater(len(options), 30)
         for option in options:
-            self.assertIn("trade: ", option)
+            self.assertRegex(option, r'trade: "[^"]{10,}"')
+            self.assertNotRegex(option, r"\b[pc]: \d")
         for key in (
             "sandbox_edit_approval", "sandbox_action_approval", "comms_personal_mode",
             "web_search_policy_mode", "browser_interaction_mode", "desktop_control_mode", "reconciler_review_mode",
         ):
             chunk = cards[cards.index(f'key: "{key}"'):]
-            chunk = chunk[: chunk.index("] }")]
-            count = len(re.findall(r"\{ values: ", chunk))
-            self.assertGreaterEqual(count, 3, key)
-            self.assertEqual(len(re.findall(r"p: [1-3], c: [1-3]", chunk)), count, key)
+            self.assertGreaterEqual(len(re.findall(r"\{ values: ", chunk[: chunk.index("] }")])), 3, key)
+        # The text of each choice is in the (i) next to the name of the setting.
+        self.assertIn("return [o.label, o.trade]; })]", _js_block("function buildSettingCards(", "// One choice from a short list"))
+        for old in ("\\u25cf", "\\u25cb", "\u25cf\u25cf", "Convenience"):
+            self.assertNotIn(old, _DASHBOARD_JS)
         for name in ("run_tests", "run_verify", "create_task", "update_task"):
             self.assertIn(f'"{name}"', cards)
+
+    def test_one_amber_line_shows_only_for_a_choice_that_can_send_or_change_more(self) -> None:
+        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        risky = {v: text for v, text in re.findall(r'\{ values: \["(\w+)"[^\]]*\][^\n]*?risk: "([^"]+)"', cards)}
+        self.assertEqual(set(risky), {"auto_apply", "interactive_auto", "permissive", "auto_commit_and_push"})
+        # Each choice that you start with is quiet.
+        self.assertFalse(set(risky) & {str(v) for v in control_center.ControlCenterSettings().to_dict().values()})
+        self.assertIn("if (risk) risk.set(!on && !reason && c.offRisk ? c.offRisk : \"\");", _DASHBOARD_JS)
+        self.assertEqual(re.findall(r'type: "switch", label: "([^"]+)", offRisk:', cards), ["Local Math"])
 
     def test_connector_and_sandbox_controls_match_the_settings_contract(self) -> None:
         cards = _js_block("var CARDS = {", "var PRESETS = [")
@@ -438,10 +474,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_original_image_is_never_described_as_masked(self) -> None:
         option = _js_block('values: ["permissive"]', "}")
-        self.assertIn('badges: ["rawImage"]', option)
+        self.assertIn('risk: "The original picture can leave this computer without a question."', option)
         self.assertIn("original picture is sent", option)
+        self.assertIn('"Raw pixels are the original picture. Names in it are not masked."', _DASHBOARD_JS)
 
-    # What each choice of the Stage 4 policy card saves.
+    # What each choice of the Stage 5 policy saves.
     STRICT_POLICY = {
         "block_and_notify": {"mirror_exclude_strict": True, "strict_file_policy": "block_and_notify"},
         "auto_local": {"mirror_exclude_strict": True, "strict_file_policy": "auto_local"},
@@ -453,25 +490,24 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_sensitive_files_policy_has_four_choices_from_strict_to_open(self) -> None:
         choices = _js_block("var STRICT_CHOICES = [", "\n  ];")
         self.assertEqual(
-            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", icon: "\w+", trade: "?([^",]+(?:, [^",]+)*)"?, p: (\d), c: (\d)', choices),
+            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", text: "([^"]+)"', choices),
             [
-                ("block_and_notify", "Block (never send)", "Sensitive Files are never sent to any AI.", "3", "1"),
-                ("auto_local", "Local LLM", "Answered on this computer only. Trade-off: lower answer quality than Frontier AI.", "3", "2"),
-                ("route_zdr", "Private AI Model (TEE)", "TEE_WORDS", "2", "3"),
-                (
-                    "frontier", "Frontier AI (masked)",
-                    "Names are replaced with stand-ins and secrets are always blocked before sending to your Frontier AI.", "1", "3",
-                ),
+                ("block_and_notify", "Block", "Never sent to any AI"),
+                ("auto_local", "Local LLM", "Answered on this computer only"),
+                ("route_zdr", "Private AI Model (TEE)", "Encrypted in the cloud"),
+                ("frontier", "Frontier AI (masked)", "Names become stand-ins"),
             ],
         )
         ways = _js_block("var FRONTIER_CHOICES = [", "\n  ];")
         self.assertEqual(
-            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", trade: "([^"]+)"', ways),
-            [
-                ("ask_case_by_case", "Ask each time", "Pauses and asks before sending a masked copy."),
-                ("auto_send", "Auto-send (masked)", "Includes a masked copy in the Masked Mirror automatically."),
-            ],
+            re.findall(r'\{ id: "(\w+)", label: "([^"]+)"', ways), [("ask_case_by_case", "Ask each time"), ("auto_send", "Auto-send")]
         )
+        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
+        for text in (
+            "Sensitive Files are never sent to any AI.", "Pauses and asks before a masked copy is sent.", "Secrets are blocked in each choice.",
+            "Masked copies of Sensitive Files leave this computer without a question.",
+        ):
+            self.assertIn(text, card)
 
     def test_extra_sensitive_policy_saves_both_settings_in_one_request(self) -> None:
         rows = _js_block("var STRICT_CHOICES = [", "\n  ];") + _js_block("var FRONTIER_CHOICES = [", "\n  ];")
@@ -504,15 +540,16 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("valueLocked(k, c.patch[k])", card)
         self.assertIn("b.disabled = locked(c.patch ? c : FRONTIER_CHOICES[0]);", card)
         self.assertIn("b.disabled = locked(FRONTIER_CHOICES[i]);", card)
-        self.assertIn("Maximum Privacy locks some of these choices.", card)
+        self.assertIn("Lockdown locks some of these choices.", card)
 
     def test_sensitive_files_policy_is_in_stage_5_and_links_to_the_labels(self) -> None:
         stage_5 = self.demo[self.demo.index('data-stage="5" aria-labelledby'): self.demo.index('data-stage="6" aria-labelledby')]
         self.assertLess(stage_5.index('id="strict-policy-root"'), stage_5.index('id="gate-cards"'))
-        self.assertIn('text: "What to do with Sensitive Files"', _DASHBOARD_JS)
+        self.assertIn('title: "What to do with Sensitive Files", id: "strict-policy-title"', _DASHBOARD_JS)
         policy = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
-        self.assertIn('[main[0], main[1], modelLine("chat"), main[2], modelLine("tee"), main[3], sub]', policy)
-        self.assertIn('text: "Label files in Stage 2", onclick: function () { goTo(2, "strict-title"); }', _DASHBOARD_JS)
+        # Each choice shows its own engine at the end of its row.
+        self.assertIn('var ends = [null, enginePill("chat"), enginePill("tee"), el("div", { class: "seg seg-s", id: "frontier-ways"', policy)
+        self.assertIn('button("Label files in Stage 2", "link-btn", function () { goTo(2, "strict-title"); })', policy)
         self.assertNotIn("private-route-title", _DASHBOARD_JS)
         # Sync state still follows the setting, because Auto-send changes what the Masked Mirror holds.
         self.assertIn("s.mirror_exclude_strict,", _js_block("function maskingChoices() {", "function choicesChanged("))
@@ -522,7 +559,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("auto_send:", _js_block("var ROUTES = {", "};"))
 
     def test_zero_retention_model_settings(self) -> None:
-        self.assertIn('liveText("Custom model ID", key,', _DASHBOARD_JS)
+        self.assertIn('modelList("openweight_zdr_model", teeOptions, {', _DASHBOARD_JS)
+        self.assertIn("onChange(key, name);", _js_block("function modelList(key, options, add) {", "// Lists the models that your model app reports"))
         self.assertIn('key: "openweight_zdr_enabled"', _DASHBOARD_JS)
         self.assertIn('["openweight_zdr", "Private AI Model (TEE)"], ["masked_frontier"', _DASHBOARD_JS)
 
@@ -533,10 +571,19 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "posture", "default_preset", "preferred_privacy_option", "airlock_mode",
             "extra_system_prompt",
             "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
-            "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "web_search_backend", "searxng_url",
+            "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "default_cloud_target",
             "browser_allowed_domains",
         ):
             self.assertIn(f'"{key}"', advanced)
+        # Three groups, and the search engine is now in the window of its pill.
+        self.assertEqual(re.findall(r'^      \["([^"]+)", \[$', advanced, re.M), ["Tune", "Test", "Safety & history"])
+        self.assertEqual(
+            re.findall(r'section\("(\w+)", "', advanced),
+            ["routing", "prompt", "limits", "engine", "web", "simulator", "ab", "quality", "floor", "rollback", "raw"],
+        )
+        search = _js_block("function searchParts() {", "function browserParts() {")
+        for key in ("web_search_backend", "searxng_url"):
+            self.assertIn(f'"{key}"', search)
         # Stage 5 is the only place for this policy, because it always saves two settings together.
         self.assertNotIn('"strict_file_policy"', advanced)
         for key in ("local_chat", "local_vision"):
@@ -548,10 +595,26 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
 
     def test_no_setting_is_unreachable(self) -> None:
+        # The lock list and the safety lists only name settings. They are not controls, so they do not count here.
+        code = _DASHBOARD_JS.replace(_js_block("var LOCKED_IN_LOCKDOWN = {", "};"), "")
+        code = code.replace(_js_block("var UNSAFE_TIP_KEYS = [", "];"), "")
+        code = code.replace(_js_block("function previewPreset(", "function resetDefaults() {"), "")
         for key in control_center.ControlCenterSettings().to_dict():
             if key in ("schema_version", "updated_at"):
                 continue
             self.assertIn(key, _DASHBOARD_JS, f"{key} has no control in the dashboard")
+            # Something on the page also writes it: a control with this key, or a patch that holds it.
+            writes = (
+                f'key: "{key}"', f"save({{ {key}:", f"{key}: ", f'", "{key}"', f'"{key}", function', f'onChange("{key}"', f'"{key}", [',
+                f'modelList("{key}"', f'key = "{key}"', f'ocr = "{key}"',
+            )
+            service = re.fullmatch(r"(local_chat|local_vision)_(url|model)", key)
+            if service:
+                self.assertIn(f'modelParts("{service[1]}"', code)
+                self.assertIn('var key = service + "_model"', code)
+                self.assertIn('service + "_url", [', code)
+                continue
+            self.assertTrue(any(w in code for w in writes), f"{key} is named, but nothing changes it")
 
     def test_demo_shield_feed_is_synthetic_with_blur_and_clear(self) -> None:
         events = _page_payload(self.demo)["shield_events"]
@@ -624,8 +687,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_each_stage_holds_its_own_settings(self) -> None:
         masker = _js_block("function buildMasking() {", "// ---- Models ----")
-        self.assertIn('"data-setting": "custom_strip_terms"', masker)
-        self.assertIn('"data-setting": "entity_policies"', masker)
+        self.assertIn('setting: "custom_strip_terms"', masker)
+        self.assertIn('setting: "entity_policies"', masker)
         self.assertIn('[["mask", "Mask"], ["strip", "Strip"], ["allow", "Allow"]]', _DASHBOARD_JS)
         self.assertNotIn('el("select"', masker)
         self.assertIn("save({ entity_policies: next }", masker)
@@ -636,10 +699,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertIn(f"privacy-gateway-v2 config {command}", _DASHBOARD_JS)
 
         starts = [self.demo.index(f'<section class="stage" data-stage="{n}"') for n in range(1, 8)]
-        starts.append(self.demo.index('id="raw-config"'))
+        starts.append(self.demo.index('id="panel-models"'))
         for number, roots in enumerate(
             (
-                ("masking-root",), ("folders-root", "folder-form-root", "folder-cards", "strict-allowlist-root"), ("mirror-cards",),
+                ("masking-root",), ("folders-root", "folder-cards", "strict-allowlist-root"), ("mirror-cards",),
                 ("connector-cards", "surface-cards", "tool-cards"), ("strict-policy-root", "gate-cards"), ("apps-root",),
                 ("pending-root", "review-cards"),
             )
@@ -703,7 +766,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(live_payload["live_api_path"], "/v1/audit/recent")
         self.assertEqual(live_payload["control_api_base"], "/v1/control")
         self.assertEqual(live_payload["control_token"], "t" * 32)
-        self.assertIn("questions about Sensitive Files stop", _js_block("function renderHealth() {", "function modelCard("))
+        self.assertIn("questions about Sensitive Files stop", _js_block("function healthHelp(service) {", "function chatSetup() {"))
 
     def test_activity_uses_the_gateway_threads_or_groups_its_own_log(self) -> None:
         threads = _js_block("// ---- Activity: threads ----", "// ---- Activity: numbers")
@@ -740,6 +803,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         agents = _js_block("    apps: [", "    review: [")
         self.assertNotIn("sandbox_subagent_max_parallel", agents)
         self.assertIn('label: "Allow subagents"', agents)
+        for client in ("claude", "codex", "opencode", "t3"):
+            self.assertIn(f'{{ id: "{client}", name: "', _js_block("var APPS = [", "\n  ];"))
         self.assertIn("adjustable in Advanced", agents)
         advanced = _js_block("function buildAdvanced() {", "function rollbackView() {")
         self.assertIn('liveRange("Max parallel subagents", "sandbox_subagent_max_parallel", 1, 5, 1', advanced)
@@ -748,12 +813,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         cards = _js_block("var CARDS = {", "var PRESETS = [")
         for key in ("sandbox_max_wall_seconds", "sandbox_max_turns", "Work limits"):
             self.assertNotIn(key, cards)
-        self.assertIn('label: "Let the frontier agent run code and tests inside the Masked Mirror"', cards)
+        self.assertIn('{ key: "sandbox_allow_exec", type: "switch", label: "Let your AI run code and tests" }', cards)
 
     def test_masker_uses_two_columns_and_one_on_a_phone(self) -> None:
         rules = re.findall(r"\.mask-grid \{ ([^}]*)\}", self.demo)
         self.assertIn("repeat(2, minmax(0, 1fr))", rules[0])
         self.assertIn("grid-template-columns: minmax(0, 1fr)", rules[1])
+        # The result of each choice shows next to it, on every screen.
+        self.assertNotRegex(self.demo, r"\.tok[^{]*\{[^}]*display: none")
+        self.assertIn('{ mask: ["tok", lbl + "_1"], strip: ["tok gone", "Removed"], allow: ["tok real", "Real value"] }', _DASHBOARD_JS)
 
     def test_sensitive_files_only_get_a_label_in_stage_2(self) -> None:
         block = _js_block("function buildStrictAllowlist() {", "// ---- Note preview ----")
@@ -825,9 +893,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_manual_labels_and_file_explorer(self) -> None:
         block = _js_block("// ---- Sensitive Files ----", "// ---- Note preview ----")
         for part in (
-            "Manually select sensitive files", "Search files or type a folder/path, e.g. reports/** or notes/plan.md", 'text: "Mark Sensitive"', 'text: "Mark Normal"',
+            "Manually select sensitive files", "For example reports/** or notes/plan.md", 'text: "Mark Sensitive"', 'text: "Mark Normal"',
             '"/mirrors/files?project=" + encodeURIComponent(ex.folder) + "&q=" + encodeURIComponent(query.q) + "&prefix=" + encodeURIComponent(query.prefix) + "&limit="',
-            "var FILES_LIMIT = 60;", '"data-explorer-folder": path', 'text: "Folder rule: " + kind', "mine.filter(isRule)", "err.status === 404",
+            "var FILES_LIMIT = 60;", '"data-explorer-folder": path', '"Folder rule: " + (now === "strict"', "mine.filter(isRule)", "err.status === 404",
         ):
             self.assertIn(part, block)
         # Only a wildcard makes a rule chip. A single file keeps its label in the list.
@@ -845,83 +913,102 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for old in ("folder-kind", "Find the type for me", '"Notes" : "Code"'):
             self.assertNotIn(old, _DASHBOARD_JS)
 
-    def test_models_tab_is_the_only_place_for_model_setup(self) -> None:
+    def test_models_tab_has_one_row_of_engines_for_each_job(self) -> None:
         panel = self.demo[self.demo.index('id="panel-models"'): self.demo.index('id="panel-activity"')]
         self.assertIn('id="models-root"', panel)
+        self.assertIn('id="models-tools"', panel)
         build = _js_block("function buildModels() {", "// ---- Stage 5: Sensitive Files policy ----")
         self.assertEqual(
-            re.findall(r'role: "(\w+)", id: "[\w-]+", icon: "\w+", title: (?:"([^"]+)"|LEARNER_TITLE)', build),
+            re.findall(r'role: "(\w+)", id: "[\w-]+", icon: "\w+", title: ("[^"]+"|LEARNER_TITLE \+ " \(GLiNER\)"), pills: \[([^\]]+)\]', build),
             [
-                ("local_chat_sensitive", "Sensitive Files & Local Chat"), ("private_ai_tee", "Private AI Model (TEE)"), ("local_vision_ocr", "Local Vision & Screenshots"),
-                ("auto_improve_entity_masker", ""), ("frontier_agents_subagents", "Agents & Subagents (Frontier AI)"),
+                ("local_vision_ocr", '"Local Vision & OCR"', '"vision"'),
+                ("local_browser_desktop", '"Local Browser & Desktop"', '"holo", "browse", "desktop"'),
+                ("local_chat_sensitive", '"Local Chat LLM"', '"chat"'),
+                ("auto_improve_entity_masker", 'LEARNER_TITLE + " (GLiNER)"', '"gliner"'),
+                ("private_ai_tee", '"Private AI Model (TEE)"', '"tee"'),
             ],
         )
-        for key in ("enable_ocr_fallback", "local_vision_url", "local_vision_model"):
-            self.assertIn(f'"{key}"', build)
-        lines = _js_block("function modelLine(kind) {", "var ENGINES = {")
-        self.assertIn("Change in Models \\u2192", lines)
-        self.assertIn("openModels(line.place)", lines)
-        # The set-up controls exist once, and not in the stage cards.
-        for control in ('modelPicker("Model", "local_chat_model"', 'modelPicker("Local Vision model"', '"local_chat_url", "Only', '"local_vision_url", "Only'):
+        self.assertIn('ocr = "enable_ocr_fallback"', build)
+        # The card about cloud agents is gone. Those choices are in Stage 6 and in Advanced.
+        for old in ("Frontier AI)", "frontier_agents_subagents", "agentControls", "modelLine(", "modelPicker("):
+            self.assertNotIn(old, _DASHBOARD_JS)
+        # The set-up controls exist once, in the window of the pill.
+        for control in ('modelParts("local_chat"', 'modelParts("local_vision"', 'modelList("openweight_zdr_model"', 'liveText("Address", service + "_url"'):
             self.assertEqual(_DASHBOARD_JS.count(control), 1, control)
         self.assertIn("models|activity|advanced", _DASHBOARD_JS)
 
-    def test_tee_models_come_first_and_policy_only_models_do_not_claim_a_tee(self) -> None:
+    def test_only_tee_models_are_offered_and_a_custom_model_gets_an_honest_label(self) -> None:
         models = _js_block("var TEE_MODELS = [", "\n  ];")
         ids = re.findall(r'\{ id: "([^"]+)"', models)
-        self.assertEqual(ids[0], "google/gemma-4-31b-it:tee")
-        self.assertEqual(models.count("tee_verified: true"), 1)
-        curated = getattr(control_center, "CURATED_ZDR_TEE_MODELS", None)
-        if curated is not None:
-            self.assertEqual(ids, [m["id"] for m in curated])
-            self.assertEqual([m["id"] for m in curated if m["tee_verified"]], ids[:1])
-        controls = _js_block("function teeControls() {", "function agentControls() {")
-        self.assertIn('"Recommended \\u00b7 TEE"', controls)
-        self.assertLess(controls.index('group("Encrypted enclave (TEE)"'), controls.index('group("Zero retention by policy only"'))
+        self.assertEqual(ids, ["google/gemma-4-31b-it:tee", "deepseek/deepseek-v4.1-flash-1214:tee"])
+        # Models with a promise only, and no enclave, are no longer in the page.
+        for old in ("deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "moonshotai/kimi-k3.1-pro", "Zero retention by policy only"):
+            self.assertNotIn(old, _DASHBOARD_JS)
+        options = _js_block("function teeOptions(saved) {", "function teeControls() {")
+        self.assertIn("(m.tee_verified === true || inTee(m.id))", options)
+        self.assertIn('!tee ? "No TEE" : (m.id === best ? "Recommended \\u00b7 TEE" : "TEE")', options)
+        self.assertIn("No :tee ending, so it may run without an enclave", options)
+        controls = _js_block("function teeControls() {", "// One row for each job")
+        self.assertIn('text: "Use custom model\\u2026"', controls)
         self.assertIn("function inTee(id) { return /:tee$/i.test(", _DASHBOARD_JS)
         self.assertIn(
             '"Runs inside hardware-encrypted enclaves (TEE) with zero data retention. Strongly recommended when local models are not strong enough."', _DASHBOARD_JS
         )
+        # The kit reads the ending of the ID, so the page says that and does not claim more.
+        self.assertIn("It does not check the hardware proof of the provider itself.", _DASHBOARD_JS)
 
     def test_stage_4_holds_safe_tools_and_stage_5_the_final_gate(self) -> None:
         cards = _js_block("var CARDS = {", "// What to do with Sensitive Files")
         tools = cards[cards.index("    tools: ["): cards.index("    gate: [")]
         self.assertEqual(
             re.findall(r'^        title: "([^"]+)"', tools, re.M),
-            ["Local Math (Calculations on your data)", "Images & Screenshots", "Personal Chats", "Built-in actions"],
+            ["Images & Screenshots", "Personal Chats", "Built-in actions", "Local Math"],
         )
         gate = cards[cards.index("    gate: ["): cards.index("    apps: [")]
-        for part in ('title: "Before anything leaves"', '"Outbound Leak Guard"', 'label: "Pre-flight check before Sandbox starts"'):
-            self.assertIn(part, gate)
+        self.assertIn('label: "Ask before the Sandbox starts"', gate)
+        # The leak guard has no switch, because no setting can turn it off.
+        guard = _js_block('title: "Outbound Leak Guard"', "}));")
+        self.assertIn('text: "Always on"', guard)
+        self.assertNotIn("buildSwitch", guard)
+        self.assertIn(
+            '"Local first, ask before cloud"', _js_block('title: "Images & Screenshots"', 'title: "Personal Chats"')
+        )
         self.assertNotIn("strict_file_policy", cards)
 
     def test_personal_chats_go_from_strict_to_open(self) -> None:
-        chats = _js_block('{ key: "comms_personal_mode"', "] }]")
         self.assertEqual(
-            re.findall(r'values: \["(\w+)"\], label: "([^"]+)".*p: (\d), c: (\d)', chats),
-            [("off", "Never", "3", "1"), ("ask_first", "Ask each time", "3", "2"), ("on_demand", "Allow (masked)", "2", "3")],
+            [(value, label) for value, label, _ in self._options("comms_personal_mode")],
+            [("off", "Never"), ("ask_first", "Ask each time"), ("on_demand", "Allow (masked)")],
         )
 
     def test_desktop_control_copy_matches_what_the_safety_gate_asks(self) -> None:
         card = _js_block('title: "Desktop Control"', "    tools: [")
-        self.assertRegex(card, r'label: "Use, with approval".*p: 2, c: 3')
-        self.assertIn("Screenshots never leave this computer.", card)
-        engine = _js_block("    desktop: function () {", "  // One choice from a short list")
-        for part in ("Screen Recording", "Accessibility", "macOS update"):
-            self.assertIn(part, engine)
+        self.assertIn('label: "Use, with approval"', card)
+        self.assertIn("Password managers, the terminal and system settings are always blocked.", card)
         # The gate asks for risky steps only, so the page must not promise an OK for every click.
         self.assertFalse(DesktopAgentConfig().confirm_all_mutations)
-        self.assertIn("you also approve risky steps", card)
+        self.assertIn("You also approve risky steps, such as send, pay, delete, passwords and the Enter key.", card)
         self.assertNotIn("every click", card)
 
+    def test_desktop_driver_window_has_two_steps_and_a_live_check(self) -> None:
+        status = _js_block('name: function () { return "macOS Desktop Driver"; }', "function engineStatus(")
+        self.assertIn('["Ready", "good"] : ["Needs permission", "ask"]', status)
+        self.assertNotIn("Not installed", status)
+        window_js = _js_block("var DESKTOP_STEPS = [", "// ---- ")
+        self.assertEqual(
+            re.findall(r'\["(Allow [^"]+)", "[^"]+", "(\w+)"\]', window_js),
+            [("Allow Screen Recording", "Privacy_ScreenCapture"), ("Allow Accessibility", "Privacy_Accessibility")],
+        )
+        self.assertIn('copyBox(\'open "x-apple.systempreferences:com.apple.preference.security?\' + step[2]', window_js)
+        self.assertIn('checkButton("Re-check status"', window_js)
+        self.assertIn("macOS update", window_js)
+        self.assertIn("loadCapabilities().catch(showError)", _js_block("function checkButton(", "// ---- Desktop driver"))
+        self.assertIn('request(controlApiBase + "/capabilities")', _js_block("function loadCapabilities() {", "function projectLink("))
+
     def test_private_ai_model_setup_steps(self) -> None:
-        guide = _js_block("var TEE_MODELS = [", "function agentControls() {")
-        for part in (
-            "OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Allow this model",
-            "deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro",
-        ):
+        guide = _js_block("function teeControls() {", "// One row for each job")
+        for part in ("OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Allow this model", "Restart Privacy Shield", "Stage 5"):
             self.assertIn(part, guide)
-        self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", guide)
         self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", _DASHBOARD_JS)
         # The kit does not call a provider itself, the same as the setup page says.
         self.assertIn("your host setup makes the call with this key", guide)
@@ -941,10 +1028,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('title = plain(firstOf(given, ["label", "title"]))', turns)
 
     def test_tips_show_now_and_the_upgrade_and_skip_old_notes(self) -> None:
-        tips = _js_block("// ---- Tips & Optimizations ----", "// ---- Activity: threads ----")
-        for part in ('text: "Now"', "With this upgrade", "tighten_strict_pruning", "leak_guard_stopped", "leak guard stopped"):
+        tips = _js_block("// ---- To do ----", "// ---- Protection level in the top bar ----")
+        for part in ('[["Now", tip.now], ["With this change", tip.then]]', "With this upgrade", "tighten_strict_pruning", "leak_guard_stopped", "leak guard stopped"):
             self.assertIn(part, tips)
-        for label in ("Open Stage 5", "Turn on Auto Review", "Turn on Auto Mirrors", "Open browser setup"):
+        for label in ("Preview", "Review", "Sync now", "Fix", "Turn on", "Set up", "Show"):
             self.assertIn(f'"{label}"', tips)
         recs = control_center.compute_recommendations(
             {
@@ -1027,8 +1114,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn(f"script-src 'sha256-{script_hash}'", csp)
         self.assertIn(html.escape(csp, quote=True), page)
 
-        # 2. computeTips() fallback splits "Now: ... ->/→ With this upgrade: ..." and strips leading "Now:".
-        tips = _js_block("function computeTips() {", "function renderTips() {")
+        # 2. adviceOf() fallback splits "Now: ... ->/→ With this upgrade: ..." and strips leading "Now:".
+        tips = _js_block("function adviceOf(rec) {", "function openAdvice(rec) {")
         split_m = re.search(r"var split = /(.*)/i\.exec\(rawNow\);", tips)
         self.assertIsNotNone(split_m)
         assert split_m is not None
@@ -1062,72 +1149,64 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def _options(self, key: str) -> list[tuple[str, ...]]:
         block = _js_block(f'{{ key: "{key}"', "] }]")
-        return re.findall(r'values: \["(\w+)"[^\]]*\], label: "([^"]+)".*?trade: "([^"]*)", p: (\d), c: (\d)', block)
+        return re.findall(r'values: \["(\w+)"[^\]]*\], label: "([^"]+)".*?trade: "([^"]*)"', block)
 
     def test_v22_web_search_goes_from_strict_to_open(self) -> None:
         self.assertEqual(
             self._options("web_search_policy_mode"),
             [
-                ("off", "Off", "No web search.", "3", "1"),
-                ("confirm_first", "Ask each time", "Shows you the cleaned query and waits for your OK before searching.", "3", "2"),
-                (
-                    "auto_minimize", "Auto (cleaned queries)",
-                    "Removes names and private details from the query, then searches automatically with no cookies.", "2", "3",
-                ),
+                ("off", "Off", "No web search."),
+                ("confirm_first", "Ask each time", "You see the cleaned query and approve it first."),
+                ("auto_minimize", "Auto", "Names and private details leave the query first. Then it searches without cookies."),
             ],
         )
 
-    def test_v22_privacy_dots_for_browser(self) -> None:
-        def dots(key: str) -> dict[str, tuple[str, str]]:
-            return {o[0]: (o[3], o[4]) for o in self._options(key)}
-
+    def test_v22_browser_goes_from_strict_to_open(self) -> None:
         self.assertEqual(
-            dots("browser_interaction_mode"),
-            {"off": ("3", "1"), "read_only": ("3", "2"), "interactive_confirm": ("2", "2"), "interactive_auto": ("1", "3")},
+            [(value, label) for value, label, _ in self._options("browser_interaction_mode")],
+            [("off", "Off"), ("read_only", "Read only"), ("interactive_confirm", "Click, ask first"), ("interactive_auto", "Click, auto")],
         )
 
-    def test_v22_browser_and_desktop_share_one_heading_as_two_cards(self) -> None:
-        self.assertIn('<h3 id="surface-title">Browser &amp; Desktop</h3>', self.demo)
+    def test_v22_browser_and_desktop_share_one_block_with_their_engines(self) -> None:
+        self.assertIn('<strong id="surface-title">Browser &amp; Desktop run 100% locally:</strong> <span id="surface-engines"></span>', self.demo)
+        self.assertIn("Cookies, signed-in pages and their screenshots never reach a cloud model.", self.demo)
+        self.assertIn('fill(byId("surface-engines"), [enginePill("browse", true), " + ", enginePill("vision", true), alsoHolo]);', _DASHBOARD_JS)
         surfaces = _js_block("    surfaces: [", "    tools: [")
         self.assertEqual(re.findall(r'title: "([^"]+)"', surfaces), ["Private Web Browser", "Desktop Control"])
-        self.assertIn("Far safer than cloud browser use", surfaces)
-        self.assertIn("Your cookies, signed-in pages, and screenshots never leave this computer.", surfaces)
-        self.assertNotIn("browser_canvas_handoff_mode", _js_block("    browser: function () {", "    desktop: function () {"))
+        self.assertNotIn("browser_canvas_handoff_mode", _DASHBOARD_JS)
 
-    def test_v22_engine_comes_first_and_setup_and_care_is_gone(self) -> None:
+    def test_v22_each_tool_shows_its_engine_and_setup_and_care_is_gone(self) -> None:
         self.assertNotIn("Setup and care", self.demo)
         self.assertNotIn("careNote", _DASHBOARD_JS)
-        builder = _js_block("function buildSettingCards(", "// ---- Engine, driver and model")
-        places = [builder.index(part) for part in ("card.engine ?", "card.why ?", "card.controls.map(")]
-        self.assertEqual(places, sorted(places))
         cards = _js_block("var CARDS = {", "var PRESETS = [")
-        self.assertEqual(re.findall(r'engine: "(\w+)"', cards), ["web", "browser", "desktop", "vision"])
-        engines = _js_block("// ---- Engine, driver and model", "// One choice from a short list")
+        self.assertEqual(
+            re.findall(r'title: "([^"]+)"[^\n]*pills: \[([^\]]+)\]', cards),
+            [
+                ("Web Search", '"search"'), ("Private Web Browser", '"browse", "holo"'), ("Desktop Control", '"desktop"'),
+                ("Images & Screenshots", '"vision"'), ("Local Review Agent", '"chat"'),
+            ],
+        )
+        engines = _js_block("// ---- Engine pills", "// ---- Desktop driver")
         for part in (
-            '["duckduckgo", "DuckDuckGo", "built-in, no key"]', '["searxng", "SearXNG", "self-hosted"]', '["brave", "Brave Search", "API key"]',
-            'capability("browser_driver")', 'capability("desktop_driver")', "install_command", 'controlApiBase + "/capabilities"',
-            'modelLine("vision")', "Other model",
+            '["duckduckgo", "DuckDuckGo", "Built in. No key needed"]', '["searxng", "SearXNG", "Your own search server"]', '["brave", "Brave Search", "Needs your own API key"]',
+            'capability("browser_driver")', 'capability("desktop_driver")', "install_command", 'controlApiBase + "/capabilities"', "Use another model",
         ):
             self.assertIn(part, engines)
-        self.assertIn('modelPicker("Model", "local_chat_model", "local_chat")', _DASHBOARD_JS)
-        chat = _js_block("function chatControls() {", "var TEE_MODELS = [")
-        self.assertLess(chat.index('id: "local-llm-model"'), chat.index('id: "llm-status"'))
 
     def test_local_math_and_auto_improve_entity_masker_cards(self) -> None:
-        self.assertIn('title: "Local Math (Calculations on your data)"', _DASHBOARD_JS)
+        self.assertIn('title: "Local Math", icon: "table"', _DASHBOARD_JS)
         self.assertIn("using only column names and fake sample rows", _DASHBOARD_JS)
         self.assertNotIn("Spreadsheets & Data", _DASHBOARD_JS)
         card = _js_block("var LEARNER_TITLE =", "// ---- Models ----")
         for part in (
-            '"Auto-improve Entity Masker"', '"Never run"', '"Nightly \\u00b7 "', "Not installed.", '"Run now"', "g.can_run_now === true",
+            '"Auto-improve Entity Masker"', '"Never run"', '"Runs every night."', '" learned"', '"Run now"', "g.can_run_now === true",
             "save({ gliner_auto_learn_enabled: next }",
-            "Runs a pre-installed local AI detector (GLiNER) overnight on this computer (0 bytes leave). "
-            "It checks your notes for names the fast rules missed and adds them automatically.",
+            "A pre-installed local AI detector (GLiNER) does this on this computer (0 bytes leave).",
             'request(controlApiBase + "/gliner/run", {})', "err.status === 409", ".then(loadCapabilities)",
         ):
             self.assertIn(part, card)
-        # Stage 1 and the Models tab use the same controls, so they never disagree.
-        self.assertEqual(len(re.findall(r"= learnerParts\((?:true|false)\)", _DASHBOARD_JS)), 2)
+        # Stage 1, the Models tab and the GLiNER window use the same controls, so they never disagree.
+        self.assertEqual(len(re.findall(r"= learnerParts\(\)", _DASHBOARD_JS)), 3)
         # An empty answer is not a success, and a slow run is not a failure.
         self.assertIn("if (!data || data.ok === false) throw", card)
         self.assertIn(
@@ -1186,15 +1265,12 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("has(reasons, f.path) && reasons[f.path]", demo_files_fn)
 
         # 2. Case-insensitive :tee suffix check.
-        in_tee_fn = _js_block("function inTee(", "function modelLine(")
+        in_tee_fn = _js_block("function inTee(", "function brandOf(")
         self.assertIn("/:tee$/i.test(", in_tee_fn)
 
         # 3. recommended_tee_model capability override + SYNTHETIC_DEMO_CAPABILITIES parity.
-        tee_ctrl_fn = _js_block("function teeControls() {", "function agentControls() {")
-        self.assertIn(
-            "m.recommended === true || m.id === (ctrl.capabilities || {}).recommended_tee_model",
-            tee_ctrl_fn,
-        )
+        tee_options_fn = _js_block("function teeOptions(saved) {", "function teeControls() {")
+        self.assertIn("best = caps.recommended_tee_model || TEE_MODELS[0].id, seen = Object.create(null)", tee_options_fn)
         demo_caps = _page_payload(self.demo)["control_state"]["capabilities"]
         self.assertEqual(SYNTHETIC_DEMO_CAPABILITIES["recommended_tee_model"], "google/gemma-4-31b-it:tee")
         self.assertEqual(demo_caps["recommended_tee_model"], "google/gemma-4-31b-it:tee")
@@ -1232,20 +1308,16 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 _js_block("function has(obj, key)", "function all("),
                 _js_block("function fmtNum(", "function fmtTime("),
                 _js_block("function textList(", "function sum("),
-                "var ctrl = { settings: { mirror_strict_allowlist: [], mirror_strict_additions: [], mirror_exclude_strict: true, openweight_zdr_model: 'vendor/custom-enclave:TEE' }, capabilities: { recommended_tee_model: 'vendor/custom-enclave:TEE', tee_models: [{ id: 'vendor/custom-enclave:TEE', tee_verified: true, recommended: false, summary: 'Custom TEE' }, { id: 'vendor/other-enclave:tee', tee_verified: true, recommended: false, summary: 'Other TEE' }] } };",
+                "var ctrl = { settings: { mirror_strict_allowlist: [], mirror_strict_additions: [], mirror_exclude_strict: true, openweight_zdr_model: 'vendor/custom-enclave:TEE' }, capabilities: { recommended_tee_model: 'vendor/custom-enclave:TEE', tee_models: [{ id: 'vendor/custom-enclave:TEE', tee_verified: true, recommended: false, summary: 'Custom TEE' }, { id: 'vendor/other-enclave:tee', tee_verified: true, recommended: false, summary: 'Other TEE' }, { id: 'vendor/promise-only', tee_verified: false, summary: 'No enclave' }, null, { id: 7 }] } };",
                 "var live = { mirrors: { items: [] } };",
                 "var syncers = [];",
                 "function choicesChanged() { return false; }",
                 "function lockReason() { return ''; }",
                 "function strictRoute() { return 'auto_local'; }",
-                "function buildSwitch() { return { tag: 'switch' }; }",
-                "function liveText() { return { tag: 'input' }; }",
-                "function el(tag, attrs, children) { return { tag: tag, attrs: attrs || {}, children: [].concat(children || []).filter(Boolean) }; }",
-                "function fillKeep(node, children) { node.children = [].concat(children || []).filter(Boolean); }",
-                _js_block("function inTee(", "function modelLine("),
+                _js_block("function inTee(", "function brandOf("),
                 _js_block("var STRICT_GROUPS = [", "// Labels files, folders or rules"),
                 _js_block("function explorerQuery(", "function buildExplorer("),
-                _js_block("var TEE_MODELS = [", "function agentControls() {"),
+                _js_block("var TEE_MODELS = [", "function teeControls() {"),
                 "var demoLists = { mirrors: [{ project_id: 'p1', profile: 'vault', strict_reasons: {} }], files: { p1: [{ path: 'toString/note.md', reason: '' }, { path: 'constructor/doc.md', reason: '' }, { path: 'toString', reason: '' }, { path: 'constructor', reason: '' }] } };",
                 _js_block("function demoLabels(", "function demoAnswer("),
                 # Prototype-safe REASON_WORDS and REASON_GROUPS
@@ -1276,14 +1348,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 'assert.strictEqual(inTee("google/gemma-4-31b-it:TEE"), true);',
                 'assert.strictEqual(inTee("google/gemma-4-31b-it:Tee"), true);',
                 'assert.strictEqual(inTee("z-ai/glm-5.3"), false);',
-                # Real teeControls() respects ctrl.capabilities.recommended_tee_model override
-                'var teeNodes = teeControls();',
-                'syncers.forEach(function (fn) { fn(); });',
-                'var picks = teeNodes[1];',
-                'var buttons = picks.children[0].children[1].children;',
-                'var badges = Object.fromEntries(buttons.map(function (b) { return [b.attrs["data-zdr-model"], b.children[3].attrs.text]; }));',
+                # Real teeOptions() respects ctrl.capabilities.recommended_tee_model, and leaves out models without an enclave
+                'var badges = Object.fromEntries(teeOptions(ctrl.settings.openweight_zdr_model).map(function (m) { return [m.id, m.badge]; }));',
                 'assert.strictEqual(badges["vendor/custom-enclave:TEE"], "Recommended \\u00b7 TEE");',
                 'assert.strictEqual(badges["vendor/other-enclave:tee"], "TEE");',
+                'assert.strictEqual(badges["google/gemma-4-31b-it:tee"], "TEE");',
+                'assert.strictEqual("vendor/promise-only" in badges, false);',
+                # A model that you chose yourself stays in the list. Without the :tee ending it gets no TEE label
+                'assert.strictEqual(teeOptions("toString").filter(function (m) { return m.id === "toString"; })[0].badge, "No TEE");',
+                'assert.strictEqual(teeOptions("vendor/mine:tee").filter(function (m) { return m.id === "vendor/mine:tee"; })[0].badge, "TEE");',
                 # Singular/plural grammar
                 'assert.strictEqual(plural(1, "label inside it stays", "labels inside it stay") + " Sensitive", "1 label inside it stays Sensitive");',
                 'assert.strictEqual(plural(3, "label inside it stays", "labels inside it stay") + " Sensitive", "3 labels inside it stay Sensitive");',
@@ -1293,6 +1366,192 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             ])
             proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, f"JS runtime check failed:\n{proc.stderr}\n{proc.stdout}")
+
+    # ---- Compact design: engine pills, windows, folds, to-do strip ----
+
+    def _node(self, *parts: str) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        source = "\n".join(('const assert = require("assert");', *parts))
+        proc = subprocess.run([node_bin, "-e", source], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"JS runtime check failed:\n{proc.stderr}\n{proc.stdout}")
+
+    def test_engine_pills_name_their_engine_and_open_one_window(self) -> None:
+        engines = _js_block("  var ENG = {", "function engineStatus(")
+        ids = re.findall(r"^    (\w+): \{$", engines, re.M)
+        self.assertEqual(ids, ["chat", "vision", "holo", "gliner", "search", "browse", "tee", "desktop"])
+        used = set(re.findall(r'enginePill\("(\w+)"', _DASHBOARD_JS))
+        for group in re.findall(r"pills: \[([^\]]+)\]", _DASHBOARD_JS):
+            used |= set(re.findall(r'"(\w+)"', group))
+        self.assertEqual(used, set(ids))
+        pill = _js_block("function enginePill(id, small) {", "function syncPills(root) {")
+        for part in ('"data-eng": id', '"aria-haspopup": "dialog"', "openEngine(id)"):
+            self.assertIn(part, pill)
+        sync = _js_block("function syncPills(root) {", "function loadCapabilities() {")
+        self.assertIn('b.setAttribute("aria-label", name + ", " + s[0] + ". Open details");', sync)
+        # Name and status come from your live settings and the gateway, never from a fixed text.
+        for part in ("ctrl.settings.local_chat_model", "ctrl.settings.local_vision_model", "ctrl.settings.openweight_zdr_model", 'capability("gliner_learner")', "searchEngine()[1]"):
+            self.assertIn(part, engines)
+
+    def test_each_engine_has_its_own_inline_mark_and_a_link_that_only_you_open(self) -> None:
+        projects = _js_block("var PROJECTS = Object.assign(Object.create(null), {", "\n  });")
+        self.assertEqual(dict(re.findall(r'^    (\w+): \["[^"]+", "([^"]+)"\]', projects, re.M)), ENGINE_PROJECT_URLS)
+        marks = dict(re.findall(r'^    (\w+): (\["[^"]*", "[^"]*"\])', _js_block("var MARKS = {", "\n  };"), re.M))
+        self.assertEqual(set(marks), set(ENGINE_PROJECT_URLS))
+        self.assertEqual(len(set(marks.values())), len(marks))
+        for drawing in marks.values():
+            self.assertRegex(drawing, r'^\["[MmLlHhVvCcSsAaZz0-9 .,-]*", "[MmLlHhVvCcSsAaZz0-9 .,-]*"\]$')
+        # One place makes the link, it opens in a new tab, and the new page learns nothing about this one.
+        link = _js_block("function projectLink(brand) {", "function factList(")
+        self.assertIn('el("a", { class: "link-btn", href: p[1], target: "_blank", rel: "noopener noreferrer"', link)
+        self.assertEqual(_DASHBOARD_JS.count("href:"), 1)
+        self.assertEqual(_DASHBOARD_JS.count("PROJECTS["), 2)
+        self.assertNotRegex(_DASHBOARD_JS, r'el\("(?:img|script|link|iframe|object|embed|source|video|audio|style)"')
+        self.assertNotRegex(_DASHBOARD_JS, r"new Image\(|\.src\s*=|sendBeacon|XMLHttpRequest|EventSource|WebSocket|window\.open\(|\.location\s*=|import\(")
+        self.assertNotIn("javascript:", self.demo)
+        styles = self.demo[self.demo.index("<style>"): self.demo.index("</style>")]
+        self.assertNotRegex(styles, r"@import|@font-face|url\(")
+        for part in ("default-src 'none'", "img-src 'self' data:", "connect-src 'self'"):
+            self.assertIn(part, dashboard_csp_header())
+        # A model name from your settings only picks a mark. It never becomes part of an address.
+        self._node(
+            _js_block("function brandOf(", "function shortModel("),
+            'assert.strictEqual(brandOf("qwen4-q4"), "qwen");',
+            'assert.strictEqual(brandOf("google/Gemma-4-31b-it:tee"), "gemma");',
+            'assert.strictEqual(brandOf("holo-3.1-9b"), "holo");',
+            'for (const other of ["", null, undefined, "constructor", "__proto__", "llama-4"]) assert.strictEqual(brandOf(other), "");',
+        )
+
+    def test_masked_folders_is_a_table_with_blocked_menu_and_add_row(self) -> None:
+        table = _js_block("function buildFolderTable() {", "syncFolderForm = function () {")
+        self.assertEqual(re.findall(r'head\("([^"]+)"', table), ["Folder", "Tracked", "Sensitive", "Last sync"])
+        # The same word and the same lock as Always Blocked in Stage 1.
+        self.assertIn('[icon("lock"), "Blocked", info("Blocked files", BLOCKED_INFO)]', table)
+        self.assertIn("The same rule as Always Blocked in Stage 1.", _DASHBOARD_JS)
+        self.assertNotIn('"Locked"', _DASHBOARD_JS)
+        # The last row of the table adds a folder.
+        self.assertIn('el("tfoot", null, el("tr", null, foot))', table)
+        self.assertIn('id: "folder-open"', table)
+        self.assertIn('[icon("plus"), "Add folder"]', table)
+        row = _js_block("function folderRow(m) {", "function renderFolders() {")
+        self.assertIn('menuButton("Actions for " + id, [', row)
+        self.assertEqual(re.findall(r'\{ icon: "\w+", text: "([^"]+)"', row), ["Sync mirror", "Remove"])
+        self.assertIn('sure: "Really remove?"', row)
+        self.assertIn("fmtNum(m.locked_secret_files_count)", row)
+        # Remove runs only on the second click.
+        menu = _js_block("function menuButton(", "// ---- Windows over the page")
+        self.assertLess(menu.index("if (it.sure && !armed) { armed = true;"), menu.index("it.run();"))
+        # Auto-mirror is directly below the table, and Sensitive Files comes after it.
+        stage_2 = self.demo[self.demo.index('data-stage="2" aria-labelledby'): self.demo.index('data-stage="3" aria-labelledby')]
+        places = [stage_2.index(f'id="{part}"') for part in ("folders-root", "folder-cards", "strict-allowlist-root")]
+        self.assertEqual(places, sorted(places))
+        self.assertIn('title: "Auto-mirror new folders when you start a chat in them"', _DASHBOARD_JS)
+
+    def test_auto_improve_entity_masker_has_two_clean_lines(self) -> None:
+        masker = _js_block("function buildMasking() {", "syncers.push(function () {")
+        card = masker[masker.index("title: LEARNER_TITLE"):]
+        # Line 1: name, (i) and switch. Line 2: engine, result and Run now.
+        self.assertIn('cls: "auto", setting: "gliner_auto_learn_enabled", info: [LEARNER_HELP], control: learner.toggle,', card)
+        self.assertIn('below: el("div", { class: "sub-line" }, [enginePill("gliner"), learner.facts, learner.run])', card)
+        self.assertIn('plural(Number(g.learned_count || 0), "name", "names") + " learned"', _DASHBOARD_JS)
+        self.assertRegex(self.demo, r"\.sub-line \{ grid-column: 1 / -1;")
+        self.assertRegex(self.demo, r"\.row\.auto \{ grid-template-columns: minmax\(0, 1fr\) auto;")
+
+    def test_sensitive_files_has_its_own_icon_and_browse_opens_one_window(self) -> None:
+        icons = dict(re.findall(r'^    (\w+): "([^"]+)"', _js_block("var ICONS = {", "\n  };"), re.M))
+        self.assertEqual(len({icons[n] for n in ("filelock", "folder", "note", "lock")}), 4)
+        block = _js_block("function buildStrictAllowlist() {", "// ---- Note preview ----")
+        self.assertIn('title: "Sensitive Files", id: "strict-title", icon: "filelock"', block)
+        # The old box and the filler text are gone. Stage 1 already says what is Always Blocked.
+        self.assertNotIn("Normal files go into the Masked Mirror", _DASHBOARD_JS)
+        self.assertNotIn('floor: "values"', block)
+        # Browse is inside the path field.
+        self.assertIn('el("div", { class: "with-btn grow" }, [patInput, browse])', block)
+        self.assertIn('id: "browse-files", "aria-haspopup": "dialog", onclick: function () { openBrowse(patInput.value.trim()); }', block)
+        window_js = _js_block("function openBrowse(text) {", "function buildStrictAllowlist() {")
+        self.assertIn('title: "Browse Folders & Files"', window_js)
+        self.assertIn("explorer.sync(folder);", window_js)
+        self.assertIn('request(controlApiBase + "/mirrors/files?project=" + encodeURIComponent(ex.folder)', _js_block("function buildExplorer(input) {", "// The folder names of a masked copy"))
+        # Labels in the window and in Stage 2 use the same function, so one save holds both lists.
+        self.assertEqual(_DASHBOARD_JS.count("mirror_strict_additions: extra })"), 1)
+
+    def test_protection_level_is_in_the_top_bar_and_opens_safety_and_posture(self) -> None:
+        self.assertLess(self.demo.index('id="level-chip"'), self.demo.index('role="tablist"'))
+        level = _js_block("function syncLevel() {", "// ---- Activity: threads ----")
+        self.assertIn("return x.posture === ctrl.settings.posture;", level)
+        self.assertIn('p ? p.title : "Custom"', level)
+        self.assertNotIn("save(", level)
+        self.assertIn('byId("level-chip").addEventListener("click", function () { openAdvanced("danger"); });', _DASHBOARD_JS)
+        self.assertRegex(self.demo, r'<h[23] id="danger-title"[^>]*>Safety &amp; Posture</h[23]>')
+
+    def test_todo_strip_is_empty_until_something_waits(self) -> None:
+        self.assertIn('<section id="todo" class="todo" aria-label="To do" hidden></section>', self.demo)
+        self.assertNotIn('id="tips"', self.demo)
+        self.assertNotIn("Tips &", self.demo)
+        strip = _js_block("function renderTodo() {", "// ---- Protection level in the top bar ----")
+        self.assertIn("box.hidden = !items.length;", strip)
+        window_js = _js_block("function openSafeEdits() {", "// Each item says what waits")
+        # You see each change first. Apply runs the normal checks, and this window can never force.
+        self.assertIn("diffBox(f)", window_js)
+        self.assertIn('decideEdit(id, "apply", false)', window_js)
+        self.assertNotIn("true); }", window_js)
+        self.assertIn("{ canForce: false }", window_js)
+        self.assertIn("live.proposals.items.filter(safeEdit)", window_js)
+
+    def test_only_a_simple_edit_that_shows_in_full_counts_as_safe(self) -> None:
+        self._node(
+            _js_block("function safeEdit(p) {", "// Shows the changes of the safe edits"),
+            'const f = (more) => Object.assign({ relpath: "a.md", action: "modified", file_mode: 0o644, has_conflict: false, unified_diff: "+one" }, more);',
+            "const safe = (...files) => safeEdit({ files: files });",
+            "assert.strictEqual(safe(f()), true);",
+            'assert.strictEqual(safe(f(), f({ action: "added" })), true);',
+            "assert.strictEqual(safe(f(), f({ has_conflict: true })), false);",
+            'assert.strictEqual(safe(f({ action: "deleted" })), false);',
+            "assert.strictEqual(safe(f({ file_mode: 0o755 })), false);",
+            'assert.strictEqual(safe(f({ unified_diff: "" })), false);',
+            'assert.strictEqual(safe(f({ unified_diff: "+".repeat(16384) })), false);',
+            "assert.strictEqual(safe(null), false);",
+            "assert.strictEqual(safeEdit({ files: [] }), false);",
+            "assert.strictEqual(safeEdit({}), false);",
+        )
+        self.assertEqual(proxy_module.DEFAULT_MAX_PROPOSAL_DIFF_CHARS, 16384)
+
+    def test_stages_fold_and_keep_a_one_line_status(self) -> None:
+        for number in range(1, 8):
+            self.assertIn(f'aria-expanded="true" aria-controls="stage-{number}-body"', self.demo)
+            self.assertIn(f'<span id="stage-{number}-sum" class="stage-sum"></span>', self.demo)
+        self.assertIn('id="fold-all" class="btn-quiet" type="button">Fold all</button>', self.demo)
+        folds = _js_block("// ---- Folded stages and the map ----", "// On a phone the map starts closed")
+        self.assertIn('writePref("privacy-shield-folds"', folds)
+        self.assertIn('"Expand all" : "Fold all"', folds)
+        # A browser that blocks storage must not stop the page, and a broken value folds nothing.
+        self.assertEqual(_DASHBOARD_JS.count("window.localStorage"), 2)
+        prefs = _js_block("function readPref(key) {", "// Children can be nodes")
+        self.assertEqual(prefs.count("try {"), 2)
+        load = folds[folds.index("var folded = Object.create(null);"): folds.index("function fold(list, shut) {")]
+        for saved, expected in (("null", "[]"), ('"[2,5]"', '["2","5"]'), ('"{broken"', "[]"), ('"[0,9,\\"constructor\\",\\"__proto__\\",3]"', '["3"]')):
+            self._node(
+                "var STAGES = [null, {}, {}, {}, {}, {}, {}, {}];", f"function readPref() {{ return {saved}; }}", load,
+                f"assert.deepStrictEqual(Object.keys(folded), {expected});",
+            )
+
+    def test_overview_rail_is_wider_and_the_page_is_one_column_on_a_phone(self) -> None:
+        rails = re.findall(r"\.workbench \{ (?:display: grid; )?grid-template-columns: ([^;]+);", self.demo)
+        width = re.fullmatch(r"(\d+)px minmax\(0, 1fr\)", rails[0])
+        assert width is not None
+        self.assertTrue(420 <= int(width[1]) <= 440, rails[0])
+        self.assertEqual(rails[-1], "minmax(0, 1fr)")
+
+    def test_activity_shows_one_view_at_a_time(self) -> None:
+        self.assertEqual(re.findall(r'data-view="(\w+)" type="button">([^<]+)<', self.demo), [("threads", "Threads"), ("charts", "Charts"), ("log", "Audit log")])
+        self.assertEqual(re.findall(r'data-view-panel="(\w+)"[^>]*?( hidden)?>', self.demo), [("threads", ""), ("charts", " hidden"), ("log", " hidden")])
+        self.assertIn('p.hidden = p.getAttribute("data-view-panel") !== activityView;', _DASHBOARD_JS)
+
+    def test_demo_shows_the_desktop_driver_before_and_after_setup(self) -> None:
+        caps = _page_payload(self.demo)["control_state"]["capabilities"]
+        self.assertFalse(caps["desktop_driver"]["available"])
+        self.assertIn("desktop_driver", _js_block("function demoAnswer(", "// ---- Page ----"))
 
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
@@ -2214,14 +2473,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
         for label in (
             "Agent Engine",
             "Portable Loop",
-            "Native Antigravity (Fast)",
-            "Auto (Recommended)",
+            "Native Antigravity",
             "What to do with Sensitive Files",
-            "Block (never send)",
+            "Never sent to any AI",
             "Private AI Model (TEE)",
             "Frontier AI (masked)",
             "Ask each time",
-            "Auto-send (masked)",
+            "Auto-send",
             "Review & Apply",
             "Local Review Agent",
             "Sensitive Files",
