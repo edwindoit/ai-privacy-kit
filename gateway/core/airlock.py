@@ -2115,10 +2115,10 @@ class SessionVault:
         try:
             yield
         finally:
-            try:
-                stack.remove(pin_set)
-            except ValueError:
-                pass
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] is pin_set:
+                    del stack[idx]
+                    break
             with self._lock:
                 for real_val in pin_set:
                     rc = self._pinned_refcounts.get(real_val, 0)

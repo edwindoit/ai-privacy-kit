@@ -1940,6 +1940,74 @@ class SessionHmacAndBoundedLruTests(unittest.TestCase):
         self.assertLessEqual(vault.size, 10)
         self.assertEqual(vault._pinned_refcounts, {})
 
+    def test_pin_active_turn_nested_multi_segment_identity_removal(self) -> None:
+        # Regression: nested pin_active_turn() must pop its own pin_set by identity (`is`),
+        # never by value (`list.remove`), otherwise an inner segment whose set equals the
+        # outer set (0 entities -> both empty, or 1 entity -> both {e0}) pops the outer set
+        # and leaks the inner pin_set permanently on the thread-local stack and refcounts.
+        emails = [f"nested{i:02d}@example.org" for i in range(12)]
+
+        # 1. Direct SessionVault nested pin_active_turn() for both 0 + 12 and 1 + 11 segments.
+        for first_count in (0, 1):
+            vault = SessionVault(
+                f"sess-nested-vault-{first_count}",
+                mode="typed_token",
+                token_id_mode="session_hmac",
+                max_entries=10,
+            )
+            seg1 = emails[:first_count]
+            seg2 = emails[first_count:]
+            masks: dict[str, str] = {}
+            with vault.pin_active_turn():
+                with vault.pin_active_turn():
+                    for em in seg1:
+                        masks[em] = vault.get_or_create(em, "EMAIL")
+                with vault.pin_active_turn():
+                    for em in seg2:
+                        masks[em] = vault.get_or_create(em, "EMAIL")
+                # While outer pin_active_turn() is still active, all 12 entries remain pinned.
+                self.assertEqual(vault.size, 12)
+                for em, tok in masks.items():
+                    self.assertEqual(vault.lookup_mask(em), tok)
+                    self.assertEqual(vault.lookup_real(tok), em)
+
+            self.assertLessEqual(vault.size, 10)
+            self.assertEqual(vault._pinned_refcounts, {})
+            self.assertEqual(getattr(vault._thread_pins, "stack", []), [])
+
+        # 2. Multi-segment AirlockSession.mask() inside an outer pin_active_turn()
+        #    (0 + 12 and 1 + 11 entities) in both typed_token and plausible_surrogate modes.
+        for mode in ("typed_token", "plausible_surrogate"):
+            for first_count in (0, 1):
+                sess = AirlockSession(
+                    f"sess-nested-mask-{mode}-{first_count}",
+                    config=AirlockConfig(
+                        mode=mode,
+                        token_id_mode="session_hmac",
+                        max_vault_entries=10,
+                    ),
+                )
+                seg1_text = (
+                    "You are a concise assistant."
+                    if first_count == 0
+                    else f"Primary contact: {emails[0]}."
+                )
+                seg2_text = "Recipients: " + ", ".join(emails[first_count:]) + "."
+                with sess.vault.pin_active_turn():
+                    r1 = sess.mask(seg1_text)
+                    r2 = sess.mask(seg2_text)
+                    combined_masked = f"{r1.masked_text} {r2.masked_text}"
+                    for em in emails:
+                        self.assertNotIn(em, combined_masked)
+                    rehydrator = sess.new_stream_rehydrator()
+                    restored = rehydrator.feed(combined_masked) + rehydrator.finish()
+                    for em in emails:
+                        self.assertIn(em, restored)
+
+                self.assertLessEqual(sess.vault.size, 10)
+                self.assertEqual(sess.vault._pinned_refcounts, {})
+                self.assertEqual(getattr(sess.vault._thread_pins, "stack", []), [])
+
     def test_session_permuted_pools_skipped_for_session_hmac_and_typed_token(self) -> None:
         v_hmac_typed = SessionVault("s1", mode="typed_token", token_id_mode="session_hmac")
         v_hmac_surr = SessionVault("s2", mode="plausible_surrogate", token_id_mode="session_hmac")

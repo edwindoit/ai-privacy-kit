@@ -8446,6 +8446,156 @@ class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
                 self.assertLessEqual(sess_obj.vault.size, 10)
                 self.assertEqual(sess_obj.vault._pinned_refcounts, {})
 
+    def test_nested_pin_active_turn_multi_segment_anthropic_messages(self) -> None:
+        # Regression: POST /v1/messages with multiple masked segments enters nested
+        # pin_active_turn() calls (outer turn pin + inner AirlockSession.mask() per segment).
+        # Both (boilerplate system + 12-email user: 0 + 12) and (multi-message: 1 + 11)
+        # must cleanly rehydrate all 12 emails and leave vault.size <= 10,
+        # _pinned_refcounts == {}, and the request handler thread's pin stack empty.
+        emails = [f"multi{i:02d}@example.org" for i in range(12)]
+
+        class _MultiSegEchoDispatcher:
+            def __init__(self) -> None:
+                self.requests: list[UpstreamRequest] = []
+                self.captured_pin_stacks: list[list[set[str]]] = []
+                self.srv: PrivacyProxyServer | None = None
+                self.session_header: str = ""
+
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                self.requests.append(request)
+                assert self.srv is not None
+                sess_obj, _ = self.srv._state.sessions.get_or_create(self.session_header)
+                stack = getattr(sess_obj.vault._thread_pins, "stack", None)
+                self.captured_pin_stacks.append(stack if stack is not None else [])
+                parts: list[str] = []
+                if request.system:
+                    parts.append(request.system)
+                parts.extend(m["content"] for m in request.messages)
+                combined = " | ".join(parts)
+                if not request.stream:
+                    return UpstreamResult(
+                        provider_id="mock-upstream",
+                        model=request.model,
+                        content=f"ECHO: {combined}",
+                        input_tokens=64,
+                        output_tokens=64,
+                        actual_cost_usd=0.0005,
+                    )
+                chunks: list[Any] = [(0, combined[i : i + 9]) for i in range(0, len(combined), 9)]
+                return UpstreamResult(
+                    provider_id="mock-upstream",
+                    model=request.model,
+                    content="",
+                    chunks=chunks,
+                    input_tokens=64,
+                    output_tokens=64,
+                    actual_cost_usd=0.0005,
+                )
+
+        scenarios: tuple[tuple[str, dict[str, Any]], ...] = (
+            (
+                "system_plus_12",
+                {
+                    "system": "You are a helpful, concise assistant.",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Notify all twelve contacts: " + ", ".join(emails) + ".",
+                        }
+                    ],
+                },
+            ),
+            (
+                "multi_msg_1_plus_11",
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"Primary contact: {emails[0]}.",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "Remaining contacts: " + ", ".join(emails[1:]) + ".",
+                        },
+                    ],
+                },
+            ),
+        )
+
+        for scenario_name, body_fields in scenarios:
+            for stream_flag in (False, True):
+                disp = _MultiSegEchoDispatcher()
+                cfg = ProxyConfig(
+                    host="127.0.0.1",
+                    port=0,
+                    airlock_mode="typed_token",
+                    max_vault_entries=10,
+                    audit_ledger_path=self.root
+                    / f"nested_pin_{scenario_name}_{int(stream_flag)}.jsonl",
+                )
+                with PrivacyProxyServer(
+                    cfg, availability=_default_availability(), dispatcher=disp
+                ) as srv:
+                    sess_hdr = f"sess_nested_{scenario_name}_{int(stream_flag)}_012345"
+                    disp.srv = srv
+                    disp.session_header = sess_hdr
+                    req_body: dict[str, Any] = {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "stream": stream_flag,
+                        **body_fields,
+                    }
+                    st, _, raw = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/messages",
+                        headers={"X-Privacy-Session-Id": sess_hdr},
+                        body=json.dumps(req_body).encode("utf-8"),
+                    )
+                    self.assertEqual(
+                        st,
+                        200,
+                        f"Unexpected failure for {scenario_name} stream={stream_flag}: {raw!r}",
+                    )
+
+                    # Outbound segments masked all 12 emails.
+                    req = disp.requests[0]
+                    outbound_all = (req.system or "") + " " + " ".join(
+                        m["content"] for m in req.messages
+                    )
+                    for em in emails:
+                        self.assertNotIn(em, outbound_all)
+
+                    # Rehydrated response contains all 12 original emails.
+                    if not stream_flag:
+                        resp_obj = json.loads(raw.decode("utf-8"))
+                        reply_text = resp_obj["content"][0]["text"]
+                    else:
+                        sse_events = _parse_sse_events(raw)
+                        pieces: list[str] = []
+                        for ev_name, data_str in sse_events:
+                            if ev_name == "content_block_delta":
+                                obj = json.loads(data_str)
+                                pieces.append(obj["delta"]["text"])
+                        reply_text = "".join(pieces)
+
+                    for em in emails:
+                        self.assertIn(
+                            em,
+                            reply_text,
+                            f"Missing rehydrated email {em} for {scenario_name} stream={stream_flag}",
+                        )
+
+                    # After turn completion, vault is trimmed <= 10, refcounts are empty,
+                    # and the handler thread's pin stack is completely drained.
+                    sess_obj, _ = srv._state.sessions.get_or_create(sess_hdr)
+                    self.assertLessEqual(sess_obj.vault.size, 10)
+                    self.assertEqual(sess_obj.vault._pinned_refcounts, {})
+                    self.assertEqual(len(disp.captured_pin_stacks), 1)
+                    self.assertEqual(disp.captured_pin_stacks[0], [])
+                    self.assertEqual(getattr(sess_obj.vault._thread_pins, "stack", []), [])
+
     def test_duplicate_header_rejection_and_length_prefixed_hmac_framing(self) -> None:
         # 1. _lookup_header_ci rejects when ANY duplicate header fails _clean_client_session_meta.
         msg_valid_dup = email.message.Message()
