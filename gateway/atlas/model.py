@@ -554,6 +554,36 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Pairs with `core/airlock.py` structured detectors and optional `extra_known_names` for domain-specific rare names"],
     },
     {
+        "id": "core/entity_seeder.py",
+        "rel_path": "core/entity_seeder.py",
+        "name": "Portable Stdlib Local Entity Seeder",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency deterministic local entity seeder (`EntitySeedManager`) extracting "
+            "high-precision person and organization names read-only from local git repositories, "
+            "Markdown/Obsidian vaults, read-only SQLite databases, and `.vcf`/`.csv` contact files "
+            "with `person_scorer.py` anti-lexicon guardrails, cheap incremental fingerprints, "
+            "lock-free atomic `SeedSnapshot` swaps, and optional `0600`/AEAD local persistence."
+        ),
+        "inputs": [
+            "Read-only local `SeedSourceSpec` entries (`git`, `markdown_vault`, `sqlite`, `contacts`)",
+            "Optional external learned names (`merge_known_entities`) and separated `MirrorKeyStore`",
+        ],
+        "outputs": [
+            "Immutable `SeedSnapshot` (`names`, `orgs`, opaque fingerprints) & `SeedExtractionResult`",
+            "Metadata-only `to_audit_dict()` (counts & SHA-256 path hashes only) and optional `0600` `.json`/`.enc` state",
+        ],
+        "guarantees": [
+            "100% Python stdlib runtime; zero network calls and strictly read-only SQLite (`?mode=ro&immutable=1` + `PRAGMA query_only = ON` + authorizer) leaving source DB bytes and mtimes untouched",
+            "Enforces `person_scorer.py` anti-lexicon, code/URL/path/bot rejection, and strict `>= 5`-char non-particle/non-ambiguous derived-part guardrails to prevent false-positive masking",
+            "Refuses symlinks via `open_parent_dir_nofollow` + `O_NOFOLLOW | O_NONBLOCK`, enforces `0700`/`0600` via descriptor `os.fchmod` (zero pathname `os.chmod`), and never exposes raw names or paths in audit output",
+        ],
+        "caveats": ["Encrypted `.enc` persistence requires optional `cryptography` and a separated `MirrorKeyStore`"],
+    },
+    {
         "id": "core/wire_remap.py",
         "rel_path": "core/wire_remap.py",
         "name": "Per-Session Wire-Edge Token Remapper",
