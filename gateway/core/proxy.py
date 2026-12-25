@@ -91,6 +91,7 @@ from .contracts import (
 )
 from .control_center import (
     CONTROL_CENTER_SCHEMA_VERSION,
+    CURATED_ZDR_TEE_MODELS,
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
@@ -98,6 +99,7 @@ from .control_center import (
     LOCKED_SAFETY_INVARIANTS,
     NORMIE_PRESETS,
     POSTURE_PRESETS,
+    RECOMMENDED_TEE_MODEL,
     TUNABLE_ENTITY_LABELS,
     apply_settings_custom_strip,
     build_privacy_advisor_payload,
@@ -121,9 +123,11 @@ from .masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
     ProjectPseudonymStore,
+    SENSITIVE_REASON_LABELS,
     STANDARD_SENSITIVE_HOME_RELDIRS,
     StagedProposal,
     StagedProposalStore,
+    VALID_SENSITIVE_REASONS,
     _is_hard_locked_secret_file,
     _is_subpath,
     _matches_strict_allowlist,
@@ -391,6 +395,21 @@ _STRICT_GROUP_TOKENS: dict[str, frozenset[str]] = {
         }
     ),
 }
+_STRICT_REASON_TO_GROUP: Mapping[str, str] = {
+    "blood_dosage": "health",
+    "clinical_terms": "health",
+    "tax_finance": "tax_payroll",
+    "iban": "tax_payroll",
+    "payment_card": "tax_payroll",
+    "legal_hr": "legal_hr",
+    "national_id": "legal_hr",
+    "hard_secret": "legal_hr",
+    "personal_note": "personal",
+}
+DEFAULT_MIRROR_FILES_LIMIT = 60
+MAX_MIRROR_FILES_LIMIT = 200
+MAX_MIRROR_FILES_QUERY_CHARS = 120
+MAX_MIRROR_FILES_FOLDERS = 100
 _FORBIDDEN_EXACT_SYSTEM_DIRS: frozenset[str] = frozenset(
     {
         "/",
@@ -866,10 +885,12 @@ def _sanitize_gliner_status(
     *,
     has_run_fn: bool,
     is_running: bool,
+    enabled: bool = True,
 ) -> dict[str, Any]:
     """Return strict allowlisted GLiNER learner metadata (zero paths or entity names)."""
     if not isinstance(raw, Mapping):
         return {
+            "enabled": bool(enabled),
             "installed": False,
             "scheduled": False,
             "last_run_at": "",
@@ -884,6 +905,7 @@ def _sanitize_gliner_status(
     provider_allows = raw_can_run if isinstance(raw_can_run, bool) else True
     can_run = bool(installed and has_run_fn and not is_running and provider_allows)
     out: dict[str, Any] = {
+        "enabled": bool(enabled),
         "installed": installed,
         "scheduled": scheduled,
         "last_run_at": last_run_at,
@@ -1046,7 +1068,12 @@ def _classify_strict_group(relpath: str) -> str:
     return "other"
 
 
-def _group_strict_paths(relpaths: Sequence[str], *, max_items: int = 2000) -> dict[str, list[str]]:
+def _group_strict_paths(
+    relpaths: Sequence[str],
+    *,
+    reasons: Mapping[str, str] | None = None,
+    max_items: int = 2000,
+) -> dict[str, list[str]]:
     buckets: dict[str, list[str]] = {k: [] for k in _STRICT_GROUP_ORDER}
     seen: set[str] = set()
     for raw in relpaths:
@@ -1059,7 +1086,18 @@ def _group_strict_paths(relpaths: Sequence[str], *, max_items: int = 2000) -> di
         if norm in seen:
             continue
         seen.add(norm)
-        buckets[_classify_strict_group(norm)].append(norm)
+        raw_reason: Any = None
+        if isinstance(reasons, Mapping):
+            raw_reason = reasons.get(norm)
+            if raw_reason is None and str(raw) in reasons:
+                raw_reason = reasons.get(str(raw))
+        reason_code = (
+            raw_reason.strip()
+            if isinstance(raw_reason, str) and raw_reason.strip() in VALID_SENSITIVE_REASONS
+            else ""
+        )
+        group = _STRICT_REASON_TO_GROUP.get(reason_code) or _classify_strict_group(norm)
+        buckets[group].append(norm)
     out: dict[str, list[str]] = {}
     for group in _STRICT_GROUP_ORDER:
         if buckets[group]:
@@ -2985,6 +3023,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/models/probe",
             "/v1/control/mirrors",
             "/v1/control/mirrors/preview",
+            "/v1/control/mirrors/files",
             "/v1/control/proposals",
         ):
             return "GET"
@@ -3552,7 +3591,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             out["version"] = clean_ver
         return out
 
-    def _build_gliner_learner_capability(self) -> dict[str, Any]:
+    def _build_gliner_learner_capability(self, *, enabled: bool = True) -> dict[str, Any]:
         is_running = bool(self._state.gliner_running or self._state.gliner_run_lock.locked())
         has_run_fn = self._state.gliner_run_fn is not None
         provider = self._state.gliner_status_provider
@@ -3561,6 +3600,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 None,
                 has_run_fn=has_run_fn,
                 is_running=is_running,
+                enabled=enabled,
             )
         try:
             raw = provider()
@@ -3569,11 +3609,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 None,
                 has_run_fn=has_run_fn,
                 is_running=is_running,
+                enabled=enabled,
             )
         return _sanitize_gliner_status(
             raw,
             has_run_fn=has_run_fn,
             is_running=is_running,
+            enabled=enabled,
         )
 
     def _build_capabilities_payload(
@@ -3586,7 +3628,74 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             refresh_browser_driver=refresh_browser_driver,
         )
         desktop_driver = self._build_desktop_driver_capability()
-        gliner_learner = self._build_gliner_learner_capability()
+        gliner_learner = self._build_gliner_learner_capability(
+            enabled=bool(settings.gliner_auto_learn_enabled),
+        )
+        chat_url = _scrub_local_model_url(settings.local_chat_url)
+        chat_model = self._scrub_activity_field(settings.local_chat_model, max_length=64)
+        vision_url = _scrub_local_model_url(settings.local_vision_url)
+        vision_model = self._scrub_activity_field(settings.local_vision_model, max_length=64)
+        zdr_model = self._scrub_activity_field(settings.openweight_zdr_model, max_length=128)
+        zdr_tee_verified = zdr_model.lower().endswith(":tee")
+        cloud_model = self._scrub_activity_field(settings.default_cloud_target, max_length=64)
+        model_roles = [
+            {
+                "id": "local_chat_sensitive",
+                "title": "Local Chat & Sensitive Files",
+                "scope": "local",
+                "enabled": True,
+                "active_model": chat_model,
+                "endpoint_url": chat_url,
+                "tee_verified": False,
+                "zero_cloud_egress": True,
+                "summary": "Handles local-only chat and STRICT personal, health, and finance files with 0 cloud bytes.",
+            },
+            {
+                "id": "private_ai_tee",
+                "title": "Private AI Model (TEE)",
+                "scope": "zdr_tee",
+                "enabled": bool(settings.openweight_zdr_enabled),
+                "active_model": zdr_model,
+                "recommended_tee_model": RECOMMENDED_TEE_MODEL,
+                "tee_verified": zdr_tee_verified,
+                "zero_cloud_egress": False,
+                "summary": "Hardware-encrypted confidential compute (TEE) and Zero-Data-Retention open-weight inference.",
+            },
+            {
+                "id": "local_vision_ocr",
+                "title": "Local Vision / OCR",
+                "scope": "local",
+                "enabled": bool(settings.enable_ocr_fallback or settings.local_vision_url),
+                "active_model": vision_model,
+                "endpoint_url": vision_url,
+                "tee_verified": False,
+                "zero_cloud_egress": True,
+                "summary": "Reads screenshots and documents locally with 0 raw pixels sent to cloud.",
+            },
+            {
+                "id": "auto_improve_entity_masker",
+                "title": "Auto-improve Entity Masker",
+                "scope": "local",
+                "enabled": bool(settings.gliner_auto_learn_enabled),
+                "active_model": "local-gliner",
+                "installed": bool(gliner_learner.get("installed", False)),
+                "scheduled": bool(gliner_learner.get("scheduled", False)),
+                "learned_count": _safe_nonneg_int(gliner_learner.get("learned_count", 0)),
+                "tee_verified": False,
+                "zero_cloud_egress": True,
+                "summary": "Local GLiNER entity masker learning new private names on-device.",
+            },
+            {
+                "id": "frontier_agents_subagents",
+                "title": "Frontier Agents & Subagents",
+                "scope": "masked_cloud",
+                "enabled": not is_local_only_lockdown(settings),
+                "active_model": cloud_model,
+                "tee_verified": cloud_model.lower().endswith(":tee"),
+                "zero_cloud_egress": False,
+                "summary": "Airlock-masked frontier reasoning and OS-sandboxed mirror coding agents.",
+            },
+        ]
         return {
             "live_setup_enabled": True,
             "mirrors_configured": self._state.mirrors_root is not None,
@@ -3600,11 +3709,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "backends": ["duckduckgo", "searxng", "brave"],
             },
             "local_models": {
-                "chat_url": _scrub_local_model_url(settings.local_chat_url),
-                "chat_model": self._scrub_activity_field(settings.local_chat_model, max_length=64),
-                "vision_url": _scrub_local_model_url(settings.local_vision_url),
-                "vision_model": self._scrub_activity_field(settings.local_vision_model, max_length=64),
+                "chat_url": chat_url,
+                "chat_model": chat_model,
+                "vision_url": vision_url,
+                "vision_model": vision_model,
             },
+            "recommended_tee_model": RECOMMENDED_TEE_MODEL,
+            "tee_models": [dict(m) for m in CURATED_ZDR_TEE_MODELS],
+            "model_roles": model_roles,
             "gliner_learner": gliner_learner,
         }
 
@@ -3633,6 +3745,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if not clean_pid:
             return None
         strict_files: list[str] = []
+        raw_strict_reasons: dict[str, str] = {}
         state_dir = Path(entry.state_dir)
         map_path = state_dir / ProjectPseudonymStore.FILENAME
         try:
@@ -3640,10 +3753,21 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if not stat.S_ISLNK(mst.st_mode) and stat.S_ISREG(mst.st_mode):
                 pstore = ProjectPseudonymStore.load(state_dir, entry.project_id)
                 strict_files = list(pstore.strict_excluded_files())
+                raw_strict_reasons = pstore.strict_excluded_reasons()
         except Exception:
             strict_files = []
-        strict_groups = _group_strict_paths(strict_files)
+            raw_strict_reasons = {}
+        strict_groups = _group_strict_paths(strict_files, reasons=raw_strict_reasons)
         flat_strict = sorted(p for items in strict_groups.values() for p in items)
+        strict_reasons = {
+            p: (
+                raw_strict_reasons[p]
+                if isinstance(raw_strict_reasons.get(p), str)
+                and raw_strict_reasons[p] in VALID_SENSITIVE_REASONS
+                else "sensitive_content"
+            )
+            for p in flat_strict
+        }
         last_sync = _sanitize_iso8601_timestamp(entry.last_sync_at)
         pending_count = int((pending_diffs_by_project or {}).get(clean_pid, 0))
         locked_secret_count = max(
@@ -3659,6 +3783,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "locked_secret_files_count": locked_secret_count,
             "strict_groups": strict_groups,
             "strict_excluded_files": flat_strict,
+            "strict_reasons": strict_reasons,
             "pending_diffs": _safe_nonneg_int(pending_count),
             "last_sync_at": last_sync,
             "status": "ready" if last_sync else "onboarded",
@@ -4823,6 +4948,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     mode=mode,
                     exclude_strict=ctrl_settings.mirror_exclude_strict,
                     strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+                    strict_additions=ctrl_settings.mirror_strict_additions,
                     custom_strip_terms=ctrl_settings.custom_strip_terms,
                     disabled_mask_labels=airlock_cfg.disabled_mask_labels,
                     permanent_strip_labels=airlock_cfg.permanent_strip_labels,
@@ -4854,6 +4980,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "locked_secret_files_count": _safe_nonneg_int(report.entry.blocked_files_count),
             "strict_groups": {},
             "strict_excluded_files": [],
+            "strict_reasons": {},
             "pending_diffs": 0,
             "last_sync_at": _sanitize_iso8601_timestamp(report.entry.last_sync_at),
             "status": "ready",
@@ -4902,6 +5029,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             airlock_mode=stored_airlock_mode,
             exclude_strict=ctrl_settings.mirror_exclude_strict,
             strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+            strict_additions=ctrl_settings.mirror_strict_additions,
             custom_strip_terms=ctrl_settings.custom_strip_terms,
             disabled_mask_labels=airlock_cfg.disabled_mask_labels,
             permanent_strip_labels=airlock_cfg.permanent_strip_labels,
@@ -5178,7 +5306,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         ctrl_settings = self._state.control_store.get()
         is_allowlisted = _matches_strict_allowlist(norm_rel, ctrl_settings.mirror_strict_allowlist)
-        is_strict = classify_note_sensitivity(norm_rel, content) == SensitivityLevel.STRICT
+        is_manual_sensitive = bool(
+            not is_allowlisted
+            and ctrl_settings.mirror_strict_additions
+            and _matches_strict_allowlist(norm_rel, ctrl_settings.mirror_strict_additions)
+        )
+        is_strict = classify_note_sensitivity(norm_rel, content) == SensitivityLevel.STRICT or is_manual_sensitive
         if not is_strict:
             try:
                 pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
@@ -5197,6 +5330,245 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "truncated": truncated,
                 "is_strict": is_strict,
                 "is_allowlisted": is_allowlisted,
+            },
+        )
+
+    def _handle_get_mirrors_files(self, query: str) -> None:
+        # Strictly loopback-only or authenticated private Tailscale tailnet (blocks Funnel/untrusted).
+        self._enforce_loopback_only()
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+
+        qs = urllib.parse.parse_qs(query, keep_blank_values=True)
+        proj_vals = qs.get("project") or []
+        if len(proj_vals) != 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_project_id",
+                "Query parameter 'project' is required (single value).",
+            )
+        project_id = _validate_mirror_project_id_strict(proj_vals[0], field_name="project")
+        limit = self._parse_optional_int_query(
+            qs,
+            "limit",
+            default=DEFAULT_MIRROR_FILES_LIMIT,
+            lo=1,
+            hi=MAX_MIRROR_FILES_LIMIT,
+            error_code="invalid_limit",
+        )
+
+        q_vals = qs.get("q") or []
+        if len(q_vals) > 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_query",
+                "Duplicate 'q' query parameters are not permitted.",
+            )
+        q_raw = q_vals[0] if q_vals else ""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in q_raw):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_query",
+                "Control characters are not permitted in 'q'.",
+            )
+        q_clean = q_raw.strip()
+        if len(q_clean) > MAX_MIRROR_FILES_QUERY_CHARS:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_query",
+                f"Query parameter 'q' exceeds {MAX_MIRROR_FILES_QUERY_CHARS} characters.",
+            )
+        q_lower = q_clean.lower()
+
+        pref_vals = qs.get("prefix") or []
+        if len(pref_vals) > 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_prefix",
+                "Duplicate 'prefix' query parameters are not permitted.",
+            )
+        prefix_clean = ""
+        if pref_vals and pref_vals[0].strip():
+            raw_pref = pref_vals[0].strip()
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pref):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Control characters are not permitted in 'prefix'.",
+                )
+            if len(raw_pref) > 260:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Query parameter 'prefix' exceeds 260 characters.",
+                )
+            if raw_pref.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", raw_pref):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Absolute paths are not permitted in 'prefix'.",
+                )
+            norm_pref = raw_pref.replace("\\", "/")
+            if any(part == ".." for part in norm_pref.split("/")):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Parent traversal '..' is not permitted in 'prefix'.",
+                )
+            if norm_pref.endswith("/**"):
+                norm_pref = norm_pref[:-3]
+            norm_pref = norm_pref.rstrip("/")
+            if not norm_pref:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Query parameter 'prefix' is invalid.",
+                )
+            try:
+                prefix_clean = _validate_safe_relpath(norm_pref, label="prefix")
+            except MirrorSecurityError as exc:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_prefix", self._scrub_warning(exc)
+                ) from exc
+            if any(part.lower() == ".git" for part in prefix_clean.split("/")):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_prefix",
+                    "Refusing '.git' prefix.",
+                )
+
+        try:
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                entry = reg.get(project_id)
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_registry_error", self._scrub_warning(exc)
+            ) from exc
+        if entry is None:
+            raise _HttpRequestError(
+                404, "not_found", "mirror_not_found", "Onboarded mirror project not found."
+            )
+
+        manifest: dict[str, Any] = {}
+        state_dir = Path(entry.state_dir)
+        map_path = state_dir / ProjectPseudonymStore.FILENAME
+        try:
+            mst = os.lstat(map_path)
+            if not stat.S_ISLNK(mst.st_mode) and stat.S_ISREG(mst.st_mode):
+                pstore = ProjectPseudonymStore.load(state_dir, entry.project_id)
+                manifest = dict(pstore.file_manifest)
+        except FileNotFoundError:
+            manifest = {}
+        except (MirrorSecurityError, MirrorConflictError, ContractValidationError, OSError) as exc:
+            raise _HttpRequestError(
+                500, "internal_error", "mirror_store_error", self._scrub_warning(exc)
+            ) from exc
+
+        ctrl_settings = self._state.control_store.get()
+        allowlist = ctrl_settings.mirror_strict_allowlist
+        additions = ctrl_settings.mirror_strict_additions
+
+        total_files = 0
+        folder_counts: dict[str, list[int]] = {}
+        matched_files: list[dict[str, Any]] = []
+
+        for raw_rel in sorted(manifest.keys()):
+            meta = manifest.get(raw_rel)
+            try:
+                norm_rel = _validate_safe_relpath(str(raw_rel), label="manifest relpath")
+            except MirrorSecurityError:
+                continue
+            parts = norm_rel.split("/")
+            if any(part.lower() == ".git" for part in parts):
+                continue
+            raw_reason = meta.get("strict_reason") if isinstance(meta, Mapping) else None
+            if _is_hard_locked_secret_file(norm_rel) or raw_reason == "hard_secret":
+                continue
+
+            total_files += 1
+            is_sensitive = bool(isinstance(meta, Mapping) and meta.get("excluded_strict", False))
+            if is_sensitive:
+                reason = (
+                    raw_reason
+                    if isinstance(raw_reason, str) and raw_reason in VALID_SENSITIVE_REASONS
+                    else "sensitive_content"
+                )
+            else:
+                reason = ""
+            manual_normal = bool(allowlist and _matches_strict_allowlist(norm_rel, allowlist))
+            manual_sensitive = bool(
+                not manual_normal and additions and _matches_strict_allowlist(norm_rel, additions)
+            )
+
+            dir_parts = parts[:-1]
+            for depth in range(1, len(dir_parts) + 1):
+                folder_prefix = "/".join(dir_parts[:depth])
+                if prefix_clean and not (
+                    folder_prefix == prefix_clean or folder_prefix.startswith(prefix_clean + "/")
+                ):
+                    continue
+                bucket = folder_counts.get(folder_prefix)
+                if bucket is None:
+                    folder_counts[folder_prefix] = [1, 1 if is_sensitive else 0]
+                else:
+                    bucket[0] += 1
+                    if is_sensitive:
+                        bucket[1] += 1
+
+            if prefix_clean and not (
+                norm_rel == prefix_clean or norm_rel.startswith(prefix_clean + "/")
+            ):
+                continue
+            if q_lower and q_lower not in norm_rel.lower():
+                continue
+            if len(matched_files) < limit:
+                matched_files.append(
+                    {
+                        "path": norm_rel,
+                        "is_sensitive": is_sensitive,
+                        "reason": reason,
+                        "manual_sensitive": manual_sensitive,
+                        "manual_normal": manual_normal,
+                    }
+                )
+
+        folders_out = [
+            {
+                "path": f"{fp}/**",
+                "count": counts[0],
+                "sensitive_count": counts[1],
+            }
+            for fp, counts in sorted(
+                folder_counts.items(),
+                key=lambda item: (-item[1][1], item[0]),
+            )[:MAX_MIRROR_FILES_FOLDERS]
+        ]
+
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "project_id": project_id,
+                "total_files": total_files,
+                "folders": folders_out,
+                "files": matched_files,
             },
         )
 
@@ -5828,6 +6200,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_get_mirrors_preview(parsed.query)
                     return
 
+                if route_path == "/v1/control/mirrors/files":
+                    self._handle_get_mirrors_files(parsed.query)
+                    return
+
                 if route_path == "/v1/control/proposals":
                     self._handle_get_proposals()
                     return
@@ -6113,6 +6489,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/models/probe",
                     "/v1/control/mirrors",
                     "/v1/control/mirrors/preview",
+                    "/v1/control/mirrors/files",
                     "/v1/control/proposals",
                 ):
                     raise _HttpRequestError(

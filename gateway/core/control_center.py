@@ -305,6 +305,45 @@ DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
 
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
+RECOMMENDED_TEE_MODEL = "google/gemma-4-31b-it:tee"
+CURATED_ZDR_TEE_MODELS: tuple[dict[str, Any], ...] = (
+    {
+        "id": RECOMMENDED_TEE_MODEL,
+        "label": "Gemma 4 31B (Hardware-encrypted TEE)",
+        "tee_verified": True,
+        "recommended": True,
+        "summary": "Hardware-encrypted confidential compute (TEE) with Zero Data Retention.",
+    },
+    {
+        "id": "deepseek/deepseek-v4-pro",
+        "label": "DeepSeek V4 Pro (ZDR)",
+        "tee_verified": False,
+        "recommended": False,
+        "summary": "Strongest reasoning via Zero-Data-Retention open-weight inference.",
+    },
+    {
+        "id": "z-ai/glm-5.3",
+        "label": "GLM 5.3 (ZDR)",
+        "tee_verified": False,
+        "recommended": False,
+        "summary": "Fast daily balance via Zero-Data-Retention open-weight inference.",
+    },
+    {
+        "id": "deepseek/deepseek-v4.1-flash-1214",
+        "label": "DeepSeek V4.1 Flash (ZDR)",
+        "tee_verified": False,
+        "recommended": False,
+        "summary": "Low-latency budget open-weight ZDR model.",
+    },
+    {
+        "id": "moonshotai/kimi-k3.1-pro",
+        "label": "Kimi K3.1 Pro (ZDR)",
+        "tee_verified": False,
+        "recommended": False,
+        "summary": "Long-context Zero-Data-Retention open-weight model.",
+    },
+)
+
 LOCKED_SAFETY_INVARIANTS: tuple[dict[str, str], ...] = (
     {
         "id": "hard_secret_redaction",
@@ -695,44 +734,48 @@ def _validate_extra_system_prompt(raw: Any) -> str:
     return cleaned
 
 
-def _validate_mirror_strict_allowlist(raw: Any) -> tuple[str, ...]:
-    """Validate bounded relative paths / fnmatch patterns for STRICT mirror exceptions."""
+def _validate_mirror_strict_allowlist(
+    raw: Any,
+    *,
+    field_name: str = "mirror_strict_allowlist",
+) -> tuple[str, ...]:
+    """Validate bounded relative paths / fnmatch patterns for STRICT mirror rules."""
     if raw is None:
         return ()
     if isinstance(raw, str):
         if any((ord(ch) < 32 and ch not in "\r\n") or ord(ch) == 127 for ch in raw):
             raise ControlCenterValidationError(
-                "mirror_strict_allowlist must not contain control characters."
+                f"{field_name} must not contain control characters."
             )
         raw_items: list[str] = [seg.strip() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
     elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
         raw_items = []
         for item in raw:
             if not isinstance(item, str):
-                raise ControlCenterValidationError("mirror_strict_allowlist entries must be strings.")
+                raise ControlCenterValidationError(f"{field_name} entries must be strings.")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
                 raise ControlCenterValidationError(
-                    "mirror_strict_allowlist entries must not contain control characters."
+                    f"{field_name} entries must not contain control characters."
                 )
             cleaned = item.strip()
             if cleaned:
                 raw_items.append(cleaned)
     else:
-        raise ControlCenterValidationError("mirror_strict_allowlist must be a list of relative path patterns.")
+        raise ControlCenterValidationError(f"{field_name} must be a list of relative path patterns.")
 
     if len(raw_items) > MAX_MIRROR_STRICT_ALLOWLIST:
         raise ControlCenterValidationError(
-            f"mirror_strict_allowlist exceeds maximum limit of {MAX_MIRROR_STRICT_ALLOWLIST} entries."
+            f"{field_name} exceeds maximum limit of {MAX_MIRROR_STRICT_ALLOWLIST} entries."
         )
 
     out: list[str] = []
     seen: set[str] = set()
     for entry in raw_items:
         if len(entry) > 260:
-            raise ControlCenterValidationError("mirror_strict_allowlist entry exceeds 260 characters.")
+            raise ControlCenterValidationError(f"{field_name} entry exceeds 260 characters.")
         if entry.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", entry):
             raise ControlCenterValidationError(
-                f"Absolute path is not permitted in mirror_strict_allowlist: {entry!r}."
+                f"Absolute path is not permitted in {field_name}: {entry!r}."
             )
         norm = entry.replace("\\", "/")
         parts: list[str] = []
@@ -741,14 +784,14 @@ def _validate_mirror_strict_allowlist(raw: Any) -> tuple[str, ...]:
                 continue
             if part == "..":
                 raise ControlCenterValidationError(
-                    f"Parent traversal '..' is not permitted in mirror_strict_allowlist: {entry!r}."
+                    f"Parent traversal '..' is not permitted in {field_name}: {entry!r}."
                 )
             parts.append(part)
         if not parts:
-            raise ControlCenterValidationError(f"Invalid mirror_strict_allowlist entry: {entry!r}.")
+            raise ControlCenterValidationError(f"Invalid {field_name} entry: {entry!r}.")
         if parts[0].lower() == ".git":
             raise ControlCenterValidationError(
-                f"'.git' paths are not permitted in mirror_strict_allowlist: {entry!r}."
+                f"'.git' paths are not permitted in {field_name}: {entry!r}."
             )
         clean_pat = "/".join(parts)
         if clean_pat not in seen:
@@ -816,6 +859,7 @@ class ControlCenterSettings:
     mirror_exclude_strict: bool = True
     mirror_auto_onboard_projects: bool = True
     mirror_strict_allowlist: tuple[str, ...] = ()
+    mirror_strict_additions: tuple[str, ...] = ()
     strict_file_policy: str = "auto_local"
     reconciler_review_mode: str = "auto"
     sandbox_allow_edits: bool = True
@@ -843,7 +887,8 @@ class ControlCenterSettings:
     desktop_control_mode: str = "off"
     preferred_privacy_option: str = "masked_frontier"
     openweight_zdr_enabled: bool = False
-    openweight_zdr_model: str = "z-ai/glm-5.3"
+    openweight_zdr_model: str = RECOMMENDED_TEE_MODEL
+    gliner_auto_learn_enabled: bool = True
     updated_at: str = field(default_factory=_utc_now_iso)
 
     def __post_init__(self) -> None:
@@ -906,6 +951,7 @@ class ControlCenterSettings:
             "sandbox_inherit_workspace_rules",
             "enable_ocr_fallback",
             "openweight_zdr_enabled",
+            "gliner_auto_learn_enabled",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -1032,7 +1078,18 @@ class ControlCenterSettings:
         object.__setattr__(
             self,
             "mirror_strict_allowlist",
-            _validate_mirror_strict_allowlist(self.mirror_strict_allowlist),
+            _validate_mirror_strict_allowlist(
+                self.mirror_strict_allowlist,
+                field_name="mirror_strict_allowlist",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "mirror_strict_additions",
+            _validate_mirror_strict_allowlist(
+                self.mirror_strict_additions,
+                field_name="mirror_strict_additions",
+            ),
         )
 
         object.__setattr__(
@@ -1255,6 +1312,7 @@ class ControlCenterSettings:
             mirror_exclude_strict=src.mirror_exclude_strict,
             mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
             mirror_strict_allowlist=src.mirror_strict_allowlist,
+            mirror_strict_additions=src.mirror_strict_additions,
             strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
             reconciler_review_mode=p.get("reconciler_review_mode", src.reconciler_review_mode),
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
@@ -1285,6 +1343,7 @@ class ControlCenterSettings:
             preferred_privacy_option="local_only" if key == "lockdown" else src.preferred_privacy_option,
             openweight_zdr_enabled=False if key == "lockdown" else src.openweight_zdr_enabled,
             openweight_zdr_model=src.openweight_zdr_model,
+            gliner_auto_learn_enabled=src.gliner_auto_learn_enabled,
             updated_at=_utc_now_iso(),
         )
 
@@ -1318,6 +1377,7 @@ class ControlCenterSettings:
             "mirror_exclude_strict": self.mirror_exclude_strict,
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
+            "mirror_strict_additions": list(self.mirror_strict_additions),
             "strict_file_policy": self.strict_file_policy,
             "reconciler_review_mode": self.reconciler_review_mode,
             "sandbox_allow_edits": self.sandbox_allow_edits,
@@ -1346,6 +1406,7 @@ class ControlCenterSettings:
             "preferred_privacy_option": self.preferred_privacy_option,
             "openweight_zdr_enabled": self.openweight_zdr_enabled,
             "openweight_zdr_model": self.openweight_zdr_model,
+            "gliner_auto_learn_enabled": self.gliner_auto_learn_enabled,
             "updated_at": self.updated_at,
         }
 
@@ -1409,6 +1470,7 @@ class ControlCenterSettings:
             "mirror_exclude_strict",
             "mirror_auto_onboard_projects",
             "mirror_strict_allowlist",
+            "mirror_strict_additions",
             "strict_file_policy",
             "reconciler_review_mode",
             "sandbox_allow_edits",
@@ -1437,6 +1499,7 @@ class ControlCenterSettings:
             "preferred_privacy_option",
             "openweight_zdr_enabled",
             "openweight_zdr_model",
+            "gliner_auto_learn_enabled",
         }
         for k, v in data.items():
             if k in ("schema_version", "updated_at", "normie_preset", "preset"):
@@ -2786,6 +2849,7 @@ def build_privacy_advisor_payload(
 __all__ = [
     "ALL_ENTITY_LABELS",
     "CONTROL_CENTER_SCHEMA_VERSION",
+    "CURATED_ZDR_TEE_MODELS",
     "ControlCenterError",
     "ControlCenterSettings",
     "ControlCenterStore",
@@ -2812,6 +2876,7 @@ __all__ = [
     "NORMIE_PRESETS",
     "POSTURE_PRESETS",
     "PRESET_POSTURE_ALIASES",
+    "RECOMMENDED_TEE_MODEL",
     "STRICT_FILE_POLICY_METADATA",
     "SYNTHETIC_AB_SCENARIOS",
     "THREE_OPTION_TIERS",

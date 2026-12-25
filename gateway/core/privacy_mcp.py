@@ -5750,9 +5750,13 @@ class PrivacyMcpHandlers:
         is_allowlisted = _matches_case_insensitive_allowlist(
             real_rel, settings.mirror_strict_allowlist
         )
+        is_manual_strict = _matches_case_insensitive_allowlist(
+            real_rel, getattr(settings, "mirror_strict_additions", ())
+        )
         if settings.mirror_exclude_strict and not is_allowlisted:
             if (
-                classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
+                is_manual_strict
+                or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
                 or _is_strict_relpath(real_rel, allowlist=())
             ):
                 return self._safe_policy_error(

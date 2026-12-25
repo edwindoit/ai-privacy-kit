@@ -5945,6 +5945,316 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
                     self.assertIn("loopback_only", raw_resp)
 
+    def test_v23_content_reason_grouping_mirror_files_explorer_and_tee_gliner_capabilities(self) -> None:
+        from gateway.core.proxy import _group_strict_paths  # noqa: PLC0415
+
+        # 1. Content-reasoned grouping maps reasons FIRST, then falls back to path tokens.
+        grouped = _group_strict_paths(
+            [
+                "reports/daily/2026-12-06.md",
+                "notes/wire.md",
+                "notes/id-check.md",
+                "notes/reflection-2026.md",
+                "health/weekly.md",
+                "tax/2026.md",
+                "notes/untyped.md",
+            ],
+            reasons={
+                "reports/daily/2026-12-06.md": "blood_dosage",
+                "notes/wire.md": "iban",
+                "notes/id-check.md": "national_id",
+                "notes/reflection-2026.md": "personal_note",
+                "health/weekly.md": "strict_folder",
+                "tax/2026.md": "manual_sensitive",
+                "notes/untyped.md": "sensitive_content",
+            },
+        )
+        self.assertIn("reports/daily/2026-12-06.md", grouped["health"])
+        self.assertIn("health/weekly.md", grouped["health"])
+        self.assertIn("notes/wire.md", grouped["tax_payroll"])
+        self.assertIn("tax/2026.md", grouped["tax_payroll"])
+        self.assertIn("notes/id-check.md", grouped["legal_hr"])
+        self.assertIn("notes/reflection-2026.md", grouped["personal"])
+        self.assertIn("notes/untyped.md", grouped["other"])
+        self.assertNotIn("reports/daily/2026-12-06.md", grouped.get("other", []))
+
+        # 2. Live proxy end-to-end: onboard vault with content-reasoned notes, manual sensitive
+        #    additions, /v1/control/mirrors strict_reasons, /v1/control/mirrors/files explorer,
+        #    and /v1/control/capabilities gliner_auto_learn_enabled + TEE model_roles.
+        with tempfile.TemporaryDirectory(prefix="proxy-v23-") as td:
+            root = Path(td).resolve()
+            vault = root / "vault"
+            mirrors_root = root / "mirrors"
+            (vault / "reports" / "daily").mkdir(parents=True)
+            (vault / "notes" / "work-drafts").mkdir(parents=True)
+            (vault / "knowledge").mkdir(parents=True)
+            (vault / "secrets").mkdir(parents=True)
+
+            (vault / "reports" / "daily" / "2026-12-06.md").write_text(
+                "# Daily Log\nFerritin 18 ng/ml noted after morning lab.\n",
+                encoding="utf-8",
+            )
+            (vault / "notes" / "work-drafts" / "draft.md").write_text(
+                "# Draft\nSECRET_CONTENT_MUST_NOT_LEAK_IN_EXPLORER\n",
+                encoding="utf-8",
+            )
+            (vault / "knowledge" / "architecture.md").write_text(
+                "# Architecture\nGateway protocol specification.\n",
+                encoding="utf-8",
+            )
+            (vault / "secrets" / "api-keys.md").write_text(
+                "# Keys\nsk-proj-syntheticKey1234567890abcdef\n",
+                encoding="utf-8",
+            )
+            (vault / ".env").write_text("API_KEY=synthetic_secret_12345\n", encoding="utf-8")
+
+            ts_host = "demo-v23.example.ts.net"
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control-center.json",
+                mirrors_root=mirrors_root,
+                allowed_host_headers=(ts_host,),
+            )
+            gliner_status = {
+                "installed": True,
+                "scheduled": True,
+                "last_run_at": "2026-12-20T03:00:00Z",
+                "learned_count": 17,
+            }
+            with PrivacyProxyServer(
+                cfg,
+                gliner_status_provider=lambda: gliner_status,
+                gliner_run_fn=lambda: {"ok": True, "learned_count": 17},
+            ) as srv:
+                # Set mirror_strict_additions before onboarding so sync picks it up automatically.
+                st_cfg, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                    body=json.dumps(
+                        {"mirror_strict_additions": ["notes/work-drafts/**"]}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_cfg, 200)
+
+                st_onb, _, raw_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                    body=json.dumps(
+                        {"source_path": str(vault), "project_id": "vault-v23", "profile": "vault"}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_onb, 200, raw_onb.decode("utf-8", errors="replace"))
+
+                # GET /v1/control/mirrors exposes strict_reasons and content-reasoned strict_groups.
+                st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_m, 200)
+                m_entry = json.loads(raw_m.decode("utf-8"))["mirrors"][0]
+                self.assertIn("reports/daily/2026-12-06.md", m_entry["strict_groups"]["health"])
+                self.assertEqual(m_entry["strict_reasons"]["reports/daily/2026-12-06.md"], "blood_dosage")
+                self.assertEqual(
+                    m_entry["strict_reasons"]["notes/work-drafts/draft.md"],
+                    "manual_sensitive",
+                )
+                self.assertEqual(
+                    set(m_entry["strict_reasons"].keys()),
+                    set(m_entry["strict_excluded_files"]),
+                )
+
+                # GET /v1/control/mirrors/files works on loopback, excludes hard secrets, leaks zero host paths/content.
+                st_f, _, raw_f = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=vault-v23&limit=50",
+                )
+                self.assertEqual(st_f, 200, raw_f.decode("utf-8", errors="replace"))
+                raw_f_text = raw_f.decode("utf-8")
+                self.assertNotIn(str(vault), raw_f_text)
+                self.assertNotIn("SECRET_CONTENT_MUST_NOT_LEAK_IN_EXPLORER", raw_f_text)
+                self.assertNotIn("api-keys.md", raw_f_text)
+                self.assertNotIn(".env", raw_f_text)
+                f_data = json.loads(raw_f_text)
+                self.assertTrue(f_data["ok"])
+                self.assertEqual(f_data["project_id"], "vault-v23")
+                self.assertEqual(f_data["total_files"], 3)
+                files_by_path = {item["path"]: item for item in f_data["files"]}
+                self.assertEqual(
+                    set(files_by_path.keys()),
+                    {
+                        "knowledge/architecture.md",
+                        "notes/work-drafts/draft.md",
+                        "reports/daily/2026-12-06.md",
+                    },
+                )
+                self.assertTrue(files_by_path["reports/daily/2026-12-06.md"]["is_sensitive"])
+                self.assertEqual(files_by_path["reports/daily/2026-12-06.md"]["reason"], "blood_dosage")
+                self.assertFalse(files_by_path["reports/daily/2026-12-06.md"]["manual_sensitive"])
+                self.assertTrue(files_by_path["notes/work-drafts/draft.md"]["is_sensitive"])
+                self.assertEqual(files_by_path["notes/work-drafts/draft.md"]["reason"], "manual_sensitive")
+                self.assertTrue(files_by_path["notes/work-drafts/draft.md"]["manual_sensitive"])
+                self.assertFalse(files_by_path["knowledge/architecture.md"]["is_sensitive"])
+                self.assertEqual(files_by_path["knowledge/architecture.md"]["reason"], "")
+
+                # Folders sorted by sensitive_count desc then path.
+                folder_paths = [fd["path"] for fd in f_data["folders"]]
+                self.assertIn("reports/**", folder_paths)
+                self.assertIn("reports/daily/**", folder_paths)
+                self.assertIn("notes/work-drafts/**", folder_paths)
+                self.assertEqual(
+                    f_data["folders"],
+                    sorted(f_data["folders"], key=lambda x: (-x["sensitive_count"], x["path"])),
+                )
+
+                # Filter by q and prefix.
+                st_q, _, raw_q = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=vault-v23&q=ARCH&prefix=knowledge",
+                )
+                self.assertEqual(st_q, 200)
+                q_files = json.loads(raw_q.decode("utf-8"))["files"]
+                self.assertEqual([item["path"] for item in q_files], ["knowledge/architecture.md"])
+
+                # Reject traversal, absolute prefix, .git prefix, oversized q, invalid limit, and POST.
+                for bad_qs in (
+                    "project=vault-v23&prefix=../etc",
+                    "project=vault-v23&prefix=/etc",
+                    "project=vault-v23&prefix=.git",
+                    "project=vault-v23&limit=0",
+                    "project=vault-v23&limit=201",
+                    f"project=vault-v23&q={'a' * 121}",
+                ):
+                    st_bad, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        f"/v1/control/mirrors/files?{bad_qs}",
+                    )
+                    self.assertEqual(st_bad, 400, f"Expected 400 for {bad_qs}")
+
+                st_405, hdrs_405, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/files?project=vault-v23",
+                    body=b"{}",
+                )
+                self.assertEqual(st_405, 405)
+                self.assertEqual(hdrs_405.get("allow"), "GET")
+
+                # Tailscale auth guards: authenticated tailnet -> 200, unauth tailnet -> 403 invalid_control_token,
+                # Funnel -> 403 loopback_only.
+                st_ts_ok, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=vault-v23",
+                    host_header=ts_host,
+                    headers={
+                        "X-Forwarded-For": "100.64.10.20",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                )
+                self.assertEqual(st_ts_ok, 200)
+
+                st_ts_no_tok, _, raw_ts_no_tok = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=vault-v23",
+                    host_header=ts_host,
+                    headers={"X-Forwarded-For": "100.64.10.20"},
+                )
+                self.assertEqual(st_ts_no_tok, 403)
+                self.assertEqual(
+                    json.loads(raw_ts_no_tok.decode("utf-8"))["error"]["code"],
+                    "invalid_control_token",
+                )
+
+                st_funnel, _, raw_funnel = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=vault-v23",
+                    host_header=ts_host,
+                    headers={
+                        "Tailscale-Funnel-Request": "?1",
+                        "X-Forwarded-For": "203.0.113.5",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                )
+                self.assertEqual(st_funnel, 403)
+                self.assertEqual(
+                    json.loads(raw_funnel.decode("utf-8"))["error"]["code"],
+                    "loopback_only",
+                )
+
+                # 3. Capabilities: gliner_auto_learn_enabled toggle + TEE-first model_roles metadata.
+                st_c1, _, raw_c1 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_c1, 200)
+                c1 = json.loads(raw_c1.decode("utf-8"))
+                self.assertTrue(c1["gliner_learner"]["enabled"])
+                self.assertEqual(c1["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+                self.assertEqual(c1["tee_models"][0]["id"], "google/gemma-4-31b-it:tee")
+                self.assertTrue(c1["tee_models"][0]["tee_verified"])
+                roles_by_id = {r["id"]: r for r in c1["model_roles"]}
+                self.assertEqual(
+                    set(roles_by_id.keys()),
+                    {
+                        "local_chat_sensitive",
+                        "private_ai_tee",
+                        "local_vision_ocr",
+                        "auto_improve_entity_masker",
+                        "frontier_agents_subagents",
+                    },
+                )
+                self.assertEqual(roles_by_id["private_ai_tee"]["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+                self.assertTrue(roles_by_id["private_ai_tee"]["tee_verified"])
+                self.assertTrue(roles_by_id["auto_improve_entity_masker"]["enabled"])
+
+                # Disable gliner_auto_learn_enabled and switch ZDR model to non-TEE model.
+                st_cfg2, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                    body=json.dumps(
+                        {
+                            "gliner_auto_learn_enabled": False,
+                            "openweight_zdr_model": "z-ai/glm-5.3",
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_cfg2, 200)
+
+                st_c2, _, raw_c2 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_c2, 200)
+                c2 = json.loads(raw_c2.decode("utf-8"))
+                self.assertFalse(c2["gliner_learner"]["enabled"])
+                roles2 = {r["id"]: r for r in c2["model_roles"]}
+                self.assertFalse(roles2["auto_improve_entity_masker"]["enabled"])
+                self.assertFalse(roles2["private_ai_tee"]["tee_verified"])
+                self.assertEqual(roles2["private_ai_tee"]["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+
 
 if __name__ == "__main__":
     unittest.main()

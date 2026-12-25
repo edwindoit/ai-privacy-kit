@@ -130,6 +130,21 @@ _GENERIC_FUZZY_IGNORE: frozenset[str] = frozenset({
     "staffing", "timeline", "action", "actions", "items",
 })
 
+_HARD_STRICT_KEY_OR_TOKEN_RE = re.compile(
+    r"(?:"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|(?<![A-Za-z0-9_-])(?:"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+    r")"
+)
+_HARD_STRICT_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _HARD_STRICT_SECRET_RE = re.compile(
     r"(?:"
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
@@ -188,6 +203,21 @@ _STRICT_DUTCH_HARD_BODY_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_STRICT_DUTCH_BLOOD_RE = re.compile(
+    r"(?:\bbloedonderzoek\b|\bmijn\s+bloedonderzoek\b)",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_CLINICAL_RE = re.compile(
+    r"\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|uitslag(?:en)?|medicatie|therapie)\b",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_TAX_RE = re.compile(
+    r"(?:\b(?:belastingaangifte|salarisstrook|loonstrook)\b|\bmijn\s+(?:belasting|salaris)\b)",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_NATIONAL_ID_RE = re.compile(r"\bburgerservicenummer\b", re.IGNORECASE)
+_STRICT_DUTCH_LEGAL_RE = re.compile(r"\bpaspoort\b", re.IGNORECASE)
+_STRICT_DUTCH_PERSONAL_RE = re.compile(r"\bdagboek\b", re.IGNORECASE)
 _PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
     r"(?:"
     r"\b(?:positive\s+for|negative\s+for|tested\s+(?:positive|negative)|"
@@ -1250,25 +1280,35 @@ def _has_strong_b2b_work_context(text: str) -> bool:
     return len(cues) >= 2
 
 
-def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
-    """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key),
-    personal Dutch/English clinical or tax indicators, or clinical labs/dosages.
+def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
+    """Return a canonical metadata-only reason code if `text` has hard strict content, else None.
+
+    NEVER returns raw matched text, substrings, or PII.
     """
     if not text:
-        return False
-    if (
-        _HARD_STRICT_SECRET_RE.search(text)
-        or has_sk_secret_token(text)
-        or has_valid_iban(text)
-        or _HARD_STRICT_BSN_RE.search(text)
-    ):
-        return True
+        return None
+    if _HARD_STRICT_KEY_OR_TOKEN_RE.search(text) or has_sk_secret_token(text):
+        return "hard_secret"
+    if has_valid_iban(text):
+        return "iban"
+    if _HARD_STRICT_SSN_RE.search(text) or _HARD_STRICT_BSN_RE.search(text):
+        return "national_id"
+    if _has_luhn_card_number(text):
+        return "payment_card"
+    if _STRICT_DUTCH_NATIONAL_ID_RE.search(text):
+        return "national_id"
+    if _STRICT_DUTCH_BLOOD_RE.search(text) or _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
+        return "blood_dosage"
+    if _STRICT_DUTCH_TAX_RE.search(text):
+        return "tax_finance"
+    if _STRICT_DUTCH_LEGAL_RE.search(text):
+        return "legal_hr"
+    if _STRICT_DUTCH_PERSONAL_RE.search(text):
+        return "personal_note"
+    if _STRICT_DUTCH_CLINICAL_RE.search(text) or _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
+        return "clinical_terms"
     if _STRICT_DUTCH_HARD_BODY_RE.search(text):
-        return True
-    if _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
-        return True
-    if _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
-        return True
+        return "sensitive_content"
     if _CLINICAL_DOMAIN_TERM_RE.search(text):
         # Allow non-personal B2B healthcare-IT / technical / standards / research notes
         # mentioning "lab results", "pathology", "oncology", or "psychiatric" conceptually
@@ -1277,10 +1317,15 @@ def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
         probe = f"{rel_path}\n{text}" if rel_path else text
         b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
         if len(b2b_cues) < 3:
-            return True
-    if _has_luhn_card_number(text):
-        return True
-    return False
+            return "clinical_terms"
+    return None
+
+
+def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
+    """Return True if text has hard secrets/PII (IBAN, 9-digit BSN, SSN, card, key),
+    personal Dutch/English clinical or tax indicators, or clinical labs/dosages.
+    """
+    return _detect_hard_strict_reason(text, rel_path=rel_path) is not None
 
 
 def _is_strict_folder_path(rel_path: str) -> bool:

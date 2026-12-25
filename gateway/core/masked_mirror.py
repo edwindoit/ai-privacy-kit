@@ -77,6 +77,7 @@ from .telemetry import (
 from .vault_index import (
     _STRICT_DUTCH_HARD_BODY_RE,
     _WORK_GOVERNANCE_CUE_RE,
+    _detect_hard_strict_reason,
     _has_hard_strict_content,
     _has_strong_b2b_work_context,
     classify_text_sensitivity,
@@ -313,6 +314,74 @@ _STRICT_FILENAME_SOFT_TOKENS: frozenset[str] = frozenset({
 })
 _STRICT_FILENAME_TOKENS: frozenset[str] = (
     _STRICT_FILENAME_HARD_TOKENS | _STRICT_FILENAME_SOFT_TOKENS
+)
+
+# Canonical metadata-only trigger reason codes for STRICT / sensitive files.
+# NEVER include raw file text, matched substrings, or PII in reason values.
+SENSITIVE_REASON_LABELS: dict[str, str] = {
+    "hard_secret": "API key / private key / secret file",
+    "iban": "Bank account / IBAN",
+    "national_id": "National ID / BSN / SSN",
+    "payment_card": "Payment card",
+    "blood_dosage": "Blood panel / clinical dosage",
+    "clinical_terms": "Health / medical terms",
+    "tax_finance": "Tax & finance terms",
+    "legal_hr": "Legal & HR terms",
+    "personal_note": "Personal / diary terms",
+    "strict_folder": "Sensitive folder",
+    "explicit_strict_tag": "Marked STRICT in frontmatter",
+    "manual_sensitive": "Manually marked Sensitive",
+    "sensitive_content": "Sensitive content",
+}
+VALID_SENSITIVE_REASONS: frozenset[str] = frozenset(SENSITIVE_REASON_LABELS.keys())
+
+_STRICT_TOKEN_REASON_MAP: Mapping[str, str] = {
+    "secret": "hard_secret",
+    "secrets": "hard_secret",
+    "credentials": "hard_secret",
+    "bsn": "national_id",
+    "paspoort": "legal_hr",
+    "bloed": "blood_dosage",
+    "bloedonderzoek": "blood_dosage",
+    "huisarts": "clinical_terms",
+    "ziekenhuis": "clinical_terms",
+    "patient": "clinical_terms",
+    "medisch": "clinical_terms",
+    "gezondheid": "clinical_terms",
+    "diagnose": "clinical_terms",
+    "recept": "clinical_terms",
+    "payroll": "tax_finance",
+    "salaris": "tax_finance",
+    "salarisstrook": "tax_finance",
+    "loonstrook": "tax_finance",
+    "tax": "tax_finance",
+    "taxes": "tax_finance",
+    "belasting": "tax_finance",
+    "belastingaangifte": "tax_finance",
+    "fiscaal": "tax_finance",
+    "diary": "personal_note",
+    "dagboek": "personal_note",
+    "journal": "personal_note",
+    "private": "personal_note",
+    "persoonlijk": "personal_note",
+}
+_STRICT_BODY_BLOOD_DOSAGE_RE = re.compile(
+    r"\b(?:ferritin|hba1c|creatinine|egfr|anti-dsdna|blood\s+panel|bloedonderzoek|dosage)\b",
+    re.IGNORECASE,
+)
+_STRICT_BODY_NATIONAL_ID_RE = re.compile(
+    r"\b(?:social\s+security|bsn|burgerservicenummer)\b",
+    re.IGNORECASE,
+)
+_STRICT_BODY_TAX_FINANCE_RE = re.compile(
+    r"\b(?:tax\s+return|tax\s+filing|belastingaangifte|salarisstrook|fiscaal|fiscale)\b",
+    re.IGNORECASE,
+)
+_STRICT_BODY_CLINICAL_TERMS_RE = re.compile(
+    r"\b(?:diagnosis|prescription|medication|lab\s+results?|medical\s+record|biopsy|pathology|"
+    r"oncology|psychiatric|huisarts|ziekenhuis|diagnose|medisch|gezondheid|recept|"
+    r"pati[eë]nt|zorgverzekering)\b",
+    re.IGNORECASE,
 )
 # Hard-locked secret/credential file indicators that MUST NEVER be un-stricted via `strict_allowlist`.
 _HARD_LOCKED_SECRET_PATH_TOKENS: frozenset[str] = frozenset({
@@ -750,6 +819,7 @@ class ProjectMirrorConfig:
     airlock_mode: AirlockMode = "typed_token"
     exclude_strict: bool = True
     strict_allowlist: tuple[str, ...] = ()
+    strict_additions: tuple[str, ...] = ()
     strict_stub_text: str = DEFAULT_STRICT_STUB_TEXT
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     custom_strip_terms: tuple[str, ...] = ()
@@ -797,7 +867,12 @@ class ProjectMirrorConfig:
         norm_globs = tuple(
             dict.fromkeys(str(g).strip() for g in self.extra_exclude_globs if str(g).strip())
         )
-        norm_strict_allow = _normalize_strict_allowlist(self.strict_allowlist)
+        norm_strict_allow = _normalize_strict_allowlist(
+            self.strict_allowlist, field_name="strict_allowlist"
+        )
+        norm_strict_additions = _normalize_strict_allowlist(
+            self.strict_additions, field_name="strict_additions"
+        )
         norm_disabled = tuple(
             sorted({str(x).strip().upper() for x in self.disabled_mask_labels if str(x).strip()})
         )
@@ -814,6 +889,7 @@ class ProjectMirrorConfig:
         object.__setattr__(self, "custom_strip_terms", norm_terms)
         object.__setattr__(self, "extra_exclude_globs", norm_globs)
         object.__setattr__(self, "strict_allowlist", norm_strict_allow)
+        object.__setattr__(self, "strict_additions", norm_strict_additions)
         object.__setattr__(self, "disabled_mask_labels", norm_disabled)
         object.__setattr__(self, "permanent_strip_labels", norm_perm)
 
@@ -826,6 +902,7 @@ class ProjectMirrorConfig:
             "airlock_mode": self.airlock_mode,
             "exclude_strict": self.exclude_strict,
             "strict_allowlist_count": len(self.strict_allowlist),
+            "strict_additions_count": len(self.strict_additions),
             "max_file_bytes": self.max_file_bytes,
             "custom_strip_terms_count": len(self.custom_strip_terms),
             "extra_exclude_globs": list(self.extra_exclude_globs),
@@ -1009,45 +1086,49 @@ class SandboxRunResult:
 # ---------------------------------------------------------------------------
 
 
-def _normalize_strict_allowlist(raw: Any) -> tuple[str, ...]:
-    """Validate and normalize `strict_allowlist` relative paths / fnmatch patterns."""
+def _normalize_strict_allowlist(
+    raw: Any,
+    *,
+    field_name: str = "strict_allowlist",
+) -> tuple[str, ...]:
+    """Validate and normalize relative paths / fnmatch patterns for STRICT mirror lists."""
     if raw is None:
         return ()
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        raise ContractValidationError("strict_allowlist must be a tuple or list of relative path patterns.")
+        raise ContractValidationError(f"{field_name} must be a tuple or list of relative path patterns.")
     out: list[str] = []
     seen: set[str] = set()
     for item in raw:
         if not isinstance(item, str):
-            raise ContractValidationError("strict_allowlist entries must be strings.")
+            raise ContractValidationError(f"{field_name} entries must be strings.")
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
-            raise MirrorSecurityError("Control characters in strict_allowlist are not permitted.")
+            raise MirrorSecurityError(f"Control characters in {field_name} are not permitted.")
         cleaned = item.strip()
         if not cleaned:
             continue
         if len(cleaned) > 260:
-            raise ContractValidationError("strict_allowlist entry exceeds 260 characters.")
+            raise ContractValidationError(f"{field_name} entry exceeds 260 characters.")
         if cleaned.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", cleaned):
-            raise MirrorSecurityError(f"Absolute path is not permitted in strict_allowlist: {cleaned!r}")
+            raise MirrorSecurityError(f"Absolute path is not permitted in {field_name}: {cleaned!r}")
         norm = cleaned.replace("\\", "/")
         parts: list[str] = []
         for part in norm.split("/"):
             if part in ("", "."):
                 continue
             if part == "..":
-                raise MirrorSecurityError(f"Parent traversal '..' in strict_allowlist is not permitted: {cleaned!r}")
+                raise MirrorSecurityError(f"Parent traversal '..' in {field_name} is not permitted: {cleaned!r}")
             parts.append(part)
         if not parts:
-            raise ContractValidationError(f"Invalid strict_allowlist entry: {cleaned!r}")
+            raise ContractValidationError(f"Invalid {field_name} entry: {cleaned!r}")
         if parts[0].lower() == ".git":
-            raise MirrorSecurityError(f"Refusing .git path in strict_allowlist: {cleaned!r}")
+            raise MirrorSecurityError(f"Refusing .git path in {field_name}: {cleaned!r}")
         pat = "/".join(parts)
         if pat not in seen:
             seen.add(pat)
             out.append(pat)
     if len(out) > MAX_STRICT_ALLOWLIST_ENTRIES:
         raise ContractValidationError(
-            f"strict_allowlist exceeds maximum of {MAX_STRICT_ALLOWLIST_ENTRIES} entries."
+            f"{field_name} exceeds maximum of {MAX_STRICT_ALLOWLIST_ENTRIES} entries."
         )
     return tuple(out)
 
@@ -2068,10 +2149,46 @@ def hard_redact_mirror_text(
 # ---------------------------------------------------------------------------
 
 
-def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
-    """Classify a vault note's sensitivity combining frontmatter, folder/tags, and text content."""
+def _reason_for_strict_tokens(matched_tokens: set[str]) -> str:
+    """Map matched strict filename/tag tokens to a canonical metadata-only reason code."""
+    priority = (
+        "hard_secret",
+        "national_id",
+        "blood_dosage",
+        "clinical_terms",
+        "tax_finance",
+        "legal_hr",
+        "personal_note",
+    )
+    mapped = {_STRICT_TOKEN_REASON_MAP[t] for t in matched_tokens if t in _STRICT_TOKEN_REASON_MAP}
+    for code in priority:
+        if code in mapped:
+            return code
+    return "sensitive_content"
+
+
+def _reason_for_strict_body(text: str) -> str:
+    """Map soft STRICT body text to a canonical metadata-only reason code (zero raw text)."""
+    if _STRICT_BODY_BLOOD_DOSAGE_RE.search(text):
+        return "blood_dosage"
+    if _STRICT_BODY_NATIONAL_ID_RE.search(text):
+        return "national_id"
+    if _STRICT_BODY_TAX_FINANCE_RE.search(text):
+        return "tax_finance"
+    if _STRICT_BODY_CLINICAL_TERMS_RE.search(text):
+        return "clinical_terms"
+    return "sensitive_content"
+
+
+def classify_note_sensitivity_with_reason(rel_path: str, text: str) -> tuple[SensitivityLevel, str]:
+    """Classify a vault note's sensitivity and return `(SensitivityLevel, reason_code)`.
+
+    `reason_code` is strictly metadata-only (one of `VALID_SENSITIVE_REASONS` when
+    `SensitivityLevel.STRICT`, or `""` otherwise) and NEVER contains raw file text,
+    matched substrings, or PII.
+    """
     if rel_path and _is_hard_locked_secret_file(rel_path, text):
-        return SensitivityLevel.STRICT
+        return SensitivityLevel.STRICT, "hard_secret"
 
     fm, body = parse_frontmatter(text)
     best = SensitivityLevel.LOW
@@ -2082,6 +2199,8 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
             best = normalize_sensitivity(fm_sens)
         except ContractValidationError:
             pass
+    if best == SensitivityLevel.STRICT:
+        return SensitivityLevel.STRICT, "explicit_strict_tag"
 
     path_obj = Path(rel_path) if rel_path else Path("")
     dir_tokens: set[str] = set()
@@ -2120,31 +2239,40 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
             or ext_low in _HARD_LOCKED_SECRET_EXTENSIONS
         )
     )
+    if is_hard_secret_filename:
+        return SensitivityLevel.STRICT, "hard_secret"
+
     is_strict_folder = bool(dir_tokens & _STRICT_FOLDER_TOKENS)
-    if (
-        is_strict_folder
-        or is_hard_secret_filename
-        or ((stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS)
-    ):
-        return SensitivityLevel.STRICT
+    if is_strict_folder:
+        return SensitivityLevel.STRICT, "strict_folder"
+
+    hard_name_hits = (stem_tokens | tag_tokens) & _STRICT_FILENAME_HARD_TOKENS
+    if hard_name_hits:
+        return SensitivityLevel.STRICT, _reason_for_strict_tokens(hard_name_hits)
 
     probe_body = body or text
-    if probe_body and _has_hard_strict_content(probe_body, rel_path=rel_path):
-        return SensitivityLevel.STRICT
+    if probe_body:
+        hard_reason = _detect_hard_strict_reason(probe_body, rel_path=rel_path)
+        if hard_reason is not None:
+            return (
+                SensitivityLevel.STRICT,
+                hard_reason if hard_reason in VALID_SENSITIVE_REASONS else "sensitive_content",
+            )
 
     tags_str = " ".join(str(t) for t in (fm.get("tags") or ()))
     work_probe = f"{rel_path}\n{tags_str}\n{probe_body}"
     has_work_cue = _has_strong_b2b_work_context(work_probe)
 
-    if (stem_tokens | tag_tokens) & _STRICT_FILENAME_SOFT_TOKENS:
+    soft_name_hits = (stem_tokens | tag_tokens) & _STRICT_FILENAME_SOFT_TOKENS
+    if soft_name_hits:
         if not has_work_cue:
-            return SensitivityLevel.STRICT
+            return SensitivityLevel.STRICT, _reason_for_strict_tokens(soft_name_hits)
         if SensitivityLevel.HIGH.rank > best.rank:
             best = SensitivityLevel.HIGH
 
     if probe_body and _STRICT_DUTCH_SOFT_BODY_RE.search(probe_body):
         if not has_work_cue:
-            return SensitivityLevel.STRICT
+            return SensitivityLevel.STRICT, _reason_for_strict_body(probe_body)
         if SensitivityLevel.HIGH.rank > best.rank:
             best = SensitivityLevel.HIGH
 
@@ -2154,7 +2282,17 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
         is_strict_folder=is_strict_folder,
         work_context=has_work_cue,
     )
-    return text_sens if text_sens.rank > best.rank else best
+    if text_sens == SensitivityLevel.STRICT:
+        return SensitivityLevel.STRICT, _reason_for_strict_body(probe_body)
+
+    resolved = text_sens if text_sens.rank > best.rank else best
+    return resolved, ""
+
+
+def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
+    """Classify a vault note's sensitivity combining frontmatter, folder/tags, and text content."""
+    level, _ = classify_note_sensitivity_with_reason(rel_path, text)
+    return level
 
 
 # ---------------------------------------------------------------------------
@@ -2231,6 +2369,24 @@ class ProjectPseudonymStore:
                 if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False))
             )
         )
+
+    def strict_excluded_reasons(self) -> dict[str, str]:
+        """Return `{relpath: reason_code}` for all `excluded_strict` files in this mirror.
+
+        Every returned reason code is validated against `VALID_SENSITIVE_REASONS`; legacy
+        manifest entries without a valid reason fall back to `"sensitive_content"`.
+        """
+        out: dict[str, str] = {}
+        for rel in sorted(self.file_manifest.keys()):
+            meta = self.file_manifest.get(rel)
+            if not isinstance(meta, Mapping) or not bool(meta.get("excluded_strict", False)):
+                continue
+            raw_reason = meta.get("strict_reason")
+            if isinstance(raw_reason, str) and raw_reason in VALID_SENSITIVE_REASONS:
+                out[rel] = raw_reason
+            else:
+                out[rel] = "sensitive_content"
+        return out
 
     def _new_empty_vault(self) -> SessionVault:
         return SessionVault(
@@ -2548,6 +2704,7 @@ def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
         "airlock_mode": config.airlock_mode,
         "exclude_strict": bool(config.exclude_strict),
         "strict_allowlist": sorted(config.strict_allowlist),
+        "strict_additions": sorted(config.strict_additions),
         "strict_stub_text": config.strict_stub_text,
         "custom_strip_terms": sorted(config.custom_strip_terms),
         "disabled_mask_labels": sorted(config.disabled_mask_labels),
@@ -3386,6 +3543,7 @@ def sync_project_mirror(
         expected_mirror_mode = _mirror_file_mode_from_source(st.st_mode)
 
         # Stat-fast unchanged check when not forcing a full rebuild.
+        # Self-heal legacy manifests whose `excluded_strict` entry lacks a valid `strict_reason`.
         if (
             not effective_force
             and prev is not None
@@ -3395,29 +3553,37 @@ def sync_project_mirror(
             and mir_rel not in dirty_mirror_paths
         ):
             was_strict = bool(prev.get("excluded_strict", False))
-            if was_strict and not config.strict_stub_text:
-                unchanged_files += 1
-                strict_excluded_count += 1
-                continue
-            cur_mir_mode = _lstat_regular_file_mode_nofollow(
-                mir_path,
-                label=f"mirror file {mir_rel}",
+            has_valid_reason = (
+                not was_strict
+                or (
+                    isinstance(prev.get("strict_reason"), str)
+                    and prev.get("strict_reason") in VALID_SENSITIVE_REASONS
+                )
             )
-            if cur_mir_mode is not None:
-                if was_strict:
+            if has_valid_reason:
+                if was_strict and not config.strict_stub_text:
                     unchanged_files += 1
                     strict_excluded_count += 1
-                elif cur_mir_mode != expected_mirror_mode:
-                    _fchmod_regular_file_nofollow(
-                        mir_path,
-                        expected_mirror_mode,
-                        label=f"mirror file {mir_rel}",
-                    )
-                    synced_files += 1
-                else:
-                    unchanged_files += 1
-                active_mirror_paths.add(mir_rel)
-                continue
+                    continue
+                cur_mir_mode = _lstat_regular_file_mode_nofollow(
+                    mir_path,
+                    label=f"mirror file {mir_rel}",
+                )
+                if cur_mir_mode is not None:
+                    if was_strict:
+                        unchanged_files += 1
+                        strict_excluded_count += 1
+                    elif cur_mir_mode != expected_mirror_mode:
+                        _fchmod_regular_file_nofollow(
+                            mir_path,
+                            expected_mirror_mode,
+                            label=f"mirror file {mir_rel}",
+                        )
+                        synced_files += 1
+                    else:
+                        unchanged_files += 1
+                    active_mirror_paths.add(mir_rel)
+                    continue
 
         # Read source file safely (`O_NOFOLLOW`), skip binary files.
         try:
@@ -3445,6 +3611,7 @@ def sync_project_mirror(
         # Check hard-locked secret/credential files UNCONDITIONALLY before sensitivity checks
         # so hard-locked files can never be downgraded or bypassed via strict_allowlist.
         is_hard_locked = False
+        strict_reason = ""
         if config.profile == "vault":
             is_hard_locked = _is_hard_locked_secret_file(
                 rel,
@@ -3452,11 +3619,25 @@ def sync_project_mirror(
                 src_path=src_path,
                 source_root=config.source_root,
             )
-            sensitivity = (
-                SensitivityLevel.STRICT
-                if is_hard_locked
-                else classify_note_sensitivity(rel, raw_text)
-            )
+            if is_hard_locked:
+                sensitivity = SensitivityLevel.STRICT
+                strict_reason = "hard_secret"
+            else:
+                sensitivity, strict_reason = classify_note_sensitivity_with_reason(rel, raw_text)
+                is_in_allowlist = bool(
+                    config.strict_allowlist
+                    and _matches_strict_allowlist(rel, config.strict_allowlist)
+                )
+                if (
+                    not is_in_allowlist
+                    and config.strict_additions
+                    and _matches_strict_allowlist(rel, config.strict_additions)
+                ):
+                    if sensitivity != SensitivityLevel.STRICT:
+                        sensitivity = SensitivityLevel.STRICT
+                        strict_reason = "manual_sensitive"
+                    elif not strict_reason:
+                        strict_reason = "manual_sensitive"
         else:
             sensitivity = SensitivityLevel.MEDIUM
 
@@ -3484,6 +3665,9 @@ def sync_project_mirror(
                     active_mirror_paths.add(mir_rel)
                 else:
                     _unlink_regular_file_nofollow(mir_path, stop_prune_at=config.mirror_root, label="strict mirror file")
+                eff_strict_reason = (
+                    strict_reason if strict_reason in VALID_SENSITIVE_REASONS else "sensitive_content"
+                )
                 store.file_manifest[rel] = {
                     "mtime_ns": st.st_mtime_ns,
                     "size": st.st_size,
@@ -3492,6 +3676,7 @@ def sync_project_mirror(
                     "sensitivity": sensitivity.value,
                     "excluded_strict": True,
                     "strict_allowlisted": False,
+                    "strict_reason": eff_strict_reason,
                 }
                 synced_files += 1
                 continue
@@ -5196,6 +5381,7 @@ def onboard_project_mirror(
     mode: MirrorMode = "persistent",
     exclude_strict: bool = True,
     strict_allowlist: Sequence[str] = (),
+    strict_additions: Sequence[str] = (),
     custom_strip_terms: Sequence[str] = (),
     disabled_mask_labels: Sequence[str] = (),
     permanent_strip_labels: Sequence[str] = (),
@@ -5225,6 +5411,7 @@ def onboard_project_mirror(
         mode=mode,
         exclude_strict=bool(exclude_strict),
         strict_allowlist=tuple(strict_allowlist),
+        strict_additions=tuple(strict_additions),
         custom_strip_terms=tuple(custom_strip_terms),
         disabled_mask_labels=tuple(disabled_mask_labels),
         permanent_strip_labels=tuple(permanent_strip_labels),
@@ -6536,16 +6723,19 @@ __all__ = [
     "MirrorSyncResult",
     "ProjectMirrorConfig",
     "ProjectPseudonymStore",
+    "SENSITIVE_REASON_LABELS",
     "STAGED_PROPOSAL_SCHEMA_VERSION",
     "STANDARD_SENSITIVE_HOME_RELDIRS",
     "SandboxRunResult",
     "StagedProposal",
     "StagedProposalFile",
     "StagedProposalStore",
+    "VALID_SENSITIVE_REASONS",
     "apply_mirror_diff",
     "apply_staged_proposal",
     "build_seatbelt_sandbox_profile",
     "classify_note_sensitivity",
+    "classify_note_sensitivity_with_reason",
     "cleanup_stale_cow_clones",
     "create_cow_mirror_clone",
     "derive_safe_project_id",

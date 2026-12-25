@@ -25,6 +25,7 @@ from gateway.core.contracts import (  # noqa: E402
     TrustGuarantee,
 )
 from gateway.core.control_center import (  # noqa: E402
+    CURATED_ZDR_TEE_MODELS,
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
@@ -32,6 +33,7 @@ from gateway.core.control_center import (  # noqa: E402
     HARD_LOCKED_STRIP_ENTITIES,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
+    RECOMMENDED_TEE_MODEL,
     STRICT_FILE_POLICY_METADATA,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
@@ -767,6 +769,84 @@ class LocalShieldEventLogTests(unittest.TestCase):
             LocalHiddenItem(label="PERSON", original="Clara", placeholder="<<P>>", action="leaked")  # type: ignore[arg-type]
         with self.assertRaises(ContractValidationError):
             LocalShieldEventLog(max_events=0)
+
+    def test_mirror_strict_additions_gliner_toggle_and_tee_default(self) -> None:
+        base = ControlCenterSettings()
+        self.assertEqual(base.mirror_strict_additions, ())
+        self.assertTrue(base.gliner_auto_learn_enabled)
+        self.assertEqual(RECOMMENDED_TEE_MODEL, "google/gemma-4-31b-it:tee")
+        self.assertEqual(base.openweight_zdr_model, "google/gemma-4-31b-it:tee")
+        self.assertGreaterEqual(len(CURATED_ZDR_TEE_MODELS), 1)
+        self.assertEqual(CURATED_ZDR_TEE_MODELS[0]["id"], "google/gemma-4-31b-it:tee")
+        self.assertTrue(CURATED_ZDR_TEE_MODELS[0]["tee_verified"])
+        self.assertTrue(CURATED_ZDR_TEE_MODELS[0]["recommended"])
+
+        # Normalization, deduplication, and 1000-entry cap for mirror_strict_additions
+        patched = base.apply_patch(
+            {
+                "mirror_strict_additions": [
+                    "./notes/private-drafts/**",
+                    "docs/board-memo.md",
+                    "notes/private-drafts/**",
+                ],
+                "gliner_auto_learn_enabled": False,
+            }
+        )
+        self.assertEqual(
+            patched.mirror_strict_additions,
+            ("notes/private-drafts/**", "docs/board-memo.md"),
+        )
+        self.assertFalse(patched.gliner_auto_learn_enabled)
+
+        # Round-trip through to_dict/from_dict and posture change preservation
+        rebuilt = ControlCenterSettings.from_dict(patched.to_dict())
+        self.assertEqual(rebuilt.mirror_strict_additions, patched.mirror_strict_additions)
+        self.assertFalse(rebuilt.gliner_auto_learn_enabled)
+        strict_posture = ControlCenterSettings.default_for_posture("strict", base=patched)
+        self.assertEqual(strict_posture.mirror_strict_additions, patched.mirror_strict_additions)
+        self.assertFalse(strict_posture.gliner_auto_learn_enabled)
+
+        # Validation rejects unsafe patterns and non-bool gliner_auto_learn_enabled
+        for bad_pat in (
+            ["../outside.md"],
+            ["/etc/passwd"],
+            ["~/private.md"],
+            [".git/HEAD"],
+            ["bad\x00file.md"],
+            ["a" * 261],
+            [f"notes/f{i}.md" for i in range(1001)],
+        ):
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"mirror_strict_additions": bad_pat})
+
+        for bad_bool in ("false", 0, 1, None, []):
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"gliner_auto_learn_enabled": bad_bool})
+
+        # Persistence in 0600 control-center.json
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "control-center.json"
+            store = ControlCenterStore(path=cfg_path)
+            store.update(
+                {
+                    "mirror_strict_additions": ["notes/private-drafts/**"],
+                    "gliner_auto_learn_enabled": False,
+                }
+            )
+            reloaded = ControlCenterStore(path=cfg_path).get()
+            self.assertEqual(reloaded.mirror_strict_additions, ("notes/private-drafts/**",))
+            self.assertFalse(reloaded.gliner_auto_learn_enabled)
+
+            # v2_cli schema covers both new fields cleanly
+            from gateway.v2_cli import build_control_settings_schema  # noqa: PLC0415
+
+            schema = build_control_settings_schema(reloaded)
+            self.assertIn("mirror_strict_additions", schema)
+            self.assertEqual(schema["mirror_strict_additions"]["type"], "array")
+            self.assertEqual(schema["mirror_strict_additions"]["current"], ["notes/private-drafts/**"])
+            self.assertIn("gliner_auto_learn_enabled", schema)
+            self.assertEqual(schema["gliner_auto_learn_enabled"]["type"], "boolean")
+            self.assertFalse(schema["gliner_auto_learn_enabled"]["current"])
 
 
 if __name__ == "__main__":

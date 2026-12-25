@@ -2377,12 +2377,14 @@ def _run_mirror(args: argparse.Namespace) -> int:
             return m_cfg
         merged_terms = tuple(dict.fromkeys([*m_cfg.custom_strip_terms, *cc_settings.custom_strip_terms]))
         merged_allow = tuple(dict.fromkeys([*m_cfg.strict_allowlist, *cc_settings.mirror_strict_allowlist]))
+        merged_additions = tuple(dict.fromkeys([*m_cfg.strict_additions, *cc_settings.mirror_strict_additions]))
         eff_exclude_strict = False if include_strict_flag else bool(cc_settings.mirror_exclude_strict)
         return dataclasses.replace(
             m_cfg,
             exclude_strict=eff_exclude_strict,
             custom_strip_terms=merged_terms,
             strict_allowlist=merged_allow,
+            strict_additions=merged_additions,
             inherit_workspace_rules=bool(cc_settings.sandbox_inherit_workspace_rules),
         )
 
@@ -2398,6 +2400,11 @@ def _run_mirror(args: argparse.Namespace) -> int:
         )
         strict_allowlist = (
             tuple(cc_settings.mirror_strict_allowlist)
+            if cc_settings is not None
+            else ()
+        )
+        strict_additions = (
+            tuple(cc_settings.mirror_strict_additions)
             if cc_settings is not None
             else ()
         )
@@ -2417,6 +2424,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             profile=args.profile,
             exclude_strict=exclude_strict,
             strict_allowlist=strict_allowlist,
+            strict_additions=strict_additions,
             custom_strip_terms=merged_strip,
             verify_sandbox=not bool(args.no_verify_sandbox),
         )
@@ -3287,6 +3295,7 @@ def _run_init(args: argparse.Namespace) -> int:
             profile="auto",
             exclude_strict=bool(effective_settings.mirror_exclude_strict),
             strict_allowlist=tuple(effective_settings.mirror_strict_allowlist),
+            strict_additions=tuple(effective_settings.mirror_strict_additions),
             custom_strip_terms=tuple(effective_settings.custom_strip_terms),
             verify_sandbox=not bool(args.no_verify_sandbox),
         )
@@ -3791,6 +3800,12 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
             "description": "Relative path / fnmatch patterns exempted from STRICT mirror exclusion.",
         },
+        "mirror_strict_additions": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
+            "description": "Relative path / fnmatch patterns manually marked Sensitive (STRICT) for mirror exclusion.",
+        },
         "strict_file_policy": {
             "type": "string",
             "allowed": list(VALID_STRICT_FILE_POLICIES),
@@ -3923,7 +3938,11 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         },
         "openweight_zdr_model": {
             "type": "string",
-            "description": "Model ID for opt-in ZDR open-weight inference (or empty).",
+            "description": "Model ID for opt-in ZDR / Private AI (TEE) open-weight inference (or empty).",
+        },
+        "gliner_auto_learn_enabled": {
+            "type": "boolean",
+            "description": "Enable scheduled local GLiNER entity-masker auto-learning.",
         },
     }
     return specs

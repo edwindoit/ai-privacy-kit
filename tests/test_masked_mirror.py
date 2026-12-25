@@ -31,15 +31,18 @@ from gateway.core.masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
     ProjectPseudonymStore,
+    SENSITIVE_REASON_LABELS,
     STAGED_PROPOSAL_SCHEMA_VERSION,
     STANDARD_SENSITIVE_HOME_RELDIRS,
     StagedProposal,
     StagedProposalFile,
     StagedProposalStore,
+    VALID_SENSITIVE_REASONS,
     apply_mirror_diff,
     apply_staged_proposal,
     build_seatbelt_sandbox_profile,
     classify_note_sensitivity,
+    classify_note_sensitivity_with_reason,
     cleanup_stale_cow_clones,
     create_cow_mirror_clone,
     extract_proposal_id_from_turns,
@@ -3720,6 +3723,266 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                     state_dir=root / "st",
                     strict_allowlist=tuple(f"notes/f{i}.md" for i in range(1001)),
                 )
+
+    def test_classify_note_sensitivity_with_reason_canonical_codes_and_zero_raw_text(self) -> None:
+        self.assertEqual(set(SENSITIVE_REASON_LABELS.keys()), set(VALID_SENSITIVE_REASONS))
+        expected_codes = {
+            "hard_secret",
+            "iban",
+            "national_id",
+            "payment_card",
+            "blood_dosage",
+            "clinical_terms",
+            "tax_finance",
+            "legal_hr",
+            "personal_note",
+            "strict_folder",
+            "explicit_strict_tag",
+            "manual_sensitive",
+            "sensitive_content",
+        }
+        self.assertTrue(expected_codes.issubset(VALID_SENSITIVE_REASONS))
+
+        cases: list[tuple[str, str, str, str]] = [
+            (
+                "reports/daily/2026-12-06.md",
+                "Checkup results: ferritin 18 ng/ml and HbA1c 6.4%.",
+                "blood_dosage",
+                "ferritin",
+            ),
+            (
+                "notes/wire-transfer.md",
+                "Transfer payment to NL91ABNA0417164300 before Friday.",
+                "iban",
+                "NL91ABNA0417164300",
+            ),
+            (
+                "notes/onboarding-id.md",
+                "Employee BSN: 123456789 submitted for verification.",
+                "national_id",
+                "123456789",
+            ),
+            (
+                "notes/us-id.md",
+                "Record SSN 123-45-6789 in locked file.",
+                "national_id",
+                "123-45-6789",
+            ),
+            (
+                "notes/card-draft.md",
+                f"Corporate backup card {_make_luhn_card()} for travel.",
+                "payment_card",
+                "4000",
+            ),
+            (
+                "notes/filing.md",
+                "Annual tax return draft for fiscal year 2026.",
+                "tax_finance",
+                "tax return",
+            ),
+            (
+                "notes/dutch-tax.md",
+                "Concept belastingaangifte 2026 klaarzetten.",
+                "tax_finance",
+                "belastingaangifte",
+            ),
+            (
+                "notes/dutch-visit.md",
+                "Vandaag gesproken met mijn huisarts over vervolgafspraak.",
+                "clinical_terms",
+                "huisarts",
+            ),
+            (
+                "notes/dutch-diary.md",
+                "Persoonlijk dagboek notitie van vandaag.",
+                "personal_note",
+                "dagboek",
+            ),
+            (
+                "notes/paspoort-copy.md",
+                "Scan opgeslagen in kluis.",
+                "legal_hr",
+                "paspoort",
+            ),
+            (
+                "secrets/api-keys.md",
+                "Rotation notes.",
+                "hard_secret",
+                "Rotation",
+            ),
+            (
+                "notes/token-leak.md",
+                "Token sk-proj-syntheticKey1234567890abcdef leaked.",
+                "hard_secret",
+                "sk-proj-",
+            ),
+            (
+                "health/weekly-check.md",
+                "General energy summary for the week.",
+                "strict_folder",
+                "weekly-check",
+            ),
+            (
+                "notes/tagged-strict.md",
+                "---\nsensitivity: strict\n---\nOrdinary meeting agenda.\n",
+                "explicit_strict_tag",
+                "agenda",
+            ),
+        ]
+        for rel_path, body, expected_reason, raw_needle in cases:
+            level, reason = classify_note_sensitivity_with_reason(rel_path, body)
+            self.assertEqual(level, SensitivityLevel.STRICT, msg=f"Expected STRICT for {rel_path}")
+            self.assertEqual(reason, expected_reason, msg=f"Wrong reason for {rel_path}: got {reason!r}")
+            self.assertIn(reason, VALID_SENSITIVE_REASONS)
+            self.assertNotIn(raw_needle, reason)
+            # Wrapper remains 100% backward compatible.
+            self.assertEqual(classify_note_sensitivity(rel_path, body), level)
+
+        # Non-STRICT note returns empty reason code.
+        non_strict_level, non_strict_reason = classify_note_sensitivity_with_reason(
+            "notes/architecture.md",
+            "Gateway architecture specification and protocol roadmap.",
+        )
+        self.assertNotEqual(non_strict_level, SensitivityLevel.STRICT)
+        self.assertEqual(non_strict_reason, "")
+
+    def test_strict_additions_manual_sensitive_fingerprint_and_self_healing_reasons(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-strict-add-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            (src / "notes" / "work-drafts").mkdir(parents=True)
+            (src / "reports" / "daily").mkdir(parents=True)
+            (src / "secrets").mkdir(parents=True)
+
+            (src / "notes" / "work-drafts" / "ideas.md").write_text(
+                "# Draft ideas\nCompletely ordinary brainstorming note.\n",
+                encoding="utf-8",
+            )
+            (src / "notes" / "work-drafts" / "shared.md").write_text(
+                "# Shared draft\nExplicitly kept normal via strict_allowlist.\n",
+                encoding="utf-8",
+            )
+            (src / "notes" / "public.md").write_text(
+                "# Public roadmap\nRegular engineering note.\n",
+                encoding="utf-8",
+            )
+            (src / "reports" / "daily" / "2026-12-06.md").write_text(
+                "# Daily Log\nMorning lab note: ferritin 22 ng/ml.\n",
+                encoding="utf-8",
+            )
+            (src / "secrets" / "keys.md").write_text(
+                "API key placeholder note.\n",
+                encoding="utf-8",
+            )
+
+            # 1. Baseline sync without strict_additions: notes/work-drafts/ideas.md is normal.
+            cfg_base = ProjectMirrorConfig(
+                project_id="strict-add-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+            )
+            self.assertEqual(cfg_base.to_dict()["strict_additions_count"], 0)
+            sync_project_mirror(cfg_base)
+            store_base = ProjectPseudonymStore.load(st, "strict-add-test")
+            self.assertFalse(store_base.file_manifest["notes/work-drafts/ideas.md"]["excluded_strict"])
+            self.assertTrue(store_base.file_manifest["reports/daily/2026-12-06.md"]["excluded_strict"])
+            self.assertEqual(
+                store_base.file_manifest["reports/daily/2026-12-06.md"]["strict_reason"],
+                "blood_dosage",
+            )
+            self.assertEqual(
+                store_base.strict_excluded_reasons(),
+                {
+                    "reports/daily/2026-12-06.md": "blood_dosage",
+                    "secrets/keys.md": "hard_secret",
+                },
+            )
+            fp_base = store_base.policy_fingerprint
+
+            # 2. Adding strict_additions invalidates fingerprint, purges prior mirror git history,
+            #    and promotes notes/work-drafts/ideas.md to STRICT with "manual_sensitive",
+            #    while strict_allowlist overrides strict_additions for shared.md.
+            cfg_manual = ProjectMirrorConfig(
+                project_id="strict-add-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_additions=("notes/work-drafts/**",),
+                strict_allowlist=("notes/work-drafts/shared.md", "secrets/keys.md"),
+            )
+            self.assertEqual(cfg_manual.to_dict()["strict_additions_count"], 1)
+            res_manual = sync_project_mirror(cfg_manual)
+            self.assertTrue(any("policy changed" in w.lower() for w in res_manual.warnings))
+
+            store_manual = ProjectPseudonymStore.load(st, "strict-add-test")
+            self.assertNotEqual(store_manual.policy_fingerprint, fp_base)
+            self.assertTrue(store_manual.file_manifest["notes/work-drafts/ideas.md"]["excluded_strict"])
+            self.assertEqual(
+                store_manual.file_manifest["notes/work-drafts/ideas.md"]["strict_reason"],
+                "manual_sensitive",
+            )
+            # strict_allowlist keeps shared.md normal, but NEVER unlocks hard-locked secrets/keys.md.
+            self.assertFalse(store_manual.file_manifest["notes/work-drafts/shared.md"]["excluded_strict"])
+            self.assertTrue(store_manual.file_manifest["secrets/keys.md"]["excluded_strict"])
+            self.assertEqual(store_manual.file_manifest["secrets/keys.md"]["strict_reason"], "hard_secret")
+            self.assertEqual(
+                store_manual.strict_excluded_reasons(),
+                {
+                    "notes/work-drafts/ideas.md": "manual_sensitive",
+                    "reports/daily/2026-12-06.md": "blood_dosage",
+                    "secrets/keys.md": "hard_secret",
+                },
+            )
+            # Prior git history was purged so old un-excluded content of ideas.md is gone.
+            git_log = subprocess.run(
+                ["git", "-C", str(mir), "log", "--all", "-p"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertNotIn("Completely ordinary brainstorming note", git_log)
+
+            # 3. Legacy manifest missing strict_reason (or containing an invalid value) falls back
+            #    safely in strict_excluded_reasons() and self-heals on incremental sync!
+            store_manual.file_manifest["reports/daily/2026-12-06.md"].pop("strict_reason", None)
+            store_manual.file_manifest["secrets/keys.md"]["strict_reason"] = "raw_untrusted_secret_text"
+            store_manual.save()
+
+            reloaded_legacy = ProjectPseudonymStore.load(st, "strict-add-test")
+            legacy_reasons = reloaded_legacy.strict_excluded_reasons()
+            self.assertEqual(legacy_reasons["reports/daily/2026-12-06.md"], "sensitive_content")
+            self.assertEqual(legacy_reasons["secrets/keys.md"], "sensitive_content")
+            self.assertNotIn("raw_untrusted_secret_text", json.dumps(legacy_reasons))
+
+            # Incremental sync (force_full=False) self-heals both missing/invalid strict_reason entries.
+            sync_project_mirror(cfg_manual, force_full=False)
+            healed = ProjectPseudonymStore.load(st, "strict-add-test")
+            self.assertEqual(
+                healed.strict_excluded_reasons(),
+                {
+                    "notes/work-drafts/ideas.md": "manual_sensitive",
+                    "reports/daily/2026-12-06.md": "blood_dosage",
+                    "secrets/keys.md": "hard_secret",
+                },
+            )
+
+            # 4. Invalid strict_additions patterns fail closed just like strict_allowlist.
+            for bad in (("../escape.md",), ("/etc/passwd",), (".git/config",), ("bad\x00name.md",)):
+                with self.assertRaises((MirrorSecurityError, ContractValidationError)):
+                    ProjectMirrorConfig(
+                        project_id="strict-add-bad",
+                        source_root=src,
+                        mirror_root=mir,
+                        state_dir=st,
+                        strict_additions=bad,
+                    )
 
 
 if __name__ == "__main__":
