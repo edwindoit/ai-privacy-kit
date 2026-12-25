@@ -32,6 +32,7 @@ Hardened P1 safety guarantees:
 
 from __future__ import annotations
 
+import bisect
 import datetime as _dt
 import errno
 import hashlib
@@ -449,9 +450,12 @@ def is_protected_numeric_span(
     end: int,
     *,
     domain: str | None = None,
+    clinical_context: bool | None = None,
 ) -> bool:
     """Return True if `[start:end]` MUST NOT be shifted or scaled."""
-    if is_clinical_context(text, domain=domain):
+    if clinical_context is True:
+        return True
+    if clinical_context is None and is_clinical_context(text, domain=domain):
         return True
     if is_percentage_or_ratio(text, start, end):
         return True
@@ -500,11 +504,70 @@ _AUTH_HEADER_RE = re.compile(
     r"\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
 )
+_NON_SECRET_KEY_PREFIXES = (
+    "primary|foreign|sort|cache|public|pub|dict|map|translation|i18n|locale|"
+    "icon|hot|shortcut|object|s3|partition|routing|idempotency|composite|unique|"
+    "index|join|merge|group|lookup|search|filter|order|hash|range|shard|cluster|"
+    "bucket|file|path|storage|blob|asset|media|image|memcache|memcached|label|"
+    "message|msg|text|string|title|error|menu|nav|route|page|tab|column|col|row|"
+    "field|prop|attr|meta|tag|node|item|entry|record|entity|model|class|type|"
+    "kind|event|metric|stat|config|setting|option|flag|feature|query|param|"
+    "header|cookie|env|var|json|yaml|xml|css|dom|react|component|widget|view|"
+    "state|store|action|context|provider|plugin|module|package|project|workspace|"
+    "repo|branch|issue|ticket|task|job|queue|topic|channel|stream|cursor|escape|"
+    "enter|shift|ctrl|alt|arrow|function|modifier|verifying|verify|redis|thread"
+)
+_NON_SECRET_TOKEN_PREFIXES = (
+    "page|next|prev|previous|continuation|cancel|cancellation|cursor|resume|sync|"
+    "design|color|theme|spacing|font|style|lex|ast|parse|end|start|bos|eos|pad|"
+    "unk|cls|sep|mask|special|stop|expected|extracted|good"
+)
+_REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(
+    r"^(?:\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|"
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)$"
+)
+_PURE_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_CODE_EXPR_VALUE_RE = re.compile(
+    r"^(?:"
+    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
+    r"|[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[$)"
+    r"|(?:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*"
+    r")$"
+)
+# Preserves capture groups 1..4 (quote, quoted_val, empty, unquoted_val) for cross-module callers.
 _LABELED_SECRET_RE = re.compile(
-    r"\b(?:api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|wachtwoord|passphrase)"
-    r"[ \t]*[:=][ \t]*"
-    r"(?:([\"'])([^\"'\r\n]{6,})\1|()([^\s\"'`,;)}]{6,}))",
+    r"(?<![A-Za-z0-9_-])"
+    r"(?:"
+    r"(?:[A-Za-z0-9]{1,32}[_-]){0,6}"
+    r"(?:password|passwd|wachtwoord|passphrase|"
+    r"api[_-]?key|api[_-]?secret|api[_-]?token|"
+    r"client[_-]?secret|webhook[_-]?secret|jwt[_-]?secret|session[_-]?secret|"
+    r"signing[_-]?secret|app[_-]?secret|shared[_-]?secret|cookie[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|"
+    r"session[_-]?token|oauth[_-]?token|id[_-]?token|csrf[_-]?token|bot[_-]?token|"
+    r"service[_-]?token|pat[_-]?token|"
+    r"secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|"
+    r"decryption[_-]?key|master[_-]?key|access[_-]?key|hmac[_-]?key|jwt[_-]?key|"
+    r"aes[_-]?key|kms[_-]?key|license[_-]?key|auth[_-]?key|client[_-]?key|"
+    r"app[_-]?key|service[_-]?key|bearer[_-]?key|token[_-]?key|webhook[_-]?key)"
+    r"|(?:[A-Za-z0-9]{1,32}[_-]){1,6}secret"
+    rf"|(?:[A-Za-z0-9]{{1,32}}[_-]){{0,5}}(?!(?:{_NON_SECRET_TOKEN_PREFIXES})[_-]token(?![A-Za-z0-9_-]))[A-Za-z0-9]{{1,32}}[_-]token"
+    rf"|(?:[A-Za-z0-9]{{1,32}}[_-]){{0,5}}(?!(?:{_NON_SECRET_KEY_PREFIXES})[_-]key(?![A-Za-z0-9_-]))[A-Za-z0-9]{{1,32}}[_-]key"
+    r")"
+    r"(?![A-Za-z0-9_-])"
+    r"(?:[\"']?[ \t]*:[ \t]*|[ \t]*=[ \t]*)"
+    r"(?:"
+    r"([\"'])(?!\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)([^\"'\r\n]{6,})\1"
+    r"|()"
+    r"(?!\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>"
+    r"|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(?=$|[\s,;)\\])"
+    r"|[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[(?=$|[\"']))"
+    r"|(?:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*(?=$|[\s,;)\\])"
+    r"|[+-]?\d+(?:\.\d+)?(?=$|[\s,;)\\]))"
+    r"([^\s\"'`,;)}]{6,})"
+    r")",
     re.IGNORECASE,
 )
 _OTP_FORWARD_RE = re.compile(
@@ -672,13 +735,40 @@ _PERSON_FALSE_POSITIVES = frozenset({
     "University Clinic", "Medical Center", "Project Cobalt",
 })
 
-# Generic organization patterns.
+# Generic organization patterns (period-optional legal suffixes + descriptive org suffixes).
 _ORG_SUFFIX_RE = re.compile(
     r"\b([A-Z][A-Za-z0-9&-]+(?:[ \t]+[A-Z][A-Za-z0-9&-]+){0,3}[ \t]+"
-    r"(?:B\.V\.|N\.V\.|Inc\.|Ltd\.|LLC|GmbH|AG|Plc|Corp\.|"
+    r"(?:B\.V\.|BV|N\.V\.|NV|Inc\.?|Ltd\.?|L\.L\.C\.|LLC|GmbH|AG|P\.L\.C\.|PLC|Plc\.?|Corp\.?|"
+    r"S\.A\.S\.|SAS|S\.R\.L\.|SRL|S\.A\.R\.L\.|SARL|"
     r"Systems|Analytics|Robotics|BioCompute|Holdings|Partners|Ventures|Group|"
     r"Technologies|Labs|Solutions|Energy|Industries|Dynamics|Advisory|Logistics))(?![A-Za-z0-9])"
 )
+_ORG_LEAD_SKIP_WORDS = frozenset({
+    # English determiners, pronouns, prepositions, conjunctions, and common prose openers
+    "The", "A", "An", "This", "That", "These", "Those",
+    "My", "Our", "Your", "His", "Her", "Its", "Their",
+    "Each", "Every", "Any", "Some", "No", "All", "Both", "Such",
+    "In", "On", "At", "To", "For", "From", "With", "By", "Of", "Via", "Per",
+    "Between", "Among", "Against", "Under", "Over", "Into", "Onto", "Through",
+    "About", "Regarding", "Concerning", "Including", "Excluding",
+    "And", "Or", "But", "Nor", "Yet", "So", "If", "When", "While", "Where",
+    "As", "Than", "Like", "Unlike",
+    "Using", "Use", "Learn", "Run", "Install", "Configure", "Generate", "Open", "Check",
+    # Dutch determiners, pronouns, prepositions, conjunctions
+    "De", "Het", "Een", "Deze", "Dit", "Die", "Dat",
+    "Mijn", "Ons", "Onze", "Uw", "Jouw", "Zijn", "Haar", "Hun",
+    "Elke", "Iedere", "Enige", "Geen", "Alle", "Beide",
+    "Van", "Voor", "Met", "Door", "Bij", "Uit", "Naar", "Onder", "Tussen",
+    "Tegen", "Zonder", "Sinds", "Tot", "Op", "Aan", "Om", "Te", "En", "Maar",
+})
+_ORG_LEGAL_AND_DESC_SUFFIX_WORDS = frozenset({
+    "B.V.", "BV", "N.V.", "NV", "Inc.", "Inc", "Ltd.", "Ltd", "L.L.C.", "LLC",
+    "GmbH", "AG", "P.L.C.", "PLC", "Plc.", "Plc", "Corp.", "Corp",
+    "S.A.S.", "SAS", "S.R.L.", "SRL", "S.A.R.L.", "SARL",
+    "Systems", "Analytics", "Robotics", "BioCompute", "Holdings", "Partners",
+    "Ventures", "Group", "Technologies", "Labs", "Solutions", "Energy",
+    "Industries", "Dynamics", "Advisory", "Logistics", "Clinic",
+})
 _ORG_CLINIC_RE = re.compile(
     r"\b((?:University[ \t]+(?:Clinic|Hospital|Medical[ \t]+Center)|"
     r"[A-Z][a-z]+[ \t]+(?:Medical[ \t]+Center|Hospital|Clinic))"
@@ -954,8 +1044,39 @@ def _looks_like_secret_token(tok: str) -> bool:
     return has_digit or has_sym or has_mixed
 
 
+def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
+    """Detect labeled secret assignments with tight false-positive guards (shared by mask + leak guard)."""
+    spans: list[EntitySpan] = []
+    for m in _LABELED_SECRET_RE.finditer(text):
+        quote = m.group(1)
+        val = m.group(2) if quote else m.group(4)
+        start = m.start(2) if quote else m.start(4)
+        end = m.end(2) if quote else m.end(4)
+        if not quote:
+            while val and val[-1] in ".,;:":
+                val = val[:-1]
+                end -= 1
+        if not val or len(val) < 6:
+            continue
+        if _REDACTED_OR_MASK_PLACEHOLDER_RE.fullmatch(val):
+            continue
+        if val.lower() in _NON_SECRET_WORDS:
+            continue
+        if not quote:
+            if _PURE_NUMERIC_VALUE_RE.fullmatch(val):
+                continue
+            if _CODE_EXPR_VALUE_RE.fullmatch(val):
+                continue
+            if len(val) < 8 and not _looks_like_secret_token(val):
+                continue
+        spans.append(EntitySpan(start, end, "SECRET", val, source="redactor"))
+    return spans
+
+
 def _resolve_overlapping_spans(spans: Sequence[EntitySpan]) -> list[EntitySpan]:
     """Select non-overlapping spans by entity priority, then longer length, then left position."""
+    if not spans:
+        return []
     ordered = sorted(
         spans,
         key=lambda s: (
@@ -965,11 +1086,17 @@ def _resolve_overlapping_spans(spans: Sequence[EntitySpan]) -> list[EntitySpan]:
         ),
     )
     accepted: list[EntitySpan] = []
+    accepted_starts: list[int] = []
+    accepted_ends: list[int] = []
     for cand in ordered:
-        if any(not (cand.end <= ex.start or cand.start >= ex.end) for ex in accepted):
+        idx = bisect.bisect_left(accepted_starts, cand.start)
+        if idx > 0 and accepted_ends[idx - 1] > cand.start:
             continue
-        accepted.append(cand)
-    accepted.sort(key=lambda s: s.start)
+        if idx < len(accepted_starts) and accepted_starts[idx] < cand.end:
+            continue
+        accepted_starts.insert(idx, cand.start)
+        accepted_ends.insert(idx, cand.end)
+        accepted.insert(idx, cand)
     return accepted
 
 
@@ -1064,20 +1191,7 @@ class HeuristicEntityDetector:
                 end -= 1
             if len(tok) >= 12 and _looks_like_secret_token(tok):
                 spans.append(EntitySpan(m.start(1), end, "SECRET", tok, source="redactor"))
-        for m in _LABELED_SECRET_RE.finditer(text):
-            quote = m.group(1)
-            val = m.group(2) if quote else m.group(4)
-            start = m.start(2) if quote else m.start(4)
-            end = m.end(2) if quote else m.end(4)
-            if not quote:
-                while val and val[-1] in ".,;:":
-                    val = val[:-1]
-                    end -= 1
-            if not val or val.lower() in _NON_SECRET_WORDS:
-                continue
-            if not quote and len(val) < 8 and not _looks_like_secret_token(val):
-                continue
-            spans.append(EntitySpan(start, end, "SECRET", val, source="redactor"))
+        spans.extend(_detect_labeled_secret_spans(text))
 
         for m in _OTP_FORWARD_RE.finditer(text):
             spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
@@ -1218,11 +1332,39 @@ class HeuristicEntityDetector:
         org_spans: list[EntitySpan] = [sp for sp in spans if sp.label == "ORG"]
         for pattern in (_ORG_SUFFIX_RE, _ORG_CLINIC_RE, _ORG_LABELED_RE, _ORG_PROJECT_RE):
             for m in pattern.finditer(text):
-                cand = m.group(1).strip()
-                words = cand.split()
-                if not words or words[0] in _ORG_STOP_WORDS:
-                    continue
-                org_sp = EntitySpan(m.start(1), m.end(1), "ORG", cand, source="heuristic", confidence=0.85)
+                cand_start = m.start(1)
+                cand_end = m.end(1)
+                cand = text[cand_start:cand_end].strip()
+                if pattern is _ORG_SUFFIX_RE:
+                    # Strip leading English/Dutch determiners, prepositions, or prose openers
+                    # so "The Acme Parcel BV" -> "Acme Parcel BV" and "The BV" / "De BV" is skipped.
+                    while cand:
+                        sp_idx = cand.find(" ")
+                        tab_idx = cand.find("\t")
+                        sep_idx = (
+                            min(sp_idx, tab_idx)
+                            if sp_idx != -1 and tab_idx != -1
+                            else max(sp_idx, tab_idx)
+                        )
+                        if sep_idx == -1:
+                            break
+                        lead = cand[:sep_idx]
+                        if lead not in _ORG_LEAD_SKIP_WORDS:
+                            break
+                        nxt = sep_idx
+                        while nxt < len(cand) and cand[nxt] in " \t":
+                            nxt += 1
+                        cand_start += nxt
+                        cand = cand[nxt:]
+                    words = cand.split()
+                    if len(words) < 2 or words[0] in _ORG_STOP_WORDS:
+                        continue
+                else:
+                    words = cand.split()
+                    if not words or words[0] in _ORG_STOP_WORDS:
+                        continue
+                cand_end = cand_start + len(cand)
+                org_sp = EntitySpan(cand_start, cand_end, "ORG", cand, source="heuristic", confidence=0.85)
                 org_spans.append(org_sp)
                 spans.append(org_sp)
 
@@ -1230,12 +1372,24 @@ class HeuristicEntityDetector:
         # Structured entities (SECRET/IBAN/CARD/NATIONAL_ID/EMAIL/PHONE) outrank PERSON in
         # `_resolve_overlapping_spans`, and detected ORG spans are protected from partial overlap.
         if enable_person_detection and self.enable_person_scorer:
+            org_starts: list[int] = []
+            org_ends: list[int] = []
+            if org_spans:
+                for o in sorted(org_spans, key=lambda x: x.start):
+                    if org_starts and o.start <= org_ends[-1]:
+                        if o.end > org_ends[-1]:
+                            org_ends[-1] = o.end
+                    else:
+                        org_starts.append(o.start)
+                        org_ends.append(o.end)
             for s, e, p_text, conf in self._person_scorer.score_person_spans(
                 text,
                 preserve_code_syntax=preserve_code_syntax,
             ):
-                if any(not (e <= o.start or s >= o.end) for o in org_spans):
-                    continue
+                if org_starts:
+                    oi = bisect.bisect_left(org_starts, s)
+                    if (oi > 0 and org_ends[oi - 1] > s) or (oi < len(org_starts) and org_starts[oi] < e):
+                        continue
                 spans.append(
                     EntitySpan(
                         start=s,
@@ -1269,7 +1423,7 @@ class HeuristicEntityDetector:
             if not words or any(w.lower() in _LOC_STOP_WORDS_LOWER for w in words):
                 continue
             # Skip if it looks like a legal/org suffix already handled as ORG.
-            if words[-1] in {"Systems", "Analytics", "Robotics", "Holdings", "Partners", "Group", "Labs", "Clinic"}:
+            if words[-1] in _ORG_LEGAL_AND_DESC_SUFFIX_WORDS:
                 continue
             spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.8))
 
@@ -1282,7 +1436,7 @@ class HeuristicEntityDetector:
         if enable_amount_detection and not clinical_context:
             for m in _CURRENCY_AMOUNT_RE.finditer(text):
                 s, e = m.start(1), m.end(1)
-                if is_protected_numeric_span(text, s, e):
+                if is_protected_numeric_span(text, s, e, clinical_context=False):
                     continue
                 spans.append(EntitySpan(s, e, "AMOUNT", m.group(1), source="heuristic", confidence=0.9))
 
@@ -1375,7 +1529,7 @@ class GlinerSpanDetector:
             end = pred.get("end")
             if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
                 continue
-            if mapped == "AMOUNT" and is_protected_numeric_span(text, start, end):
+            if mapped == "AMOUNT" and is_protected_numeric_span(text, start, end, clinical_context=clinical_context):
                 continue
             span_text = text[start:end]
             if mapped == "NATIONAL_ID":
@@ -2696,6 +2850,8 @@ class AirlockSession:
         code_mask = compute_code_mask(text) if self.config.preserve_code_syntax else None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
+        merged_exact_bounds: set[tuple[int, int]] = {(sp.start, sp.end) for sp in merged}
+        text_len = len(text)
         for sp in merged:
             if sp.label in {"DATE", "AMOUNT"} or len(sp.text) < 4:
                 continue
@@ -2703,23 +2859,36 @@ class AirlockSession:
             if key in seen_prop:
                 continue
             seen_prop.add(key)
-            if sp.text[0].isalnum() and sp.text[-1].isalnum():
-                pat = re.compile(rf"(?<!\w){re.escape(sp.text)}(?!\w)")
-            else:
-                pat = re.compile(re.escape(sp.text))
-            for m in pat.finditer(text):
+            needle = sp.text
+            n_len = len(needle)
+            need_bounds = needle[0].isalnum() and needle[-1].isalnum()
+            pos = 0
+            while True:
+                idx = text.find(needle, pos)
+                if idx == -1:
+                    break
+                end = idx + n_len
+                pos = end
+                if (idx, end) in merged_exact_bounds:
+                    continue
+                if need_bounds:
+                    if (idx > 0 and _is_word_char(text[idx - 1])) or (
+                        end < text_len and _is_word_char(text[end])
+                    ):
+                        pos = idx + 1
+                        continue
                 if (
                     code_mask is not None
                     and sp.label in {"PERSON", "ORG", "LOC"}
-                    and any(code_mask[m.start() : m.end()])
+                    and any(code_mask[idx:end])
                 ):
                     continue
                 propagated.append(
                     EntitySpan(
-                        start=m.start(),
-                        end=m.end(),
+                        start=idx,
+                        end=end,
                         label=sp.label,
-                        text=m.group(0),
+                        text=needle,
                         source="same_turn_propagation",
                         confidence=sp.confidence,
                     )
@@ -2735,7 +2904,9 @@ class AirlockSession:
                 continue
             if clinical and sp.label in {"DATE", "AMOUNT"}:
                 continue
-            if sp.label == "AMOUNT" and is_protected_numeric_span(text, sp.start, sp.end, domain=domain):
+            if sp.label == "AMOUNT" and is_protected_numeric_span(
+                text, sp.start, sp.end, domain=domain, clinical_context=clinical
+            ):
                 continue
             if (
                 sp.label == "NATIONAL_ID"
@@ -2859,12 +3030,23 @@ class AirlockSession:
 
                 audit = TYPED_TOKEN_RE.sub(_sub_typed_mask, audit)
             else:
-                for mask_val in sorted(m2r.keys(), key=len, reverse=True):
-                    real_val = m2r[mask_val]
-                    lbl = r2l.get(real_val, "")
-                    inert = label_replacements.get(lbl)
-                    if inert and mask_val in audit:
-                        audit = audit.replace(mask_val, inert)
+                ordered_masks = sorted(m2r.keys(), key=len, reverse=True)
+                if len(ordered_masks) > 16:
+                    surr_map = {
+                        mv: label_replacements[r2l.get(m2r[mv], "")]
+                        for mv in ordered_masks
+                        if r2l.get(m2r[mv], "") in label_replacements
+                    }
+                    if surr_map:
+                        surr_re = re.compile("|".join(re.escape(k) for k in ordered_masks if k in surr_map))
+                        audit = surr_re.sub(lambda m: surr_map[m.group(0)], audit)
+                else:
+                    for mask_val in ordered_masks:
+                        real_val = m2r[mask_val]
+                        lbl = r2l.get(real_val, "")
+                        inert = label_replacements.get(lbl)
+                        if inert and mask_val in audit:
+                            audit = audit.replace(mask_val, inert)
 
         # In URLs, neutralize ONLY userinfo/query/fragment params whose ENTIRE value was already
         # replaced by `[SECRET_REDACTED]` (leaving any unmasked sensitive param intact for detection).
@@ -2889,7 +3071,7 @@ class AirlockSession:
 
         # In clinical contexts, avoid false-positives from clinical-measurement-adjacent numbers
         # (never bypassing labeled BSNs or non-clinical numbers).
-        if is_clinical_context(masked_text):
+        if _BSN_STANDALONE_RE.search(audit) and is_clinical_context(masked_text):
             def _neutralize_clinical_num(m: re.Match[str]) -> str:
                 if _is_clinical_or_measurement_adjacent(audit, m.start(1), m.end(1)):
                     return "CLINICAL_NUM"
@@ -2912,6 +3094,7 @@ class AirlockSession:
         #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
         #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
         code_mask = compute_code_mask(masked_text) if self.config.preserve_code_syntax else None
+        checked_literals: set[tuple[str, str]] = set()
         for sp in masked_spans:
             if len(sp.text) < 4:
                 continue
@@ -2919,6 +3102,10 @@ class AirlockSession:
                 continue
             if sp.label in disabled_labels and sp.label not in _HARD_LOCKED_MASK_LABELS:
                 continue
+            lit_key = (sp.text, sp.label)
+            if lit_key in checked_literals:
+                continue
+            checked_literals.add(lit_key)
             if sp.text not in masked_text:
                 continue
             if (
@@ -2951,7 +3138,7 @@ class AirlockSession:
                 f"Outbound leak check failed: an entity of type {sp.label} survived masking."
             )
 
-        # 2. Independent structured PII/secret scan via redactor.py.
+        # 2. Independent structured PII/secret scan via redactor.py + prefixed labeled-secret parity.
         #    Locked categories (SECRET, IBAN, NATIONAL_ID, CARD, auth URLs) are ALWAYS enforced.
         audit_text = self._neutralize_minted_masks_for_audit(masked_text)
         audit_for_redactor = audit_text
@@ -2965,6 +3152,10 @@ class AirlockSession:
             raise AirlockSecurityError(
                 "Outbound leak check failed: independent redactor detected surviving structured PII, "
                 "auth URL, or secret in outbound payload."
+            )
+        if _detect_labeled_secret_spans(audit_text):
+            raise AirlockSecurityError(
+                "Outbound leak check failed: surviving labeled secret assignment detected in outbound payload."
             )
 
         # 3. Independent percent-decoded URL and encoded-token secret scan (balanced-paren aware).

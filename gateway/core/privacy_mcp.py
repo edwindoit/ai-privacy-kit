@@ -2705,8 +2705,8 @@ class PrivacyMcpHandlers:
         eff_spawn_fn = spawn_subagent_fn if spawn_subagent_fn is not None else self._spawn_subagent_fn
         tools: list[dict[str, Any]] = []
 
-        # 1. search_comms
-        if not self._hide_unconfigured_tools or self._comms_search_fn is not None:
+        # 1. search_comms (hidden under local-only / Maximum Privacy lockdown)
+        if not local_lockdown and (not self._hide_unconfigured_tools or self._comms_search_fn is not None):
             comms_scopes = ["work"] if s.comms_personal_mode == "off" else ["work", "personal", "all"]
             comms_desc = (
                 "Search masked work/personal communications via local privacy bridge "
@@ -2869,8 +2869,8 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 7. desktop_act (gated by desktop_control_mode)
-        if s.desktop_control_mode != "off" and (
+        # 7. desktop_act (gated by desktop_control_mode & lockdown)
+        if not local_lockdown and s.desktop_control_mode != "off" and (
             not self._hide_unconfigured_tools
             or self._desktop_controller is not None
             or self._desktop_act_fn is not None
@@ -2909,8 +2909,8 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 8. analyze_table (gated by sandbox_prefer_deterministic_tables)
-        if s.sandbox_prefer_deterministic_tables and (
+        # 8. analyze_table (gated by sandbox_prefer_deterministic_tables & lockdown)
+        if not local_lockdown and s.sandbox_prefer_deterministic_tables and (
             not self._hide_unconfigured_tools
             or bool(self._workspaces)
             or self._table_analyze_fn is not None
@@ -2943,8 +2943,8 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 9. propose_action (gated by sandbox_action_approval)
-        if s.sandbox_action_approval != "off":
+        # 9. propose_action (gated by sandbox_action_approval & lockdown)
+        if not local_lockdown and s.sandbox_action_approval != "off":
             tools.append(
                 {
                     "name": "propose_action",
@@ -2971,10 +2971,10 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 10. read_image
+        # 10. read_image (gated by image_policy_mode & lockdown)
         raw_img_mode = str(getattr(s, "image_policy_mode", "balanced") or "balanced").strip().lower()
         allow_comms_attachment_read = not local_lockdown
-        if raw_img_mode != "off" and (
+        if not local_lockdown and raw_img_mode != "off" and (
             not self._hide_unconfigured_tools
             or bool(self._workspaces)
             or self._image_read_fn is not None
@@ -3247,6 +3247,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "search_comms", "connector", "disabled_by_policy",
+                "Communications search via MCP is disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable search_comms.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         raw_q = args.get("query")
         if not isinstance(raw_q, str) or not raw_q.strip():
             return self._safe_policy_error(
@@ -3346,6 +3355,7 @@ class PrivacyMcpHandlers:
                 "Calendar access via MCP is disabled under local-only / Maximum Privacy lockdown.",
                 "Disable Maximum Privacy lockdown in Privacy Control Center to enable calendar access.",
                 settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
             )
 
         raw_days = args.get("days", 7)
@@ -3473,6 +3483,7 @@ class PrivacyMcpHandlers:
                 "Thread archive search via MCP is disabled under local-only / Maximum Privacy lockdown.",
                 "Disable Maximum Privacy lockdown in Privacy Control Center to enable thread search.",
                 settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
             )
 
         raw_q = args.get("query")
@@ -3714,6 +3725,7 @@ class PrivacyMcpHandlers:
                 "Web search is disabled by privacy policy (0 bytes sent).",
                 "Enable web_search_policy_mode='auto_minimize' in Privacy Control Center.",
                 settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         # NEVER re-hydrate placeholders before public web search!
@@ -3921,6 +3933,7 @@ class PrivacyMcpHandlers:
                 "web_fetch is disabled by privacy policy (0 bytes sent).",
                 "Enable web_search_policy_mode='auto_minimize' in Privacy Control Center.",
                 settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         # SSRF + leak validation BEFORE any network I/O.
@@ -4228,6 +4241,7 @@ class PrivacyMcpHandlers:
                 f"web_browse is disabled by privacy policy (browser_interaction_mode='{settings.browser_interaction_mode}'; 0 bytes sent).",
                 "Enable browser_interaction_mode in Privacy Control Center.",
                 settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         req_mode_raw = args.get("interaction_mode")
@@ -4402,6 +4416,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "desktop_act", "connector", "disabled_by_policy",
+                "Desktop control via MCP is disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable desktop_act.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         # Unconditionally strip & ignore ANY LLM-supplied confirmation/approval/signature-like keys!
         sanitized_args: dict[str, Any] = {
             k: v
@@ -4893,6 +4916,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "analyze_table", "sandbox", "disabled_by_policy",
+                "Table analysis via MCP is disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable analyze_table.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         if not settings.sandbox_prefer_deterministic_tables:
             return self._safe_policy_error(
                 "analyze_table", "sandbox", "disabled_by_policy",
@@ -5200,6 +5232,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "propose_action", "sandbox", "disabled_by_policy",
+                "Host-boundary actions via MCP are disabled under local-only / Maximum Privacy lockdown.",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable propose_action.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         if settings.sandbox_action_approval == "off":
             return self._safe_policy_error(
                 "propose_action", "sandbox", "disabled_by_policy",
@@ -5480,7 +5521,8 @@ class PrivacyMcpHandlers:
                 "read_image", "connector", "disabled_by_policy",
                 "Reading external comms image attachments is disabled in local-only lockdown (0 raw pixels sent).",
                 "Switch out of local-only lockdown or inspect the image locally.",
-                settings=settings, collector=collector, extra={"raw_pixels_sent": 0},
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy", "raw_pixels_sent": 0},
             )
 
         raw_img_mode = str(getattr(settings, "image_policy_mode", "balanced") or "balanced").strip().lower()
@@ -5626,6 +5668,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "read_image", "sandbox", "disabled_by_policy",
+                "Image reading via MCP is disabled under local-only / Maximum Privacy lockdown (0 raw pixels sent).",
+                "Disable Maximum Privacy lockdown in Privacy Control Center or inspect images locally.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy", "raw_pixels_sent": 0},
+            )
+
         has_path = "path" in args and args.get("path") is not None
         has_attachment_id = "attachment_id" in args and args.get("attachment_id") is not None
         if has_path and has_attachment_id:

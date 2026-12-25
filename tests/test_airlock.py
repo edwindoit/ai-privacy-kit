@@ -1082,6 +1082,185 @@ class HygieneAndLazyImportTests(unittest.TestCase):
             self.assertNotIn("Rotterdam", res.masked_text, f"Real city leaked in {mode}")
             self.assertEqual(sess.rehydrate(res.masked_text), sample)
 
+    def test_prefixed_secret_variable_names_masked_and_leak_guarded_with_fp_protection(self) -> None:
+        """P0 #1 regression: prefixed secret vars redact reliably without false positives on code/config."""
+        import time
+        from gateway.core.airlock import _LABELED_SECRET_RE
+
+        secret_cases = [
+            ('DB_PASSWORD = "super-secret-value-123"', "super-secret-value-123"),
+            ("DB_PASSWORD=super-secret-value-123", "super-secret-value-123"),
+            ('SMTP_PASSWORD: "mailPass!9876"', "mailPass!9876"),
+            ("POSTGRES_PASSWORD=pg_secret_val_42", "pg_secret_val_42"),
+            ('REDIS_PASSWD="redisAuthPass99"', "redisAuthPass99"),
+            ('MY_CLIENT_SECRET = "cli_sec_value_999"', "cli_sec_value_999"),
+            ('STRIPE_SECRET_KEY = "sk_demo_abc123"', "sk_demo_abc123"),
+            ('STRIPE_KEY: "sk_demo_abc123"', "sk_demo_abc123"),
+            ('stripe_key: "sk_demo_abc123"', "sk_demo_abc123"),
+            ('API_TOKEN = "tok_demo_xyz789"', "tok_demo_xyz789"),
+            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            ('SIGNING_KEY = "hmac-signing-secret-42"', "hmac-signing-secret-42"),
+            ('ENCRYPTION_KEY: "aes256-enc-secret-val"', "aes256-enc-secret-val"),
+            ('WEBHOOK_SECRET = "wh_secret_demo_12345"', "wh_secret_demo_12345"),
+            ("ACCESS_TOKEN=access_val_987654", "access_val_987654"),
+            ('REFRESH_TOKEN="refresh_val_987654"', "refresh_val_987654"),
+            ("AUTH_TOKEN: auth_val_987654", "auth_val_987654"),
+            ('PRIVATE_KEY = "priv_key_val_98765"', "priv_key_val_98765"),
+            ('API_KEY = "my_api_key_val_123"', "my_api_key_val_123"),
+            ('PASSWORD = "myP@ssword123"', "myP@ssword123"),
+            ('WACHTWOORD: "GeheimWachtwoord99!"', "GeheimWachtwoord99!"),
+            ('PASSPHRASE = "correct-horse-battery"', "correct-horse-battery"),
+            ('{"DB_PASSWORD": "json-secret-val-123"}', "json-secret-val-123"),
+        ]
+        for idx, (sample, raw_val) in enumerate(secret_cases):
+            with self.subTest(sample=sample):
+                sess_hard = AirlockSession(
+                    f"sec-hard-{idx}",
+                    config=AirlockConfig(mode="typed_token", hard_redact_secrets=True),
+                )
+                res_hard = sess_hard.mask(sample)
+                self.assertIn("[SECRET_REDACTED]", res_hard.masked_text)
+                self.assertNotIn(raw_val, res_hard.masked_text)
+
+                for mode in ("typed_token", "plausible_surrogate"):
+                    sess = AirlockSession(f"sec-{mode}-{idx}", mode=mode)
+                    res = sess.mask(sample)
+                    self.assertNotIn(raw_val, res.masked_text)
+                    self.assertEqual(sess.rehydrate(res.masked_text), sample)
+                    with self.assertRaises(AirlockSecurityError):
+                        sess.verify_no_outbound_leaks(sample)
+
+        non_secret_cases = [
+            'primary_key = "user_uuid_column"',
+            'foreign_key = "account_id_ref"',
+            'sort_key = "created_at_desc"',
+            'cache_key = "users:list:v2"',
+            'public_key = "ssh-ed25519-pub-placeholder"',
+            'ssh_public_key = "ssh-ed25519-pub-placeholder"',
+            'dict_key = "alpha_beta_gamma"',
+            'map_key = "region_eu_west"',
+            'key_name = "default_signing_alias"',
+            'key_id = "kid_2026_primary"',
+            "max_tokens = 409600",
+            'token_count = "1234567"',
+            'token_type = "bearer_jwt_type"',
+            'csrf_field = "_csrf_input_name"',
+            'password_field = "login_password_input"',
+            'password_label = "Enter your password"',
+            'password_hint = "At least 12 characters"',
+            'translation_key = "errors.auth.expired"',
+            'icon_key = "shield_checkmark_solid"',
+            'hot_key = "Cmd+Shift+P"',
+            'shortcut_key = "Ctrl+Alt+Delete"',
+            'object_key = "uploads/2026/report.pdf"',
+            's3_key = "backups/daily/snapshot.tar"',
+            'partition_key = "tenant_eu_central"',
+            'routing_key = "events.billing.created"',
+            'idempotency_key = "req-idem-0001-abcd"',
+            'session_key_prefix = "sess_v2_"',
+            "DB_PASSWORD = none",
+            "DB_PASSWORD = null",
+            "DB_PASSWORD = true",
+            "DB_PASSWORD = false",
+            'DB_PASSWORD = "redacted"',
+            'DB_PASSWORD = "12345"',
+            "DB_PASSWORD = 123456",
+            "DB_PASSWORD = [SECRET_REDACTED]",
+            'DB_PASSWORD = "[SECRET_REDACTED]"',
+            "DB_PASSWORD = <<SECRET_a1b2c3_1>>",
+            'DB_PASSWORD = os.environ.get("DB_PASSWORD")',
+            "DB_PASSWORD = settings.db_password",
+            'DB_PASSWORD = config["db_password"]',
+            "DB_PASSWORD = $DB_PASSWORD",
+            "DB_PASSWORD = ${DB_PASSWORD}",
+        ]
+        for idx, sample in enumerate(non_secret_cases):
+            with self.subTest(non_secret=sample):
+                sess = AirlockSession(
+                    f"non-sec-{idx}",
+                    config=AirlockConfig(mode="typed_token", hard_redact_secrets=True),
+                )
+                res = sess.mask(sample)
+                self.assertEqual(res.entity_counts.get("SECRET", 0), 0, f"False positive SECRET on {sample!r}")
+                self.assertEqual(res.masked_text, sample)
+
+        # Ensure _LABELED_SECRET_RE has zero ReDoS blowup on long adversarial identifiers.
+        adversarial = ("a_" * 4000) + "notasecret = " + ("x" * 4000)
+        t0 = time.perf_counter()
+        _LABELED_SECRET_RE.findall(adversarial)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 100.0)
+
+    def test_period_optional_legal_org_suffixes_and_prose_fp_guards(self) -> None:
+        """P1 #4 regression: period-optional legal org suffixes mask as ORG without LOC misclassification."""
+        org_cases = [
+            ("Invoice from Acme Parcel GmbH", "Acme Parcel GmbH"),
+            ("Invoice from Acme Parcel B.V.", "Acme Parcel B.V."),
+            ("Invoice from Acme Parcel BV", "Acme Parcel BV"),
+            ("Invoice from Nordic BioTech Ltd.", "Nordic BioTech Ltd."),
+            ("Invoice from Nordic BioTech Ltd", "Nordic BioTech Ltd"),
+            ("Invoice from Nordic BioTech Inc.", "Nordic BioTech Inc."),
+            ("Invoice from Nordic BioTech Inc", "Nordic BioTech Inc"),
+            ("Invoice from Vertex Holdings LLC", "Vertex Holdings LLC"),
+            ("Invoice from Lumiere Studio SAS", "Lumiere Studio SAS"),
+            ("Invoice from Studio Milano SRL", "Studio Milano SRL"),
+            ("Invoice from Alpine Systems AG", "Alpine Systems AG"),
+            ("Invoice from Orion Corp", "Orion Corp"),
+            ("Invoice from Albion Plc", "Albion Plc"),
+            ("Invoice from Atelier Lyon SARL", "Atelier Lyon SARL"),
+            ("Invoice from Royal Shipping NV", "Royal Shipping NV"),
+            ("The Acme Parcel BV signed the contract.", "Acme Parcel BV"),
+        ]
+        for idx, (sample, expected_org) in enumerate(org_cases):
+            with self.subTest(sample=sample):
+                sess = AirlockSession(f"org-sfx-{idx}", mode="typed_token")
+                res = sess.mask(sample)
+                self.assertNotIn(expected_org, res.masked_text)
+                self.assertNotIn("<<LOC_", res.masked_text)
+                self.assertEqual(res.entity_counts.get("ORG"), 1)
+                self.assertEqual(sess.vault.lookup_real(sess.vault.lookup_mask(expected_org) or ""), expected_org)
+                self.assertEqual(sess.rehydrate(res.masked_text), sample)
+
+        # Plain English/Dutch prose containing legal-form words must not false-positive as ORG.
+        prose_cases = [
+            "The BV was founded last year.",
+            "De BV heeft een rekening geopend.",
+            "Our LLC holds the registered patent.",
+            "Using SAS for analytics is common.",
+            "Las Vegas, NV is warm in July.",
+            "Please send the ag report or nv notes.",
+        ]
+        for idx, prose in enumerate(prose_cases):
+            with self.subTest(prose=prose):
+                sess = AirlockSession(f"org-fp-{idx}", mode="typed_token")
+                res = sess.mask(prose)
+                self.assertEqual(res.entity_counts.get("ORG", 0), 0, f"False ORG on {prose!r}: {res.spans}")
+
+    def test_repeated_pii_15kb_linear_scaling_and_exact_round_trip(self) -> None:
+        """P1 #3 regression: 15 KB repeated PII scales linearly without O(N^2) slowdown."""
+        import time
+
+        block = (
+            "Client: Sander Verhoeven (sander.verhoeven@example.net, +31 6 7391 2048, "
+            "BSN 284719353, IBAN NL93 DEMO 0123 4567 89, Visa 4539-1488-0343-6467). "
+            "Company: Meridian Grid Systems in Utrecht on 2026-07-01. "
+            "API key: sk-proj-syntheticTokenValue987654321. "
+            "Agreed purchase price EUR 185,000 with 20% earn-out.\n"
+        )
+        payload_15k = block * (15650 // len(block))
+        self.assertGreaterEqual(len(payload_15k.encode("utf-8")), 15_000)
+
+        for mode in ("typed_token", "plausible_surrogate"):
+            with self.subTest(mode=mode):
+                sess = AirlockSession(f"perf-15k-{mode}", mode=mode)
+                t0 = time.perf_counter()
+                res = sess.mask(payload_15k)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                # Previously ~650-775ms due to O(N^2) clinical rescanning & span overlap loop; now ~55-70ms.
+                self.assertLess(elapsed_ms, 500.0, f"15KB repeated PII took {elapsed_ms:.1f}ms in {mode}")
+                self.assertNotIn("Sander Verhoeven", res.masked_text)
+                self.assertNotIn("sk-proj-syntheticTokenValue987654321", res.masked_text)
+                self.assertEqual(sess.rehydrate(res.masked_text), payload_15k)
+
 
 if __name__ == "__main__":
     unittest.main()

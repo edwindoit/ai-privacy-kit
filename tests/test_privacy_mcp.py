@@ -272,12 +272,30 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertIn("desktop_act", desk_tools)
         self.assertEqual(desk_tools["desktop_act"]["inputSchema"]["properties"]["action"]["enum"], ["inspect"])
 
-        # Lockdown hides web_search, web_fetch, web_browse, desktop_act & restricts comms scope to ["work"]
+        # Non-lockdown comms_personal_mode="off" restricts search_comms scope enum to ["work"]
+        state["settings"] = ControlCenterSettings(comms_personal_mode="off")
+        work_only_tools = {t["name"]: t for t in handlers.list_tools()}
+        self.assertEqual(work_only_tools["search_comms"]["inputSchema"]["properties"]["scope"]["enum"], ["work"])
+
+        # Lockdown hides ALL cloud-exposed MCP tools (including search_comms, analyze_table, propose_action, read_image)
         state["settings"] = ControlCenterSettings.default_for_preset("maximum_privacy")
         lock_tools = {t["name"]: t for t in handlers.list_tools()}
-        for hidden in ("web_search", "web_fetch", "web_browse", "desktop_act"):
+        for hidden in (
+            "search_comms",
+            "get_calendar",
+            "search_threads",
+            "web_search",
+            "web_fetch",
+            "web_browse",
+            "desktop_act",
+            "analyze_table",
+            "propose_action",
+            "read_image",
+            "sandbox_exec",
+            "spawn_subagent",
+        ):
             self.assertNotIn(hidden, lock_tools)
-        self.assertEqual(lock_tools["search_comms"]["inputSchema"]["properties"]["scope"]["enum"], ["work"])
+        self.assertEqual(lock_tools, {})
 
         # Disabling deterministic tables and action approval hides analyze_table and propose_action
         state["settings"] = ControlCenterSettings(
@@ -4134,8 +4152,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         )
         self.assertNotIn("read_image", {t["name"] for t in h_off.list_tools()})
 
-        # 4. Under local_lockdown: fetcher-only hides read_image, and workspace/vision_reader
-        # omits attachment_id from schema and restores required=["path"].
+        # 4. Under local_lockdown: read_image is hidden completely (for both fetcher-only and workspace/vision_reader).
         lockdown_settings = ControlCenterSettings.default_for_preset("maximum_privacy")
         h_lock_fetcher_only = PrivacyMcpHandlers(
             settings=lockdown_settings,
@@ -4151,14 +4168,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             hide_unconfigured_tools=True,
         )
         lock_tools = {t["name"]: t for t in h_lock_vr.list_tools()}
-        self.assertIn("read_image", lock_tools)
-        lock_schema = lock_tools["read_image"]["inputSchema"]
-        self.assertNotIn("attachment_id", lock_schema["properties"])
-        self.assertEqual(lock_schema.get("required"), ["path"])
-        self.assertIn("path", lock_schema["properties"])
-        self.assertIn("workspace", lock_schema["properties"])
-        self.assertIn("question", lock_schema["properties"])
-        self.assertNotIn("attachment_id", lock_tools["read_image"]["description"])
+        self.assertNotIn("read_image", lock_tools)
 
     def test_read_image_comms_attachment_happy_path_shared_session_and_tag_escaping(self) -> None:
         vlm_calls: list[dict[str, Any]] = []
@@ -4965,6 +4975,77 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             r_other = h_norm_wins.call_tool("read_image", {"workspace": "docs", "path": "reports/2026-12-06.png"})
             self.assertEqual(r_other.error_code, "disabled_by_policy")
             self.assertIn("strict_file_blocked", r_other.text)
+
+    def test_lockdown_posture_hides_and_blocks_comms_table_action_image_and_desktop(self) -> None:
+        """P0 #2 regression: posture='lockdown' hides and fail-closes search_comms, analyze_table, propose_action, read_image, and desktop_act."""
+        comms_calls: list[Any] = []
+        table_calls: list[Any] = []
+        action_calls: list[Any] = []
+        image_calls: list[Any] = []
+        attach_calls: list[Any] = []
+        desktop_calls: list[Any] = []
+
+        for lock_label, lock_settings in (
+            ("posture_lockdown", ControlCenterSettings(posture="lockdown")),
+            ("maximum_privacy", ControlCenterSettings.default_for_preset("maximum_privacy")),
+            (
+                "local_preset_all_enabled",
+                ControlCenterSettings(
+                    default_preset="local",
+                    comms_personal_mode="on_demand",
+                    desktop_control_mode="inspect",
+                    sandbox_prefer_deterministic_tables=True,
+                    sandbox_action_approval="auto_safe",
+                    image_policy_mode="balanced",
+                ),
+            ),
+        ):
+            with self.subTest(lock_label=lock_label):
+                handlers = PrivacyMcpHandlers(
+                    settings=lock_settings,
+                    comms_search_fn=lambda q, k, scope="work": comms_calls.append((q, k, scope))
+                    or [{"title": "Secret msg", "snippet": "Confidential payroll note"}],
+                    table_analyze_fn=lambda ws, p, question="", sql=None: table_calls.append((ws, p, question, sql))
+                    or {"rows": [{"secret": "value"}]},
+                    action_executor_fn=lambda prop: action_calls.append(prop) or {"ok": True, "output": "ran"},
+                    image_read_fn=lambda ws, p, q="": image_calls.append((ws, p, q)) or "Secret whiteboard OCR",
+                    comms_attachment_fetcher_fn=lambda att_id: attach_calls.append(att_id) or (_TINY_PNG_BYTES, "pic.png"),
+                    desktop_act_fn=lambda act, args: desktop_calls.append((act, args)) or {"ok": True, "text": "screen"},
+                )
+
+                listed = {t["name"] for t in handlers.list_tools()}
+                for blocked_tool in ("search_comms", "analyze_table", "propose_action", "read_image", "desktop_act"):
+                    self.assertNotIn(blocked_tool, listed, f"{blocked_tool} leaked into list_tools under {lock_label}")
+
+                direct_calls = (
+                    ("search_comms", {"query": "payroll", "scope": "work"}),
+                    ("analyze_table", {"path": "budget.csv", "question": "Summarize"}),
+                    ("propose_action", {"kind": "create_task", "title": "Follow up"}),
+                    ("read_image", {"path": "assets/chart.png", "question": "Read chart"}),
+                    ("read_image", {"attachment_id": "comms_att_1", "question": "Read attachment"}),
+                    ("desktop_act", {"action": "inspect"}),
+                )
+                for tool_name, tool_args in direct_calls:
+                    res = handlers.call_tool(tool_name, tool_args)
+                    self.assertTrue(res.is_error, f"{tool_name} should fail closed under {lock_label}")
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.error_code, "disabled_by_policy")
+                    self.assertEqual(res.bytes_outbound, 0)
+                    body = json.loads(res.text)
+                    self.assertEqual(body.get("reason_code"), "local_only_policy", f"{tool_name} body={body}")
+                    self.assertNotIn("Confidential payroll note", res.text)
+                    self.assertNotIn("Secret whiteboard OCR", res.text)
+                    if tool_name == "read_image":
+                        self.assertEqual(body.get("raw_pixels_sent"), 0)
+
+                self.assertEqual(handlers.proposed_actions, ())
+
+        self.assertEqual(comms_calls, [])
+        self.assertEqual(table_calls, [])
+        self.assertEqual(action_calls, [])
+        self.assertEqual(image_calls, [])
+        self.assertEqual(attach_calls, [])
+        self.assertEqual(desktop_calls, [])
 
 
 if __name__ == "__main__":
