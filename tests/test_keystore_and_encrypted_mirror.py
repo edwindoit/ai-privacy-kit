@@ -9,10 +9,12 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +25,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from gateway import redactor  # noqa: E402
 from gateway import v2_cli  # noqa: E402
+from gateway.core import airlock as airlock_mod  # noqa: E402
+from gateway.core import masked_mirror as masked_mirror_mod  # noqa: E402
 from gateway.core.airlock import (  # noqa: E402
     AirlockConfig,
     AirlockSecurityError,
@@ -55,6 +59,7 @@ from gateway.core.masked_mirror import (  # noqa: E402
     ProjectMirrorConfig,
     ProjectPseudonymStore,
     apply_mirror_diff,
+    hard_redact_mirror_text,
     inspect_mirror_diff,
     migrate_pseudonym_store_encryption,
     sync_project_mirror,
@@ -227,6 +232,46 @@ class KeyFileKeyStoreTests(unittest.TestCase):
                 ks.get_key("corrupt-proj")
             self.assertNotIn("NOT_VALID_HEX_SECRET_DATA", str(ctx.exception))
 
+            # 5. P2-2: Loose key_dir permissions (0755) refused fail-closed on get_key().
+            loose_dir = root / "loose_keys"
+            loose_dir.mkdir(mode=0o755)
+            os.chmod(loose_dir, 0o755)  # test setup only
+            ks_loose = KeyFileKeyStore(loose_dir)
+            with self.assertRaises(KeyStoreError):
+                ks_loose.get_key("any-proj")
+
+    def test_keyfile_get_or_create_key_atomic_no_overwrite_on_race(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            key_dir = root / "race_keys"
+            ks = KeyFileKeyStore(key_dir)
+            winner_key = bytes([0x7E] * 32)
+
+            # Simulate TOCTOU race: initial get_key sees None, then another process creates the key
+            # before os.link() runs -> must NOT overwrite winner_key and must return winner_key.
+            orig_get = ks.get_key
+            calls = {"n": 0}
+
+            def racing_get_key(pid: str):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    ks.set_key(pid, winner_key)
+                    return None
+                return orig_get(pid)
+
+            with mock.patch.object(ks, "get_key", side_effect=racing_get_key):
+                got = ks.get_or_create_key("race-proj")
+            self.assertEqual(got, winner_key)
+            self.assertEqual(ks.get_key("race-proj"), winner_key)
+
+            # Fail closed if raced FileExistsError is followed by get_key returning None.
+            with (
+                mock.patch.object(ks, "get_key", return_value=None),
+                mock.patch("gateway.core.keystore.os.link", side_effect=FileExistsError("exists")),
+            ):
+                with self.assertRaises(KeyStoreError):
+                    ks.get_or_create_key("race-none")
+
 
 class MacOSAndLinuxKeyStoreMockTests(unittest.TestCase):
     def test_macos_keychain_set_key_uses_stdin_never_argv(self) -> None:
@@ -317,6 +362,81 @@ class MacOSAndLinuxKeyStoreMockTests(unittest.TestCase):
         ):
             with self.assertRaises(KeyStoreError):
                 ks.delete_key("proj-x")
+
+    def test_macos_keychain_atomic_get_or_create_from_none_and_immutable_service(self) -> None:
+        ks = MacOSKeychainKeyStore()
+        winner_key = bytes([0x99] * 32)
+        winner_hex = winner_key.hex()
+        seen_inputs: list[str | None] = []
+
+        # P1-1: get_or_create_key must NOT pass `-U`; on exit 45 (errSecDuplicateItem), re-read.
+        responses = [
+            subprocess.CompletedProcess([], 44, stdout="", stderr=""),  # initial get_key -> None
+            subprocess.CompletedProcess([], 45, stdout="", stderr="duplicate item"),  # add without -U -> 45
+            subprocess.CompletedProcess([], 0, stdout=f"{winner_hex}\n", stderr=""),  # re-read -> winner
+        ]
+
+        def fake_race(cmd, **kwargs):
+            seen_inputs.append(kwargs.get("input"))
+            return responses.pop(0)
+
+        with mock.patch("gateway.core.keystore.subprocess.run", side_effect=fake_race):
+            got = ks.get_or_create_key("race-mac")
+        self.assertEqual(got, winner_key)
+        self.assertIsNotNone(seen_inputs[1])
+        self.assertIn("add-generic-password -s ", seen_inputs[1] or "")
+        self.assertNotIn(" -U ", seen_inputs[1] or "")
+
+        # Exit 45 followed by None fails closed.
+        responses_none = [
+            subprocess.CompletedProcess([], 44, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 45, stdout="", stderr="duplicate"),
+            subprocess.CompletedProcess([], 44, stdout="", stderr=""),
+        ]
+        with mock.patch("gateway.core.keystore.subprocess.run", side_effect=responses_none):
+            with self.assertRaises(KeyStoreError):
+                ks.get_or_create_key("race-mac-none")
+
+        # P2-1: TimeoutExpired and OSError re-raise with `from None` (no __cause__ retaining buffers).
+        secret_key = bytes([0xAA] * 32)
+        secret_hex = secret_key.hex()
+        with mock.patch(
+            "gateway.core.keystore.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["/usr/bin/security", "-i"], 1.0, output=secret_hex),
+        ):
+            with self.assertRaises(KeyStoreError) as ctx_to:
+                ks.set_key("proj-to", secret_key)
+            self.assertIsNone(ctx_to.exception.__cause__)
+            self.assertNotIn(secret_hex, str(ctx_to.exception))
+
+        with mock.patch(
+            "gateway.core.keystore.subprocess.run",
+            side_effect=OSError(f"boom {secret_hex}"),
+        ):
+            with self.assertRaises(KeyStoreError) as ctx_os:
+                ks.set_key("proj-os", secret_key)
+            self.assertIsNone(ctx_os.exception.__cause__)
+            self.assertNotIn(secret_hex, str(ctx_os.exception))
+
+        # P2-1: `service` is read-only and re-validated against newline injection.
+        with self.assertRaises(AttributeError):
+            ks.service = "injected\nadd-generic-password"  # type: ignore[misc]
+        ks._service = "bad\ninject"
+        with self.assertRaises(KeyStoreValidationError):
+            ks.set_key("proj-inj", secret_key)
+
+        # Linux backend also uses `from None` on TimeoutExpired / OSError and read-only `service`.
+        lks = LinuxSecretServiceKeyStore()
+        with self.assertRaises(AttributeError):
+            lks.service = "injected\nfoo"  # type: ignore[misc]
+        with mock.patch(
+            "gateway.core.keystore.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["secret-tool"], 1.0, output=secret_hex),
+        ):
+            with self.assertRaises(KeyStoreError) as ctx_lto:
+                lks.set_key("proj-lto", secret_key)
+            self.assertIsNone(ctx_lto.exception.__cause__)
+            self.assertNotIn(secret_hex, str(ctx_lto.exception))
 
     def test_linux_secret_service_uses_stdin_never_argv_and_fails_closed(self) -> None:
         ks = LinuxSecretServiceKeyStore()
@@ -491,23 +611,65 @@ class EncryptedProjectPseudonymStoreAndMigrationTests(unittest.TestCase):
                 "sensitivity": "medium",
                 "excluded_strict": False,
             }
+            store.file_manifest["private/Medical_Record_Elena.md"] = {
+                "mtime_ns": 124,
+                "size": 88,
+                "sha256": "b" * 64,
+                "mirror_relpath": "",
+                "sensitivity": "strict",
+                "excluded_strict": True,
+                "strict_reason": "clinical_terms",
+            }
+            store.base_commit_sha = "1" * 40
+            store.policy_fingerprint = "fp-1234"
             saved_path = store.save()
 
             self.assertEqual(saved_path, state_dir / "pseudonym_map.enc")
             self.assertTrue(saved_path.is_file())
             self.assertFalse((state_dir / "pseudonym_map.json").exists())
             self.assertTrue((state_dir / "mirror_manifest.json").is_file())
+            self.assertTrue((state_dir / ".pseudonym_store.lock").is_file())
 
-            # Strict 0700 dir and 0600 file modes on both files.
+            # Strict 0700 dir and 0600 file modes on all state files.
             self.assertEqual(stat.S_IMODE(os.lstat(state_dir).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(saved_path).st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.lstat(state_dir / "mirror_manifest.json").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(state_dir / ".pseudonym_store.lock").st_mode), 0o600)
 
             # Raw `.enc` blob starts with APKM1 and hides secret plaintext.
             raw_enc = saved_path.read_bytes()
             self.assertTrue(raw_enc.startswith(MIRROR_AEAD_MAGIC))
             self.assertNotIn(b"Elena Vance", raw_enc)
             self.assertNotIn(b"elena@northbridge.example", raw_enc)
+            self.assertNotIn(b"Medical_Record_Elena", raw_enc)
+
+            # P0-1: `mirror_manifest.json` MUST contain strictly path-free, PII-free summary metadata ONLY.
+            raw_manifest_text = (state_dir / "mirror_manifest.json").read_text(encoding="utf-8")
+            raw_manifest_obj = json.loads(raw_manifest_text)
+            self.assertEqual(
+                set(raw_manifest_obj.keys()),
+                {
+                    "schema_version",
+                    "project_id",
+                    "generation",
+                    "encrypted",
+                    "tracked_files_count",
+                    "strict_excluded_count",
+                    "created_at",
+                    "updated_at",
+                },
+            )
+            for forbidden in (
+                "file_manifest",
+                "Elena Vance",
+                "people/Elena Vance.md",
+                "people/PERSON_1.md",
+                "Medical_Record_Elena",
+                "clinical_terms",
+                "mirror_relpath",
+                "strict_reason",
+            ):
+                self.assertNotIn(forbidden, raw_manifest_text)
 
             # `load_manifest` works WITHOUT touching or decrypting `pseudonym_map.enc` or keystore!
             with mock.patch.object(ks, "get_key", side_effect=AssertionError("keystore must not be touched")):
@@ -516,9 +678,11 @@ class EncryptedProjectPseudonymStoreAndMigrationTests(unittest.TestCase):
             self.assertEqual(manifest["project_id"], "vault-enc")
             self.assertTrue(manifest["encrypted"])
             self.assertEqual(manifest["generation"], 1)
-            self.assertIn("people/Elena Vance.md", manifest["file_manifest"])
+            self.assertEqual(manifest["tracked_files_count"], 2)
+            self.assertEqual(manifest["strict_excluded_count"], 1)
+            self.assertNotIn("file_manifest", manifest)
 
-            # Encrypted reload round-trip matches 100%.
+            # Encrypted reload round-trip matches 100% including AEAD-authenticated file_manifest/metadata.
             reloaded = ProjectPseudonymStore.load(
                 state_dir,
                 project_id="vault-enc",
@@ -529,6 +693,36 @@ class EncryptedProjectPseudonymStoreAndMigrationTests(unittest.TestCase):
             self.assertEqual(reloaded.real_to_mask["Elena Vance"], store.real_to_mask["Elena Vance"])
             self.assertEqual(reloaded.real_relpath_to_mirror_relpath, store.real_relpath_to_mirror_relpath)
             self.assertEqual(reloaded.file_manifest, store.file_manifest)
+            self.assertEqual(reloaded.strict_excluded_files(), ("private/Medical_Record_Elena.md",))
+            self.assertEqual(reloaded.base_commit_sha, "1" * 40)
+            self.assertEqual(reloaded.policy_fingerprint, "fp-1234")
+
+            # P0-1: Tampering mirror_manifest.json CANNOT clear file_manifest or excluded_strict!
+            tampered_manifest = dict(raw_manifest_obj)
+            tampered_manifest["file_manifest"] = {}
+            tampered_manifest["tracked_files_count"] = 0
+            tampered_manifest["strict_excluded_count"] = 0
+            (state_dir / "mirror_manifest.json").write_text(json.dumps(tampered_manifest), encoding="utf-8")
+            reloaded_tampered = ProjectPseudonymStore.load(
+                state_dir,
+                project_id="vault-enc",
+                keystore=ks,
+                aead_cls=_DeterministicTestAEAD,
+            )
+            self.assertEqual(reloaded_tampered.file_manifest, store.file_manifest)
+            self.assertEqual(reloaded_tampered.strict_excluded_files(), ("private/Medical_Record_Elena.md",))
+
+            # P0-1: Deleting mirror_manifest.json CANNOT clear file_manifest or excluded_strict!
+            (state_dir / "mirror_manifest.json").unlink()
+            reloaded_no_manifest = ProjectPseudonymStore.load(
+                state_dir,
+                project_id="vault-enc",
+                keystore=ks,
+                aead_cls=_DeterministicTestAEAD,
+            )
+            self.assertEqual(reloaded_no_manifest.file_manifest, store.file_manifest)
+            self.assertEqual(reloaded_no_manifest.strict_excluded_files(), ("private/Medical_Record_Elena.md",))
+            (state_dir / "mirror_manifest.json").write_text(raw_manifest_text, encoding="utf-8")
 
             # Fail-closed 1: missing keystore on load() and load_or_create() (NEVER falls back to empty store!).
             with self.assertRaises(MirrorSecurityError):
@@ -607,7 +801,61 @@ class EncryptedProjectPseudonymStoreAndMigrationTests(unittest.TestCase):
             self.assertEqual(manifest["schema_version"], MIRROR_MANIFEST_SCHEMA_VERSION)
             self.assertEqual(manifest["project_id"], "legacy-proj")
             self.assertFalse(manifest["encrypted"])
-            self.assertIn("notes/a.md", manifest["file_manifest"])
+            self.assertEqual(manifest["tracked_files_count"], 1)
+            self.assertEqual(manifest["strict_excluded_count"], 1)
+            self.assertNotIn("file_manifest", manifest)
+
+    def test_load_or_create_encrypt_at_rest_fails_closed_on_existing_plaintext(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            state_dir = root / "plain_state"
+            ks = InMemoryKeyStore()
+            plain = ProjectPseudonymStore(state_dir, "plain-proj")
+            plain.save()
+            self.assertTrue((state_dir / "pseudonym_map.json").is_file())
+
+            # P1-3: Never silently downgrade encrypt_at_rest=True to existing plaintext pseudonym_map.json.
+            with self.assertRaises(MirrorSecurityError):
+                ProjectPseudonymStore.load_or_create(
+                    state_dir,
+                    "plain-proj",
+                    encrypt_at_rest=True,
+                    keystore=ks,
+                    aead_cls=_DeterministicTestAEAD,
+                )
+
+    def test_encrypted_rotate_followed_by_sync_preserves_encryption(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "note.md").write_text("Client: Elena Vance at Northbridge Holdings.\n", encoding="utf-8")
+
+            ks = InMemoryKeyStore()
+            cfg = ProjectMirrorConfig(
+                project_id="rot-enc",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg, encrypt_at_rest=True, keystore=ks, aead_cls=_DeterministicTestAEAD)
+            store = ProjectPseudonymStore.load(st, project_id="rot-enc", keystore=ks, aead_cls=_DeterministicTestAEAD)
+            new_gen = store.rotate()
+            self.assertEqual(new_gen, 2)
+            self.assertTrue((st / "pseudonym_map.enc").is_file())
+            self.assertFalse((st / "pseudonym_map.json").exists())
+
+            # S3: sync with default encrypt_at_rest=False must preserve encryption on existing `.enc`.
+            res2 = sync_project_mirror(cfg, encrypt_at_rest=False, keystore=ks, aead_cls=_DeterministicTestAEAD)
+            self.assertEqual(res2.generation, 2)
+            self.assertTrue((st / "pseudonym_map.enc").is_file())
+            self.assertFalse((st / "pseudonym_map.json").exists())
+            reloaded = ProjectPseudonymStore.load(st, project_id="rot-enc", keystore=ks, aead_cls=_DeterministicTestAEAD)
+            self.assertTrue(reloaded.encrypt_at_rest)
+            self.assertEqual(reloaded.generation, 2)
 
     def test_atomic_migration_enable_disable_idempotency_and_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -830,18 +1078,104 @@ class CliMirrorEncryptTests(unittest.TestCase):
                 self.assertTrue(en_payload["encrypted"])
                 self.assertTrue(en_payload["changed"])
 
-                # `mirror status` works on encrypted store without touching keystore!
-                rc_st, out_st, _ = _run_cli([
+                # `mirror status` works on encrypted store without touching keystore AND reports real git diff count!
+                with mock.patch("gateway.core.keystore.resolve_default_keystore", side_effect=AssertionError("status must not touch keystore")):
+                    rc_st, out_st, _ = _run_cli([
+                        "mirror", "status",
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", ":memory:",
+                        "--project", "cli-enc-proj",
+                        "--json",
+                    ])
+                self.assertEqual(rc_st, 0)
+                st_payload = json.loads(out_st)
+                self.assertTrue(st_payload["initialized"])
+                self.assertTrue(st_payload["encrypted"])
+                self.assertEqual(st_payload["tracked_files"], 1)
+                self.assertEqual(st_payload["pending_diff_files"], 0)
+
+                # S3 + P1-4: CLI mirror sync, diff, status (real pending count=1), apply, rotate on encrypted mirror with --key-dir!
+                rc_sync, out_sync, err_sync = _run_cli([
+                    "mirror", "sync",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--key-dir", str(key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_sync, 0, f"stderr={err_sync}")
+                self.assertEqual(json.loads(out_sync)["project_id"], "cli-enc-proj")
+
+                mir_readme = cfg.mirror_root / "readme.md"
+                mir_readme.write_text(mir_readme.read_text(encoding="utf-8") + "CLI follow-up.\n", encoding="utf-8")
+
+                # `mirror status` reports real pending_diff_files=1 on encrypted mirror without touching keystore!
+                rc_st_dirty, out_st_dirty, _ = _run_cli([
                     "mirror", "status",
                     "--mirrors-root", str(mirrors_root),
                     "--settings-path", ":memory:",
                     "--project", "cli-enc-proj",
                     "--json",
                 ])
-                self.assertEqual(rc_st, 0)
-                st_payload = json.loads(out_st)
-                self.assertTrue(st_payload["initialized"])
-                self.assertTrue(st_payload["encrypted"])
+                self.assertEqual(rc_st_dirty, 0)
+                self.assertEqual(json.loads(out_st_dirty)["pending_diff_files"], 1)
+
+                rc_diff, out_diff, err_diff = _run_cli([
+                    "mirror", "diff",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--key-dir", str(key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_diff, 0, f"stderr={err_diff}")
+                diff_obj = json.loads(out_diff)
+                self.assertEqual(len(diff_obj["files"]), 1)
+
+                rc_apply, out_apply, err_apply = _run_cli([
+                    "mirror", "apply",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--key-dir", str(key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_apply, 0, f"stderr={err_apply}")
+                self.assertEqual(json.loads(out_apply)["applied_count"], 1)
+                self.assertIn("CLI follow-up.", (src / "readme.md").read_text(encoding="utf-8"))
+
+                rc_rot, out_rot, err_rot = _run_cli([
+                    "mirror", "rotate",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--key-dir", str(key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_rot, 0, f"stderr={err_rot}")
+                self.assertEqual(json.loads(out_rot)["generation"], 2)
+                self.assertTrue((cfg.state_dir / "pseudonym_map.enc").is_file())
+                self.assertFalse((cfg.state_dir / "pseudonym_map.json").exists())
+
+                # P0-1: build_mirror_strict_excluded_provider resolves strict files via keystore and fails cleanly when locked.
+                (src / "medical_notes.md").write_text("Patient diagnosis: HbA1c 48 mmol/mol, insulin 8 units.\n", encoding="utf-8")
+                rc_sync2, _, err_sync2 = _run_cli([
+                    "mirror", "sync",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--key-dir", str(key_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc_sync2, 0, f"stderr={err_sync2}")
+                # Ensure strict path is NOT in mirror_manifest.json!
+                self.assertNotIn("medical_notes.md", (cfg.state_dir / "mirror_manifest.json").read_text(encoding="utf-8"))
+                prov_ok = v2_cli.build_mirror_strict_excluded_provider(mirrors_root, key_file_dir=key_dir)
+                self.assertEqual(prov_ok(), ["medical_notes.md"])
+                # Failing cleanly when keystore is locked/unavailable returns [] without crashing.
+                with mock.patch("gateway.core.keystore.resolve_default_keystore", side_effect=KeyStoreError("locked")):
+                    prov_locked = v2_cli.build_mirror_strict_excluded_provider(mirrors_root)
+                    self.assertEqual(prov_locked(), [])
 
                 # `--all --status`
                 rc_all, out_all, _ = _run_cli([
@@ -873,6 +1207,29 @@ class CliMirrorEncryptTests(unittest.TestCase):
                 self.assertTrue(dis_payload["key_deleted"])
                 self.assertFalse((key_dir / "cli-enc-proj.key").exists())
 
+                # P1-4: Plaintext mirror CLI sync/diff MUST NEVER touch resolve_default_keystore!
+                with mock.patch("gateway.core.keystore.resolve_default_keystore", side_effect=AssertionError("plaintext must not touch keystore")):
+                    rc_ps, _, err_ps = _run_cli([
+                        "mirror", "sync",
+                        "--mirrors-root", str(mirrors_root),
+                        "--settings-path", ":memory:",
+                        "--project", "cli-enc-proj",
+                        "--json",
+                    ])
+                    self.assertEqual(rc_ps, 0, f"stderr={err_ps}")
+
+                # P1-4: mirror status returns pending_diff_files=None when mirror .git is unavailable.
+                shutil.rmtree(cfg.mirror_root / ".git")
+                rc_nogit, out_nogit, _ = _run_cli([
+                    "mirror", "status",
+                    "--mirrors-root", str(mirrors_root),
+                    "--settings-path", ":memory:",
+                    "--project", "cli-enc-proj",
+                    "--json",
+                ])
+                self.assertEqual(rc_nogit, 0)
+                self.assertIsNone(json.loads(out_nogit)["pending_diff_files"])
+
 
 class HardFloorPhase2RegressionTests(unittest.TestCase):
     def test_unquoted_parens_password_vs_outer_enclosing_parens(self) -> None:
@@ -898,6 +1255,16 @@ class HardFloorPhase2RegressionTests(unittest.TestCase):
         self.assertEqual(redactor.redact_pii_and_secrets("password=myPass(word)123"), "password=[SECRET_REDACTED]")
         self.assertEqual(redactor.redact_pii_and_secrets("(password=secret123)"), "(password=[SECRET_REDACTED])")
 
+        # P2-4: hard_redact_mirror_text balanced-parens parity (no `)123` leak).
+        hr1, cnt1 = hard_redact_mirror_text("password=myPass(word)123")
+        self.assertEqual(hr1, "password=[SECRET_REDACTED]")
+        self.assertEqual(cnt1.get("SECRET"), 1)
+        hr1_code, cnt1_code = hard_redact_mirror_text("password=myPass(word)123", preserve_code_syntax=True)
+        self.assertEqual(hr1_code, "password=[SECRET_REDACTED]")
+        self.assertEqual(cnt1_code.get("SECRET"), 1)
+        hr2, _ = hard_redact_mirror_text("(password=secret123)")
+        self.assertEqual(hr2, "(password=[SECRET_REDACTED])")
+
     def test_url_fragment_token_stops_at_amp_without_breaking_password_amp(self) -> None:
         sess = AirlockSession("hf-url", config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True))
 
@@ -905,11 +1272,20 @@ class HardFloorPhase2RegressionTests(unittest.TestCase):
         self.assertEqual([(s.label, s.text) for s in r_url.spans], [("SECRET", "synthOAuthTok_9988776655")])
         self.assertIn("&state=ok", r_url.masked_text)
 
-        # Unquoted non-URL passwords containing `&` or `#` remain intact.
-        r_amp = sess.mask("DB_PASSWORD=Tr0ub4dor&3!Synth")
-        self.assertEqual([(s.label, s.text) for s in r_amp.spans], [("SECRET", "Tr0ub4dor&3!Synth")])
-        r_hash = sess.mask("_DB_PASSWORD=LeadUnder#8877Synth")
-        self.assertEqual([(s.label, s.text) for s in r_hash.spans], [("SECRET", "LeadUnder#8877Synth")])
+        # Unquoted non-URL passwords containing `&` (including `&key=`) or `#` remain intact.
+        for sample, expected_secret in (
+            ("DB_PASSWORD=Tr0ub4dor&3!Synth", "Tr0ub4dor&3!Synth"),
+            ("DB_PASSWORD=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
+            ("DB_PASSWORD=abc12&x=999", "abc12&x=999"),
+            ("_DB_PASSWORD=LeadUnder#8877Synth", "LeadUnder#8877Synth"),
+        ):
+            r = sess.mask(sample)
+            self.assertEqual([(s.label, s.text) for s in r.spans], [("SECRET", expected_secret)], sample)
+            self.assertNotIn(expected_secret, r.masked_text)
+            with self.assertRaises(AirlockSecurityError):
+                sess.verify_no_outbound_leaks(sample)
+        self.assertEqual(redactor.redact_pii_and_secrets("password=Tr0ub4dor&a=3!Synth"), "password=[SECRET_REDACTED]")
+        self.assertEqual(redactor.redact_pii_and_secrets("password=abc12&x=999"), "password=[SECRET_REDACTED]")
 
     def test_redactor_leak_guard_parity_on_env_lookups_and_interpolations(self) -> None:
         sess = AirlockSession("hf-env", config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True))
@@ -921,6 +1297,33 @@ class HardFloorPhase2RegressionTests(unittest.TestCase):
             self.assertEqual(res.spans, ())
             self.assertEqual(res.masked_text, snippet)
             self.assertEqual(redactor.redact_pii_and_secrets(snippet), snippet)
+
+        # P1-2: Code-expression bypasses MUST be redacted & fail closed in BOTH airlock.py and redactor.py!
+        for sample, secret_val in (
+            ("DB_PASSWORD=my.Pass(word)", "my.Pass(word)"),
+            ("DB_PASSWORD=myPass()", "myPass()"),
+            ("password = my_obj.get_pw(SuperSecret99!)", "my_obj.get_pw(SuperSecret99!)"),
+        ):
+            res = sess.mask(sample)
+            self.assertEqual([(s.label, s.text) for s in res.spans], [("SECRET", secret_val)], sample)
+            self.assertNotIn(secret_val, res.masked_text)
+            with self.assertRaises(AirlockSecurityError):
+                sess.verify_no_outbound_leaks(sample)
+            red_sample = sample.replace("DB_PASSWORD", "password")
+            self.assertNotIn(secret_val, redactor.redact_pii_and_secrets(red_sample))
+
+    def test_non_pii_id_prefix_regex_linear_no_redos(self) -> None:
+        # P2-3: Ensure _NON_PII_ID_PREFIX_RE runs in linear time (<50 ms, locally <5 ms) on n=20000 spaces.
+        adversarial = "order" + (" " * 20_000) + "x"
+        for label, rx in (
+            ("airlock", airlock_mod._NON_PII_ID_PREFIX_RE),
+            ("redactor", redactor._NON_PII_ID_PREFIX_RE),
+            ("masked_mirror", masked_mirror_mod._NON_PII_ID_PREFIX_RE),
+        ):
+            t0 = time.perf_counter()
+            self.assertIsNone(rx.search(adversarial), label)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 50.0, f"{label} _NON_PII_ID_PREFIX_RE slow: {elapsed_ms:.2f} ms")
 
     def test_sk_hynix_slug_not_secret_and_dutch_compound_prefixes_not_bsn(self) -> None:
         sess = AirlockSession("hf-fp", config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True))

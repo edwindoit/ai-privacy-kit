@@ -99,8 +99,8 @@ def _decode_hex_key(raw: str, *, source: str) -> bytes:
         )
     try:
         decoded = bytes.fromhex(cleaned)
-    except ValueError as exc:
-        raise KeyStoreError(f"Stored key in {source} could not be decoded as hex.") from exc
+    except ValueError:
+        raise KeyStoreError(f"Stored key in {source} could not be decoded as hex.") from None
     if len(decoded) != KEY_BYTES:
         raise KeyStoreError(f"Stored key in {source} has invalid length (expected {KEY_BYTES} bytes).")
     return decoded
@@ -164,13 +164,17 @@ class MacOSKeychainKeyStore:
         security_bin: str = "/usr/bin/security",
         timeout_s: float = DEFAULT_KEYSTORE_TIMEOUT_S,
     ) -> None:
-        self.service = _validate_service_name(service)
+        self._service = _validate_service_name(service)
         if not isinstance(security_bin, str) or not security_bin.strip():
             raise KeyStoreValidationError("security_bin must be a non-empty path.")
         self.security_bin = security_bin.strip()
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise KeyStoreValidationError("timeout_s must be a positive number.")
         self.timeout_s = float(timeout_s)
+
+    @property
+    def service(self) -> str:
+        return self._service
 
     @property
     def backend_name(self) -> str:
@@ -198,16 +202,19 @@ class MacOSKeychainKeyStore:
                 timeout=self.timeout_s,
                 check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise KeyStoreError("macOS Keychain operation timed out (Keychain may be locked).") from exc
+        except subprocess.TimeoutExpired:
+            raise KeyStoreError(
+                "macOS Keychain operation timed out (Keychain may be locked)."
+            ) from None
         except OSError as exc:
             detail = _scrub_key_from_message(str(exc), secret_hex)
-            raise KeyStoreError(f"Failed to invoke macOS Keychain CLI: {detail}") from exc
+            raise KeyStoreError(f"Failed to invoke macOS Keychain CLI: {detail}") from None
 
     def get_key(self, project_id: str) -> bytes | None:
         account = self._account_for(project_id)
+        service = _validate_service_name(self._service)
         proc = self._run_security(
-            ["find-generic-password", "-s", self.service, "-a", account, "-w"]
+            ["find-generic-password", "-s", service, "-a", account, "-w"]
         )
         if proc.returncode == 44:
             return None
@@ -221,10 +228,11 @@ class MacOSKeychainKeyStore:
 
     def set_key(self, project_id: str, key: bytes) -> None:
         account = self._account_for(project_id)
+        service = _validate_service_name(self._service)
         raw_key = validate_key_bytes(key)
         key_hex = raw_key.hex()
         # SECURITY CRITICAL: never pass key_hex in argv; pipe command via `security -i` stdin.
-        cmd_line = f"add-generic-password -U -s {self.service} -a {account} -w {key_hex}\n"
+        cmd_line = f"add-generic-password -U -s {service} -a {account} -w {key_hex}\n"
         proc = self._run_security(["-i"], stdin_text=cmd_line, secret_hex=key_hex)
         if proc.returncode != 0:
             err = _scrub_key_from_message(proc.stderr or "", key_hex)
@@ -238,14 +246,35 @@ class MacOSKeychainKeyStore:
         existing = self.get_key(pid)
         if existing is not None:
             return existing
+        account = self._account_for(pid)
+        service = _validate_service_name(self._service)
         new_key = os.urandom(KEY_BYTES)
-        self.set_key(pid, new_key)
-        return new_key
+        key_hex = new_key.hex()
+        # SECURITY CRITICAL: create without `-U` so a concurrent writer's key is never
+        # silently overwritten; on errSecDuplicateItem (exit 45), re-read fail-closed.
+        cmd_line = f"add-generic-password -s {service} -a {account} -w {key_hex}\n"
+        proc = self._run_security(["-i"], stdin_text=cmd_line, secret_hex=key_hex)
+        if proc.returncode == 0:
+            return new_key
+        if proc.returncode == 45:
+            raced = self.get_key(pid)
+            if raced is None:
+                raise KeyStoreError(
+                    "macOS Keychain reported duplicate item (exit=45) during key creation, "
+                    "but subsequent key lookup returned None."
+                )
+            return raced
+        err = _scrub_key_from_message(proc.stderr or "", key_hex)
+        raise KeyStoreError(
+            f"macOS Keychain failed to create key (exit={proc.returncode}): "
+            f"{err or 'Keychain may be locked or access denied'}."
+        )
 
     def delete_key(self, project_id: str) -> bool:
         account = self._account_for(project_id)
+        service = _validate_service_name(self._service)
         proc = self._run_security(
-            ["delete-generic-password", "-s", self.service, "-a", account]
+            ["delete-generic-password", "-s", service, "-a", account]
         )
         if proc.returncode == 44:
             return False
@@ -258,7 +287,14 @@ class MacOSKeychainKeyStore:
 
 
 class LinuxSecretServiceKeyStore:
-    """Linux Secret Service keystore using `secret-tool` (`lookup` / stdin `store` / `clear`)."""
+    """Linux Secret Service keystore using `secret-tool` (`lookup` / stdin `store` / `clear`).
+
+    Concurrency note:
+    - In-process `get_or_create_key()` calls are serialized via an internal `threading.Lock()`.
+    - `secret-tool store` does not provide a native create-if-absent atomic flag across separate
+      OS processes; callers should hold an external per-project advisory lock (such as
+      `state_dir / ".pseudonym_store.lock"`) when initializing keys concurrently across processes.
+    """
 
     def __init__(
         self,
@@ -267,13 +303,18 @@ class LinuxSecretServiceKeyStore:
         secret_tool_bin: str = "secret-tool",
         timeout_s: float = DEFAULT_KEYSTORE_TIMEOUT_S,
     ) -> None:
-        self.service = _validate_service_name(service)
+        self._service = _validate_service_name(service)
         if not isinstance(secret_tool_bin, str) or not secret_tool_bin.strip():
             raise KeyStoreValidationError("secret_tool_bin must be a non-empty binary name or path.")
         self.secret_tool_bin = secret_tool_bin.strip()
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise KeyStoreValidationError("timeout_s must be a positive number.")
         self.timeout_s = float(timeout_s)
+        self._lock = threading.Lock()
+
+    @property
+    def service(self) -> str:
+        return self._service
 
     @property
     def backend_name(self) -> str:
@@ -301,15 +342,16 @@ class LinuxSecretServiceKeyStore:
                 timeout=self.timeout_s,
                 check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise KeyStoreError("Linux secret-tool operation timed out.") from exc
+        except subprocess.TimeoutExpired:
+            raise KeyStoreError("Linux secret-tool operation timed out.") from None
         except OSError as exc:
             detail = _scrub_key_from_message(str(exc), secret_hex)
-            raise KeyStoreError(f"Failed to invoke secret-tool: {detail}") from exc
+            raise KeyStoreError(f"Failed to invoke secret-tool: {detail}") from None
 
     def get_key(self, project_id: str) -> bytes | None:
         account = self._account_for(project_id)
-        proc = self._run_secret_tool(["lookup", "service", self.service, "account", account])
+        service = _validate_service_name(self._service)
+        proc = self._run_secret_tool(["lookup", "service", service, "account", account])
         stdout = proc.stdout or ""
         stderr = (proc.stderr or "").strip()
         if proc.returncode == 0:
@@ -327,6 +369,7 @@ class LinuxSecretServiceKeyStore:
     def set_key(self, project_id: str, key: bytes) -> None:
         pid = validate_project_id(project_id)
         account = f"project:{pid}"
+        service = _validate_service_name(self._service)
         raw_key = validate_key_bytes(key)
         key_hex = raw_key.hex()
         # SECURITY CRITICAL: pass secret strictly via stdin pipe, never in argv.
@@ -335,7 +378,7 @@ class LinuxSecretServiceKeyStore:
                 "store",
                 f"--label=ai-privacy-kit mirror key ({pid})",
                 "service",
-                self.service,
+                service,
                 "account",
                 account,
             ],
@@ -350,13 +393,20 @@ class LinuxSecretServiceKeyStore:
             )
 
     def get_or_create_key(self, project_id: str) -> bytes:
+        """Return existing key or generate and store a new 256-bit key.
+
+        Serialized in-process via `self._lock`; cross-process `secret-tool store` is
+        not natively create-if-absent, so callers should serialize cross-process
+        initialization with an advisory file lock.
+        """
         pid = validate_project_id(project_id)
-        existing = self.get_key(pid)
-        if existing is not None:
-            return existing
-        new_key = os.urandom(KEY_BYTES)
-        self.set_key(pid, new_key)
-        return new_key
+        with self._lock:
+            existing = self.get_key(pid)
+            if existing is not None:
+                return existing
+            new_key = os.urandom(KEY_BYTES)
+            self.set_key(pid, new_key)
+            return new_key
 
     def delete_key(self, project_id: str) -> bool:
         pid = validate_project_id(project_id)
@@ -364,7 +414,8 @@ class LinuxSecretServiceKeyStore:
         if existing is None:
             return False
         account = f"project:{pid}"
-        proc = self._run_secret_tool(["clear", "service", self.service, "account", account])
+        service = _validate_service_name(self._service)
+        proc = self._run_secret_tool(["clear", "service", service, "account", account])
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()[:200]
             raise KeyStoreError(
@@ -429,6 +480,11 @@ class KeyFileKeyStore:
             return None
 
         try:
+            dir_st = os.fstat(parent_fd)
+            if stat.S_IMODE(dir_st.st_mode) & 0o077 != 0:
+                raise KeyStoreError(
+                    "Key directory permissions are too permissive (group/other bits set); expected 0700."
+                )
             flags = os.O_RDONLY
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
@@ -557,8 +613,71 @@ class KeyFileKeyStore:
         existing = self.get_key(pid)
         if existing is not None:
             return existing
+
+        target = self.key_path(pid)
         new_key = os.urandom(KEY_BYTES)
-        self.set_key(pid, new_key)
+        payload = (new_key.hex() + "\n").encode("ascii")
+
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            target,
+            create_missing=True,
+            error_cls=KeyStoreError,
+            label="key_file",
+        )
+        raced = False
+        try:
+            os.fchmod(parent_fd, 0o700)
+            tmp_name = f".tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise KeyStoreError("Short write while creating key file.")
+                    written += n
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(fd)
+
+            # Atomically publish without overwriting an existing key file:
+            # os.link fails with EEXIST if a concurrent writer beat us, and
+            # guarantees readers never see a partially written key file.
+            try:
+                if os.link in os.supports_dir_fd:
+                    os.link(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                else:
+                    reject_symlinks(target, error_cls=KeyStoreError, label="key_file")
+                    os.link(target.parent / tmp_name, target)
+            except FileExistsError:
+                raced = True
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+        finally:
+            os.close(parent_fd)
+
+        if raced:
+            winner = self.get_key(pid)
+            if winner is None:
+                raise KeyStoreError(
+                    "Key file already existed during atomic creation, but subsequent read returned None."
+                )
+            return winner
         return new_key
 
     def delete_key(self, project_id: str) -> bool:

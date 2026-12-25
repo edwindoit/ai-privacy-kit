@@ -373,11 +373,20 @@ def _build_live_control_settings_provider(
 
 def build_mirror_strict_excluded_provider(
     mirrors_root: Path | str | None = None,
+    *,
+    keystore: Any | None = None,
+    key_file_dir: Path | str | None = None,
 ) -> Callable[[], list[str]]:
-    """Build a read-only provider listing STRICT-excluded relative paths across onboarded mirrors."""
+    """Build a read-only provider listing STRICT-excluded relative paths across onboarded mirrors.
+
+    Resolves paths authoritatively from `ProjectPseudonymStore.load(...)` (never expecting
+    paths inside path-free `mirror_manifest.json`), lazily opening the keystore only for
+    encrypted stores with strict-excluded files and failing cleanly if locked/unavailable.
+    """
     root = Path(mirrors_root).expanduser() if mirrors_root is not None else default_mirrors_root()
 
     def _provider() -> list[str]:
+        from .core.keystore import resolve_default_keystore  # noqa: PLC0415
         from .core.masked_mirror import MirrorProjectRegistry, ProjectPseudonymStore  # noqa: PLC0415
 
         registry_path = root / MirrorProjectRegistry.FILENAME
@@ -396,10 +405,28 @@ def build_mirror_strict_excluded_provider(
             state_dir = Path(entry.state_dir)
             try:
                 manifest = ProjectPseudonymStore.load_manifest(state_dir, entry.project_id)
-                file_manifest = manifest.get("file_manifest") or {}
-                for rel, meta in file_manifest.items():
-                    if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False)):
-                        found.add(str(rel))
+            except Exception:
+                manifest = None
+            if manifest is not None and int(manifest.get("strict_excluded_count", 0)) == 0:
+                continue
+            try:
+                enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+                enc_exists = False
+                try:
+                    st_enc = os.lstat(enc_path)
+                    enc_exists = (not stat.S_ISLNK(st_enc.st_mode)) and stat.S_ISREG(st_enc.st_mode)
+                except OSError:
+                    enc_exists = False
+                if enc_exists:
+                    eff_ks = (
+                        keystore
+                        if keystore is not None
+                        else resolve_default_keystore(key_file_dir=key_file_dir, state_dir=state_dir)
+                    )
+                    store = ProjectPseudonymStore.load(state_dir, entry.project_id, keystore=eff_ks)
+                else:
+                    store = ProjectPseudonymStore.load(state_dir, entry.project_id)
+                found.update(store.strict_excluded_files())
             except Exception:
                 continue
         return sorted(found)
@@ -1522,13 +1549,18 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "sync":
                 mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
                 mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
+            if act_name in ("sync", "diff", "apply", "rotate", "encrypt"):
+                mp.add_argument(
+                    "--key-dir",
+                    default=None,
+                    help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.",
+                )
             if act_name == "encrypt":
                 mp.add_argument("--all", action="store_true", help="Operate on all onboarded projects.")
                 enc_mode = mp.add_mutually_exclusive_group()
                 enc_mode.add_argument("--enable", action="store_true", help="Atomically encrypt pseudonym_map.json -> pseudonym_map.enc.")
                 enc_mode.add_argument("--disable", action="store_true", help="Atomically decrypt pseudonym_map.enc -> pseudonym_map.json.")
                 enc_mode.add_argument("--status", action="store_true", help="Inspect encryption status via mirror_manifest.json without decrypting.")
-                mp.add_argument("--key-dir", default=None, help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.")
                 mp.add_argument("--delete-key", action="store_true", help="When used with --disable, also delete the wrapping key from the keystore.")
             if act_name == "apply":
                 mp.add_argument("--dry-run", action="store_true", help="Preview changes without modifying real files.")
@@ -2358,12 +2390,29 @@ def _run_mirror(args: argparse.Namespace) -> int:
         ProjectMirrorConfig,
         ProjectPseudonymStore,
         apply_mirror_diff,
+        count_mirror_git_pending_changes,
         inspect_mirror_diff,
         migrate_pseudonym_store_encryption,
         onboard_project_mirror,
         run_in_masked_sandbox,
         sync_project_mirror,
     )
+
+    def _is_reg_nosym(p: Path) -> bool:
+        try:
+            st_p = os.lstat(p)
+        except OSError:
+            return False
+        return (not stat.S_ISLNK(st_p.st_mode)) and stat.S_ISREG(st_p.st_mode)
+
+    key_dir_arg_raw = getattr(args, "key_dir", None)
+    key_dir_arg = Path(key_dir_arg_raw).expanduser() if key_dir_arg_raw else None
+
+    def _lazy_keystore_for(state_dir: Path) -> Any | None:
+        """Lazily resolve a MirrorKeyStore ONLY when `pseudonym_map.enc` exists."""
+        if not _is_reg_nosym(state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME):
+            return None
+        return resolve_default_keystore(key_file_dir=key_dir_arg, state_dir=state_dir)
 
     env_mirrors_raw = (os.environ.get("AI_PRIVACY_KIT_MIRRORS_ROOT") or "").strip()
     mirrors_root = (
@@ -2460,7 +2509,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 entry.to_config(),
                 include_strict_flag=bool(args.include_strict),
             )
-            res = sync_project_mirror(cfg, force_full=bool(args.force))
+            ks = _lazy_keystore_for(cfg.state_dir)
+            res = sync_project_mirror(cfg, force_full=bool(args.force), keystore=ks)
             reg.upsert(cfg, res)
             results.append(res.to_dict())
         if results:
@@ -2519,13 +2569,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 target_cfgs = [entry.to_config()]
 
         if status_flag:
-            def _is_reg_nosym(p: Path) -> bool:
-                try:
-                    st_p = os.lstat(p)
-                except OSError:
-                    return False
-                return (not stat.S_ISLNK(st_p.st_mode)) and stat.S_ISREG(st_p.st_mode)
-
             statuses: list[dict[str, Any]] = []
             for t_cfg in target_cfgs:
                 enc_exists = _is_reg_nosym(t_cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
@@ -2620,7 +2663,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
             cfg,
             include_strict_flag=bool(args.include_strict),
         )
-        res = sync_project_mirror(sync_cfg, force_full=bool(args.force))
+        ks = _lazy_keystore_for(sync_cfg.state_dir)
+        res = sync_project_mirror(sync_cfg, force_full=bool(args.force), keystore=ks)
         reg.upsert(sync_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror synced ({res.project_id}): synced={res.synced_files} unchanged={res.unchanged_files} strict_excluded={res.strict_excluded_count} ({res.elapsed_ms:.0f} ms)")
@@ -2631,27 +2675,29 @@ def _run_mirror(args: argparse.Namespace) -> int:
         except FileNotFoundError:
             data: dict[str, Any] = {"project_id": cfg.project_id, "initialized": False}
         else:
-            file_manifest = manifest.get("file_manifest") or {}
             is_encrypted = bool(manifest.get("encrypted", False))
-            pending_diffs = 0
+            pending_diffs: int | None
             if not is_encrypted and (cfg.mirror_root / ".git").is_dir():
                 diff_rep = inspect_mirror_diff(cfg)
                 pending_diffs = len(diff_rep.files)
+            else:
+                pending_diffs = count_mirror_git_pending_changes(cfg.mirror_root)
             data = {
                 "project_id": cfg.project_id,
                 "initialized": True,
                 "encrypted": is_encrypted,
                 "profile": cfg.profile,
                 "generation": int(manifest["generation"]),
-                "tracked_files": len(file_manifest),
-                "strict_excluded_files": sum(1 for m in file_manifest.values() if m.get("excluded_strict")),
+                "tracked_files": int(manifest["tracked_files_count"]),
+                "strict_excluded_files": int(manifest["strict_excluded_count"]),
                 "pending_diff_files": pending_diffs,
                 "mirror_root": str(cfg.mirror_root),
             }
-        print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} encrypted={data.get('encrypted', False)} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 0)}")
+        print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} encrypted={data.get('encrypted', False)} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 'unknown')}")
         return 0
     if action == "diff":
-        rep = inspect_mirror_diff(cfg)
+        ks = _lazy_keystore_for(cfg.state_dir)
+        rep = inspect_mirror_diff(cfg, keystore=ks)
         if args.json:
             print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -2662,10 +2708,12 @@ def _run_mirror(args: argparse.Namespace) -> int:
                     print(fd.unified_diff)
         return 0
     if action == "apply":
+        ks = _lazy_keystore_for(cfg.state_dir)
         res = apply_mirror_diff(
             cfg,
             dry_run=bool(args.dry_run),
             force_overwrite_conflicts=bool(args.force_conflicts),
+            keystore=ks,
         )
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
         return 0
@@ -2674,13 +2722,15 @@ def _run_mirror(args: argparse.Namespace) -> int:
             cfg,
             include_strict_flag=bool(args.include_strict),
         )
+        ks = _lazy_keystore_for(rotate_cfg.state_dir)
         store = ProjectPseudonymStore.load_or_create(
             rotate_cfg.state_dir,
             rotate_cfg.project_id,
             airlock_mode=rotate_cfg.airlock_mode,
+            keystore=ks,
         )
         store.rotate()
-        res = sync_project_mirror(rotate_cfg, force_full=True)
+        res = sync_project_mirror(rotate_cfg, force_full=True, keystore=ks)
         reg.upsert(rotate_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror rotated to generation {res.generation}: synced={res.synced_files}")

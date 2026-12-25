@@ -1119,10 +1119,16 @@ class HygieneAndLazyImportTests(unittest.TestCase):
             ("DB_PASSWORD=<<SECRET_a1b2c3_1>>real-secret-123", "real-secret-123"),
             ('DB_PASSWORD="<<FAKE_a1b2c3_1>>"', "<<FAKE_a1b2c3_1>>"),
             # P1-1: unquoted secrets containing '(' must still be redacted
-            ("DB_PASSWORD=myPass(word)123", "myPass(word"),
+            ("DB_PASSWORD=myPass(word)123", "myPass(word)123"),
             ("DB_PASSWORD=myPass(123456", "myPass(123456"),
             ("API_TOKEN=secretTok(987654", "secretTok(987654"),
-            ("DB_PASSWORD = secret_val(abc)", "secret_val(abc"),
+            ("DB_PASSWORD = secret_val(abc)", "secret_val(abc)"),
+            # Round-1 P1-2: close _CODE_EXPR_VALUE_PAT & _QUERY_PARAM_SPLIT_RE bypasses
+            ("DB_PASSWORD=my.Pass(word)", "my.Pass(word)"),
+            ("DB_PASSWORD=myPass()", "myPass()"),
+            ("password = my_obj.get_pw(SuperSecret99!)", "my_obj.get_pw(SuperSecret99!)"),
+            ("DB_PASSWORD=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
+            ("DB_PASSWORD=abc12&x=999", "abc12&x=999"),
             # P2-1: leading underscores on secret keys
             ('_DB_PASSWORD="secretvalue123"', "secretvalue123"),
             ('__API_KEY="secretvalue123"', "secretvalue123"),
@@ -1187,7 +1193,6 @@ class HygieneAndLazyImportTests(unittest.TestCase):
             "DB_PASSWORD = [SECRET_REDACTED].",
             'DB_PASSWORD = os.environ.get("DB_PASSWORD")',
             'DB_PASSWORD = os.getenv("DB_PASSWORD")',
-            "DB_PASSWORD = get_secret()",
             "DB_PASSWORD = settings.db_password",
             'DB_PASSWORD = config["db_password"]',
             "DB_PASSWORD = $DB_PASSWORD",

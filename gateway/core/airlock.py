@@ -53,13 +53,13 @@ from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol
 from ..privacy_bench.models import PipelineTrace, PrivacyPipeline, ProviderCall, Scenario
 from ..redactor import (
     IBAN_LENGTHS,
-    is_probable_unprefixed_sk_key,
     is_valid_bsn,
     is_valid_iban,
     is_valid_luhn,
     redact_pii_and_secrets,
 )
 from .person_scorer import MultiLangPersonScorer, compute_code_mask
+from .router import is_probable_unprefixed_sk_key
 
 
 AirlockMode = Literal["typed_token", "plausible_surrogate"]
@@ -555,19 +555,19 @@ _REDACTED_OR_MASK_PLACEHOLDER_PAT = (
 _REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(rf"^{_REDACTED_OR_MASK_PLACEHOLDER_PAT}$")
 _PURE_NUMERIC_VALUE_PAT = r"[+-]?\d+(?:\.\d+)?"
 _PURE_NUMERIC_VALUE_RE = re.compile(rf"^{_PURE_NUMERIC_VALUE_PAT}$")
+_CODE_EXPR_ROOTS_PAT = (
+    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
+)
 _CODE_EXPR_VALUE_PAT = (
     r"(?:"
     r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    r"|[A-Za-z_][A-Za-z0-9_.]*[\(\[]"
-    r"|[A-Za-z_][A-Za-z0-9_.]*\(\)"
-    r"|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_.]*\([^)\r\n]*\)"
-    r"|(?-i:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*"
+    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
+    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
     r")"
 )
 _CODE_EXPR_VALUE_RE = re.compile(rf"^{_CODE_EXPR_VALUE_PAT}$")
-_QUERY_PARAM_SPLIT_RE = re.compile(r"&[A-Za-z_][A-Za-z0-9_.-]*=")
-_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;)}])"
+_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;}])"
 _UNQUOTED_TRAIL_BOUNDARY_PAT = r"(?=[.:)]*(?:$|[\s\"'`,;)}]))"
 # Preserves capture groups 1..4 (quote, quoted_val, empty, unquoted_val) for cross-module callers.
 _LABELED_SECRET_RE = re.compile(
@@ -710,7 +710,7 @@ _NON_PII_ID_PREFIX_RE = re.compile(
     r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
     r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
     r"kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
-    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
     re.IGNORECASE,
 )
 _DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})$")
@@ -1094,24 +1094,24 @@ def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
             # Stop unquoted URL/query/fragment parameter values cleanly at `&` or `#`
             # without truncating non-URL passwords containing `&` or `#` (e.g. `Tr0ub4dor&3!`).
             prev_ch = text[m.start() - 1] if m.start() > 0 else ""
-            in_url = False
-            if prev_ch in {"?", "&", "#"}:
-                in_url = True
-            elif ("&" in val or "#" in val) and ("http://" in text or "https://" in text or "HTTP://" in text or "HTTPS://" in text):
-                if url_bounds is None:
-                    url_bounds = [(us, ue) for us, ue, _ in _iter_url_spans(text)]
-                in_url = any(us <= start < ue for us, ue in url_bounds)
+            in_url = prev_ch in {"?", "&", "#"}
+            if not in_url and ("&" in val or "#" in val):
+                tok_start = m.start()
+                while tok_start > 0 and text[tok_start - 1] not in " \t\r\n\"'`<>()[]{}|":
+                    tok_start -= 1
+                tok_prefix = text[tok_start : m.start()]
+                if "://" in tok_prefix or "?" in tok_prefix:
+                    in_url = True
+                elif "http://" in text or "https://" in text or "HTTP://" in text or "HTTPS://" in text:
+                    if url_bounds is None:
+                        url_bounds = [(us, ue) for us, ue, _ in _iter_url_spans(text)]
+                    in_url = any(us <= start < ue for us, ue in url_bounds)
             if in_url:
                 cut_positions = [idx for ch in ("&", "#") if (idx := val.find(ch)) != -1]
                 if cut_positions:
                     cut = min(cut_positions)
                     val = val[:cut]
                     end = start + cut
-            else:
-                q_m = _QUERY_PARAM_SPLIT_RE.search(val)
-                if q_m:
-                    val = val[: q_m.start()]
-                    end = start + q_m.start()
             while val:
                 if val[-1] in ".,;:":
                     val = val[:-1]
@@ -2220,16 +2220,7 @@ class EncryptedVaultStore:
         self._aead_cls = aead_cls
 
     def _get_aead(self) -> Any:
-        if self._aead_cls is not None:
-            return self._aead_cls(self._key)
-        try:
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise OptionalDependencyError(
-                "Optional dependency 'cryptography' is required for EncryptedVaultStore. "
-                "Install it explicitly (e.g., `pip install cryptography`) or use in-memory vaults."
-            ) from exc
-        return AESGCM(self._key)
+        return _resolve_aesgcm(self._key, aead_cls=self._aead_cls)
 
     @staticmethod
     def _build_aad(header_version: str, session_id: str, header_meta: bytes = b"") -> bytes:

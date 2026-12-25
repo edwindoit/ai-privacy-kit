@@ -124,17 +124,17 @@ _AUTH_HEADER_RE = re.compile(
 )
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
 _PURE_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_CODE_EXPR_ROOTS_PAT = (
+    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
+)
 _CODE_EXPR_VALUE_RE = re.compile(
     r"^(?:"
     r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    r"|[A-Za-z_][A-Za-z0-9_.]*[\(\[]"
-    r"|[A-Za-z_][A-Za-z0-9_.]*\(\)"
-    r"|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_.]*\([^)\r\n]*\)"
-    r"|(?:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*"
+    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
+    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
     r")$"
 )
-_QUERY_PARAM_SPLIT_RE = re.compile(r"&[A-Za-z_][A-Za-z0-9_.-]*=")
 _LABELED_SECRET_RE = re.compile(
     r"\b(api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
     r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|passphrase)"
@@ -191,7 +191,7 @@ _NON_PII_ID_PREFIX_RE = re.compile(
     r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
     r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
     r"kvk|agb|ura|btw|vat|ein|port|pid|cve|inbox)"
-    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -207,32 +207,6 @@ _US_SSN_DASHED_RE = re.compile(r"(?<![A-Za-z0-9._/#+-])(\d{3}-\d{2}-\d{4})(?![A-
 _EMAIL_MASK_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
 )
-
-
-def is_probable_unprefixed_sk_key(body: str) -> bool:
-    """Return True if unprefixed `sk-<body>` looks like an API key rather than a lowercase slug."""
-    if not body or len(body) < 16:
-        return False
-    has_upper = any("A" <= ch <= "Z" for ch in body)
-    digit_count = sum(1 for ch in body if "0" <= ch <= "9")
-    if has_upper:
-        return True
-    if "-" in body and digit_count == 0:
-        return False
-    if body.count("-") >= 2:
-        segs = [seg for seg in body.split("-") if seg]
-        if digit_count >= 4 or any(
-            len(seg) >= 10 and any("0" <= ch <= "9" for ch in seg) for seg in segs
-        ):
-            return True
-        non_hex_alpha_words = [
-            seg
-            for seg in segs
-            if len(seg) >= 2 and seg.isalpha() and any(ch not in "abcdef" for ch in seg)
-        ]
-        if len(non_hex_alpha_words) >= 2:
-            return False
-    return True
 
 
 def _redact_provider_secrets(text: str) -> str:
@@ -588,19 +562,22 @@ def redact_pii_and_secrets(
             if val.startswith("${") and m.end() < len(out) and out[m.end()] == "}":
                 if _CODE_EXPR_VALUE_RE.fullmatch(val + "}"):
                     return m.group(0)
-            # Split query/fragment tails (`&key=val`, or `&`/`#` after `?`/`&`/`#`).
+            # Split query/fragment tails ONLY inside URL contexts (`?`/`&`/`#` prefix or `://`/`?` in the same URL token).
             prev_ch = out[m.start() - 1] if m.start() > 0 else ""
-            if prev_ch in {"?", "&", "#"}:
+            in_url = prev_ch in {"?", "&", "#"}
+            if not in_url and ("&" in val or "#" in val):
+                tok_start = m.start()
+                while tok_start > 0 and out[tok_start - 1] not in " \t\r\n\"'`<>()[]{}|":
+                    tok_start -= 1
+                tok_prefix = out[tok_start : m.start()]
+                if "://" in tok_prefix or "?" in tok_prefix:
+                    in_url = True
+            if in_url:
                 cut_positions = [idx for ch in ("&", "#") if (idx := val.find(ch)) != -1]
                 if cut_positions:
                     cut = min(cut_positions)
                     trailing = val[cut:] + trailing
                     val = val[:cut]
-            else:
-                q_m = _QUERY_PARAM_SPLIT_RE.search(val)
-                if q_m:
-                    trailing = val[q_m.start() :] + trailing
-                    val = val[: q_m.start()]
             while val:
                 if val[-1] in ".,;:":
                     trailing = val[-1] + trailing
@@ -759,3 +736,9 @@ def assert_no_leaks(
             f"post-filter leak guard blocked output ({id_hits} private chat_id(s), "
             f"{marker_hits} private marker(s) matched)"
         )
+
+
+# Imported after redactor symbols are defined so eager `gateway.core.__init__` loading
+# never hits a partially-initialized `gateway.redactor` module while preserving a single
+# canonical implementation of `is_probable_unprefixed_sk_key` in `gateway.core.router`.
+from gateway.core.router import is_probable_unprefixed_sk_key  # noqa: E402
