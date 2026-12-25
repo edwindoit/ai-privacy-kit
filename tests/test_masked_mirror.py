@@ -2338,6 +2338,157 @@ class FileModePreservationTests(unittest.TestCase):
             self.assertEqual(masked_mirror._sanitize_file_mode(0o1644), 0o644)
             self.assertEqual(masked_mirror._sanitize_file_mode(0o7777), 0o755)
 
+    def test_sync_preserves_owner_exec_0700_and_partial_apply_resync_keeps_0700(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-exec-0700-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+
+            hook_src = src / "bin" / "agent-route-hook"
+            doc_src = src / "docs" / "readme.md"
+            self._write_with_mode(hook_src, b"#!/usr/bin/env sh\necho v1\n", 0o755)
+            self._write_with_mode(doc_src, b"# Readme v1\n", 0o644)
+
+            cfg = ProjectMirrorConfig(
+                project_id="exec-0700-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            mir_hook = mir / "bin" / "agent-route-hook"
+            mir_doc = mir / "docs" / "readme.md"
+            # Owner-executable source becomes strictly 0o700 in mirror (zero group/other bits);
+            # non-executable source stays strictly 0o600.
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_doc).st_mode), 0o600)
+
+            # Edit both files in mirror, then partially apply ONLY the hook to trigger partial resync.
+            mir_hook.write_text("#!/usr/bin/env sh\necho v2\n", encoding="utf-8")
+            mir_doc.write_text("# Readme v2\n", encoding="utf-8")
+
+            partial_res = apply_mirror_diff(cfg, selected_paths=["bin/agent-route-hook"])
+            self.assertEqual(partial_res.applied_files, ("bin/agent-route-hook",))
+            self.assertEqual(partial_res.skipped_files, ("docs/readme.md",))
+            # Real source keeps 0o755 and partially resynced mirror file keeps strict 0o700.
+            self.assertEqual(stat.S_IMODE(os.lstat(hook_src).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_doc).st_mode), 0o600)
+
+    def test_incremental_sync_self_heals_legacy_0600_mirror_file_to_0700(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-self-heal-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+
+            hook_src = src / "bin" / "agent-route-hook"
+            doc_src = src / "docs" / "readme.md"
+            self._write_with_mode(hook_src, b"#!/usr/bin/env sh\necho ok\n", 0o755)
+            self._write_with_mode(doc_src, b"# Readme\n", 0o644)
+
+            cfg = ProjectMirrorConfig(
+                project_id="self-heal-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            mir_hook = mir / "bin" / "agent-route-hook"
+            mir_doc = mir / "docs" / "readme.md"
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o700)
+
+            # Simulate a legacy mirror where the 0o755 script was committed and stored as 0o600
+            # while source mtime/size remain identical to the manifest.
+            masked_mirror._fchmod_regular_file_nofollow(mir_hook, 0o600, label="legacy mirror hook")
+            masked_mirror._run_git(mir, ["add", "bin/agent-route-hook"])
+            masked_mirror._run_git(mir, ["commit", "-m", "legacy-0600-mode", "--no-verify"])
+            store = ProjectPseudonymStore.load(state, project_id="self-heal-test")
+            store.base_commit_sha = masked_mirror._git_head_sha(mir)
+            store.save()
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o600)
+
+            # Incremental sync must self-heal 0o600 -> 0o700 via O_NOFOLLOW + fchmod without force_full.
+            heal_res = sync_project_mirror(cfg, force_full=False)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_doc).st_mode), 0o600)
+            self.assertEqual(heal_res.synced_files, 1)
+            self.assertEqual(heal_res.unchanged_files, 1)
+            self.assertTrue(heal_res.committed)
+
+            # Subsequent incremental sync is a clean no-op.
+            noop_res = sync_project_mirror(cfg, force_full=False)
+            self.assertEqual(noop_res.synced_files, 0)
+            self.assertEqual(noop_res.unchanged_files, 2)
+            self.assertFalse(noop_res.committed)
+
+            # Removing +x on source without changing mtime/size self-heals mirror back to 0o600.
+            masked_mirror._fchmod_regular_file_nofollow(hook_src, 0o644, label="source hook non-exec")
+            downgrade_res = sync_project_mirror(cfg, force_full=False)
+            self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o600)
+            self.assertEqual(downgrade_res.synced_files, 1)
+            self.assertTrue(downgrade_res.committed)
+
+    def test_mode_only_mirror_change_on_already_executable_source_produces_no_diff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-noop-mode-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            state = root / "state"
+            proposals_dir = root / "proposals"
+
+            hook_src = src / "bin" / "agent-route-hook"
+            self._write_with_mode(hook_src, b"#!/usr/bin/env sh\necho hook\n", 0o755)
+
+            cfg = ProjectMirrorConfig(
+                project_id="noop-mode-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=state,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            mir_hook = mir / "bin" / "agent-route-hook"
+            # Simulate a legacy mirror commit recorded as 100644 (0o600), then a sandboxed agent
+            # runs `chmod +x` (0o600 -> 0o700) with zero content changes.
+            masked_mirror._fchmod_regular_file_nofollow(mir_hook, 0o600, label="legacy mirror hook")
+            masked_mirror._run_git(mir, ["add", "bin/agent-route-hook"])
+            masked_mirror._run_git(mir, ["commit", "-m", "legacy-0600-base", "--no-verify"])
+            store = ProjectPseudonymStore.load(state, project_id="noop-mode-test")
+            store.base_commit_sha = masked_mirror._git_head_sha(mir)
+            store.save()
+
+            masked_mirror._fchmod_regular_file_nofollow(mir_hook, 0o700, label="sandbox chmod +x")
+            # Confirm git itself sees a mode-only modification against base_commit_sha.
+            raw_changes = masked_mirror._collect_mirror_changes(mir, store.base_commit_sha or "mirror-base")
+            self.assertEqual(raw_changes, [("modified", "bin/agent-route-hook")])
+
+            # inspect_mirror_diff must skip this 0-line, 0-mode-change pure no-op.
+            report = inspect_mirror_diff(cfg)
+            self.assertEqual(report.files, ())
+
+            # Staging must also return None instead of creating a spurious empty proposal.
+            proposal_store = StagedProposalStore(proposals_dir)
+            staged = stage_mirror_diff_as_proposal(
+                {"noop-mode-test": cfg},
+                store=proposal_store,
+            )
+            self.assertIsNone(staged)
+
+            # A real content edit on top of the mode change is still reported normally.
+            mir_hook.write_text("#!/usr/bin/env sh\necho hook-v2\n", encoding="utf-8")
+            report_with_edit = inspect_mirror_diff(cfg)
+            self.assertEqual(len(report_with_edit.files), 1)
+            self.assertEqual(report_with_edit.files[0].real_relpath, "bin/agent-route-hook")
+            self.assertEqual(report_with_edit.files[0].file_mode, 0o755)
+            self.assertIn("echo hook-v2", report_with_edit.files[0].unified_diff)
+
 
 class CowMirrorCloneTests(unittest.TestCase):
     """Verify `create_cow_mirror_clone` isolation, cleanup, security rejections, and stale sweep."""

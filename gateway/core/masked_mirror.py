@@ -1326,6 +1326,38 @@ def _lstat_regular_file_mode_nofollow(path: Path, *, label: str = "file") -> int
         os.close(parent_fd)
 
 
+def _mirror_file_mode_from_source(source_mode: int) -> int:
+    """Derive strict owner-only mirror mode (`0o700` if source is owner-executable, else `0o600`)."""
+    return 0o700 if (source_mode & 0o100) else 0o600
+
+
+def _fchmod_regular_file_nofollow(path: Path, mode: int, *, label: str = "file") -> None:
+    """Update POSIX mode of an existing regular file safely via `O_NOFOLLOW` + `os.fchmod`."""
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        path,
+        create_missing=False,
+        error_cls=MirrorSecurityError,
+        label=label,
+    )
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise MirrorSecurityError(f"Refusing to open {label} {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MirrorSecurityError(f"{label} is not a regular file: {path}")
+            os.fchmod(fd, _sanitize_file_mode(mode, default=0o600))
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
 def _read_regular_file_and_mode_nofollow(
     path: Path,
     *,
@@ -3348,6 +3380,7 @@ def sync_project_mirror(
         mir_rel = planned_mirror_relpath[rel]
         mir_path = config.mirror_root / mir_rel
         prev = store.file_manifest.get(rel)
+        expected_mirror_mode = _mirror_file_mode_from_source(st.st_mode)
 
         # Stat-fast unchanged check when not forcing a full rebuild.
         if (
@@ -3364,11 +3397,29 @@ def sync_project_mirror(
                 strict_excluded_count += 1
                 continue
             if mir_path.is_file() and not mir_path.is_symlink():
-                unchanged_files += 1
-                if was_strict:
+                if not was_strict:
+                    cur_mir_mode = _lstat_regular_file_mode_nofollow(
+                        mir_path,
+                        label=f"mirror file {mir_rel}",
+                    )
+                    if cur_mir_mode is not None:
+                        if cur_mir_mode != expected_mirror_mode:
+                            _fchmod_regular_file_nofollow(
+                                mir_path,
+                                expected_mirror_mode,
+                                label=f"mirror file {mir_rel}",
+                            )
+                            active_mirror_paths.add(mir_rel)
+                            synced_files += 1
+                            continue
+                        unchanged_files += 1
+                        active_mirror_paths.add(mir_rel)
+                        continue
+                else:
+                    unchanged_files += 1
                     strict_excluded_count += 1
-                active_mirror_paths.add(mir_rel)
-                continue
+                    active_mirror_paths.add(mir_rel)
+                    continue
 
         # Read source file safely (`O_NOFOLLOW`), skip binary files.
         try:
@@ -3464,7 +3515,7 @@ def sync_project_mirror(
         _atomic_write_nofollow(
             mir_path,
             masked_text.encode("utf-8"),
-            file_mode=0o600,
+            file_mode=expected_mirror_mode,
             preserve_mtime_ns=st.st_mtime_ns,
             label=f"mirror file {mir_rel}",
         )
@@ -3949,6 +4000,17 @@ def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
         else:
             computed_file_mode = 0o644
 
+        if (
+            status == "modified"
+            and real_exists
+            and not conflict
+            and not unresolved
+            and after_text == real_before_text
+            and real_mode is not None
+            and computed_file_mode == _sanitize_file_mode(real_mode, default=0o644)
+        ):
+            continue
+
         file_diffs.append(
             MirrorFileDiff(
                 status=status,
@@ -4136,7 +4198,7 @@ def apply_mirror_diff(
                     _atomic_write_nofollow(
                         config.mirror_root / mir_rel,
                         masked_t.encode("utf-8"),
-                        file_mode=0o600,
+                        file_mode=_mirror_file_mode_from_source(st_stat.st_mode),
                         label=f"applied mirror file {mir_rel}",
                     )
                     for k, v in e_cnt.items():
