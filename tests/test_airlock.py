@@ -2023,5 +2023,199 @@ class SessionHmacAndBoundedLruTests(unittest.TestCase):
         self.assertGreater(len(v_rand_surr._loc_pool), 0)
 
 
+class ExtraKnownEntitiesIntegrationTests(unittest.TestCase):
+    """Verify AirlockConfig extra_known_names & extra_known_orgs wiring and safety invariants."""
+
+    def test_config_normalizes_dedups_and_caps_extra_known_entities(self) -> None:
+        cfg = AirlockConfig(
+            extra_known_names=[" soren veldhuizen ", "Soren Veldhuizen", "", "   ", "Mira Lindqvist"],  # type: ignore[arg-type]
+            extra_known_orgs={"Solara Dynamics", "solara dynamics", "Veldcore", ""},  # type: ignore[arg-type]
+        )
+        self.assertIsInstance(cfg.extra_known_names, tuple)
+        self.assertIsInstance(cfg.extra_known_orgs, tuple)
+        self.assertEqual(cfg.extra_known_names, ("Soren Veldhuizen", "Mira Lindqvist"))
+        self.assertEqual(set(cfg.extra_known_orgs), {"Solara Dynamics", "Veldcore"})
+        self.assertEqual(len(cfg.extra_known_orgs), 2)
+
+        # Defensive cap at 10_000 entries.
+        huge = [f"PersonName{i} Surname{i}" for i in range(10_500)]
+        capped_cfg = AirlockConfig(extra_known_names=huge)  # type: ignore[arg-type]
+        self.assertEqual(len(capped_cfg.extra_known_names), 10_000)
+
+        with self.assertRaises(ValueError):
+            AirlockConfig(extra_known_names="soren veldhuizen")  # type: ignore[arg-type]
+
+    def test_extra_known_names_and_orgs_catch_rare_lowercase_and_coexist_with_external_names(self) -> None:
+        from gateway.core.person_scorer import MultiLangPersonScorer
+
+        # External scorer pre-populated (e.g., runtime learned name) must NEVER be overwritten.
+        external_scorer = MultiLangPersonScorer(extra_known_names=("kalev norstrom",))
+        detector = HeuristicEntityDetector(person_scorer=external_scorer)
+        cfg = AirlockConfig(
+            mode="typed_token",
+            extra_known_names=("soren veldhuizen",),
+            extra_known_orgs=("Solara Dynamics", "Veldcore"),
+        )
+        sess = AirlockSession("sess-seed-1", config=cfg, detector=detector)
+        raw = (
+            "Please check with soren veldhuizen and kalev norstrom about "
+            "Solara Dynamics and veldcore before Friday."
+        )
+        res = sess.mask(raw)
+        self.assertNotIn("soren veldhuizen", res.masked_text.lower())
+        self.assertNotIn("kalev norstrom", res.masked_text.lower())
+        self.assertNotIn("solara dynamics", res.masked_text.lower())
+        self.assertNotIn("veldcore", res.masked_text.lower())
+        self.assertGreaterEqual(res.entity_counts.get("PERSON", 0), 2)
+        self.assertGreaterEqual(res.entity_counts.get("ORG", 0), 2)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+    def test_extra_known_orgs_exclude_code_identifiers_blocks_urls_and_preserve_hard_floor(self) -> None:
+        cfg = AirlockConfig(
+            mode="typed_token",
+            hard_redact_secrets=True,
+            extra_known_names=("soren veldhuizen",),
+            extra_known_orgs=("Veldcore", "Kestrel Photonics", "Solara Dynamics"),
+        )
+        sess = AirlockSession("sess-seed-code", config=cfg)
+
+        # Prose mentions are masked, while snake_case, CamelCase, inline code, fenced code,
+        # URLs, and code paths are untouched.
+        raw = (
+            "Meeting with Veldcore and Kestrel Photonics and Solara Dynamics today.\n"
+            "Use veldcore_client, VeldcoreClient, solara_dynamics, SolaraDynamicsClient, "
+            "import Veldcore, veldcore.py, /opt/veldcore/run, "
+            "https://veldcore.example/docs, and `Veldcore`.\n"
+            "```python\n"
+            "client = Veldcore()\n"
+            "org = 'Kestrel Photonics'\n"
+            "```\n"
+        )
+        res = sess.mask(raw)
+        # First line prose mentions must be masked.
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Veldcore", first_line)
+        self.assertNotIn("Kestrel Photonics", first_line)
+        self.assertNotIn("Solara Dynamics", first_line)
+        # Code identifiers, paths, URLs, inline code, and fenced code must stay intact.
+        for preserved in (
+            "veldcore_client",
+            "VeldcoreClient",
+            "solara_dynamics",
+            "SolaraDynamicsClient",
+            "import Veldcore",
+            "veldcore.py",
+            "/opt/veldcore/run",
+            "https://veldcore.example/docs",
+            "`Veldcore`",
+            "client = Veldcore()",
+            "org = 'Kestrel Photonics'",
+        ):
+            self.assertIn(preserved, res.masked_text)
+
+        # Hard Safety Floor spans (IBAN, secret, email) MUST NEVER be overridden by extra_known_orgs.
+        dyn_secret = "sk-" + "proj-" + "SyntheticSeedFloorGuard9988776655"
+        iban = "NL91ABNA0417164300"
+        cfg_floor = AirlockConfig(
+            mode="typed_token",
+            hard_redact_secrets=True,
+            extra_known_orgs=(iban, dyn_secret, "Solara Dynamics"),
+        )
+        sess_floor = AirlockSession("sess-seed-floor", config=cfg_floor)
+        floor_text = f"Solara Dynamics account {iban} with key {dyn_secret}."
+        floor_res = sess_floor.mask(floor_text)
+        self.assertIn("[SECRET_REDACTED]", floor_res.masked_text)
+        self.assertNotIn(dyn_secret, floor_res.masked_text)
+        self.assertNotIn(iban, floor_res.masked_text)
+        self.assertNotIn("Solara Dynamics", floor_res.masked_text)
+        span_labels = {sp.text: sp.label for sp in floor_res.spans}
+        self.assertEqual(span_labels.get(dyn_secret), "SECRET")
+        self.assertEqual(span_labels.get(iban), "IBAN")
+        self.assertEqual(span_labels.get("Solara Dynamics"), "ORG")
+
+    def test_dotted_seeded_orgs_prose_and_code_contexts_in_outbound_leak_guard(self) -> None:
+        cfg = AirlockConfig(
+            mode="typed_token",
+            strict_outbound_leak_check=True,
+            extra_known_orgs=("Veldcore S.L.", "solara b.v."),
+        )
+        sess = AirlockSession("sess-seed-dotted", config=cfg)
+        raw = (
+            "Contract signed with Veldcore S.L. and solara b.v. yesterday.\n"
+            "Inspect `Veldcore S.L.` and `solara b.v.` under /opt/Veldcore S.L./cfg "
+            "and /srv/solara b.v./run.\n"
+            "```python\n"
+            "primary = 'Veldcore S.L.'\n"
+            "secondary = 'solara b.v.'\n"
+            "```\n"
+        )
+        res = sess.mask(raw)
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Veldcore S.L.", first_line)
+        self.assertNotIn("solara b.v.", first_line)
+        for preserved in (
+            "`Veldcore S.L.`",
+            "`solara b.v.`",
+            "/opt/Veldcore S.L./cfg",
+            "/srv/solara b.v./run",
+            "primary = 'Veldcore S.L.'",
+            "secondary = 'solara b.v.'",
+        ):
+            self.assertIn(preserved, res.masked_text)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+        # Fail-closed: an unmasked prose survival of a dotted seeded_org MUST still raise.
+        from gateway.core.airlock import EntitySpan
+
+        seeded_span = EntitySpan(
+            start=0,
+            end=len("Veldcore S.L."),
+            label="ORG",
+            text="Veldcore S.L.",
+            source="seeded_org",
+        )
+        with self.assertRaises(AirlockSecurityError):
+            sess.verify_no_outbound_leaks("Still mentions Veldcore S.L. in plain prose.", [seeded_span])
+
+    def test_unicode_extra_known_orgs_and_tuple_fast_path(self) -> None:
+        from unittest import mock
+
+        from gateway.core import airlock as airlock_mod
+
+        cfg = AirlockConfig(
+            mode="typed_token",
+            extra_known_orgs=("Müller GmbH", "Österreichische Handels AG"),
+        )
+        sess = AirlockSession("sess-seed-unicode", config=cfg)
+        raw = (
+            "Invoice from Müller GmbH and müller gmbh plus Österreichische Handels AG.\n"
+            "Code ref: `Müller GmbH` and /opt/Müller GmbH/config.\n"
+        )
+        # Tuple equality fast path must avoid re-normalizing/re-merging on repeated calls.
+        with mock.patch.object(
+            airlock_mod,
+            "_normalize_extra_known_entities",
+            wraps=airlock_mod._normalize_extra_known_entities,
+        ) as norm_spy:
+            res = sess.mask(raw)
+            self.assertEqual(norm_spy.call_count, 0)
+
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Müller GmbH", first_line)
+        self.assertNotIn("müller gmbh", first_line)
+        self.assertNotIn("Österreichische Handels AG", first_line)
+        self.assertIn("`Müller GmbH`", res.masked_text)
+        self.assertIn("/opt/Müller GmbH/config", res.masked_text)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+        # Shared helper supports strict_types=False for non-strict merges.
+        merged = airlock_mod._normalize_extra_known_entities(
+            ("Müller GmbH",),
+            ["müller gmbh", 123, "Solara"],  # type: ignore[list-item]
+            strict_types=False,
+        )
+        self.assertEqual(merged, ("Müller GmbH", "Solara"))
+
+
 if __name__ == "__main__":
     unittest.main()

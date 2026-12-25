@@ -107,7 +107,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
-            "masked_mirror": {"airlock", "contracts", "keystore", "telemetry", "vault_index"},
+            "masked_mirror": {"airlock", "contracts", "entity_seeder", "keystore", "telemetry", "vault_index"},
             "privacy_mcp": {
                 "airlock",
                 "contracts",
@@ -147,6 +147,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "dashboard",
                 "desktop_agent",
                 "egress",
+                "entity_seeder",
                 "keystore",
                 "masked_mirror",
                 "privacy_mcp",

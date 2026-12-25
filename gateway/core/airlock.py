@@ -116,6 +116,7 @@ MIRROR_AEAD_MAGIC = b"APKM1"
 VAULT_SCHEMA_VERSION = "airlock_vault.v1"
 DEFAULT_MAX_HOLDBACK_CHARS = 128
 MAX_MASK_LEN = 128
+MAX_EXTRA_KNOWN_ENTITIES = 10_000
 
 DEFAULT_AIRLOCK_SYSTEM_PROMPT = (
     "You are a careful, high-precision specialist assistant. "
@@ -270,6 +271,125 @@ _HARD_LOCKED_MASK_LABELS: frozenset[str] = frozenset({
     "CARD",
 })
 
+_EXTRA_WS_RE = re.compile(r"[ \t\u00a0]+")
+_ORG_CODE_DECL_BEFORE_RE = re.compile(
+    r"\b(?:class|def|import|from|struct|interface|enum|trait|package|namespace|const|let|var)[ \t]+$"
+)
+
+
+def _prefer_entity_case(existing: str, candidate: str) -> str:
+    """Prefer more informative mixed/title casing over all-lowercase on case-insensitive dedup."""
+    ex_score = sum(1 for ch in existing if ch.isupper())
+    ca_score = sum(1 for ch in candidate if ch.isupper())
+    if ca_score > ex_score:
+        return candidate
+    return existing
+
+
+def _normalize_extra_known_entities(
+    *buckets: Iterable[str] | None,
+    field_name: str = "extra_known_entities",
+    cap: int = MAX_EXTRA_KNOWN_ENTITIES,
+    strict_types: bool = True,
+) -> tuple[str, ...]:
+    """Normalize and merge entity iterables via case-insensitive dedup into an immutable tuple."""
+    canonical: dict[str, str] = {}
+    order: list[str] = []
+    for raw in buckets:
+        if raw is None:
+            continue
+        if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Iterable):
+            if strict_types:
+                raise ValueError(f"{field_name} must be an iterable of strings.")
+            continue
+        for item in raw:
+            if not isinstance(item, str):
+                if strict_types:
+                    raise ValueError(f"{field_name} entries must be strings.")
+                continue
+            cleaned = _EXTRA_WS_RE.sub(" ", item.strip())
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            prev = canonical.get(key)
+            if prev is None:
+                if len(order) >= cap:
+                    break
+                canonical[key] = cleaned
+                order.append(key)
+            else:
+                canonical[key] = _prefer_entity_case(prev, cleaned)
+    return tuple(canonical[k] for k in order)
+
+
+def _is_org_code_or_identifier_context(
+    text: str,
+    start: int,
+    end: int,
+    code_mask: bytearray,
+    *,
+    is_single_word: bool = False,
+) -> bool:
+    """Return True if `[start:end]` lies inside code/URLs or code/path identifier syntax."""
+    n = len(text)
+    if code_mask and any(code_mask[start:end]):
+        return True
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return True
+    if end < n and (text[end].isalnum() or text[end] == "_"):
+        return True
+    prev_ch = text[start - 1] if start > 0 else ""
+    next_ch = text[end] if end < n else ""
+    if prev_ch in ("/", "\\", "$", "@", "~"):
+        return True
+    if prev_ch == "." and start >= 2 and (text[start - 2].isalnum() or text[start - 2] in "_)]"):
+        return True
+    if prev_ch == "-" and start >= 2 and (text[start - 2].isalnum() or text[start - 2] in "-_"):
+        return True
+    if next_ch in ("(", "/", "\\", "{", "[", "@", "&"):
+        return True
+    if next_ch == "-" and end + 1 < n and (text[end + 1].isalnum() or text[end + 1] in "_>"):
+        return True
+    if next_ch == ":" and end + 1 < n and text[end + 1] == ":":
+        return True
+    if next_ch == "." and end + 1 < n and (text[end + 1].isalnum() or text[end + 1] == "_"):
+        return True
+    if is_single_word:
+        before = text[max(0, start - 20) : start]
+        if _ORG_CODE_DECL_BEFORE_RE.search(before):
+            return True
+    return False
+
+
+def _build_extra_org_index(
+    extra_known_orgs: Sequence[str],
+) -> tuple[dict[str, list[tuple[str, re.Pattern[str], bool]]], list[tuple[str, re.Pattern[str], bool]]]:
+    """Build an O(1) first-token index of compiled patterns for `extra_known_orgs`."""
+    buckets: dict[str, list[tuple[str, re.Pattern[str], bool]]] = {}
+    fallback: list[tuple[str, re.Pattern[str], bool]] = []
+    ordered = sorted(
+        (o for o in extra_known_orgs if isinstance(o, str) and len(o.strip()) >= 2),
+        key=len,
+        reverse=True,
+    )
+    for org in ordered:
+        cleaned = _EXTRA_WS_RE.sub(" ", org.strip())
+        if len(cleaned) < 2:
+            continue
+        parts = cleaned.split()
+        core = r"[ \t]+".join(re.escape(p) for p in parts)
+        left = r"(?<!\w)" if (cleaned[0].isalnum() or cleaned[0] == "_") else ""
+        right = r"(?!\w)" if (cleaned[-1].isalnum() or cleaned[-1] == "_") else ""
+        pat = re.compile(f"{left}{core}{right}", re.IGNORECASE)
+        is_single = len(parts) == 1
+        entry = (cleaned, pat, is_single)
+        m_anc = re.search(r"\w+", cleaned.casefold())
+        if m_anc:
+            buckets.setdefault(m_anc.group(0), []).append(entry)
+        else:
+            fallback.append(entry)
+    return buckets, fallback
+
 
 @dataclass(frozen=True)
 class AirlockConfig:
@@ -290,6 +410,8 @@ class AirlockConfig:
     permanent_strip_labels: tuple[str, ...] = ()
     token_id_mode: TokenIdMode = "random_opaque"
     max_vault_entries: int | None = None
+    extra_known_names: tuple[str, ...] = ()
+    extra_known_orgs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.token_id_mode not in ("session_hmac", "random_opaque"):
@@ -316,8 +438,18 @@ class AirlockConfig:
         norm_perm = tuple(
             sorted({str(x).strip().upper() for x in self.permanent_strip_labels if str(x).strip()})
         )
+        norm_names = _normalize_extra_known_entities(
+            self.extra_known_names,
+            field_name="extra_known_names",
+        )
+        norm_orgs = _normalize_extra_known_entities(
+            self.extra_known_orgs,
+            field_name="extra_known_orgs",
+        )
         object.__setattr__(self, "disabled_mask_labels", norm_disabled)
         object.__setattr__(self, "permanent_strip_labels", norm_perm)
+        object.__setattr__(self, "extra_known_names", norm_names)
+        object.__setattr__(self, "extra_known_orgs", norm_orgs)
 
 
 # ---------------------------------------------------------------------------
@@ -1219,9 +1351,97 @@ class HeuristicEntityDetector:
         *,
         enable_person_scorer: bool = True,
         person_scorer: MultiLangPersonScorer | None = None,
+        extra_known_names: Iterable[str] = (),
+        extra_known_orgs: Iterable[str] = (),
     ) -> None:
         self.enable_person_scorer = bool(enable_person_scorer)
-        self._person_scorer = person_scorer if person_scorer is not None else MultiLangPersonScorer()
+        norm_names = _normalize_extra_known_entities(
+            extra_known_names,
+            field_name="extra_known_names",
+        )
+        norm_orgs = _normalize_extra_known_entities(
+            extra_known_orgs,
+            field_name="extra_known_orgs",
+        )
+        self._extra_known_names: tuple[str, ...] = norm_names
+        self._extra_known_orgs: tuple[str, ...] = norm_orgs
+        if person_scorer is not None:
+            self._person_scorer = person_scorer
+            self._baked_extra_names: tuple[str, ...] = ()
+        else:
+            self._person_scorer = MultiLangPersonScorer(extra_known_names=norm_names)
+            self._baked_extra_names = norm_names
+        self._base_org_buckets, self._base_org_fallback = _build_extra_org_index(norm_orgs)
+
+    def _detect_extra_known_org_spans(
+        self,
+        text: str,
+        *,
+        extra_known_orgs: Iterable[str] = (),
+    ) -> list[EntitySpan]:
+        """Match seeded/extra organization names with word bounds & code/identifier exclusion."""
+        if not extra_known_orgs:
+            buckets, fallback = self._base_org_buckets, self._base_org_fallback
+        elif isinstance(extra_known_orgs, tuple) and (
+            extra_known_orgs is self._extra_known_orgs
+            or extra_known_orgs == self._extra_known_orgs
+        ):
+            buckets, fallback = self._base_org_buckets, self._base_org_fallback
+        else:
+            merged_orgs = _normalize_extra_known_entities(
+                self._extra_known_orgs,
+                extra_known_orgs,
+                strict_types=False,
+            )
+            if merged_orgs == self._extra_known_orgs:
+                buckets, fallback = self._base_org_buckets, self._base_org_fallback
+            else:
+                buckets, fallback = _build_extra_org_index(merged_orgs)
+
+        if not buckets and not fallback:
+            return []
+
+        candidates: list[tuple[str, re.Pattern[str], bool]] = []
+        if buckets:
+            text_words = set(re.findall(r"\w+", text.casefold()))
+            for w in text_words:
+                b = buckets.get(w)
+                if b:
+                    candidates.extend(b)
+        if fallback:
+            candidates.extend(fallback)
+        if not candidates:
+            return []
+
+        # Deduplicate preserving longest-first order.
+        seen_orgs: set[str] = set()
+        ordered_cands: list[tuple[str, re.Pattern[str], bool]] = []
+        for entry in sorted(candidates, key=lambda e: len(e[0]), reverse=True):
+            key = entry[0].casefold()
+            if key not in seen_orgs:
+                seen_orgs.add(key)
+                ordered_cands.append(entry)
+
+        code_mask = compute_code_mask(text)
+        found: list[EntitySpan] = []
+        for _org_name, pat, is_single in ordered_cands:
+            for m in pat.finditer(text):
+                s, e = m.start(), m.end()
+                if _is_org_code_or_identifier_context(
+                    text, s, e, code_mask, is_single_word=is_single
+                ):
+                    continue
+                found.append(
+                    EntitySpan(
+                        start=s,
+                        end=e,
+                        label="ORG",
+                        text=m.group(0),
+                        source="seeded_org",
+                        confidence=0.95,
+                    )
+                )
+        return found
 
     def detect(
         self,
@@ -1233,6 +1453,8 @@ class HeuristicEntityDetector:
         enable_amount_detection: bool = True,
         preserve_code_syntax: bool = False,
         enable_person_detection: bool = True,
+        extra_known_names: Iterable[str] = (),
+        extra_known_orgs: Iterable[str] = (),
     ) -> list[EntitySpan]:
         if not text:
             return []
@@ -1424,8 +1646,15 @@ class HeuristicEntityDetector:
                         continue
                     spans.append(EntitySpan(m.start(1), m.end(1), "PERSON", cand, source="heuristic", confidence=0.9))
 
-        # 8. Heuristic ORG spans (also protect caller-supplied known_entities ORG spans).
+        # 8. Heuristic ORG spans (also protect caller-supplied known_entities & seeded ORG spans).
         org_spans: list[EntitySpan] = [sp for sp in spans if sp.label == "ORG"]
+        seeded_org_spans = self._detect_extra_known_org_spans(
+            text,
+            extra_known_orgs=extra_known_orgs,
+        )
+        if seeded_org_spans:
+            org_spans.extend(seeded_org_spans)
+            spans.extend(seeded_org_spans)
         for pattern in (_ORG_SUFFIX_RE, _ORG_CLINIC_RE, _ORG_LABELED_RE, _ORG_PROJECT_RE):
             for m in pattern.finditer(text):
                 cand_start = m.start(1)
@@ -1464,9 +1693,24 @@ class HeuristicEntityDetector:
                     else:
                         org_starts.append(o.start)
                         org_ends.append(o.end)
+            # Merge detector + per-call extra_known_names without overwriting externally provided
+            # scorer names (e.g., runtime learned names). Skip index rebuild when already baked in.
+            call_extra_names: tuple[str, ...]
+            if not extra_known_names:
+                call_extra_names = () if self._baked_extra_names == self._extra_known_names else self._extra_known_names
+            elif isinstance(extra_known_names, tuple) and extra_known_names == self._baked_extra_names:
+                call_extra_names = ()
+            else:
+                merged_names = _normalize_extra_known_entities(
+                    self._extra_known_names,
+                    extra_known_names,
+                    strict_types=False,
+                )
+                call_extra_names = () if merged_names == self._baked_extra_names else merged_names
             for s, e, p_text, conf in self._person_scorer.score_person_spans(
                 text,
                 preserve_code_syntax=preserve_code_syntax,
+                extra_known_names=call_extra_names,
             ):
                 if org_starts:
                     oi = bisect.bisect_left(org_starts, s)
@@ -1653,6 +1897,8 @@ class CompositeEntityDetector:
         enable_amount_detection: bool = True,
         preserve_code_syntax: bool = False,
         enable_person_detection: bool = True,
+        extra_known_names: Iterable[str] = (),
+        extra_known_orgs: Iterable[str] = (),
     ) -> list[EntitySpan]:
         eff_clinical = is_clinical_context(text) if clinical_context is None else bool(clinical_context)
         all_spans: list[EntitySpan] = []
@@ -1667,6 +1913,8 @@ class CompositeEntityDetector:
                         enable_amount_detection=enable_amount_detection,
                         preserve_code_syntax=preserve_code_syntax,
                         enable_person_detection=enable_person_detection,
+                        extra_known_names=extra_known_names,
+                        extra_known_orgs=extra_known_orgs,
                     )
                 )
             else:
@@ -3274,6 +3522,8 @@ class AirlockSession:
             raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
         self.detector: EntityDetector = detector or HeuristicEntityDetector(
             enable_person_scorer=config.enable_person_scorer,
+            extra_known_names=config.extra_known_names,
+            extra_known_orgs=config.extra_known_orgs,
         )
         self.qi_tracker = QuasiIdentifierTracker(
             warning_threshold=config.qi_warning_threshold,
@@ -3395,6 +3645,8 @@ class AirlockSession:
                 enable_amount_detection=allow_amounts,
                 preserve_code_syntax=self.config.preserve_code_syntax,
                 enable_person_detection=("PERSON" not in disabled_labels),
+                extra_known_names=self.config.extra_known_names,
+                extra_known_orgs=self.config.extra_known_orgs,
             )
         else:
             detected = self.detector.detect(
@@ -3411,6 +3663,7 @@ class AirlockSession:
         # so an entity detected once via context (e.g. "from Utrecht") is also masked
         # in later unanchored mentions (e.g. "Utrecht apartment").
         code_mask = compute_code_mask(text) if self.config.preserve_code_syntax else None
+        seeded_org_code_mask: bytearray | None = None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
         merged_exact_bounds: set[tuple[int, int]] = {(sp.start, sp.end) for sp in merged}
@@ -3424,7 +3677,8 @@ class AirlockSession:
             seen_prop.add(key)
             needle = sp.text
             n_len = len(needle)
-            need_bounds = needle[0].isalnum() and needle[-1].isalnum()
+            need_left_bound = needle[0].isalnum() or needle[0] == "_"
+            need_right_bound = needle[-1].isalnum() or needle[-1] == "_"
             pos = 0
             while True:
                 idx = text.find(needle, pos)
@@ -3434,18 +3688,28 @@ class AirlockSession:
                 pos = end
                 if (idx, end) in merged_exact_bounds:
                     continue
-                if need_bounds:
-                    if (idx > 0 and _is_word_char(text[idx - 1])) or (
-                        end < text_len and _is_word_char(text[end])
-                    ):
-                        pos = idx + 1
-                        continue
+                if (need_left_bound and idx > 0 and _is_word_char(text[idx - 1])) or (
+                    need_right_bound and end < text_len and _is_word_char(text[end])
+                ):
+                    pos = idx + 1
+                    continue
                 if (
                     code_mask is not None
                     and sp.label in {"PERSON", "ORG", "LOC"}
                     and any(code_mask[idx:end])
                 ):
                     continue
+                if sp.source == "seeded_org":
+                    if seeded_org_code_mask is None:
+                        seeded_org_code_mask = code_mask if code_mask is not None else compute_code_mask(text)
+                    if _is_org_code_or_identifier_context(
+                        text,
+                        idx,
+                        end,
+                        seeded_org_code_mask,
+                        is_single_word=(" " not in needle),
+                    ):
+                        continue
                 propagated.append(
                     EntitySpan(
                         start=idx,
@@ -3658,6 +3922,7 @@ class AirlockSession:
         #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
         #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
         code_mask = compute_code_mask(masked_text) if self.config.preserve_code_syntax else None
+        seeded_org_code_mask: bytearray | None = None
         checked_literals: set[tuple[str, str]] = set()
         for sp in masked_spans:
             if len(sp.text) < 4:
@@ -3672,12 +3937,13 @@ class AirlockSession:
             checked_literals.add(lit_key)
             if sp.text not in masked_text:
                 continue
-            if (
-                sp.label in {"PERSON", "ORG", "LOC", "PHONE"}
-                and sp.text[0].isalnum()
-                and sp.text[-1].isalnum()
+            if sp.label in {"PERSON", "ORG", "LOC", "PHONE"} and (
+                (sp.text[0].isalnum() and sp.text[-1].isalnum())
+                or sp.source == "seeded_org"
             ):
-                matches = list(re.finditer(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text))
+                left_b = r"(?<!\w)" if (sp.text[0].isalnum() or sp.text[0] == "_") else ""
+                right_b = r"(?!\w)" if (sp.text[-1].isalnum() or sp.text[-1] == "_") else ""
+                matches = list(re.finditer(f"{left_b}{re.escape(sp.text)}{right_b}", masked_text))
                 if not matches:
                     continue
                 if (
@@ -3686,6 +3952,20 @@ class AirlockSession:
                     and all(any(code_mask[m.start() : m.end()]) for m in matches)
                 ):
                     continue
+                if sp.source == "seeded_org":
+                    if seeded_org_code_mask is None:
+                        seeded_org_code_mask = code_mask if code_mask is not None else compute_code_mask(masked_text)
+                    if all(
+                        _is_org_code_or_identifier_context(
+                            masked_text,
+                            m.start(),
+                            m.end(),
+                            seeded_org_code_mask,
+                            is_single_word=(" " not in sp.text),
+                        )
+                        for m in matches
+                    ):
+                        continue
             elif (
                 code_mask is not None
                 and sp.label in {"PERSON", "ORG", "LOC"}
@@ -3933,23 +4213,7 @@ class AirlockPipeline:
         self.live_config = live_config
         self.config = config or AirlockConfig(mode=mode)
         if self.config.mode != mode:
-            self.config = AirlockConfig(
-                mode=mode,
-                enable_numeric_perturbation=self.config.enable_numeric_perturbation,
-                enable_date_perturbation=self.config.enable_date_perturbation,
-                preserve_weekday=self.config.preserve_weekday,
-                qi_warning_threshold=self.config.qi_warning_threshold,
-                qi_block_threshold=self.config.qi_block_threshold,
-                max_holdback_chars=self.config.max_holdback_chars,
-                strict_outbound_leak_check=self.config.strict_outbound_leak_check,
-                hard_redact_secrets=self.config.hard_redact_secrets,
-                enable_person_scorer=self.config.enable_person_scorer,
-                preserve_code_syntax=self.config.preserve_code_syntax,
-                disabled_mask_labels=self.config.disabled_mask_labels,
-                permanent_strip_labels=self.config.permanent_strip_labels,
-                token_id_mode=self.config.token_id_mode,
-                max_vault_entries=self.config.max_vault_entries,
-            )
+            self.config = _dc_replace(self.config, mode=mode)
         self.detector = detector
         self.system_prompt = system_prompt
         self.urlopen_fn = urlopen_fn
