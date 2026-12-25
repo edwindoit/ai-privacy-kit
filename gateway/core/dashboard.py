@@ -81,7 +81,7 @@ _BLOCK_REASON_LABELS: dict[str, str] = {
     "budget_exceeded": "Spend Budget Cap Blocked",
     "approval_not_found": "Approval Expired or Unknown",
     "invalid_vault_target_model": "Disallowed Target Model Blocked",
-    "strict_tier_blocked": "Private File Kept from the Cloud",
+    "strict_tier_blocked": "Sensitive File Kept from the Cloud",
 }
 
 
@@ -1036,12 +1036,62 @@ _EXPORT_STRIPPED_LIVE_KEYS: frozenset[str] = frozenset({
     "source_dir",
 })
 
-SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = (
-    "health/annual-blood-panel.md",
-    "health/sleep-log-2026.md",
-    "journal/personal-reflections.md",
-    "tax/2026-draft-summary.md",
+# Made-up files of each demo folder, with the reason code of the ones that are Sensitive.
+SYNTHETIC_DEMO_FILES: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "demo-notes": (
+        ("archive/2019/old-intake-form.md", "clinical_terms"),
+        ("archive/2019/reading-list.md", ""),
+        ("archive/2020/garden-plan.md", ""),
+        ("energy/2026/meter-readings.md", ""),
+        ("energy/2026/supplier-contract.md", "iban"),
+        ("energy/heat-pump-comparison.md", ""),
+        ("energy/insulation-quotes.md", ""),
+        ("energy/solar-panels.md", ""),
+        ("health/annual-blood-panel.md", "blood_dosage"),
+        ("health/sleep-log-2026.md", "clinical_terms"),
+        ("inbox/scan-0412.md", "national_id"),
+        ("inbox/ideas.md", ""),
+        ("journal/personal-reflections.md", "personal_note"),
+        ("projects/kitchen-plan.md", ""),
+        ("projects/office-move/checklist.md", ""),
+        ("projects/office-move/floor-plan-notes.md", ""),
+        ("projects/team-agreement.md", "explicit_strict_tag"),
+        ("reports/2026/quarter-1.md", ""),
+        ("reports/2026/quarter-2.md", ""),
+        ("reports/2026/quarter-3.md", ""),
+        ("tax/2026-draft-summary.md", "tax_finance"),
+        ("vault/door-codes.md", "strict_folder"),
+        ("welcome.md", ""),
+    ),
+    "demo-travel": (
+        ("bookings/hotel-options.md", ""),
+        ("bookings/rail-pass.md", "payment_card"),
+        ("packing-list.md", ""),
+        ("routes/coast-walk.md", ""),
+    ),
+    "demo-web-shop": (
+        ("README.md", ""),
+        ("docs/release-notes.md", ""),
+        ("src/basket.py", ""),
+        ("src/totals.py", ""),
+        ("tests/test_totals.py", ""),
+    ),
+}
+
+SYNTHETIC_DEMO_STRICT_EXCLUDED_FILES: tuple[str, ...] = tuple(
+    sorted(path for files in SYNTHETIC_DEMO_FILES.values() for path, reason in files if reason)
 )
+
+# The same groups as in the gateway. A path word decides for the reasons that are not in this list.
+_SYNTHETIC_DEMO_GROUPS: Mapping[str, str] = {
+    "blood_dosage": "health",
+    "clinical_terms": "health",
+    "tax_finance": "tax_payroll",
+    "iban": "tax_payroll",
+    "payment_card": "tax_payroll",
+    "national_id": "legal_hr",
+    "personal_note": "personal",
+}
 
 
 SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
@@ -1053,8 +1103,8 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
         "installed": True,
         "scheduled": True,
         "last_run_at": "2026-12-22T02:30:00Z",
-        "learned_count": 37,
-        "can_run_now": False,
+        "learned_count": 451,
+        "can_run_now": True,
     },
 }
 
@@ -1076,16 +1126,20 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
             "unified_diff": diff,
         }
 
-    def _mirror(project_id: str, profile: str, tracked: int, locked: int, synced: str, **extra: Any) -> dict[str, Any]:
-        groups = extra.get("strict_groups") or {}
+    def _mirror(project_id: str, profile: str, locked: int, synced: str, **extra: Any) -> dict[str, Any]:
+        reasons = {path: reason for path, reason in SYNTHETIC_DEMO_FILES[project_id] if reason}
+        groups: dict[str, list[str]] = {}
+        for path, reason in reasons.items():
+            groups.setdefault(_SYNTHETIC_DEMO_GROUPS.get(reason, "other"), []).append(path)
         return {
             "project_id": project_id,
             "profile": profile,
             "mode": "persistent",
-            "tracked_files": tracked,
-            "strict_excluded_count": sum(len(paths) for paths in groups.values()),
+            "tracked_files": len(SYNTHETIC_DEMO_FILES[project_id]),
+            "strict_excluded_count": len(reasons),
             "locked_secret_files_count": locked,
             "strict_groups": groups,
+            "strict_reasons": reasons,
             "pending_diffs": extra.get("pending_diffs", 0),
             "last_sync_at": synced,
             "status": extra.get("status", "ready"),
@@ -1093,20 +1147,9 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
 
     return {
         "mirrors": [
-            _mirror(
-                "demo-notes",
-                "vault",
-                214,
-                1,
-                "2026-12-22T12:58:00Z",
-                pending_diffs=1,
-                strict_groups={
-                    "health": ["health/annual-blood-panel.md", "health/sleep-log-2026.md"],
-                    "tax_payroll": ["tax/2026-draft-summary.md"],
-                    "personal": ["journal/personal-reflections.md"],
-                },
-            ),
-            _mirror("demo-web-shop", "code", 96, 2, "2026-12-19T09:10:00Z", pending_diffs=1, status="stale"),
+            _mirror("demo-notes", "vault", 1, "2026-12-22T12:58:00Z", pending_diffs=1),
+            _mirror("demo-web-shop", "code", 2, "2026-12-19T09:10:00Z", pending_diffs=1, status="stale"),
+            _mirror("demo-travel", "vault", 0, "2026-12-22T12:58:00Z"),
         ],
         "proposals": [
             {
@@ -1141,6 +1184,10 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
                 ],
             },
         ],
+        "files": {
+            project_id: [{"path": path, "reason": reason} for path, reason in files]
+            for project_id, files in SYNTHETIC_DEMO_FILES.items()
+        },
         "notes": {
             "health/annual-blood-panel.md": "# Annual blood panel\n\nThis is a made-up note for the demo.\n\n- Result A: normal\n- Result B: ask at the next visit\n",
             "tax/2026-draft-summary.md": "# Tax draft 2026\n\nThis is a made-up note for the demo.\n",
@@ -1149,7 +1196,7 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
 
 
 def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
-    """Recursively strip tokens, custom_strip_terms, strict allowlist/files, and raw shield originals for shareable exports."""
+    """Recursively strip tokens, custom_strip_terms, file labels/reasons, and raw shield originals for shareable exports."""
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
@@ -1157,8 +1204,11 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
             k_low = k.strip().lower()
             if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low in _EXPORT_STRIPPED_LIVE_KEYS:
                 continue
-            if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "strict_excluded_files"):
+            if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "mirror_strict_additions", "strict_excluded_files"):
                 out[k] = []
+                continue
+            if k_low == "strict_reasons":
+                out[k] = {}
                 continue
             if k_low == "extra_system_prompt" and isinstance(raw_v, str):
                 out[k] = ""
@@ -1392,7 +1442,7 @@ h1 { font-size: 20px; }
 .tab-btn:focus-visible { outline-offset: -3px; }
 .tab-count { display: inline-block; min-width: 20px; margin-left: 6px; padding: 0 6px; border-radius: 99px; background: var(--ask-soft); color: var(--ask); font-size: 12.5px; line-height: 20px; }
 
-/* ---- Configure: loop on the left, settings on the right ---- */
+/* ---- Overview: loop on the left, settings on the right ---- */
 .workbench { display: grid; grid-template-columns: minmax(0, 540px) minmax(0, 1fr); gap: 26px; align-items: start; }
 .loop { position: sticky; top: 12px; margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
 .loop figcaption { padding: 7px 4px 0; font-size: 13.5px; color: var(--muted); min-height: 3em; }
@@ -1443,8 +1493,12 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .stage-head h2:focus, .set h3:focus, .set h4:focus { outline: none; }
 .stage-head p { grid-column: 2; margin-top: 2px; font-size: 14px; color: var(--muted); }
 .set { padding: 16px 0; border-top: 1px solid var(--border); }
-.set-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
+.set-head { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; }
 .set-head > .btn, .set-head > .switch { margin-left: auto; }
+.info > summary { position: relative; display: grid; place-items: center; width: 20px; height: 20px; border: 1.5px solid var(--muted); border-radius: 50%; color: var(--muted); font: italic 700 12.5px/1 Georgia, serif; cursor: pointer; list-style: none; }
+.info > summary::-webkit-details-marker { display: none; } .info > summary::before { content: ""; position: absolute; inset: -9px; }
+.info > summary:hover, .info[open] > summary { border-color: var(--accent); color: var(--accent); }
+.info-pop { position: absolute; z-index: 6; top: calc(100% + 7px); left: 0; width: min(100%, 440px); padding: 11px 14px; border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 13.5px; font-weight: 400; }
 .set-desc { margin-top: 3px; font-size: 14px; color: var(--muted); max-width: 68ch; }
 .set .control { margin-top: 10px; }
 .set .control + .control { margin-top: 18px; }
@@ -1521,11 +1575,11 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .engine .code pre { padding-top: 12px; }
 .group-head { padding: 16px 0 0; border-top: 1px solid var(--border); } .group-head h3 { font-size: 17px; }
 .surface { margin-top: 12px; padding: 14px 16px 16px; border: 1px solid var(--border); border-radius: 12px; } .surface:last-child { margin-bottom: 16px; }
-.learner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-top: 10px; }
+.learner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; min-height: 38px; margin-top: 6px; } .learner .facts { align-items: center; }
 .spin { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: turn .8s linear infinite; }
 @keyframes turn { to { transform: rotate(360deg); } }
 .soft.warn { background: var(--ask-soft); color: var(--ask); } .soft.warn p { color: inherit; }
-.set > .soft + * { margin-top: 12px; }
+.set > .soft + *, .set > .control + .soft, .set > .control + .soft[hidden] + .stale-bar { margin-top: 12px; }
 .mask-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; margin-top: 14px; }
 .mask-cell .name { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; font-size: 14px; font-weight: 600; }
 .mask-cell .name .i { width: 16px; height: 16px; color: var(--muted); }
@@ -1573,16 +1627,29 @@ svg.arch { display: block; width: 100%; height: auto; max-height: calc(100vh - 1
 .inline-note { font-size: 13.5px; color: var(--muted); overflow-wrap: anywhere; } .inline-note.bad { color: var(--warn); }
 .stale-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 9px 13px; border-radius: var(--r); background: var(--ask-soft); color: var(--ask); font-size: 14px; }
 #strict-help { margin-top: 10px; }
-.folder-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; } .folder-tabs .chip { max-width: 100%; text-align: left; overflow-wrap: anywhere; } .folder-tabs .chip span { font-weight: 400; }
-.folder-tabs .chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-.strict-list { display: grid; gap: 4px; margin: 10px 0 14px; }
+.folder-tabs { display: flex; border-bottom: 1px solid var(--border); }
+#strict-folders { margin-top: 14px; }
+.folder-tab { flex: 0 1 auto; display: flex; align-items: baseline; gap: 7px; min-height: 40px; margin-bottom: -1px; padding: 6px 13px; border: 0; border-bottom: 3px solid transparent; background: none; color: var(--muted); font-size: 14px; font-weight: 600; white-space: nowrap; }
+.folder-tab b { overflow: hidden; text-overflow: ellipsis; font-weight: inherit; } .folder-tab span { flex: none; font-size: 13px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.folder-tab:hover { color: var(--text); } .folder-tab[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent); } .folder-tab:focus-visible { outline-offset: -3px; }
+.strict-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin: 8px 0 18px; }
 .strict-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
-.strict-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; padding: 5px 0; }
+.strict-group-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 5px 0; }
 .strict-group-head .link-btn { min-height: 32px; color: var(--text); } .strict-group-head .link-btn span { color: var(--muted); font-size: 13px; font-weight: 400; }
-.strict-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; padding: 5px 0 5px 16px; border-top: 1px solid var(--border); }
-.strict-row-info { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
+.strict-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 5px 0 5px 16px; border-top: 1px solid var(--border); }
 .strict-path { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
-button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--accent); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+.strict-row .strict-path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.strict-path { padding: 3px 0 1px; border: 0; background: none; color: var(--accent); text-align: left; } button.strict-path:hover { text-decoration: underline; text-underline-offset: 3px; }
+.file-why { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+.manual .inline-form { margin-top: 9px; } .manual .inline-form .text-input { flex: 1 0 100%; }
+.explorer { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--r); }
+.explorer > summary { padding: 9px 13px; cursor: pointer; font-size: 13.5px; font-weight: 600; color: var(--accent); }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; padding: 7px 13px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); } .crumbs .link-btn { font-size: 13px; }
+.explorer-list { max-height: 336px; overflow-y: auto; padding: 2px 13px; border-top: 1px solid var(--border); } .explorer-list .card-hint { padding: 9px 0; }
+.explorer-list .strict-row { padding-left: 0; } .explorer-list .strict-row:first-child { border-top: 0; } .explorer-list .folder .strict-path { color: var(--text); font-weight: 650; }
+.rule-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; } .rule-chips:empty { display: none; }
+.rule-chip { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; padding: 0 2px 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 13px; overflow-wrap: anywhere; }
+.rule-chip em { font-style: normal; color: var(--muted); } .rule-chip button { border: 0; background: none; padding: 6px 8px; font-size: 16px; line-height: 1; color: var(--muted); } .rule-chip button:hover { color: var(--text); }
 
 .inline-form { display: flex; flex-wrap: wrap; gap: 8px; }
 .inline-form .text-input, .inline-form .select-input { flex: 1 1 200px; width: auto; }
@@ -1598,6 +1665,15 @@ button.strict-path { padding: 6px 0; border: 0; background: none; color: var(--a
 .code pre { padding-right: 84px; }
 .code .btn { position: absolute; top: 7px; right: 7px; min-height: 30px; padding: 2px 11px; background: var(--bg); font-size: 13px; }
 .plain { margin-top: 18px; } .plain .code { margin-bottom: 4px; }
+
+/* ---- Models ---- */
+.model-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; font-size: 13.5px; color: var(--muted); } .model-line .mono { color: var(--text); font-weight: 600; overflow-wrap: anywhere; } .model-line .link-btn { font-size: 13.5px; }
+.set > .model-line { margin-top: 9px; } .picks > .model-line { margin: -2px 0 6px 40px; }
+.model-card { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 16px 40px; padding: 22px 0 24px; border-top: 1px solid var(--border); }
+.model-card h3 { font-size: 17px; scroll-margin-top: 20px; } .model-card h3:focus { outline: none; } .model-about .set-head .i { color: var(--accent); }
+.meter { margin-top: 11px; } .meter .cue { gap: 4px 18px; font-size: 13.5px; } .meter .cue i { width: 9px; height: 9px; }
+.model-setup > * + * { margin-top: 14px; } .model-setup > :first-child, .model-setup > :first-child > .engine { margin-top: 0; } .model-setup .group-title { margin: 0 0 6px; } .model-setup .status-strip { margin: 9px 0 0; padding: 0; border: 0; } .model-setup .inline-note:empty { display: none; }
+.model-setup .learner { margin-top: 10px; } .model-setup .legend-rows > div { grid-template-columns: 84px 1fr; } #tee-picks .control + .control { margin-top: 14px; } #tee-picks .field-help { margin: -4px 0 7px; }
 
 /* Calm loading rows */
 .skel { display: grid; gap: 9px; padding: 13px 14px; border-radius: var(--r); border: 1px solid var(--border); }
@@ -1720,7 +1796,7 @@ footer.foot { margin-top: 30px; color: var(--muted); font-size: 13px; display: f
   .loop { position: static; } svg.arch { max-width: 600px; max-height: none; } .loop figcaption { min-height: 0; }
   .tip-list { grid-template-columns: minmax(0, 1fr); } .tip, .tip:nth-child(3n+1) { padding: 0 34px 0 0; border-left: 0; }
   .tip + .tip { padding-top: 9px; border-top: 1px solid var(--border); } .tip + .tip .tip-x { top: 3px; }
-  .panels, .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .panels, .grid-2, .model-card { grid-template-columns: minmax(0, 1fr); }
   .kpis { grid-template-columns: 1fr 1fr; } .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--border); }
   .inspector { grid-template-columns: minmax(0, 1fr); } .thread-side { border-right: 0; } .thread-list { flex: none; min-height: 0; max-height: none; overflow: visible; } .inspector > .thread-detail { display: none; }
 }
@@ -1734,7 +1810,7 @@ footer.foot { margin-top: 30px; color: var(--muted); font-size: 13px; display: f
   .mask-grid { grid-template-columns: minmax(0, 1fr); }
   .kpi { padding: 11px 12px; } .big-num { font-size: 21px; }
   .set .seg:not(.seg-s) { grid-auto-flow: row; } .set .seg:not(.seg-s) button { text-align: left; padding: 8px 11px; }
-  .strict-row .seg { width: 100%; }
+  .strict-row { padding-left: 0; } .folder-tab { padding: 6px 9px; }
   .legend-rows > div { grid-template-columns: 46px 1fr; } .legend-rows .cue { grid-column: 2; }
   .bar-row { grid-template-columns: 112px 1fr 36px; }
   .danger-row .seg { width: 100%; grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
@@ -1766,7 +1842,7 @@ _DASHBOARD_JS = r"""
   var saveQueue = Promise.resolve();
   var pendingSaves = 0;
   var stage = 0;
-  var activeTab = "configure";
+  var activeTab = "overview";
   var revealed = false;
   var filterVerdict = "all";
   var filterEntity = "";
@@ -1795,13 +1871,14 @@ _DASHBOARD_JS = r"""
 
   // Plain words for internal values. The audit log and other server text can still use the internal names.
   var TIER_WORDS = { tier0_schema_exec: "Local Math (column names only)", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
-  var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Private (STRICT)" };
+  var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Sensitive" };
   var PROMISE_WORDS = { local_zero_egress: "0 bytes sent", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
   var STEP_WORDS = { staged: "waits for your OK", strip: "words removed", send: "sent after your OK", local: "answered here", cancel: "cancelled" };
   var PLAIN_TERMS = [
     [/\bAirlock-pseudonymized\b/g, "masked"], [/\b(?:Local )?Airlock\b/g, "Privacy Shield"], [/\bControl Center\b/g, "Privacy Shield"],
     [/\blocal reconciler review\b/gi, "Local review"], [/\bstaged proposal\b/gi, "pending changes"], [/\bre-hydrated\b/gi, "restored"],
-    [/\bwith SSRF guard\b/gi, "with an address safety check"], [/\bon (?:the )?masked mirror\b/gi, "on the Masked Mirror"]
+    [/\bwith SSRF guard\b/gi, "with an address safety check"], [/\bon (?:the )?masked mirror\b/gi, "on the Masked Mirror"],
+    [/\b(?:Private|Extra sensitive) file(s?)\b/gi, "Sensitive File$1"], [/\bZero-Data-Retention (?:API|provider|cloud|route)\b/gi, "Private AI Model (TEE)"]
   ];
 
   var LABEL_WORDS = {
@@ -1829,10 +1906,10 @@ _DASHBOARD_JS = r"""
   var STAGES = [
     null,
     { short: "Entity Masker", chip: "Masker", cap: "The outer frame is Privacy Shield, on your own device. Stage 1 sets what it masks, strips or allows, and shows what is Always Blocked." },
-    { short: "Projects & Private Files", chip: "Projects", cap: "Your AI gets a masked copy of these folders, never the originals. Here you label which files are Extra sensitive." },
+    { short: "Masked Folders & Sensitive Files", chip: "Folders", cap: "Your AI gets a masked copy of these folders, never the originals. Here you label which files are Sensitive." },
     { short: "Masked Mirror & Sandbox", chip: "Sandbox", cap: "The AI works on the Masked Mirror in a closed Sandbox: no internet and no other files." },
-    { short: "Safe Tools & Local LLM", chip: "Safe Tools", cap: "Safe Tools bring in private data too, masked before it enters the Sandbox. Here you also choose what happens with Extra sensitive files." },
-    { short: "Privacy Shield: final checks", chip: "Final checks", cap: "Privacy Shield masks and leak-checks everything that goes to the cloud. If a check fails, 0 bytes are sent." },
+    { short: "Safe Tools", chip: "Safe Tools", cap: "Safe Tools bring in private data too, masked before it enters the Sandbox. You choose when your AI may use each one." },
+    { short: "Privacy Shield: final checks", chip: "Final checks", cap: "Here you choose what happens with Sensitive Files. Privacy Shield then masks and leak-checks everything that goes to the cloud. If a check fails, 0 bytes are sent." },
     { short: "Agents & Subagents", chip: "Agents", cap: "Your AI agent works through Privacy Shield. It sees placeholders for everything you mask." },
     { short: "Review & Apply", chip: "Review & Apply", cap: "Edits come back here. Real details are restored, and your files change only by the rule you choose." }
   ];
@@ -1880,14 +1957,6 @@ _DASHBOARD_JS = r"""
     ],
     connectors: [
       {
-        title: "Personal Chats", icon: "chat", desc: "WhatsApp, Telegram and other messages. Link your chat app once on this computer. Your AI reads messages and never sends one by itself.",
-        controls: [{ key: "comms_personal_mode", says: true, label: "When may AI read personal chats?", options: [
-          { values: ["off"], label: "Never", trade: "Personal chats stay blocked. Only work mail/Slack are searched.", p: 3, c: 1 },
-          { values: ["ask_first"], label: "Ask each time", trade: "The AI can request a lookup and pauses for your OK before reading.", p: 3, c: 2 },
-          { values: ["on_demand"], label: "Allow (masked)", trade: "The AI can search personal chats when needed. Names and details are masked locally first, and background digests still exclude personal chats.", p: 2, c: 3 }
-        ] }]
-      },
-      {
         title: "Web Search", icon: "find", engine: "web", desc: "Public facts from the internet.",
         controls: [{ key: "web_search_policy_mode", says: true, label: "When may AI search the web?", options: [
           { values: ["off"], label: "Off", trade: "No web search.", p: 3, c: 1 },
@@ -1926,6 +1995,23 @@ _DASHBOARD_JS = r"""
           off: "Your AI may read masked rows. Trade-off: richer answers, but masked rows leave this computer." }]
       },
       {
+        title: "Images & Screenshots", icon: "image", engine: "vision", desc: "What happens when you share a photo or screenshot.",
+        controls: [{ key: "image_policy_mode", label: "Where are images read?", view: "picks", two: true, options: [
+          { values: ["strict", "local_only"], label: "On this computer only", icon: "chip", trade: "The picture never leaves. Small text can be missed.", p: 3, c: 1 },
+          { values: ["balanced"], label: "Here first, then ask", icon: "ask", trade: "Asks you before the original picture is sent.", p: 2, c: 2 },
+          { values: ["redact_before_cloud"], label: "Hide details, then send", icon: "image", trade: "Private details are covered before the picture is sent.", p: 2, c: 3, gated: true },
+          { values: ["permissive"], label: "Send if needed", icon: "cloud", trade: "If this computer cannot read it, the original picture is sent without asking.", p: 1, c: 3, badges: ["rawImage"] }
+        ] }]
+      },
+      {
+        title: "Personal Chats", icon: "chat", desc: "WhatsApp, Telegram and other messages. Link your chat app once on this computer. Your AI reads messages and never sends one by itself.",
+        controls: [{ key: "comms_personal_mode", says: true, label: "When may AI read personal chats?", options: [
+          { values: ["off"], label: "Never", trade: "Personal chats stay blocked. Only work mail/Slack are searched.", p: 3, c: 1 },
+          { values: ["ask_first"], label: "Ask each time", trade: "The AI can request a lookup and pauses for your OK before reading.", p: 3, c: 2 },
+          { values: ["on_demand"], label: "Allow (masked)", trade: "The AI can search personal chats when needed. Names and details are masked locally first, and background digests still exclude personal chats.", p: 2, c: 3 }
+        ] }]
+      },
+      {
         title: "Built-in actions", icon: "act", desc: "Four safe actions your AI can start without a shell.", tags: ["run_tests", "run_verify", "create_task", "update_task"],
         controls: [{ key: "sandbox_action_approval", label: "Built-in actions", view: "picks", options: [
           { values: ["ask_always"], label: "Ask every time", icon: "ask", trade: "You approve each action. More clicks.", p: 3, c: 2 },
@@ -1934,18 +2020,11 @@ _DASHBOARD_JS = r"""
         ] }]
       }
     ],
-    zdr: [
-      {
-        title: "Zero-Data-Retention provider", desc: "A cloud provider that promises not to keep or train on your text. You trust that promise.",
-        controls: [{ key: "openweight_zdr_enabled", type: "switch", label: "Allow this provider",
-          on: "It may receive text without passwords and ID numbers. Names can still be in it.",
-          off: "It receives nothing." }]
-      }
-    ],
     gate: [
       {
-        title: "Final check before the cloud",
-        controls: [{ key: "require_confirmation_gate", type: "switch", label: "Show me what leaves before it is sent",
+        title: "Before anything leaves", id: "gate-title", icon: "gate",
+        floor: ["Outbound Leak Guard", "Always on. A second scan checks the final text. If a secret is still in it, the request stops with 0 bytes sent."],
+        controls: [{ key: "require_confirmation_gate", type: "switch", label: "Preview before sending",
           on: "You see the masked text and approve it. Trade-off: one more step for each cloud question.",
           off: "Masked text goes out without a preview. The leak check still runs. Trade-off: faster, but you do not see the text first." }]
       }
@@ -1965,7 +2044,7 @@ _DASHBOARD_JS = r"""
         controls: [{ key: "reconciler_review_mode", label: "When should it check edits?", view: "picks", options: [
           { values: ["auto"], label: "Auto", icon: "bot", trade: "Checks edits that are risky, large or in conflict. Small edits go faster.", p: 2, c: 3 },
           { values: ["always"], label: "Always", icon: "shield", trade: "Checks each edit. You wait a little longer.", p: 3, c: 2 },
-          { values: ["off"], label: "Off", icon: "stop", trade: "No model check. Conflict, secret and Private File protection stay on.", p: 1, c: 3 }
+          { values: ["off"], label: "Off", icon: "stop", trade: "No model check. Conflict, secret and Sensitive File protection stay on.", p: 1, c: 3 }
         ] }]
       },
       {
@@ -1976,20 +2055,6 @@ _DASHBOARD_JS = r"""
           { values: ["auto_commit"], label: "Commit", trade: "Versions are saved on this computer. An upload still needs you.", p: 2, c: 3 },
           { values: ["auto_commit_and_push"], label: "Commit & push", trade: "Versions are also uploaded to your git server without asking.", p: 1, c: 3 }
         ] }]
-      }
-    ],
-    images: [
-      {
-        title: "Images & Screenshots", desc: "What happens when you share a photo or screenshot.",
-        controls: [
-          { key: "image_policy_mode", label: "Where are images read?", view: "picks", two: true, options: [
-            { values: ["strict", "local_only"], label: "On this computer only", icon: "chip", trade: "The picture never leaves. Small text can be missed.", p: 3, c: 1 },
-            { values: ["balanced"], label: "Here first, then ask", icon: "ask", trade: "Asks you before the original picture is sent.", p: 2, c: 2 },
-            { values: ["redact_before_cloud"], label: "Hide details, then send", icon: "image", trade: "Private details are covered before the picture is sent.", p: 2, c: 3, gated: true },
-            { values: ["permissive"], label: "Send if needed", icon: "cloud", trade: "If this computer cannot read it, the original picture is sent without asking.", p: 1, c: 3, badges: ["rawImage"] }
-          ] },
-          { key: "enable_ocr_fallback", type: "switch", label: "Backup text reader", on: "Reads text in images on this computer when the image model is off.", off: "Images are skipped when the image model is off." }
-        ]
       }
     ],
     engine: [
@@ -2008,11 +2073,13 @@ _DASHBOARD_JS = r"""
     ]
   };
 
-  // What to do with Extra sensitive files, from strict to open. Each choice saves its settings in one request, so they never disagree.
+  var TEE_WORDS = "Runs inside hardware-encrypted enclaves (TEE) with zero data retention. Strongly recommended when local models are not strong enough.";
+
+  // What to do with Sensitive Files, from strict to open. Each choice saves its settings in one request, so they never disagree.
   var STRICT_CHOICES = [
-    { id: "block_and_notify", label: "Block (never send)", icon: "stop", trade: "Extra sensitive files are never sent to any AI.", p: 3, c: 1, patch: { mirror_exclude_strict: true, strict_file_policy: "block_and_notify" } },
+    { id: "block_and_notify", label: "Block (never send)", icon: "stop", trade: "Sensitive Files are never sent to any AI.", p: 3, c: 1, patch: { mirror_exclude_strict: true, strict_file_policy: "block_and_notify" } },
     { id: "auto_local", label: "Local LLM", icon: "chip", trade: "Answered on this computer only. Trade-off: lower answer quality than Frontier AI.", p: 3, c: 2, patch: { mirror_exclude_strict: true, strict_file_policy: "auto_local" } },
-    { id: "route_zdr", label: "Zero-Data-Retention API", icon: "zdr", trade: "Sent to a zero-retention cloud provider that promises not to store or train on it.", p: 2, c: 3, badges: ["namesSent"], patch: { mirror_exclude_strict: true, strict_file_policy: "route_zdr" } },
+    { id: "route_zdr", label: "Private AI Model (TEE)", icon: "zdr", trade: TEE_WORDS, p: 2, c: 3, badges: ["namesSent"], patch: { mirror_exclude_strict: true, strict_file_policy: "route_zdr" } },
     { id: "frontier", label: "Frontier AI (masked)", icon: "cloud", trade: "Names are replaced with stand-ins and secrets are always blocked before sending to your Frontier AI.", p: 1, c: 3 }
   ];
   // The two ways to use Frontier AI. The first one is the start choice.
@@ -2026,9 +2093,9 @@ _DASHBOARD_JS = r"""
   // These match the presets that the gateway itself enforces. They live in the Danger Zone, because each one changes many settings.
   var PRESETS = [
     { id: "maximum_privacy", title: "Maximum Privacy", posture: "lockdown", desc: "Everything stays on this computer.",
-      effects: ["Cloud AI, web search, personal chats, browser, desktop control, git and subagents go off.", "Your AI cannot change files or run code.", "Extra sensitive files are blocked."] },
+      effects: ["Cloud AI, web search, personal chats, browser, desktop control, git and subagents go off.", "Your AI cannot change files or run code.", "Sensitive Files are blocked."] },
     { id: "balanced", title: "Balanced (Recommended)", posture: "balanced", desc: "Cloud AI helps you, and sees only stand-ins.",
-      effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "Questions about Extra sensitive files stay with your Local LLM."] },
+      effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "Questions about Sensitive Files stay with your Local LLM."] },
     { id: "full_assistant", title: "Full Assistant", posture: "fast", desc: "Does the most for you.",
       effects: ["Cloud AI can read company names, places, dates and amounts.", "Safe edits and commits happen without asking.", "It may click in websites and apps, with your approval."] },
     { id: "strict", title: "Strict", posture: "strict", desc: "You confirm each cloud message.",
@@ -2162,12 +2229,27 @@ _DASHBOARD_JS = r"""
   function sentText(bytes) { return Number(bytes) ? "Sent with details hidden" : "0 bytes sent"; }
 
   // Privacy and Convenience dots, with the same meaning in text for screen readers.
+  function dots(name, n, cls) {
+    return el("span", { class: cls }, [el("em", { text: name })].concat([1, 2, 3].map(function (i) { return el("i", { class: i <= n ? "on" : "" }); })));
+  }
   function cue(p, c) {
     if (!p || !c) return null;
-    function dots(name, n, cls) {
-      return el("span", { class: cls }, [el("em", { text: name })].concat([1, 2, 3].map(function (i) { return el("i", { class: i <= n ? "on" : "" }); })));
-    }
     return el("span", { class: "cue", role: "img", "aria-label": "Privacy " + p + " out of 3, convenience " + c + " out of 3" }, [dots("Privacy", p, "priv"), dots("Convenience", c, "conv")]);
+  }
+  // The same dots on the Models tab: how strong a model is, and how private.
+  function strengthCue(s, p) {
+    return el("span", { class: "cue", role: "img", "aria-label": "Strength " + s + " out of 3, privacy " + p + " out of 3" }, [dots("Strength", s, "conv"), dots("Privacy", p, "priv")]);
+  }
+  // A small (i) button that opens a short explanation. Escape or a click outside closes it.
+  function infoPop(name, text) {
+    var box = el("details", { class: "info", onkeydown: function (e) {
+      if (e.key !== "Escape" || !box.open) return;
+      e.stopPropagation();
+      box.open = false;
+      box.firstChild.focus();
+    } }, [el("summary", { "aria-label": "More about " + name, text: "i" }), el("div", { class: "info-pop", text: text })]);
+    document.addEventListener("click", function (e) { if (box.open && !box.contains(e.target)) box.open = false; });
+    return box;
   }
 
   function copyBox(text, label) {
@@ -2340,6 +2422,7 @@ _DASHBOARD_JS = r"""
         lead ? null : el("div", { class: "set-head" }, [card.icon ? icon(card.icon) : null, el(card.cls === "surface" ? "h4" : "h3", { id: card.id, tabindex: card.id ? "-1" : null, text: card.title })]),
         card.desc && !lead ? el("p", { class: "set-desc", text: card.desc }) : null,
         card.engine ? ENGINES[card.engine]() : null,
+        card.floor ? el("div", { class: "soft", "data-floor": "leak", style: "margin-top:10px" }, [el("div", { class: "set-head" }, [icon("lock"), card.floor[0]]), el("p", { text: card.floor[1] })]) : null,
         card.why ? el("div", { class: "soft why" }, [el("div", { class: "set-head" }, [icon("shield"), card.why[0]]), el("p", { text: card.why[1] })]) : null,
         card.tags ? el("div", { class: "tags", style: "margin-top:7px" }, card.tags.map(function (t) { return el("span", { class: "etag mono", text: t }); })) : null
       ].concat(card.controls.map(function (c) { return c.type === "switch" ? buildSwitch(c, lead ? card : null) : buildChoice(c, card); }))));
@@ -2403,7 +2486,30 @@ _DASHBOARD_JS = r"""
     return el("div", { class: "engine", "data-engine": key }, [engineRow(label, pill, id), sel, other, help ? el("p", { class: "field-help", text: help }) : null]);
   }
 
+  // One line that names the model in use, and leads to the Models tab. Set-up lives only there.
+  var MODEL_LINES = {
+    chat: { key: "local_chat_model", service: "local_chat", place: "local-llm-title", what: "Local LLM" },
+    vision: { key: "local_vision_model", service: "local_vision", place: "vision-title", what: "Local Vision model" },
+    tee: { key: "openweight_zdr_model", place: "tee-title", what: "Private AI Model (TEE)" }
+  };
+  function inTee(id) { return /:tee$/.test(String(id || "")); }
+  function modelLine(kind) {
+    var line = MODEL_LINES[kind], name = el("span", { class: "mono" }), pill = el("span");
+    syncers.push(function () {
+      var id = String(ctrl.settings[line.key] || ""), h = line.service ? healthOf(line.service) : null;
+      name.textContent = id || "no model yet";
+      if (h) setPill(pill, (!probing && RUN_WORDS[h.status]) || h.text, h.cls);
+      else if (ctrl.settings.openweight_zdr_enabled !== true) setPill(pill, "Off", "is-ask");
+      else setPill(pill, inTee(id) ? "On \u00b7 TEE" : "On \u00b7 policy only, no TEE", inTee(id) ? "is-good" : "is-ask");
+    });
+    return el("div", { class: "model-line", "data-model-line": kind }, [
+      el("span", null, ["Using ", name]), pill,
+      el("button", { type: "button", class: "link-btn", "aria-label": "Change in Models: " + line.what, text: "Change in Models \u2192", onclick: function () { openModels(line.place); } })
+    ]);
+  }
+
   var ENGINES = {
+    vision: function () { return modelLine("vision"); },
     web: function () {
       var pill = el("span"), note = el("p", { class: "field-help" }), address = liveText("SearXNG address", "searxng_url", "Only this computer or your private network is accepted.");
       var sel = el("select", { class: "select-input", id: "pick-web_search_backend", onchange: function () { onChange("web_search_backend", sel.value); } }, WEB_ENGINES.map(function (e) {
@@ -2450,7 +2556,7 @@ _DASHBOARD_JS = r"""
         hint.hidden = Boolean(d && d.available === true);
       });
       return el("div", null, [
-        modelPicker("Local Vision model", "local_vision_model", "local_vision", "Reads the screen on this computer. The same model reads your images."),
+        el("div", { class: "engine", "data-engine": "vision_line" }, [el("div", { class: "engine-head", text: "Local Vision model" }), modelLine("vision")]),
         el("div", { class: "engine", "data-engine": "desktop_driver" }, [engineRow("Desktop driver", pill), name, hint])
       ]);
     }
@@ -2602,7 +2708,7 @@ _DASHBOARD_JS = r"""
 
   var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
   var CONFLICT_WORDS = {
-    strict_excluded_file: "This file is Extra sensitive. The Sandbox can never change it.",
+    strict_excluded_file: "This is a Sensitive File. The Sandbox can never change it.",
     real_file_modified_since_sync: "Your real file changed after the last sync.",
     real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
     real_file_modified_since_staging: "Your real file changed after your AI made this edit.",
@@ -2662,7 +2768,7 @@ _DASHBOARD_JS = r"""
     return code ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
   }
 
-  // Turns a refused apply into plain words. STRICT files can never be forced.
+  // Turns a refused apply into plain words. Sensitive Files can never be forced.
   function applyResult(err, forced) {
     var data = err.data || {}, review = data.review_result || {};
     var conflicts = textList(data.conflict_files), strict = textList(data.strict_blocked_files);
@@ -2697,7 +2803,7 @@ _DASHBOARD_JS = r"""
         ]);
       })) : null,
       res.conflicts.length ? el("p", { text: "In conflict: " + res.conflicts.join(", ") }) : null,
-      res.strict.length ? el("p", { text: "Extra sensitive files, never changed: " + res.strict.join(", ") }) : null,
+      res.strict.length ? el("p", { text: "Sensitive Files, never changed: " + res.strict.join(", ") }) : null,
       res.notes.length ? el("ul", { class: "muted" }, res.notes.map(function (n) { return el("li", { text: n }); })) : null,
       res.canForce ? el("div", { class: "row-head" }, [
         el("span", { class: "muted", text: "Force writes these edits despite review findings or file conflicts. Your own later changes can be lost." }),
@@ -2801,7 +2907,7 @@ _DASHBOARD_JS = r"""
   // Masked copies keep the old choices until the next sync, so each folder remembers the choices it was synced with.
   function maskingChoices() {
     var s = ctrl.settings;
-    return JSON.stringify([(s.mirror_strict_allowlist || []).slice().sort(), (s.custom_strip_terms || []).slice().sort(), s.mirror_exclude_strict,
+    return JSON.stringify([(s.mirror_strict_allowlist || []).slice().sort(), (s.mirror_strict_additions || []).slice().sort(), (s.custom_strip_terms || []).slice().sort(), s.mirror_exclude_strict,
       tunableLabels().map(function (lbl) { return (s.entity_policies || {})[lbl]; })]);
   }
   var firstChoices = maskingChoices();
@@ -2854,7 +2960,7 @@ _DASHBOARD_JS = r"""
     return el("article", { class: "row-card", "data-folder": id }, [
       el("div", { class: "row-head" }, [
         el("div", { class: "row-title" }, [
-          el("h4", { text: id }), el("span", { class: "badge b-off", text: m.profile === "vault" ? "Notes" : "Code" }),
+          el("h4", { text: id }),
           needsSync(m) ? badge("sync") : null,
           m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn", "data-k": "pending:" + id, text: plural(m.pending_diffs, "pending file edit", "pending file edits"), onclick: function () { goTo(7, "pending-title"); } }) : null
         ]),
@@ -2865,8 +2971,8 @@ _DASHBOARD_JS = r"""
       ]),
       el("div", { class: "facts" }, [
         fact(m.tracked_files, "file tracked", "files tracked"), fact(m.locked_secret_files_count, "secret file locked", "secret files locked"),
-        extra ? el("button", { type: "button", class: "link-btn", "data-k": "label:" + id, text: plural(extra, "Extra sensitive file", "Extra sensitive files"), onclick: function () { strictFolder = id; syncStrictFiles(); goTo(2, "strict-title"); } })
-          : (listsHidden(m) ? null : fact(0, "", "Extra sensitive files")),
+        extra ? el("button", { type: "button", class: "link-btn", "data-k": "label:" + id, text: plural(extra, "Sensitive File", "Sensitive Files"), onclick: function () { strictFolder = id; syncStrictFiles(); goTo(2, "strict-title"); } })
+          : (listsHidden(m) ? null : fact(0, "", "Sensitive Files")),
         el("span", { text: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet" })
       ]),
       ui.note && (ui.bad || ui.busy || !choicesChanged(id)) ? el("p", { class: "inline-note" + (ui.bad ? " bad" : ""), role: "status", text: ui.note }) : null
@@ -2900,9 +3006,6 @@ _DASHBOARD_JS = r"""
       "aria-label": "Folder path", "aria-describedby": "folder-note",
       onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addFolder(); } }
     });
-    var kind = el("select", { class: "select-input", id: "folder-kind", "aria-label": "Folder type" }, [
-      ["auto", "Find the type for me"], ["vault", "Notes"], ["code", "Code"]
-    ].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
     var button = el("button", { type: "button", class: "btn-primary", id: "folder-add", text: "Add Folder", onclick: addFolder });
 
     function say(text, bad) { note.textContent = text; note.className = "inline-note" + (bad ? " bad" : ""); }
@@ -2916,7 +3019,7 @@ _DASHBOARD_JS = r"""
       say("Privacy Shield makes a masked copy. A large folder can take a minute.");
       saveQueue.then(function () {
         var choices = maskingChoices();
-        return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: kind.value }).then(function (data) {
+        return request(controlApiBase + "/mirrors/onboard", { source_path: path, profile: "auto" }).then(function (data) {
           var p = data.project || {};
           syncedChoices[p.project_id] = choices;
           input.value = "";
@@ -2932,15 +3035,15 @@ _DASHBOARD_JS = r"""
     }
     byId("folder-form-root").appendChild(el("div", { class: "set" }, [
       el("div", { class: "control-label", text: "Add a folder" }),
-      el("div", { class: "inline-form" }, [input, kind, button]), note
+      el("div", { class: "inline-form" }, [input, button]), note
     ]));
     syncFolderForm = function () {
       var off = live.mirrors.state !== "ready" && live.mirrors.state !== "error";
-      input.disabled = kind.disabled = button.disabled = off;
+      input.disabled = button.disabled = off;
     };
   }
 
-  // ---- STRICT notes ----
+  // ---- Sensitive Files ----
 
   // Same groups and words as the gateway. They place files that the gateway does not group itself.
   var STRICT_GROUPS = [
@@ -2950,12 +3053,20 @@ _DASHBOARD_JS = r"""
     { id: "personal", title: "Personal", words: "birthday children dagboek diary familie family friends journal kids partner personal persoonlijk private prive reflection reflections relationship relationships vrienden" },
     { id: "other", title: "Other", words: "" }
   ];
-  var MAX_ALLOWED = 1000;
+  // Why a file is Sensitive: the reason code of the gateway, in plain words.
+  var REASON_WORDS = {
+    blood_dosage: "Blood panel / dosage", clinical_terms: "Health terms", iban: "Bank account (IBAN)", national_id: "National ID (BSN)", payment_card: "Payment card",
+    tax_finance: "Tax & finance", hard_secret: "Secret / key pattern", legal_hr: "Legal & HR", personal_note: "Personal / diary", strict_folder: "Sensitive folder",
+    explicit_strict_tag: "Tagged STRICT", manual_sensitive: "Marked by you", sensitive_content: "Sensitive content"
+  };
+  var REASON_GROUPS = { blood_dosage: "health", clinical_terms: "health", tax_finance: "tax_payroll", iban: "tax_payroll", payment_card: "tax_payroll", legal_hr: "legal_hr", national_id: "legal_hr", hard_secret: "legal_hr", personal_note: "personal" };
+  var MAX_LABELS = 1000;
   var knownFiles = Object.create(null);
   var openGroups = Object.create(null);
   var strictFolder = "";
   var syncStrictFiles = function () {};
 
+  function reasonWords(code) { return REASON_WORDS[code] || REASON_WORDS.sensitive_content; }
   function groupOf(path) {
     var parts = path.toLowerCase().split(/[^a-z0-9]+/);
     return STRICT_GROUPS.filter(function (g) {
@@ -2963,8 +3074,9 @@ _DASHBOARD_JS = r"""
       return g.id === "other" || parts.some(function (p) { return p && list.indexOf(p) !== -1; });
     })[0].id;
   }
-  // An entry with a wildcard, or without a folder, can match more than one file.
-  function isPattern(entry) { return /[*?\[]/.test(entry) || entry.indexOf("/") === -1; }
+  // A rule names many files with a wildcard. An entry without a folder can match more than one file too.
+  function isRule(entry) { return /[*?\[]/.test(entry); }
+  function isPattern(entry) { return isRule(entry) || entry.indexOf("/") === -1; }
   var patternCache = Object.create(null);
   function patternRegex(pattern) {
     if (patternCache[pattern] !== undefined) return patternCache[pattern];
@@ -2983,148 +3095,333 @@ _DASHBOARD_JS = r"""
     return re;
   }
   function patternMatches(pattern, path) {
-    if (pattern.slice(-3) === "/**" && path.indexOf(pattern.slice(0, -2)) === 0) return true;
+    if (pattern.slice(-3) === "/**" && (path + "/").indexOf(pattern.slice(0, -2)) === 0) return true;
     var re = patternRegex(pattern);
     return Boolean(re) && (re.test(path) || (pattern.indexOf("/") === -1 && re.test(path.split("/").pop())));
   }
 
-  // The files labeled Normal, split once so that a long list stays fast.
-  function normalLabels(list) {
+  // One list of labels, split once so that a long list stays fast.
+  function labelList(list) {
     var exact = Object.create(null);
-    list = list || textList(ctrl.settings.mirror_strict_allowlist);
     list.forEach(function (p) { exact[p] = true; });
     return { exact: exact, patterns: list.filter(isPattern) };
   }
-  function coveredBy(path, labels) { return labels.patterns.filter(function (entry) { return entry !== path && patternMatches(entry, path); })[0] || ""; }
-  function isNormal(path, labels) { return labels.exact[path] === true || Boolean(coveredBy(path, labels)); }
-
-  // The Private Files of one folder. After a sync the gateway lists only the files it left out, so this page remembers the others while it is open.
-  function folderRows(m, labels) {
-    var id = String(m.project_id || ""), known = knownFiles[id] || (knownFiles[id] = Object.create(null)), now = Object.create(null);
-    Object.keys(m.strict_groups || {}).forEach(function (g) { textList(m.strict_groups[g]).forEach(function (p) { known[p] = now[p] = g; }); });
-    if (live.mirrors.items.length === 1) Object.keys(labels.exact).forEach(function (p) { if (!isPattern(p) && !known[p]) known[p] = groupOf(p); });
-    var keep = ctrl.settings.mirror_exclude_strict === false || choicesChanged(m.project_id);
-    return Object.keys(known).filter(function (p) { return now[p] || keep || isNormal(p, labels); }).sort().map(function (p) { return { path: p, group: known[p] }; });
+  function readLabels(allow, extra) {
+    return { normal: labelList(allow || textList(ctrl.settings.mirror_strict_allowlist)), extra: labelList(extra || textList(ctrl.settings.mirror_strict_additions)) };
   }
-  // A long list is cut by the gateway. The files that it does not name are Extra sensitive too.
+  // The gateway uses file labels only in folders with notes. In a code folder every file counts as it is.
+  function noLabels(m) { return Boolean(m) && m.profile === "code"; }
+  function labelsOf(m) { return noLabels(m) ? readLabels([], []) : readLabels(); }
+  function inList(path, list) { return list.exact[path] === true || list.patterns.some(function (entry) { return patternMatches(entry, path); }); }
+
+  // How precise a rule is, the same as in the gateway: more fixed folders first, then more fixed letters, then a rule that is not `dir/**`.
+  var ruleScores = Object.create(null);
+  function ruleScore(rule) {
+    if (ruleScores[rule] !== undefined) return ruleScores[rule];
+    var parts = rule.split("/"), depth = 0, deep = rule === "**" || rule.slice(-3) === "/**";
+    if (parts.length > 1) while (depth < parts.length && !/[*?\[\]]/.test(parts[depth])) depth += 1;
+    var letters = (rule.slice(-3) === "/**" ? rule.slice(0, -3) : rule).replace(/\[[^\]]*\]/g, "").replace(/[\/*?\[\]]/g, "").length;
+    return (ruleScores[rule] = depth * 1e6 + letters * 10 + (deep ? 0 : 1));
+  }
+  function bestRule(path, list) {
+    if (list.exact[path]) return { rule: path, score: Infinity };
+    return list.patterns.reduce(function (best, entry) {
+      return patternMatches(entry, path) && ruleScore(entry) > best.score ? { rule: entry, score: ruleScore(entry) } : best;
+    }, { rule: "", score: -1 });
+  }
+  // Your label for a path. The most precise one wins, and Sensitive wins when both are equal.
+  function labelFor(path, labels) {
+    var extra = bestRule(path, labels.extra), normal = bestRule(path, labels.normal);
+    if (!extra.rule && !normal.rule) return { to: "", rule: "" };
+    var best = extra.score >= normal.score ? extra : normal;
+    return { to: best === extra ? "strict" : "allow", rule: best.rule === path ? "" : best.rule };
+  }
+  function isSensitive(row, labels) { var to = labelFor(row.path, labels).to; return to ? to === "strict" : row.found; }
+
+  function remember(folder, path, reason) {
+    var known = knownFiles[folder] || (knownFiles[folder] = Object.create(null));
+    known[path] = { group: REASON_GROUPS[reason] || groupOf(path), reason: reason || "", found: Boolean(reason) && reason !== "manual_sensitive" };
+    return known[path];
+  }
+
+  // The Sensitive Files of one folder. After a sync the gateway lists only the files it left out, so this page remembers the others while it is open.
+  function folderRows(m, labels) {
+    var id = String(m.project_id || ""), reasons = m.strict_reasons || {}, now = Object.create(null);
+    var known = knownFiles[id] || (knownFiles[id] = Object.create(null));
+    Object.keys(m.strict_groups || {}).forEach(function (g) {
+      textList(m.strict_groups[g]).forEach(function (p) { now[p] = true; remember(id, p, String(reasons[p] || "sensitive_content")).group = g; });
+    });
+    if (live.mirrors.items.length === 1) Object.keys(labels.normal.exact).concat(Object.keys(labels.extra.exact)).forEach(function (p) { if (!isPattern(p) && !known[p]) remember(id, p, ""); });
+    var keep = ctrl.settings.mirror_exclude_strict === false || choicesChanged(m.project_id);
+    return Object.keys(known).filter(function (p) { return now[p] || (keep && known[p].found) || labelFor(p, labels).to; }).sort().map(function (p) {
+      return { path: p, group: known[p].group, reason: known[p].reason, found: known[p].found };
+    });
+  }
+  // A long list is cut by the gateway. The files that it does not name are Sensitive too.
   function unlisted(m) {
     var named = Object.keys(m.strict_groups || {}).reduce(function (n, g) { return n + textList(m.strict_groups[g]).length; }, 0);
     return Math.max(0, (Number(m.strict_excluded_count) || 0) - named);
   }
   function extraCount(m) {
-    var labels = normalLabels();
-    return folderRows(m, labels).filter(function (r) { return !isNormal(r.path, labels); }).length + unlisted(m);
+    var labels = labelsOf(m);
+    return folderRows(m, labels).filter(function (row) { return isSensitive(row, labels); }).length + unlisted(m);
   }
-  // With Auto-send on, a synced folder names no Private Files. Then "0 files" would be wrong.
-  function listsHidden(m) { return ctrl.settings.mirror_exclude_strict === false && m.profile === "vault" && !folderRows(m, normalLabels()).length; }
+  // With Auto-send on, a synced folder names no Sensitive Files. Then "0 files" would be wrong.
+  function listsHidden(m) { return ctrl.settings.mirror_exclude_strict === false && m.profile === "vault" && !folderRows(m, labelsOf(m)).length; }
+
+  // Checks a path or rule the same way as the gateway. Returns null when it is not safe.
+  function normalizePattern(raw) {
+    var s = String(raw || "").trim().replace(/\\/g, "/");
+    if (!s) return "";
+    if (s.charAt(0) === "/" || s.charAt(0) === "~" || /^[A-Za-z]:/.test(s)) return null;
+    var parts = s.split("/").filter(function (p) { return p && p !== "."; });
+    if (!parts.length || parts.indexOf("..") !== -1 || parts[0].toLowerCase() === ".git") return null;
+    return parts.join("/");
+  }
+
+  // Labels files, folders or rules as Sensitive or Normal. A Sensitive rule also clears the Normal labels inside it.
+  // A Normal rule keeps the Sensitive labels inside it, so it never opens a file that you marked yourself.
+  function setLabels(rows, sensitive, name) {
+    var allow = textList(ctrl.settings.mirror_strict_allowlist), extra = textList(ctrl.settings.mirror_strict_additions), before = JSON.stringify([allow, extra]);
+    var paths = rows.map(function (row) { return row.path; }), mine = labelList(paths), kept = 0;
+    mine.patterns = mine.patterns.filter(isRule);
+    if (sensitive) allow = allow.filter(function (p) { return !inList(p, mine); });
+    else {
+      extra = extra.filter(function (p) { return !mine.exact[p]; });
+      kept = extra.filter(function (p) { return inList(p, mine); }).length;
+    }
+    var next = readLabels(allow, extra);
+    rows.forEach(function (row) {
+      if (sensitive && !isSensitive(row, next)) extra = extra.concat(row.path);
+      if (!sensitive && labelFor(row.path, next).to !== "allow") allow = allow.concat(row.path);
+    });
+    if (extra.length && !supports("mirror_strict_additions")) {
+      showToast("Your Privacy Shield version cannot add Sensitive Files yet.", true);
+      return false;
+    }
+    if (allow.length > MAX_LABELS || extra.length > MAX_LABELS) {
+      showToast("Not saved. You can keep " + MAX_LABELS + " labels of each kind at most. Use a folder rule, such as reports/**.", true);
+      return false;
+    }
+    if (JSON.stringify([allow, extra]) === before) showToast("This label is already on.", false);
+    else {
+      save(supportedPatch({ mirror_strict_allowlist: allow, mirror_strict_additions: extra }), {
+        message: "Marked " + (sensitive ? "Sensitive: " : "Normal: ") + name + (kept ? ". " + plural(kept, "label", "labels") + " inside it stay Sensitive" : "")
+      });
+    }
+    return true;
+  }
+  function dropRule(entry) {
+    function without(list) { return textList(list).filter(function (p) { return p !== entry; }); }
+    save(supportedPatch({ mirror_strict_allowlist: without(ctrl.settings.mirror_strict_allowlist), mirror_strict_additions: without(ctrl.settings.mirror_strict_additions) }), { message: "Folder rule removed: " + entry });
+  }
+
+  // The Sensitive | Normal toggle. `now` is "strict", "allow", or "" when the files in it differ.
+  function labelToggle(key, label, now, onpick, off) {
+    return el("div", { class: "seg seg-s", role: "group", "aria-label": "Label: " + label }, [["strict", "Sensitive"], ["allow", "Normal"]].map(function (o) {
+      return el("button", { type: "button", "data-k": o[0] + ":" + key, "data-value": o[0], "aria-pressed": String(now === o[0]), disabled: Boolean(off) || !supports("mirror_strict_allowlist"), text: o[1],
+        onclick: function () { if (now !== o[0]) onpick(o[0] === "strict"); } });
+    }));
+  }
+
+  // The line under a file name always says why the file has its label.
+  function whyLabel(row, labels) {
+    var found = row.found ? reasonWords(row.reason) : "", mine = labelFor(row.path, labels);
+    if (mine.to === "allow") return (mine.rule ? "Normal by folder rule " + mine.rule : "Marked Normal by you") + (found ? " \u00b7 found: " + found : "");
+    if (mine.to === "strict") return found || (mine.rule ? "Folder rule " + mine.rule : REASON_WORDS.manual_sensitive);
+    return found;
+  }
+
+  // One file in two fixed columns: the name and the reason, then the toggle. The name is cut with dots, never wrapped.
+  function fileRow(row, folder, labels, scope, off) {
+    var canOpen = /\.(md|markdown|txt|rst)$/i.test(row.path) && (Boolean(folder) || !liveWritable), key = scope + row.path, why = whyLabel(row, labels), name = row.name || row.path;
+    return el("div", { class: "strict-row", "data-strict-path": row.path }, [
+      el("div", { class: "strict-row-info" }, [
+        canOpen
+          ? el("button", { type: "button", class: "strict-path", "data-k": "open:" + key, "aria-haspopup": "dialog", title: row.path, text: name, onclick: function () { openNote(folder, row.path, why); } })
+          : el("span", { class: "strict-path", title: row.path, text: name }),
+        why ? el("span", { class: "file-why", title: why, text: why }) : null
+      ]),
+      labelToggle(key, row.path, isSensitive(row, labels) ? "strict" : "allow", function (on) {
+        if (folder && !has(knownFiles[folder], row.path)) remember(folder, row.path, row.reason);
+        setLabels([row], on, row.path);
+      }, off)
+    ]);
+  }
+
+  // ---- Folder and file explorer ----
+
+  var FILES_LIMIT = 60;
+  var BROWSE_LIMIT = 200;
+  // The text box is the only state: empty shows the top folder, `dir/**` opens a folder, and other text searches.
+  function explorerQuery(raw) {
+    var text = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, ""), dir = /^([^*?\[]+?)\/(?:\*\*)?$/.exec(text);
+    if (!text || dir) return { prefix: dir ? dir[1] : "", q: "", match: "" };
+    if (!isRule(text)) return { prefix: "", q: text.slice(0, 120), match: "" };
+    var words = text.replace(/\[[^\]]*\]/g, "*").split(/[*?]+/).sort(function (a, b) { return b.length - a.length; });
+    return { prefix: "", q: words[0].slice(0, 120), match: text };
+  }
+
+  function buildExplorer(input) {
+    var ex = { key: "", folder: "", data: null, error: "", ticket: 0, timer: 0 };
+    var crumbs = el("div", { class: "crumbs" }), listEl = el("div", { class: "explorer-list", tabindex: "0", role: "region", "aria-label": "Folders and files" });
+    var box = el("details", { class: "explorer", id: "file-explorer", open: true, ontoggle: function () { if (box.open) sync(ex.folder); } }, [el("summary", { text: "Browse folders and files" }), crumbs, listEl]);
+
+    function go(text) { input.value = text; listEl.scrollTop = 0; sync(ex.folder); }
+    function mirror() { return live.mirrors.items.filter(function (m) { return m.project_id === ex.folder; })[0]; }
+
+    function load(key, query) {
+      var ticket = ++ex.ticket;
+      if (ex.key.split("|")[0] !== key.split("|")[0]) ex.data = null;
+      ex.key = key;
+      ex.error = "";
+      request(controlApiBase + "/mirrors/files?project=" + encodeURIComponent(ex.folder) + "&q=" + encodeURIComponent(query.q) + "&prefix=" + encodeURIComponent(query.prefix) + "&limit=" + (query.q ? FILES_LIMIT : BROWSE_LIMIT)).then(function (data) {
+        if (ticket !== ex.ticket) return;
+        ex.data = { query: query, folders: Array.isArray(data.folders) ? data.folders : [], files: Array.isArray(data.files) ? data.files : [] };
+        draw();
+      }, function (err) {
+        if (ticket !== ex.ticket) return;
+        var code = ((err.data || {}).error || {}).code;
+        ex.data = null;
+        ex.error = code === "mirror_not_found" ? "Sync this folder first. Then its files show here." : (err.status === 404 ? "Your Privacy Shield version does not list files yet. You can still type a path above." : err.message);
+        draw();
+      });
+    }
+
+    function sync(folder) {
+      ex.folder = folder;
+      box.hidden = !folder;
+      if (!folder || !box.open) return;
+      var query = explorerQuery(input.value), key = [folder, String((mirror() || {}).last_sync_at || ""), query.prefix, query.q, query.match].join("|");
+      if (key !== ex.key) load(key, query);
+      draw();
+    }
+
+    function folderRow(f, name, labels) {
+      var path = String(f.path || ""), count = Number(f.count) || 0, extra = Number(f.sensitive_count) || 0, now = labelFor(path, labels).to, rule = now ? "Folder rule: " + (now === "strict" ? "Sensitive" : "Normal") : "";
+      if (!now) now = !extra ? "allow" : (extra >= count ? "strict" : "");
+      var facts = plural(count, "file", "files") + " \u00b7 " + fmtNum(extra) + " sensitive" + (rule ? " \u00b7 " + rule : "");
+      return el("div", { class: "strict-row folder", "data-explorer-folder": path }, [
+        el("div", { class: "strict-row-info" }, [
+          el("button", { type: "button", class: "strict-path", "data-k": "dir:" + path, title: path, "aria-label": "Open folder " + path, text: name, onclick: function () { go(path); } }),
+          el("span", { class: "file-why", title: facts, text: facts })
+        ]),
+        labelToggle("dir:" + path, "folder " + path, now, function (on) { setLabels([{ path: path }], on, path); }, noLabels(mirror()))
+      ]);
+    }
+
+    function draw() {
+      var data = ex.data, labels = labelsOf(mirror()), query = data ? data.query : explorerQuery(input.value), nodes = [], trail = [];
+      if (query.prefix) {
+        trail.push(el("button", { type: "button", class: "link-btn", "data-k": "crumb:", text: ex.folder, onclick: function () { go(""); } }));
+        query.prefix.split("/").forEach(function (part, i, parts) {
+          var path = parts.slice(0, i + 1).join("/") + "/**";
+          trail.push(el("span", { "aria-hidden": "true", text: "/" }), i === parts.length - 1 ? el("span", { text: part }) : el("button", { type: "button", class: "link-btn", "data-k": "crumb:" + path, text: part, onclick: function () { go(path); } }));
+        });
+      } else trail.push(el("span", { text: query.q || query.match ? "Search results in " + ex.folder : ex.folder }));
+      fillKeep(crumbs, trail);
+
+      if (ex.error) nodes.push(el("p", { class: "card-hint", role: "status", text: ex.error }));
+      else if (!data) nodes.push(skeleton());
+      else {
+        var searching = Boolean(query.q || query.match), base = query.prefix ? query.prefix + "/" : "", needle = query.q.toLowerCase();
+        var dirs = data.folders.map(function (f) { return { f: f, dir: String(f.path || "").replace(/\/\*\*$/, "") }; }).filter(function (d) {
+          if (query.match) return patternMatches(query.match, d.dir) || query.match === d.f.path;
+          return searching ? d.dir.toLowerCase().indexOf(needle) !== -1 : d.dir.indexOf(base) === 0 && d.dir.length > base.length && d.dir.indexOf("/", base.length) === -1;
+        });
+        if (searching) dirs = dirs.slice(0, 12);
+        else dirs.sort(function (a, b) { return a.dir < b.dir ? -1 : 1; });
+        var files = data.files.filter(function (f) {
+          var path = String(f.path || "");
+          return query.match ? patternMatches(query.match, path) : searching || (path.indexOf(base) === 0 && path.indexOf("/", base.length) === -1);
+        });
+        nodes = dirs.map(function (d) { return folderRow(d.f, searching ? d.f.path : d.dir.slice(base.length) + "/**", labels); }).concat(files.map(function (f) {
+          var reason = String(f.reason || (f.is_sensitive ? "sensitive_content" : ""));
+          return fileRow({ path: String(f.path), name: searching ? "" : String(f.path).slice(base.length), reason: reason, found: f.is_sensitive === true && reason !== "manual_sensitive" }, ex.folder, labels, "find:", noLabels(mirror()));
+        }));
+        if (!nodes.length) nodes.push(el("p", { class: "card-hint", role: "status", text: searching ? "Nothing found. You can still mark this path above." : "No files here." }));
+        if (data.files.length >= (query.q ? FILES_LIMIT : BROWSE_LIMIT) || data.folders.length >= 100) nodes.push(el("p", { class: "card-hint", text: "Not everything is shown. Type a longer name to find the rest." }));
+      }
+      fillKeep(listEl, nodes);
+    }
+
+    input.addEventListener("input", function () {
+      clearTimeout(ex.timer);
+      ex.timer = setTimeout(function () { listEl.scrollTop = 0; sync(ex.folder); }, 250);
+    });
+    return { node: box, sync: sync, folderNames: function () { return ex.data ? ex.data.folders.map(function (f) { return String(f.path || ""); }) : []; } };
+  }
 
   function buildStrictAllowlist() {
     var host = byId("strict-allowlist-root");
     var listEl = el("div", { class: "strict-list", id: "strict-files-list" });
-    var chipsEl = el("div", { class: "word-chips", id: "strict-patterns" });
+    var chipsEl = el("div", { class: "rule-chips", id: "strict-patterns" });
+    var foundEl = el("span", { class: "badge b-off" }), switchEl = el("div", { id: "strict-folders" });
     var patInput = el("input", {
-      id: "strict-pattern-input",
-      type: "text",
-      class: "text-input",
-      "aria-label": "Add relative path or pattern",
-      placeholder: "health/summary.md or journal/2026-*.md",
-      onkeydown: function (e) { if (e.key === "Enter") { e.preventDefault(); addPattern(); } }
+      id: "strict-pattern-input", type: "text", class: "text-input", maxlength: "260", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+      "aria-label": "Search files or type a folder or path", placeholder: "Search files or type a folder/path, e.g. reports/** or notes/plan.md"
     });
-    var addBtn = el("button", { type: "button", class: "btn", text: "Add pattern", onclick: addPattern });
+    var markStrict = el("button", { type: "button", class: "btn", id: "mark-sensitive", text: "Mark Sensitive", onclick: function () { mark(true); } });
+    var markNormal = el("button", { type: "button", class: "btn", id: "mark-normal", text: "Mark Normal", onclick: function () { mark(false); } });
+    var explorer = buildExplorer(patInput);
 
-    function getList() { return textList(ctrl.settings.mirror_strict_allowlist).slice(); }
-
-    function normalizePattern(raw) {
-      var s = String(raw || "").trim().replace(/\\/g, "/");
-      if (!s) return "";
-      if (s.charAt(0) === "/" || s.charAt(0) === "~" || /^[A-Za-z]:/.test(s)) return null;
-      var parts = s.split("/").filter(function (p) { return p && p !== "."; });
-      if (!parts.length || parts.indexOf("..") !== -1 || parts[0].toLowerCase() === ".git") return null;
-      return parts.join("/");
+    function mark(sensitive) {
+      var raw = patInput.value.trim(), norm = normalizePattern(raw);
+      if (!raw) { showToast("Type a folder or path first, or use the list below.", false); patInput.focus(); return; }
+      if (!norm) { showToast("Use a path inside your folder, such as reports/**. It cannot start with / or contain '..'.", true); return; }
+      // A folder name means everything in it.
+      if (!isRule(norm) && (/[\/\\]$/.test(raw) || explorer.folderNames().indexOf(norm + "/**") !== -1 || norm.split("/").pop().indexOf(".") === -1)) norm += "/**";
+      if (strictFolder && !isPattern(norm) && !has(knownFiles[strictFolder], norm)) remember(strictFolder, norm, "");
+      if (setLabels([{ path: norm }], sensitive, norm)) { patInput.value = ""; explorer.sync(strictFolder); }
     }
 
-    function saveList(list, message) {
-      if (list.length > MAX_ALLOWED) {
-        showToast("Not saved. You can label " + MAX_ALLOWED + " files or patterns as Normal at most. Use a pattern for a full folder.", true);
-        return false;
-      }
-      save({ mirror_strict_allowlist: list }, { message: message });
-      return true;
-    }
-
-    function setFiles(paths, normal, name) {
-      var list = getList(), labels = normalLabels(list), left = 0;
-      if (normal) list = list.concat(paths.filter(function (p) { return !isNormal(p, labels); }));
-      else {
-        list = list.filter(function (p) { return paths.indexOf(p) === -1; });
-        labels = normalLabels(list);
-        left = paths.filter(function (p) { return coveredBy(p, labels); }).length;
-      }
-      if (JSON.stringify(list) === JSON.stringify(getList())) {
-        if (left) showToast("A pattern still labels " + plural(left, "file", "files") + " as Normal. Remove the pattern first.", false);
-        return;
-      }
-      saveList(list, "Labeled " + (normal ? "Normal: " : "Extra sensitive: ") + name + (left ? ". A pattern still labels " + plural(left, "file", "files") + " as Normal" : ""));
-    }
-
-    function addPattern() {
-      if (!patInput.value.trim()) return;
-      var norm = normalizePattern(patInput.value), list = getList();
-      if (!norm) {
-        showToast("Use a safe relative path or pattern (no '..' or absolute paths).", true);
-        return;
-      }
-      if (list.indexOf(norm) !== -1) {
-        patInput.value = "";
-        showToast("This pattern is already on your list.", false);
-        return;
-      }
-      if (saveList(list.concat(norm), "Labeled Normal: " + norm)) patInput.value = "";
-    }
-
-    var foundEl = el("span", { class: "badge b-off" }), tabsEl = el("div", { class: "folder-tabs", id: "strict-folders", role: "group", "aria-label": "Folder" });
-    host.appendChild(el("section", { class: "set", "aria-label": "Private Files", "data-setting": "mirror_strict_allowlist" }, [
-      el("div", { class: "set-head" }, [icon("note"), el("h3", { id: "strict-title", tabindex: "-1", text: "Private Files" }), el("span", { class: "etag mono", text: "STRICT" }), foundEl]),
+    host.appendChild(el("section", { class: "set", "aria-label": "Sensitive Files", "data-setting": "mirror_strict_allowlist" }, [
+      el("div", { class: "set-head" }, [icon("note"), el("h3", { id: "strict-title", tabindex: "-1", text: "Sensitive Files" }), foundEl]),
       el("div", { class: "soft", id: "strict-help" }, [
         el("p", null, [
-          "Label which files are Extra sensitive. You decide what Privacy Shield does with Extra sensitive files in ",
-          el("button", { type: "button", class: "link-btn", id: "open-strict-policy", text: "Stage 4", onclick: function () { goTo(4, "strict-policy-title"); } }), "."
+          "Label which files are Sensitive. You decide what Privacy Shield does with Sensitive Files in ",
+          el("button", { type: "button", class: "link-btn", id: "open-strict-policy", text: "Stage 5", onclick: function () { goTo(5, "strict-policy-title"); } }), "."
         ]),
         el("p", { text: "Normal files go into the Masked Mirror with names masked. Click a file name to read it." })
       ]),
-      tabsEl, listEl,
-      el("div", { class: "control-label", text: "Label as Normal by path or pattern" }),
-      el("p", { class: "field-help", text: "A path or pattern counts for all your folders." }),
-      el("div", { class: "inline-form" }, [patInput, addBtn]),
-      chipsEl,
+      switchEl, listEl,
+      el("section", { class: "manual", "aria-label": "Manually select sensitive files", "data-setting": "mirror_strict_additions" }, [
+        el("h4", { text: "Manually select sensitive files" }),
+        el("p", { class: "field-help", text: "Your label counts at the next sync. A path or folder rule counts for all your masked folders with notes, and the most precise label wins." }),
+        el("div", { class: "inline-form" }, [patInput, markStrict, markNormal]),
+        chipsEl, explorer.node
+      ]),
       el("div", { class: "soft", "data-floor": "files", style: "margin-top:14px" }, [
         el("div", { class: "set-head" }, [icon("lock"), "Always Blocked"]),
         el("p", { text: "Passwords, .env files, keys, certificates and symlinks never enter a masked copy. No label can change this." })
       ])
     ]));
 
-    function choice(key, label, extraOn, normalOn, onpick, lockedBy) {
-      return el("div", { class: "seg seg-s", role: "group", "aria-label": "Label: " + label }, [
-        el("button", { type: "button", "data-k": "strict:" + key, "data-value": "strict", "aria-pressed": String(extraOn), disabled: !supports("mirror_strict_allowlist") || Boolean(lockedBy), text: "Extra sensitive", onclick: function () { onpick(false); } }),
-        el("button", { type: "button", "data-k": "allow:" + key, "data-value": "allow", "aria-pressed": String(normalOn), disabled: !supports("mirror_strict_allowlist"), text: "Normal", onclick: function () { onpick(true); } })
-      ]);
+    function pickFolder(id) { strictFolder = id; patInput.value = ""; syncStrictFiles(); }
+
+    // Up to 4 folders show as one row of tabs. More folders share one compact list.
+    function folderSwitch(folders, now) {
+      function count(f) { return f.hidden ? "" : fmtNum(f.extra); }
+      if (folders.length >= 5) {
+        var sel = el("select", { class: "select-input", "data-k": "folder-select", "aria-label": "Folder", onchange: function () { pickFolder(sel.value); } }, folders.map(function (f) {
+          return el("option", { value: f.id, selected: f === now ? "selected" : null, text: f.id + (f.hidden ? "" : " \u2014 " + count(f) + " sensitive") });
+        }));
+        return sel;
+      }
+      return el("div", { class: "folder-tabs", role: "tablist", "aria-label": "Folder", onkeydown: function (e) {
+        var move = e.key === "ArrowRight" ? 1 : (e.key === "ArrowLeft" ? -1 : 0), at = folders.map(function (f) { return f.id; }).indexOf(strictFolder || now.id);
+        if (!move) return;
+        e.preventDefault();
+        pickFolder(folders[(at + move + folders.length) % folders.length].id);
+        switchEl.querySelector('[aria-selected="true"]').focus();
+      } }, folders.map(function (f) {
+        return el("button", { type: "button", class: "folder-tab", role: "tab", "data-k": "folder:" + f.id, "data-strict-folder": f.id, title: f.id, tabindex: f === now ? "0" : "-1", "aria-selected": String(f === now), "aria-controls": "strict-files-list", onclick: function () { pickFolder(f.id); } }, [
+          el("b", { text: f.id }), f.hidden ? null : el("span", { "aria-label": count(f) + " sensitive", text: count(f) })
+        ]);
+      }));
     }
 
-    function fileRow(row, folder, labels) {
-      var pattern = coveredBy(row.path, labels), normal = isNormal(row.path, labels);
-      var canOpen = /\.(md|markdown|txt|rst)$/i.test(row.path) && (Boolean(folder) || !liveWritable);
-      return el("div", { class: "strict-row", "data-strict-path": row.path }, [
-        el("div", { class: "strict-row-info" }, [
-          canOpen
-            ? el("button", { type: "button", class: "strict-path", "data-k": "open:" + row.path, "aria-haspopup": "dialog", title: "Click a file name to read it", text: row.path, onclick: function () { openNote(folder, row.path); } })
-            : el("span", { class: "strict-path", text: row.path }),
-          pattern ? el("span", { class: "card-hint", text: "Normal by " + pattern }) : null
-        ]),
-        choice("file:" + row.path, row.path, !normal, normal, function (on) { setFiles([row.path], on, row.path); }, pattern)
-      ]);
-    }
-
-    // The folder you chose, or else the first folder that has Private Files.
+    // The folder you chose, or else the first folder that has Sensitive Files.
     function currentFolder(folders) {
       var chosen = folders.filter(function (f) { return f.id === strictFolder; })[0];
       if (chosen) return chosen;
@@ -3133,50 +3430,63 @@ _DASHBOARD_JS = r"""
       return first || folders[0];
     }
 
-    syncStrictFiles = function () {
-      var list = getList(), labels = normalLabels(list), nodes = [];
-      var folders = live.mirrors.items.map(function (m) { return { id: String(m.project_id || ""), m: m, rows: folderRows(m, labels), extra: extraCount(m), hidden: listsHidden(m) }; });
-      var now = folders.length ? currentFolder(folders) : null, rows = now ? now.rows : [];
-      // Without a folder list, the page still knows the names from its last full load.
-      if (!now) rows = unique(textList(ctrl.strict_excluded_files).concat(list.filter(function (p) { return !isPattern(p); }))).sort().map(function (p) { return { path: p, group: groupOf(p) }; });
-      var extra = now ? now.extra : rows.filter(function (r) { return !isNormal(r.path, labels); }).length;
-      foundEl.hidden = Boolean(now && now.hidden);
-      foundEl.textContent = fmtNum(extra) + " Extra sensitive";
-      patInput.disabled = addBtn.disabled = !supports("mirror_strict_allowlist");
-      tabsEl.hidden = !now;
-      fillKeep(tabsEl, folders.map(function (f) {
-        return el("button", { type: "button", class: "chip", "data-k": "folder:" + f.id, "data-strict-folder": f.id, "aria-pressed": String(f === now), onclick: function () { strictFolder = f.id; syncStrictFiles(); } }, [
-          f.id, f.hidden ? null : el("span", { text: " (" + fmtNum(f.extra) + ")" })
-        ]);
-      }));
-      STRICT_GROUPS.forEach(function (g) {
-        var inGroup = rows.filter(function (r) { return r.group === g.id; });
-        if (!inGroup.length) return;
-        var paths = inGroup.map(function (r) { return r.path; }), key = (now ? now.id : "") + "|" + g.id;
-        var normal = paths.filter(function (p) { return isNormal(p, labels); }).length;
-        var open = openGroups[key] === undefined ? rows.length <= 6 : openGroups[key];
-        nodes.push(el("section", { class: "strict-group", "data-strict-group": g.id, "aria-label": g.title }, [
-          el("div", { class: "strict-group-head" }, [
-            el("button", { type: "button", class: "link-btn", "data-k": "group:" + g.id, "aria-expanded": String(open), onclick: function () { openGroups[key] = !open; syncStrictFiles(); } }, [
-              (open ? "\u25be " : "\u25b8 ") + g.title + " ", el("span", { text: plural(paths.length, "file", "files") + (normal ? ", " + normal + " Normal" : "") })
+    function groupSection(id, title, rows, folder, labels, startOpen, toggle) {
+      var key = folder + "|" + id, open = openGroups[key] === undefined ? startOpen : openGroups[key];
+      var normal = rows.filter(function (row) { return !isSensitive(row, labels); }).length;
+      var why = unique(rows.map(function (row) { return row.found ? reasonWords(row.reason) : ""; })).slice(0, 3).join(" \u00b7 ");
+      return el("section", { class: "strict-group", "data-strict-group": id, "aria-label": title }, [
+        el("div", { class: "strict-group-head" }, [
+          el("div", null, [
+            el("button", { type: "button", class: "link-btn", "data-k": "group:" + id, "aria-expanded": String(open), onclick: function () { openGroups[key] = !open; syncStrictFiles(); } }, [
+              (open ? "\u25be " : "\u25b8 ") + title + " ", el("span", { text: plural(rows.length, "file", "files") + (normal && toggle ? ", " + normal + " Normal" : "") })
             ]),
-            choice("group:" + g.id, "all " + g.title + " files", normal === 0, normal === paths.length, function (on) { setFiles(paths, on, g.title); })
-          ])
-        ].concat(open ? inGroup.map(function (r) { return fileRow(r, now ? now.id : "", labels); }) : [])));
-      });
-      if (now && unlisted(now.m)) nodes.push(el("p", { class: "card-hint", text: plural(unlisted(now.m), "more file is", "more files are") + " Extra sensitive, but not in this list. Use a path or pattern to label them." }));
-      if (!nodes.length) {
-        nodes.push(live.mirrors.state === "loading" ? skeleton() : el("p", { class: "card-hint", id: "strict-empty", text: !now ? (live.mirrors.state === "ready" ? "Add a folder first." : listMessage(live.mirrors, "your Private Files"))
-          : (now.hidden ? "Files in " + now.id + " cannot be listed while Auto-send (masked) is on in Stage 4. Choose another option there and sync this folder to label them." : "0 Extra sensitive files found in " + now.id + ".") }));
+            !open && why ? el("span", { class: "file-why", title: why, text: why }) : null
+          ]),
+          toggle ? labelToggle("group:" + id, "all " + title + " files", !normal ? "strict" : (normal === rows.length ? "allow" : ""), function (on) { setLabels(rows, on, title); }) : null
+        ])
+      ].concat(open ? rows.map(function (row) { return fileRow(row, folder, labels, ""); }) : []));
+    }
+
+    syncStrictFiles = function () {
+      var labels = readLabels(), mine = textList(ctrl.settings.mirror_strict_allowlist).concat(textList(ctrl.settings.mirror_strict_additions)), nodes = [];
+      var folders = live.mirrors.items.map(function (m) { return { id: String(m.project_id || ""), m: m, rows: folderRows(m, labelsOf(m)), extra: extraCount(m), hidden: listsHidden(m) }; });
+      // Folders with Sensitive Files come first, then the order is alphabetical.
+      folders.sort(function (a, b) { return Number(b.extra > 0) - Number(a.extra > 0) || a.id.localeCompare(b.id); });
+      var now = folders.length ? currentFolder(folders) : null, rows = now ? now.rows : [];
+      function plainRow(p) { return { path: p, group: groupOf(p), reason: "", found: false }; }
+      // Without a folder list, the page still knows the names from its last full load.
+      if (!now) {
+        var listed = textList(ctrl.strict_excluded_files);
+        rows = unique(listed.concat(mine.filter(function (p) { return !isPattern(p); }))).sort().map(function (p) { return listed.indexOf(p) === -1 ? plainRow(p) : { path: p, group: groupOf(p), reason: "sensitive_content", found: true }; });
       }
+      foundEl.hidden = Boolean(now && now.hidden);
+      foundEl.textContent = fmtNum(now ? now.extra : rows.filter(function (row) { return isSensitive(row, labels); }).length) + " sensitive";
+      patInput.disabled = markNormal.disabled = !supports("mirror_strict_allowlist");
+      markStrict.disabled = !supports("mirror_strict_additions");
+      markStrict.title = lockReason("mirror_strict_additions");
+      switchEl.hidden = !now;
+      fillKeep(switchEl, now ? folderSwitch(folders, now) : []);
+      if (folders.length >= 5) switchEl.firstChild.value = now.id;
+      STRICT_GROUPS.forEach(function (g) {
+        var inGroup = rows.filter(function (row) { return row.group === g.id; });
+        if (inGroup.length) nodes.push(groupSection(g.id, g.title, inGroup, now ? now.id : "", labels, rows.length <= 12, true));
+      });
+      if (now && unlisted(now.m)) nodes.push(el("p", { class: "card-hint", text: plural(unlisted(now.m), "more file is", "more files are") + " Sensitive, but not in this list. Use the search below to find them." }));
+      if (!nodes.length) {
+        nodes.push(live.mirrors.state === "loading" ? skeleton() : el("p", { class: "card-hint", id: "strict-empty", text: !now ? (live.mirrors.state === "ready" ? "Add a folder first." : listMessage(live.mirrors, "your Sensitive Files"))
+          : (now.hidden ? "Files in " + now.id + " cannot be listed while Auto-send (masked) is on in Stage 5. Choose another option there and sync this folder to label them." : (noLabels(now.m) ? now.id + " is a code project. Its files go into the Masked Mirror with names and secrets masked, and file labels do not count there." : "0 Sensitive Files found in " + now.id + ".")) }));
+      }
+      // A label of one file that no folder names yet stays here, so you can always change it back.
+      var loose = now ? unique(mine.filter(function (p) { return !isRule(p) && !folders.some(function (f) { return has(knownFiles[f.id], p); }); })).sort() : [];
+      if (loose.length) nodes.push(groupSection("loose", "Your labels for other files", loose.map(plainRow), "", labels, false, false));
       fillKeep(listEl, nodes);
-      // A Normal file that no folder names after a sync also gets a chip, so you can always change it back.
-      fillKeep(chipsEl, list.filter(function (p) { return isPattern(p) || (folders.length > 1 && !folders.some(function (f) { return has(knownFiles[f.id], p); })); }).map(function (entry) {
-        return el("span", { class: "word-chip" }, [el("span", { class: "mono", text: entry }), el("button", {
-          type: "button", "data-k": "pattern:" + entry, "aria-label": "Remove the Normal label: " + entry, text: "\u00d7",
-          onclick: function () { saveList(getList().filter(function (p) { return p !== entry; }), "Labeled Extra sensitive: " + entry); }
+      fillKeep(chipsEl, unique(mine.filter(isRule)).map(function (entry) {
+        var kind = labels.extra.exact[entry] ? "Sensitive" : "Normal";
+        return el("span", { class: "rule-chip", "data-rule": kind }, [el("em", { text: "Folder rule: " + kind }), el("span", { class: "mono", text: entry }), el("button", {
+          type: "button", "data-k": "rule:" + entry, "aria-label": "Remove the folder rule " + entry + " (" + kind + ")", text: "\u00d7", onclick: function () { dropRule(entry); }
         })]);
       }));
+      explorer.sync(now ? now.id : "");
     };
     syncers.push(function () { syncStrictFiles(); });
   }
@@ -3199,7 +3509,7 @@ _DASHBOARD_JS = r"""
     });
   }
 
-  function openNote(folder, path) {
+  function openNote(folder, path, why) {
     var ticket = ++noteTicket, box = byId("note-body"), stateEl = byId("note-state");
     byId("note-title").textContent = path;
     stateEl.textContent = folder ? "From " + folder : "";
@@ -3212,7 +3522,8 @@ _DASHBOARD_JS = r"""
     }
     request(controlApiBase + "/mirrors/preview?project=" + encodeURIComponent(folder) + "&path=" + encodeURIComponent(path)).then(function (data) {
       if (ticket !== noteTicket) return;
-      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Labeled Normal: the masked copy gets this file, with names masked." : (data.is_strict ? "Labeled Extra sensitive (STRICT). You choose what happens with it in Stage 4." : "Normal file: the masked copy gets it, with names masked.")) +
+      stateEl.textContent = "From " + folder + ". " + (data.is_allowlisted ? "Marked Normal: the masked copy gets this file, with names masked." : (data.is_strict ? "Sensitive File. You choose what happens with it in Stage 5." : "Normal file: the masked copy gets it, with names masked.")) +
+        (why ? " Why: " + why + "." : "") +
         (data.truncated ? " Only the first 32 KB is shown." : "");
       fill(box, data.content ? noteLines(String(data.content)) : el("p", { class: "muted", text: "This note is empty." }), true);
       box.scrollTop = 0;
@@ -3283,7 +3594,10 @@ _DASHBOARD_JS = r"""
       rowsEl
     ]));
 
-    root.appendChild(learnerCard());
+    var learner = learnerParts(false);
+    root.appendChild(el("section", { class: "set", "aria-label": LEARNER_TITLE, "data-part": "gliner", "data-setting": "gliner_auto_learn_enabled" }, [
+      el("div", { class: "set-head" }, [icon("chip"), el("h3", { id: "learner-title", tabindex: "-1", text: LEARNER_TITLE }), infoPop(LEARNER_TITLE, LEARNER_HELP), learner.toggle]), learner.line
+    ]));
 
     syncers.push(function () {
       var policies = ctrl.settings.entity_policies || {}, canMask = supports("entity_policies"), canStrip = supports("custom_strip_terms"), list = getWords();
@@ -3316,7 +3630,9 @@ _DASHBOARD_JS = r"""
     });
   }
 
-  // Optional local model that reads your notes at night and teaches the Entity Masker new names.
+  // Optional local model that reads your notes at night and teaches the Entity Masker new names. Stage 1 and the Models tab share these controls.
+  var LEARNER_TITLE = "Auto-improve Entity Masker";
+  var LEARNER_HELP = "Runs a pre-installed local AI detector (GLiNER) overnight on this computer (0 bytes leave). It checks your notes for names the fast rules missed and adds them automatically.";
   var learning = false;
   function runLearner() {
     if (learning) return;
@@ -3335,28 +3651,35 @@ _DASHBOARD_JS = r"""
       syncControls();
     });
   }
-  function learnerCard() {
-    var pill = el("span"), facts = el("div", { class: "facts", role: "status" }), btn = el("button", { type: "button", class: "btn", id: "gliner-run", text: "Run now", onclick: runLearner });
+  function learnerStatus(g) {
+    if (!g) return "Not available in your Privacy Shield version yet";
+    if (!g.installed) return "Not installed. Your Entity Masker works without it";
+    var names = plural(Number(g.learned_count || 0), "name", "names") + " learned";
+    if (ctrl.settings.gliner_auto_learn_enabled === false) return "Off \u00b7 " + names;
+    if (!g.last_run_at) return "Never run";
+    return (g.scheduled ? "Nightly \u00b7 " : "No schedule on this computer \u00b7 ") + names;
+  }
+  function learnerParts(full) {
+    var toggle = el("button", { type: "button", class: "switch", role: "switch", "aria-label": LEARNER_TITLE, onclick: function () {
+      var next = ctrl.settings.gliner_auto_learn_enabled === false;
+      save({ gliner_auto_learn_enabled: next }, { message: LEARNER_TITLE + ": " + (next ? "on" : "off") });
+    } });
+    var facts = el("div", { class: "facts", role: "status" }), btn = el("button", { type: "button", class: "btn", id: full ? "gliner-run-models" : "gliner-run", text: "Run now", onclick: runLearner });
     syncers.push(function () {
-      var g = capability("gliner_learner"), last = friendlyTime((g || {}).last_run_at);
-      if (!g) setPill(pill, BADGES.missing.text, "is-idle");
-      else if (!g.installed) setPill(pill, "Not installed", "is-idle");
-      else setPill(pill, g.scheduled ? "Scheduled nightly" : "Installed", "is-good");
+      var g = capability("gliner_learner"), last = friendlyTime((g || {}).last_run_at), reason = lockReason("gliner_auto_learn_enabled");
+      toggle.disabled = Boolean(reason);
+      toggle.title = reason;
+      toggle.setAttribute("aria-checked", String(!reason && ctrl.settings.gliner_auto_learn_enabled !== false));
       if (learning) fill(facts, [el("span", { class: "spin", "aria-hidden": "true" }), el("span", { text: "Reading your notes on this computer\u2026" })]);
-      else fill(facts, !g || !g.installed ? [el("span", { text: "Your Entity Masker works without it." })]
-        : [el("span", { text: "Last run: " + (last || "not yet") }), el("span", null, el("strong", { text: plural(Number(g.learned_count || 0), "name", "names") + " learned" }))]);
-      btn.hidden = !liveWritable || !(learning || (g && g.can_run_now === true));
+      else fill(facts, [el("span", { text: learnerStatus(g) }), full && last ? el("span", { text: "Last run " + last }) : null]);
+      btn.hidden = (!liveWritable && !demoLists) || !(learning || (g && g.can_run_now === true));
       btn.setAttribute("aria-disabled", String(learning));
       btn.textContent = learning ? "Running\u2026" : "Run now";
     });
-    return el("section", { class: "set", "aria-label": "Nightly Name Learning (Local GLiNER)", "data-part": "gliner" }, [
-      el("div", { class: "set-head" }, [icon("chip"), el("h3", { text: "Nightly Name Learning (Local GLiNER)" }), pill]),
-      el("p", { class: "set-desc", text: "Your fast Entity Masker runs live in under 1 ms. Optional local GLiNER scans your notes overnight on this computer (0 cloud bytes) to teach it new names." }),
-      el("div", { class: "learner" }, [facts, btn])
-    ]);
+    return { toggle: toggle, line: el("div", { class: "learner" }, [facts, btn]) };
   }
 
-  // ---- Stage 4: Local LLM ----
+  // ---- Models ----
 
   var SERVICES = [
     { key: "local_chat", name: "Local LLM", url: "local_chat_url", model: "local_chat_model" },
@@ -3382,7 +3705,7 @@ _DASHBOARD_JS = r"""
     return el("span", { class: h.cls }, [el("span", { class: "dot" }), el("span", { text: h.text })]);
   }
 
-  function probeModels(quiet) {
+  function probeModels(quiet, key) {
     if (!controlApiBase) {
       if (!quiet) showToast(state.is_demo ? "Preview only. These are example results." : "Open the dashboard in your own Privacy Shield to test this.", false);
       return Promise.resolve();
@@ -3394,8 +3717,8 @@ _DASHBOARD_JS = r"""
     return saveQueue.then(function () { return request(controlApiBase + "/models/probe"); }).then(function (data) {
       probing = false;
       ctrl.model_health = data;
-      var h = healthOf("local_chat");
-      if (!quiet) showToast(h.status === "online" ? "Local LLM answers. " + h.text + "." : "Local LLM: " + h.text.toLowerCase() + ".", h.status !== "online");
+      var h = healthOf(key || "local_chat"), name = SERVICES.filter(function (s) { return s.key === (key || "local_chat"); })[0].name;
+      if (!quiet) showToast(h.status === "online" ? name + " answers. " + h.text + "." : name + ": " + h.text.toLowerCase() + ".", h.status !== "online");
     }, function (err) { probing = false; if (!quiet) showError(err); }).then(function () { syncControls(); renderHealth(); renderTips(); });
   }
 
@@ -3403,59 +3726,151 @@ _DASHBOARD_JS = r"""
     var chat = healthOf("local_chat"), checked = (ctrl.model_health || {}).checked_at;
     fill(byId("llm-status"), [healthLine("local_chat"), checked ? el("span", { text: "Checked " + friendlyTime(checked) }) : null]);
     byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
-      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Extra sensitive files stop, with 0 bytes sent.");
-    byId("probe-btn").setAttribute("aria-disabled", String(probing));
-    if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1).map(function (s) {
+      ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Sensitive Files stop, with 0 bytes sent.");
+    all("[data-probe]").forEach(function (b) { b.setAttribute("aria-disabled", String(probing)); });
+    if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1, 3).map(function (s) {
       return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
     }));
     renderStatus();
   }
 
-  function buildLocalLlm() {
-    var url = liveText("Address", "local_chat_url", "Only this computer or your private network is accepted.");
-    byId("local-llm-model").appendChild(modelPicker("Model", "local_chat_model", "local_chat"));
-    var setup = el("details", { class: "care", id: "llm-setup" }, [el("summary", { text: "Set up in 3 steps" }), el("ol", { class: "steps" }, [
+  // One model on the Models tab: what it is for, how strong and private it is, and what happens without it. The controls are next to it.
+  function modelCard(o, controls) {
+    var meter = el("div", { class: "meter" });
+    syncers.push(function () { var n = o.level(); fill(meter, strengthCue(n[0], n[1])); });
+    return el("section", { class: "model-card", "data-model-role": o.role, "aria-labelledby": o.id }, [
+      el("div", { class: "model-about" }, [
+        el("div", { class: "set-head" }, [icon(o.icon), el("h3", { id: o.id, tabindex: "-1", text: o.title }), o.info || null]),
+        el("p", { class: "set-desc", text: o.use }), meter, el("p", { class: "control-hint" }, [el("b", { text: "Without it: " }), o.fallback])
+      ]),
+      el("div", { class: "model-setup" }, controls)
+    ]);
+  }
+  function probeButton(id, key) {
+    return el("button", { type: "button", class: "btn", id: id, "data-probe": key, text: "Test Connection", onclick: function () { if (!probing) probeModels(false, key); } });
+  }
+
+  function chatControls() {
+    var setup = el("details", { class: "care", id: "llm-setup", open: Boolean(healthOf("local_chat").status) && healthOf("local_chat").status !== "online" }, [el("summary", { text: "Set up in 3 steps" }), el("ol", { class: "steps" }, [
       el("li", null, el("div", null, ["Pick a model that fits your memory.", el("table", { class: "ram" }, RAM_ROWS.map(function (r) {
         return el("tr", null, [el("th", { scope: "row", text: r[0] }), el("td", null, [el("b", { text: r[1] }), r[2]])]);
       }))])),
       el("li", null, el("div", null, ["Start it in your model app. Select the app to fill in its usual address.", el("div", { class: "filters" }, LOCAL_APPS.map(function (a) {
         return el("button", { type: "button", class: "chip", text: a[0], onclick: function () { save({ local_chat_url: a[1] }, { message: a[0] + " address saved" }); } });
       }))])),
-      el("li", null, el("div", null, ["Choose the model at the top of this card, then press Test Connection."]))
+      el("li", null, el("div", null, ["Choose the model in this card, then press Test Connection."]))
     ])]);
-    byId("local-llm-root").appendChild(el("div", null, [setup, el("div", { class: "control" }, url)]));
-    if (healthOf("local_chat").status && healthOf("local_chat").status !== "online") setup.open = true;
+    return [
+      el("div", { id: "local-llm-model" }, modelPicker("Model", "local_chat_model", "local_chat")),
+      liveText("Address", "local_chat_url", "Only this computer or your private network is accepted."),
+      el("div", { class: "learner" }, [el("div", { id: "llm-status", class: "status-strip", role: "status" }), probeButton("probe-btn", "local_chat")]),
+      el("p", { id: "llm-help", class: "inline-note" }), setup
+    ];
   }
 
-  // ---- Stage 4: Extra sensitive files ----
-
-  var syncPolicyNote = function () {};
-  var ZDR_MODELS = [
-    ["deepseek/deepseek-v4-pro", "Strongest reasoning"], ["z-ai/glm-5.3", "Fast daily balance (Recommended)"],
-    ["deepseek/deepseek-v4.1-flash-1214", "Fastest & lowest cost"], ["moonshotai/kimi-k3.1-pro", "Best for long documents"]
+  // The same list as in the gateway. A newer gateway sends its own list.
+  var TEE_MODELS = [
+    { id: "google/gemma-4-31b-it:tee", tee_verified: true, recommended: true, summary: "Strong daily model in an encrypted enclave" },
+    { id: "deepseek/deepseek-v4-pro", summary: "Strongest reasoning" }, { id: "z-ai/glm-5.3", summary: "Fast daily balance" },
+    { id: "deepseek/deepseek-v4.1-flash-1214", summary: "Fastest and lowest cost" }, { id: "moonshotai/kimi-k3.1-pro", summary: "Best for long documents" }
   ];
-  function zdrGuide() {
+  function teeModels() {
+    var list = (ctrl.capabilities || {}).tee_models;
+    list = (Array.isArray(list) ? list : []).filter(function (m) { return m && typeof m.id === "string" && m.id; });
+    return list.length ? list : TEE_MODELS;
+  }
+
+  function teeSummary(m) { return (TEE_MODELS.filter(function (t) { return t.id === m.id; })[0] || m).summary || String(m.label || ""); }
+
+  function teeControls() {
     function code(text) { return el("code", { class: "mono", text: text }); }
-    var picks = ZDR_MODELS.map(function (m) {
-      return el("button", { type: "button", class: "pick model", "data-zdr-model": m[0], onclick: function () { onChange("openweight_zdr_model", m[0]); } }, [
-        el("b", { class: "mono", text: m[0] }), el("span", { class: "radio", "aria-hidden": "true" }), el("span", { class: "trade", text: m[1] })
-      ]);
-    });
-    var box = el("details", { class: "care", id: "zdr-setup" }, [el("summary", { text: "How to set up ZDR" }), el("ol", { class: "steps" }, [
+    var picks = el("div", { id: "tee-picks" }), key = "openweight_zdr_model", lastRoute = "";
+    var box = el("details", { class: "care", id: "zdr-setup" }, [el("summary", { text: "Set up your API key" }), el("ol", { class: "steps" }, [
       el("li", null, el("div", null, ["Create an API key at ", el("b", { text: "OpenRouter" }), " (with Zero Data Retention enabled) or ", el("b", { text: "Venice AI" }), "."])),
       el("li", null, el("div", null, ["Save the key on this computer (", code("chmod 600 ~/.config/openrouter/api-key"), ") or set ", code("AI_PRIVACY_KIT_ZDR_API_KEY"), ". Then restart Privacy Shield."])),
-      el("li", null, el("div", null, ["Turn on ", el("b", { text: "Allow this provider" }), " above and pick a model:", el("div", { class: "picks two", role: "group", "aria-label": "Zero-Data-Retention model" }, picks)]))
-    ]), el("p", { class: "control-hint", text: "Privacy Shield saves your choice, but your host setup makes the call with this key. Until that works, questions about Extra sensitive files stay blocked with 0 bytes sent." })]);
-    var lastRoute = "";
+      el("li", null, el("div", null, ["Turn on ", el("b", { text: "Allow this model" }), " and choose Private AI Model (TEE) in Stage 5."]))
+    ]), el("p", { class: "control-hint", text: "Privacy Shield saves your choice, but your host setup makes the call with this key. Until that works, questions about Sensitive Files stay blocked with 0 bytes sent." })]);
+    function group(title, help, models) {
+      if (!models.length) return null;
+      return el("div", { class: "control" }, [
+        el("div", { class: "control-label", text: title }), help ? el("p", { class: "field-help", text: help }) : null,
+        el("div", { class: "picks two", role: "group", "aria-label": title }, models.map(function (m) {
+          return el("button", { type: "button", class: "pick model", "data-k": "zdr:" + m.id, "data-zdr-model": m.id, disabled: Boolean(lockReason(key)), "aria-pressed": String(ctrl.settings[key] === m.id), onclick: function () { onChange(key, m.id); } }, [
+            el("b", { class: "mono", text: m.id }), el("span", { class: "radio", "aria-hidden": "true" }), el("span", { class: "trade", text: teeSummary(m) }),
+            m.tee_verified ? el("span", { class: "badge b-local", text: m.recommended ? "Recommended \u00b7 TEE" : "TEE" }) : null
+          ]);
+        }))
+      ]);
+    }
     syncers.push(function () {
-      var s = ctrl.settings, reason = lockReason("openweight_zdr_model");
-      picks.forEach(function (b, i) { b.disabled = Boolean(reason); b.setAttribute("aria-pressed", String(s.openweight_zdr_model === ZDR_MODELS[i][0])); });
+      var list = teeModels();
+      fillKeep(picks, [
+        group("Encrypted enclave (TEE)", "", list.filter(function (m) { return m.tee_verified === true; })),
+        group("Zero retention by policy only", "No TEE. The provider promises not to keep your text, and you trust that promise.", list.filter(function (m) { return m.tee_verified !== true; }))
+      ]);
       if (strictRoute() === "route_zdr" && lastRoute !== "route_zdr") box.open = true;
       lastRoute = strictRoute();
     });
-    return box;
+    return [
+      buildSwitch({ key: "openweight_zdr_enabled", type: "switch", label: "Allow this model",
+        on: "It may receive text without passwords and ID numbers. Names can still be in it.",
+        off: "It receives nothing." }),
+      picks,
+      liveText("Custom model ID", key, "An ID that ends with :tee runs in an enclave. Other IDs count as policy only.", function () { return ((ctrl.models_catalog || {}).openweight_zdr_models || []).concat(teeModels().map(function (m) { return m.id; })); }),
+      box
+    ];
   }
 
+  function agentControls() {
+    var facts = el("dl", { class: "legend-rows" });
+    syncers.push(function () {
+      var s = ctrl.settings, engine = { portable: "Portable Loop", native_antigravity: "Native Antigravity (Fast)", auto: "Auto" }[s.sandbox_harness_mode] || "Portable Loop";
+      fill(facts, [["Sees", "Masked text only"], ["Engine", engine], ["Subagents", s.sandbox_allow_subagents ? "On, up to " + (s.sandbox_subagent_max_parallel || 1) + " at the same time" : "Off"]].map(function (f) {
+        return el("div", null, [el("dt", { text: f[0] }), el("dd", { text: f[1] })]);
+      }));
+    });
+    return [
+      liveText("Cloud model", "default_cloud_target", "Receives masked text only. Your own AI agent can also use the model you chose in that app.", function () { return (ctrl.models_catalog || {}).cloud_targets || []; }),
+      facts,
+      el("div", { class: "filters" }, [
+        el("button", { type: "button", class: "btn", id: "open-agents", text: "Connect agents in Stage 6", onclick: function () { goTo(6, "stage-6-title"); } }),
+        el("button", { type: "button", class: "btn-quiet", text: "Engine and limits", onclick: function () { openAdvanced("engine"); } })
+      ])
+    ];
+  }
+
+  function buildModels() {
+    var learner = learnerParts(true), root = byId("models-root");
+    function local(key) { return function () { var size = /(\d+(?:\.\d+)?)\s*b(?![a-z])/i.exec(String(ctrl.settings[key] || "")); return [size && Number(size[1]) >= 24 ? 2 : 1, 3]; }; }
+    [
+      [{ role: "local_chat_sensitive", id: "local-llm-title", icon: "chip", title: "Sensitive Files & Local Chat", level: local("local_chat_model"),
+        use: "Your Local LLM. It answers questions about Sensitive Files, checks AI edits and writes summaries on this computer.",
+        fallback: "questions about Sensitive Files stop with 0 bytes sent. If you need stronger answers, use the Private AI Model (TEE)." }, chatControls()],
+      [{ role: "private_ai_tee", id: "tee-title", icon: "zdr", title: "Private AI Model (TEE)", use: TEE_WORDS,
+        level: function () { var id = String(ctrl.settings.openweight_zdr_model || ""); return [/pro\b/i.test(id) ? 3 : 2, inTee(id) ? 2 : 1]; },
+        fallback: "Sensitive Files stay with your Local LLM, or stay blocked. You choose this in Stage 5." }, teeControls()],
+      [{ role: "local_vision_ocr", id: "vision-title", icon: "image", title: "Local Vision & Screenshots", level: local("local_vision_model"),
+        use: "Reads pictures on this computer: the read_image tool, images in your chats, and the screen for Desktop Control.",
+        fallback: "the backup text reader (OCR) reads only the text in a picture." }, [
+        modelPicker("Local Vision model", "local_vision_model", "local_vision"),
+        liveText("Address", "local_vision_url", "Only this computer or your private network is accepted."),
+        el("div", null, probeButton("probe-vision-btn", "local_vision")),
+        buildSwitch({ key: "enable_ocr_fallback", type: "switch", label: "Backup text reader (OCR)", on: "Reads text in images on this computer when the image model is off.", off: "Images are skipped when the image model is off." })
+      ]],
+      [{ role: "auto_improve_entity_masker", id: "learner-models-title", icon: "shield", title: LEARNER_TITLE, info: infoPop(LEARNER_TITLE, LEARNER_HELP), level: function () { return [2, 3]; },
+        use: "Finds new names in your notes at night, so your Entity Masker hides more. It is the same switch as in Stage 1.",
+        fallback: "the fast built-in rules still mask names, contact details and secrets." }, [
+        el("div", { class: "switch-row" }, [el("div", { class: "control-label", text: "Run every night" }), learner.toggle]), learner.line
+      ]],
+      [{ role: "frontier_agents_subagents", id: "agents-title", icon: "cloud", title: "Agents & Subagents (Frontier AI)", level: function () { return [3, localOnly() ? 3 : 2]; },
+        use: "The strongest models, for code, research and long tasks. They see stand-ins in place of your private details.",
+        fallback: "your Local LLM can still answer on this computer." }, agentControls()]
+    ].forEach(function (c) { root.appendChild(modelCard(c[0], c[1])); });
+  }
+
+  // ---- Stage 5: Sensitive Files policy ----
+
+  var syncPolicyNote = function () {};
   function buildStrictPolicy() {
     var hint = el("div", { class: "control-hint" }), warn = el("div", { class: "soft warn", id: "zdr-warning" }), stale = el("div", { class: "stale-bar", id: "strict-policy-sync" }, [
       el("span", { text: "Your masked copies still use older choices. Sync them to use the new ones." }), el("button", { type: "button", class: "btn", text: "Sync all folders", onclick: function () { syncFolders(""); } })
@@ -3465,17 +3880,17 @@ _DASHBOARD_JS = r"""
         c.icon ? icon(c.icon) : null, el("b", { text: c.label }), el("span", { class: "radio", "aria-hidden": "true" }), el("span", { class: "trade", text: c.trade }), cue(c.p, c.c)
       ].concat((c.badges || []).map(badge)));
     }
-    function choose(c) { if (strictRoute() !== c.id) save(supportedPatch(c.patch), { message: "Extra sensitive files: " + c.label }); }
+    function choose(c) { if (strictRoute() !== c.id) save(supportedPatch(c.patch), { message: "Sensitive Files: " + c.label }); }
     function locked(c) { return Object.keys(c.patch).some(function (k) { return valueLocked(k, c.patch[k]); }) || (c.id === "auto_send" ? !supports("mirror_exclude_strict") : !supports("strict_file_policy")); }
     function isFrontier() { return !STRICT_CHOICES.some(function (c) { return c.id === strictRoute(); }); }
     var main = STRICT_CHOICES.map(function (c) { return button(c, function () { if (c.patch) choose(c); else if (!isFrontier()) choose(FRONTIER_CHOICES[0]); }); });
     var ways = FRONTIER_CHOICES.map(function (c) { return button(c, function () { choose(c); }); });
     var sub = el("div", { class: "sub-picks", id: "frontier-ways" }, [el("div", { class: "control-label", text: "When may a masked copy be sent?" }), el("div", { class: "picks two", role: "group", "aria-label": "When may a masked copy be sent?" }, ways)]);
 
-    byId("strict-policy-root").appendChild(el("section", { class: "set", "aria-label": "What to do with Extra sensitive files", "data-setting": "strict_file_policy" }, [
-      el("div", { class: "set-head" }, [icon("shield"), el("h3", { id: "strict-policy-title", tabindex: "-1", text: "What to do with Extra sensitive files" }), el("span", { class: "etag mono", text: "STRICT" })]),
+    byId("strict-policy-root").appendChild(el("section", { class: "set", "aria-label": "What to do with Sensitive Files", "data-setting": "strict_file_policy" }, [
+      el("div", { class: "set-head" }, [icon("shield"), el("h3", { id: "strict-policy-title", tabindex: "-1", text: "What to do with Sensitive Files" })]),
       el("p", { class: "set-desc" }, ["From strict to open. ", el("button", { type: "button", class: "link-btn", id: "open-strict-labels", text: "Label files in Stage 2", onclick: function () { goTo(2, "strict-title"); } })]),
-      el("div", { class: "control" }, [el("div", { class: "picks one", role: "group", "aria-label": "What to do with Extra sensitive files" }, main.concat(sub)), hint]),
+      el("div", { class: "control" }, [el("div", { class: "picks one", role: "group", "aria-label": "What to do with Sensitive Files" }, [main[0], main[1], modelLine("chat"), main[2], modelLine("tee"), main[3], sub]), hint]),
       warn, stale
     ]));
 
@@ -3492,18 +3907,12 @@ _DASHBOARD_JS = r"""
         : (frontier && !FRONTIER_CHOICES.some(function (c) { return c.id === route; }) ? "An older setting is on (" + route + "). Choose one of the two ways above." : ""));
       hint.hidden = !hint.textContent;
       var zdrOff = route === "route_zdr" && s.openweight_zdr_enabled === false, noLlm = route === "auto_local" && llm && llm !== "online" && llm !== "loading";
-      fill(warn, zdrOff ? [el("p", { text: "Questions about Extra sensitive files are blocked now, because the Zero-Data-Retention provider is off. Allow it below to use this route." })]
-        : (noLlm ? [el("p", { text: "Your Local LLM does not answer. Questions about Extra sensitive files stop with 0 bytes sent until it runs." })] : []));
+      fill(warn, zdrOff ? [el("p", { text: "Questions about Sensitive Files are blocked now, because the Private AI Model (TEE) is off. " }), el("button", { type: "button", class: "link-btn", text: "Turn it on in Models \u2192", onclick: function () { openModels("tee-title"); } })]
+        : (noLlm ? [el("p", { text: "Your Local LLM does not answer. Questions about Sensitive Files stop with 0 bytes sent until it runs. " }), el("button", { type: "button", class: "link-btn", text: "Fix it in Models \u2192", onclick: function () { openModels("local-llm-title"); } })] : []));
       warn.hidden = !zdrOff && !noLlm;
     });
     syncPolicyNote = function () { stale.hidden = !live.mirrors.items.some(function (m) { return choicesChanged(m.project_id); }); };
     syncers.push(function () { syncPolicyNote(); });
-
-    buildSettingCards("zdr-cards", CARDS.zdr);
-    byId("zdr-cards").lastChild.appendChild(el("div", { class: "control" }, liveText("Model", "openweight_zdr_model", "", function () {
-      return ((ctrl.models_catalog || {}).openweight_zdr_models || []).concat(ZDR_MODELS.map(function (m) { return m[0]; }));
-    })));
-    byId("zdr-cards").lastChild.appendChild(zdrGuide());
   }
 
   // ---- Stage 6: Agents ----
@@ -3549,26 +3958,26 @@ _DASHBOARD_JS = r"""
   // ---- Loop diagram ----
   // The same places and edges as on the /setup page, with your live settings in it.
 
-  var WIDE = { w: 560, h: 606, dev: [11, 11, 538, 465], ttl: [28, 34], prot: [330, 19, 206, 23],
-    proj: [24, 54, 248, 66], con: [288, 54, 248, 100], rule: [300, 114, 224, 30], ico: function (i) { return [300 + i * 28, 90, 18]; },
+  var WIDE = { w: 560, h: 616, dev: [11, 11, 538, 465], ttl: [28, 34], prot: [330, 19, 206, 23],
+    proj: [24, 54, 248, 66], con: [288, 54, 248, 66], ico: function (i) { return [300 + i * 28, 90, 18]; },
     rec: [24, 150, 176, 84], jail: [24, 256, 512, 108], jt: [84, 277], jx: [252, 277], mir: [36, 288, 240, 64], res: [292, 288, 232, 64],
-    you: [24, 402, 104, 56], gw: [196, 410, 340, 86], pill: [208, 446, 316, 38], ag: [196, 544, 340, 54], out: [24, 500],
-    e: { copy: ["M232 120V285", [250, 178, "masked copy"], [232, 174, "shield"]], conn: ["M440 154V285", [458, 209, "masked"], [440, 205, "shield"]],
+    you: [24, 402, 104, 56], gw: [196, 410, 340, 96], rule: [208, 445, 154, 50], pill: [370, 445, 154, 50], ag: [196, 554, 340, 54], out: [24, 500],
+    e: { copy: ["M232 120V285", [250, 178, "masked copy"], [232, 174, "shield"]], conn: ["M440 120V285", [458, 194, "masked"], [440, 190, "shield"]],
       ret: ["M60 288V237", [69, 249, "edits"]], home: ["M60 150V123", [69, 140, "real names back"]],
       ask: ["M128 425H193", [158, 407, "prompt", "middle"], [155, 425, "shield"]], reply: ["M196 449H131", [161, 470, "reply", "middle"], [167, 449, "loop"]],
-      work: ["M236 407V355", [246, 391, "edits"], null, 1], call: ["M440 407V355", [450, 391, "calls tools"], null, 1], cloud: ["M366 499V541", [378, 525, "placeholders only"], null, 1] } };
-  var SLIM = { w: 344, h: 668, dev: [11, 11, 322, 514], ttl: [26, 33], prot: [24, 41, 206, 23],
-    proj: [20, 74, 164, 78], con: [196, 74, 128, 122], rule: [203, 149, 114, 40], ico: function (i) { return [207 + (i % 4) * 28, 105 + (i >> 2) * 22, 17]; },
+      work: ["M236 407V355", [246, 391, "edits"], null, 1], call: ["M440 407V355", [450, 391, "calls tools"], null, 1], cloud: ["M366 509V551", [378, 535, "placeholders only"], null, 1] } };
+  var SLIM = { w: 344, h: 704, dev: [11, 11, 322, 550], ttl: [26, 33], prot: [24, 41, 206, 23],
+    proj: [20, 74, 164, 78], con: [196, 74, 128, 78], ico: function (i) { return [207 + (i % 4) * 28, 105 + (i >> 2) * 22, 17]; },
     rec: [20, 182, 140, 84], jail: [20, 284, 304, 108], jt: [54, 305], jx: [212, 305], mir: [30, 316, 154, 66], res: [192, 316, 122, 66],
-    you: [20, 436, 80, 60], gw: [148, 440, 176, 112], pill: [157, 496, 158, 46], ag: [20, 602, 304, 56], out: [20, 552],
-    e: { copy: ["M173 152V313", [189, 222, "masked copy"], [173, 218, "shield"]], conn: ["M292 196V313", [276, 254, "masked", "end"], [292, 250, "shield"]],
+    you: [20, 436, 80, 60], gw: [148, 440, 176, 148], rule: [157, 490, 158, 42], pill: [157, 538, 158, 42], ag: [20, 638, 304, 56], out: [20, 588],
+    e: { copy: ["M173 152V313", [189, 222, "masked copy"], [173, 218, "shield"]], conn: ["M292 152V313", [276, 236, "masked", "end"], [292, 232, "shield"]],
       ret: ["M42 316V269", [51, 279, "edits"]], home: ["M42 182V155", [51, 172, "real names back"]],
       ask: ["M100 461H145", [120, 430, "prompt", "middle"], [119, 461, "shield"]], reply: ["M148 486H103", [124, 509, "reply", "middle"], [128, 486, "loop"]],
-      work: ["M162 437V385", [171, 421, "edits"], null, 1], call: ["M268 437V385", [277, 421, "tools"], null, 1], cloud: ["M250 555V599", [239, 582, "placeholders only", "end"], null, 1] } };
+      work: ["M162 437V385", [171, 421, "edits"], null, 1], call: ["M268 437V385", [277, 421, "tools"], null, 1], cloud: ["M250 591V635", [239, 618, "placeholders only", "end"], null, 1] } };
   var EDGE_STAGE = { copy: 3, conn: 4, ask: 5, work: 6, call: 6, cloud: 6, ret: 7, home: 7, reply: 7 };
-  // What happens with Extra sensitive files: icon, title, note, look.
+  // What happens with Sensitive Files: icon, title, note, look.
   var ROUTES = {
-    auto_local: ["chip", "Local LLM", "0 cloud bytes", ""], route_zdr: ["zdr", "ZDR API", "leaves device", "risk"], ask_case_by_case: ["ask", "Ask each time", "0 bytes until OK", "risk"],
+    auto_local: ["chip", "Local LLM", "0 cloud bytes", ""], route_zdr: ["zdr", "Private AI (TEE)", "leaves device", "risk"], ask_case_by_case: ["ask", "Ask each time", "0 bytes until OK", "risk"],
     block_and_notify: ["stop", "Blocked", "0 bytes", "shut"], auto_send: ["cloud", "Auto-send", "masked, leaves device", "risk"], allow_masked: ["cloud", "Masked cloud", "leaves device", "risk"]
   };
   var drawnLoop = "";
@@ -3586,9 +3995,9 @@ _DASHBOARD_JS = r"""
     if (route !== "auto_local" && (localOnly() || (route === "route_zdr" && s.openweight_zdr_enabled === false))) route = "block_and_notify";
     return {
       small: small,
-      folders: !names.length ? [live.mirrors.state === "loading" ? "loading\u2026" : "no folders yet"] : [names.length > 1 ? clip(names[0], max - 10) + ", + " + (names.length - 1) + " more" : clip(names[0], max)].concat(extra ? fmtNum(extra) + " Extra sensitive" : []),
+      folders: !names.length ? [live.mirrors.state === "loading" ? "loading\u2026" : "no folders yet"] : [names.length > 1 ? clip(names[0], max - 10) + ", + " + (names.length - 1) + " more" : clip(names[0], max)].concat(extra ? plural(extra, "Sensitive File", "Sensitive Files") : []),
       stale: stale,
-      mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], s.mirror_exclude_strict === false ? "Extra sensitive included" : "Extra sensitive left out"],
+      mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], (s.mirror_exclude_strict === false ? "+ Sensitive Files" : "no Sensitive Files")],
       tools: [on("sandbox_prefer_deterministic_tables"), on("sandbox_allow_exec"), on("image_policy_mode"), on("web_search_policy_mode"), on("browser_interaction_mode"), on("desktop_control_mode"), on("comms_personal_mode"), on("sandbox_action_approval")],
       route: route, llm: healthOf("local_chat").status, local: localOnly(), preview: s.require_confirmation_gate !== false,
       agent: on("sandbox_allow_subagents") ? (small ? "+ up to " + (s.sandbox_subagent_max_parallel || 1) + " read-only subagents" : "works in your Sandbox, + up to " + (s.sandbox_subagent_max_parallel || 1) + " subagents") : (small ? "works in your Sandbox" : "thinks in the cloud, works in your Sandbox"),
@@ -3642,23 +4051,21 @@ _DASHBOARD_JS = r"""
     svg.appendChild(node(3, "Masked Mirror in a closed Sandbox", [
       rect(L.jail, "jail", 12), glyph("box", L.jt[0], L.jt[1] - 13, 16, "b"), txt(L.jt[0] + 21, L.jt[1], "j", "Sandbox"), txt(L.jx[0], L.jx[1], "x", small ? "\u2715 internet" : "\u2715 internet\u00a0\u00a0 \u2715 other files")
     ].concat(num(3, L.jail), box(L.mir, "mirror", "Masked Mirror", f.mirror))));
-    // A small box in a stage that shows its main choice.
-    function pill(at, name, title, note, look, ico) {
-      var mid = at[1] + at[3] / 2, x = at[0] + (small && at === L.rule ? 9 : 32), g = svgEl("g", { class: look });
-      g.appendChild(rect(at, "sp", 10));
-      if (x === at[0] + 32) g.appendChild(glyph(ico, at[0] + 9, mid - 8, 16, { risk: "a", shut: "r" }[look] || "m"));
-      (small ? [txt(x, mid - 4, "s", name), txt(x, mid + 13, "h", title)] : [txt(x, mid + 4, "s", name), txt(x + 94, mid + 4, "h", title)].concat(note ? txt(at[0] + at[2] - 11, mid + 4, "s", note, "end") : [])).forEach(function (t) { g.appendChild(t); });
+    // A small box in a stage that shows one of its choices.
+    function pill(at, name, title, look, ico) {
+      var mid = at[1] + at[3] / 2, g = svgEl("g", { class: look });
+      [rect(at, "sp", 10), glyph(ico, at[0] + 9, mid - 8, 16, { risk: "a", shut: "r" }[look] || "m"), txt(at[0] + 32, mid - 4, "s", name), txt(at[0] + 32, mid + 13, "h", title)].forEach(function (t) { g.appendChild(t); });
       return g;
     }
     var r = ROUTES[f.route] || ROUTES.auto_local;
     if (f.route === "auto_local" && f.llm && f.llm !== "online" && f.llm !== "loading") r = ["chip", "LLM offline", "0 bytes", "risk"];
-    svg.appendChild(node(4, "Safe Tools, built-in actions and Local LLM. Extra sensitive files: " + r[1] + ", " + r[2], box(L.con, "plug", "Safe Tools", [], 4).concat(
+    var ready = f.tools.filter(Boolean).length + " of " + f.tools.length + " on";
+    svg.appendChild(node(4, ready, box(L.con, "plug", "Safe Tools", [], 4).concat(small ? [] : txt(L.con[0] + L.con[2] - 11, L.con[1] + 22, "s", ready, "end"),
       ["table", "term", "image", "find", "web", "desk", "chat", "act"].map(function (name, i) { var p = L.ico(i); return glyph(name, p[0], p[1], p[2], f.tools[i] ? "" : "o"); }),
-      pill(L.rule, "Extra sensitive", r[1], "", r[3], r[0]),
       box(L.res, "plug", small ? "Results" : "Safe Tools results", small ? ["live data,", "masked"] : ["live data, masked the same way"]))));
 
     var last = f.local ? ["0 bytes to cloud", "", ""] : (f.preview ? ["you approve", "text shown first", ""] : ["no preview", "leak check only", "risk"]);
-    svg.appendChild(node(5, "Before sending: " + last[0], box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill(L.pill, "Before sending", last[0], last[1], last[2], "ask")])));
+    svg.appendChild(node(5, "Sensitive Files: " + r[1] + ", " + r[2] + ". Before sending: " + last[0] + (last[1] ? ", " + last[1] : ""), box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill(L.rule, "Sensitive Files", r[1], r[3], r[0]), pill(L.pill, "Before sending", last[0], last[2], "ask")])));
     svg.appendChild(node(6, "Your AI agent and its subagents", box(L.you, "user", "You", ["your agent"]).concat(f.local
       ? box(L.ag, "cloud", "Cloud agent not used", ["0 bytes leave this computer"], 6) : box(L.ag, "cloud", "Cloud Frontier Agent", [f.agent], 6))));
     svg.appendChild(node(7, f.waiting ? plural(f.waiting, "edit waits", "edits wait") + " for you" : "No edits wait", box(L.rec, "loop", "Review & Apply", [
@@ -3717,7 +4124,7 @@ _DASHBOARD_JS = r"""
   }
 
   function spy() {
-    if (stage || activeTab !== "configure") return;
+    if (stage || activeTab !== "overview") return;
     var found = 1;
     all(".stage").forEach(function (s) { if (s.getBoundingClientRect().top < window.innerHeight * 0.35) found = Number(s.getAttribute("data-stage")); });
     if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) found = 7;
@@ -3740,7 +4147,7 @@ _DASHBOARD_JS = r"""
   // ---- Tips & Optimizations ----
 
   // A tip may only change its own small setting. It can never switch a protection level or replace a list you made.
-  var UNSAFE_TIP_KEYS = ["posture", "default_preset", "preset", "preferred_privacy_option", "custom_strip_terms", "mirror_strict_allowlist", "extra_system_prompt", "browser_allowed_domains"];
+  var UNSAFE_TIP_KEYS = ["posture", "default_preset", "preset", "preferred_privacy_option", "custom_strip_terms", "mirror_strict_allowlist", "mirror_strict_additions", "extra_system_prompt", "browser_allowed_domains"];
   var showAllTips = false;
 
   function hiddenTips() { try { return JSON.parse(readPref("privacy-shield-tips") || "{}") || {}; } catch (e) { return {}; } }
@@ -3749,7 +4156,7 @@ _DASHBOARD_JS = r"""
     var keys = Object.keys(patch || {});
     if (!keys.length || keys.some(function (k) { return UNSAFE_TIP_KEYS.indexOf(k) !== -1 || !supports(k); })) return null;
     var out = clone(patch);
-    // A tip for this policy sets both settings, the same as the card in stage 4.
+    // A tip for this policy sets both settings, the same as the card in stage 5.
     if (out.strict_file_policy && supports("mirror_exclude_strict")) out.mirror_exclude_strict = true;
     if (out.entity_policies) out.entity_policies = Object.assign({}, ctrl.settings.entity_policies, out.entity_policies);
     return out;
@@ -3771,9 +4178,9 @@ _DASHBOARD_JS = r"""
   };
   // Where a suggestion without its own setting leads to.
   var TIP_PLACES = [
-    [/zdr|zero-data|private file|extra sensitive|strict/i, function () { goTo(4, "strict-policy-title"); }], [/review/i, function () { goTo(7, "review-title"); }],
+    [/zdr|zero-data|tee\b|(?:private|sensitive) file|strict/i, function () { goTo(5, "strict-policy-title"); }], [/review/i, function () { goTo(7, "review-title"); }],
     [/browser/i, function () { goTo(4, "browser-title"); }], [/mirror|folder|project/i, function () { goTo(2, "folders-title"); }],
-    [/word/i, function () { goTo(1, "words-title"); }], [/local_|model/i, function () { openAdvanced("models"); }], [/shadow|quality/i, function () { openAdvanced("quality"); }]
+    [/word/i, function () { goTo(1, "words-title"); }], [/local_(?:embed|rerank)/i, function () { openAdvanced("models"); }], [/gliner|name learning/i, function () { goTo(1, "learner-title"); }], [/local_|model/i, function () { openModels("local-llm-title"); }], [/shadow|quality/i, function () { openAdvanced("quality"); }]
   ];
   function firstSentence(text) { return (/^.*?[.!?](?=\s|$)/.exec(text) || [text])[0]; }
 
@@ -3797,11 +4204,11 @@ _DASHBOARD_JS = r"""
     }
     var llm = healthOf("local_chat").status, route = strictRoute(), zdrOff = route === "route_zdr" && s.openweight_zdr_enabled === false;
     if (llm === "offline" || llm === "blocked" || llm === "degraded") {
-      add("llm", "is-warn", "Local LLM offline \u2014 fallback active", route === "auto_local" ? "Questions about Extra sensitive files stop safely with 0 bytes sent." : "Work that needs your Local LLM stops safely with 0 bytes sent.",
-        "You get these answers on this computer again.", "Fix connection", function () { goTo(4, "local-llm-title"); }, llm);
+      add("llm", "is-warn", "Local LLM offline \u2014 fallback active", route === "auto_local" ? "Questions about Sensitive Files stop safely with 0 bytes sent." : "Work that needs your Local LLM stops safely with 0 bytes sent.",
+        "You get these answers on this computer again.", "Fix connection", function () { openModels("local-llm-title"); }, llm);
     }
     if (zdrOff) {
-      add("zdr", "is-ask", "Finish your Zero-Data-Retention route", "The provider is off, so questions about Extra sensitive files are blocked.", "They get an answer from a provider that promises not to keep your text.", "Open Stage 4", function () { goTo(4, "strict-policy-title"); }, "off");
+      add("zdr", "is-ask", "Turn on your Private AI Model (TEE)", "The model is off, so questions about Sensitive Files are blocked.", "They get an answer with zero data retention.", "Open Models", function () { openModels("tee-title"); }, "off");
     }
     recs.forEach(function (rec) {
       var id = String(rec.id || ""), known = TIP_WORDS[id], patch = safePatch(rec.patch), tone = rec.severity === "high" ? "is-warn" : (rec.severity === "medium" ? "is-ask" : "is-good");
@@ -3821,8 +4228,8 @@ _DASHBOARD_JS = r"""
       "Turn on Auto Review", function () { goTo(7, "review-title"); save({ reconciler_review_mode: "auto" }, { message: "Local Review Agent: Auto" }); });
     gap(s.browser_interaction_mode && s.browser_interaction_mode !== "off" && (ctrl.capabilities || {}).browser_driver_available === false, "browser_interaction_mode", "browser_driver", "Add a browser driver", "Private Web Browser is on, but there is no driver, so no page opens.", "Your AI reads websites for you, with private details masked.",
       "Open browser setup", function () { goTo(4, "browser-title"); });
-    gap(route === "block_and_notify", "strict_file_policy", "private_files", "Get answers about Extra sensitive files too", "Questions about Extra sensitive files get no answer.", "Your Local LLM can answer them here, with 0 bytes sent.",
-      "Open Stage 4", function () { goTo(4, "strict-policy-title"); });
+    gap(route === "block_and_notify", "strict_file_policy", "private_files", "Get answers about Sensitive Files too", "Questions about Sensitive Files get no answer.", "Your Local LLM can answer them here, with 0 bytes sent.",
+      "Open Stage 5", function () { goTo(5, "strict-policy-title"); });
     gap(s.mirror_auto_onboard_projects === false, "mirror_auto_onboard_projects", "auto_mirrors", "Protect new projects automatically", "You add each new project folder yourself.", "A new project gets a masked copy when you first ask about it.",
       "Turn on Auto Mirrors", function () { goTo(2, "folders-title"); save({ mirror_auto_onboard_projects: true }, { message: "New projects are set up automatically" }); });
     if (locked) add("lockdown", "is-good", "Maximum Privacy is on", "Cloud AI and most Safe Tools are off.", "Another protection level gives you more help, with your details masked.", "Change protection level", function () { openAdvanced("danger"); }, "on");
@@ -4070,7 +4477,7 @@ _DASHBOARD_JS = r"""
   function toolOf(x) { return x.tool || (/^MCP ([a-z_]+):/.exec(x.summary) || [])[1] || (x.model === "ai-privacy-kit-mcp" ? "tool" : ""); }
   function waits(x) { return /^(?:staged|strip|cancel)$/.test(x.gate); }
   function sourceOf(x) {
-    if (x.product === "vault_airlock" && x.level === "strict") return "Private Files";
+    if (x.product === "vault_airlock" && x.level === "strict") return "Sensitive Files";
     return TOOL_SOURCES[toolOf(x)] || KEPT_SOURCES[x.product] || product(x.product);
   }
   function unique(list) { return list.filter(function (v, i) { return v && list.indexOf(v) === i; }); }
@@ -4086,7 +4493,7 @@ _DASHBOARD_JS = r"""
     if (x.rows || x.product === "schema_sql") return "The totals were worked out here. No real rows left this computer.";
     if (x.product === "private_connector") return "Your messages were searched and read here, so no cloud AI saw them.";
     if (x.messages) return "The work ran here, and your private messages were left out of the result.";
-    if (x.level === "strict") return "This was marked Private (STRICT), so it was handled on this computer only.";
+    if (x.level === "strict") return "This was marked Sensitive, so it was handled on this computer only.";
     if (/ops$/.test(x.product)) return "This background work ran fully on this computer.";
     return "It was handled on this computer, so no cloud AI was used.";
   }
@@ -4536,7 +4943,7 @@ _DASHBOARD_JS = r"""
 
   function abChart(a, b) {
     var svg = svgEl("svg", { viewBox: "0 0 540 150", class: "chart", role: "img", "aria-label": "Comparison of current and candidate settings" });
-    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Private kept here %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
+    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Sensitive local %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
       var y = 10 + i * 35;
       svg.appendChild(svgEl("text", { x: 126, y: y + 14, "text-anchor": "end" }, m[0]));
       [[a, "c-cloud", 0], [b, "c-local", 12]].forEach(function (s) {
@@ -4601,8 +5008,7 @@ _DASHBOARD_JS = r"""
       section("routing", "Cloud route and stand-ins", "Where questions go, and what replaces a private detail", [
         el("div", { class: "fields" }, [
           liveSelect("Where questions go", "default_preset", [["local", "This computer only"], ["safe-frontier", "Masked cloud"], ["auto", "Automatic, by sensitivity"]], "Trade-off: this computer sends 0 bytes, the cloud gives stronger answers."),
-          liveSelect("Preferred AI", "preferred_privacy_option", [["local_only", "Local LLM"], ["openweight_zdr", "Zero-Data-Retention cloud"], ["masked_frontier", "Masked frontier AI"]], "Local LLM keeps all work here, and 0 bytes go to the cloud. The other two set what the advice prefers."),
-          liveText("Cloud model", "default_cloud_target", "Receives masked text only.", function () { return chat.cloud_targets || []; }),
+          liveSelect("Preferred AI", "preferred_privacy_option", [["local_only", "Local LLM"], ["openweight_zdr", "Private AI Model (TEE)"], ["masked_frontier", "Masked frontier AI"]], "Local LLM keeps all work here, and 0 bytes go to the cloud. The other two set what the advice prefers."),
           liveSelect("Style of stand-ins", "airlock_mode", [["typed_token", "Labels, such as <<PERSON_1>>"], ["plausible_surrogate", "Realistic fake names"]], "Trade-off: labels are the safest, fake names read more naturally.")
         ]),
         liveCheck("Shift dates", "enable_date_perturbation", "Dates move a little before they leave. Medical results never change.", "Dates are masked by your Entity Masker choice only."),
@@ -4610,7 +5016,7 @@ _DASHBOARD_JS = r"""
       ]),
       section("prompt", "Extra instruction for your AI", "Added to each question", promptField()),
       section("limits", "Detection limits", "When a text counts as too personal", el("div", { class: "fields" }, [
-        liveRange("Extra sensitive cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related Extra sensitive files."),
+        liveRange("Sensitive Files cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related Sensitive Files."),
         liveRange("Search match cutoff", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
         liveRange("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, "Small clues together can identify a person."),
         liveRange("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, "Must be higher than the warning number.")
@@ -4630,18 +5036,17 @@ _DASHBOARD_JS = r"""
         liveSelect("Visual pages, such as Google Docs and Miro", "browser_canvas_handoff_mode", [["ask_cloud_handoff", "Ask before cloud help"], ["local_only", "This computer only"], ["allow_frontier", "Allow cloud help"]]),
         liveText("Only allow these websites", "browser_allowed_domains", "Separate with commas. Leave empty to allow all public websites.")
       ])),
-      section("images", "Images and screenshots", "Where pictures are read", el("div", { id: "image-cards" })),
-      section("models", "Other local models", "Search, sorting, images and daily summary", [
+      section("models", "Other local models", "Search, sorting and daily summary", [
         el("div", { id: "health-grid", class: "svc" }),
-        el("div", { class: "fields" }, SERVICES.slice(1).reduce(function (list, s) {
+        el("div", { class: "fields" }, SERVICES.slice(1, 3).reduce(function (list, s) {
           return list.concat([liveText(s.name + " address", s.url), liveText(s.name + " model", s.model, "", known(s.key))]);
         }, []).concat(liveText("Daily summary model", "local_digest_model", "", known("local_chat")))),
-        el("p", { class: "field-help", text: "Only addresses on this computer or your private network are accepted. The Local LLM itself is in stage 4." })
+        el("p", { class: "field-help", text: "Only addresses on this computer or your private network are accepted. Your Local LLM and image reader are in the Models tab." })
       ]),
       section("quality", "Answer quality", "Masked answers compared with direct answers", [
         el("div", { id: "quality-box" }),
         el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
-          el("thead", null, el("tr", null, ["Task", "Local LLM", "Private cloud", "Masked frontier", "Best choice"].map(function (t) { return el("th", { text: t }); }))), el("tbody", { id: "bench-body" })
+          el("thead", null, el("tr", null, ["Task", "Local LLM", "Private AI (TEE)", "Masked frontier", "Best choice"].map(function (t) { return el("th", { text: t }); }))), el("tbody", { id: "bench-body" })
         ]))
       ]),
       section("simulator", "Privacy simulator", "See what would leave, with 0 bytes sent", el("div", { id: "sim-root", class: "stack" })),
@@ -4652,7 +5057,6 @@ _DASHBOARD_JS = r"""
       section("rollback", "Rollback", "Go back up to 10 saved changes", rollbackView())
     ]));
     buildSettingCards("engine-cards", CARDS.engine);
-    buildSettingCards("image-cards", CARDS.images);
     buildDanger();
     renderAdvancedLab();
   }
@@ -4727,7 +5131,8 @@ _DASHBOARD_JS = r"""
     var reset = el("button", { type: "button", class: "btn-warn", id: "reset-btn", text: "Reset defaults", onclick: function () {
       var s = ctrl.settings, effects = ["Every setting on this page goes back to its safe default."];
       if (textList(s.custom_strip_terms).length) effects.push(plural(textList(s.custom_strip_terms).length, "Never-Send Word is", "Never-Send Words are") + " removed from your list.");
-      if (textList(s.mirror_strict_allowlist).length) effects.push(plural(textList(s.mirror_strict_allowlist).length, "Normal label is", "Normal labels are") + " removed, so those files are Extra sensitive again.");
+      if (textList(s.mirror_strict_allowlist).length) effects.push(plural(textList(s.mirror_strict_allowlist).length, "Normal label is", "Normal labels are") + " removed, so those files are Sensitive again.");
+      if (textList(s.mirror_strict_additions).length) effects.push(plural(textList(s.mirror_strict_additions).length, "Sensitive label that you added is", "Sensitive labels that you added are") + " removed.");
       if (s.extra_system_prompt) effects.push("Your extra instruction is removed.");
       confirmIn(resetRow, "Reset all settings?", effects.concat("Your folders, files, pending edits and log do not change. You can undo this in Rollback."), "Yes, reset all settings", resetDefaults, reset);
     } });
@@ -4747,22 +5152,72 @@ _DASHBOARD_JS = r"""
     (target.querySelector("summary") || target).focus({ preventScroll: true });
   }
 
+  // Opens one model on the Models tab, and puts the focus on its heading.
+  function openModels(id) {
+    switchTab("models");
+    byId(id).scrollIntoView({ block: "start", behavior: smooth() });
+    byId(id).focus({ preventScroll: true });
+  }
+
   // ---- Demo data ----
   // The published demo has no gateway. These made-up lists let you try folders and pending edits.
+
+  // A demo sync uses your labels, the same as a real sync.
+  function demoLabels(m) {
+    var labels = labelsOf(m), groups = {}, reasons = {};
+    ((demoLists.files || {})[m.project_id] || []).forEach(function (f) {
+      var row = { path: f.path, found: Boolean(f.reason) };
+      if (!isSensitive(row, labels)) return;
+      reasons[f.path] = f.reason || "manual_sensitive";
+      var g = REASON_GROUPS[f.reason] || groupOf(f.path);
+      groups[g] = (groups[g] || []).concat(f.path);
+    });
+    m.strict_groups = groups;
+    m.strict_reasons = reasons;
+    m.strict_excluded_count = Object.keys(reasons).length;
+  }
+  function demoFiles(url) {
+    function param(name) { return decodeURIComponent((new RegExp("[?&]" + name + "=([^&]*)").exec(url) || [])[1] || ""); }
+    var id = param("project"), q = param("q").toLowerCase(), prefix = param("prefix"), labels = readLabels(), dirs = {};
+    var reasons = (demoLists.mirrors.filter(function (m) { return m.project_id === id; })[0] || {}).strict_reasons || {}, files = (demoLists.files || {})[id] || [];
+    function inside(path) { return !prefix || path === prefix || path.indexOf(prefix + "/") === 0; }
+    files.forEach(function (f) {
+      f.path.split("/").slice(0, -1).forEach(function (part, i, parts) {
+        var dir = parts.slice(0, i + 1).join("/");
+        if (!inside(dir)) return;
+        dirs[dir] = dirs[dir] || { path: dir + "/**", count: 0, sensitive_count: 0 };
+        dirs[dir].count += 1;
+        if (reasons[f.path]) dirs[dir].sensitive_count += 1;
+      });
+    });
+    return { ok: true, project_id: id, total_files: files.length,
+      folders: Object.keys(dirs).sort().map(function (k) { return dirs[k]; }).sort(function (a, b) { return b.sensitive_count - a.sensitive_count; }),
+      files: files.filter(function (f) { return inside(f.path) && f.path.toLowerCase().indexOf(q) !== -1; }).slice(0, Number(param("limit")) || 60).map(function (f) {
+        return { path: f.path, is_sensitive: Boolean(reasons[f.path]), reason: reasons[f.path] || null, manual_sensitive: labelFor(f.path, labels).to === "strict", manual_normal: labelFor(f.path, labels).to === "allow" };
+      }) };
+  }
 
   function demoAnswer(url, body) {
     var path = url.split("?")[0], list = demoLists;
     function fail(status, message, data) { var e = new Error(message); e.status = status; e.data = data || {}; return Promise.reject(e); }
     function ok(data) { return new Promise(function (done) { setTimeout(function () { done(clone(data)); }, 220); }); }
     if (path === "/mirrors") return ok({ configured: true, mirrors: list.mirrors });
+    if (path === "/capabilities") return ok(ctrl.capabilities);
+    if (path === "/gliner/run") {
+      var g = capability("gliner_learner") || {};
+      g.learned_count = Number(g.learned_count || 0) + 2;
+      g.last_run_at = new Date().toISOString();
+      return ok({ ok: true, new_names_added: 2 });
+    }
+    if (path === "/mirrors/files") return ok(demoFiles(url));
     if (path === "/proposals") return ok({ configured: true, proposals: list.proposals });
     if (path === "/mirrors/preview") {
       var file = decodeURIComponent((/[?&]path=([^&]*)/.exec(url) || [])[1] || "");
-      return ok({ content: (list.notes || {})[file] || "# Example note\n\nThis is made-up text for the demo.", is_strict: true, is_allowlisted: textList(ctrl.settings.mirror_strict_allowlist).indexOf(file) !== -1 });
+      return ok({ content: (list.notes || {})[file] || "# Example note\n\nThis is made-up text for the demo.", is_strict: list.mirrors.some(function (m) { return has(m.strict_reasons, file); }), is_allowlisted: labelFor(file, readLabels()).to === "allow" });
     }
     if (path === "/mirrors/sync") {
       var hit = list.mirrors.filter(function (m) { return body.all || m.project_id === body.project_id; }), now = new Date().toISOString();
-      hit.forEach(function (m) { m.last_sync_at = now; m.status = "ready"; });
+      hit.forEach(function (m) { m.last_sync_at = now; m.status = "ready"; demoLabels(m); });
       var done = hit.map(function (m) { return { project_id: m.project_id, synced_files: 3, unchanged_files: m.tracked_files - 3 }; });
       return ok(body.all ? { results: done } : done[0]);
     }
@@ -4817,14 +5272,14 @@ _DASHBOARD_JS = r"""
       if (now && focus) btn.focus();
     });
     all(".tab-panel[data-panel]").forEach(function (p) { p.hidden = p.getAttribute("data-panel") !== id; });
-    setHash(id === "configure" ? (stage ? "stage-" + stage : "") : id);
+    setHash(id === "overview" ? (stage ? "stage-" + stage : "") : id);
     if (id === "activity") { renderActivity(); loadActivity(); }
-    if (id === "configure") drawLoop();
+    if (id === "overview") drawLoop();
   }
 
   // Opens a stage from another place, and puts the focus on the right heading.
   function goTo(n, id) {
-    if (activeTab !== "configure") switchTab("configure");
+    if (activeTab !== "overview") switchTab("overview");
     if (stage !== n) selectStage(n, false);
     byId(id).scrollIntoView({ block: "start", behavior: smooth() });
     byId(id).focus({ preventScroll: true });
@@ -4858,7 +5313,7 @@ _DASHBOARD_JS = r"""
     buildSettingCards("connector-cards", CARDS.connectors);
     buildSettingCards("surface-cards", CARDS.surfaces);
     buildSettingCards("tool-cards", CARDS.tools);
-    buildLocalLlm();
+    buildModels();
     buildStrictPolicy();
     buildSettingCards("gate-cards", CARDS.gate);
     buildApps();
@@ -4885,9 +5340,7 @@ _DASHBOARD_JS = r"""
     byId("blur-btn").addEventListener("click", function () { revealed = !revealed; renderThreads(); });
     askTwice(byId("clear-shield-btn"), "Clear all hidden values?", clearShieldLog);
     byId("raw-config").addEventListener("toggle", renderRaw);
-    byId("probe-btn").addEventListener("click", function () { if (!probing) probeModels(false); });
     byId("open-connector-details").addEventListener("click", function () { openAdvanced("web"); });
-    byId("open-image-details").addEventListener("click", function () { openAdvanced("images"); });
     byId("pending-refresh").addEventListener("click", function () {
       loadList("proposals").then(function () {
         if (live.proposals.state === "ready") showToast(plural(live.proposals.items.length, "pending edit", "pending edits"), false);
@@ -4921,8 +5374,8 @@ _DASHBOARD_JS = r"""
   buildPage();
   wirePage();
   syncFilterChips();
-  var start = /^#(?:(activity|advanced)|stage-([1-7]))$/.exec(window.location.hash) || [];
-  switchTab(start[1] || "configure");
+  var start = /^#(?:(models|activity|advanced)|stage-([1-7]))$/.exec(window.location.hash) || [];
+  switchTab(start[1] || "overview");
   renderAll();
   selectStage(Number(start[2] || 0), false);
   if (start[1]) setHash(start[1]);
@@ -4984,12 +5437,13 @@ def _default_preview_control_state() -> dict[str, Any]:
             "local_rerank_url": "http://127.0.0.1:8082",
             "local_rerank_model": "local-reranker",
             "local_vision_url": "http://127.0.0.1:8788",
-            "local_vision_model": "local-vision",
+            "local_vision_model": "gemma-4-12b-vision",
             "default_cloud_target": "frontier-airlock",
             "mirror_mode": "persistent",
             "mirror_exclude_strict": True,
             "mirror_auto_onboard_projects": True,
             "mirror_strict_allowlist": [],
+            "mirror_strict_additions": [],
             "strict_file_policy": "auto_local",
             "reconciler_review_mode": "auto",
             "sandbox_prefer_deterministic_tables": True,
@@ -5017,14 +5471,15 @@ def _default_preview_control_state() -> dict[str, Any]:
             "browser_allowed_domains": [],
             "preferred_privacy_option": "masked_frontier",
             "openweight_zdr_enabled": False,
-            "openweight_zdr_model": "z-ai/glm-5.3",
+            "openweight_zdr_model": "google/gemma-4-31b-it:tee",
+            "gliner_auto_learn_enabled": True,
         },
         "advisor": {
             "active_option": "masked_frontier",
             "summary_headline": (
                 "Choose the highest-privacy option that still meets your quality bar: "
-                "Local 0 B for Private Files & Safe Tools, Masked Frontier for complex multi-file coding & vault synthesis, "
-                "and Open-Weight ZDR for fast budget text tasks."
+                "Local 0 B for Sensitive Files & Safe Tools, Masked Frontier for complex multi-file coding & vault synthesis, "
+                "and the Private AI Model (TEE) when your local model is not strong enough."
             ),
             "options": [
                 {
@@ -5035,7 +5490,7 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "privacy_grade": "Maximum (10/10)",
                     "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
                     "best_for": [
-                        "Private Files: personal, health, finance & HR notes",
+                        "Sensitive Files: personal, health, finance & HR notes",
                         "Web Search synthesis & PII-scrubbed fact lookup",
                         "Vision/OCR document reading (0 raw pixels out)",
                         "Interactive Web Browse & AX+SoM Desktop UI control",
@@ -5047,10 +5502,10 @@ def _default_preview_control_state() -> dict[str, Any]:
                 {
                     "id": "openweight_zdr",
                     "rank": 2,
-                    "title": "Option 2 · Private Open-Weight (ZDR)",
-                    "badge": "ZDR · No Training",
+                    "title": "Option 2 · Private AI Model (TEE)",
+                    "badge": "TEE · No Training",
                     "privacy_grade": "Strong (7.5/10)",
-                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero Private Files, unless you choose that route) sent to Zero-Data-Retention open-weight inference.",
+                    "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero Sensitive Files, unless you choose that route) sent to a model in an encrypted enclave (TEE) with zero data retention.",
                     "best_for": [
                         "Fast self-contained prose, editing & launch copy",
                         "Low-cost quick queries without placeholder masking friction",
@@ -5066,24 +5521,24 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "title": "Option 3 · Masked Frontier",
                     "badge": "Privacy Shield + Sandbox",
                     "privacy_grade": "High (8.8/10)",
-                    "leaves_machine": "Only masked text from the Masked Mirror leaves (0 raw secrets, 0 raw pixels, 0 Private Files); real details are restored locally.",
+                    "leaves_machine": "Only masked text from the Masked Mirror leaves (0 raw secrets, 0 raw pixels, 0 Sensitive Files); real details are restored locally.",
                     "best_for": [
                         "Complex multi-repo coding, debugging & architecture reviews",
                         "Cross-note knowledge vault synthesis & project planning",
                         "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
                     ],
-                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Private Files go to Option 1 Local (0 B).",
+                    "tradeoff": "Higher latency per multi-turn run than single-shot cloud; Sensitive Files go to Option 1 Local (0 B).",
                     "settings_patch": {"preferred_privacy_option": "masked_frontier", "posture": "balanced", "openweight_zdr_enabled": False},
                     "active": True,
                 },
             ],
             "benchmarks": [
-                {"surface": "Private Files (health, tax, diary)", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Goes to your Local LLM, 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default Private Files stay on this computer or are blocked. They go to a Zero-Data-Retention API only when you choose that route."},
+                {"surface": "Sensitive Files (health, tax, diary)", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Goes to your Local LLM, 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default Sensitive Files stay on this computer or are blocked. They go to a Private AI Model (TEE) only when you choose that route."},
                 {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
                 {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints beat direct open-weight while masking all personal identifiers."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
                 {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Optional canvas handoff", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
-                {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Vision ZDR · raw pixels out", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
+                {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Raw pixels leave", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
                 {"surface": "Computer Control / Desktop UI", "local": "100% (AX+SoM, 1.6s) vs 0% raw x,y", "openweight_zdr": "100% SoM (1.0s) vs 0% raw x,y", "masked_frontier": "Fallback for visual canvas only", "winner": "local_only", "winner_label": "Option 1 · Local AX+SoM", "guidance": "Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s."},
             ],
         },
@@ -5137,7 +5592,7 @@ def render_dashboard_html(
     shield_events: Sequence[Mapping[str, Any]] | None = None,
     analytics: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render the self-contained, CSP-hardened dashboard (Configure, Activity, Advanced).
+    """Render the self-contained, CSP-hardened dashboard (Overview, Models, Activity, Advanced).
 
     `shield_events` (or `control_state["shield_events"]`) holds real before/after values, so it is
     embedded only in the live page. Snapshots get counts, and demos get synthetic examples.
@@ -5273,13 +5728,14 @@ def render_dashboard_html(
   <section id="tips" class="tips" aria-label="Tips and optimizations"></section>
 
   <nav class="tab-nav" role="tablist" aria-label="Privacy Shield sections">
-    <button class="tab-btn" id="tab-configure" role="tab" aria-controls="panel-configure" aria-selected="true" data-tab="configure" type="button">Configure<span id="tab-pending" class="tab-count" hidden></span></button>
-    <button class="tab-btn" id="tab-activity" role="tab" aria-controls="panel-activity" aria-selected="false" data-tab="activity" type="button">Activity &amp; Hidden Data</button>
+    <button class="tab-btn" id="tab-overview" role="tab" aria-controls="panel-overview" aria-selected="true" data-tab="overview" type="button">Overview<span id="tab-pending" class="tab-count" hidden></span></button>
+    <button class="tab-btn" id="tab-models" role="tab" aria-controls="panel-models" aria-selected="false" data-tab="models" type="button">Models</button>
+    <button class="tab-btn" id="tab-activity" role="tab" aria-controls="panel-activity" aria-selected="false" data-tab="activity" type="button">Activity</button>
     <button class="tab-btn" id="tab-advanced" role="tab" aria-controls="panel-advanced" aria-selected="false" data-tab="advanced" type="button">Advanced</button>
   </nav>
 
   <main>
-  <div class="tab-panel" id="panel-configure" role="tabpanel" aria-labelledby="tab-configure" data-panel="configure">
+  <div class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-panel="overview">
     <div class="workbench">
       <figure class="loop">
         <div id="loop-svg"></div>
@@ -5296,9 +5752,9 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="2" aria-labelledby="stage-2-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">2</span><h2 id="stage-2-title" tabindex="-1">Projects &amp; Private Files</h2><p>Your AI works in a masked copy of each folder, never in the original.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">2</span><h2 id="stage-2-title" tabindex="-1">Masked Folders &amp; Sensitive Files</h2><p>Your AI works in a masked copy of each folder, never in the original.</p></div>
           <div class="set">
-            <div class="set-head"><h3 id="folders-title" tabindex="-1">Protected folders</h3></div>
+            <div class="set-head"><h3 id="folders-title" tabindex="-1">Masked folders</h3></div>
             <div id="folders-root" class="feed control"></div>
           </div>
           <div id="folder-form-root"></div>
@@ -5316,28 +5772,19 @@ def render_dashboard_html(
         </section>
 
         <section class="stage" data-stage="4" aria-labelledby="stage-4-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Safe Tools &amp; Local LLM</h2><p>What your AI may look at outside your files, and what happens with Extra sensitive files.</p></div>
-          <div class="set" aria-label="Local LLM">
-            <div class="set-head"><h3 id="local-llm-title" tabindex="-1">Local LLM</h3><button id="probe-btn" class="btn" type="button">Test Connection</button></div>
-            <div id="local-llm-model"></div>
-            <p class="set-desc" style="margin-top:9px">Answers on this computer with 0 bytes sent. Trade-off: lower answer quality than Frontier AI.</p>
-            <div id="llm-status" class="status-strip" style="border:0;padding:0" role="status"></div>
-            <p id="llm-help" class="inline-note"></p>
-            <div id="local-llm-root"></div>
-          </div>
-          <div id="strict-policy-root"></div>
-          <div id="zdr-cards"></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">4</span><h2 id="stage-4-title" tabindex="-1">Safe Tools</h2><p>What your AI may look at outside your files. Results are masked before your AI reads them.</p></div>
           <div id="connector-cards"></div>
           <div role="group" aria-labelledby="surface-title">
             <div class="group-head"><h3 id="surface-title">Browser &amp; Desktop</h3><p class="set-desc">Your AI can look at websites and apps through this computer. Set each one on its own.</p></div>
             <div id="surface-cards"></div>
           </div>
           <div id="tool-cards"></div>
-          <div class="set filters"><span class="small muted">More detail in Advanced:</span><button id="open-connector-details" class="link-btn" type="button">allowed websites and visual pages</button><button id="open-image-details" class="link-btn" type="button">images and screenshots</button></div>
+          <div class="set filters"><span class="small muted">More detail in Advanced:</span><button id="open-connector-details" class="link-btn" type="button">allowed websites and visual pages</button></div>
         </section>
 
         <section class="stage" data-stage="5" aria-labelledby="stage-5-title">
-          <div class="stage-head"><span class="num" aria-hidden="true">5</span><h2 id="stage-5-title" tabindex="-1">Privacy Shield: final checks</h2><p>The last check before the cloud. The leak check always runs, and a failed check sends 0 bytes.</p></div>
+          <div class="stage-head"><span class="num" aria-hidden="true">5</span><h2 id="stage-5-title" tabindex="-1">Privacy Shield: final checks</h2><p>The last gate before anything leaves this computer. You decide here what happens with Sensitive Files.</p></div>
+          <div id="strict-policy-root"></div>
           <div id="gate-cards"></div>
         </section>
 
@@ -5359,6 +5806,11 @@ def render_dashboard_html(
         <details id="raw-config" class="plain"><summary>View raw config JSON (optional)</summary><pre id="raw-json" class="pre-box" tabindex="0" aria-label="Raw config JSON"></pre></details>
       </div>
     </div>
+  </div>
+
+  <div class="tab-panel" id="panel-models" role="tabpanel" aria-labelledby="tab-models" data-panel="models" hidden>
+    <div class="page-head"><div><h2>Models</h2><p>Which model does which job, how strong and how private it is, and how to change it.</p></div></div>
+    <div id="models-root"></div>
   </div>
 
   <div class="tab-panel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" data-panel="activity" hidden>
@@ -5422,7 +5874,7 @@ def render_dashboard_html(
           <button class="chip" data-filter="perm_stripped" type="button">Stripped for good</button>
           <button class="chip" data-filter="airlock_cloud" type="button">Sent (masked)</button>
           <button class="chip" data-filter="schema_sql" type="button">Local Math</button>
-          <button class="chip" data-filter="strict" type="button">Private (STRICT)</button>
+          <button class="chip" data-filter="strict" type="button">Sensitive</button>
         </div>
         <div class="inline-form">
           <input id="search-input" class="text-input" type="search" aria-label="Search the log" placeholder="Search the log">
