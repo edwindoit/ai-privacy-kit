@@ -1449,5 +1449,354 @@ class OpaqueRandomEntityIdTests(unittest.TestCase):
         self.assertEqual(int(m3.rstrip(">").rsplit("_", 1)[1]), int(m1.rstrip(">").rsplit("_", 1)[1]))
 
 
+class SessionHmacAndBoundedLruTests(unittest.TestCase):
+    """Amended Brief #2: per-session ephemeral HMAC tokens + bounded LRU vault caps."""
+
+    def test_order_independence_within_session_and_zero_cross_session_linkability(self) -> None:
+        cfg = AirlockConfig(mode="typed_token", token_id_mode="session_hmac")
+        sess = AirlockSession("sess-hmac-order", config=cfg)
+
+        known = {"Alice Mercer": "PERSON", "Bob Vance": "PERSON"}
+        res_ab = sess.mask("Alice Mercer met Bob Vance at the briefing.", known_entities=known)
+        res_ba = sess.mask("Bob Vance met Alice Mercer at the briefing.", known_entities=known)
+
+        tok_alice = sess.vault.lookup_mask("Alice Mercer")
+        tok_bob = sess.vault.lookup_mask("Bob Vance")
+        assert tok_alice is not None and tok_bob is not None
+        self.assertRegex(tok_alice, r"^<<PERSON_[0-9a-f]{8}>>$")
+        self.assertRegex(tok_bob, r"^<<PERSON_[0-9a-f]{8}>>$")
+        self.assertNotEqual(tok_alice, tok_bob)
+
+        # Identical tokens regardless of entity mention order within the session.
+        self.assertEqual(res_ab.masked_text, f"{tok_alice} met {tok_bob} at the briefing.")
+        self.assertEqual(res_ba.masked_text, f"{tok_bob} met {tok_alice} at the briefing.")
+        self.assertEqual(sess.rehydrate(res_ab.masked_text), "Alice Mercer met Bob Vance at the briefing.")
+        self.assertEqual(sess.rehydrate(res_ba.masked_text), "Bob Vance met Alice Mercer at the briefing.")
+
+        # Order independence verified even across two fresh vaults with the SAME in-RAM key
+        # masking in opposite orders (proves zero counter/encounter-order dependence).
+        vault_fwd = SessionVault("sess-fwd", mode="typed_token", token_id_mode="session_hmac")
+        vault_rev = SessionVault("sess-rev", mode="typed_token", token_id_mode="session_hmac")
+        vault_rev._session_hmac_key = vault_fwd._session_hmac_key
+        a_fwd = vault_fwd.get_or_create("Alice Mercer", "PERSON")
+        b_fwd = vault_fwd.get_or_create("Bob Vance", "PERSON")
+        b_rev = vault_rev.get_or_create("Bob Vance", "PERSON")
+        a_rev = vault_rev.get_or_create("Alice Mercer", "PERSON")
+        self.assertEqual((a_fwd, b_fwd), (a_rev, b_rev))
+
+        # Two separate AirlockSessions (even with the SAME session_id!) get completely different tokens.
+        sess_other = AirlockSession("sess-hmac-order", config=cfg)
+        res_other = sess_other.mask("Alice Mercer met Bob Vance at the briefing.", known_entities=known)
+        other_alice = sess_other.vault.lookup_mask("Alice Mercer")
+        other_bob = sess_other.vault.lookup_mask("Bob Vance")
+        assert other_alice is not None and other_bob is not None
+        self.assertNotEqual(tok_alice, other_alice)
+        self.assertNotEqual(tok_bob, other_bob)
+        self.assertNotEqual(res_ab.masked_text, res_other.masked_text)
+        # Session B cannot resolve Session A's tokens.
+        self.assertEqual(sess_other.rehydrate(res_ab.masked_text), res_ab.masked_text)
+
+        # Ephemeral HMAC key is strictly RAM-only: never in to_payload_dict() or __repr__().
+        key_bytes = sess.vault._session_hmac_key
+        assert key_bytes is not None and len(key_bytes) == 32
+        payload = sess.vault.to_payload_dict()
+        payload_json = json.dumps(payload)
+        for pkey in payload:
+            self.assertNotIn("hmac", pkey.lower())
+            self.assertNotIn("key", pkey.lower())
+        self.assertNotIn(key_bytes.hex(), payload_json)
+        vault_repr = repr(sess.vault)
+        self.assertNotIn(key_bytes.hex(), vault_repr)
+        self.assertNotIn("Alice Mercer", vault_repr)
+        self.assertNotIn(tok_alice, vault_repr)
+
+        # from_payload_dict() always restores in Phase 3 random_opaque mode with no key & no cap.
+        reloaded = SessionVault.from_payload_dict(payload)
+        self.assertEqual(reloaded.token_id_mode, "random_opaque")
+        self.assertIsNone(reloaded._session_hmac_key)
+        self.assertIsNone(reloaded.max_entries)
+        self.assertEqual(reloaded.lookup_real(tok_alice), "Alice Mercer")
+        new_tok = reloaded.get_or_create("Clara Lind", "PERSON")
+        self.assertRegex(new_tok, rf"^<<PERSON_{reloaded.session_nonce}_[1-9]\d{{3,4}}>>$")
+
+    def test_typed_token_regex_and_labeled_secret_placeholder_parity(self) -> None:
+        # Both session_hmac (8..16 hex) and legacy/mirror (nonce_digits) match TYPED_TOKEN_RE.
+        for valid_tok in (
+            "<<PERSON_7f3a9c2e>>",
+            "<<ORG_7f3a9c2e1234>>",
+            "<<EMAIL_7f3a9c2e12345678>>",
+            "<<PERSON_a1b2c3_48291>>",
+            "<<NATIONAL_ID_a1b2c3d4e5f6_1>>",
+        ):
+            self.assertIsNotNone(TYPED_TOKEN_RE.fullmatch(valid_tok), f"Should match: {valid_tok}")
+
+        for invalid_tok in (
+            "<<PERSON_7f3a9c>>",       # only 6 hex without _digits
+            "<<PERSON_7f3a9c2>>",      # only 7 hex
+            "<<FAKE_7f3a9c2e>>",       # unknown label
+            "<<PERSON_7F3A9C2E>>",     # uppercase hex
+            "<<PERSON_1>>",
+        ):
+            self.assertIsNone(TYPED_TOKEN_RE.fullmatch(invalid_tok), f"Should not match: {invalid_tok}")
+
+        # Labeled secret guard treats exact session_hmac placeholder as already masked,
+        # while STILL blocking prefix-bypass suffixes!
+        sess = AirlockSession(
+            "sess-hmac-sec-par",
+            config=AirlockConfig(mode="typed_token", token_id_mode="session_hmac", hard_redact_secrets=True),
+        )
+        safe_line = 'DB_PASSWORD = "<<SECRET_7f3a9c2e>>"'
+        self.assertEqual(sess.mask(safe_line).masked_text, safe_line)
+
+        bypass_line = 'DB_PASSWORD = "<<SECRET_7f3a9c2e>>real-secret-123"'
+        res_bypass = sess.mask(bypass_line)
+        self.assertNotIn("real-secret-123", res_bypass.masked_text)
+        self.assertIn("[SECRET_REDACTED]", res_bypass.masked_text)
+        with self.assertRaises(AirlockSecurityError):
+            sess.verify_no_outbound_leaks(bypass_line)
+
+    def test_intra_session_collision_extension_8_to_12_to_16_and_fail_closed(self) -> None:
+        sess = AirlockSession(
+            "sess-hmac-collide",
+            config=AirlockConfig(mode="typed_token", token_id_mode="session_hmac"),
+        )
+        forced_digests = {
+            "Alice Mercer": "deadbeef1111aaaa" + "0" * 48,
+            "Bob Vance": "deadbeef2222bbbb" + "0" * 48,     # collides on 8 hex -> 12 hex
+            "Derek Holm": "deadbeef2222dddd" + "0" * 48,    # collides on 8 & 12 hex -> 16 hex
+            "Eva Koster": "deadbeef2222dddd" + "f" * 48,    # collides on 8, 12, AND 16 hex -> fail closed
+        }
+
+        def _fake_hmac(label: str, canonical_val: str) -> str:
+            return forced_digests[canonical_val]
+
+        with mock.patch.object(sess.vault, "_derive_session_hmac_hex", side_effect=_fake_hmac):
+            tok_alice = sess.vault.get_or_create("Alice Mercer", "PERSON")
+            tok_bob = sess.vault.get_or_create("Bob Vance", "PERSON")
+            tok_derek = sess.vault.get_or_create("Derek Holm", "PERSON")
+
+            self.assertEqual(tok_alice, "<<PERSON_deadbeef>>")
+            self.assertEqual(tok_bob, "<<PERSON_deadbeef2222>>")
+            self.assertEqual(tok_derek, "<<PERSON_deadbeef2222dddd>>")
+
+            # All three match TYPED_TOKEN_RE and round-trip cleanly!
+            for tok in (tok_alice, tok_bob, tok_derek):
+                self.assertIsNotNone(TYPED_TOKEN_RE.fullmatch(tok))
+
+            # Exhausting 16 hex chars MUST fail closed with AirlockSecurityError.
+            with self.assertRaises(AirlockSecurityError):
+                sess.vault.get_or_create("Eva Koster", "PERSON")
+
+        combined_masked = f"{tok_alice}, {tok_bob}, and {tok_derek} approved."
+        expected_real = "Alice Mercer, Bob Vance, and Derek Holm approved."
+        self.assertEqual(sess.rehydrate(combined_masked), expected_real)
+
+        # Streaming rehydration under 1-char splits across 8, 12, and 16 hex tokens!
+        rehydrator = sess.new_stream_rehydrator()
+        streamed = "".join(rehydrator.feed(ch) for ch in combined_masked) + rehydrator.finish()
+        self.assertEqual(streamed, expected_real)
+        self.assertEqual(rehydrator.pending_buffer_len, 0)
+
+    def test_streaming_rehydration_1char_splits_for_8_and_12_hex_hmac_tokens(self) -> None:
+        sess = AirlockSession(
+            "sess-hmac-stream",
+            config=AirlockConfig(mode="typed_token", token_id_mode="session_hmac"),
+        )
+        with mock.patch.object(
+            sess.vault,
+            "_derive_session_hmac_hex",
+            side_effect=lambda lbl, val: (
+                "cafe1234aaaa0000" + "0" * 48
+                if val == "Alice Mercer"
+                else "cafe1234bbbb0000" + "0" * 48
+            ),
+        ):
+            t8 = sess.vault.get_or_create("Alice Mercer", "PERSON")
+            t12 = sess.vault.get_or_create("Bob Vance", "PERSON")
+        self.assertEqual(t8, "<<PERSON_cafe1234>>")
+        self.assertEqual(t12, "<<PERSON_cafe1234bbbb>>")
+
+        sample_masked = f"Adjacent {t8}{t12} and tail {t8}."
+        expected = "Adjacent Alice MercerBob Vance and tail Alice Mercer."
+
+        # 1-character chunk splits with holdback invariant check at every step.
+        rehydrator = sess.new_stream_rehydrator()
+        out_parts: list[str] = []
+        for ch in sample_masked:
+            out_parts.append(rehydrator.feed(ch))
+            self.assertLessEqual(rehydrator.pending_buffer_len, rehydrator.max_holdback_chars)
+        out_parts.append(rehydrator.finish())
+        self.assertEqual("".join(out_parts), expected)
+
+        # Partial prefix abort() drops buffered partial HMAC token safely.
+        r_abort = sess.new_stream_rehydrator()
+        self.assertEqual(r_abort.feed("Prefix <<PERSON_cafe"), "Prefix ")
+        self.assertGreater(r_abort.pending_buffer_len, 0)
+        r_abort.abort()
+        self.assertEqual(r_abort.pending_buffer_len, 0)
+        self.assertEqual(r_abort.finish(), "")
+
+    def test_plausible_surrogate_session_hmac_determinism_unlinkability_and_clinical_guard(self) -> None:
+        cfg = AirlockConfig(mode="plausible_surrogate", token_id_mode="session_hmac")
+        sample = (
+            "Client: Alice Mercer (alice.mercer@example.org) and Bob Vance (bob.vance@example.net) "
+            "at Meridian Grid Systems agreed on EUR 185,000 on 2026-07-01."
+        )
+        known = {"Alice Mercer": "PERSON", "Bob Vance": "PERSON"}
+
+        # Two vaults sharing the same ephemeral HMAC key produce identical surrogates regardless of order!
+        v1 = SessionVault("surr-hmac-1", mode="plausible_surrogate", token_id_mode="session_hmac")
+        v2 = SessionVault("surr-hmac-2", mode="plausible_surrogate", token_id_mode="session_hmac")
+        v2._session_hmac_key = v1._session_hmac_key
+        v2.date_offset_days = v1.date_offset_days
+        v2.amount_scale = v1.amount_scale
+
+        s1 = AirlockSession("surr-hmac-1", config=cfg, vault=v1)
+        s2 = AirlockSession("surr-hmac-2", config=cfg, vault=v2)
+
+        r1 = s1.mask(sample, known_entities=known)
+        s2.mask(
+            "On 2026-07-01, EUR 185,000 at Meridian Grid Systems for Bob Vance (bob.vance@example.net) "
+            "and Alice Mercer (alice.mercer@example.org).",
+            known_entities=known,
+        )
+        for entity in (
+            "Alice Mercer",
+            "Bob Vance",
+            "alice.mercer@example.org",
+            "bob.vance@example.net",
+            "Meridian Grid Systems",
+            "2026-07-01",
+            "EUR 185,000",
+        ):
+            self.assertEqual(
+                s1.vault.lookup_mask(entity),
+                s2.vault.lookup_mask(entity),
+                f"Surrogate order-dependence detected for {entity!r}",
+            )
+            self.assertNotIn(entity, r1.masked_text)
+
+        self.assertIn(".example.invalid", r1.masked_text)
+        self.assertEqual(s1.rehydrate(r1.masked_text), sample)
+
+        # Independent session with SAME session_id produces completely different, unlinkable surrogates.
+        s_other = AirlockSession("surr-hmac-1", config=cfg)
+        r_other = s_other.mask(sample, known_entities=known)
+        self.assertNotEqual(r1.masked_text, r_other.masked_text)
+        self.assertEqual(
+            set(s1.vault.mask_to_real.keys()) & set(s_other.vault.mask_to_real.keys()),
+            set(),
+        )
+
+        # Clinical Numeric Guard remains 100% intact in plausible_surrogate + session_hmac mode.
+        clinical_text = (
+            "Patient: Nora Lindqvist (nora.lindqvist@example.org). "
+            "Labs on 2026-11-10: HbA1c 6.4%, TSH 8.2 mIU/L, levothyroxine 50 mcg daily. Fee EUR 250."
+        )
+        s_clin = AirlockSession("surr-hmac-clin", config=cfg)
+        r_clin = s_clin.mask(clinical_text)
+        self.assertTrue(r_clin.clinical_guard_triggered)
+        self.assertFalse(r_clin.numeric_perturbation_applied)
+        self.assertFalse(r_clin.date_perturbation_applied)
+        self.assertNotIn("Nora Lindqvist", r_clin.masked_text)
+        self.assertNotIn("nora.lindqvist@example.org", r_clin.masked_text)
+        for preserved in ("2026-11-10", "HbA1c 6.4%", "TSH 8.2 mIU/L", "50 mcg", "EUR 250"):
+            self.assertIn(preserved, r_clin.masked_text)
+        self.assertEqual(s_clin.rehydrate(r_clin.masked_text), clinical_text)
+
+    def test_hard_safety_floor_never_vaulted_or_restored_in_session_hmac(self) -> None:
+        cfg = AirlockConfig(
+            mode="typed_token",
+            token_id_mode="session_hmac",
+            hard_redact_secrets=True,
+            permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
+        )
+        sess = AirlockSession("sess-hmac-hard-floor", config=cfg)
+        fake_secret = "sk_" + "live_syntheticKeyValue9876543210"
+        text = (
+            f"Client: Sander Verhoeven (sander.verhoeven@example.net). "
+            f"BSN 284719353, IBAN NL93 DEMO 0123 4567 89, Visa 4539-1488-0343-6467, "
+            f"API key {fake_secret}."
+        )
+        res = sess.mask(text)
+
+        # Hard safety floor items are permanently stripped and NEVER vaulted.
+        for marker in ("[SECRET_REDACTED]", "[IBAN_REDACTED]", "[NATIONAL_ID_REDACTED]", "[CARD_REDACTED]"):
+            self.assertIn(marker, res.masked_text)
+        for raw_hard in (fake_secret, "NL93 DEMO 0123 4567 89", "284719353", "4539-1488-0343-6467"):
+            self.assertNotIn(raw_hard, res.masked_text)
+            self.assertIsNone(sess.vault.lookup_mask(raw_hard))
+
+        # Rehydration restores PERSON and EMAIL only; Hard Safety Floor markers stay stripped.
+        rehydrated = sess.rehydrate(res.masked_text)
+        self.assertIn("Sander Verhoeven", rehydrated)
+        self.assertIn("sander.verhoeven@example.net", rehydrated)
+        for raw_hard in (fake_secret, "NL93 DEMO 0123 4567 89", "284719353", "4539-1488-0343-6467"):
+            self.assertNotIn(raw_hard, rehydrated)
+        for marker in ("[SECRET_REDACTED]", "[IBAN_REDACTED]", "[NATIONAL_ID_REDACTED]", "[CARD_REDACTED]"):
+            self.assertIn(marker, rehydrated)
+
+    def test_bounded_lru_eviction_and_hmac_rederivation_on_reencounter(self) -> None:
+        # Validation: max_entries < 10 or bool rejected.
+        for bad_cap in (0, -5, 9, True):
+            with self.assertRaises(ValueError):
+                SessionVault("sess-bad-cap", token_id_mode="session_hmac", max_entries=bad_cap)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                AirlockConfig(token_id_mode="session_hmac", max_vault_entries=bad_cap)  # type: ignore[arg-type]
+
+        vault = SessionVault(
+            "sess-lru-20",
+            mode="typed_token",
+            token_id_mode="session_hmac",
+            max_entries=20,
+        )
+        original_masks: dict[str, str] = {}
+        for i in range(20):
+            name = f"Synthetic Person {i:02d}"
+            original_masks[name] = vault.get_or_create(name, "PERSON")
+        self.assertEqual(vault.size, 20)
+
+        # Touch Person 00 so it moves to MRU; Person 01 and Person 02 are now the 2 oldest!
+        self.assertEqual(vault.lookup_mask("Synthetic Person 00"), original_masks["Synthetic Person 00"])
+
+        # Inserting the 21st distinct entity triggers 10% batch eviction (20 // 10 == 2 entries).
+        mask_20 = vault.get_or_create("Synthetic Person 20", "PERSON")
+        self.assertEqual(vault.size, 19)
+        self.assertLessEqual(vault.size, 20)
+
+        # Person 00 survived (MRU); Person 01 and Person 02 were evicted!
+        self.assertIsNotNone(vault.lookup_mask("Synthetic Person 00"))
+        self.assertIsNone(vault.lookup_mask("Synthetic Person 01"))
+        self.assertIsNone(vault.lookup_real(original_masks["Synthetic Person 01"]))
+        self.assertIsNone(vault.lookup_mask("Synthetic Person 02"))
+        self.assertIsNone(vault.lookup_real(original_masks["Synthetic Person 02"]))
+        self.assertEqual(vault.lookup_real(mask_20), "Synthetic Person 20")
+
+        # Re-encountering evicted Person 01 re-derives the EXACT IDENTICAL HMAC placeholder
+        # and repopulates the reverse map cleanly!
+        rederived_01 = vault.get_or_create("Synthetic Person 01", "PERSON")
+        self.assertEqual(rederived_01, original_masks["Synthetic Person 01"])
+        self.assertEqual(vault.lookup_real(rederived_01), "Synthetic Person 01")
+
+        # End-to-end AirlockSession with max_vault_entries=10 keeps vault capped and syncs index cleanly.
+        sess = AirlockSession(
+            "sess-lru-e2e",
+            config=AirlockConfig(mode="typed_token", token_id_mode="session_hmac", max_vault_entries=10),
+        )
+        first_email = "user00@example.org"
+        r_first = sess.mask(f"Contact {first_email} for review.")
+        first_tok = sess.vault.lookup_mask(first_email)
+        assert first_tok is not None
+        for idx in range(1, 25):
+            sess.mask(f"Contact user{idx:02d}@example.org for review.")
+            self.assertLessEqual(sess.vault.size, 10)
+        self.assertIsNone(sess.vault.lookup_mask(first_email))
+
+        # Resending history with user00@example.org re-derives the IDENTICAL token and rehydrates!
+        r_again = sess.mask(f"Contact {first_email} for review.")
+        self.assertEqual(r_again.masked_text, r_first.masked_text)
+        self.assertEqual(sess.rehydrate(f"Reply to {first_tok}"), f"Reply to {first_email}")
+
+
 if __name__ == "__main__":
     unittest.main()

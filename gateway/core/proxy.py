@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -67,8 +67,10 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     EntitySpan,
+    MIN_VAULT_MAX_ENTRIES,
     OptionalDependencyError,
     StreamRehydrator,
+    TokenIdMode,
     is_clinical_context,
 )
 from .browser_agent import (
@@ -185,6 +187,15 @@ DEFAULT_MAX_PREVIEW_BYTES = 32 * 1024  # 32 KiB
 DEFAULT_MAX_PROPOSAL_DIFF_CHARS = 16 * 1024  # 16 KiB
 DEFAULT_REQUEST_TIMEOUT_S = 30.0
 DEFAULT_SESSION_TTL_S = 1800.0  # 30 minutes
+DEFAULT_PROXY_VAULT_MAX_ENTRIES = 10_000
+MIN_AUTO_PREFIX_USER_CHARS = 16
+MAX_CLIENT_SESSION_META_CHARS = 512
+_CLIENT_SESSION_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Session-Id", "header:x-session-id"),
+    ("OpenAI-Session-Id", "header:openai-session-id"),
+    ("Anthropic-Session-Id", "header:anthropic-session-id"),
+    ("X-Conversation-Id", "header:x-conversation-id"),
+)
 DEFAULT_MIRRORS_CACHE_TTL_S = 15.0
 DEFAULT_DASHBOARD_INITIAL_EVENTS = 60
 DEFAULT_ACTIVITY_LIMIT = 50
@@ -2619,15 +2630,69 @@ class MultiTierDispatcher:
 # ---------------------------------------------------------------------------
 
 
+def _clean_client_session_meta(raw: Any) -> str | None:
+    """Return a bounded, control-char-free non-empty session metadata string, or None."""
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_CLIENT_SESSION_META_CHARS:
+        return None
+    return cleaned
+
+
+def _lookup_header_ci(headers: Any, name: str) -> str | None:
+    """Case-insensitive single-header lookup supporting HTTPMessage and plain mappings."""
+    if headers is None:
+        return None
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all(name)
+        if not vals:
+            return None
+        cleaned_vals: list[str] = []
+        for val in vals:
+            c = _clean_client_session_meta(val)
+            if c is not None:
+                cleaned_vals.append(c)
+        if not cleaned_vals:
+            return None
+        # Refuse ambiguous conflicting duplicate session headers.
+        unique_vals = set(cleaned_vals)
+        if len(unique_vals) != 1:
+            return None
+        return cleaned_vals[0]
+    if isinstance(headers, Mapping):
+        target = name.lower()
+        matches: list[str] = []
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == target:
+                c = _clean_client_session_meta(v)
+                if c is not None:
+                    matches.append(c)
+        if not matches or len(set(matches)) != 1:
+            return None
+        return matches[0]
+    return None
+
+
 @dataclass
 class _SessionEntry:
     session: AirlockSession
     lock: threading.Lock
-    last_accessed: float
+    last_used_at: float
+
+    @property
+    def last_accessed(self) -> float:
+        return self.last_used_at
+
+    @last_accessed.setter
+    def last_accessed(self, value: float) -> None:
+        self.last_used_at = value
 
 
 class _SessionStore:
-    """Thread-safe bounded LRU+TTL store pairing each `AirlockSession` with its own lock."""
+    """Thread-safe bounded LRU + sliding-TTL store pairing each `AirlockSession` with its lock."""
 
     def __init__(
         self,
@@ -2635,20 +2700,157 @@ class _SessionStore:
         airlock_config: AirlockConfig,
         max_sessions: int = MAX_SESSIONS_IN_MEMORY,
         ttl_s: float = DEFAULT_SESSION_TTL_S,
+        max_vault_entries: int | None = DEFAULT_PROXY_VAULT_MAX_ENTRIES,
+        token_id_mode: TokenIdMode | None = "session_hmac",
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._config = airlock_config
+        if token_id_mode is not None and token_id_mode not in ("session_hmac", "random_opaque"):
+            raise ValueError(
+                f"Unsupported token_id_mode {token_id_mode!r}; expected 'session_hmac' or 'random_opaque'."
+            )
+        if max_vault_entries is not None:
+            if (
+                isinstance(max_vault_entries, bool)
+                or not isinstance(max_vault_entries, int)
+                or max_vault_entries < MIN_VAULT_MAX_ENTRIES
+            ):
+                raise ValueError(
+                    f"max_vault_entries must be None or an integer >= {MIN_VAULT_MAX_ENTRIES}."
+                )
+        self._token_id_mode: TokenIdMode | None = token_id_mode
+        self._max_vault_entries: int | None = max_vault_entries
+        self._config = self._normalize_airlock_config(airlock_config)
         self._max_sessions = max(1, int(max_sessions))
         self._ttl_s = float(ttl_s)
         self._clock = clock or time.monotonic
+        # Strictly process-ephemeral 32-byte key in RAM (never persisted; fresh per proxy restart).
+        self._conv_hmac_key: bytes = secrets.token_bytes(32)
         self._lock = threading.Lock()
         self._sessions: OrderedDict[str, _SessionEntry] = OrderedDict()
+
+    def __repr__(self) -> str:
+        with self._lock:
+            count = len(self._sessions)
+        return (
+            f"_SessionStore(sessions={count}, max_sessions={self._max_sessions}, "
+            f"ttl_s={self._ttl_s}, token_id_mode={self._token_id_mode!r}, "
+            f"max_vault_entries={self._max_vault_entries!r})"
+        )
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return len(self._sessions)
+
+    def _normalize_airlock_config(self, airlock_config: AirlockConfig) -> AirlockConfig:
+        eff_token_mode = (
+            self._token_id_mode if self._token_id_mode is not None else airlock_config.token_id_mode
+        )
+        eff_max_entries = (
+            airlock_config.max_vault_entries
+            if airlock_config.max_vault_entries is not None
+            else self._max_vault_entries
+        )
+        if (
+            airlock_config.token_id_mode == eff_token_mode
+            and airlock_config.max_vault_entries == eff_max_entries
+        ):
+            return airlock_config
+        return _dc_replace(
+            airlock_config,
+            token_id_mode=eff_token_mode,
+            max_vault_entries=eff_max_entries,
+        )
+
+    def _derive_auto_conversation_session_id(
+        self,
+        *,
+        protocol: Literal["openai", "anthropic"],
+        preset: str,
+        model: str,
+        headers: Any = None,
+        payload: Mapping[str, Any] | None = None,
+        messages: Sequence[Mapping[str, str]] = (),
+        system_text: str | None = None,
+    ) -> str | None:
+        """Derive a process-ephemeral opaque session key for single-conversation cache stability.
+
+        Priority:
+        1. Explicit client session metadata headers (`X-Session-Id`, `OpenAI-Session-Id`,
+           `Anthropic-Session-Id`, `X-Conversation-Id`), OpenAI `prompt_cache_key`, or
+           Anthropic `metadata.user_id` -> `auto_hdr:<32-hex HMAC>`.
+        2. Conversation prefix fallback `(protocol, preset, model, system_text, first_user_msg)`
+           when `system_text` is non-empty OR `len(first_user_msg.strip()) >= 16` ->
+           `auto_conv:<32-hex HMAC>`.
+        3. Otherwise returns `None` so tiny 1-word greetings get isolated one-shot sessions.
+        """
+        meta_source: str | None = None
+        meta_raw_id: str | None = None
+
+        # 1a. Standard case-insensitive client session headers.
+        for hdr_name, src_tag in _CLIENT_SESSION_HEADERS:
+            val = _lookup_header_ci(headers, hdr_name)
+            if val is not None:
+                meta_source = src_tag
+                meta_raw_id = val
+                break
+
+        # 1b. OpenAI `prompt_cache_key`.
+        if meta_raw_id is None and isinstance(payload, Mapping) and protocol == "openai":
+            pck = _clean_client_session_meta(payload.get("prompt_cache_key"))
+            if pck is not None:
+                meta_source = "openai:prompt_cache_key"
+                meta_raw_id = pck
+
+        # 1c. Anthropic `metadata.user_id` (supports Claude Code session-scoped user_id values).
+        if meta_raw_id is None and isinstance(payload, Mapping) and protocol == "anthropic":
+            meta_obj = payload.get("metadata")
+            if isinstance(meta_obj, Mapping):
+                uid = _clean_client_session_meta(meta_obj.get("user_id"))
+                if uid is not None:
+                    meta_source = "anthropic:metadata.user_id"
+                    meta_raw_id = uid
+
+        if meta_source is not None and meta_raw_id is not None:
+            hmac_hex = hmac.new(
+                self._conv_hmac_key,
+                f"{protocol}\x00{preset}\x00{meta_source}\x00{meta_raw_id}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()[:32]
+            return f"auto_hdr:{hmac_hex}"
+
+        # 2. Process-ephemeral conversation prefix fallback.
+        first_user_msg = ""
+        sys_parts: list[str] = []
+        if isinstance(system_text, str) and system_text:
+            sys_parts.append(system_text)
+        for msg in messages:
+            role = msg.get("role")
+            content = str(msg.get("content") or "")
+            if role in ("system", "developer") and content:
+                sys_parts.append(content)
+            elif role == "user":
+                first_user_msg = content
+                break
+        norm_system = "\n".join(sys_parts)
+
+        if not first_user_msg.strip():
+            return None
+        if not (bool(norm_system.strip()) or len(first_user_msg.strip()) >= MIN_AUTO_PREFIX_USER_CHARS):
+            return None
+
+        hmac_hex = hmac.new(
+            self._conv_hmac_key,
+            f"{protocol}\x00{preset}\x00{model}\x00{norm_system}\x00{first_user_msg}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
+        return f"auto_conv:{hmac_hex}"
 
     def _evict_expired_locked(self, now: float) -> None:
         expired = [
             sid
             for sid, entry in self._sessions.items()
-            if (now - entry.last_accessed) >= self._ttl_s
+            if (now - entry.last_used_at) >= self._ttl_s
         ]
         for sid in expired:
             self._sessions.pop(sid, None)
@@ -2664,13 +2866,13 @@ class _SessionStore:
             self._evict_expired_locked(now)
             existing = self._sessions.get(session_id)
             if existing is not None:
-                existing.last_accessed = now
+                existing.last_used_at = now
                 self._sessions.move_to_end(session_id)
                 return existing.session, existing.lock
             entry = _SessionEntry(
                 session=AirlockSession(session_id, config=self._config),
                 lock=threading.Lock(),
-                last_accessed=now,
+                last_used_at=now,
             )
             self._sessions[session_id] = entry
             while len(self._sessions) > self._max_sessions:
@@ -2680,9 +2882,10 @@ class _SessionStore:
     def update_config(self, airlock_config: AirlockConfig) -> None:
         """Hot-update AirlockConfig for future sessions and existing in-memory sessions."""
         with self._lock:
-            self._config = airlock_config
+            eff_cfg = self._normalize_airlock_config(airlock_config)
+            self._config = eff_cfg
             for entry in self._sessions.values():
-                entry.session.config = airlock_config
+                entry.session.config = eff_cfg
 
 
 # ---------------------------------------------------------------------------
@@ -2722,6 +2925,8 @@ class ProxyConfig:
     mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
     browser_driver_cache_ttl_s: float = DEFAULT_BROWSER_DRIVER_CACHE_TTL_S
     gliner_run_timeout_s: float = DEFAULT_GLINER_RUN_TIMEOUT_S
+    token_id_mode: TokenIdMode = "session_hmac"
+    max_vault_entries: int = DEFAULT_PROXY_VAULT_MAX_ENTRIES
 
     def __post_init__(self) -> None:
         if not isinstance(self.expose_local_shield_originals, bool):
@@ -2770,6 +2975,18 @@ class ProxyConfig:
         object.__setattr__(self, "default_preset", normalize_preset(self.default_preset))
         if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
             raise ContractValidationError(f"Unsupported airlock_mode: {self.airlock_mode!r}.")
+        if self.token_id_mode not in ("session_hmac", "random_opaque"):
+            raise ContractValidationError(
+                f"Unsupported token_id_mode: {self.token_id_mode!r}."
+            )
+        if (
+            isinstance(self.max_vault_entries, bool)
+            or not isinstance(self.max_vault_entries, int)
+            or self.max_vault_entries < MIN_VAULT_MAX_ENTRIES
+        ):
+            raise ContractValidationError(
+                f"max_vault_entries must be an integer >= {MIN_VAULT_MAX_ENTRIES}."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -3297,6 +3514,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _parse_optional_session_id(self) -> str | None:
         raw = self.headers.get("X-Privacy-Session")
+        hdr_name = "X-Privacy-Session"
+        if raw is None or not raw.strip():
+            raw = self.headers.get("X-Privacy-Session-Id")
+            hdr_name = "X-Privacy-Session-Id"
         if raw is None or not raw.strip():
             return None
         cleaned = raw.strip()
@@ -3305,7 +3526,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 400,
                 "invalid_request_error",
                 "invalid_session_id",
-                "X-Privacy-Session must be 16-128 URL-safe characters ([A-Za-z0-9_-]{16,128}) with high entropy.",
+                f"{hdr_name} must be 16-128 URL-safe characters ([A-Za-z0-9_-]{{16,128}}) with high entropy.",
             )
         return cleaned
 
@@ -7890,9 +8111,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             preset = Preset.LOCAL
 
         messages = _normalize_messages(payload.get("messages"))
-        system_text: str | None = None
+        raw_system_text: str | None = None
         if protocol == "anthropic" and payload.get("system") is not None:
-            system_text = _extract_text_content(payload.get("system"), "system")
+            raw_system_text = _extract_text_content(payload.get("system"), "system")
+        system_text: str | None = raw_system_text
         if ctrl_settings.extra_system_prompt:
             extra_block = f"User Privacy & Behavior Guidance:\n{ctrl_settings.extra_system_prompt}"
             if system_text:
@@ -8006,10 +8228,22 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
         outbound_system = system_text
         outbound_messages: list[dict[str, str]] = [dict(m) for m in messages]
+        effective_model = decision.selected_model or preferred_model or "default"
 
         try:
             if decision.tier == Tier.TIER_3A_AIRLOCK:
-                airlock_session, session_lock = self._state.sessions.get_or_create(session_id)
+                airlock_session_key = session_id
+                if airlock_session_key is None:
+                    airlock_session_key = self._state.sessions._derive_auto_conversation_session_id(
+                        protocol=protocol,
+                        preset=decision.preset.value,
+                        model=effective_model,
+                        headers=self.headers,
+                        payload=payload,
+                        messages=messages,
+                        system_text=raw_system_text,
+                    )
+                airlock_session, session_lock = self._state.sessions.get_or_create(airlock_session_key)
                 combined_clinical = is_clinical_context(combined_text)
                 clinical_domain = "clinical" if combined_clinical else None
                 request_clinical = combined_clinical
@@ -8209,7 +8443,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             raise _HttpRequestError(500, "internal_error", "airlock_error", str(exc)) from exc
 
-        effective_model = decision.selected_model or preferred_model or "default"
         bytes_outbound = _estimate_outbound_bytes(
             decision=decision,
             model=effective_model,
@@ -9035,6 +9268,8 @@ class PrivacyProxyServer:
                 airlock_config=airlock_cfg,
                 max_sessions=cfg.max_sessions,
                 ttl_s=cfg.session_ttl_s,
+                max_vault_entries=cfg.max_vault_entries,
+                token_id_mode=cfg.token_id_mode,
             ),
             control_store=resolved_ctrl_store,
             control_token=secrets.token_urlsafe(32),

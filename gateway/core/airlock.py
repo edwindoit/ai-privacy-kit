@@ -36,6 +36,7 @@ import bisect
 import datetime as _dt
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -46,7 +47,8 @@ import sys
 import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -63,6 +65,10 @@ from .router import is_probable_unprefixed_sk_key
 
 
 AirlockMode = Literal["typed_token", "plausible_surrogate"]
+TokenIdMode = Literal["session_hmac", "random_opaque"]
+
+SESSION_HMAC_HEX_LENGTHS: tuple[int, ...] = (8, 12, 16)
+MIN_VAULT_MAX_ENTRIES = 10
 
 ENTITY_TYPES: tuple[str, ...] = (
     "PERSON",
@@ -93,10 +99,13 @@ _ENTITY_PRIORITY: dict[str, int] = {
 }
 
 TYPED_TOKEN_RE = re.compile(
-    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>"
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>"
 )
 _TYPED_TOKEN_PARTS_RE = re.compile(
     r"^<<(PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_([0-9a-f]{6,16})_([1-9]\d{0,4})>>$"
+)
+_SESSION_HMAC_TOKEN_RE = re.compile(
+    r"^<<(PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_([0-9a-f]{8,16})>>$"
 )
 
 RANDOM_ENTITY_ID_MIN = 1000
@@ -281,8 +290,23 @@ class AirlockConfig:
     preserve_code_syntax: bool = False
     disabled_mask_labels: tuple[str, ...] = ()
     permanent_strip_labels: tuple[str, ...] = ()
+    token_id_mode: TokenIdMode = "random_opaque"
+    max_vault_entries: int | None = None
 
     def __post_init__(self) -> None:
+        if self.token_id_mode not in ("session_hmac", "random_opaque"):
+            raise ValueError(
+                f"Unsupported token_id_mode {self.token_id_mode!r}; expected 'session_hmac' or 'random_opaque'."
+            )
+        if self.max_vault_entries is not None:
+            if (
+                isinstance(self.max_vault_entries, bool)
+                or not isinstance(self.max_vault_entries, int)
+                or self.max_vault_entries < MIN_VAULT_MAX_ENTRIES
+            ):
+                raise ValueError(
+                    f"max_vault_entries must be None or an integer >= {MIN_VAULT_MAX_ENTRIES}."
+                )
         norm_disabled = tuple(
             sorted({str(x).strip().upper() for x in self.disabled_mask_labels if str(x).strip()})
         )
@@ -558,7 +582,7 @@ _NON_SECRET_TOKEN_PREFIXES = (
 )
 _REDACTED_OR_MASK_PLACEHOLDER_PAT = (
     r"(?-i:\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|"
-    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)"
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>)"
 )
 _REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(rf"^{_REDACTED_OR_MASK_PLACEHOLDER_PAT}$")
 _PURE_NUMERIC_VALUE_PAT = r"[+-]?\d+(?:\.\d+)?"
@@ -1713,6 +1737,33 @@ def _derive_amount_scale(session_id: str, *, session_nonce: str = "") -> float:
     return round(0.55 + frac * 0.30, 4)
 
 
+def _derive_hmac_date_offset_days(hmac_key: bytes, preserve_weekday: bool = True) -> int:
+    """Derive a non-zero per-session date shift in [-364, -28] U [28, 364] from an ephemeral HMAC key."""
+    raw = int.from_bytes(
+        hmac.new(hmac_key, b"surrogate\x00date_offset", hashlib.sha256).digest()[:8],
+        "big",
+    )
+    sign = -1 if (raw & 1) else 1
+    if preserve_weekday:
+        weeks = 4 + ((raw >> 1) % 49)  # 4..52 weeks -> 28..364 days
+        return sign * weeks * 7
+    days = 28 + ((raw >> 1) % 337)  # 28..364 days
+    return sign * days
+
+
+def _derive_hmac_amount_scale(hmac_key: bytes) -> float:
+    """Derive a non-1.0 per-session scalar in [0.55, 0.85] U [1.25, 1.85] from an ephemeral HMAC key."""
+    raw = int.from_bytes(
+        hmac.new(hmac_key, b"surrogate\x00amount_scale", hashlib.sha256).digest()[:8],
+        "big",
+    )
+    high_band = bool(raw & 1)
+    frac = ((raw >> 1) % 10_000) / 10_000.0
+    if high_band:
+        return round(1.25 + frac * 0.60, 4)
+    return round(0.55 + frac * 0.30, 4)
+
+
 def _format_scaled_amount(original: str, scale: float, bump: int = 0) -> str:
     """Scale a non-clinical currency literal with strict bounded length (never oversized)."""
     stripped = original.strip()
@@ -1769,11 +1820,26 @@ class SessionVault:
         date_offset_days: int | None = None,
         amount_scale: float | None = None,
         session_nonce: str | None = None,
+        token_id_mode: TokenIdMode = "random_opaque",
+        max_entries: int | None = None,
     ) -> None:
         if not session_id or not isinstance(session_id, str):
             raise ValueError("session_id must be a non-empty string.")
         if mode not in ("typed_token", "plausible_surrogate"):
             raise ValueError(f"Unsupported airlock mode {mode!r}.")
+        if token_id_mode not in ("session_hmac", "random_opaque"):
+            raise ValueError(
+                f"Unsupported token_id_mode {token_id_mode!r}; expected 'session_hmac' or 'random_opaque'."
+            )
+        if max_entries is not None:
+            if (
+                isinstance(max_entries, bool)
+                or not isinstance(max_entries, int)
+                or max_entries < MIN_VAULT_MAX_ENTRIES
+            ):
+                raise ValueError(
+                    f"max_entries must be None or an integer >= {MIN_VAULT_MAX_ENTRIES}."
+                )
         if session_nonce is None:
             resolved_nonce = secrets.token_hex(3)
         else:
@@ -1783,25 +1849,45 @@ class SessionVault:
         self.session_id = session_id
         self.session_nonce: str = resolved_nonce
         self.mode: AirlockMode = mode
+        self.token_id_mode: TokenIdMode = token_id_mode
+        self.max_entries: int | None = max_entries
         self.preserve_weekday = preserve_weekday
+
+        # Per-session ephemeral 32-byte RAM key (NEVER persisted, NEVER exposed in __repr__/logs).
+        self._session_hmac_key: bytes | None = (
+            secrets.token_bytes(32) if token_id_mode == "session_hmac" else None
+        )
+
         self.date_offset_days = (
             date_offset_days
             if date_offset_days is not None
-            else _derive_date_offset_days(
-                session_id,
-                preserve_weekday=preserve_weekday,
-                session_nonce=self.session_nonce,
+            else (
+                _derive_hmac_date_offset_days(
+                    self._session_hmac_key,
+                    preserve_weekday=preserve_weekday,
+                )
+                if self._session_hmac_key is not None
+                else _derive_date_offset_days(
+                    session_id,
+                    preserve_weekday=preserve_weekday,
+                    session_nonce=self.session_nonce,
+                )
             )
         )
         self.amount_scale = (
             amount_scale
             if amount_scale is not None
-            else _derive_amount_scale(session_id, session_nonce=self.session_nonce)
+            else (
+                _derive_hmac_amount_scale(self._session_hmac_key)
+                if self._session_hmac_key is not None
+                else _derive_amount_scale(session_id, session_nonce=self.session_nonce)
+            )
         )
 
         # Canonical bijective tables (strictly scoped to this SessionVault instance).
+        # OrderedDict tracks insertion/access recency for optional bounded LRU eviction.
         self._lock = threading.RLock()
-        self._real_to_mask: dict[str, str] = {}
+        self._real_to_mask: OrderedDict[str, str] = OrderedDict()
         self._mask_to_real: dict[str, str] = {}
         self._real_to_label: dict[str, str] = {}
         self._counters: dict[str, int] = {}
@@ -1809,6 +1895,8 @@ class SessionVault:
         self._used_ids: dict[str, set[int]] = {}
         # Real literals observed unmasked in clinical turns (surrogates must never collide/overwrite).
         self._reserved_literals: set[str] = set()
+        # Monotonic counter bumped whenever entries are evicted/removed (keeps AirlockSession index synced).
+        self._eviction_epoch: int = 0
 
         # Session-specific randomized synthetic pools for plausible_surrogate mode.
         self._person_pool = _session_permuted_pool(
@@ -1819,6 +1907,13 @@ class SessionVault:
         )
         self._loc_pool = _session_permuted_pool(
             _SYNTH_LOCS, session_id, "LOC", session_nonce=self.session_nonce
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"SessionVault(session_id={self.session_id!r}, mode={self.mode!r}, "
+            f"token_id_mode={self.token_id_mode!r}, size={self.size}, "
+            f"max_entries={self.max_entries!r})"
         )
 
     @property
@@ -1852,6 +1947,88 @@ class SessionVault:
         if cleaned:
             with self._lock:
                 self._reserved_literals.add(cleaned)
+
+    def _derive_session_hmac_hex(self, label: str, canonical_val: str) -> str:
+        """Derive per-session deterministic HMAC-SHA256 hex digest for `(label, canonical_val)`."""
+        if self._session_hmac_key is None:
+            raise AirlockSecurityError("SessionVault has no ephemeral HMAC key for session_hmac mode.")
+        return hmac.new(
+            self._session_hmac_key,
+            f"{label}\x00{canonical_val}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _generate_hmac_surrogate(self, label: str, canonical_val: str, *, attempt: int = 0) -> str:
+        """Order-independent per-session HMAC-derived synthetic surrogate (RFC-2606 safe)."""
+        if self._session_hmac_key is None:
+            raise AirlockSecurityError("SessionVault has no ephemeral HMAC key for session_hmac mode.")
+        if label == "DATE":
+            return _format_shifted_date(canonical_val, self.date_offset_days, bump=attempt)
+        if label == "AMOUNT":
+            return _format_scaled_amount(canonical_val, self.amount_scale, bump=attempt)
+
+        digest = hmac.new(
+            self._session_hmac_key,
+            f"surrogate\x00{label}\x00{canonical_val}\x00{attempt}".encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        num_a = int.from_bytes(digest[0:4], "big")
+        num_b = int.from_bytes(digest[4:8], "big")
+        tag = digest[8:12].hex()
+        tag_up = tag.upper()
+        suffix = f"-{attempt}" if attempt > 0 else ""
+
+        if label == "PERSON":
+            base = _SYNTH_PERSONS[num_a % len(_SYNTH_PERSONS)]
+            cand = f"{base}-{tag}{suffix}"
+        elif label == "ORG":
+            base = _SYNTH_ORGS[num_a % len(_SYNTH_ORGS)]
+            cand = f"{base}-{tag}{suffix}"
+        elif label == "LOC":
+            base = _SYNTH_LOCS[num_a % len(_SYNTH_LOCS)]
+            cand = f"{base}-{tag}{suffix}"
+        elif label == "EMAIL":
+            first = _SYNTH_FIRST_NAMES[num_a % len(_SYNTH_FIRST_NAMES)].lower()
+            s_num = 1 + (num_b % 9999)
+            cand = f"{first}.{tag}@s{s_num}.example.invalid"
+        elif label == "PHONE":
+            line_num = 1000 + (num_a % 9000)
+            cand = f"+1 555-{line_num:04d} x{tag}{suffix}"
+        elif label == "IBAN":
+            cand = f"XX00 SYNT {tag_up[:4]} {tag_up[4:6]}00 {num_a % 10000:04d}"
+        elif label == "NATIONAL_ID":
+            cand = f"ID-{tag_up[:6]}-{num_a % 10000:04d}"
+        elif label == "CARD":
+            cand = f"0000-0000-{tag_up[:4]}-{tag_up[4:6]}{num_a % 100:02d}"
+        elif label == "SECRET":
+            cand = f"synth_secret_{tag}_{num_a % 10000:04d}_invalid"
+        else:
+            cand = f"entity_{tag}_{num_a % 10000:04d}"
+
+        if len(cand) > MAX_MASK_LEN:
+            cand = f"{label[:4].lower()}_{tag}_{num_a % 10000:04d}"[:MAX_MASK_LEN]
+        return cand
+
+    def _evict_lru_batch_locked(self) -> int:
+        """Evict oldest 10% (`max(1, max_entries // 10)`) entries when at bounded LRU capacity."""
+        if self.max_entries is None or len(self._real_to_mask) < self.max_entries:
+            return 0
+        evict_count = max(1, self.max_entries // 10)
+        removed = 0
+        for _ in range(min(evict_count, len(self._real_to_mask))):
+            old_real, old_mask = self._real_to_mask.popitem(last=False)
+            self._mask_to_real.pop(old_mask, None)
+            self._real_to_label.pop(old_real, None)
+            m = _TYPED_TOKEN_PARTS_RE.fullmatch(old_mask)
+            if m is not None and m.group(2) == self.session_nonce:
+                num = int(m.group(3))
+                used_set = self._used_ids.get(m.group(1))
+                if used_set is not None:
+                    used_set.discard(num)
+            removed += 1
+        if removed:
+            self._eviction_epoch += 1
+        return removed
 
     def _generate_surrogate(self, label: str, idx: int, original: str) -> str:
         with self._lock:
@@ -1964,6 +2141,15 @@ class SessionVault:
         used.add(cand)
         return cand
 
+    def _is_valid_new_mask_locked(self, val: str, mask: str) -> bool:
+        return (
+            mask != val
+            and (len(val) < 4 or val.casefold() not in mask.casefold())
+            and mask not in self._mask_to_real
+            and mask not in self._real_to_mask
+            and mask not in self._reserved_literals
+        )
+
     def get_or_create(self, raw_value: str, label: str) -> str:
         """Bind `raw_value` to a bijective session-scoped mask (or return existing mask)."""
         if label not in _ENTITY_PRIORITY:
@@ -1974,28 +2160,58 @@ class SessionVault:
 
         with self._lock:
             if val in self._real_to_mask:
+                if self.max_entries is not None:
+                    self._real_to_mask.move_to_end(val)
                 return self._real_to_mask[val]
 
-            while True:
+            if self.token_id_mode == "session_hmac":
                 if self.mode == "typed_token":
-                    idx = self._allocate_random_id_locked(label)
+                    digest = self._derive_session_hmac_hex(label, val)
+                    mask: str | None = None
+                    for hex_len in SESSION_HMAC_HEX_LENGTHS:
+                        cand = f"<<{label}_{digest[:hex_len]}>>"
+                        if len(cand) > MAX_MASK_LEN:
+                            cand = f"<<{label[:4]}_{digest[:hex_len]}>>"[:MAX_MASK_LEN]
+                        if self._is_valid_new_mask_locked(val, cand):
+                            mask = cand
+                            break
+                    if mask is None:
+                        raise AirlockSecurityError(
+                            f"SessionVault HMAC token collision after {SESSION_HMAC_HEX_LENGTHS[-1]} "
+                            f"hex chars for label {label!r}; rotate session."
+                        )
                     self._counters[label] = self._counters.get(label, 0) + 1
-                    mask = f"<<{label}_{self.session_nonce}_{idx}>>"
-                    if len(mask) > MAX_MASK_LEN:
-                        mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
                 else:
-                    idx = self._counters.get(label, 0) + 1
-                    self._counters[label] = idx
-                    mask = self._generate_surrogate(label, idx, val)
-                # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
-                if (
-                    mask != val
-                    and (len(val) < 4 or val.casefold() not in mask.casefold())
-                    and mask not in self._mask_to_real
-                    and mask not in self._real_to_mask
-                    and mask not in self._reserved_literals
-                ):
-                    break
+                    mask = None
+                    for attempt in range(64):
+                        cand = self._generate_hmac_surrogate(label, val, attempt=attempt)
+                        if self._is_valid_new_mask_locked(val, cand):
+                            mask = cand
+                            break
+                    if mask is None:
+                        raise AirlockSecurityError(
+                            f"SessionVault HMAC surrogate collision for label {label!r}; rotate session."
+                        )
+                    self._counters[label] = self._counters.get(label, 0) + 1
+            else:
+                while True:
+                    if self.mode == "typed_token":
+                        idx = self._allocate_random_id_locked(label)
+                        self._counters[label] = self._counters.get(label, 0) + 1
+                        mask = f"<<{label}_{self.session_nonce}_{idx}>>"
+                        if len(mask) > MAX_MASK_LEN:
+                            mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
+                    else:
+                        idx = self._counters.get(label, 0) + 1
+                        self._counters[label] = idx
+                        mask = self._generate_surrogate(label, idx, val)
+                    # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
+                    if self._is_valid_new_mask_locked(val, mask):
+                        break
+
+            # Enforce bounded LRU capacity (batch-evict oldest 10%) only after candidate succeeds.
+            if self.max_entries is not None and len(self._real_to_mask) >= self.max_entries:
+                self._evict_lru_batch_locked()
 
             self._real_to_mask[val] = mask
             self._mask_to_real[mask] = val
@@ -2019,15 +2235,23 @@ class SessionVault:
                     if used_set is not None:
                         used_set.discard(num)
                 removed += 1
+            if removed:
+                self._eviction_epoch += 1
         return removed
 
     def lookup_real(self, mask: str) -> str | None:
         with self._lock:
-            return self._mask_to_real.get(mask)
+            real_val = self._mask_to_real.get(mask)
+            if real_val is not None and self.max_entries is not None and real_val in self._real_to_mask:
+                self._real_to_mask.move_to_end(real_val)
+            return real_val
 
     def lookup_mask(self, real_value: str) -> str | None:
         with self._lock:
-            return self._real_to_mask.get(real_value)
+            mask_val = self._real_to_mask.get(real_value)
+            if mask_val is not None and self.max_entries is not None:
+                self._real_to_mask.move_to_end(real_value)
+            return mask_val
 
     def to_payload_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -2059,6 +2283,8 @@ class SessionVault:
             date_offset_days=int(data["date_offset_days"]),
             amount_scale=float(data["amount_scale"]),
             session_nonce=str(data["session_nonce"]) if data.get("session_nonce") else None,
+            token_id_mode="random_opaque",
+            max_entries=None,
         )
         r2m = dict(data.get("real_to_mask", {}))
         m2r = dict(data.get("mask_to_real", {}))
@@ -2068,7 +2294,7 @@ class SessionVault:
         for real_val, mask_val in r2m.items():
             if m2r.get(mask_val) != real_val:
                 raise AirlockSecurityError("Corrupted vault: bijective mapping invariant violated.")
-        vault._real_to_mask = r2m
+        vault._real_to_mask = OrderedDict(r2m)
         vault._mask_to_real = m2r
         vault._real_to_label = dict(data.get("real_to_label", {}))
         vault._counters = {str(k): int(v) for k, v in dict(data.get("counters", {})).items()}
@@ -2885,12 +3111,26 @@ class AirlockSession:
         config: AirlockConfig | None = None,
         detector: EntityDetector | None = None,
         vault: SessionVault | None = None,
+        token_id_mode: TokenIdMode | None = None,
+        max_vault_entries: int | None = None,
     ) -> None:
         if config is None:
-            config = AirlockConfig(mode=mode)
+            config = AirlockConfig(
+                mode=mode,
+                token_id_mode=token_id_mode or "random_opaque",
+                max_vault_entries=max_vault_entries,
+            )
         else:
             # Explicit mode arg overrides if caller passed non-default or matches config.
             mode = config.mode
+            if token_id_mode is not None or max_vault_entries is not None:
+                config = _dc_replace(
+                    config,
+                    token_id_mode=token_id_mode if token_id_mode is not None else config.token_id_mode,
+                    max_vault_entries=(
+                        max_vault_entries if max_vault_entries is not None else config.max_vault_entries
+                    ),
+                )
         self.config = config
         self.session_id = session_id
         self.mode: AirlockMode = config.mode
@@ -2898,6 +3138,8 @@ class AirlockSession:
             session_id,
             mode=self.mode,
             preserve_weekday=config.preserve_weekday,
+            token_id_mode=config.token_id_mode,
+            max_entries=config.max_vault_entries,
         )
         if self.vault.session_id != session_id:
             raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
@@ -2914,6 +3156,7 @@ class AirlockSession:
         # Incremental exact-token index over `self.vault.real_to_mask` so multi-thousand-entry
         # persistent project vaults stay O(|text|) instead of O(|vault| * |text|).
         self._vault_indexed_keys: set[str] = set()
+        self._vault_eviction_epoch: int = -1
         self._vault_word_index: dict[str, list[str]] = {}
         self._vault_fallback_entries: list[str] = []
         self._vault_pat_cache: dict[str, re.Pattern[str]] = {}
@@ -2921,14 +3164,22 @@ class AirlockSession:
     def _sync_vault_token_index(self) -> None:
         with self._lock:
             with self.vault._lock:
+                eviction_epoch = self.vault._eviction_epoch
                 r2m_keys = tuple(self.vault._real_to_mask.keys())
-            if len(self._vault_indexed_keys) == len(r2m_keys):
+            if (
+                self._vault_eviction_epoch == eviction_epoch
+                and len(self._vault_indexed_keys) == len(r2m_keys)
+            ):
                 return
-            if len(r2m_keys) < len(self._vault_indexed_keys):
+            if (
+                self._vault_eviction_epoch != eviction_epoch
+                or len(r2m_keys) < len(self._vault_indexed_keys)
+            ):
                 self._vault_indexed_keys.clear()
                 self._vault_word_index.clear()
                 self._vault_fallback_entries.clear()
                 self._vault_pat_cache.clear()
+                self._vault_eviction_epoch = eviction_epoch
             for real_val in r2m_keys:
                 if real_val in self._vault_indexed_keys:
                     continue
@@ -3564,6 +3815,8 @@ class AirlockPipeline:
                 preserve_code_syntax=self.config.preserve_code_syntax,
                 disabled_mask_labels=self.config.disabled_mask_labels,
                 permanent_strip_labels=self.config.permanent_strip_labels,
+                token_id_mode=self.config.token_id_mode,
+                max_vault_entries=self.config.max_vault_entries,
             )
         self.detector = detector
         self.system_prompt = system_prompt
@@ -3727,14 +3980,17 @@ __all__ = [
     "EntitySpan",
     "GlinerSpanDetector",
     "HeuristicEntityDetector",
+    "MIN_VAULT_MAX_ENTRIES",
     "MIRROR_AEAD_MAGIC",
     "MaskResult",
     "OptionalDependencyError",
     "QuasiIdentifierTracker",
     "QuasiIdentifierWarning",
+    "SESSION_HMAC_HEX_LENGTHS",
     "SessionVault",
     "StreamRehydrator",
     "TYPED_TOKEN_RE",
+    "TokenIdMode",
     "VAULT_SCHEMA_VERSION",
     "build_airlock_pipeline",
     "decrypt_aead_payload",

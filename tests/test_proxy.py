@@ -146,7 +146,7 @@ class _RecordingDispatcher:
 
     def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
         self.requests.append(request)
-        token_re = re.compile(r"<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+        token_re = re.compile(r"<<[A-Z_]+_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>")
         all_text = "\n".join(
             ([request.system] if request.system else []) + [m["content"] for m in request.messages]
         )
@@ -872,7 +872,7 @@ class OpenAIProxyTests(unittest.TestCase):
                 self.assertIn("Clara Vance", reply_text)
 
             # Both turns must map Clara Vance to the exact same session-scoped token!
-            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+            tok_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
             t1 = tok_re.findall(dispatcher.requests[0].messages[0]["content"])
             t2 = tok_re.findall(dispatcher.requests[1].messages[0]["content"])
             self.assertTrue(t1 and t1 == t2, f"Expected consistent session token across turns: {t1} vs {t2}")
@@ -1308,7 +1308,7 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             self.assertNotIn("Clara Vance", req.system or "")
             self.assertNotIn("Clara Vance", req.messages[0]["content"])
             self.assertNotIn("clara.vance@example.org", req.messages[0]["content"])
-            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+            tok_re = re.compile(r"<<PERSON_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>")
             sys_tokens = set(tok_re.findall(req.system or ""))
             msg_tokens = set(tok_re.findall(req.messages[0]["content"]))
             self.assertTrue(sys_tokens and sys_tokens == msg_tokens)
@@ -1403,8 +1403,8 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
                 cl = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(cl).decode("utf-8"))
                 msg_text = "\n".join(m["content"] for m in body.get("messages", []))
-                person_tokens = re.findall(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>", msg_text)
-                email_tokens = re.findall(r"<<EMAIL_[0-9a-f]{6,16}_[1-9]\d{0,4}>>", msg_text)
+                person_tokens = re.findall(r"<<PERSON_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>", msg_text)
+                email_tokens = re.findall(r"<<EMAIL_(?:[0-9a-f]{6,16}_[1-9]\d{0,4}|[0-9a-f]{8,16})>>", msg_text)
                 partial_person = (person_tokens[0][:12] if person_tokens else "<<PERSON_abc")
                 partial_email = (email_tokens[0][:11] if email_tokens else "<<EMAIL_abc")
 
@@ -1795,7 +1795,7 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             errors: list[Exception] = []
             seen_tokens: list[str] = []
             tok_lock = threading.Lock()
-            tok_re = re.compile(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{0,4}>>")
+            tok_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
 
             def _worker(worker_idx: int) -> None:
                 try:
@@ -7684,6 +7684,414 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertTrue(resp["prompted"])
                 self.assertTrue(resp["opened_settings"])
                 self.assertEqual(resp["grant_target_name"], "Python")
+
+
+class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
+    """Amended Brief #2: prompt-cache stability via per-session HMAC + automatic session reuse."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_multiturn_openai_and_anthropic_without_session_header_achieve_byte_identical_prefix(
+        self,
+    ) -> None:
+        tok_person_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
+        tok_email_re = re.compile(r"<<EMAIL_[0-9a-f]{8,16}>>")
+
+        # 1. OpenAI /v1/chat/completions with NO X-Privacy-Session / X-Privacy-Session-Id header.
+        oai_disp = _RecordingDispatcher()
+        oai_ledger = self.root / "oai_cache.jsonl"
+        cfg_oai = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=oai_ledger)
+        with PrivacyProxyServer(cfg_oai, availability=_default_availability(), dispatcher=oai_disp) as srv:
+            u1 = (
+                "Client: Clara Vance (clara.vance@example.org) and "
+                "Client: Bob Mercer (bob.mercer@example.net) reviewed the Q3 merger draft."
+            )
+            st1, _, raw1 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": u1}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st1, 200, raw1.decode("utf-8"))
+            reply1 = json.loads(raw1.decode("utf-8"))["choices"][0]["message"]["content"]
+            self.assertIn("Clara Vance", reply1)
+            self.assertIn("Bob Mercer", reply1)
+
+            # Turn 2 resends [u1, a1, u2] with Bob Mercer mentioned BEFORE Clara Vance in u2.
+            u2 = "Follow-up: confirm Bob Mercer (bob.mercer@example.net) before Clara Vance on clause 9."
+            st2, _, raw2 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [
+                            {"role": "user", "content": u1},
+                            {"role": "assistant", "content": reply1},
+                            {"role": "user", "content": u2},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st2, 200, raw2.decode("utf-8"))
+            reply2 = json.loads(raw2.decode("utf-8"))["choices"][0]["message"]["content"]
+            self.assertIn("Bob Mercer", reply2)
+            self.assertIn("Clara Vance", reply2)
+
+            req1_u1 = oai_disp.requests[0].messages[0]["content"]
+            req2_u1 = oai_disp.requests[1].messages[0]["content"]
+            req2_u2 = oai_disp.requests[1].messages[2]["content"]
+
+            # Byte-identical Turn 1 prompt prefix in Turn 2 (prompt-cache hit!).
+            self.assertEqual(req1_u1, req2_u1)
+            p1 = tok_person_re.findall(req1_u1)
+            e1 = tok_email_re.findall(req1_u1)
+            self.assertEqual(len(p1), 2)
+            self.assertEqual(len(e1), 2)
+            # Reversed entity order in Turn 2 still reuses the exact same HMAC tokens!
+            p2_u2 = tok_person_re.findall(req2_u2)
+            self.assertEqual(p2_u2, [p1[1], p1[0]])
+
+            # Derived auto_* session IDs MUST NOT be echoed verbatim in audit.jsonl.
+            ledger_text = oai_ledger.read_text(encoding="utf-8")
+            self.assertNotIn("auto_conv:", ledger_text)
+            self.assertNotIn("auto_hdr:", ledger_text)
+
+        # 2. Anthropic /v1/messages with NO X-Privacy-Session / X-Privacy-Session-Id header.
+        anth_disp = _RecordingDispatcher()
+        anth_ledger = self.root / "anth_cache.jsonl"
+        cfg_anth = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=anth_ledger)
+        with PrivacyProxyServer(cfg_anth, availability=_default_availability(), dispatcher=anth_disp) as srv:
+            sys_prompt = "Author: Maya Lind (maya.lind@example.org). Assist with redlines."
+            u1_a = "Client: Owen Brooks (owen.brooks@example.net). Summarize clause 4."
+            st1, _, raw1 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "system": sys_prompt,
+                        "messages": [{"role": "user", "content": u1_a}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st1, 200, raw1.decode("utf-8"))
+            a1_text = json.loads(raw1.decode("utf-8"))["content"][0]["text"]
+            self.assertIn("Owen Brooks", a1_text)
+
+            st2, _, raw2 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "system": sys_prompt,
+                        "messages": [
+                            {"role": "user", "content": u1_a},
+                            {"role": "assistant", "content": a1_text},
+                            {"role": "user", "content": "Send Owen Brooks and Maya Lind the update."},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st2, 200, raw2.decode("utf-8"))
+            self.assertEqual(anth_disp.requests[0].system, anth_disp.requests[1].system)
+            self.assertEqual(
+                anth_disp.requests[0].messages[0]["content"],
+                anth_disp.requests[1].messages[0]["content"],
+            )
+            anth_ledger_text = anth_ledger.read_text(encoding="utf-8")
+            self.assertNotIn("auto_conv:", anth_ledger_text)
+            self.assertNotIn("auto_hdr:", anth_ledger_text)
+
+    def test_client_metadata_session_routing_headers_prompt_cache_key_and_anthropic_user_id(
+        self,
+    ) -> None:
+        tok_person_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
+        disp = _RecordingDispatcher()
+        ledger_path = self.root / "meta_routing.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=ledger_path)
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=disp) as srv:
+            # A. Anthropic metadata.user_id (Claude Code session-scoped user_id format).
+            uid_sess_a = "user_0123456789abcdef_account_11111111-2222-3333-4444-555555555555_session_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            uid_sess_b = "user_0123456789abcdef_account_11111111-2222-3333-4444-555555555555_session_99999999-8888-7777-6666-555555555555"
+
+            for msg_text, uid in (
+                ("Client: Clara Vance (clara.vance@example.org) turn one.", uid_sess_a),
+                ("Completely different first prompt mentioning Clara Vance.", uid_sess_a),
+                ("Client: Clara Vance (clara.vance@example.org) in another session.", uid_sess_b),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/messages",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/claude-sonnet",
+                            "max_tokens": 256,
+                            "metadata": {"user_id": uid},
+                            "messages": [{"role": "user", "content": msg_text}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            t_uid_a1 = tok_person_re.findall(disp.requests[0].messages[0]["content"])[0]
+            t_uid_a2 = tok_person_re.findall(disp.requests[1].messages[0]["content"])[0]
+            t_uid_b = tok_person_re.findall(disp.requests[2].messages[0]["content"])[0]
+            self.assertEqual(t_uid_a1, t_uid_a2)
+            self.assertNotEqual(t_uid_a1, t_uid_b)
+
+            # B. OpenAI prompt_cache_key.
+            for msg_text, cache_key in (
+                ("Client: Clara Vance (clara.vance@example.org) alpha.", "pck-conv-alpha"),
+                ("Another prompt for Clara Vance on alpha.", "pck-conv-alpha"),
+                ("Client: Clara Vance (clara.vance@example.org) beta.", "pck-conv-beta"),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "prompt_cache_key": cache_key,
+                            "messages": [{"role": "user", "content": msg_text}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            t_pck_a1 = tok_person_re.findall(disp.requests[3].messages[0]["content"])[0]
+            t_pck_a2 = tok_person_re.findall(disp.requests[4].messages[0]["content"])[0]
+            t_pck_b = tok_person_re.findall(disp.requests[5].messages[0]["content"])[0]
+            self.assertEqual(t_pck_a1, t_pck_a2)
+            self.assertNotEqual(t_pck_a1, t_pck_b)
+            self.assertNotEqual(t_pck_a1, t_uid_a1)
+
+            # C. Standard session headers (case-insensitive X-Session-Id) + explicit X-Privacy-Session-Id priority.
+            for msg_text, hdrs in (
+                ("Client: Clara Vance (clara.vance@example.org) hdr A1.", {"x-session-id": "cli-sess-A"}),
+                ("Second turn for Clara Vance hdr A2.", {"X-Session-Id": "cli-sess-A"}),
+                ("Client: Clara Vance (clara.vance@example.org) hdr B.", {"X-Session-Id": "cli-sess-B"}),
+                (
+                    "Client: Clara Vance (clara.vance@example.org) explicit override.",
+                    {
+                        "X-Session-Id": "cli-sess-A",
+                        "X-Privacy-Session-Id": "explicit_sess_override_987654",
+                    },
+                ),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": msg_text}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            t_hdr_a1 = tok_person_re.findall(disp.requests[6].messages[0]["content"])[0]
+            t_hdr_a2 = tok_person_re.findall(disp.requests[7].messages[0]["content"])[0]
+            t_hdr_b = tok_person_re.findall(disp.requests[8].messages[0]["content"])[0]
+            t_explicit = tok_person_re.findall(disp.requests[9].messages[0]["content"])[0]
+            self.assertEqual(t_hdr_a1, t_hdr_a2)
+            self.assertNotEqual(t_hdr_a1, t_hdr_b)
+            self.assertNotEqual(t_hdr_a1, t_explicit)
+
+            # Raw client metadata MUST NEVER appear in session keys or audit.jsonl!
+            raw_keys_joined = " ".join(srv._state.sessions._sessions.keys())
+            ledger_text = ledger_path.read_text(encoding="utf-8")
+            for raw_meta in (uid_sess_a, uid_sess_b, "pck-conv-alpha", "cli-sess-A", "cli-sess-B"):
+                self.assertNotIn(raw_meta, raw_keys_joined)
+                self.assertNotIn(raw_meta, ledger_text)
+            self.assertNotIn("auto_hdr:", ledger_text)
+            self.assertNotIn("auto_conv:", ledger_text)
+
+    def test_distinct_conversations_tiny_greetings_and_proxy_restart_are_completely_unlinkable(
+        self,
+    ) -> None:
+        tok_person_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
+        tok_email_re = re.compile(r"<<EMAIL_[0-9a-f]{8,16}>>")
+
+        # 1. Tiny 1-word greetings without system prompt return None (never collapsed across users).
+        store = _SessionStore(airlock_config=AirlockConfig(mode="typed_token"))
+        self.assertIsNone(
+            store._derive_auto_conversation_session_id(
+                protocol="openai",
+                preset="safe-frontier",
+                model="gpt-5.4",
+                headers={},
+                payload={},
+                messages=[{"role": "user", "content": "Hi"}],
+                system_text=None,
+            )
+        )
+        # Non-empty system prompt DOES permit short first_user_msg derivation.
+        self.assertIsNotNone(
+            store._derive_auto_conversation_session_id(
+                protocol="anthropic",
+                preset="safe-frontier",
+                model="claude-sonnet",
+                headers={},
+                payload={},
+                messages=[{"role": "user", "content": "Hi"}],
+                system_text="You are a concise advisor.",
+            )
+        )
+
+        # 2. Two distinct conversations + simulated proxy restart -> zero cross-session correlation & zero disk persistence.
+        shared_dir = self.root / "restart_check"
+        shared_dir.mkdir()
+        conv_a_msg = "Draft advisory memo for Clara Vance (clara.vance@example.org) about Q3 expansion."
+        conv_b_msg = "Prepare board summary for Clara Vance (clara.vance@example.org) about Q4 hiring."
+        explicit_sid = "sess_restart_explicit_01234567"
+
+        disp1 = _RecordingDispatcher()
+        cfg1 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=shared_dir / "audit1.jsonl")
+        with PrivacyProxyServer(cfg1, availability=_default_availability(), dispatcher=disp1) as srv1:
+            for msg, hdrs in (
+                (conv_a_msg, {}),
+                (conv_b_msg, {}),
+                (conv_a_msg, {"X-Privacy-Session": explicit_sid}),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv1.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": msg}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+        tok_a_run1 = tok_person_re.findall(disp1.requests[0].messages[0]["content"])[0]
+        email_a_run1 = tok_email_re.findall(disp1.requests[0].messages[0]["content"])[0]
+        tok_b_run1 = tok_person_re.findall(disp1.requests[1].messages[0]["content"])[0]
+        email_b_run1 = tok_email_re.findall(disp1.requests[1].messages[0]["content"])[0]
+        tok_exp_run1 = tok_person_re.findall(disp1.requests[2].messages[0]["content"])[0]
+
+        # Distinct conversations get completely different, unlinkable tokens.
+        self.assertNotEqual(tok_a_run1, tok_b_run1)
+        self.assertNotEqual(email_a_run1, email_b_run1)
+
+        # Restart proxy (new PrivacyProxyServer / _SessionStore instance) -> fresh RAM keys, unlinkable tokens!
+        disp2 = _RecordingDispatcher()
+        cfg2 = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=shared_dir / "audit2.jsonl")
+        with PrivacyProxyServer(cfg2, availability=_default_availability(), dispatcher=disp2) as srv2:
+            for msg, hdrs in (
+                (conv_a_msg, {}),
+                (conv_a_msg, {"X-Privacy-Session": explicit_sid}),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv2.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": msg}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+        tok_a_run2 = tok_person_re.findall(disp2.requests[0].messages[0]["content"])[0]
+        email_a_run2 = tok_email_re.findall(disp2.requests[0].messages[0]["content"])[0]
+        tok_exp_run2 = tok_person_re.findall(disp2.requests[1].messages[0]["content"])[0]
+
+        self.assertNotEqual(tok_a_run1, tok_a_run2)
+        self.assertNotEqual(email_a_run1, email_a_run2)
+        self.assertNotEqual(tok_exp_run1, tok_exp_run2)
+
+        # Zero key / secret files persisted to disk.
+        files_on_disk = sorted(p.name for p in shared_dir.iterdir())
+        self.assertEqual(files_on_disk, ["audit1.jsonl", "audit2.jsonl"])
+
+    def test_session_store_sliding_ttl_lru_cap_and_vault_max_entries_propagation(self) -> None:
+        now = [100.0]
+        store = _SessionStore(
+            airlock_config=AirlockConfig(mode="typed_token"),
+            max_sessions=3,
+            ttl_s=60.0,
+            max_vault_entries=25,
+            clock=lambda: now[0],
+        )
+
+        # Sliding TTL: accessing s1 at t=140 and t=180 keeps it alive past original t=160 expiry.
+        s1, _ = store.get_or_create("auto_conv:00000000000000000000000000000001")
+        self.assertEqual(s1.vault.token_id_mode, "session_hmac")
+        self.assertEqual(s1.vault.max_entries, 25)
+        tok1 = s1.vault.get_or_create("Clara Vance", "PERSON")
+
+        now[0] = 140.0
+        s1_hit1, _ = store.get_or_create("auto_conv:00000000000000000000000000000001")
+        self.assertIs(s1_hit1, s1)
+
+        now[0] = 180.0
+        s1_hit2, _ = store.get_or_create("auto_conv:00000000000000000000000000000001")
+        self.assertIs(s1_hit2, s1)
+
+        # Bounded LRU at max_sessions=3: touch s1 so s2 is evicted when s4 arrives.
+        s2, _ = store.get_or_create("auto_conv:00000000000000000000000000000002")
+        s3, _ = store.get_or_create("auto_conv:00000000000000000000000000000003")
+        self.assertEqual(store.size, 3)
+        # Touch s1 -> order is now [s2 (LRU), s3, s1 (MRU)].
+        self.assertIs(store.get_or_create("auto_conv:00000000000000000000000000000001")[0], s1)
+        _s4, _ = store.get_or_create("auto_conv:00000000000000000000000000000004")
+        self.assertEqual(store.size, 3)
+        # s1 and s3 remain; s2 was evicted.
+        self.assertIs(store.get_or_create("auto_conv:00000000000000000000000000000001")[0], s1)
+        self.assertIs(store.get_or_create("auto_conv:00000000000000000000000000000003")[0], s3)
+        self.assertIsNot(store.get_or_create("auto_conv:00000000000000000000000000000002")[0], s2)
+
+        # Idle past ttl_s (60s since last access at t=180) evicts s1 and mints fresh unlinkable key.
+        now[0] = 241.0
+        s1_fresh, _ = store.get_or_create("auto_conv:00000000000000000000000000000001")
+        self.assertIsNot(s1_fresh, s1)
+        self.assertNotEqual(s1_fresh.vault.get_or_create("Clara Vance", "PERSON"), tok1)
+
+        # Hot-updating AirlockConfig preserves session_hmac and max_vault_entries.
+        store.update_config(AirlockConfig(mode="typed_token", hard_redact_secrets=True))
+        s_post_upd, _ = store.get_or_create("auto_conv:00000000000000000000000000000099")
+        self.assertEqual(s_post_upd.vault.token_id_mode, "session_hmac")
+        self.assertEqual(s_post_upd.vault.max_entries, 25)
+        self.assertNotIn(store._conv_hmac_key.hex(), repr(store))
 
 
 if __name__ == "__main__":
