@@ -25,6 +25,7 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import ctypes
 from datetime import datetime, timedelta, timezone
@@ -2630,6 +2631,9 @@ class MultiTierDispatcher:
 # ---------------------------------------------------------------------------
 
 
+_ANTHROPIC_USER_ID_SESSION_RE = re.compile(r"_session_[^\s]+")
+
+
 def _clean_client_session_meta(raw: Any) -> str | None:
     """Return a bounded, control-char-free non-empty session metadata string, or None."""
     if not isinstance(raw, str):
@@ -2640,6 +2644,33 @@ def _clean_client_session_meta(raw: Any) -> str | None:
     if not cleaned or len(cleaned) > MAX_CLIENT_SESSION_META_CHARS:
         return None
     return cleaned
+
+
+def _anthropic_user_id_has_session_discriminator(uid: str) -> bool:
+    """Return True only when Anthropic `metadata.user_id` carries an explicit session ID."""
+    if not uid or len(uid) > MAX_CLIENT_SESSION_META_CHARS:
+        return False
+    if uid.startswith("{"):
+        try:
+            parsed = json.loads(uid)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        raw_sid = parsed.get("session_id")
+        return _clean_client_session_meta(raw_sid) is not None
+    return _ANTHROPIC_USER_ID_SESSION_RE.search(uid) is not None
+
+
+def _hmac_framed_fields(key: bytes, *fields: str) -> str:
+    """Compute a length-prefixed HMAC-SHA256 hex digest immune to embedded-delimiter ambiguity."""
+    mac = hmac.new(key, digestmod=hashlib.sha256)
+    for part in fields:
+        raw = part.encode("utf-8")
+        mac.update(f"{len(raw)}:".encode("ascii"))
+        mac.update(raw)
+        mac.update(b"\n")
+    return mac.hexdigest()
 
 
 def _lookup_header_ci(headers: Any, name: str) -> str | None:
@@ -2653,10 +2684,9 @@ def _lookup_header_ci(headers: Any, name: str) -> str | None:
         cleaned_vals: list[str] = []
         for val in vals:
             c = _clean_client_session_meta(val)
-            if c is not None:
-                cleaned_vals.append(c)
-        if not cleaned_vals:
-            return None
+            if c is None:
+                return None
+            cleaned_vals.append(c)
         # Refuse ambiguous conflicting duplicate session headers.
         unique_vals = set(cleaned_vals)
         if len(unique_vals) != 1:
@@ -2668,8 +2698,9 @@ def _lookup_header_ci(headers: Any, name: str) -> str | None:
         for k, v in headers.items():
             if isinstance(k, str) and k.lower() == target:
                 c = _clean_client_session_meta(v)
-                if c is not None:
-                    matches.append(c)
+                if c is None:
+                    return None
+                matches.append(c)
         if not matches or len(set(matches)) != 1:
             return None
         return matches[0]
@@ -2681,14 +2712,6 @@ class _SessionEntry:
     session: AirlockSession
     lock: threading.Lock
     last_used_at: float
-
-    @property
-    def last_accessed(self) -> float:
-        return self.last_used_at
-
-    @last_accessed.setter
-    def last_accessed(self, value: float) -> None:
-        self.last_used_at = value
 
 
 class _SessionStore:
@@ -2778,14 +2801,18 @@ class _SessionStore:
         Priority:
         1. Explicit client session metadata headers (`X-Session-Id`, `OpenAI-Session-Id`,
            `Anthropic-Session-Id`, `X-Conversation-Id`), OpenAI `prompt_cache_key`, or
-           Anthropic `metadata.user_id` -> `auto_hdr:<32-hex HMAC>`.
-        2. Conversation prefix fallback `(protocol, preset, model, system_text, first_user_msg)`
-           when `system_text` is non-empty OR `len(first_user_msg.strip()) >= 16` ->
-           `auto_conv:<32-hex HMAC>`.
-        3. Otherwise returns `None` so tiny 1-word greetings get isolated one-shot sessions.
+           session-scoped Anthropic `metadata.user_id` (`_session_<id>` or JSON containing
+           non-empty `"session_id"`) -> `auto_hdr:<32-hex HMAC>`.
+        2. Conversation prefix fallback `(protocol, preset, model, static_user_scope, system_text,
+           first_user_msg)` when `len(first_user_msg.strip()) >= MIN_AUTO_PREFIX_USER_CHARS` ->
+           `auto_conv:<32-hex HMAC>`. Non-session-scoped Anthropic `metadata.user_id` values are
+           mixed into `static_user_scope` so separate users and separate conversations stay isolated.
+        3. Otherwise returns `None` so short greetings get isolated one-shot sessions even with a
+           shared boilerplate system prompt.
         """
         meta_source: str | None = None
         meta_raw_id: str | None = None
+        static_user_scope = ""
 
         # 1a. Standard case-insensitive client session headers.
         for hdr_name, src_tag in _CLIENT_SESSION_HEADERS:
@@ -2802,21 +2829,28 @@ class _SessionStore:
                 meta_source = "openai:prompt_cache_key"
                 meta_raw_id = pck
 
-        # 1c. Anthropic `metadata.user_id` (supports Claude Code session-scoped user_id values).
+        # 1c. Anthropic `metadata.user_id`: standalone ONLY when explicitly session-scoped;
+        # otherwise fall through and mix into the conversation-prefix HMAC.
         if meta_raw_id is None and isinstance(payload, Mapping) and protocol == "anthropic":
             meta_obj = payload.get("metadata")
             if isinstance(meta_obj, Mapping):
                 uid = _clean_client_session_meta(meta_obj.get("user_id"))
                 if uid is not None:
-                    meta_source = "anthropic:metadata.user_id"
-                    meta_raw_id = uid
+                    if _anthropic_user_id_has_session_discriminator(uid):
+                        meta_source = "anthropic:metadata.user_id"
+                        meta_raw_id = uid
+                    else:
+                        static_user_scope = uid
 
         if meta_source is not None and meta_raw_id is not None:
-            hmac_hex = hmac.new(
+            hmac_hex = _hmac_framed_fields(
                 self._conv_hmac_key,
-                f"{protocol}\x00{preset}\x00{meta_source}\x00{meta_raw_id}".encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()[:32]
+                "auto_hdr",
+                protocol,
+                preset,
+                meta_source,
+                meta_raw_id,
+            )[:32]
             return f"auto_hdr:{hmac_hex}"
 
         # 2. Process-ephemeral conversation prefix fallback.
@@ -2834,16 +2868,19 @@ class _SessionStore:
                 break
         norm_system = "\n".join(sys_parts)
 
-        if not first_user_msg.strip():
-            return None
-        if not (bool(norm_system.strip()) or len(first_user_msg.strip()) >= MIN_AUTO_PREFIX_USER_CHARS):
+        if len(first_user_msg.strip()) < MIN_AUTO_PREFIX_USER_CHARS:
             return None
 
-        hmac_hex = hmac.new(
+        hmac_hex = _hmac_framed_fields(
             self._conv_hmac_key,
-            f"{protocol}\x00{preset}\x00{model}\x00{norm_system}\x00{first_user_msg}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()[:32]
+            "auto_conv",
+            protocol,
+            preset,
+            model,
+            static_user_scope,
+            norm_system,
+            first_user_msg,
+        )[:32]
         return f"auto_conv:{hmac_hex}"
 
     def _evict_expired_locked(self, now: float) -> None:
@@ -8230,413 +8267,417 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         outbound_messages: list[dict[str, str]] = [dict(m) for m in messages]
         effective_model = decision.selected_model or preferred_model or "default"
 
-        try:
-            if decision.tier == Tier.TIER_3A_AIRLOCK:
-                airlock_session_key = session_id
-                if airlock_session_key is None:
-                    airlock_session_key = self._state.sessions._derive_auto_conversation_session_id(
-                        protocol=protocol,
-                        preset=decision.preset.value,
-                        model=effective_model,
-                        headers=self.headers,
-                        payload=payload,
-                        messages=messages,
-                        system_text=raw_system_text,
-                    )
-                airlock_session, session_lock = self._state.sessions.get_or_create(airlock_session_key)
-                combined_clinical = is_clinical_context(combined_text)
-                clinical_domain = "clinical" if combined_clinical else None
-                request_clinical = combined_clinical
+        with contextlib.ExitStack() as turn_pin_stack:
+            try:
+                if decision.tier == Tier.TIER_3A_AIRLOCK:
+                    airlock_session_key = session_id
+                    if airlock_session_key is None:
+                        airlock_session_key = self._state.sessions._derive_auto_conversation_session_id(
+                            protocol=protocol,
+                            preset=decision.preset.value,
+                            model=effective_model,
+                            headers=self.headers,
+                            payload=payload,
+                            messages=messages,
+                            system_text=raw_system_text,
+                        )
+                    airlock_session, session_lock = self._state.sessions.get_or_create(airlock_session_key)
+                    turn_pin_stack.enter_context(airlock_session.vault.pin_active_turn())
+                    combined_clinical = is_clinical_context(combined_text)
+                    clinical_domain = "clinical" if combined_clinical else None
+                    request_clinical = combined_clinical
 
-                with session_lock:
-                    total_segments = (1 if system_text else 0) + len(outbound_messages)
-                    # Pass 1 (multi-message): detect and register all entities across system + messages
-                    # into the session vault before final masking so later anchored entities propagate
-                    # back to earlier unanchored mentions (e.g., an unanchored name in `system`).
-                    if total_segments > 1:
+                    with session_lock:
+                        total_segments = (1 if system_text else 0) + len(outbound_messages)
+                        # Pass 1 (multi-message): detect and register all entities across system + messages
+                        # into the session vault before final masking so later anchored entities propagate
+                        # back to earlier unanchored mentions (e.g., an unanchored name in `system`).
+                        if total_segments > 1:
+                            if system_text:
+                                p1_sys = airlock_session.mask(
+                                    system_text, domain=clinical_domain, record_qi_turn=False
+                                )
+                                request_clinical = request_clinical or p1_sys.clinical_guard_triggered
+                            for msg in outbound_messages:
+                                p1_res = airlock_session.mask(
+                                    msg["content"], domain=clinical_domain, record_qi_turn=False
+                                )
+                                request_clinical = request_clinical or p1_res.clinical_guard_triggered
+                            if request_clinical:
+                                clinical_domain = "clinical"
+
+                        # Final pass (Pass 2 for multi-message, Pass 1 for single-message):
+                        # mask original texts with the populated vault and combined clinical guard.
+                        all_spans: list[EntitySpan] = []
+                        seen_warnings: set[str] = set()
                         if system_text:
-                            p1_sys = airlock_session.mask(
+                            sys_res = airlock_session.mask(
                                 system_text, domain=clinical_domain, record_qi_turn=False
                             )
-                            request_clinical = request_clinical or p1_sys.clinical_guard_triggered
+                            outbound_system = sys_res.masked_text
+                            request_clinical = request_clinical or sys_res.clinical_guard_triggered
+                            request_has_date_masks = request_has_date_masks or sys_res.date_perturbation_applied
+                            all_spans.extend(sys_res.spans)
+                            for label, count in sys_res.permanent_counts.items():
+                                permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
+                            for label, count in sys_res.entity_counts.items():
+                                rev_cnt = max(0, count - sys_res.permanent_counts.get(label, 0))
+                                if rev_cnt > 0:
+                                    entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
+                            for w in sys_res.warnings:
+                                w_str = f"{w.code}: {w.message}"
+                                if w_str not in seen_warnings:
+                                    seen_warnings.add(w_str)
+                                    warnings.append(w_str)
+
+                        masked_msgs: list[dict[str, str]] = []
                         for msg in outbound_messages:
-                            p1_res = airlock_session.mask(
-                                msg["content"], domain=clinical_domain, record_qi_turn=False
+                            res = airlock_session.mask(
+                                msg["content"],
+                                domain=clinical_domain,
+                                record_qi_turn=(msg["role"] == "user"),
                             )
-                            request_clinical = request_clinical or p1_res.clinical_guard_triggered
-                        if request_clinical:
-                            clinical_domain = "clinical"
+                            masked_msgs.append({"role": msg["role"], "content": res.masked_text})
+                            request_clinical = request_clinical or res.clinical_guard_triggered
+                            request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
+                            all_spans.extend(res.spans)
+                            for label, count in res.permanent_counts.items():
+                                permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
+                            for label, count in res.entity_counts.items():
+                                rev_cnt = max(0, count - res.permanent_counts.get(label, 0))
+                                if rev_cnt > 0:
+                                    entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
+                            for w in res.warnings:
+                                w_str = f"{w.code}: {w.message}"
+                                if w_str not in seen_warnings:
+                                    seen_warnings.add(w_str)
+                                    warnings.append(w_str)
+                        outbound_messages = masked_msgs
 
-                    # Final pass (Pass 2 for multi-message, Pass 1 for single-message):
-                    # mask original texts with the populated vault and combined clinical guard.
-                    all_spans: list[EntitySpan] = []
-                    seen_warnings: set[str] = set()
-                    if system_text:
-                        sys_res = airlock_session.mask(
-                            system_text, domain=clinical_domain, record_qi_turn=False
-                        )
-                        outbound_system = sys_res.masked_text
-                        request_clinical = request_clinical or sys_res.clinical_guard_triggered
-                        request_has_date_masks = request_has_date_masks or sys_res.date_perturbation_applied
-                        all_spans.extend(sys_res.spans)
-                        for label, count in sys_res.permanent_counts.items():
-                            permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
-                        for label, count in sys_res.entity_counts.items():
-                            rev_cnt = max(0, count - sys_res.permanent_counts.get(label, 0))
-                            if rev_cnt > 0:
-                                entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
-                        for w in sys_res.warnings:
-                            w_str = f"{w.code}: {w.message}"
-                            if w_str not in seen_warnings:
-                                seen_warnings.add(w_str)
-                                warnings.append(w_str)
-
-                    masked_msgs: list[dict[str, str]] = []
-                    for msg in outbound_messages:
-                        res = airlock_session.mask(
-                            msg["content"],
-                            domain=clinical_domain,
-                            record_qi_turn=(msg["role"] == "user"),
-                        )
-                        masked_msgs.append({"role": msg["role"], "content": res.masked_text})
-                        request_clinical = request_clinical or res.clinical_guard_triggered
-                        request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
-                        all_spans.extend(res.spans)
-                        for label, count in res.permanent_counts.items():
-                            permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
-                        for label, count in res.entity_counts.items():
-                            rev_cnt = max(0, count - res.permanent_counts.get(label, 0))
-                            if rev_cnt > 0:
-                                entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
-                        for w in res.warnings:
-                            w_str = f"{w.code}: {w.message}"
-                            if w_str not in seen_warnings:
-                                seen_warnings.add(w_str)
-                                warnings.append(w_str)
-                    outbound_messages = masked_msgs
-
-                    if ctrl_settings.custom_strip_terms:
-                        protected = tuple(airlock_session.vault.mask_to_real.keys())
-                        matched_custom_terms: list[str] = []
-                        if outbound_system:
-                            before_sys = outbound_system
-                            outbound_system, s_hits = apply_settings_custom_strip(
-                                outbound_system, ctrl_settings.custom_strip_terms, protected_tokens=protected
-                            )
-                            custom_strip_hits_total += s_hits
-                            if s_hits > 0:
-                                for term in ctrl_settings.custom_strip_terms:
-                                    if term.lower() in before_sys.lower() and term not in matched_custom_terms:
-                                        matched_custom_terms.append(term)
-                        stripped_msgs: list[dict[str, str]] = []
-                        for m in outbound_messages:
-                            before_msg = m["content"]
-                            new_c, m_hits = apply_settings_custom_strip(
-                                before_msg, ctrl_settings.custom_strip_terms, protected_tokens=protected
-                            )
-                            custom_strip_hits_total += m_hits
-                            if m_hits > 0:
-                                for term in ctrl_settings.custom_strip_terms:
-                                    if term.lower() in before_msg.lower() and term not in matched_custom_terms:
-                                        matched_custom_terms.append(term)
-                            stripped_msgs.append({"role": m["role"], "content": new_c})
-                        outbound_messages = stripped_msgs
-                    else:
-                        matched_custom_terms = []
-
-                    # Collect strictly local-only vivid shield items (NEVER sent to audit.jsonl).
-                    seen_hidden: set[tuple[str, str, str, str]] = set()
-                    r2m = airlock_session.vault.real_to_mask
-                    perm_labels = set(airlock_session.config.permanent_strip_labels)
-                    for sp in all_spans:
-                        if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
-                            break
-                        if sp.label == "SECRET" and airlock_session.config.hard_redact_secrets:
-                            item_key = ("SECRET", sp.text, "[SECRET_REDACTED]", "stripped")
-                        elif sp.label in perm_labels:
-                            item_key = (sp.label, sp.text, f"[{sp.label}_REDACTED]", "stripped")
+                        if ctrl_settings.custom_strip_terms:
+                            protected = tuple(airlock_session.vault.mask_to_real.keys())
+                            matched_custom_terms: list[str] = []
+                            if outbound_system:
+                                before_sys = outbound_system
+                                outbound_system, s_hits = apply_settings_custom_strip(
+                                    outbound_system, ctrl_settings.custom_strip_terms, protected_tokens=protected
+                                )
+                                custom_strip_hits_total += s_hits
+                                if s_hits > 0:
+                                    for term in ctrl_settings.custom_strip_terms:
+                                        if term.lower() in before_sys.lower() and term not in matched_custom_terms:
+                                            matched_custom_terms.append(term)
+                            stripped_msgs: list[dict[str, str]] = []
+                            for m in outbound_messages:
+                                before_msg = m["content"]
+                                new_c, m_hits = apply_settings_custom_strip(
+                                    before_msg, ctrl_settings.custom_strip_terms, protected_tokens=protected
+                                )
+                                custom_strip_hits_total += m_hits
+                                if m_hits > 0:
+                                    for term in ctrl_settings.custom_strip_terms:
+                                        if term.lower() in before_msg.lower() and term not in matched_custom_terms:
+                                            matched_custom_terms.append(term)
+                                stripped_msgs.append({"role": m["role"], "content": new_c})
+                            outbound_messages = stripped_msgs
                         else:
-                            mapped_ph = r2m.get(sp.text)
-                            if not mapped_ph:
-                                continue
-                            item_key = (sp.label, sp.text, mapped_ph, "masked")
-                        if item_key not in seen_hidden:
-                            seen_hidden.add(item_key)
-                            try:
-                                shield_hidden_items.append(
-                                    LocalHiddenItem(
-                                        label=item_key[0],
-                                        original=item_key[1],
-                                        placeholder=item_key[2],
-                                        action=item_key[3],  # type: ignore[arg-type]
+                            matched_custom_terms = []
+
+                        # Collect strictly local-only vivid shield items (NEVER sent to audit.jsonl).
+                        seen_hidden: set[tuple[str, str, str, str]] = set()
+                        r2m = airlock_session.vault.real_to_mask
+                        perm_labels = set(airlock_session.config.permanent_strip_labels)
+                        for sp in all_spans:
+                            if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                                break
+                            if sp.label == "SECRET" and airlock_session.config.hard_redact_secrets:
+                                item_key = ("SECRET", sp.text, "[SECRET_REDACTED]", "stripped")
+                            elif sp.label in perm_labels:
+                                item_key = (sp.label, sp.text, f"[{sp.label}_REDACTED]", "stripped")
+                            else:
+                                mapped_ph = r2m.get(sp.text)
+                                if not mapped_ph:
+                                    continue
+                                item_key = (sp.label, sp.text, mapped_ph, "masked")
+                            if item_key not in seen_hidden:
+                                seen_hidden.add(item_key)
+                                try:
+                                    shield_hidden_items.append(
+                                        LocalHiddenItem(
+                                            label=item_key[0],
+                                            original=item_key[1],
+                                            placeholder=item_key[2],
+                                            action=item_key[3],  # type: ignore[arg-type]
+                                        )
                                     )
-                                )
-                            except ContractValidationError:
-                                continue
-                    for term in matched_custom_terms:
-                        if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
-                            break
-                        item_key = ("CUSTOM_REDACTED", term, "[CUSTOM_REDACTED]", "stripped")
-                        if item_key not in seen_hidden:
-                            seen_hidden.add(item_key)
-                            try:
-                                shield_hidden_items.append(
-                                    LocalHiddenItem(
-                                        label="CUSTOM_REDACTED",
-                                        original=term,
-                                        placeholder="[CUSTOM_REDACTED]",
-                                        action="stripped",
+                                except ContractValidationError:
+                                    continue
+                        for term in matched_custom_terms:
+                            if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                                break
+                            item_key = ("CUSTOM_REDACTED", term, "[CUSTOM_REDACTED]", "stripped")
+                            if item_key not in seen_hidden:
+                                seen_hidden.add(item_key)
+                                try:
+                                    shield_hidden_items.append(
+                                        LocalHiddenItem(
+                                            label="CUSTOM_REDACTED",
+                                            original=term,
+                                            placeholder="[CUSTOM_REDACTED]",
+                                            action="stripped",
+                                        )
                                     )
-                                )
-                            except ContractValidationError:
-                                continue
+                                except ContractValidationError:
+                                    continue
 
-                    if request_clinical:
-                        airlock_session._last_turn_clinical = True
+                        if request_clinical:
+                            airlock_session._last_turn_clinical = True
 
-                    # Defense-in-depth outbound leak verification across the COMBINED outbound payload.
-                    combined_outbound_parts: list[str] = []
-                    if outbound_system:
-                        combined_outbound_parts.append(outbound_system)
-                    combined_outbound_parts.extend(
-                        m["content"] for m in outbound_messages if m["content"]
-                    )
-                    combined_outbound = "\n".join(combined_outbound_parts)
-                    if airlock_session.config.strict_outbound_leak_check:
-                        airlock_session.verify_no_outbound_leaks(combined_outbound, all_spans)
-        except AirlockSecurityError as exc:
-            if reservation is not None and reservation.status == "reserved":
-                reservation.release()
-            self._record_audit_safe(
-                request_id=request_id,
-                trace_id=trace_id,
-                decision=decision,
-                outcome="blocked_leak",
-                bytes_outbound=0,
-                actual_cost_usd=0.0,
-                latency_ms=(time.monotonic() - started) * 1000.0,
-                entities_masked_counts=entities_masked_counts,
-                provider_ids=(),
-                warnings=warnings,
-                leak_guard_passed=False,
-                error_code="airlock_leak_blocked",
-                extra_call_meta={"session_id": session_id} if session_id else None,
-            )
-            raise _HttpRequestError(403, "privacy_leak_error", "airlock_leak_blocked", str(exc)) from exc
-        except AirlockError as exc:
-            if reservation is not None and reservation.status == "reserved":
-                reservation.release()
-            self._record_audit_safe(
-                request_id=request_id,
-                trace_id=trace_id,
-                decision=decision,
-                outcome="error",
-                bytes_outbound=0,
-                actual_cost_usd=0.0,
-                latency_ms=(time.monotonic() - started) * 1000.0,
-                entities_masked_counts=entities_masked_counts,
-                provider_ids=(),
-                warnings=warnings,
-                leak_guard_passed=False,
-                error_code="airlock_error",
-                extra_call_meta={"session_id": session_id} if session_id else None,
-            )
-            raise _HttpRequestError(500, "internal_error", "airlock_error", str(exc)) from exc
-
-        bytes_outbound = _estimate_outbound_bytes(
-            decision=decision,
-            model=effective_model,
-            messages=outbound_messages,
-            system=outbound_system,
-        )
-
-        upstream_req = UpstreamRequest(
-            protocol=protocol,
-            request_id=request_id,
-            model=effective_model,
-            messages=tuple(outbound_messages),
-            system=outbound_system,
-            stream=stream,
-            max_tokens=max_tokens,
-            decision=decision,
-            extra_params=extra_params,
-            session_id=session_id,
-        )
-
-        def _settle_and_audit_dispatch_error(
-            exc: Exception,
-            *,
-            outcome: str,
-            error_code: str,
-        ) -> None:
-            dispatched = (
-                (reservation is not None and reservation.dispatched_attempts > 0)
-                or bool(getattr(exc, "_proxy_dispatched", False))
-            )
-            settled_cost = 0.0
-            if reservation is not None and reservation.status == "reserved":
-                if not dispatched:
+                        # Defense-in-depth outbound leak verification across the COMBINED outbound payload.
+                        combined_outbound_parts: list[str] = []
+                        if outbound_system:
+                            combined_outbound_parts.append(outbound_system)
+                        combined_outbound_parts.extend(
+                            m["content"] for m in outbound_messages if m["content"]
+                        )
+                        combined_outbound = "\n".join(combined_outbound_parts)
+                        if airlock_session.config.strict_outbound_leak_check:
+                            airlock_session.verify_no_outbound_leaks(combined_outbound, all_spans)
+            except AirlockSecurityError as exc:
+                if reservation is not None and reservation.status == "reserved":
                     reservation.release()
-                else:
-                    settled_cost = _resolve_settled_cost(
-                        decision=decision,
-                        reservation=reservation,
-                        upstream_res=None,
-                        pricing_map=self._state.availability.pricing,
-                        failed_after_dispatch=True,
-                    )
-                    settled_cost, _ = _commit_reservation_safe(
-                        reservation,
-                        settled_cost,
-                        include_failed_attempts=False,
-                    )
-            elif dispatched and getattr(exc, "_proxy_cost_already_committed", False):
-                settled_cost = float(getattr(exc, "_proxy_actual_cost_usd", 0.0))
-
-            override_bytes = getattr(exc, "_proxy_bytes_outbound", None)
-            audit_bytes = (
-                override_bytes
-                if (
-                    dispatched
-                    and not isinstance(override_bytes, bool)
-                    and isinstance(override_bytes, int)
-                    and override_bytes >= 0
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="blocked_leak",
+                    bytes_outbound=0,
+                    actual_cost_usd=0.0,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=(),
+                    warnings=warnings,
+                    leak_guard_passed=False,
+                    error_code="airlock_leak_blocked",
+                    extra_call_meta={"session_id": session_id} if session_id else None,
                 )
-                else (bytes_outbound if dispatched else 0)
-            )
-            self._record_audit_safe(
-                request_id=request_id,
-                trace_id=trace_id,
+                raise _HttpRequestError(403, "privacy_leak_error", "airlock_leak_blocked", str(exc)) from exc
+            except AirlockError as exc:
+                if reservation is not None and reservation.status == "reserved":
+                    reservation.release()
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="error",
+                    bytes_outbound=0,
+                    actual_cost_usd=0.0,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=(),
+                    warnings=warnings,
+                    leak_guard_passed=False,
+                    error_code="airlock_error",
+                    extra_call_meta={"session_id": session_id} if session_id else None,
+                )
+                raise _HttpRequestError(500, "internal_error", "airlock_error", str(exc)) from exc
+
+            bytes_outbound = _estimate_outbound_bytes(
                 decision=decision,
-                outcome=outcome,
-                bytes_outbound=audit_bytes,
-                actual_cost_usd=settled_cost,
-                latency_ms=(time.monotonic() - started) * 1000.0,
-                entities_masked_counts=entities_masked_counts,
-                provider_ids=(),
-                warnings=warnings,
-                leak_guard_passed=True,
-                error_code=error_code,
-                extra_call_meta={"session_id": session_id} if session_id else None,
+                model=effective_model,
+                messages=outbound_messages,
+                system=outbound_system,
             )
 
-        try:
-            upstream_res = self._state.dispatcher.dispatch(upstream_req)
-        except EgressBlockedError as exc:
-            _settle_and_audit_dispatch_error(
-                exc, outcome="blocked_policy", error_code="upstream_egress_blocked"
-            )
-            raise _HttpRequestError(403, "privacy_policy_error", "upstream_egress_blocked", str(exc)) from exc
-        except (
-            BudgetExceededError,
-            UnknownPricingError,
-            SpendError,
-        ) as exc:
-            _settle_and_audit_dispatch_error(
-                exc, outcome="blocked_budget", error_code="spend_blocked"
-            )
-            raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
-        except ContractValidationError as exc:
-            _settle_and_audit_dispatch_error(
-                exc, outcome="error", error_code="invalid_upstream_request"
-            )
-            raise _HttpRequestError(400, "invalid_request_error", "invalid_upstream_request", str(exc)) from exc
-        except UpstreamUnavailableError as exc:
-            _settle_and_audit_dispatch_error(
-                exc, outcome="unavailable", error_code="upstream_unavailable"
-            )
-            raise _HttpRequestError(503, "service_unavailable", "upstream_unavailable", str(exc)) from exc
-        except Exception as exc:
-            _settle_and_audit_dispatch_error(
-                exc, outcome="error", error_code="upstream_dispatch_error"
-            )
-            raise _HttpRequestError(502, "upstream_error", "upstream_dispatch_error", str(exc)) from exc
-
-        if (
-            upstream_res.bytes_outbound is not None
-            and not isinstance(upstream_res.bytes_outbound, bool)
-            and isinstance(upstream_res.bytes_outbound, int)
-            and upstream_res.bytes_outbound >= 0
-        ):
-            bytes_outbound = upstream_res.bytes_outbound
-
-        privacy_headers = {
-            "X-Privacy-Tier": decision.tier.value,
-            "X-Privacy-Preset": decision.preset.value,
-            "X-Privacy-Sensitivity": decision.detected_sensitivity.value,
-            "X-Privacy-Request-Id": request_id,
-            "X-Privacy-Trace-Id": trace_id,
-            "X-Privacy-Egress-Bytes": str(bytes_outbound),
-            "X-Privacy-Entities-Masked": str(sum(entities_masked_counts.values())),
-        }
-
-        if shield_hidden_items:
-            self._state.shield_event_log.record(
-                product="connector",
-                summary=(
-                    f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
-                ),
-                model=upstream_res.model or effective_model,
-                bytes_outbound=bytes_outbound,
-                hidden_items=tuple(shield_hidden_items),
-                event_id=trace_id,
+            upstream_req = UpstreamRequest(
+                protocol=protocol,
+                request_id=request_id,
+                model=effective_model,
+                messages=tuple(outbound_messages),
+                system=outbound_system,
+                stream=stream,
+                max_tokens=max_tokens,
+                decision=decision,
+                extra_params=extra_params,
+                session_id=session_id,
             )
 
-        extra_audit_meta: dict[str, Any] = {}
-        if session_id:
-            extra_audit_meta["session_id"] = session_id
-        if permanently_removed_counts:
-            extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
-        if custom_strip_hits_total > 0:
-            extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
+            def _settle_and_audit_dispatch_error(
+                exc: Exception,
+                *,
+                outcome: str,
+                error_code: str,
+            ) -> None:
+                dispatched = (
+                    (reservation is not None and reservation.dispatched_attempts > 0)
+                    or bool(getattr(exc, "_proxy_dispatched", False))
+                )
+                settled_cost = 0.0
+                if reservation is not None and reservation.status == "reserved":
+                    if not dispatched:
+                        reservation.release()
+                    else:
+                        settled_cost = _resolve_settled_cost(
+                            decision=decision,
+                            reservation=reservation,
+                            upstream_res=None,
+                            pricing_map=self._state.availability.pricing,
+                            failed_after_dispatch=True,
+                        )
+                        settled_cost, _ = _commit_reservation_safe(
+                            reservation,
+                            settled_cost,
+                            include_failed_attempts=False,
+                        )
+                elif dispatched and getattr(exc, "_proxy_cost_already_committed", False):
+                    settled_cost = float(getattr(exc, "_proxy_actual_cost_usd", 0.0))
 
-        if stream:
-            if protocol == "openai":
-                self._stream_openai_response(
+                override_bytes = getattr(exc, "_proxy_bytes_outbound", None)
+                audit_bytes = (
+                    override_bytes
+                    if (
+                        dispatched
+                        and not isinstance(override_bytes, bool)
+                        and isinstance(override_bytes, int)
+                        and override_bytes >= 0
+                    )
+                    else (bytes_outbound if dispatched else 0)
+                )
+                self._record_audit_safe(
                     request_id=request_id,
                     trace_id=trace_id,
-                    started=started,
                     decision=decision,
-                    upstream_res=upstream_res,
-                    airlock_session=airlock_session,
-                    session_lock=session_lock,
-                    request_clinical=request_clinical,
-                    bytes_outbound=bytes_outbound,
+                    outcome=outcome,
+                    bytes_outbound=audit_bytes,
+                    actual_cost_usd=settled_cost,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
                     entities_masked_counts=entities_masked_counts,
+                    provider_ids=(),
                     warnings=warnings,
-                    privacy_headers=privacy_headers,
-                    reservation=reservation,
-                    extra_call_meta=extra_audit_meta or None,
+                    leak_guard_passed=True,
+                    error_code=error_code,
+                    extra_call_meta={"session_id": session_id} if session_id else None,
                 )
-            else:
-                self._stream_anthropic_response(
-                    request_id=request_id,
-                    trace_id=trace_id,
-                    started=started,
-                    decision=decision,
-                    upstream_res=upstream_res,
-                    airlock_session=airlock_session,
-                    session_lock=session_lock,
-                    request_clinical=request_clinical,
-                    bytes_outbound=bytes_outbound,
-                    entities_masked_counts=entities_masked_counts,
-                    warnings=warnings,
-                    privacy_headers=privacy_headers,
-                    reservation=reservation,
-                    extra_call_meta=extra_audit_meta or None,
-                )
-            return
 
-        # Non-streaming response re-hydration (synchronized per-session).
-        final_text = upstream_res.content
-        if airlock_session is not None and final_text:
-            assert session_lock is not None
-            with session_lock:
-                skip_da = request_clinical or (
-                    is_clinical_context(final_text) and not request_has_date_masks
+            try:
+                upstream_res = self._state.dispatcher.dispatch(upstream_req)
+            except EgressBlockedError as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="blocked_policy", error_code="upstream_egress_blocked"
                 )
-                rehydrator = airlock_session.new_stream_rehydrator(exclude_date_amount=skip_da)
-                final_text = rehydrator.feed(final_text) + rehydrator.finish()
+                raise _HttpRequestError(403, "privacy_policy_error", "upstream_egress_blocked", str(exc)) from exc
+            except (
+                BudgetExceededError,
+                UnknownPricingError,
+                SpendError,
+            ) as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="blocked_budget", error_code="spend_blocked"
+                )
+                raise _HttpRequestError(402, "budget_error", "spend_blocked", str(exc)) from exc
+            except ContractValidationError as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="error", error_code="invalid_upstream_request"
+                )
+                raise _HttpRequestError(400, "invalid_request_error", "invalid_upstream_request", str(exc)) from exc
+            except UpstreamUnavailableError as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="unavailable", error_code="upstream_unavailable"
+                )
+                raise _HttpRequestError(503, "service_unavailable", "upstream_unavailable", str(exc)) from exc
+            except Exception as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="error", error_code="upstream_dispatch_error"
+                )
+                raise _HttpRequestError(502, "upstream_error", "upstream_dispatch_error", str(exc)) from exc
+
+            if (
+                upstream_res.bytes_outbound is not None
+                and not isinstance(upstream_res.bytes_outbound, bool)
+                and isinstance(upstream_res.bytes_outbound, int)
+                and upstream_res.bytes_outbound >= 0
+            ):
+                bytes_outbound = upstream_res.bytes_outbound
+
+            privacy_headers = {
+                "X-Privacy-Tier": decision.tier.value,
+                "X-Privacy-Preset": decision.preset.value,
+                "X-Privacy-Sensitivity": decision.detected_sensitivity.value,
+                "X-Privacy-Request-Id": request_id,
+                "X-Privacy-Trace-Id": trace_id,
+                "X-Privacy-Egress-Bytes": str(bytes_outbound),
+                "X-Privacy-Entities-Masked": str(sum(entities_masked_counts.values())),
+            }
+
+            if shield_hidden_items:
+                self._state.shield_event_log.record(
+                    product="connector",
+                    summary=(
+                        f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
+                    ),
+                    model=upstream_res.model or effective_model,
+                    bytes_outbound=bytes_outbound,
+                    hidden_items=tuple(shield_hidden_items),
+                    event_id=trace_id,
+                )
+
+            extra_audit_meta: dict[str, Any] = {}
+            if session_id:
+                extra_audit_meta["session_id"] = session_id
+            if permanently_removed_counts:
+                extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
+            if custom_strip_hits_total > 0:
+                extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
+
+            if stream:
+                if protocol == "openai":
+                    self._stream_openai_response(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        started=started,
+                        decision=decision,
+                        upstream_res=upstream_res,
+                        airlock_session=airlock_session,
+                        session_lock=session_lock,
+                        request_clinical=request_clinical,
+                        bytes_outbound=bytes_outbound,
+                        entities_masked_counts=entities_masked_counts,
+                        warnings=warnings,
+                        privacy_headers=privacy_headers,
+                        reservation=reservation,
+                        extra_call_meta=extra_audit_meta or None,
+                        on_rehydrator_ready=turn_pin_stack.close,
+                    )
+                else:
+                    self._stream_anthropic_response(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        started=started,
+                        decision=decision,
+                        upstream_res=upstream_res,
+                        airlock_session=airlock_session,
+                        session_lock=session_lock,
+                        request_clinical=request_clinical,
+                        bytes_outbound=bytes_outbound,
+                        entities_masked_counts=entities_masked_counts,
+                        warnings=warnings,
+                        privacy_headers=privacy_headers,
+                        reservation=reservation,
+                        extra_call_meta=extra_audit_meta or None,
+                        on_rehydrator_ready=turn_pin_stack.close,
+                    )
+                return
+
+            # Non-streaming response re-hydration (synchronized per-session).
+            final_text = upstream_res.content
+            if airlock_session is not None and final_text:
+                assert session_lock is not None
+                with session_lock:
+                    skip_da = request_clinical or (
+                        is_clinical_context(final_text) and not request_has_date_masks
+                    )
+                    rehydrator = airlock_session.new_stream_rehydrator(exclude_date_amount=skip_da)
+                    final_text = rehydrator.feed(final_text) + rehydrator.finish()
 
         actual_cost = _resolve_settled_cost(
             decision=decision,
@@ -8875,6 +8916,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         privacy_headers: Mapping[str, str],
         reservation: Reservation | None,
         extra_call_meta: Mapping[str, Any] | None = None,
+        on_rehydrator_ready: Callable[[], None] | None = None,
     ) -> None:
         created = int(time.time())
         cmpl_id = f"chatcmpl-{request_id}"
@@ -8886,6 +8928,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 rehydrator = airlock_session.new_stream_rehydrator(
                     exclude_date_amount=request_clinical
                 )
+        if on_rehydrator_ready is not None:
+            on_rehydrator_ready()
         outcome = "ok"
         error_code: str | None = None
         headers_sent = False
@@ -8998,6 +9042,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         privacy_headers: Mapping[str, str],
         reservation: Reservation | None,
         extra_call_meta: Mapping[str, Any] | None = None,
+        on_rehydrator_ready: Callable[[], None] | None = None,
     ) -> None:
         msg_id = f"msg_{request_id}"
         model_name = upstream_res.model or decision.selected_model or "default"
@@ -9082,6 +9127,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     {"type": "content_block_stop", "index": block_idx},
                     event="content_block_stop",
                 )
+
+            if on_rehydrator_ready is not None:
+                on_rehydrator_ready()
 
             self._write_sse(
                 {

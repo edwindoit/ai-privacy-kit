@@ -33,6 +33,7 @@ Hardened P1 safety guarantees:
 from __future__ import annotations
 
 import bisect
+import contextlib
 import datetime as _dt
 import errno
 import hashlib
@@ -103,9 +104,6 @@ TYPED_TOKEN_RE = re.compile(
 )
 _TYPED_TOKEN_PARTS_RE = re.compile(
     r"^<<(PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_([0-9a-f]{6,16})_([1-9]\d{0,4})>>$"
-)
-_SESSION_HMAC_TOKEN_RE = re.compile(
-    r"^<<(PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_([0-9a-f]{8,16})>>$"
 )
 
 RANDOM_ENTITY_ID_MIN = 1000
@@ -1897,17 +1895,25 @@ class SessionVault:
         self._reserved_literals: set[str] = set()
         # Monotonic counter bumped whenever entries are evicted/removed (keeps AirlockSession index synced).
         self._eviction_epoch: int = 0
+        # Active-turn LRU pinning: reference-counted per real_val + thread-local active pin stack.
+        self._pinned_refcounts: dict[str, int] = {}
+        self._thread_pins = threading.local()
 
-        # Session-specific randomized synthetic pools for plausible_surrogate mode.
-        self._person_pool = _session_permuted_pool(
-            _SYNTH_PERSONS, session_id, "PERSON", session_nonce=self.session_nonce
-        )
-        self._org_pool = _session_permuted_pool(
-            _SYNTH_ORGS, session_id, "ORG", session_nonce=self.session_nonce
-        )
-        self._loc_pool = _session_permuted_pool(
-            _SYNTH_LOCS, session_id, "LOC", session_nonce=self.session_nonce
-        )
+        # Session-specific randomized synthetic pools (needed only for random_opaque + plausible_surrogate).
+        if self.mode == "plausible_surrogate" and self.token_id_mode != "session_hmac":
+            self._person_pool: list[str] = _session_permuted_pool(
+                _SYNTH_PERSONS, session_id, "PERSON", session_nonce=self.session_nonce
+            )
+            self._org_pool: list[str] = _session_permuted_pool(
+                _SYNTH_ORGS, session_id, "ORG", session_nonce=self.session_nonce
+            )
+            self._loc_pool: list[str] = _session_permuted_pool(
+                _SYNTH_LOCS, session_id, "LOC", session_nonce=self.session_nonce
+            )
+        else:
+            self._person_pool = []
+            self._org_pool = []
+            self._loc_pool = []
 
     def __repr__(self) -> str:
         return (
@@ -1955,6 +1961,18 @@ class SessionVault:
         return hmac.new(
             self._session_hmac_key,
             f"{label}\x00{canonical_val}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _derive_session_hmac_hex_attempt(
+        self, label: str, canonical_val: str, attempt: int
+    ) -> str:
+        """Domain-separated HMAC-SHA256 re-derivation when a hex tag contains `canonical_val`."""
+        if self._session_hmac_key is None:
+            raise AirlockSecurityError("SessionVault has no ephemeral HMAC key for session_hmac mode.")
+        return hmac.new(
+            self._session_hmac_key,
+            f"retry\x00{attempt}\x00{label}\x00{canonical_val}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
 
@@ -2009,26 +2027,106 @@ class SessionVault:
             cand = f"{label[:4].lower()}_{tag}_{num_a % 10000:04d}"[:MAX_MASK_LEN]
         return cand
 
+    def _current_pin_stack(self) -> list[set[str]]:
+        stack: list[set[str]] | None = getattr(self._thread_pins, "stack", None)
+        if stack is None:
+            stack = []
+            self._thread_pins.stack = stack
+        return stack
+
+    def _pin_key_locked(self, real_val: str) -> None:
+        if self.max_entries is None:
+            return
+        stack: list[set[str]] | None = getattr(self._thread_pins, "stack", None)
+        if not stack:
+            return
+        for pin_set in stack:
+            if real_val not in pin_set:
+                pin_set.add(real_val)
+                self._pinned_refcounts[real_val] = self._pinned_refcounts.get(real_val, 0) + 1
+
+    def _evict_key_locked(self, real_val: str) -> bool:
+        """Remove one `real_val` entry while preserving bijective and random-ID invariants."""
+        old_mask = self._real_to_mask.pop(real_val, None)
+        if old_mask is None:
+            return False
+        self._mask_to_real.pop(old_mask, None)
+        self._real_to_label.pop(real_val, None)
+        m = _TYPED_TOKEN_PARTS_RE.fullmatch(old_mask)
+        if m is not None and m.group(2) == self.session_nonce:
+            num = int(m.group(3))
+            used_set = self._used_ids.get(m.group(1))
+            if used_set is not None:
+                used_set.discard(num)
+        return True
+
     def _evict_lru_batch_locked(self) -> int:
-        """Evict oldest 10% (`max(1, max_entries // 10)`) entries when at bounded LRU capacity."""
+        """Evict oldest 10% (`max(1, max_entries // 10)`) unpinned entries when at capacity."""
         if self.max_entries is None or len(self._real_to_mask) < self.max_entries:
             return 0
         evict_count = max(1, self.max_entries // 10)
+        to_evict: list[str] = []
+        for real_val in self._real_to_mask:
+            if self._pinned_refcounts.get(real_val, 0) == 0:
+                to_evict.append(real_val)
+                if len(to_evict) >= evict_count:
+                    break
         removed = 0
-        for _ in range(min(evict_count, len(self._real_to_mask))):
-            old_real, old_mask = self._real_to_mask.popitem(last=False)
-            self._mask_to_real.pop(old_mask, None)
-            self._real_to_label.pop(old_real, None)
-            m = _TYPED_TOKEN_PARTS_RE.fullmatch(old_mask)
-            if m is not None and m.group(2) == self.session_nonce:
-                num = int(m.group(3))
-                used_set = self._used_ids.get(m.group(1))
-                if used_set is not None:
-                    used_set.discard(num)
-            removed += 1
+        for real_val in to_evict:
+            if self._evict_key_locked(real_val):
+                removed += 1
         if removed:
             self._eviction_epoch += 1
         return removed
+
+    def _trim_to_max_entries_locked(self) -> int:
+        """Trim oldest unpinned entries until size <= max_entries (or none remain unpinned)."""
+        if self.max_entries is None or len(self._real_to_mask) <= self.max_entries:
+            return 0
+        excess = len(self._real_to_mask) - self.max_entries
+        to_evict: list[str] = []
+        for real_val in self._real_to_mask:
+            if self._pinned_refcounts.get(real_val, 0) == 0:
+                to_evict.append(real_val)
+                if len(to_evict) >= excess:
+                    break
+        removed = 0
+        for real_val in to_evict:
+            if self._evict_key_locked(real_val):
+                removed += 1
+        if removed:
+            self._eviction_epoch += 1
+        return removed
+
+    @contextlib.contextmanager
+    def pin_active_turn(self) -> Iterator[None]:
+        """Defer LRU eviction of entries touched/minted during the active turn.
+
+        Safe for nested and concurrent turns on the same `SessionVault`: each active
+        turn owns an independent pin set backed by per-entry reference counts, and
+        exiting trims any excess unpinned entries cleanly back down to `max_entries`.
+        """
+        if self.max_entries is None:
+            yield
+            return
+        pin_set: set[str] = set()
+        stack = self._current_pin_stack()
+        stack.append(pin_set)
+        try:
+            yield
+        finally:
+            try:
+                stack.remove(pin_set)
+            except ValueError:
+                pass
+            with self._lock:
+                for real_val in pin_set:
+                    rc = self._pinned_refcounts.get(real_val, 0)
+                    if rc <= 1:
+                        self._pinned_refcounts.pop(real_val, None)
+                    else:
+                        self._pinned_refcounts[real_val] = rc - 1
+                self._trim_to_max_entries_locked()
 
     def _generate_surrogate(self, label: str, idx: int, original: str) -> str:
         with self._lock:
@@ -2141,14 +2239,24 @@ class SessionVault:
         used.add(cand)
         return cand
 
-    def _is_valid_new_mask_locked(self, val: str, mask: str) -> bool:
-        return (
-            mask != val
-            and (len(val) < 4 or val.casefold() not in mask.casefold())
-            and mask not in self._mask_to_real
-            and mask not in self._real_to_mask
-            and mask not in self._reserved_literals
-        )
+    def _is_valid_new_mask_locked(
+        self, val: str, mask: str, *, suffix_tag: str | None = None
+    ) -> bool:
+        if mask == val:
+            return False
+        if (
+            mask in self._mask_to_real
+            or mask in self._real_to_mask
+            or mask in self._reserved_literals
+        ):
+            return False
+        if len(val) >= 4:
+            if self.mode == "typed_token":
+                if suffix_tag is not None and val.casefold() in suffix_tag.casefold():
+                    return False
+            elif val.casefold() in mask.casefold():
+                return False
+        return True
 
     def get_or_create(self, raw_value: str, label: str) -> str:
         """Bind `raw_value` to a bijective session-scoped mask (or return existing mask)."""
@@ -2162,18 +2270,33 @@ class SessionVault:
             if val in self._real_to_mask:
                 if self.max_entries is not None:
                     self._real_to_mask.move_to_end(val)
+                    self._pin_key_locked(val)
                 return self._real_to_mask[val]
 
             if self.token_id_mode == "session_hmac":
                 if self.mode == "typed_token":
-                    digest = self._derive_session_hmac_hex(label, val)
+                    val_cf = val.casefold()
+                    check_hex_sub = len(val) >= 4
                     mask: str | None = None
-                    for hex_len in SESSION_HMAC_HEX_LENGTHS:
-                        cand = f"<<{label}_{digest[:hex_len]}>>"
-                        if len(cand) > MAX_MASK_LEN:
-                            cand = f"<<{label[:4]}_{digest[:hex_len]}>>"[:MAX_MASK_LEN]
-                        if self._is_valid_new_mask_locked(val, cand):
-                            mask = cand
+                    for attempt in range(16):
+                        digest = (
+                            self._derive_session_hmac_hex(label, val)
+                            if attempt == 0
+                            else self._derive_session_hmac_hex_attempt(label, val, attempt)
+                        )
+                        saw_hex_substring = False
+                        for hex_len in SESSION_HMAC_HEX_LENGTHS:
+                            hex_tag = digest[:hex_len]
+                            if check_hex_sub and val_cf in hex_tag.casefold():
+                                saw_hex_substring = True
+                                break
+                            cand = f"<<{label}_{hex_tag}>>"
+                            if len(cand) > MAX_MASK_LEN:
+                                cand = f"<<{label[:4]}_{hex_tag}>>"[:MAX_MASK_LEN]
+                            if self._is_valid_new_mask_locked(val, cand, suffix_tag=hex_tag):
+                                mask = cand
+                                break
+                        if mask is not None or not saw_hex_substring:
                             break
                     if mask is None:
                         raise AirlockSecurityError(
@@ -2195,9 +2318,11 @@ class SessionVault:
                     self._counters[label] = self._counters.get(label, 0) + 1
             else:
                 while True:
+                    suffix_tag: str | None = None
                     if self.mode == "typed_token":
                         idx = self._allocate_random_id_locked(label)
                         self._counters[label] = self._counters.get(label, 0) + 1
+                        suffix_tag = str(idx)
                         mask = f"<<{label}_{self.session_nonce}_{idx}>>"
                         if len(mask) > MAX_MASK_LEN:
                             mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
@@ -2206,16 +2331,18 @@ class SessionVault:
                         self._counters[label] = idx
                         mask = self._generate_surrogate(label, idx, val)
                     # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
-                    if self._is_valid_new_mask_locked(val, mask):
+                    if self._is_valid_new_mask_locked(val, mask, suffix_tag=suffix_tag):
                         break
 
-            # Enforce bounded LRU capacity (batch-evict oldest 10%) only after candidate succeeds.
+            # Enforce bounded LRU capacity (batch-evict oldest 10% unpinned) only after candidate succeeds.
             if self.max_entries is not None and len(self._real_to_mask) >= self.max_entries:
                 self._evict_lru_batch_locked()
 
             self._real_to_mask[val] = mask
             self._mask_to_real[mask] = val
             self._real_to_label[val] = label
+            if self.max_entries is not None:
+                self._pin_key_locked(val)
             return mask
 
     def remove_masks(self, masks: Iterable[str]) -> int:
@@ -2244,6 +2371,7 @@ class SessionVault:
             real_val = self._mask_to_real.get(mask)
             if real_val is not None and self.max_entries is not None and real_val in self._real_to_mask:
                 self._real_to_mask.move_to_end(real_val)
+                self._pin_key_locked(real_val)
             return real_val
 
     def lookup_mask(self, real_value: str) -> str | None:
@@ -2251,6 +2379,7 @@ class SessionVault:
             mask_val = self._real_to_mask.get(real_value)
             if mask_val is not None and self.max_entries is not None:
                 self._real_to_mask.move_to_end(real_value)
+                self._pin_key_locked(real_value)
             return mask_val
 
     def to_payload_dict(self) -> dict[str, Any]:
@@ -3216,7 +3345,9 @@ class AirlockSession:
             with self.vault._lock:
                 r2l = dict(self.vault._real_to_label)
             for real_val in sorted(set(candidates), key=len, reverse=True):
-                label = r2l.get(real_val, "PERSON")
+                label = r2l.get(real_val)
+                if label is None:
+                    continue
                 pat = self._vault_pat_cache.get(real_val)
                 if pat is None:
                     if real_val[0].isalnum() and real_val[-1].isalnum():
@@ -3358,29 +3489,30 @@ class AirlockSession:
         counts: dict[str, int] = {}
         perm_counts: dict[str, int] = {}
         last = 0
-        for sp in filtered:
-            parts.append(text[last : sp.start])
-            if sp.label == "SECRET" and self.config.hard_redact_secrets:
-                replacement = "[SECRET_REDACTED]"
-                perm_counts["SECRET"] = perm_counts.get("SECRET", 0) + 1
-            elif sp.label in perm_labels:
-                replacement = f"[{sp.label}_REDACTED]"
-                perm_counts[sp.label] = perm_counts.get(sp.label, 0) + 1
-            else:
-                replacement = self.vault.get_or_create(sp.text, sp.label)
-            parts.append(replacement)
-            counts[sp.label] = counts.get(sp.label, 0) + 1
-            last = sp.end
-        parts.append(text[last:])
-        masked_text = "".join(parts)
+        with self.vault.pin_active_turn():
+            for sp in filtered:
+                parts.append(text[last : sp.start])
+                if sp.label == "SECRET" and self.config.hard_redact_secrets:
+                    replacement = "[SECRET_REDACTED]"
+                    perm_counts["SECRET"] = perm_counts.get("SECRET", 0) + 1
+                elif sp.label in perm_labels:
+                    replacement = f"[{sp.label}_REDACTED]"
+                    perm_counts[sp.label] = perm_counts.get(sp.label, 0) + 1
+                else:
+                    replacement = self.vault.get_or_create(sp.text, sp.label)
+                parts.append(replacement)
+                counts[sp.label] = counts.get(sp.label, 0) + 1
+                last = sp.end
+            parts.append(text[last:])
+            masked_text = "".join(parts)
 
-        with self._lock:
-            self._last_turn_clinical = clinical
-            self._last_turn_has_date_masks = bool(counts.get("DATE", 0) and allow_dates)
+            with self._lock:
+                self._last_turn_clinical = clinical
+                self._last_turn_has_date_masks = bool(counts.get("DATE", 0) and allow_dates)
 
-        # Defense-in-depth: independent redactor + percent-decoded URL secret leak guard.
-        if self.config.strict_outbound_leak_check:
-            self.verify_no_outbound_leaks(masked_text, filtered)
+            # Defense-in-depth: independent redactor + percent-decoded URL secret leak guard.
+            if self.config.strict_outbound_leak_check:
+                self.verify_no_outbound_leaks(masked_text, filtered)
 
         warnings: list[QuasiIdentifierWarning] = []
         if clinical:

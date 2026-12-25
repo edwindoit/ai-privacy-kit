@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import email.message
 import hashlib
 import http.client
 import http.server
@@ -51,7 +52,9 @@ from gateway.core.proxy import (  # noqa: E402
     UpstreamEndpoint,
     UpstreamRequest,
     UpstreamResult,
+    _SessionEntry,
     _SessionStore,
+    _lookup_header_ci,
     load_bearer_token,
     parse_strict_json,
     resolve_preset_and_model,
@@ -7955,8 +7958,8 @@ class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
                 system_text=None,
             )
         )
-        # Non-empty system prompt DOES permit short first_user_msg derivation.
-        self.assertIsNotNone(
+        # Non-empty boilerplate system prompt MUST NOT bypass MIN_AUTO_PREFIX_USER_CHARS for short greetings!
+        self.assertIsNone(
             store._derive_auto_conversation_session_id(
                 protocol="anthropic",
                 preset="safe-frontier",
@@ -8092,6 +8095,418 @@ class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
         self.assertEqual(s_post_upd.vault.token_id_mode, "session_hmac")
         self.assertEqual(s_post_upd.vault.max_entries, 25)
         self.assertNotIn(store._conv_hmac_key.hex(), repr(store))
+        self.assertFalse(hasattr(_SessionEntry, "last_accessed"))
+
+    def test_anthropic_metadata_user_id_session_scoping_and_static_uid_isolation(self) -> None:
+        tok_person_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
+        disp = _RecordingDispatcher()
+        ledger_path = self.root / "anth_uid_scope.jsonl"
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=ledger_path)
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=disp) as srv:
+            # 1. Claude Code `_session_<id>` format: reuses session across turns; distinct session_id -> unlinkable.
+            cc_a = "user_abcdef_account_1111_session_abc"
+            cc_b = "user_abcdef_account_1111_session_def"
+            for msg_text, uid in (
+                ("Client: Clara Vance (clara.vance@example.org) sprint kickoff.", cc_a),
+                ("Different message mentioning Clara Vance in same session.", cc_a),
+                ("Client: Clara Vance (clara.vance@example.org) sprint kickoff.", cc_b),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/messages",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/claude-sonnet",
+                            "max_tokens": 256,
+                            "metadata": {"user_id": uid},
+                            "messages": [{"role": "user", "content": msg_text}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            t_cc_a1 = tok_person_re.findall(disp.requests[0].messages[0]["content"])[0]
+            t_cc_a2 = tok_person_re.findall(disp.requests[1].messages[0]["content"])[0]
+            t_cc_b = tok_person_re.findall(disp.requests[2].messages[0]["content"])[0]
+            self.assertEqual(t_cc_a1, t_cc_a2)
+            self.assertNotEqual(t_cc_a1, t_cc_b)
+
+            # 2. JSON object `metadata.user_id` with non-empty `"session_id"` acts as session discriminator;
+            #    JSON without `"session_id"` falls through to prefix + static uid scoping.
+            json_s1 = json.dumps({"device_id": "d1", "account_uuid": "a1", "session_id": "s-one"})
+            json_s2 = json.dumps({"device_id": "d1", "account_uuid": "a1", "session_id": "s-two"})
+            json_no_sid = json.dumps({"device_id": "d1", "account_uuid": "a1"})
+            for msg_text, uid in (
+                ("Client: Clara Vance (clara.vance@example.org) json turn one.", json_s1),
+                ("Follow-up for Clara Vance on json s-one.", json_s1),
+                ("Client: Clara Vance (clara.vance@example.org) json turn one.", json_s2),
+                ("Client: Clara Vance (clara.vance@example.org) chat alpha no sid.", json_no_sid),
+                ("Client: Clara Vance (clara.vance@example.org) chat beta no sid.", json_no_sid),
+            ):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/messages",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/claude-sonnet",
+                            "max_tokens": 256,
+                            "metadata": {"user_id": uid},
+                            "messages": [{"role": "user", "content": msg_text}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            t_js1_a = tok_person_re.findall(disp.requests[3].messages[0]["content"])[0]
+            t_js1_b = tok_person_re.findall(disp.requests[4].messages[0]["content"])[0]
+            t_js2 = tok_person_re.findall(disp.requests[5].messages[0]["content"])[0]
+            t_jnosid_a = tok_person_re.findall(disp.requests[6].messages[0]["content"])[0]
+            t_jnosid_b = tok_person_re.findall(disp.requests[7].messages[0]["content"])[0]
+            self.assertEqual(t_js1_a, t_js1_b)
+            self.assertNotEqual(t_js1_a, t_js2)
+            self.assertNotEqual(t_jnosid_a, t_jnosid_b)
+
+            # 3. Static `metadata.user_id = "user_42"` (no session discriminator):
+            #    - Two DIFFERENT first user messages -> TWO distinct unlinkable sessions!
+            #    - Two turns of the SAME conversation -> REUSES session (byte-identical Turn 1 prefix)!
+            #    - Different static `metadata.user_id = "user_99"` with the SAME first message ->
+            #      TWO distinct unlinkable sessions!
+            chat1_u1 = "Draft board update for Clara Vance (clara.vance@example.org) on Q3 targets."
+            chat2_u1 = "Prepare hiring memo for Clara Vance (clara.vance@example.org) on Q4 roles."
+
+            st_c1_t1, _, raw_c1_t1 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "metadata": {"user_id": "user_42"},
+                        "messages": [{"role": "user", "content": chat1_u1}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_c1_t1, 200, raw_c1_t1.decode("utf-8"))
+            c1_a1 = json.loads(raw_c1_t1.decode("utf-8"))["content"][0]["text"]
+
+            st_c1_t2, _, raw_c1_t2 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "metadata": {"user_id": "user_42"},
+                        "messages": [
+                            {"role": "user", "content": chat1_u1},
+                            {"role": "assistant", "content": c1_a1},
+                            {"role": "user", "content": "Confirm Clara Vance approved the Q3 schedule."},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_c1_t2, 200, raw_c1_t2.decode("utf-8"))
+
+            st_c2, _, raw_c2 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "metadata": {"user_id": "user_42"},
+                        "messages": [{"role": "user", "content": chat2_u1}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_c2, 200, raw_c2.decode("utf-8"))
+
+            st_u99, _, raw_u99 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/messages",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 256,
+                        "metadata": {"user_id": "user_99"},
+                        "messages": [{"role": "user", "content": chat1_u1}],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_u99, 200, raw_u99.decode("utf-8"))
+
+            req_u42_c1_t1 = disp.requests[8]
+            req_u42_c1_t2 = disp.requests[9]
+            req_u42_c2 = disp.requests[10]
+            req_u99_c1 = disp.requests[11]
+
+            # Same conversation with user_42 -> byte-identical Turn 1 prefix and same token!
+            self.assertEqual(
+                req_u42_c1_t1.messages[0]["content"],
+                req_u42_c1_t2.messages[0]["content"],
+            )
+            t_u42_c1 = tok_person_re.findall(req_u42_c1_t1.messages[0]["content"])[0]
+            t_u42_c1_t2_u2 = tok_person_re.findall(req_u42_c1_t2.messages[2]["content"])[0]
+            t_u42_c2 = tok_person_re.findall(req_u42_c2.messages[0]["content"])[0]
+            t_u99_c1 = tok_person_re.findall(req_u99_c1.messages[0]["content"])[0]
+
+            self.assertEqual(t_u42_c1, t_u42_c1_t2_u2)
+            # Different conversation of same static user_42 -> distinct unlinkable session!
+            self.assertNotEqual(t_u42_c1, t_u42_c2)
+            # Same first message for different static users (user_42 vs user_99) -> distinct unlinkable sessions!
+            self.assertNotEqual(t_u42_c1, t_u99_c1)
+
+            # Raw user_ids never appear in session keys or audit ledger.
+            keys_joined = " ".join(srv._state.sessions._sessions.keys())
+            ledger_text = ledger_path.read_text(encoding="utf-8")
+            for raw_uid in ("user_42", "user_99", cc_a, cc_b):
+                self.assertNotIn(raw_uid, keys_joined)
+                self.assertNotIn(raw_uid, ledger_text)
+
+    def test_boilerplate_system_prompt_short_greeting_never_collapses_sessions(self) -> None:
+        tok_person_re = re.compile(r"<<PERSON_[0-9a-f]{8,16}>>")
+        disp = _RecordingDispatcher()
+        cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "short_sys.jsonl")
+
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=disp) as srv:
+            fixed_system = "You are a helpful advisor assisting Clara Vance (clara.vance@example.org)."
+            for _ in range(2):
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/messages",
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/claude-sonnet",
+                            "max_tokens": 128,
+                            "system": fixed_system,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st, 200, raw.decode("utf-8"))
+
+            self.assertIsNotNone(disp.requests[0].system)
+            self.assertIsNotNone(disp.requests[1].system)
+            t1 = tok_person_re.findall(disp.requests[0].system or "")[0]
+            t2 = tok_person_re.findall(disp.requests[1].system or "")[0]
+            # Two chats opening with "Hi" under the same fixed system prompt MUST stay isolated.
+            self.assertNotEqual(t1, t2)
+            self.assertEqual(srv._state.sessions.size, 0)
+
+    def test_mid_turn_lru_pinning_exceeding_max_vault_entries_in_proxy(self) -> None:
+        emails = [f"contact{i:02d}@example.org" for i in range(12)]
+        prompt = "Please notify all twelve recipients: " + ", ".join(emails) + "."
+
+        class _EchoContentDispatcher:
+            def __init__(self) -> None:
+                self.requests: list[UpstreamRequest] = []
+
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                self.requests.append(request)
+                body = request.messages[-1]["content"]
+                if not request.stream:
+                    return UpstreamResult(
+                        provider_id="mock-upstream",
+                        model=request.model,
+                        content=f"ACK: {body}",
+                        input_tokens=64,
+                        output_tokens=64,
+                        actual_cost_usd=0.0005,
+                    )
+                if request.protocol == "anthropic":
+                    # Split across two content blocks on a clean comma boundary (not mid-token),
+                    # while slicing each block every 7 chars so tokens cross SSE delta boundaries.
+                    split_at = body.find(", ", len(body) // 2)
+                    p0, p1 = body[:split_at], body[split_at:]
+                    chunks: list[Any] = [
+                        (0, p0[i : i + 7]) for i in range(0, len(p0), 7)
+                    ] + [
+                        (1, p1[i : i + 7]) for i in range(0, len(p1), 7)
+                    ]
+                else:
+                    chunks = [body[i : i + 7] for i in range(0, len(body), 7)]
+                return UpstreamResult(
+                    provider_id="mock-upstream",
+                    model=request.model,
+                    content="",
+                    chunks=chunks,
+                    input_tokens=64,
+                    output_tokens=64,
+                    actual_cost_usd=0.0005,
+                )
+
+        # Verify BOTH typed_token and plausible_surrogate modes across non-streaming,
+        # OpenAI streaming, and Anthropic multi-block streaming!
+        cases: tuple[tuple[str, str, bool], ...] = (
+            ("typed_token", "openai", False),
+            ("typed_token", "openai", True),
+            ("typed_token", "anthropic", True),
+            ("plausible_surrogate", "openai", False),
+            ("plausible_surrogate", "openai", True),
+            ("plausible_surrogate", "anthropic", True),
+        )
+        for airlock_mode, proto, stream_flag in cases:
+            disp = _EchoContentDispatcher()
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                airlock_mode=airlock_mode,  # type: ignore[arg-type]
+                max_vault_entries=10,
+                audit_ledger_path=self.root / f"pin_{airlock_mode}_{proto}_{stream_flag}.jsonl",
+            )
+            with PrivacyProxyServer(
+                cfg, availability=_default_availability(), dispatcher=disp
+            ) as srv:
+                sess_hdr = f"sess_pin_{airlock_mode}_{proto}_{int(stream_flag)}_012345"
+                endpoint = "/v1/messages" if proto == "anthropic" else "/v1/chat/completions"
+                req_body: dict[str, Any] = {
+                    "model": (
+                        "privacy:safe-frontier/claude-sonnet"
+                        if proto == "anthropic"
+                        else "privacy:safe-frontier/gpt-5.4"
+                    ),
+                    "stream": stream_flag,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                if proto == "anthropic":
+                    req_body["max_tokens"] = 256
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    endpoint,
+                    headers={"X-Privacy-Session-Id": sess_hdr},
+                    body=json.dumps(req_body).encode("utf-8"),
+                )
+                self.assertEqual(
+                    st,
+                    200,
+                    f"Unexpected failure for {airlock_mode} {proto} stream={stream_flag}: {raw!r}",
+                )
+
+                # Outbound request masked all 12 emails.
+                outbound = disp.requests[0].messages[0]["content"]
+                for em in emails:
+                    self.assertNotIn(em, outbound)
+
+                # Rehydrated response contains ALL 12 original emails!
+                if not stream_flag:
+                    reply_text = json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"]
+                elif proto == "anthropic":
+                    sse_events = _parse_sse_events(raw)
+                    pieces: list[str] = []
+                    for ev_name, data_str in sse_events:
+                        if ev_name == "content_block_delta":
+                            obj = json.loads(data_str)
+                            pieces.append(obj["delta"]["text"])
+                    reply_text = "".join(pieces)
+                else:
+                    sse_events = _parse_sse_events(raw)
+                    pieces = []
+                    for _ev, data_str in sse_events:
+                        if data_str == "[DONE]":
+                            continue
+                        obj = json.loads(data_str)
+                        delta = obj["choices"][0].get("delta", {})
+                        if "content" in delta:
+                            pieces.append(delta["content"])
+                    reply_text = "".join(pieces)
+
+                for em in emails:
+                    self.assertIn(
+                        em,
+                        reply_text,
+                        f"Missing rehydrated email {em} for {airlock_mode} {proto} stream={stream_flag}",
+                    )
+
+                # shield_hidden_items captured ALL 12 emails!
+                recent_shield = srv.shield_event_log.snapshot(limit=1)
+                self.assertEqual(len(recent_shield), 1)
+                hidden_originals = {item["original"] for item in recent_shield[0]["hidden_items"]}
+                for em in emails:
+                    self.assertIn(em, hidden_originals)
+
+                # After turn completion, vault trimmed cleanly back to <= 10!
+                sess_obj, _ = srv._state.sessions.get_or_create(sess_hdr)
+                self.assertLessEqual(sess_obj.vault.size, 10)
+                self.assertEqual(sess_obj.vault._pinned_refcounts, {})
+
+    def test_duplicate_header_rejection_and_length_prefixed_hmac_framing(self) -> None:
+        # 1. _lookup_header_ci rejects when ANY duplicate header fails _clean_client_session_meta.
+        msg_valid_dup = email.message.Message()
+        msg_valid_dup.add_header("X-Session-Id", "sess-ok-1")
+        msg_valid_dup.add_header("x-session-id", "sess-ok-1")
+        self.assertEqual(_lookup_header_ci(msg_valid_dup, "X-Session-Id"), "sess-ok-1")
+
+        msg_bad_empty = email.message.Message()
+        msg_bad_empty.add_header("X-Session-Id", "sess-ok-1")
+        msg_bad_empty.add_header("X-Session-Id", "   ")
+        self.assertIsNone(_lookup_header_ci(msg_bad_empty, "X-Session-Id"))
+
+        msg_bad_ctrl = email.message.Message()
+        msg_bad_ctrl.add_header("X-Session-Id", "sess-ok-1")
+        msg_bad_ctrl.add_header("X-Session-Id", "bad\x00value")
+        self.assertIsNone(_lookup_header_ci(msg_bad_ctrl, "X-Session-Id"))
+
+        msg_bad_len = email.message.Message()
+        msg_bad_len.add_header("X-Session-Id", "sess-ok-1")
+        msg_bad_len.add_header("X-Session-Id", "x" * 600)
+        self.assertIsNone(_lookup_header_ci(msg_bad_len, "X-Session-Id"))
+
+        # Plain Mapping with mixed-case duplicate where one is invalid -> None.
+        self.assertIsNone(
+            _lookup_header_ci({"X-Session-Id": "sess-ok-1", "x-session-id": ""}, "X-Session-Id")
+        )
+        self.assertIsNone(
+            _lookup_header_ci(
+                {"X-Session-Id": "sess-ok-1", "x-session-id": "bad\x07val"}, "X-Session-Id"
+            )
+        )
+        self.assertEqual(
+            _lookup_header_ci(
+                {"X-Session-Id": "sess-ok-1", "x-session-id": "sess-ok-1"}, "X-Session-Id"
+            ),
+            "sess-ok-1",
+        )
+
+        # 2. Length-prefixed HMAC framing prevents cross-field NUL-byte collisions.
+        store = _SessionStore(airlock_config=AirlockConfig(mode="typed_token"))
+        sid_a = store._derive_auto_conversation_session_id(
+            protocol="anthropic",
+            preset="safe-frontier",
+            model="claude-sonnet",
+            headers={},
+            payload={},
+            messages=[{"role": "user", "content": "rest_of_the_user_message_012345"}],
+            system_text="prefix\x00split",
+        )
+        sid_b = store._derive_auto_conversation_session_id(
+            protocol="anthropic",
+            preset="safe-frontier",
+            model="claude-sonnet",
+            headers={},
+            payload={},
+            messages=[{"role": "user", "content": "split\x00rest_of_the_user_message_012345"}],
+            system_text="prefix",
+        )
+        self.assertIsNotNone(sid_a)
+        self.assertIsNotNone(sid_b)
+        self.assertNotEqual(sid_a, sid_b)
 
 
 if __name__ == "__main__":

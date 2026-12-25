@@ -13,6 +13,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1796,6 +1797,162 @@ class SessionHmacAndBoundedLruTests(unittest.TestCase):
         r_again = sess.mask(f"Contact {first_email} for review.")
         self.assertEqual(r_again.masked_text, r_first.masked_text)
         self.assertEqual(sess.rehydrate(f"Reply to {first_tok}"), f"Reply to {first_email}")
+
+    def test_typed_token_allows_label_named_person_and_hex_alphabet_names(self) -> None:
+        # 1. Surname "Person" (and all-caps "PERSON") as PERSON must NEVER fail in typed_token mode.
+        for token_mode in ("session_hmac", "random_opaque"):
+            cfg = AirlockConfig(mode="typed_token", token_id_mode=token_mode)
+            sess = AirlockSession(f"sess-surname-person-{token_mode}", config=cfg)
+            for name in ("Person", "PERSON"):
+                text = f"Contact {name} before sending the contract."
+                res = sess.mask(text, known_entities={name: "PERSON"})
+                tok = sess.vault.lookup_mask(name)
+                assert tok is not None
+                self.assertIsNotNone(TYPED_TOKEN_RE.fullmatch(tok))
+                self.assertIn(tok, res.masked_text)
+                self.assertEqual(sess.rehydrate(res.masked_text), text)
+
+        # 2. Hex-alphabet names like "Abed" whose initial HMAC prefix contains "abed"
+        #    re-derive cleanly with a domain-separated attempt counter (no AirlockSecurityError!).
+        cfg_hmac = AirlockConfig(mode="typed_token", token_id_mode="session_hmac")
+        v1 = SessionVault("sess-hex-name-1", mode="typed_token", token_id_mode="session_hmac")
+        v2 = SessionVault("sess-hex-name-2", mode="typed_token", token_id_mode="session_hmac")
+        v2._session_hmac_key = v1._session_hmac_key
+        s1 = AirlockSession("sess-hex-name-1", config=cfg_hmac, vault=v1)
+        s2 = AirlockSession("sess-hex-name-2", config=cfg_hmac, vault=v2)
+
+        with (
+            mock.patch.object(
+                v1, "_derive_session_hmac_hex", return_value="abed1234deadbeef" + "0" * 48
+            ),
+            mock.patch.object(
+                v2, "_derive_session_hmac_hex", return_value="abed1234deadbeef" + "0" * 48
+            ),
+        ):
+            res1 = s1.mask("Client: Abed joined the call.", known_entities={"Abed": "PERSON"})
+            res2 = s2.mask("Client: Abed joined the call.", known_entities={"Abed": "PERSON"})
+
+        tok1 = v1.lookup_mask("Abed")
+        tok2 = v2.lookup_mask("Abed")
+        assert tok1 is not None and tok2 is not None
+        self.assertRegex(tok1, r"^<<PERSON_[0-9a-f]{8}>>$")
+        self.assertNotIn("abed", tok1.lower())
+        # Deterministic re-derivation across identical keys!
+        self.assertEqual(tok1, tok2)
+        self.assertEqual(s1.rehydrate(res1.masked_text), "Client: Abed joined the call.")
+        self.assertEqual(s2.rehydrate(res2.masked_text), "Client: Abed joined the call.")
+
+        # 3. random_opaque typed_token with session_nonce containing "abed" still succeeds cleanly.
+        v_rand = SessionVault(
+            "sess-rand-abed",
+            mode="typed_token",
+            token_id_mode="random_opaque",
+            session_nonce="abed12",
+        )
+        tok_rand = v_rand.get_or_create("Abed", "PERSON")
+        self.assertRegex(tok_rand, r"^<<PERSON_abed12_[1-9]\d{3,4}>>$")
+        self.assertEqual(v_rand.lookup_real(tok_rand), "Abed")
+
+        # 4. plausible_surrogate still enforces full-mask non-containment.
+        v_surr = SessionVault("sess-surr-contain", mode="plausible_surrogate", token_id_mode="session_hmac")
+        self.assertFalse(v_surr._is_valid_new_mask_locked("Mercer", "Alex Mercer-12345678"))
+        self.assertTrue(v_surr._is_valid_new_mask_locked("Person", "Alex Mercer-12345678"))
+
+    def test_find_known_vault_spans_skips_evicted_entries_cleanly(self) -> None:
+        sess = AirlockSession(
+            "sess-evict-race",
+            config=AirlockConfig(mode="typed_token", token_id_mode="session_hmac"),
+        )
+        sess.vault.get_or_create("alice.evict@example.org", "EMAIL")
+        sess._sync_vault_token_index()
+        # Simulate concurrent eviction removing the label entry before the next epoch sync.
+        with sess.vault._lock:
+            sess.vault._real_to_label.pop("alice.evict@example.org", None)
+        spans = sess._find_known_vault_spans("Email alice.evict@example.org soon.")
+        self.assertEqual(spans, [])
+
+    def test_pin_active_turn_prevents_mid_turn_eviction_and_handles_concurrent_turns(self) -> None:
+        # 1. Direct AirlockSession.mask() with 12 distinct emails and max_vault_entries=10
+        #    succeeds without false AirlockSecurityError in BOTH typed_token and plausible_surrogate!
+        emails = [f"member{i:02d}@example.org" for i in range(12)]
+        prompt = "Distribute to: " + ", ".join(emails) + "."
+        for mode in ("typed_token", "plausible_surrogate"):
+            sess = AirlockSession(
+                f"sess-direct-pin-{mode}",
+                config=AirlockConfig(mode=mode, token_id_mode="session_hmac", max_vault_entries=10),
+            )
+            res = sess.mask(prompt)
+            for em in emails:
+                self.assertNotIn(em, res.masked_text)
+            # Vault trims cleanly back to <= 10 once mask() finishes.
+            self.assertLessEqual(sess.vault.size, 10)
+            self.assertEqual(sess.vault._pinned_refcounts, {})
+
+        # 2. Concurrent turns pinning on the SAME SessionVault never unpin each other.
+        vault = SessionVault(
+            "sess-conc-pin",
+            mode="typed_token",
+            token_id_mode="session_hmac",
+            max_entries=10,
+        )
+        a_ready = threading.Event()
+        b_done = threading.Event()
+        errors: list[BaseException] = []
+        a_entities = [f"alpha{i:02d}@example.org" for i in range(12)]
+        b_entities = [f"beta{i:02d}@example.org" for i in range(12)]
+        a_masks: dict[str, str] = {}
+
+        def _turn_a() -> None:
+            try:
+                with vault.pin_active_turn():
+                    for em in a_entities:
+                        a_masks[em] = vault.get_or_create(em, "EMAIL")
+                    a_ready.set()
+                    assert b_done.wait(timeout=5.0)
+                    # Even after Turn B added 12 entities and exited, ALL 12 of Turn A's
+                    # entities (including shared alpha00) MUST still be present in the vault!
+                    for em in a_entities:
+                        self.assertEqual(vault.lookup_mask(em), a_masks[em])
+                        self.assertEqual(vault.lookup_real(a_masks[em]), em)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _turn_b() -> None:
+            try:
+                assert a_ready.wait(timeout=5.0)
+                with vault.pin_active_turn():
+                    # Touch one shared entity from Turn A plus 12 distinct entries of its own.
+                    _ = vault.get_or_create(a_entities[0], "EMAIL")
+                    for em in b_entities:
+                        vault.get_or_create(em, "EMAIL")
+                b_done.set()
+            except BaseException as exc:
+                errors.append(exc)
+                b_done.set()
+
+        ta = threading.Thread(target=_turn_a)
+        tb = threading.Thread(target=_turn_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(vault.size, 10)
+        self.assertEqual(vault._pinned_refcounts, {})
+
+    def test_session_permuted_pools_skipped_for_session_hmac_and_typed_token(self) -> None:
+        v_hmac_typed = SessionVault("s1", mode="typed_token", token_id_mode="session_hmac")
+        v_hmac_surr = SessionVault("s2", mode="plausible_surrogate", token_id_mode="session_hmac")
+        v_rand_typed = SessionVault("s3", mode="typed_token", token_id_mode="random_opaque")
+        v_rand_surr = SessionVault("s4", mode="plausible_surrogate", token_id_mode="random_opaque")
+
+        for v in (v_hmac_typed, v_hmac_surr, v_rand_typed):
+            self.assertEqual(v._person_pool, [])
+            self.assertEqual(v._org_pool, [])
+            self.assertEqual(v._loc_pool, [])
+        self.assertGreater(len(v_rand_surr._person_pool), 0)
+        self.assertGreater(len(v_rand_surr._org_pool), 0)
+        self.assertGreater(len(v_rand_surr._loc_pool), 0)
 
 
 if __name__ == "__main__":
