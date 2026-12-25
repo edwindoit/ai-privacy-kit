@@ -139,7 +139,7 @@ from .web_search import (
     _validate_public_page_url,
     minimize_search_query,
 )
-from .wire_remap import WireTokenRemapper
+from .wire_remap import ENTITY_LABELS as _WIRE_ENTITY_LABELS, WireTokenRemapper
 
 
 # ---------------------------------------------------------------------------
@@ -2081,7 +2081,7 @@ class PrivacyMcpHandlers:
         self._workspace_stores: dict[str, ProjectPseudonymStore] = {}
         if self._wire_remapper is not None and self._injected_session is not None:
             inj_nonce = self._injected_session.vault.session_nonce
-            if inj_nonce and inj_nonce != self._wire_remapper.wire_nonce:
+            if inj_nonce:
                 self._wire_remapper.register_disk_nonce(inj_nonce)
 
     @property
@@ -2177,7 +2177,7 @@ class PrivacyMcpHandlers:
             self._cached_session_key = key
             if self._wire_remapper is not None:
                 v_nonce = self._shared_vault.session_nonce
-                if v_nonce and v_nonce != self._wire_remapper.wire_nonce:
+                if v_nonce:
                     self._wire_remapper.register_disk_nonce(v_nonce)
             return self._cached_session
 
@@ -2189,8 +2189,7 @@ class PrivacyMcpHandlers:
     def _load_workspace_store(self, ws: _WorkspaceEntry) -> ProjectPseudonymStore | None:
         if ws.store is not None:
             if self._wire_remapper is not None and ws.store.session_nonce:
-                if ws.store.session_nonce != self._wire_remapper.wire_nonce:
-                    self._wire_remapper.register_disk_nonce(ws.store.session_nonce)
+                self._wire_remapper.register_disk_nonce(ws.store.session_nonce)
             return ws.store
         with self._lock:
             cached = self._workspace_stores.get(ws.name)
@@ -2210,8 +2209,7 @@ class PrivacyMcpHandlers:
             aead_cls=self._aead_cls,
         )
         if self._wire_remapper is not None and loaded.session_nonce:
-            if loaded.session_nonce != self._wire_remapper.wire_nonce:
-                self._wire_remapper.register_disk_nonce(loaded.session_nonce)
+            self._wire_remapper.register_disk_nonce(loaded.session_nonce)
         with self._lock:
             self._workspace_stores[ws.name] = loaded
         return loaded
@@ -2221,6 +2219,10 @@ class PrivacyMcpHandlers:
         for ws in self._workspaces.values():
             try:
                 st = self._load_workspace_store(ws)
+            except ValueError as exc:
+                if self._wire_remapper is not None and "wire_nonce" in str(exc):
+                    raise
+                st = None
             except Exception:
                 st = None
             if st is not None:
@@ -2559,7 +2561,26 @@ class PrivacyMcpHandlers:
             entities_masked_counts=dict(collector.counts),
         )
 
-    def _run_final_leak_guard(self, text: str, settings: ControlCenterSettings) -> None:
+    @staticmethod
+    def _has_leaked_disk_token(text: str, disk_nonces: Iterable[str]) -> bool:
+        present = [n for n in disk_nonces if n and n in text]
+        if not present:
+            return False
+        labels_pat = "|".join(sorted(_WIRE_ENTITY_LABELS, key=len, reverse=True))
+        nonces_pat = "|".join(re.escape(n) for n in sorted(set(present), key=len, reverse=True))
+        pat = re.compile(
+            rf"(?:<<|%3[cC]%3[cC]|(?<![A-Za-z0-9<]))"
+            rf"(?:{labels_pat})_(?:{nonces_pat})(?:_[1-9]\d{{0,4}})?(?![A-Za-z0-9])"
+        )
+        return bool(pat.search(text))
+
+    def _run_final_leak_guard(
+        self,
+        text: str,
+        settings: ControlCenterSettings,
+        *,
+        pre_wire_remap: bool = False,
+    ) -> None:
         """Fail-closed outbound verification executed right before returning tool output."""
         if not text:
             return
@@ -2574,9 +2595,18 @@ class PrivacyMcpHandlers:
             text, settings.custom_strip_terms
         ):
             raise AirlockSecurityError("Custom Never-Send strip term detected in final MCP output.")
+        audit_text = text
+        if self._wire_remapper is not None:
+            if not pre_wire_remap:
+                disk_nonces = self._wire_remapper.disk_nonces
+                if disk_nonces and self._has_leaked_disk_token(text, disk_nonces):
+                    raise AirlockSecurityError(
+                        "Persistent disk session nonce leaked into wire-remapped MCP output."
+                    )
+            audit_text = self._wire_remapper.remap_inbound(text)
         with self._session_lock:
             sess = self._get_airlock_session(settings)
-            sess.verify_no_outbound_leaks(text)
+            sess.verify_no_outbound_leaks(audit_text)
         if self._leak_guard_fn is not None:
             try:
                 self._leak_guard_fn(text)
@@ -5101,7 +5131,7 @@ class PrivacyMcpHandlers:
                         collector=collector,
                     )
                     masked_cb = json.dumps(masked_val, ensure_ascii=False, default=str)
-                    self._run_final_leak_guard(masked_cb, settings)
+                    self._run_final_leak_guard(masked_cb, settings, pre_wire_remap=True)
                 else:
                     masked_cb = self._scrub_and_mask_text(str(cb_res), settings=settings, collector=collector)
                 return self._safe_success_result("analyze_table", "sandbox", masked_cb, collector=collector, settings=settings)
@@ -5177,7 +5207,7 @@ class PrivacyMcpHandlers:
                     ),
                 }
                 raw_json = json.dumps(out_payload, ensure_ascii=False, allow_nan=False)
-                self._run_final_leak_guard(raw_json, settings)
+                self._run_final_leak_guard(raw_json, settings, pre_wire_remap=True)
                 return self._safe_success_result("analyze_table", "sandbox", raw_json, collector=collector, settings=settings)
 
             aliased_tables: dict[str, list[dict[str, Any]]] = {}
@@ -5247,7 +5277,7 @@ class PrivacyMcpHandlers:
                 "truncated": sql_res.truncated,
             }
             raw_json = json.dumps(res_obj, ensure_ascii=False, default=str)
-            self._run_final_leak_guard(raw_json, settings)
+            self._run_final_leak_guard(raw_json, settings, pre_wire_remap=True)
             return self._safe_success_result("analyze_table", "sandbox", raw_json, collector=collector, settings=settings)
         except (AirlockSecurityError, SchemaLeakError):
             return self._safe_policy_error(

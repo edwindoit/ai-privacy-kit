@@ -2837,6 +2837,140 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 restored,
             )
 
+    def test_clip_preserving_tokens_and_multiturn_history_no_disk_nonce_leak(self) -> None:
+        import re as _re
+        from gateway.core.sandbox_agent import _clip_preserving_tokens
+        from gateway.core.wire_remap import WireTokenRemapper
+
+        disk_nonce = "a1b2c3d4e5f6"
+        remapper = WireTokenRemapper(disk_nonces=[disk_nonce])
+
+        samples = [
+            f"prefix <<PERSON_{disk_nonce}_62456>> suffix",
+            f"notes/Client_PERSON_{disk_nonce}_62456_2026.md tail",
+            f"https://notes.example/%3C%3CEMAIL_{disk_nonce}_54321%3E%3E/view",
+            f"adj <<PERSON_{disk_nonce}_11111>><<ORG_{disk_nonce}_22222>> end",
+            "keep [SECRET_REDACTED] marker",
+        ]
+        for sample in samples:
+            for lim in range(0, len(sample) + 1):
+                clipped = _clip_preserving_tokens(sample, lim)
+                self.assertLessEqual(len(clipped), lim)
+                wire_clipped = remapper.remap_outbound(clipped)
+                self.assertNotIn(
+                    disk_nonce,
+                    wire_clipped,
+                    f"disk_nonce leaked at lim={lim} for sample={sample!r} -> clipped={clipped!r}",
+                )
+
+        # Markdown-escaped wrapped token is never sliced mid-token (either omitted cleanly or kept whole).
+        escaped_tok = rf"<<PERSON\_{disk_nonce}\_62456>>"
+        escaped_sample = f"escaped {escaped_tok} end"
+        tok_start = escaped_sample.index(escaped_tok)
+        tok_end = tok_start + len(escaped_tok)
+        for lim in range(tok_start + 1, tok_end):
+            clipped_esc = _clip_preserving_tokens(escaped_sample, lim)
+            self.assertEqual(clipped_esc, "escaped ")
+        self.assertEqual(_clip_preserving_tokens(escaped_sample, tok_end), f"escaped {escaped_tok}")
+
+        # Unterminated malformed fragment in source is also trimmed when clipped.
+        broken_src = "x" * 20 + f"<<PERSON_{disk_nonce}_123" + "y" * 20
+        clipped_broken = _clip_preserving_tokens(broken_src, 20 + len(f"<<PERSON_{disk_nonce}_12"))
+        self.assertNotIn(disk_nonce, clipped_broken)
+
+        # End-to-end multi-turn test: reply length > 2500 with a token straddling index 2500
+        # AND tool output exceeding max_tool_output_chars with a token straddling the clip boundary.
+        with tempfile.TemporaryDirectory(prefix="sbx-clip-tok-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            # Build a file whose masked content exceeds max_tool_output_chars (1024) and repeats
+            # Elena Vance across every line so any naive slice would cut inside `<<PERSON_<disk_nonce>_...>>`.
+            (src / "long.md").write_text(
+                "".join(f"Line {i:03d}: Elena Vance at Meridian Grid Systems.\n" for i in range(1, 80)),
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="sbx-clip",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                mode="persistent",
+            )
+            sync_project_mirror(cfg)
+            store = ProjectPseudonymStore.load(st, project_id="sbx-clip")
+            d_nonce = store.session_nonce
+
+            calls = 0
+            saw_clipped_output = False
+
+            def fake_llm(sys_p: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                nonlocal calls, saw_clipped_output
+                calls += 1
+                joined = sys_p + "\n" + "\n".join(m["content"] for m in msgs)
+                self.assertNotIn(d_nonce, joined, f"Persistent disk_nonce leaked on turn {calls}!")
+                m_tok = _re.search(r"<<PERSON_[0-9a-f]{12}_\d+>>", joined)
+                if calls == 1:
+                    assert m_tok is not None
+                    w_tok = m_tok.group(0)
+                    # Craft assistant reply where `w_tok` straddles char index 2500!
+                    prefix = '{"tool_calls":[{"tool":"read_file","args":{"workspace":"vault","path":"long.md","start_line":1,"end_line":80}}],"note":"'
+                    pad_len = max(0, 2492 - len(prefix))
+                    return prefix + ("a" * pad_len) + w_tok + '"}'
+                if "[output clipped]" in joined:
+                    saw_clipped_output = True
+                return json.dumps({"final_answer": f"Checked {m_tok.group(0) if m_tok else 'file'}."})
+
+            agent = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", cfg)],
+                llm_fn=fake_llm,
+                config=SandboxAgentConfig(
+                    max_turns=3,
+                    max_tool_output_chars=1024,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                    wire_token_remapping=True,
+                ),
+            )
+            res = agent.run("Inspect Elena Vance in long.md")
+            self.assertEqual(res.status, "ok", res.error)
+            self.assertEqual(calls, 2)
+            self.assertTrue(saw_clipped_output)
+            self.assertIn("Elena Vance", res.final_answer)
+
+    def test_wire_remapper_nonce_collision_fails_closed(self) -> None:
+        from gateway.core.wire_remap import WireTokenRemapper
+
+        with tempfile.TemporaryDirectory(prefix="sbx-nonce-col-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "note.md").write_text("Owner: Elena Vance.\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="sbx-col",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                mode="persistent",
+            )
+            sync_project_mirror(cfg)
+            store = ProjectPseudonymStore.load(st, project_id="sbx-col")
+
+            colliding = WireTokenRemapper(wire_nonce=store.session_nonce)
+            agent = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", cfg)],
+                llm_fn=lambda _s, _m: json.dumps({"final_answer": "ok"}),
+                config=SandboxAgentConfig(
+                    max_turns=2,
+                    allow_unsandboxed_fallback=(sys.platform != "darwin"),
+                    wire_token_remapping=True,
+                ),
+                wire_remapper=colliding,
+            )
+            with self.assertRaises(ValueError):
+                agent.run("Check Elena Vance.")
+
 
 if __name__ == "__main__":
     unittest.main()

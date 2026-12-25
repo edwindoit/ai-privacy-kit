@@ -1623,6 +1623,106 @@ def _read_regular_file_nofollow(
     return data
 
 
+def _read_regular_fd_bounded(fd: int, *, max_bytes: int, label: str) -> bytes:
+    """Read an already-opened regular file descriptor bounded by ``max_bytes``."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise MirrorSecurityError(f"{label} is not a regular file.")
+    if st.st_size > max_bytes:
+        raise MirrorSecurityError(f"{label} exceeds max_bytes ({max_bytes}).")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        buf = os.read(fd, 65_536)
+        if not buf:
+            break
+        total += len(buf)
+        if total > max_bytes:
+            raise MirrorSecurityError(f"{label} exceeded max_bytes ({max_bytes}) during read.")
+        chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _collect_live_mirror_texts_nofollow(
+    mirror_root: Path,
+    *,
+    max_file_bytes: int,
+) -> list[str]:
+    """Read all regular non-symlink files under ``mirror_root/_live`` using ``O_NOFOLLOW`` traversal."""
+    mroot_fd = _open_dir_nofollow(mirror_root, label="mirror_root")
+    try:
+        try:
+            live_st = os.lstat(LIVE_DIR_PREFIX, dir_fd=mroot_fd)
+        except FileNotFoundError:
+            return []
+        if stat.S_ISLNK(live_st.st_mode):
+            raise MirrorSecurityError(
+                f"Refusing symlink {LIVE_DIR_PREFIX} directory inside mirror_root."
+            )
+        if not stat.S_ISDIR(live_st.st_mode):
+            raise MirrorSecurityError(
+                f"{LIVE_DIR_PREFIX} inside mirror_root is not a directory."
+            )
+
+        dir_flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            dir_flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            dir_flags |= os.O_NOFOLLOW
+        file_flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            file_flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            file_flags |= os.O_NONBLOCK
+
+        texts: list[str] = []
+
+        def _walk_dir(dir_fd: int, rel_prefix: str) -> None:
+            for name in sorted(os.listdir(dir_fd)):
+                if name in (".", ".."):
+                    continue
+                st = os.lstat(name, dir_fd=dir_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    # Never follow symlinks inside _live/.
+                    continue
+                rel_item = f"{rel_prefix}/{name}"
+                if stat.S_ISDIR(st.st_mode):
+                    sub_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                    try:
+                        sub_st = os.fstat(sub_fd)
+                        if not stat.S_ISDIR(sub_st.st_mode):
+                            raise MirrorSecurityError(f"_live entry is not a directory: {rel_item}")
+                        _walk_dir(sub_fd, rel_item)
+                    finally:
+                        os.close(sub_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    ffd = os.open(name, file_flags, dir_fd=dir_fd)
+                    try:
+                        raw_bytes = _read_regular_fd_bounded(
+                            ffd,
+                            max_bytes=max_file_bytes,
+                            label=f"prune scan {rel_item}",
+                        )
+                    finally:
+                        os.close(ffd)
+                    texts.append(rel_item)
+                    texts.append(raw_bytes.decode("utf-8"))
+
+        live_fd = os.open(LIVE_DIR_PREFIX, dir_flags, dir_fd=mroot_fd)
+        try:
+            live_fst = os.fstat(live_fd)
+            if not stat.S_ISDIR(live_fst.st_mode):
+                raise MirrorSecurityError(
+                    f"{LIVE_DIR_PREFIX} inside mirror_root is not a directory."
+                )
+            _walk_dir(live_fd, LIVE_DIR_PREFIX)
+        finally:
+            os.close(live_fd)
+        return texts
+    finally:
+        os.close(mroot_fd)
+
+
 def _atomic_write_nofollow(
     target: Path,
     data: bytes,
@@ -2783,11 +2883,16 @@ class ProjectPseudonymStore:
         *,
         mirror_root: Path | str | None = None,
         active_tokens: Iterable[str] | None = None,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ) -> int:
-        """Drop mappings for entities, paths, and stems no longer present in any tracked file.
+        """Drop mappings for entities, paths, and stems no longer present in any tracked or `_live/` file.
 
-        Returns the number of orphaned entity mappings removed from the pseudonym vault.
+        Fails safe (aborts vault pruning and returns ``0``) if any tracked non-strict mirror file
+        or ``_live/`` regular file cannot be read or decoded cleanly.
         """
+        if isinstance(max_file_bytes, bool) or not isinstance(max_file_bytes, int) or max_file_bytes <= 0:
+            raise ContractValidationError("max_file_bytes must be a positive integer.")
+
         tracked_real = set(self.file_manifest.keys())
 
         # 1. Prune orphaned relpath mappings not in tracked file_manifest.
@@ -2826,17 +2931,19 @@ class ProjectPseudonymStore:
                 self.updated_at = utc_now_iso()
             return removed
 
-        if not tracked_real:
-            removed = self._vault.remove_masks(all_masks)
-            if removed:
-                self.updated_at = utc_now_iso()
-            return removed
-
         if mirror_root is None:
+            if not tracked_real:
+                removed = self._vault.remove_masks(all_masks)
+                if removed:
+                    self.updated_at = utc_now_iso()
+                return removed
             return 0
 
         mroot = Path(mirror_root)
-        reject_symlinks(mroot, error_cls=MirrorSecurityError, label="mirror_root")
+        try:
+            reject_symlinks(mroot, error_cls=MirrorSecurityError, label="mirror_root")
+        except (OSError, MirrorSecurityError):
+            return 0
 
         corpus_parts: list[str] = []
         corpus_parts.extend(self.real_relpath_to_mirror_relpath.values())
@@ -2847,20 +2954,26 @@ class ProjectPseudonymStore:
                 continue
             mir_rel = meta.get("mirror_relpath") or self.real_relpath_to_mirror_relpath.get(rel)
             if not isinstance(mir_rel, str) or not mir_rel:
-                continue
+                return 0
             mir_path = mroot / mir_rel
             try:
                 raw_bytes = _read_regular_file_nofollow(
                     mir_path,
-                    max_bytes=DEFAULT_MAX_FILE_BYTES,
+                    max_bytes=max_file_bytes,
                     label=f"prune scan {mir_rel}",
                 )
-            except (FileNotFoundError, MirrorSecurityError):
-                continue
-            try:
                 corpus_parts.append(raw_bytes.decode("utf-8"))
-            except UnicodeDecodeError:
-                continue
+            except (OSError, MirrorSecurityError, UnicodeDecodeError):
+                # Fail safe: abort vault pruning rather than dropping potentially live
+                # entity mappings on an incomplete scan.
+                return 0
+
+        try:
+            corpus_parts.extend(
+                _collect_live_mirror_texts_nofollow(mroot, max_file_bytes=max_file_bytes)
+            )
+        except (OSError, MirrorSecurityError, UnicodeDecodeError):
+            return 0
 
         combined = "\n".join(corpus_parts)
         orphans = []
@@ -2883,7 +2996,7 @@ class ProjectPseudonymStore:
         save: bool = True,
         rotated_at: str | None = None,
     ) -> int:
-        """Increment generation, mint a fresh session_nonce, prune/clear mappings, and require full rebuild."""
+        """Increment generation, mint a fresh session_nonce, clear mappings, and require full rebuild."""
         if airlock_mode is not None:
             if airlock_mode not in ("typed_token", "plausible_surrogate"):
                 raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
@@ -2904,9 +3017,9 @@ class ProjectPseudonymStore:
         self.rotated_at = rot_ts
         self.updated_at = rot_ts
         self.needs_full_rebuild = True
+        self.base_commit_sha = None
         self.policy_fingerprint = None
         self.file_manifest.clear()
-        self.prune_orphaned_entities()
         self._vault = self._new_empty_vault()
         self.real_relpath_to_mirror_relpath.clear()
         self.mirror_relpath_to_real_relpath.clear()
@@ -4743,7 +4856,10 @@ def sync_project_mirror(
     # 7. Persist updated vault mappings, manifest, policy_fingerprint, and base_commit_sha atomically.
     store.sync_from_vault(session.vault)
     if prune_orphaned:
-        store.prune_orphaned_entities(mirror_root=config.mirror_root)
+        store.prune_orphaned_entities(
+            mirror_root=config.mirror_root,
+            max_file_bytes=config.max_file_bytes,
+        )
     store.needs_full_rebuild = False
     store.base_commit_sha = commit_sha
     store.policy_fingerprint = cur_policy_fp
@@ -4966,6 +5082,23 @@ def rotate_project_mirror_if_due(
                 keystore=keystore,
                 aead_cls=aead_cls,
             )
+            if not force:
+                auth_anchor_iso = store.rotated_at or store.created_at
+                if not auth_anchor_iso:
+                    return {"rotated": False, "reason": "not_initialized"}
+                try:
+                    auth_anchor_dt = _parse_iso_utc(str(auth_anchor_iso))
+                except ValueError as exc:
+                    raise MirrorConflictError(
+                        f"Invalid authenticated timestamp in pseudonym store: {exc}"
+                    ) from exc
+                auth_age_days = max(0.0, (ref_now - auth_anchor_dt).total_seconds() / 86400.0)
+                if auth_age_days < float(rotation_days):
+                    return {
+                        "rotated": False,
+                        "reason": "not_due",
+                        "age_days": round(auth_age_days, 4),
+                    }
             old_generation = store.generation
             was_encrypted = bool(store.encrypt_at_rest)
             old_real_entities = set(store.real_to_mask.keys())

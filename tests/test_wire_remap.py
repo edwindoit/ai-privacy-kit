@@ -192,6 +192,71 @@ class WireTokenRemapperUnitTests(unittest.TestCase):
             f"Confirmed with <<PERSON_{disk_nonce}_24680>>.",
         )
 
+    def test_underscore_adjacent_bare_filenames_and_boundary_guards(self) -> None:
+        disk_nonce = "a1b2c3d4e5f6"
+        remapper = WireTokenRemapper(disk_nonces=[disk_nonce])
+
+        # Underscore-adjacent mirror filenames produced by `_mask_to_filename_safe()` MUST remap
+        # outbound (no persistent disk_nonce leak) and round-trip inbound cleanly.
+        underscore_payload = (
+            f"notes/Client_PERSON_{disk_nonce}_62456.md\n"
+            f"notes/PERSON_{disk_nonce}_62456_2026.md\n"
+            f"notes/Meeting_PERSON_{disk_nonce}_62456_Q1.md\n"
+            f"notes/PERSON_{disk_nonce}_62456_ORG_{disk_nonce}_19302.md\n"
+            f"notes/Client_NATIONAL_ID_{disk_nonce}_54321_2026.md"
+        )
+        wire_out = remapper.remap_outbound(underscore_payload)
+        self.assertNotIn(disk_nonce, wire_out)
+        self.assertIn(remapper.wire_nonce, wire_out)
+        self.assertEqual(remapper.remap_inbound(wire_out), underscore_payload)
+
+        # Streaming parity: 1-char chunks and exhaustive 2-way splits outbound + inbound.
+        def _stream(rm: WireTokenRemapper, direction: str, text: str, chunks: list[str]) -> str:
+            sr = rm.new_stream_remapper(direction=direction)  # type: ignore[arg-type]
+            parts = [sr.feed(c) for c in chunks]
+            parts.append(sr.finish())
+            return "".join(parts)
+
+        self.assertEqual(_stream(remapper, "outbound", underscore_payload, list(underscore_payload)), wire_out)
+        self.assertEqual(_stream(remapper, "inbound", wire_out, list(wire_out)), underscore_payload)
+        for idx in range(len(underscore_payload) + 1):
+            self.assertEqual(
+                _stream(remapper, "outbound", underscore_payload, [underscore_payload[:idx], underscore_payload[idx:]]),
+                wire_out,
+                f"Underscore outbound split failed at idx={idx}",
+            )
+        for idx in range(len(wire_out) + 1):
+            self.assertEqual(
+                _stream(remapper, "inbound", wire_out, [wire_out[:idx], wire_out[idx:]]),
+                underscore_payload,
+                f"Underscore inbound split failed at idx={idx}",
+            )
+
+        # Boundary guards: alphanumeric chars immediately left or right MUST NOT match or corrupt tokens.
+        r2 = WireTokenRemapper(disk_nonces=[disk_nonce])
+        boundary_negatives = (
+            f"MYPERSON_{disk_nonce}_123 "
+            f"9PERSON_{disk_nonce}_123 "
+            f"PERSON_{disk_nonce}_123456 "
+            f"PERSON_{disk_nonce}_123A"
+        )
+        self.assertEqual(r2.remap_outbound(boundary_negatives), boundary_negatives)
+        self.assertEqual(_stream(r2, "outbound", boundary_negatives, list(boundary_negatives)), boundary_negatives)
+
+        # Distinct IDs `123` vs `1234`: registering only `123` must NEVER corrupt `1234` inbound.
+        w_123 = r2.remap_outbound(f"PERSON_{disk_nonce}_123")
+        self.assertNotIn(disk_nonce, w_123)
+        w_123_plus_digit = f"{w_123}4"
+        self.assertEqual(r2.remap_inbound(w_123_plus_digit), w_123_plus_digit)
+        self.assertEqual(_stream(r2, "inbound", w_123_plus_digit, list(w_123_plus_digit)), w_123_plus_digit)
+        # Meanwhile `PERSON_<disk_nonce>_123` and `PERSON_<disk_nonce>_1234` map to distinct wire IDs.
+        pair_txt = f"PERSON_{disk_nonce}_123 vs PERSON_{disk_nonce}_1234"
+        w_pair = r2.remap_outbound(pair_txt)
+        self.assertNotIn(disk_nonce, w_pair)
+        self.assertEqual(r2.remap_inbound(w_pair), pair_txt)
+        self.assertEqual(_stream(r2, "outbound", pair_txt, list(pair_txt)), w_pair)
+        self.assertEqual(_stream(r2, "inbound", w_pair, list(w_pair)), pair_txt)
+
     def test_nonce_collision_validation(self) -> None:
         with self.assertRaises(ValueError):
             WireTokenRemapper(disk_nonces=["abcdef123456"], wire_nonce="abcdef123456")

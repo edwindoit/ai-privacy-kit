@@ -5077,5 +5077,119 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         self.assertEqual(web_browse_calls, [])
 
 
+class WireRemapperMcpSecurityRegressionTests(unittest.TestCase):
+    """P0 URL leak-guard parity and P2 fail-closed nonce collision tests for PrivacyMcpHandlers."""
+
+    def test_p0_wire_remapped_url_leak_guard_blocks_leaks_and_allows_masked_secret(self) -> None:
+        from gateway.core.airlock import AirlockConfig, AirlockSecurityError, AirlockSession
+        from gateway.core.privacy_mcp import _CallShieldCollector
+        from gateway.core.wire_remap import WireTokenRemapper
+
+        sess = AirlockSession(
+            "mcp-wire-p0",
+            config=AirlockConfig(
+                mode="typed_token",
+                strict_outbound_leak_check=True,
+                permanent_strip_labels=(),
+            ),
+        )
+        p_tok = sess.vault.get_or_create("Elena Vance", "PERSON")
+        e_tok = sess.vault.get_or_create("elena@example.com", "EMAIL")
+        s_tok = sess.vault.get_or_create("SyntheticUrlSecretVal991122", "SECRET")
+        disk_nonce = sess.vault.session_nonce
+
+        wire_remapper = WireTokenRemapper(disk_nonces=[disk_nonce])
+        handlers = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(),
+            airlock_session=sess,
+            wire_remapper=wire_remapper,
+        )
+
+        # (a) Unmasked query secret after wire-remapped PERSON token MUST be BLOCKED fail-closed.
+        url_unmasked_sig = f"https://app.example.com/u/{p_tok}?sig=RawUnmaskedSig9988776655"
+        res_a = handlers._safe_success_result(
+            "web_fetch", "connector", url_unmasked_sig, collector=_CallShieldCollector()
+        )
+        self.assertFalse(res_a.ok, res_a.text)
+        self.assertTrue(res_a.is_error)
+        self.assertEqual(res_a.error_code, "blocked_leak")
+        with self.assertRaises(AirlockSecurityError):
+            handlers.verify_outbound_json(
+                json.dumps({"text": wire_remapper.remap_outbound(url_unmasked_sig)})
+            )
+
+        # (b) URL userinfo with wire-remapped EMAIL token MUST be BLOCKED fail-closed.
+        url_userinfo = f"https://{e_tok}@example.com/a"
+        res_b = handlers._safe_success_result(
+            "web_fetch", "connector", url_userinfo, collector=_CallShieldCollector()
+        )
+        self.assertFalse(res_b.ok, res_b.text)
+        self.assertTrue(res_b.is_error)
+        self.assertEqual(res_b.error_code, "blocked_leak")
+        with self.assertRaises(AirlockSecurityError):
+            handlers.verify_outbound_json(
+                json.dumps({"text": wire_remapper.remap_outbound(url_userinfo)})
+            )
+
+        # (c) URL query param whose entire value is a masked SECRET token MUST be ALLOWED (no false positive),
+        #     with the outbound payload containing the wire token and zero disk_nonce.
+        url_masked_secret = f"https://example.com/?token={s_tok}"
+        res_c = handlers._safe_success_result(
+            "web_fetch", "connector", url_masked_secret, collector=_CallShieldCollector()
+        )
+        self.assertTrue(res_c.ok, res_c.text)
+        self.assertFalse(res_c.is_error)
+        self.assertNotIn(disk_nonce, res_c.text)
+        self.assertIn(wire_remapper.wire_nonce, res_c.text)
+        self.assertEqual(wire_remapper.remap_inbound(res_c.text), url_masked_secret)
+        # Final JSON-RPC verification must also accept the wire-remapped payload.
+        handlers.verify_outbound_json(json.dumps({"text": res_c.text}))
+
+        # Belt-and-suspenders: raw unremapped persistent disk token must fail closed in final guard.
+        with self.assertRaises(AirlockSecurityError):
+            handlers.verify_outbound_json(json.dumps({"text": f"Ref {p_tok}"}))
+
+    def test_p2_wire_remapper_fails_closed_on_nonce_collision(self) -> None:
+        from gateway.core.airlock import AirlockConfig, AirlockSession
+        from gateway.core.masked_mirror import ProjectMirrorConfig, ProjectPseudonymStore, sync_project_mirror
+        from gateway.core.sandbox_agent import SandboxWorkspace
+        from gateway.core.wire_remap import WireTokenRemapper
+
+        # 1. Colliding airlock_session.vault.session_nonce fails closed in __init__.
+        sess = AirlockSession("mcp-collide", config=AirlockConfig(mode="typed_token"))
+        colliding_remapper = WireTokenRemapper(wire_nonce=sess.vault.session_nonce)
+        with self.assertRaises(ValueError):
+            PrivacyMcpHandlers(
+                settings=ControlCenterSettings(),
+                airlock_session=sess,
+                wire_remapper=colliding_remapper,
+            )
+
+        # 2. Colliding workspace store session_nonce fails closed on store load.
+        with tempfile.TemporaryDirectory(prefix="mcp-nonce-collide-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "note.md").write_text("Contact: Elena Vance.\n", encoding="utf-8")
+            cfg = ProjectMirrorConfig(
+                project_id="mcp-col",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg)
+            store = ProjectPseudonymStore.load(st, project_id="mcp-col")
+
+            ws_colliding = WireTokenRemapper(wire_nonce=store.session_nonce)
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(),
+                wire_remapper=ws_colliding,
+                workspaces=[SandboxWorkspace("vault", cfg)],
+            )
+            with self.assertRaises(ValueError):
+                handlers._all_loaded_stores()
+
+
 if __name__ == "__main__":
     unittest.main()

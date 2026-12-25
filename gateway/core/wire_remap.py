@@ -90,8 +90,8 @@ def _normalize_nonce(nonce: str, *, field_name: str = "nonce") -> str:
     return cleaned
 
 
-def _is_word_char(ch: str) -> bool:
-    return bool(ch) and (ch.isalnum() or ch == "_")
+def _is_ascii_alnum(ch: str) -> bool:
+    return bool(ch) and ch.isascii() and ch.isalnum()
 
 
 def _is_wrapped_incomplete_prefix(tail: str, *, allow_escaped: bool) -> bool:
@@ -278,9 +278,9 @@ class WireTokenRemapper:
             return None
         nonces_pat = "|".join(re.escape(n) for n in items)
         return re.compile(
-            rf"(?:(?<![A-Za-z0-9_<])|(?<=%[0-9A-Fa-f]{{2}}))"
+            rf"(?:(?<![A-Za-z0-9<])|(?<=%[0-9A-Fa-f]{{2}}))"
             rf"({_ENTITY_LABELS_PAT})_({nonces_pat})_([1-9]\d{{0,4}})"
-            rf"(?![A-Za-z0-9_>])"
+            rf"(?![A-Za-z0-9>])"
         )
 
     @property
@@ -406,7 +406,7 @@ class WireTokenRemapper:
                 prev_ch = prev_tail[-1] if prev_tail else ""
                 prev_is_pct_byte = len(prev_tail) >= 3 and bool(_PCT_BYTE_RE.fullmatch(prev_tail[-3:]))
                 prev_blocks_zero = bool(
-                    prev_ch and (_is_word_char(prev_ch) or prev_ch == "<") and not prev_is_pct_byte
+                    prev_ch and (_is_ascii_alnum(prev_ch) or prev_ch == "<") and not prev_is_pct_byte
                 )
 
                 def _sub_bare(m: re.Match[str]) -> str:
@@ -482,7 +482,7 @@ class WireTokenRemapper:
                 prev_ch = prev_tail[-1] if prev_tail else ""
                 prev_is_pct_byte = len(prev_tail) >= 3 and bool(_PCT_BYTE_RE.fullmatch(prev_tail[-3:]))
                 prev_blocks_zero = bool(
-                    prev_ch and (_is_word_char(prev_ch) or prev_ch == "<") and not prev_is_pct_byte
+                    prev_ch and (_is_ascii_alnum(prev_ch) or prev_ch == "<") and not prev_is_pct_byte
                 )
 
                 def _sub_bare_in(m: re.Match[str]) -> str:
@@ -644,10 +644,10 @@ class StreamingWireRemapper:
                 if pos == 0:
                     prev_ch = self._prev_tail[-1] if self._prev_tail else ""
                     prev_is_pct = len(self._prev_tail) >= 3 and bool(_PCT_BYTE_RE.fullmatch(self._prev_tail[-3:]))
-                    left_ok = (not prev_ch) or (not (_is_word_char(prev_ch) or prev_ch == "<")) or prev_is_pct
+                    left_ok = (not prev_ch) or (not (_is_ascii_alnum(prev_ch) or prev_ch == "<")) or prev_is_pct
                 else:
                     p_ch = buf[pos - 1]
-                    if not (_is_word_char(p_ch) or p_ch == "<"):
+                    if not (_is_ascii_alnum(p_ch) or p_ch == "<"):
                         left_ok = True
                     elif pos >= 3 and _PCT_BYTE_RE.fullmatch(buf[pos - 3 : pos]):
                         left_ok = True
