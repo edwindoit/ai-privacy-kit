@@ -1578,6 +1578,33 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('controlApiBase + "/mirrors/rotate"', _js_block("function rotateFolder(id) {", "function confirmRotateFolder("))
         self.assertIn('openDialog({ id: "rotate-keys"', _js_block("function confirmRotateFolder(id, m) {", "function syncFoldersEncryptionBadge()"))
 
+        # 2b. S2: syncFoldersEncryptionBadge() is truthful (never shows badge when listed mirrors are plaintext)
+        badge_js = _js_block("function syncFoldersEncryptionBadge() {", "  function openLabels(")
+        self._node(
+            "var badge = { hidden: true };",
+            'function byId(id) { return id === "folders-enc-badge" ? badge : null; }',
+            "var ctrl = { settings: { encrypt_pseudonym_maps: true } };",
+            "var live = { mirrors: { items: [{ project_id: 'plain', encrypted: false }] } };",
+            badge_js,
+            # Listed mirrors are all plaintext -> badge stays hidden even if global flag is true
+            "syncFoldersEncryptionBadge();",
+            "assert.strictEqual(badge.hidden, true);",
+            # At least one listed mirror is encrypted -> badge shown even if global flag is false
+            "ctrl.settings.encrypt_pseudonym_maps = false;",
+            "live.mirrors.items = [{ project_id: 'plain', encrypted: false }, { project_id: 'enc', encrypted: true }];",
+            "syncFoldersEncryptionBadge();",
+            "assert.strictEqual(badge.hidden, false);",
+            # Zero mirrors + global flag true -> badge shown
+            "ctrl.settings.encrypt_pseudonym_maps = true;",
+            "live.mirrors.items = [];",
+            "syncFoldersEncryptionBadge();",
+            "assert.strictEqual(badge.hidden, false);",
+            # Zero mirrors + global flag false -> badge hidden
+            "ctrl.settings.encrypt_pseudonym_maps = false;",
+            "syncFoldersEncryptionBadge();",
+            "assert.strictEqual(badge.hidden, true);",
+        )
+
         # 3. Null-prototype lookup maps (S1 polish) reject prototype keys cleanly
         for map_name in ("VERDICT_META", "EDIT_WORDS", "CONFLICT_WORDS", "HEALTH_WORDS"):
             self.assertIn(f"var {map_name} = Object.assign(Object.create(null),", _DASHBOARD_JS)

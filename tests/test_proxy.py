@@ -6726,12 +6726,23 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "Content-Type": "application/json",
                     "X-Privacy-Control-Token": srv_cb.control_token,
                 }
+                # Single-project callback must NOT blindly overwrite global encrypt_pseudonym_maps
                 st_ce, _, raw_ce = _http_raw_request(
                     "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
                     headers=hdrs_cb, body=json.dumps({"enable": True, "project_id": "demo"}).encode("utf-8"),
                 )
                 self.assertEqual(st_ce, 200)
+                self.assertFalse(srv_cb.control_store.get().encrypt_pseudonym_maps)
+                self.assertFalse(json.loads(raw_ce.decode("utf-8"))["encrypt_pseudonym_maps"])
+
+                # Global callback (project_id=None) DOES update global encrypt_pseudonym_maps
+                st_ce_all, _, raw_ce_all = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
+                    headers=hdrs_cb, body=json.dumps({"enable": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_ce_all, 200)
                 self.assertTrue(srv_cb.control_store.get().encrypt_pseudonym_maps)
+                self.assertTrue(json.loads(raw_ce_all.decode("utf-8"))["encrypt_pseudonym_maps"])
 
                 st_ce_503a, _, _ = _http_raw_request(
                     "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
@@ -6758,6 +6769,422 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st_cr_ok, 200)
                 self.assertEqual(json.loads(raw_cr_ok.decode("utf-8"))["generation"], 4)
                 self.assertTrue(json.loads(raw_cr_ok.decode("utf-8"))["encrypted"])
+
+    def test_round1_review_encryption_sync_onboard_and_rotate_regressions(self) -> None:
+        """Regression suite for Round-1 P1 #1-#3, P2 #1-#3, and S1 (zero /usr/bin/security calls)."""
+        import hashlib
+        import hmac
+
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.airlock import OptionalDependencyError
+        from gateway.core.keystore import KeyFileKeyStore, KeyStoreError
+        from gateway.core.masked_mirror import (
+            MirrorConflictError,
+            MirrorProjectRegistry,
+            ProjectPseudonymStore,
+            StagedProposal,
+            StagedProposalFile,
+            StagedProposalStore,
+        )
+
+        class _TestAEAD:
+            def __init__(self, key: bytes) -> None:
+                self._key = bytes(key)
+
+            def _keystream(self, nonce: bytes, length: int) -> bytes:
+                out = bytearray()
+                ctr = 0
+                while len(out) < length:
+                    out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+                    ctr += 1
+                return bytes(out[:length])
+
+            def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                ks = self._keystream(nonce, len(data))
+                ct = bytes(a ^ b for a, b in zip(data, ks))
+                tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                return ct + tag
+
+            def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+                if len(data) < 16:
+                    raise ValueError("short ciphertext")
+                ct, tag = data[:-16], data[-16:]
+                exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+                if not hmac.compare_digest(tag, exp):
+                    raise ValueError("auth tag mismatch")
+                ks = self._keystream(nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, ks))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_a = root / "proj-alpha"
+            src_b = root / "proj-beta"
+            src_c = root / "proj-gamma"
+            for d, person in (
+                (src_a, "Alice Mercer (alice@example.invalid)"),
+                (src_b, "Bob Vance (bob@example.invalid)"),
+                (src_c, "Clara Oswald (clara@example.invalid)"),
+            ):
+                d.mkdir()
+                (d / "note.md").write_text(f"# Note\n\nMet {person}.\n", encoding="utf-8")
+
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            ks_dir = root / "separated-keys"
+            ks = KeyFileKeyStore(ks_dir)
+
+            enc_avail = True
+
+            def _sec_provider() -> dict[str, Any]:
+                return {
+                    "encryption_available": enc_avail,
+                    "keystore_backend": "key_file" if enc_avail else "none",
+                    "cipher": "AES-256-GCM",
+                    "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
+                }
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                control_settings_path=root / "control.json",
+                mirrors_cache_ttl_s=30.0,
+                pseudonym_security_provider=_sec_provider,
+            )
+
+            with (
+                mock.patch.object(
+                    airlock_mod,
+                    "_resolve_aesgcm",
+                    side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
+                ),
+                PrivacyProxyServer(cfg, mirror_keystore=ks) as srv,
+            ):
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+
+                # --- P1 #1: Reject direct encrypt_pseudonym_maps changes on settings/config/recommendations/apply ---
+                for ep, body_obj in (
+                    ("/v1/control/settings", {"encrypt_pseudonym_maps": True}),
+                    ("/v1/control/config", {"encrypt_pseudonym_maps": True}),
+                    ("/v1/control/recommendations/apply", {"patch": {"encrypt_pseudonym_maps": True}}),
+                ):
+                    st_rej, _, raw_rej = _http_raw_request(
+                        "127.0.0.1", srv.port, "POST", ep, headers=hdrs, body=json.dumps(body_obj).encode("utf-8")
+                    )
+                    self.assertEqual(st_rej, 400, f"{ep} must reject direct encrypt_pseudonym_maps flip")
+                    err_obj = json.loads(raw_rej.decode("utf-8"))["error"]
+                    self.assertEqual(err_obj["code"], "encrypt_pseudonym_maps_requires_migration")
+                    self.assertIn("/v1/control/mirrors/encrypt", err_obj["message"])
+                    self.assertFalse(srv.control_store.get().encrypt_pseudonym_maps)
+
+                # Same-value no-op echo on settings/config/recommendations/apply still works seamlessly
+                st_noop, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=hdrs,
+                    body=json.dumps({"encrypt_pseudonym_maps": False, "mirror_rotation_days": 45}).encode("utf-8"),
+                )
+                self.assertEqual(st_noop, 200)
+                self.assertEqual(srv.control_store.get().mirror_rotation_days, 45)
+
+                # --- P2 #1: Reject ".." in _validate_mirror_project_id_strict with HTTP 400 ---
+                for ep, body_obj in (
+                    ("/v1/control/mirrors/encrypt", {"enable": True, "project_id": "a..b"}),
+                    ("/v1/control/mirrors/rotate", {"project_id": "a..b"}),
+                    ("/v1/control/mirrors/sync", {"project_id": "a..b"}),
+                    ("/v1/control/mirrors/onboard", {"source_path": str(src_a), "project_id": "a..b"}),
+                ):
+                    st_dot, _, raw_dot = _http_raw_request(
+                        "127.0.0.1", srv.port, "POST", ep, headers=hdrs, body=json.dumps(body_obj).encode("utf-8")
+                    )
+                    self.assertEqual(st_dot, 400, f"{ep} must return 400 for 'a..b', got {st_dot}")
+                    self.assertEqual(json.loads(raw_dot.decode("utf-8"))["error"]["code"], "invalid_project_id")
+
+                # Onboard two plaintext mirrors (alpha, beta)
+                for pid, sdir in (("alpha", src_a), ("beta", src_b)):
+                    st_o, _, raw_o = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps({"source_path": str(sdir), "project_id": pid, "profile": "vault"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_o, 200, raw_o.decode("utf-8"))
+                    self.assertFalse(json.loads(raw_o.decode("utf-8"))["project"]["encrypted"])
+
+                # Prime GET /v1/control/mirrors cache
+                st_list0, _, raw_list0 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_list0, 200)
+                by_pid0 = {m["project_id"]: m for m in json.loads(raw_list0.decode("utf-8"))["mirrors"]}
+                self.assertFalse(by_pid0["alpha"]["encrypted"])
+                self.assertFalse(by_pid0["beta"]["encrypted"])
+
+                # --- P2 #2: Partial multi-mirror migration invalidates cache in finally ---
+                orig_get_or_create = ks.get_or_create_key
+
+                def _fail_on_beta(pid: str) -> bytes:
+                    if pid == "beta":
+                        raise KeyStoreError(f"secret-leak-marker {ks_dir}/beta.key locked")
+                    return orig_get_or_create(pid)
+
+                with mock.patch.object(ks, "get_or_create_key", side_effect=_fail_on_beta):
+                    st_part, _, raw_part = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/encrypt",
+                        headers=hdrs,
+                        body=json.dumps({"enable": True}).encode("utf-8"),
+                    )
+                self.assertEqual(st_part, 503)
+                self.assertEqual(json.loads(raw_part.decode("utf-8"))["error"]["code"], "keystore_unavailable")
+                self.assertNotIn("secret-leak-marker", raw_part.decode("utf-8"))
+                self.assertNotIn(str(ks_dir), raw_part.decode("utf-8"))
+                self.assertFalse(srv.control_store.get().encrypt_pseudonym_maps)
+
+                # Cache MUST have been invalidated even though request raised 503 after migrating alpha!
+                st_list1, _, raw_list1 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_list1, 200)
+                by_pid1 = {m["project_id"]: m for m in json.loads(raw_list1.decode("utf-8"))["mirrors"]}
+                self.assertTrue(by_pid1["alpha"]["encrypted"])
+                self.assertFalse(by_pid1["beta"]["encrypted"])
+
+                # --- P2 #2 (built-in single-project symmetry): encrypting ONLY alpha leaves global False while beta is plaintext ---
+                st_single_a, _, raw_single_a = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/encrypt",
+                    headers=hdrs,
+                    body=json.dumps({"enable": True, "project_id": "alpha"}).encode("utf-8"),
+                )
+                self.assertEqual(st_single_a, 200)
+                self.assertFalse(srv.control_store.get().encrypt_pseudonym_maps)
+                self.assertFalse(json.loads(raw_single_a.decode("utf-8"))["encrypt_pseudonym_maps"])
+
+                # Encrypting beta makes ALL mirrors encrypted -> global flips to True!
+                st_single_b, _, raw_single_b = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/encrypt",
+                    headers=hdrs,
+                    body=json.dumps({"enable": True, "project_id": "beta"}).encode("utf-8"),
+                )
+                self.assertEqual(st_single_b, 200, raw_single_b.decode("utf-8"))
+                self.assertTrue(srv.control_store.get().encrypt_pseudonym_maps)
+                self.assertTrue(json.loads(raw_single_b.decode("utf-8"))["encrypt_pseudonym_maps"])
+
+                # --- P1 #1 (reset & rollback via HTTP): preserve encrypt_pseudonym_maps=True ---
+                st_noop_true, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers=hdrs,
+                    body=json.dumps({"encrypt_pseudonym_maps": True, "mirror_rotation_days": 75}).encode("utf-8"),
+                )
+                self.assertEqual(st_noop_true, 200)
+                self.assertEqual(srv.control_store.get().mirror_rotation_days, 75)
+
+                st_rb, _, raw_rb = _http_raw_request(
+                    "127.0.0.1", srv.port, "POST", "/v1/control/config/rollback", headers=hdrs, body=b"{}"
+                )
+                self.assertEqual(st_rb, 200)
+                self.assertTrue(json.loads(raw_rb.decode("utf-8"))["settings"]["encrypt_pseudonym_maps"])
+                self.assertEqual(json.loads(raw_rb.decode("utf-8"))["settings"]["mirror_rotation_days"], 45)
+
+                st_rs, _, raw_rs = _http_raw_request(
+                    "127.0.0.1", srv.port, "POST", "/v1/control/config/reset", headers=hdrs, body=b"{}"
+                )
+                self.assertEqual(st_rs, 200)
+                self.assertTrue(json.loads(raw_rs.decode("utf-8"))["settings"]["encrypt_pseudonym_maps"])
+                self.assertEqual(json.loads(raw_rs.decode("utf-8"))["settings"]["mirror_rotation_days"], 30)
+
+                # --- P1 #2: POST /v1/control/mirrors/sync catches KeyStoreError & OptionalDependencyError -> 503 ---
+                with mock.patch.object(
+                    ks, "get_key", side_effect=KeyStoreError(f"raw-key-secret {ks_dir}/alpha.key denied")
+                ):
+                    st_sync_ks, _, raw_sync_ks = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/sync",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "alpha"}).encode("utf-8"),
+                    )
+                self.assertEqual(st_sync_ks, 503)
+                self.assertEqual(json.loads(raw_sync_ks.decode("utf-8"))["error"]["code"], "keystore_unavailable")
+                self.assertNotIn("raw-key-secret", raw_sync_ks.decode("utf-8"))
+                self.assertNotIn(str(ks_dir), raw_sync_ks.decode("utf-8"))
+
+                with mock.patch.object(
+                    airlock_mod, "_resolve_aesgcm", side_effect=OptionalDependencyError("no cryptography installed")
+                ):
+                    st_sync_opt, _, raw_sync_opt = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/sync",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "alpha"}).encode("utf-8"),
+                    )
+                self.assertEqual(st_sync_opt, 503)
+                self.assertEqual(json.loads(raw_sync_opt.decode("utf-8"))["error"]["code"], "encryption_unavailable")
+                self.assertNotIn(str(root), raw_sync_opt.decode("utf-8"))
+
+                # --- P1 #3: Onboard when encrypt_pseudonym_maps=True ---
+                # 3a. Unavailable encryption backend -> fail closed 503 BEFORE onboarding/writing files
+                enc_avail = False
+                st_onb_unavail, _, raw_onb_unavail = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_c), "project_id": "gamma", "profile": "vault"}).encode("utf-8"),
+                )
+                self.assertEqual(st_onb_unavail, 503)
+                self.assertEqual(json.loads(raw_onb_unavail.decode("utf-8"))["error"]["code"], "encryption_unavailable")
+                self.assertIsNone(MirrorProjectRegistry.load_or_create(mirrors_root).get("gamma"))
+                self.assertFalse((mirrors_root / "state" / "gamma" / ProjectPseudonymStore.FILENAME).exists())
+                enc_avail = True
+
+                # 3b. KeyStoreError during post-onboard encryption -> 503 + cleans up newly created plaintext map/registry
+                with mock.patch.object(ks, "get_or_create_key", side_effect=KeyStoreError("keychain locked")):
+                    st_onb_ks, _, raw_onb_ks = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/onboard",
+                        headers=hdrs,
+                        body=json.dumps({"source_path": str(src_c), "project_id": "gamma", "profile": "vault"}).encode("utf-8"),
+                    )
+                self.assertEqual(st_onb_ks, 503)
+                self.assertEqual(json.loads(raw_onb_ks.decode("utf-8"))["error"]["code"], "keystore_unavailable")
+                self.assertIsNone(MirrorProjectRegistry.load_or_create(mirrors_root).get("gamma"))
+                self.assertFalse((mirrors_root / "state" / "gamma" / ProjectPseudonymStore.FILENAME).exists())
+
+                # 3c. Happy path: onboard when encrypt_pseudonym_maps=True migrates immediately -> encrypted=True
+                st_onb_enc, _, raw_onb_enc = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_c), "project_id": "gamma", "profile": "vault"}).encode("utf-8"),
+                )
+                self.assertEqual(st_onb_enc, 200, raw_onb_enc.decode("utf-8"))
+                onb_enc_data = json.loads(raw_onb_enc.decode("utf-8"))
+                self.assertTrue(onb_enc_data["project"]["encrypted"])
+                gamma_state = mirrors_root / "state" / "gamma"
+                self.assertTrue((gamma_state / ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((gamma_state / ProjectPseudonymStore.FILENAME).exists())
+
+                # --- S1: _sanitize_mirror_entry falls back to _mirror_store_is_encrypted when load_manifest fails/returns None ---
+                srv._state.mirrors_cache_data = None
+                with mock.patch.object(
+                    ProjectPseudonymStore, "load_manifest", side_effect=MirrorConflictError("corrupt manifest")
+                ):
+                    st_s1_err, _, raw_s1_err = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_s1_err, 200)
+                by_pid_s1 = {m["project_id"]: m for m in json.loads(raw_s1_err.decode("utf-8"))["mirrors"]}
+                self.assertTrue(by_pid_s1["gamma"]["encrypted"])
+
+                srv._state.mirrors_cache_data = None
+                with mock.patch.object(ProjectPseudonymStore, "load_manifest", return_value=None):
+                    st_s1_none, _, raw_s1_none = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_s1_none, 200)
+                by_pid_s1_none = {m["project_id"]: m for m in json.loads(raw_s1_none.decode("utf-8"))["mirrors"]}
+                self.assertTrue(by_pid_s1_none["gamma"]["encrypted"])
+
+                # --- P2 #3: Staged proposal blocks rotate under canonical proposals_lock -> mirrors_lock order ---
+                pstore = StagedProposalStore(proposals_dir)
+                pstore.save(
+                    StagedProposal(
+                        proposal_id="prop_a1b2c3d4",
+                        created_at="2026-12-25T12:00:00Z",
+                        project_ids=("gamma",),
+                        files=(
+                            StagedProposalFile(
+                                project_id="gamma",
+                                real_relpath="note.md",
+                                mirror_relpath="note.md",
+                                action="modified",
+                                status="ready",
+                                added_lines=1,
+                                removed_lines=0,
+                                file_mode=0o644,
+                                diff_preview="+staged edit",
+                                restored_content="# Note\nstaged edit\n",
+                                masked_content="# Note\nstaged edit\n",
+                                base_source_sha256=None,
+                            ),
+                        ),
+                    )
+                )
+
+                lock_events: list[str] = []
+                orig_prop_lock = srv._state.proposals_lock
+                orig_mir_lock = srv._state.mirrors_lock
+
+                class _OrderSpyLock:
+                    def __init__(self, name: str, inner: Any) -> None:
+                        self._name = name
+                        self._inner = inner
+
+                    def __enter__(self) -> Any:
+                        lock_events.append(f"enter:{self._name}")
+                        return self._inner.__enter__()
+
+                    def __exit__(self, *args: Any) -> Any:
+                        lock_events.append(f"exit:{self._name}")
+                        return self._inner.__exit__(*args)
+
+                srv._state.proposals_lock = _OrderSpyLock("proposals", orig_prop_lock)  # type: ignore[assignment]
+                srv._state.mirrors_lock = _OrderSpyLock("mirrors", orig_mir_lock)  # type: ignore[assignment]
+                try:
+                    # Staged proposal present -> 409 checked under proposals_lock
+                    st_rot_prop, _, raw_rot_prop = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/rotate",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "gamma"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_rot_prop, 409)
+                    self.assertEqual(json.loads(raw_rot_prop.decode("utf-8"))["error"]["code"], "mirror_pending_diffs")
+                    self.assertIn("enter:proposals", lock_events)
+
+                    # Delete staged proposal -> clean rotate acquires proposals_lock BEFORE mirrors_lock (nested)
+                    pstore.delete("prop_a1b2c3d4")
+                    lock_events.clear()
+                    st_rot_clean, _, raw_rot_clean = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/rotate",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "gamma"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_rot_clean, 200, raw_rot_clean.decode("utf-8"))
+                    self.assertEqual(json.loads(raw_rot_clean.decode("utf-8"))["generation"], 2)
+                    self.assertTrue(json.loads(raw_rot_clean.decode("utf-8"))["encrypted"])
+                    self.assertEqual(
+                        lock_events,
+                        ["enter:proposals", "enter:mirrors", "exit:mirrors", "exit:proposals"],
+                    )
+                finally:
+                    srv._state.proposals_lock = orig_prop_lock
+                    srv._state.mirrors_lock = orig_mir_lock
 
 
 if __name__ == "__main__":

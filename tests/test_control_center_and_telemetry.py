@@ -1044,6 +1044,38 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(schema["mirror_rotation_days"]["default"], 30)
             self.assertEqual(schema["mirror_rotation_days"]["current"], 14)
 
+            # P1 #1: reset() and rollback() preserve encrypt_pseudonym_maps atomically
+            # without creating extra history drift or desyncing on-disk .enc/.json stores.
+            store.update({"mirror_rotation_days": 60, "posture": "fast"})
+            self.assertTrue(store.get().encrypt_pseudonym_maps)
+            self.assertEqual(store.get().mirror_rotation_days, 60)
+            self.assertEqual(store.get().posture, "fast")
+
+            rolled1 = store.rollback()
+            self.assertTrue(rolled1.encrypt_pseudonym_maps)
+            self.assertEqual(rolled1.mirror_rotation_days, 14)
+
+            # Rolling back across the snapshot where encrypt_pseudonym_maps was False STILL keeps True
+            rolled2 = store.rollback()
+            self.assertTrue(rolled2.encrypt_pseudonym_maps)
+            self.assertEqual(rolled2.mirror_rotation_days, 30)
+
+            # Reset restores defaults while preserving encrypt_pseudonym_maps=True (no extra history entry)
+            store.update({"posture": "lockdown"})
+            hist_before_reset = store.history_count()
+            after_reset = store.reset()
+            self.assertTrue(after_reset.encrypt_pseudonym_maps)
+            self.assertEqual(after_reset.posture, "balanced")
+            self.assertEqual(after_reset.mirror_rotation_days, 30)
+            self.assertEqual(store.history_count(), min(hist_before_reset + 1, 10))
+            self.assertTrue(ControlCenterStore(path=cfg_path).get().encrypt_pseudonym_maps)
+
+            # And when encrypt_pseudonym_maps=False, rollback across a True snapshot preserves False
+            store.update({"encrypt_pseudonym_maps": False})
+            self.assertFalse(store.get().encrypt_pseudonym_maps)
+            after_rb_false = store.rollback()
+            self.assertFalse(after_rb_false.encrypt_pseudonym_maps)
+
 
 if __name__ == "__main__":
     unittest.main()

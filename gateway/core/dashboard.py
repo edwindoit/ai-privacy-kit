@@ -3257,7 +3257,10 @@ _DASHBOARD_JS = r"""
   function syncFoldersEncryptionBadge() {
     var badge = byId("folders-enc-badge");
     if (!badge) return;
-    var anyEnc = ctrl.settings.encrypt_pseudonym_maps === true || live.mirrors.items.some(function (m) { return m.encrypted === true; });
+    var items = live.mirrors.items || [];
+    var anyEnc = items.length > 0
+      ? items.some(function (m) { return m.encrypted === true; })
+      : ctrl.settings.encrypt_pseudonym_maps === true;
     badge.hidden = !anyEnc;
   }
 

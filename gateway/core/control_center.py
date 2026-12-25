@@ -1723,8 +1723,10 @@ class ControlCenterStore:
             self._history.append(prev)
             if len(self._history) > MAX_HISTORY_SNAPSHOTS:
                 self._history = self._history[-MAX_HISTORY_SNAPSHOTS:]
+            reset_dict = self._defaults.to_dict()
+            reset_dict["encrypt_pseudonym_maps"] = prev_current.encrypt_pseudonym_maps
             self._current = ControlCenterSettings.from_dict(
-                self._defaults.to_dict(), defaults=self._defaults
+                reset_dict, defaults=self._defaults
             )
             try:
                 self._persist_locked()
@@ -1741,7 +1743,9 @@ class ControlCenterStore:
             prev_current = self._current
             prev_history = list(self._history)
             prev = self._history.pop()
-            self._current = ControlCenterSettings.from_dict(prev, defaults=self._defaults)
+            restored_dict = dict(prev)
+            restored_dict["encrypt_pseudonym_maps"] = prev_current.encrypt_pseudonym_maps
+            self._current = ControlCenterSettings.from_dict(restored_dict, defaults=self._defaults)
             try:
                 self._persist_locked()
             except BaseException:
