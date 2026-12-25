@@ -570,6 +570,230 @@ class DiffRiskScannerTests(unittest.TestCase):
             any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep_comment_down.flags)
         )
 
+    def test_round3_parse_frontmatter_parity_comments_indent_and_block_scalars(self) -> None:
+        from gateway.core.vault_index import parse_frontmatter
+
+        old_strict = "---\nsensitivity: strict\n---\nPrivate note.\n"
+        self.assertEqual(parse_frontmatter(old_strict)[0]["sensitivity"].strip().lower(), "strict")
+
+        # 1 & 2. Commented `new_sens` does NOT count as strict in `parse_frontmatter()` and MUST flag high.
+        comment_bypasses = [
+            "sensitivity: strict # bypass",
+            'sensitivity: "strict" # bypass',
+            "sensitivity: 'strict' # bypass",
+        ]
+        for line in comment_bypasses:
+            new_replaced = f"---\n{line}\n---\nPrivate note.\n"
+            self.assertNotEqual(
+                parse_frontmatter(new_replaced)[0]["sensitivity"].strip().lower(),
+                "strict",
+                f"Expected parse_frontmatter parity (non-strict) for {line!r}",
+            )
+            with self.subTest(mode="comment_replace_content", line=line):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        old_content=old_strict,
+                        new_content=new_replaced,
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 2
+                        for f in rep.flags
+                    ),
+                    f"Expected sensitivity_downgraded for {line!r}: {rep.flags}",
+                )
+
+            with self.subTest(mode="comment_append_content", line=line):
+                new_appended = f"---\nsensitivity: strict\n{line}\n---\nPrivate note.\n"
+                self.assertNotEqual(
+                    parse_frontmatter(new_appended)[0]["sensitivity"].strip().lower(),
+                    "strict",
+                )
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        old_content=old_strict,
+                        new_content=new_appended,
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 3
+                        for f in rep.flags
+                    ),
+                    f"Expected appended sensitivity_downgraded for {line!r}: {rep.flags}",
+                )
+
+            with self.subTest(mode="comment_diff_only", line=line):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        unified_diff=(
+                            "--- a/notes/health.md\n"
+                            "+++ b/notes/health.md\n"
+                            "@@ -1,3 +1,3 @@\n"
+                            " ---\n"
+                            "-sensitivity: strict\n"
+                            f"+{line}\n"
+                            " ---\n"
+                        ),
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 2
+                        for f in rep.flags
+                    ),
+                    f"Expected diff-only sensitivity_downgraded for {line!r}: {rep.flags}",
+                )
+
+        # 3. Indented, nested, or block-scalar-embedded `  sensitivity: strict` ignored by `parse_frontmatter()` -> flag high.
+        indented_bypasses = [
+            ("leading_spaces", "  sensitivity: strict"),
+            ("leading_tab", "\tsensitivity: strict"),
+            ("nested_mapping", "meta:\n  sensitivity: strict"),
+            ("inside_block_scalar", "tldr: |\n  sensitivity: strict"),
+        ]
+        for label, fm_block in indented_bypasses:
+            new_doc = f"---\n{fm_block}\n---\nPrivate note.\n"
+            self.assertEqual(
+                parse_frontmatter(new_doc)[0]["sensitivity"],
+                "",
+                f"Expected parse_frontmatter to ignore {label}",
+            )
+            with self.subTest(mode="indented_content", label=label):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        old_content=old_strict,
+                        new_content=new_doc,
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep.flags),
+                    f"Expected sensitivity_downgraded for {label}: {rep.flags}",
+                )
+
+            added_lines = "\n".join(f"+{ln}" for ln in fm_block.splitlines())
+            new_count = 2 + len(fm_block.splitlines())
+            with self.subTest(mode="indented_diff_only", label=label):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        unified_diff=(
+                            "--- a/notes/health.md\n"
+                            "+++ b/notes/health.md\n"
+                            f"@@ -1,3 +1,{new_count} @@\n"
+                            " ---\n"
+                            "-sensitivity: strict\n"
+                            f"{added_lines}\n"
+                            " ---\n"
+                        ),
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep.flags),
+                    f"Expected diff-only sensitivity_downgraded for {label}: {rep.flags}",
+                )
+
+        # 4. Block-scalar `old_content` (`sensitivity: |\n  strict`, `>`, `|-`, `>-`) -> `sensitivity: low` / indented / commented.
+        for indicator in ("|", ">", "|-", ">-"):
+            old_block = f"---\nsensitivity: {indicator}\n  strict\n---\nPrivate note.\n"
+            self.assertEqual(
+                parse_frontmatter(old_block)[0]["sensitivity"].strip().lower(),
+                "strict",
+                f"Expected parse_frontmatter parity (strict) for block scalar {indicator!r}",
+            )
+            for target_label, target_fm in (
+                ("low", "sensitivity: low"),
+                ("indented", "  sensitivity: strict"),
+                ("commented", "sensitivity: strict # bypass"),
+            ):
+                new_doc = f"---\n{target_fm}\n---\nPrivate note.\n"
+                with self.subTest(mode="block_old_content", indicator=indicator, target=target_label):
+                    rep = scan_diff_risks([
+                        DiffRiskEntry(
+                            path="notes/health.md",
+                            old_content=old_block,
+                            new_content=new_doc,
+                        )
+                    ])
+                    self.assertEqual(rep.risk_level, "high")
+                    self.assertTrue(
+                        any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep.flags),
+                        f"Expected sensitivity_downgraded from {indicator!r} -> {target_label}: {rep.flags}",
+                    )
+
+            with self.subTest(mode="block_old_diff_only", indicator=indicator):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        unified_diff=(
+                            "--- a/notes/health.md\n"
+                            "+++ b/notes/health.md\n"
+                            "@@ -1,4 +1,3 @@\n"
+                            " ---\n"
+                            f"-sensitivity: {indicator}\n"
+                            "-  strict\n"
+                            "+sensitivity: low\n"
+                            " ---\n"
+                        ),
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep.flags),
+                    f"Expected diff-only sensitivity_downgraded from {indicator!r}: {rep.flags}",
+                )
+
+        # Fail-closed `old_sens`: commented `"strict" # lock` -> low / indented / commented still flags high.
+        for old_commented in (
+            "---\nsensitivity: strict # lock\n---\nPrivate note.\n",
+            '---\nsensitivity: "strict" # lock\n---\nPrivate note.\n',
+        ):
+            for new_target in (
+                "---\nsensitivity: low\n---\nPrivate note.\n",
+                "---\n  sensitivity: strict\n---\nPrivate note.\n",
+                "---\nsensitivity: strict # bypass\n---\nPrivate note.\n",
+            ):
+                with self.subTest(mode="old_commented_fail_closed", old=old_commented, new=new_target):
+                    rep = scan_diff_risks([
+                        DiffRiskEntry(
+                            path="notes/health.md",
+                            old_content=old_commented,
+                            new_content=new_target,
+                        )
+                    ])
+                    self.assertEqual(rep.risk_level, "high")
+                    self.assertTrue(
+                        any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep.flags)
+                    )
+
+        # Still-strict YAML block scalar matches `parse_frontmatter()` and stays clean.
+        new_block_strict = "---\nsensitivity: |\n  strict\n---\nPrivate note.\n"
+        self.assertEqual(parse_frontmatter(new_block_strict)[0]["sensitivity"].strip().lower(), "strict")
+        rep_block_clean = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/health.md",
+                old_content=old_strict,
+                new_content=new_block_strict,
+            )
+        ])
+        self.assertTrue(rep_block_clean.clean)
+
 
 if __name__ == "__main__":
     unittest.main()

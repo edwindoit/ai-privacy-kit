@@ -184,8 +184,8 @@ _RISKY_PRIMITIVE_RULES: tuple[tuple[str, DiffRiskSeverity, re.Pattern[str], str]
 _HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'`|)\]}]+", re.IGNORECASE)
 _IPV4_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d{1,3}(?:\.\d{1,3}){3})(?![A-Za-z0-9_.])")
 
-_SENSITIVITY_ANY_LINE_RE = re.compile(
-    r"^[ \t]*sensitivity[ \t]*:[ \t]*(.*)$",
+_SENSITIVITY_COL0_LINE_RE = re.compile(
+    r"^sensitivity[ \t]*:[ \t]*(.*)$",
     re.IGNORECASE,
 )
 _INLINE_YAML_COMMENT_RE = re.compile(r"[ \t]+#.*$")
@@ -499,8 +499,45 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _normalize_frontmatter_sensitivity_value(raw_val: str) -> str:
-    """Normalize a frontmatter `sensitivity:` value (strip unquoted `#` comments and matching quotes)."""
+def _unquote_yaml_scalar(value: str) -> str:
+    """Exact mirror of `vault_index._unquote_yaml_scalar` (does NOT strip inline `#` comments)."""
+    s = value.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _parse_inline_yaml_list(value: str) -> list[str]:
+    """Exact mirror of `vault_index._parse_inline_yaml_list`."""
+    inner = value.strip()[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ",":
+            item = "".join(buf).strip()
+            if item:
+                items.append(_unquote_yaml_scalar(item))
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_unquote_yaml_scalar(tail))
+    return items
+
+
+def _strip_yaml_inline_comment(raw_val: str) -> str:
+    """Leniently strip an unquoted trailing YAML `# ...` comment (used only on `old_sens` fail-closed)."""
     s = raw_val.strip()
     if not s:
         return ""
@@ -524,14 +561,126 @@ def _normalize_frontmatter_sensitivity_value(raw_val: str) -> str:
         if end_idx != -1:
             after = s[end_idx + 1 :].strip()
             if not after or after.startswith("#"):
-                return s[1:end_idx].strip().lower()
-        return _INLINE_YAML_COMMENT_RE.sub("", s).strip().lower()
+                return s[1:end_idx].strip()
+        return _INLINE_YAML_COMMENT_RE.sub("", s).strip()
     if s.startswith("#"):
         return ""
-    return _INLINE_YAML_COMMENT_RE.sub("", s).strip().lower()
+    return _INLINE_YAML_COMMENT_RE.sub("", s).strip()
 
 
-def _extract_frontmatter_sensitivity(content: str | None) -> tuple[str | None, int | None]:
+def _extract_sensitivity_from_fm_lines(
+    numbered_lines: Sequence[tuple[int, str]],
+    *,
+    allow_comment_strip: bool = False,
+) -> tuple[str | None, int | None]:
+    """Extract `(sensitivity_lower, 1_based_line)` from frontmatter lines matching `parse_frontmatter()`."""
+    last_val: str | None = None
+    last_line: int | None = None
+    n = len(numbered_lines)
+    i = 0
+    while i < n:
+        ln, line = numbered_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if ":" not in line or line[0].isspace():
+            i += 1
+            continue
+
+        m_sens = _SENSITIVITY_COL0_LINE_RE.match(line)
+        if m_sens is not None:
+            val = m_sens.group(1).strip()
+            block_indicator = _strip_yaml_inline_comment(val) if allow_comment_strip else val
+            if block_indicator in (">", "|", ">-", "|-"):
+                block_lines: list[str] = []
+                i += 1
+                while i < n and (
+                    numbered_lines[i][1].startswith((" ", "\t")) or not numbered_lines[i][1].strip()
+                ):
+                    block_lines.append(numbered_lines[i][1].strip())
+                    i += 1
+                joiner = " " if block_indicator.startswith(">") else "\n"
+                last_val = joiner.join(b for b in block_lines if b).strip().lower()
+                last_line = ln
+                continue
+
+            if not val:
+                items: list[str] = []
+                i += 1
+                while i < n:
+                    sub = numbered_lines[i][1]
+                    sub_s = sub.strip()
+                    if not sub_s:
+                        i += 1
+                        continue
+                    if sub_s.startswith("- "):
+                        raw_item = sub_s[2:].strip()
+                        item_val = (
+                            _strip_yaml_inline_comment(raw_item)
+                            if allow_comment_strip
+                            else _unquote_yaml_scalar(raw_item)
+                        )
+                        if item_val:
+                            items.append(item_val)
+                        i += 1
+                    elif sub.startswith((" ", "\t")):
+                        i += 1
+                    else:
+                        break
+                last_val = ", ".join(items).strip().lower() if items else ""
+                last_line = ln
+                continue
+
+            if val.startswith("[") and val.endswith("]") and not val.startswith("[["):
+                items = _parse_inline_yaml_list(val)
+                last_val = ", ".join(x.strip() for x in items if x.strip()).lower()
+            else:
+                exact_val = _unquote_yaml_scalar(val).lower()
+                if allow_comment_strip and exact_val != "strict":
+                    cand = _strip_yaml_inline_comment(val)
+                    if cand.startswith("[") and cand.endswith("]") and not cand.startswith("[["):
+                        cand = ", ".join(x.strip() for x in _parse_inline_yaml_list(cand) if x.strip())
+                    last_val = cand.lower() if cand.lower() == "strict" else exact_val
+                else:
+                    last_val = exact_val
+            last_line = ln
+            i += 1
+            continue
+
+        # Non-sensitivity column-0 key: consume associated block scalar / list lines exactly like parse_frontmatter().
+        _, other_raw_val = line.split(":", 1)
+        other_val = other_raw_val.strip()
+        if other_val in (">", "|", ">-", "|-"):
+            i += 1
+            while i < n and (
+                numbered_lines[i][1].startswith((" ", "\t")) or not numbered_lines[i][1].strip()
+            ):
+                i += 1
+            continue
+        if not other_val:
+            i += 1
+            while i < n:
+                sub = numbered_lines[i][1]
+                sub_s = sub.strip()
+                if not sub_s:
+                    i += 1
+                    continue
+                if sub_s.startswith("- ") or sub.startswith((" ", "\t")):
+                    i += 1
+                else:
+                    break
+            continue
+        i += 1
+
+    return last_val, last_line
+
+
+def _extract_frontmatter_sensitivity(
+    content: str | None,
+    *,
+    allow_comment_strip: bool = False,
+) -> tuple[str | None, int | None]:
     """Extract `(sensitivity_value_lower, 1_based_line)` from leading YAML frontmatter (last-key-wins)."""
     if not isinstance(content, str):
         return None, None
@@ -541,21 +690,18 @@ def _extract_frontmatter_sensitivity(content: str | None) -> tuple[str | None, i
     lines = cleaned.splitlines()
     if not lines or lines[0].strip() != "---":
         return None, None
-    last_val: str | None = None
-    last_line: int | None = None
-    closed = False
+    end_idx: int | None = None
     for idx in range(1, len(lines)):
-        line = lines[idx]
-        if line.strip() in ("---", "..."):
-            closed = True
+        if lines[idx].strip() in ("---", "..."):
+            end_idx = idx
             break
-        m = _SENSITIVITY_ANY_LINE_RE.match(line)
-        if m:
-            last_val = _normalize_frontmatter_sensitivity_value(m.group(1))
-            last_line = idx + 1
-    if not closed:
+    if end_idx is None:
         return None, None
-    return last_val, last_line
+    numbered = [(idx + 1, lines[idx]) for idx in range(1, end_idx)]
+    return _extract_sensitivity_from_fm_lines(
+        numbered,
+        allow_comment_strip=allow_comment_strip,
+    )
 
 
 def _unquote_diff_path(raw: str) -> str:
@@ -664,22 +810,18 @@ def _extract_diff_side_frontmatter_sensitivity(
     by_ln: Mapping[int, str],
     *,
     has_hunk_header: bool,
+    allow_comment_strip: bool = False,
 ) -> tuple[str | None, int | None]:
     """Return `(last_sensitivity_lower, 1_based_line)` strictly within frontmatter lines of `by_ln`."""
     fm_end = _find_diff_frontmatter_end(by_ln, has_hunk_header=has_hunk_header)
     if fm_end < 1:
         return None, None
     min_ln = 2 if (has_hunk_header and 1 in by_ln) else 1
-    last_val: str | None = None
-    last_ln: int | None = None
-    for ln in sorted(by_ln):
-        if ln < min_ln or ln > fm_end:
-            continue
-        m = _SENSITIVITY_ANY_LINE_RE.match(by_ln[ln])
-        if m:
-            last_val = _normalize_frontmatter_sensitivity_value(m.group(1))
-            last_ln = ln
-    return last_val, last_ln
+    numbered = [(ln, by_ln[ln]) for ln in sorted(by_ln) if min_ln <= ln <= fm_end]
+    return _extract_sensitivity_from_fm_lines(
+        numbered,
+        allow_comment_strip=allow_comment_strip,
+    )
 
 
 @dataclass(frozen=True)
@@ -1053,18 +1195,26 @@ def scan_diff_risks(entries: Sequence[Any]) -> DiffRiskReport:
 
         # 3a. Removed or downgraded `sensitivity: strict` frontmatter (last-key-wins, scoped to YAML frontmatter)
         if entry.old_content is not None:
-            old_sens, old_sens_ln = _extract_frontmatter_sensitivity(entry.old_content)
+            old_sens, old_sens_ln = _extract_frontmatter_sensitivity(
+                entry.old_content,
+                allow_comment_strip=True,
+            )
         else:
             old_sens, old_sens_ln = _extract_diff_side_frontmatter_sensitivity(
                 parsed_diff.old_by_ln,
                 has_hunk_header=parsed_diff.has_hunk_header,
+                allow_comment_strip=True,
             )
         if entry.new_content is not None:
-            new_sens, new_sens_ln = _extract_frontmatter_sensitivity(entry.new_content)
+            new_sens, new_sens_ln = _extract_frontmatter_sensitivity(
+                entry.new_content,
+                allow_comment_strip=False,
+            )
         else:
             new_sens, new_sens_ln = _extract_diff_side_frontmatter_sensitivity(
                 parsed_diff.new_by_ln,
                 has_hunk_header=parsed_diff.has_hunk_header,
+                allow_comment_strip=False,
             )
 
         if old_sens == "strict" and new_sens != "strict":
