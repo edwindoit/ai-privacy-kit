@@ -11013,6 +11013,111 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
             self.assertEqual(len(disp_code.requests), 0)
 
+    def test_p2_retired_keys_under_lockdown_and_rotate_endpoint_removed(self) -> None:
+        """P2 regression: all 7 retired fluff keys + downgrade fields under Lockdown preserve invariants and /mirrors/rotate returns 404."""
+        ctrl_path = self.root / "p2_retired_lockdown_ctrl.json"
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "p2_retired_lockdown.jsonl",
+            control_settings_path=ctrl_path,
+            mirrors_root=self.root / "mirrors",
+        )
+        retired_payload = {
+            "airlock_mode": "plausible_surrogate",
+            "enable_date_perturbation": True,
+            "enable_numeric_perturbation": True,
+            "mirror_rotation_days": 7,
+            "wire_token_remapping": False,
+            "qi_warning_threshold": 0.95,
+            "qi_block_threshold": 0.99,
+        }
+        downgrade_payload = {
+            "default_preset": "safe-frontier",
+            "image_policy_mode": "permissive",
+            "web_search_policy_mode": "auto_minimize",
+            "browser_interaction_mode": "interactive_auto",
+            "desktop_control_mode": "interactive_confirm",
+            "comms_personal_mode": "on_demand",
+            "sandbox_git_mode": "auto_commit_and_push",
+            "sandbox_edit_approval": "auto_apply",
+            "sandbox_action_approval": "auto_safe",
+            "sandbox_harness_mode": "native_antigravity",
+            "sandbox_allow_subagents": True,
+            "preferred_privacy_option": "masked_frontier",
+            "openweight_zdr_enabled": True,
+            "strict_file_policy": "allow_masked",
+        }
+        with PrivacyProxyServer(cfg, availability=_default_availability()) as srv:
+            hdrs = {
+                "Content-Type": "application/json",
+                "X-Privacy-Control-Token": srv.control_token,
+            }
+            # 1. Switch into Lockdown posture first.
+            st_lock, _, raw_lock = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=hdrs,
+                body=json.dumps({"posture": "lockdown"}).encode("utf-8"),
+            )
+            self.assertEqual(st_lock, 200, raw_lock.decode("utf-8"))
+
+            # 2. Posting all 7 retired keys + attempted downgrades to both /settings and /config
+            #    returns HTTP 200, drops all retired keys, and preserves every Lockdown invariant.
+            for ep in ("/v1/control/settings", "/v1/control/config"):
+                st_upd, _, raw_upd = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    ep,
+                    headers=hdrs,
+                    body=json.dumps({**retired_payload, **downgrade_payload}).encode("utf-8"),
+                )
+                self.assertEqual(st_upd, 200, f"{ep} failed: {raw_upd.decode('utf-8')}")
+                body_upd = json.loads(raw_upd.decode("utf-8"))
+                settings = body_upd["settings"]
+                for retired_key in retired_payload:
+                    self.assertNotIn(retired_key, settings, f"{retired_key} leaked in {ep} response")
+                self.assertEqual(settings["posture"], "lockdown")
+                self.assertEqual(settings["default_preset"], "local")
+                self.assertEqual(settings["image_policy_mode"], "strict")
+                self.assertEqual(settings["web_search_policy_mode"], "off")
+                self.assertEqual(settings["browser_interaction_mode"], "off")
+                self.assertEqual(settings["desktop_control_mode"], "off")
+                self.assertEqual(settings["comms_personal_mode"], "off")
+                self.assertEqual(settings["sandbox_git_mode"], "off")
+                self.assertEqual(settings["sandbox_edit_approval"], "ask")
+                self.assertEqual(settings["sandbox_action_approval"], "ask_always")
+                self.assertEqual(settings["sandbox_harness_mode"], "portable")
+                self.assertFalse(settings["sandbox_allow_subagents"])
+                self.assertEqual(settings["preferred_privacy_option"], "local_only")
+                self.assertFalse(settings["openweight_zdr_enabled"])
+                self.assertEqual(settings["strict_file_policy"], "block_and_notify")
+
+                # Hard-locked entity policy downgrade is still rejected with HTTP 400.
+                st_bad, _, raw_bad = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    ep,
+                    headers=hdrs,
+                    body=json.dumps({**retired_payload, "entity_policies": {"SECRET": "allow"}}).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400, f"{ep} must reject hard-locked SECRET allow: {raw_bad.decode('utf-8')}")
+
+            # 3. Retired POST /v1/control/mirrors/rotate endpoint returns HTTP 404.
+            st_rot, _, raw_rot = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/mirrors/rotate",
+                headers=hdrs,
+                body=json.dumps({"project_id": "demo"}).encode("utf-8"),
+            )
+            self.assertEqual(st_rot, 404, raw_rot.decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

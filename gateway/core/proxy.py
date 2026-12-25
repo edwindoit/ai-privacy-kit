@@ -6791,7 +6791,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _resolve_mirror_keystore(self, state_dir: Path) -> MirrorKeyStore:
-        """Resolve the separated keystore for mirror encryption/rotation operations."""
+        """Resolve the separated keystore for mirror encryption operations."""
         if self._state.mirror_keystore is not None:
             return self._state.mirror_keystore
         return resolve_default_keystore(
@@ -6817,21 +6817,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self,
         entry: MirrorProjectEntry,
         ctrl_settings: ControlCenterSettings,
-        *,
-        keystore: MirrorKeyStore | None = None,
     ) -> ProjectMirrorConfig:
         airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
-        stored_airlock_mode: AirlockMode = "typed_token"
-        try:
-            pstore = ProjectPseudonymStore.load(
-                Path(entry.state_dir),
-                entry.project_id,
-                keystore=keystore,
-            )
-            if pstore.airlock_mode == "typed_token":
-                stored_airlock_mode = pstore.airlock_mode
-        except Exception:
-            stored_airlock_mode = "typed_token"
         return ProjectMirrorConfig(
             project_id=entry.project_id,
             source_root=Path(entry.source_root),
@@ -6839,7 +6826,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             state_dir=Path(entry.state_dir),
             profile=entry.profile,
             mode=entry.mode,
-            airlock_mode=stored_airlock_mode,
+            airlock_mode="typed_token",
             exclude_strict=ctrl_settings.mirror_exclude_strict,
             strict_allowlist=ctrl_settings.mirror_strict_allowlist,
             strict_additions=ctrl_settings.mirror_strict_additions,
@@ -6919,7 +6906,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     cfg = self._build_live_mirror_config_for_entry(
                         item_entry,
                         ctrl_settings,
-                        keystore=item_ks,
                     )
                     sync_res = sync_project_mirror(
                         cfg,

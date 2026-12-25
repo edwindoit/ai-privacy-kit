@@ -359,9 +359,13 @@ _MEASUREMENT_UNIT_AFTER_RE = re.compile(
     r"^[ \t]*(?:mg/dL|mmol/L|mIU/L|IU/mL|IU/L|U/L|ng/mL|pg/mL|[uµ]g/mL|g/L|g/dL|"
     r"mL/min(?:/1\.73\s?m2)?|mg/mg|mEq/L|kU/L|pmol/L|nmol/L|[uµ]mol/L|"
     r"cells/[uµ]L|copies/mL|mmHg|bpm|SpO2|mg/kg(?:/day)?|"
-    r"(?:mg|mcg|µg|ug|mL|IU|mEq|units?|cc|kg|cm|mm|dL|L)\b|"
-    r"/(?:L|mL|dL|[uµ]L)\b|%)",
+    r"(?:mg|mcg|µg|ug|mL|IU|mEq|units?|cc(?!\s*:)|kg|cm|mm|dL)\b|"
+    r"/(?:L|mL|dL|[uµ]L)\b)",
     re.IGNORECASE,
+)
+
+_SHORT_CLINICAL_UNIT_AFTER_RE = re.compile(
+    r"^[ \t]*(?:%|L\b(?!\s*\())",
 )
 
 _CLINICAL_MARKER_BEFORE_RE = re.compile(
@@ -376,14 +380,24 @@ _CLINICAL_MARKER_BEFORE_RE = re.compile(
 
 def _is_clinical_or_measurement_adjacent(text: str, start: int, end: int) -> bool:
     """Return True when `[start:end]` is a decimal or sits next to measurement markers or units."""
+    span_text = text[start:end]
     before = text[max(0, start - 32) : start]
     after = text[end : min(len(text), end + 28)]
-    # Reject decimal/fractional continuations (both dot and comma decimals, and blood-pressure slashes).
+    # Reject decimal/fractional continuations (both dot and comma decimals).
     if re.search(r"\d[.,]$", before) or re.match(r"^[.,]\d", after):
         return True
-    if re.search(r"\d[ \t]*/[ \t]*$", before) or re.match(r"^[ \t]*/[ \t]*\d", after):
+    # Reject true short blood-pressure slashes (2..3 digits on both sides, e.g. 120/80),
+    # never slash-separated 9-digit national IDs like `123456782 / 182736453`.
+    if re.fullmatch(r"\d{2,3}", span_text) and (
+        re.search(r"(?<!\d)\d{2,3}[ \t]*/[ \t]*$", before)
+        or re.match(r"^[ \t]*/[ \t]*\d{2,3}(?!\d)", after)
+    ):
+        return True
+    if re.fullmatch(r"\d{2,3}[ \t]*/[ \t]*\d{2,3}", span_text):
         return True
     if _MEASUREMENT_UNIT_AFTER_RE.match(after):
+        return True
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d+)?", span_text) and _SHORT_CLINICAL_UNIT_AFTER_RE.match(after):
         return True
     if _CLINICAL_MARKER_BEFORE_RE.search(before):
         return True
@@ -1065,6 +1079,7 @@ def _resolve_overlapping_spans(spans: Sequence[EntitySpan]) -> list[EntitySpan]:
             -_ENTITY_PRIORITY.get(s.label, 0),
             -(s.end - s.start),
             s.start,
+            0 if s.source in ("known_entity", "redactor_labeled") else 1,
         ),
     )
     accepted: list[EntitySpan] = []
@@ -1325,7 +1340,7 @@ class HeuristicEntityDetector:
         for m in _BSN_LABELED_RE.finditer(text):
             cand = m.group(1)
             if is_valid_bsn(cand):
-                spans.append(EntitySpan(m.start(1), m.end(1), "NATIONAL_ID", cand, source="redactor"))
+                spans.append(EntitySpan(m.start(1), m.end(1), "NATIONAL_ID", cand, source="redactor_labeled"))
         for m in _BSN_STANDALONE_RE.finditer(text):
             cand = m.group(1)
             s, e = m.start(1), m.end(1)
@@ -2933,7 +2948,7 @@ class AirlockSession:
                 continue
             if (
                 sp.label == "NATIONAL_ID"
-                and sp.source != "known_entity"
+                and sp.source not in ("known_entity", "redactor_labeled")
                 and _is_clinical_or_measurement_adjacent(text, sp.start, sp.end)
             ):
                 continue
@@ -3047,8 +3062,13 @@ class AirlockSession:
         # Avoid false-positives from measurement-adjacent 9-digit numbers
         # (never bypassing labeled BSNs or standalone non-measurement numbers).
         if _BSN_STANDALONE_RE.search(audit):
+            labeled_bsn_spans = [(m.start(), m.end()) for m in _BSN_LABELED_RE.finditer(audit)]
+
             def _neutralize_measurement_num(m: re.Match[str]) -> str:
-                if _is_clinical_or_measurement_adjacent(audit, m.start(1), m.end(1)):
+                s, e = m.start(1), m.end(1)
+                if any(ls < e and s < le for ls, le in labeled_bsn_spans):
+                    return m.group(0)
+                if _is_clinical_or_measurement_adjacent(audit, s, e):
                     return "MEASUREMENT_NUM"
                 return m.group(0)
 

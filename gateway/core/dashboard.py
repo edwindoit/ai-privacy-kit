@@ -4685,7 +4685,6 @@ _DASHBOARD_JS = r"""
   var TIP_WORDS = {
     re_enable_direct_pii_masking: ["Names or contact details are not masked", "Some of these leave this computer as real values.", "The AI sees stand-ins, and you still get the real values back.", "Turn on masking"],
     enable_local_review_checker: ["No local check on AI edits", "No model checks AI edits before they reach your files.", "A model on this computer checks risky and large edits, with 0 bytes sent.", "Turn on Auto review"],
-    prefer_typed_token_mode: ["Fake names are used as stand-ins", "Fake names can be mistaken for real people.", "Labels are clear, and real values come back more reliably.", "Use labels"],
     add_custom_strip_terms: ["No blocked words yet", "Your list of Blocked words is empty, so special names can be missed.", "These words never leave this computer.", "Add words"],
     shadow_unrestored_tokens: ["Some answers still show a stand-in", "A few stand-ins did not change back to the real value.", "Real values come back in each answer.", "Use labels"]
   };

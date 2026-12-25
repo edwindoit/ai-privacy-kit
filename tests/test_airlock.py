@@ -472,6 +472,39 @@ class ClinicalMeasurementAndRatioPreservationTests(unittest.TestCase):
         gliner_spans = GlinerSpanDetector(model=_BadGliner()).detect(lab_note)
         self.assertEqual([sp for sp in gliner_spans if sp.label == "NATIONAL_ID"], [])
 
+    def test_labeled_and_non_clinical_bsn_never_bypassed_by_measurement_adjacency(self) -> None:
+        """P0 regression: labeled BSNs and non-clinical suffixes (slash pairs, cc:, L (..), %) fail closed."""
+        strip_cfg = AirlockConfig(permanent_strip_labels=("NATIONAL_ID",))
+        cases = (
+            ("BSN: 123456782 / 182736453", ("123456782", "182736453"), 2),
+            ("BSN: 123456782 cc: accountant@example.org", ("123456782",), 1),
+            ("BSN 123456782 L (low priority)", ("123456782",), 1),
+            ("BSN: 123456782%", ("123456782",), 1),
+            ("123456782 cc: finance@example.org", ("123456782",), 1),
+            ("Patient BSN: 123456782 mg", ("123456782",), 1),
+        )
+        for idx, (sample, raw_bsns, expected_count) in enumerate(cases):
+            # Default typed-token AirlockSession("s") masks every BSN cleanly.
+            res_default = AirlockSession(f"bsn-def-{idx}").mask(sample)
+            self.assertEqual(
+                res_default.entity_counts.get("NATIONAL_ID"),
+                expected_count,
+                f"Expected {expected_count} NATIONAL_ID masks for {sample!r}, got {res_default.masked_text!r}",
+            )
+            for raw_bsn in raw_bsns:
+                self.assertNotIn(raw_bsn, res_default.masked_text, f"Raw BSN leaked in {sample!r}")
+
+            # Permanent-strip policy redacts every BSN to [NATIONAL_ID_REDACTED].
+            res_strip = AirlockSession(f"bsn-strip-{idx}", config=strip_cfg).mask(sample)
+            self.assertEqual(res_strip.entity_counts.get("NATIONAL_ID"), expected_count)
+            self.assertEqual(res_strip.masked_text.count("[NATIONAL_ID_REDACTED]"), expected_count)
+            for raw_bsn in raw_bsns:
+                self.assertNotIn(raw_bsn, res_strip.masked_text, f"Raw BSN leaked in {sample!r}")
+
+        # Outbound leak guard must fail closed even when a labeled BSN is followed by a real unit.
+        with self.assertRaises(AirlockSecurityError):
+            AirlockSession("s").verify_no_outbound_leaks("Patient BSN: 123456782 mg")
+
 
 class EncodedUrlAndOutboundLeakGuardTests(unittest.TestCase):
     """P1 encoded URL secret detection & independent outbound leak guard tests."""

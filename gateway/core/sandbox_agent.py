@@ -46,7 +46,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from .airlock import (
     AirlockConfig,
-    ENTITY_TYPES as _WIRE_ENTITY_LABELS,
+    ENTITY_TYPES,
     TYPED_TOKEN_RE,
     AirlockSecurityError,
     AirlockSession,
@@ -1164,7 +1164,7 @@ def _rewrite_source_paths_to_mirror_paths(
     return out, mirror_to_display
 
 
-_CLIP_ENTITY_LABELS_PAT = "|".join(sorted(_WIRE_ENTITY_LABELS, key=len, reverse=True))
+_CLIP_ENTITY_LABELS_PAT = "|".join(sorted(ENTITY_TYPES, key=len, reverse=True))
 _CLIP_STRADDLE_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(rf"<<(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}>>"),
     re.compile(rf"(?i:%3C%3C)(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}(?i:%3E%3E)"),
@@ -3219,7 +3219,7 @@ class MaskedSandboxAgent:
                 )
             conversation = sanitized_conv
 
-            # Account exact outbound payload bytes and dispatch through wire-edge remapper.
+            # Account exact outbound payload bytes and dispatch masked conversation to the LLM.
             try:
                 raw_reply = _call_llm_wire(eff_system, conversation)
             except Exception as exc:
