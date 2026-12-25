@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -46,8 +47,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,14 +66,24 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     ENTITY_TYPES,
+    MIRROR_AEAD_MAGIC,
+    OptionalDependencyError,
     SessionVault,
     TYPED_TOKEN_RE,
+    decrypt_aead_payload,
+    encrypt_aead_payload,
 )
 from .contracts import (
     ContractValidationError,
     CoreGatewayError,
     SensitivityLevel,
     normalize_sensitivity,
+)
+from .keystore import (
+    KeyFileKeyStore,
+    KeyStoreError,
+    MirrorKeyStore,
+    resolve_default_keystore,
 )
 from .telemetry import (
     open_parent_dir_nofollow,
@@ -98,6 +115,7 @@ MirrorProfile = Literal["vault", "code"]
 MirrorMode = Literal["persistent", "ephemeral"]
 
 MIRROR_STORE_SCHEMA_VERSION = "masked_mirror_store.v1"
+MIRROR_MANIFEST_SCHEMA_VERSION = "masked_mirror_manifest.v1"
 MIRROR_REGISTRY_SCHEMA_VERSION = "masked_mirror_registry.v1"
 STAGED_PROPOSAL_SCHEMA_VERSION = "staged_proposal.v1"
 MIRROR_BRANCH_NAME = "mirror-base"
@@ -601,7 +619,7 @@ _LABELED_SECRET_RE = re.compile(
     r"(\b(?:api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
     r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|wachtwoord|passphrase)"
     r"[ \t]*[:=][ \t]*)"
-    r"(?:([\"'])([^\"'\r\n]{6,})\2|()([^\s\"'`,;)}]{6,}))",
+    r"(?:([\"'])([^\"'\r\n]{6,})\2|()([^\s\"'`,;}]{6,}))",
     re.IGNORECASE,
 )
 _NON_SECRET_WORDS: frozenset[str] = frozenset({
@@ -720,9 +738,10 @@ _BSN_STANDALONE_RE = re.compile(
 )
 _SSN_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
 _NON_PII_ID_PREFIX_RE = re.compile(
-    r"\b(?:order|bestelling|invoice|factuur|ticket|issue|pr|pull|commit|ref|reference|"
-    r"tracking|track|parcel|pakket|kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
-    r"(?:[ \t-]+(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
+    r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
+    r"kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
+    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
     re.IGNORECASE,
 )
 _CLINICAL_ADJACENT_BEFORE_RE = re.compile(r"\d[.,]$|\d[ \t]*/[ \t]*$")
@@ -2148,14 +2167,20 @@ def hard_redact_mirror_text(
         val = m.group(3) if quote else m.group(5)
         trailing = ""
         if not quote:
-            stripped = val.rstrip(".,;:")
-            trailing = val[len(stripped) :]
-            val = stripped
-        if not val or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
+            while val:
+                if val[-1] in ".,;:":
+                    trailing = val[-1] + trailing
+                    val = val[:-1]
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    trailing = val[-1] + trailing
+                    val = val[:-1]
+                else:
+                    break
+        if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
             return m.group(0)
         if preserve_code_syntax and not quote:
             low_val = val.lower()
-            if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or "(" in val or "[" in val:
+            if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or val.endswith(("(", "[")):
                 return m.group(0)
         if not quote and len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
             return m.group(0)
@@ -2405,14 +2430,171 @@ def classify_note_sensitivity(rel_path: str, text: str) -> SensitivityLevel:
 # ---------------------------------------------------------------------------
 
 
+_STORE_LOCK_FILENAME = ".pseudonym_store.lock"
+_STORE_LOCK_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _pseudonym_store_lock(state_dir: Path | str) -> Iterator[None]:
+    """Acquire a re-entrant per-state_dir exclusive advisory `fcntl.flock` (`0600`, `O_NOFOLLOW`)."""
+    sdir = Path(state_dir)
+    reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
+    lock_key = os.path.realpath(str(sdir))
+    held: dict[str, int] = getattr(_STORE_LOCK_LOCAL, "held", None)  # type: ignore[assignment]
+    if held is None:
+        held = {}
+        _STORE_LOCK_LOCAL.held = held
+    if held.get(lock_key, 0) > 0:
+        held[lock_key] += 1
+        try:
+            yield
+        finally:
+            held[lock_key] -= 1
+            if held[lock_key] <= 0:
+                held.pop(lock_key, None)
+        return
+
+    lock_target = sdir / _STORE_LOCK_FILENAME
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        lock_target,
+        create_missing=True,
+        error_cls=MirrorSecurityError,
+        label=_STORE_LOCK_FILENAME,
+    )
+    fd: int | None = None
+    try:
+        os.fchmod(parent_fd, 0o700)
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(leaf_name, flags, 0o600, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MirrorSecurityError(f"Refusing symlink {_STORE_LOCK_FILENAME}.") from exc
+            raise MirrorSecurityError(f"Unable to open {_STORE_LOCK_FILENAME}: {exc}") from exc
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MirrorSecurityError(f"Refusing non-regular {_STORE_LOCK_FILENAME}.")
+        os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        held[lock_key] = 1
+        try:
+            yield
+        finally:
+            held[lock_key] = held.get(lock_key, 1) - 1
+            if held[lock_key] <= 0:
+                held.pop(lock_key, None)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+
+
+def _lstat_store_file_exists(path: Path, *, label: str) -> bool:
+    """Return True if regular file `path` exists; fail closed on symlinks or non-regular files."""
+    reject_symlinks(path, error_cls=MirrorSecurityError, label=label)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise MirrorSecurityError(f"Unable to inspect {label}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MirrorSecurityError(f"Refusing symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MirrorSecurityError(f"Refusing non-regular {label}: {path}")
+    return True
+
+
+def _normalize_manifest_dict(
+    data: Mapping[str, Any],
+    *,
+    expected_project_id: str | None = None,
+    default_encrypted: bool = False,
+) -> dict[str, Any]:
+    """Validate and normalize path-free, PII-free summary metadata from `mirror_manifest.json` or legacy `pseudonym_map.json`."""
+    schema_v = data.get("schema_version")
+    if schema_v not in (MIRROR_MANIFEST_SCHEMA_VERSION, MIRROR_STORE_SCHEMA_VERSION):
+        raise MirrorConflictError(f"Unsupported mirror manifest schema_version: {schema_v!r}")
+    file_pid = str(data.get("project_id") or "").strip()
+    if not file_pid or not _SAFE_PROJECT_ID_RE.fullmatch(file_pid):
+        raise MirrorConflictError(f"Invalid project_id in mirror manifest: {file_pid!r}")
+    if expected_project_id is not None and file_pid != expected_project_id.strip():
+        raise MirrorConflictError(
+            f"Mirror manifest project_id mismatch: expected {expected_project_id!r}, found {file_pid!r}."
+        )
+    gen_raw = data.get("generation", 1)
+    if isinstance(gen_raw, bool) or not isinstance(gen_raw, int) or gen_raw < 1:
+        raise MirrorConflictError(f"Invalid generation in mirror manifest: {gen_raw!r}")
+    raw_encrypted = data.get("encrypted", default_encrypted)
+    if not isinstance(raw_encrypted, bool):
+        raise MirrorConflictError(f"Invalid encrypted flag in mirror manifest: {raw_encrypted!r}")
+
+    raw_fm = data.get("file_manifest")
+    if "tracked_files_count" in data:
+        tracked_raw = data["tracked_files_count"]
+        if isinstance(tracked_raw, bool) or not isinstance(tracked_raw, int) or tracked_raw < 0:
+            raise MirrorConflictError(f"Invalid tracked_files_count in mirror manifest: {tracked_raw!r}")
+        tracked_count = tracked_raw
+    elif isinstance(raw_fm, Mapping):
+        tracked_count = len(raw_fm)
+    else:
+        tracked_count = 0
+
+    if "strict_excluded_count" in data:
+        strict_raw = data["strict_excluded_count"]
+        if isinstance(strict_raw, bool) or not isinstance(strict_raw, int) or strict_raw < 0:
+            raise MirrorConflictError(f"Invalid strict_excluded_count in mirror manifest: {strict_raw!r}")
+        strict_count = strict_raw
+    elif isinstance(raw_fm, Mapping):
+        strict_count = sum(
+            1 for v in raw_fm.values() if isinstance(v, Mapping) and bool(v.get("excluded_strict", False))
+        )
+    else:
+        strict_count = 0
+
+    created = str(data.get("created_at") or utc_now_iso())
+    updated = str(data.get("updated_at") or created)
+    return {
+        "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
+        "project_id": file_pid,
+        "generation": gen_raw,
+        "encrypted": raw_encrypted,
+        "tracked_files_count": tracked_count,
+        "strict_excluded_count": strict_count,
+        "created_at": created,
+        "updated_at": updated,
+    }
+
+
 class ProjectPseudonymStore:
     """Persistent, rotatable bijective pseudonym and path-mapping store per project.
 
-    Persists to `state_dir / "pseudonym_map.json"` with strict `0700` directory
-    permissions and `0600` atomic `O_NOFOLLOW` writes (zero symlinks anywhere).
+    Separates non-sensitive sync/status metadata into `state_dir / "mirror_manifest.json"`
+    and persists secret lookup mappings in either `state_dir / "pseudonym_map.json"`
+    (plaintext default, backward compatible) or `state_dir / "pseudonym_map.enc"`
+    (AES-256-GCM encrypted with a separated 256-bit `MirrorKeyStore` key).
+    Enforces strict `0700` directory and `0600` atomic `O_NOFOLLOW` writes (zero symlinks).
     """
 
     FILENAME = "pseudonym_map.json"
+    ENCRYPTED_FILENAME = "pseudonym_map.enc"
+    MANIFEST_FILENAME = "mirror_manifest.json"
 
     def __init__(
         self,
@@ -2420,6 +2602,9 @@ class ProjectPseudonymStore:
         project_id: str,
         *,
         airlock_mode: AirlockMode = "typed_token",
+        encrypt_at_rest: bool = False,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
     ) -> None:
         if not isinstance(project_id, str) or not _SAFE_PROJECT_ID_RE.fullmatch(project_id.strip()):
             raise ContractValidationError(
@@ -2431,6 +2616,9 @@ class ProjectPseudonymStore:
         self.state_dir = Path(state_dir)
         self.project_id = project_id.strip()
         self.airlock_mode: AirlockMode = airlock_mode
+        self.encrypt_at_rest: bool = bool(encrypt_at_rest)
+        self._keystore: MirrorKeyStore | None = keystore
+        self._aead_cls: Any | None = aead_cls
         reject_symlinks(self.state_dir, error_cls=MirrorSecurityError, label="state_dir")
 
         now = utc_now_iso()
@@ -2450,8 +2638,24 @@ class ProjectPseudonymStore:
         self.file_manifest: dict[str, dict[str, Any]] = {}
 
     @property
-    def store_path(self) -> Path:
+    def plaintext_path(self) -> Path:
         return self.state_dir / self.FILENAME
+
+    @property
+    def encrypted_path(self) -> Path:
+        return self.state_dir / self.ENCRYPTED_FILENAME
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.state_dir / self.MANIFEST_FILENAME
+
+    @property
+    def store_path(self) -> Path:
+        return self.encrypted_path if self.encrypt_at_rest else self.plaintext_path
+
+    @staticmethod
+    def _build_aad(project_id: str, schema_version: str = MIRROR_STORE_SCHEMA_VERSION) -> bytes:
+        return f"{MIRROR_AEAD_MAGIC.decode('ascii')}|{project_id}|{schema_version}".encode("utf-8")
 
     @property
     def session_id(self) -> str:
@@ -2589,7 +2793,26 @@ class ProjectPseudonymStore:
             self.save()
         return self.generation
 
-    def to_payload_dict(self) -> dict[str, Any]:
+    def to_manifest_dict(self) -> dict[str, Any]:
+        """Return strictly path-free, PII-free summary metadata persisted to `mirror_manifest.json`."""
+        strict_count = sum(
+            1
+            for meta in self.file_manifest.values()
+            if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False))
+        )
+        return {
+            "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
+            "project_id": self.project_id,
+            "generation": self.generation,
+            "encrypted": bool(self.encrypt_at_rest),
+            "tracked_files_count": len(self.file_manifest),
+            "strict_excluded_count": strict_count,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    def to_secret_payload_dict(self) -> dict[str, Any]:
+        """Return full AEAD-authenticated secret payload persisted inside `pseudonym_map.enc`."""
         vault_payload = self._vault.to_payload_dict()
         return {
             "schema_version": MIRROR_STORE_SCHEMA_VERSION,
@@ -2612,54 +2835,177 @@ class ProjectPseudonymStore:
             "vault": vault_payload,
         }
 
-    def save(self) -> Path:
-        """Persist pseudonym store atomically (`0700` dir, `0600` `O_NOFOLLOW` file)."""
-        self.updated_at = utc_now_iso()
-        payload_bytes = (
-            json.dumps(self.to_payload_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    def to_payload_dict(self) -> dict[str, Any]:
+        """Return backward-compatible full payload persisted to plaintext `pseudonym_map.json`."""
+        return self.to_secret_payload_dict()
+
+    def _write_manifest(self) -> Path:
+        manifest_bytes = (
+            json.dumps(self.to_manifest_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
         _atomic_write_nofollow(
-            self.store_path,
-            payload_bytes,
+            self.manifest_path,
+            manifest_bytes,
             file_mode=0o600,
             dir_mode=0o700,
-            label="pseudonym_map.json",
+            label=self.MANIFEST_FILENAME,
         )
-        return self.store_path
+        return self.manifest_path
+
+    def save(self) -> Path:
+        """Persist pseudonym store and `mirror_manifest.json` atomically (`0700` dir, `0600` `O_NOFOLLOW`)."""
+        reject_symlinks(self.state_dir, error_cls=MirrorSecurityError, label="state_dir")
+        with _pseudonym_store_lock(self.state_dir):
+            self.updated_at = utc_now_iso()
+
+            if self.encrypt_at_rest:
+                if self._keystore is None:
+                    raise MirrorSecurityError(
+                        "Encrypted ProjectPseudonymStore requires a MirrorKeyStore before save()."
+                    )
+                if isinstance(self._keystore, KeyFileKeyStore):
+                    self._keystore.validate_separated_from(self.state_dir)
+                if _lstat_store_file_exists(self.plaintext_path, label=self.FILENAME):
+                    raise MirrorSecurityError(
+                        "Refusing encrypted save while plaintext pseudonym_map.json exists; "
+                        "use migrate_pseudonym_store_encryption(enable=True) to migrate atomically."
+                    )
+                key = self._keystore.get_or_create_key(self.project_id)
+                secret_bytes = json.dumps(
+                    self.to_secret_payload_dict(),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+                aad = self._build_aad(self.project_id, MIRROR_STORE_SCHEMA_VERSION)
+                encrypted_blob = encrypt_aead_payload(
+                    secret_bytes,
+                    key=key,
+                    aad=aad,
+                    aead_cls=self._aead_cls,
+                )
+                _atomic_write_nofollow(
+                    self.encrypted_path,
+                    encrypted_blob,
+                    file_mode=0o600,
+                    dir_mode=0o700,
+                    label=self.ENCRYPTED_FILENAME,
+                )
+                self._write_manifest()
+                return self.encrypted_path
+
+            if _lstat_store_file_exists(self.encrypted_path, label=self.ENCRYPTED_FILENAME):
+                raise MirrorSecurityError(
+                    "Refusing plaintext save while encrypted pseudonym_map.enc exists; "
+                    "use migrate_pseudonym_store_encryption(enable=False) to disable encryption."
+                )
+            payload_bytes = (
+                json.dumps(self.to_payload_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            _atomic_write_nofollow(
+                self.plaintext_path,
+                payload_bytes,
+                file_mode=0o600,
+                dir_mode=0o700,
+                label=self.FILENAME,
+            )
+            self._write_manifest()
+            return self.plaintext_path
 
     @classmethod
-    def load(cls, state_dir: Path | str, project_id: str | None = None) -> ProjectPseudonymStore:
-        """Load an existing pseudonym store from `state_dir / 'pseudonym_map.json'`."""
+    def load_manifest(
+        cls,
+        state_dir: Path | str,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read non-sensitive manifest metadata without touching or decrypting the secret map.
+
+        Transparently falls back to reading manifest fields from legacy `pseudonym_map.json`
+        when `mirror_manifest.json` does not exist yet.
+        """
         sdir = Path(state_dir)
-        target = sdir / cls.FILENAME
-        raw = _read_regular_file_nofollow(target, label="pseudonym_map.json")
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise MirrorConflictError(f"Corrupted pseudonym_map.json: {exc}") from exc
-        if not isinstance(data, dict):
-            raise MirrorConflictError("pseudonym_map.json must contain a JSON object.")
+        reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
+        manifest_path = sdir / cls.MANIFEST_FILENAME
+        if _lstat_store_file_exists(manifest_path, label=cls.MANIFEST_FILENAME):
+            raw = _read_regular_file_nofollow(manifest_path, label=cls.MANIFEST_FILENAME)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise MirrorConflictError(f"Corrupted {cls.MANIFEST_FILENAME}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise MirrorConflictError(f"{cls.MANIFEST_FILENAME} must contain a JSON object.")
+            return _normalize_manifest_dict(data, expected_project_id=project_id, default_encrypted=False)
+
+        legacy_path = sdir / cls.FILENAME
+        if _lstat_store_file_exists(legacy_path, label=cls.FILENAME):
+            raw_leg = _read_regular_file_nofollow(legacy_path, label=cls.FILENAME)
+            try:
+                data_leg = json.loads(raw_leg.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise MirrorConflictError(f"Corrupted {cls.FILENAME}: {exc}") from exc
+            if not isinstance(data_leg, dict):
+                raise MirrorConflictError(f"{cls.FILENAME} must contain a JSON object.")
+            return _normalize_manifest_dict(data_leg, expected_project_id=project_id, default_encrypted=False)
+
+        enc_path = sdir / cls.ENCRYPTED_FILENAME
+        if _lstat_store_file_exists(enc_path, label=cls.ENCRYPTED_FILENAME):
+            raise MirrorConflictError(
+                f"Missing {cls.MANIFEST_FILENAME} alongside encrypted {cls.ENCRYPTED_FILENAME}."
+            )
+        raise FileNotFoundError(f"No {cls.MANIFEST_FILENAME} or {cls.FILENAME} found in {sdir}.")
+
+    @classmethod
+    def _populate_from_secret_dict(
+        cls,
+        state_dir: Path,
+        data: Mapping[str, Any],
+        *,
+        expected_project_id: str | None = None,
+        manifest: Mapping[str, Any] | None = None,
+        encrypt_at_rest: bool = False,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
+        source_label: str = "pseudonym_map.json",
+    ) -> ProjectPseudonymStore:
         if data.get("schema_version") != MIRROR_STORE_SCHEMA_VERSION:
             raise MirrorConflictError(
                 f"Unsupported pseudonym store schema_version: {data.get('schema_version')!r}"
             )
         file_pid = str(data.get("project_id") or "").strip()
-        if project_id is not None and file_pid != project_id.strip():
+        if expected_project_id is not None and file_pid != expected_project_id.strip():
             raise MirrorConflictError(
-                f"Pseudonym store project_id mismatch: expected {project_id!r}, found {file_pid!r}."
+                f"Pseudonym store project_id mismatch: expected {expected_project_id!r}, found {file_pid!r}."
             )
         mode_raw = data.get("airlock_mode")
         if mode_raw not in ("typed_token", "plausible_surrogate"):
             raise MirrorConflictError(f"Invalid airlock_mode in pseudonym store: {mode_raw!r}")
 
-        store = cls(sdir, file_pid, airlock_mode=mode_raw)
+        store = cls(
+            state_dir,
+            file_pid,
+            airlock_mode=mode_raw,
+            encrypt_at_rest=encrypt_at_rest,
+            keystore=keystore,
+            aead_cls=aead_cls,
+        )
         store.generation = int(data.get("generation", 1))
         if store.generation < 1:
             raise MirrorConflictError("Invalid generation in pseudonym store.")
+        if manifest is not None:
+            if manifest.get("project_id") != store.project_id:
+                raise MirrorSecurityError(
+                    "Manifest project_id does not match pseudonym store project_id."
+                )
+            if int(manifest.get("generation", store.generation)) != store.generation:
+                raise MirrorSecurityError(
+                    "Manifest generation mismatch against pseudonym store (possible rollback or stale manifest)."
+                )
+
         nonce = str(data.get("session_nonce") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{6,16}", nonce):
             raise MirrorConflictError("Invalid session_nonce in pseudonym store.")
         store.session_nonce = nonce
+
         store.created_at = str(data.get("created_at") or utc_now_iso())
         store.updated_at = str(data.get("updated_at") or store.created_at)
         store.needs_full_rebuild = bool(data.get("needs_full_rebuild", False))
@@ -2670,7 +3016,7 @@ class ProjectPseudonymStore:
 
         vault_dict = data.get("vault")
         if not isinstance(vault_dict, Mapping):
-            raise MirrorConflictError("Missing vault section in pseudonym_map.json.")
+            raise MirrorConflictError(f"Missing vault section in {source_label}.")
         try:
             store._vault = SessionVault.from_payload_dict(vault_dict)
         except AirlockSecurityError as exc:
@@ -2679,10 +3025,10 @@ class ProjectPseudonymStore:
         r2m_path = dict(data.get("real_relpath_to_mirror_relpath") or {})
         m2r_path = dict(data.get("mirror_relpath_to_real_relpath") or {})
         if len(r2m_path) != len(m2r_path):
-            raise MirrorConflictError("Corrupted path bijection in pseudonym_map.json.")
+            raise MirrorConflictError(f"Corrupted path bijection in {source_label}.")
         for real_p, mir_p in r2m_path.items():
             if m2r_path.get(mir_p) != real_p:
-                raise MirrorConflictError("Bijective path invariant violated in pseudonym_map.json.")
+                raise MirrorConflictError(f"Bijective path invariant violated in {source_label}.")
         store.real_relpath_to_mirror_relpath = {str(k): str(v) for k, v in r2m_path.items()}
         store.mirror_relpath_to_real_relpath = {str(k): str(v) for k, v in m2r_path.items()}
 
@@ -2692,13 +3038,124 @@ class ProjectPseudonymStore:
         store.mirror_stem_to_real_stem = {
             str(k): str(v) for k, v in dict(data.get("mirror_stem_to_real_stem") or {}).items()
         }
-        raw_manifest = data.get("file_manifest") or {}
+        # SECURITY CRITICAL: load file_manifest authoritatively from the store payload
+        # (AEAD-authenticated on encrypted stores); NEVER allow mirror_manifest.json to override or clear it.
+        raw_manifest = data.get("file_manifest")
+        if raw_manifest is None:
+            raw_manifest = {}
         if not isinstance(raw_manifest, Mapping):
-            raise MirrorConflictError("Invalid file_manifest in pseudonym_map.json.")
+            raise MirrorConflictError(f"Invalid file_manifest in {source_label}.")
         store.file_manifest = {
             str(k): dict(v) for k, v in raw_manifest.items() if isinstance(v, Mapping)
         }
         return store
+
+    @classmethod
+    def load(
+        cls,
+        state_dir: Path | str,
+        project_id: str | None = None,
+        *,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
+    ) -> ProjectPseudonymStore:
+        """Load an existing pseudonym store from `state_dir` (fail-closed on encrypted or dual files)."""
+        sdir = Path(state_dir)
+        reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
+        enc_path = sdir / cls.ENCRYPTED_FILENAME
+        json_path = sdir / cls.FILENAME
+        manifest_path = sdir / cls.MANIFEST_FILENAME
+
+        enc_exists = _lstat_store_file_exists(enc_path, label=cls.ENCRYPTED_FILENAME)
+        json_exists = _lstat_store_file_exists(json_path, label=cls.FILENAME)
+        manifest_exists = _lstat_store_file_exists(manifest_path, label=cls.MANIFEST_FILENAME)
+
+        if enc_exists and json_exists:
+            raise MirrorSecurityError(
+                "Ambiguous pseudonym store state: both pseudonym_map.enc and pseudonym_map.json exist; "
+                "failing closed to prevent stale plaintext exposure."
+            )
+
+        manifest: dict[str, Any] | None = None
+        if manifest_exists:
+            manifest = cls.load_manifest(sdir, project_id=project_id)
+
+        if enc_exists:
+            if manifest is not None and not manifest["encrypted"]:
+                raise MirrorSecurityError(
+                    "Manifest integrity mismatch: mirror_manifest.json claims encrypted=False "
+                    "while pseudonym_map.enc exists."
+                )
+            eff_pid: str | None = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
+            if eff_pid is None and manifest is not None:
+                eff_pid = manifest["project_id"]
+            if not eff_pid:
+                raise MirrorSecurityError(
+                    "Cannot decrypt pseudonym_map.enc without project_id or mirror_manifest.json."
+                )
+            if keystore is None:
+                raise MirrorSecurityError(
+                    "Encrypted pseudonym_map.enc requires a MirrorKeyStore to decrypt."
+                )
+            if isinstance(keystore, KeyFileKeyStore):
+                keystore.validate_separated_from(sdir)
+            key = keystore.get_key(eff_pid)
+            if key is None:
+                raise MirrorSecurityError(
+                    f"Missing decryption key in keystore ({keystore.backend_name}) for project {eff_pid!r}."
+                )
+            raw_enc = _read_regular_file_nofollow(enc_path, label=cls.ENCRYPTED_FILENAME)
+            aad = cls._build_aad(eff_pid, MIRROR_STORE_SCHEMA_VERSION)
+            try:
+                raw_plain = decrypt_aead_payload(raw_enc, key=key, aad=aad, aead_cls=aead_cls)
+            except AirlockSecurityError as exc:
+                raise MirrorSecurityError(f"Failed to decrypt {cls.ENCRYPTED_FILENAME}: {exc}") from exc
+            try:
+                data = json.loads(raw_plain.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise MirrorConflictError(f"Corrupted decrypted {cls.ENCRYPTED_FILENAME}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise MirrorConflictError(f"Decrypted {cls.ENCRYPTED_FILENAME} must contain a JSON object.")
+            return cls._populate_from_secret_dict(
+                sdir,
+                data,
+                expected_project_id=eff_pid,
+                manifest=manifest,
+                encrypt_at_rest=True,
+                keystore=keystore,
+                aead_cls=aead_cls,
+                source_label=cls.ENCRYPTED_FILENAME,
+            )
+
+        if json_exists:
+            if manifest is not None and manifest["encrypted"]:
+                raise MirrorSecurityError(
+                    "Manifest integrity mismatch: mirror_manifest.json claims encrypted=True "
+                    "while pseudonym_map.enc is missing and pseudonym_map.json exists."
+                )
+            raw = _read_regular_file_nofollow(json_path, label=cls.FILENAME)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise MirrorConflictError(f"Corrupted {cls.FILENAME}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise MirrorConflictError(f"{cls.FILENAME} must contain a JSON object.")
+            return cls._populate_from_secret_dict(
+                sdir,
+                data,
+                expected_project_id=project_id,
+                manifest=manifest,
+                encrypt_at_rest=False,
+                keystore=keystore,
+                aead_cls=aead_cls,
+                source_label=cls.FILENAME,
+            )
+
+        if manifest is not None and manifest["encrypted"]:
+            raise MirrorSecurityError(
+                "Encrypted pseudonym_map.enc is missing while mirror_manifest.json claims encrypted=True."
+            )
+        raise FileNotFoundError(f"Pseudonym store does not exist in {sdir}.")
 
     @classmethod
     def load_or_create(
@@ -2707,19 +3164,238 @@ class ProjectPseudonymStore:
         project_id: str,
         *,
         airlock_mode: AirlockMode = "typed_token",
+        encrypt_at_rest: bool = False,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
     ) -> ProjectPseudonymStore:
-        """Load existing pseudonym store if present, otherwise initialize a new one."""
+        """Load existing pseudonym store if present (fail-closed on `.enc`), else initialize a new one."""
         sdir = Path(state_dir)
         reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
-        target = sdir / cls.FILENAME
+        enc_exists = _lstat_store_file_exists(sdir / cls.ENCRYPTED_FILENAME, label=cls.ENCRYPTED_FILENAME)
+        json_exists = _lstat_store_file_exists(sdir / cls.FILENAME, label=cls.FILENAME)
+        manifest_exists = _lstat_store_file_exists(sdir / cls.MANIFEST_FILENAME, label=cls.MANIFEST_FILENAME)
+
+        if enc_exists and json_exists:
+            raise MirrorSecurityError(
+                "Ambiguous pseudonym store state: both pseudonym_map.enc and pseudonym_map.json exist; "
+                "failing closed to prevent stale plaintext exposure."
+            )
+        if encrypt_at_rest and json_exists:
+            raise MirrorSecurityError(
+                "Refusing to downgrade encrypt_at_rest=True to existing plaintext pseudonym_map.json; "
+                "use migrate_pseudonym_store_encryption(enable=True) to migrate atomically first."
+            )
+        if enc_exists or json_exists:
+            return cls.load(sdir, project_id=project_id, keystore=keystore, aead_cls=aead_cls)
+        if manifest_exists:
+            manifest = cls.load_manifest(sdir, project_id=project_id)
+            if manifest["encrypted"]:
+                raise MirrorSecurityError(
+                    "Encrypted pseudonym_map.enc is missing while mirror_manifest.json claims encrypted=True."
+                )
+        return cls(
+            sdir,
+            project_id,
+            airlock_mode=airlock_mode,
+            encrypt_at_rest=encrypt_at_rest,
+            keystore=keystore,
+            aead_cls=aead_cls,
+        )
+
+
+def migrate_pseudonym_store_encryption(
+    state_dir: Path | str,
+    *,
+    project_id: str,
+    enable: bool,
+    keystore: MirrorKeyStore | None = None,
+    delete_key_on_disable: bool = False,
+    aead_cls: Any | None = None,
+) -> dict[str, Any]:
+    """Atomically migrate a project's pseudonym store between plaintext JSON and AES-256-GCM `.enc`.
+
+    - `enable=True`: loads plaintext `pseudonym_map.json`, obtains/creates a 256-bit key in
+      `keystore`, writes `pseudonym_map.enc` + `mirror_manifest.json` atomically, verifies
+      100% round-trip decryption, then unlinks `pseudonym_map.json`. Idempotent if already encrypted.
+    - `enable=False`: decrypts `pseudonym_map.enc`, writes `pseudonym_map.json` +
+      `mirror_manifest.json` (`encrypted=False`) atomically (`0600`), verifies round-trip load,
+      unlinks `pseudonym_map.enc`, and deletes the key when `delete_key_on_disable=True`.
+    """
+    if not isinstance(project_id, str) or not _SAFE_PROJECT_ID_RE.fullmatch(project_id.strip()):
+        raise ContractValidationError("project_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.")
+    pid = project_id.strip()
+    sdir = Path(state_dir)
+    reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
+
+    enc_path = sdir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+    json_path = sdir / ProjectPseudonymStore.FILENAME
+    manifest_path = sdir / ProjectPseudonymStore.MANIFEST_FILENAME
+
+    if not sdir.exists():
+        raise FileNotFoundError(f"No pseudonym store found in {sdir} for project {pid!r}.")
+
+    with _pseudonym_store_lock(sdir):
+        enc_exists = _lstat_store_file_exists(enc_path, label=ProjectPseudonymStore.ENCRYPTED_FILENAME)
+        json_exists = _lstat_store_file_exists(json_path, label=ProjectPseudonymStore.FILENAME)
+
+        if enc_exists and json_exists:
+            raise MirrorSecurityError(
+                "Ambiguous pseudonym store state: both pseudonym_map.enc and pseudonym_map.json exist."
+            )
+        if not enc_exists and not json_exists:
+            raise FileNotFoundError(f"No pseudonym store found in {sdir} for project {pid!r}.")
+
+        if enable:
+            eff_ks = keystore if keystore is not None else resolve_default_keystore(state_dir=sdir)
+            if isinstance(eff_ks, KeyFileKeyStore):
+                eff_ks.validate_separated_from(sdir)
+
+            if enc_exists:
+                # Idempotent: verify we can still decrypt cleanly and ensure manifest exists.
+                existing = ProjectPseudonymStore.load(sdir, project_id=pid, keystore=eff_ks, aead_cls=aead_cls)
+                if not _lstat_store_file_exists(manifest_path, label=ProjectPseudonymStore.MANIFEST_FILENAME):
+                    existing._write_manifest()
+                return {
+                    "project_id": pid,
+                    "encrypted": True,
+                    "changed": False,
+                    "backend": eff_ks.backend_name,
+                    "generation": existing.generation,
+                    "key_deleted": False,
+                }
+
+            plain_store = ProjectPseudonymStore.load(sdir, project_id=pid)
+            key = eff_ks.get_or_create_key(pid)
+            plain_store.updated_at = utc_now_iso()
+            plain_store.encrypt_at_rest = True
+            plain_store._keystore = eff_ks
+            plain_store._aead_cls = aead_cls
+
+            expected_secret_dict = plain_store.to_secret_payload_dict()
+            secret_bytes = json.dumps(
+                expected_secret_dict,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            aad = ProjectPseudonymStore._build_aad(pid, MIRROR_STORE_SCHEMA_VERSION)
+            enc_blob = encrypt_aead_payload(secret_bytes, key=key, aad=aad, aead_cls=aead_cls)
+
+            _atomic_write_nofollow(
+                enc_path,
+                enc_blob,
+                file_mode=0o600,
+                dir_mode=0o700,
+                label=ProjectPseudonymStore.ENCRYPTED_FILENAME,
+            )
+            try:
+                # Verify 100% round-trip decryption before updating manifest or unlinking plaintext.
+                written_enc = _read_regular_file_nofollow(enc_path, label=ProjectPseudonymStore.ENCRYPTED_FILENAME)
+                decrypted_bytes = decrypt_aead_payload(written_enc, key=key, aad=aad, aead_cls=aead_cls)
+                decrypted_dict = json.loads(decrypted_bytes.decode("utf-8"))
+                if decrypted_dict != expected_secret_dict:
+                    raise MirrorSecurityError(
+                        "Round-trip verification of pseudonym_map.enc failed; aborting migration without deleting plaintext."
+                    )
+                plain_store._write_manifest()
+                _unlink_regular_file_nofollow(json_path, label=ProjectPseudonymStore.FILENAME)
+            except BaseException:
+                # Clean up partial encrypted artifact so plaintext store stays intact if unlinking didn't happen.
+                if _lstat_store_file_exists(json_path, label=ProjectPseudonymStore.FILENAME):
+                    try:
+                        _unlink_regular_file_nofollow(enc_path, label=ProjectPseudonymStore.ENCRYPTED_FILENAME)
+                    except OSError:
+                        pass
+                    try:
+                        plain_store.encrypt_at_rest = False
+                        plain_store._write_manifest()
+                    except Exception:
+                        pass
+                raise
+
+            # Final verification via canonical loader.
+            verified = ProjectPseudonymStore.load(sdir, project_id=pid, keystore=eff_ks, aead_cls=aead_cls)
+            if verified.to_secret_payload_dict() != expected_secret_dict:
+                raise MirrorSecurityError("Post-migration encrypted store load mismatch.")
+            return {
+                "project_id": pid,
+                "encrypted": True,
+                "changed": True,
+                "backend": eff_ks.backend_name,
+                "generation": verified.generation,
+                "key_deleted": False,
+            }
+
+        # enable=False (migrate back to plaintext JSON)
+        if json_exists:
+            existing_plain = ProjectPseudonymStore.load(sdir, project_id=pid)
+            if not _lstat_store_file_exists(manifest_path, label=ProjectPseudonymStore.MANIFEST_FILENAME):
+                existing_plain._write_manifest()
+            key_deleted = False
+            backend_name = keystore.backend_name if keystore is not None else ""
+            if delete_key_on_disable:
+                eff_ks = keystore if keystore is not None else resolve_default_keystore(state_dir=sdir)
+                if isinstance(eff_ks, KeyFileKeyStore):
+                    eff_ks.validate_separated_from(sdir)
+                backend_name = eff_ks.backend_name
+                key_deleted = bool(eff_ks.delete_key(pid))
+            return {
+                "project_id": pid,
+                "encrypted": False,
+                "changed": False,
+                "backend": backend_name,
+                "generation": existing_plain.generation,
+                "key_deleted": key_deleted,
+            }
+
+        eff_ks = keystore if keystore is not None else resolve_default_keystore(state_dir=sdir)
+        if isinstance(eff_ks, KeyFileKeyStore):
+            eff_ks.validate_separated_from(sdir)
+        enc_store = ProjectPseudonymStore.load(sdir, project_id=pid, keystore=eff_ks, aead_cls=aead_cls)
+        enc_store.updated_at = utc_now_iso()
+        enc_store.encrypt_at_rest = False
+        expected_plain_dict = enc_store.to_payload_dict()
+        plain_bytes = (
+            json.dumps(expected_plain_dict, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+        _atomic_write_nofollow(
+            json_path,
+            plain_bytes,
+            file_mode=0o600,
+            dir_mode=0o700,
+            label=ProjectPseudonymStore.FILENAME,
+        )
         try:
-            os.lstat(target)
-            exists = True
-        except FileNotFoundError:
-            exists = False
-        if exists:
-            return cls.load(sdir, project_id=project_id)
-        return cls(sdir, project_id, airlock_mode=airlock_mode)
+            written_plain = _read_regular_file_nofollow(json_path, label=ProjectPseudonymStore.FILENAME)
+            parsed_plain = json.loads(written_plain.decode("utf-8"))
+            if parsed_plain != expected_plain_dict:
+                raise MirrorSecurityError("Round-trip verification of pseudonym_map.json failed; keeping .enc intact.")
+            enc_store._write_manifest()
+            _unlink_regular_file_nofollow(enc_path, label=ProjectPseudonymStore.ENCRYPTED_FILENAME)
+        except BaseException:
+            if _lstat_store_file_exists(enc_path, label=ProjectPseudonymStore.ENCRYPTED_FILENAME):
+                try:
+                    _unlink_regular_file_nofollow(json_path, label=ProjectPseudonymStore.FILENAME)
+                except OSError:
+                    pass
+                try:
+                    enc_store.encrypt_at_rest = True
+                    enc_store._write_manifest()
+                except Exception:
+                    pass
+            raise
+
+        verified_plain = ProjectPseudonymStore.load(sdir, project_id=pid)
+        key_deleted = bool(eff_ks.delete_key(pid)) if delete_key_on_disable else False
+        return {
+            "project_id": pid,
+            "encrypted": False,
+            "changed": True,
+            "backend": eff_ks.backend_name,
+            "generation": verified_plain.generation,
+            "key_deleted": key_deleted,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -3525,6 +4201,9 @@ def sync_project_mirror(
     *,
     force_full: bool = False,
     live_files: Mapping[str, str] | None = None,
+    encrypt_at_rest: bool = False,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
 ) -> MirrorSyncResult:
     """Synchronize `source_root -> mirror_root` incrementally with persistent pseudonymization."""
     started = time.monotonic()
@@ -3537,6 +4216,9 @@ def sync_project_mirror(
         config.state_dir,
         config.project_id,
         airlock_mode=config.airlock_mode,
+        encrypt_at_rest=encrypt_at_rest,
+        keystore=keystore,
+        aead_cls=aead_cls,
     )
 
     cur_policy_fp = _compute_policy_fingerprint(config)
@@ -4024,14 +4706,52 @@ def _collect_mirror_changes(
     return [(changes[p], p) for p in sorted(changes.keys())]
 
 
-def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
+def count_mirror_git_pending_changes(
+    mirror_root: Path | str,
+    *,
+    base_ref: str = MIRROR_BRANCH_NAME,
+) -> int | None:
+    """Count pending modified/added/deleted mirror files via git without decrypting the pseudonym store.
+
+    Returns `None` if `mirror_root` is not an initialized git mirror or git inspection fails.
+    """
+    mroot = Path(mirror_root)
+    try:
+        if not (mroot / ".git").is_dir():
+            return None
+        raw_changes = _collect_mirror_changes(mroot, base_ref)
+    except Exception:
+        return None
+    count = 0
+    for _status, mir_rel in raw_changes:
+        if mir_rel == LIVE_DIR_PREFIX or mir_rel.startswith(f"{LIVE_DIR_PREFIX}/"):
+            continue
+        if mir_rel == ".git" or mir_rel.startswith(".git/"):
+            continue
+        if any(seg in _ALWAYS_SKIP_DIRS for seg in Path(mir_rel).parts) or mir_rel.endswith((".pyc", ".pyo")):
+            continue
+        count += 1
+    return count
+
+
+def inspect_mirror_diff(
+    config: ProjectMirrorConfig,
+    *,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
+) -> MirrorDiffReport:
     """Inspect changes in `mirror_root`, deterministically un-mask, and run 3-way reconciliation."""
     _validate_config_roots(config, require_source_exists=True)
     if not (config.mirror_root / ".git").is_dir():
         raise MirrorConflictError(f"mirror_root is not an initialized git mirror: {config.mirror_root}")
 
     try:
-        store = ProjectPseudonymStore.load(config.state_dir, project_id=config.project_id)
+        store = ProjectPseudonymStore.load(
+            config.state_dir,
+            project_id=config.project_id,
+            keystore=keystore,
+            aead_cls=aead_cls,
+        )
     except FileNotFoundError as exc:
         raise MirrorConflictError(
             f"Missing pseudonym store for project {config.project_id!r}; run sync_project_mirror first."
@@ -4341,10 +5061,12 @@ def apply_mirror_diff(
     dry_run: bool = False,
     selected_paths: Sequence[str] | None = None,
     force_overwrite_conflicts: bool = False,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
 ) -> MirrorApplyResult:
     """Apply approved un-masked mirror diffs back to `source_root` and re-sync `mirror-base`."""
     started = time.monotonic()
-    report = inspect_mirror_diff(config)
+    report = inspect_mirror_diff(config, keystore=keystore, aead_cls=aead_cls)
 
     selected_set: set[str] | None = None
     if selected_paths is not None:
@@ -4448,12 +5170,22 @@ def apply_mirror_diff(
     if not dry_run and (applied_files or deleted_files):
         has_remaining_edits = bool(skipped_files or conflict_files or strict_blocked_files)
         if not has_remaining_edits:
-            resync_result = sync_project_mirror(config, force_full=False)
+            resync_result = sync_project_mirror(
+                config,
+                force_full=False,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
         else:
             # Partial apply: advance ONLY the approved files in the pseudonym store and git base
             # commit so skipped/conflicting/strict-blocked edits remain intact in mirror_root!
             resync_started = time.monotonic()
-            store = ProjectPseudonymStore.load(config.state_dir, project_id=config.project_id)
+            store = ProjectPseudonymStore.load(
+                config.state_dir,
+                project_id=config.project_id,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
             session = store.build_airlock_session(config)
             mir_paths_to_commit: list[str] = []
             ent_totals: dict[str, int] = {}
@@ -6808,6 +7540,7 @@ __all__ = [
     "HARD_SAFETY_FLOOR_LABELS",
     "LIVE_DIR_PREFIX",
     "MIRROR_BRANCH_NAME",
+    "MIRROR_MANIFEST_SCHEMA_VERSION",
     "MIRROR_REGISTRY_SCHEMA_VERSION",
     "MIRROR_STORE_SCHEMA_VERSION",
     "MirrorApplyResult",
@@ -6837,6 +7570,7 @@ __all__ = [
     "classify_note_sensitivity",
     "classify_note_sensitivity_with_reason",
     "cleanup_stale_cow_clones",
+    "count_mirror_git_pending_changes",
     "create_cow_mirror_clone",
     "derive_safe_project_id",
     "detect_mirror_profile",
@@ -6844,6 +7578,7 @@ __all__ = [
     "generate_proposal_id",
     "hard_redact_mirror_text",
     "inspect_mirror_diff",
+    "migrate_pseudonym_store_encryption",
     "onboard_project_mirror",
     "reoverlay_staged_proposal",
     "resolve_strict_override",

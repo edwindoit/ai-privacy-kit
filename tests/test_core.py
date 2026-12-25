@@ -88,6 +88,7 @@ TRACK_A_MODULES = (
     "web_search",
     "browser_agent",
     "desktop_agent",
+    "keystore",
 )
 
 
@@ -98,11 +99,12 @@ class CoreDagAndPurityTests(unittest.TestCase):
         allowed_internal_deps: dict[str, set[str]] = {
             "contracts": set(),
             "egress": {"contracts"},
+            "keystore": {"contracts", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
-            "masked_mirror": {"airlock", "contracts", "telemetry", "vault_index"},
+            "masked_mirror": {"airlock", "contracts", "keystore", "telemetry", "vault_index"},
             "privacy_mcp": {
                 "airlock",
                 "contracts",
@@ -137,6 +139,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "dashboard",
                 "desktop_agent",
                 "egress",
+                "keystore",
                 "masked_mirror",
                 "privacy_mcp",
                 "reconciler_review",

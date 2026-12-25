@@ -645,6 +645,29 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Write endpoints in `core/proxy.py` require same-origin checks and per-session CSRF token"],
     },
     {
+        "id": "core/keystore.py",
+        "rel_path": "core/keystore.py",
+        "name": "Separated 256-Bit OS Keystore",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency 256-bit (NIST PQ Level 5 symmetric) wrapping-key management "
+            "physically separated from encrypted pseudonym maps: macOS Keychain (`security -i` "
+            "stdin-piped writes), Linux Secret Service (`secret-tool` stdin writes), explicit "
+            "separated `0700`/`0600` `KeyFileKeyStore`, and fail-closed `resolve_default_keystore`."
+        ),
+        "inputs": ["Validated `project_id` slug", "Optional explicit separated `key_file_dir`"],
+        "outputs": ["32-byte AES-256-GCM wrapping keys via `MirrorKeyStore` protocol"],
+        "guarantees": [
+            "Never passes secret key material on command-line `argv` (stdin-only writes to `security -i` and `secret-tool`)",
+            "Refuses co-located or nested `KeyFileKeyStore` directories alongside `pseudonym_map.enc`, symlinks, FIFOs, and loose file modes",
+            "Distinguishes not-found from locked/denied keyrings and fails closed without plaintext fallback",
+        ],
+        "caveats": ["Headless servers without macOS Keychain or Linux `secret-tool` require an explicit separated `--key-dir`"],
+    },
+    {
         "id": "core/masked_mirror.py",
         "rel_path": "core/masked_mirror.py",
         "name": "Persistent Masked Mirror, Onboarding & OS Sandbox",

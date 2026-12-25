@@ -59,6 +59,7 @@ from ..redactor import (
     redact_pii_and_secrets,
 )
 from .person_scorer import MultiLangPersonScorer, compute_code_mask
+from .router import is_probable_unprefixed_sk_key
 
 
 AirlockMode = Literal["typed_token", "plausible_surrogate"]
@@ -96,6 +97,7 @@ TYPED_TOKEN_RE = re.compile(
 )
 
 VAULT_FILE_MAGIC = b"OAV1"
+MIRROR_AEAD_MAGIC = b"APKM1"
 VAULT_SCHEMA_VERSION = "airlock_vault.v1"
 DEFAULT_MAX_HOLDBACK_CHARS = 128
 MAX_MASK_LEN = 128
@@ -486,7 +488,7 @@ _PROVIDER_SECRET_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
     r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
     r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|whsec_[A-Za-z0-9+/=_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
@@ -500,6 +502,30 @@ _PROVIDER_SECRET_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9_-])"
 )
+_SK_UNPREFIXED_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
+)
+
+
+def _has_provider_secret(text: str) -> bool:
+    if not text:
+        return False
+    if _PROVIDER_SECRET_RE.search(text):
+        return True
+    if "sk-" in text:
+        for m in _SK_UNPREFIXED_CANDIDATE_RE.finditer(text):
+            if is_probable_unprefixed_sk_key(m.group(1)):
+                return True
+    return False
+
+
+def _iter_provider_secret_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    for m in _PROVIDER_SECRET_RE.finditer(text):
+        yield m.start(1), m.end(1), m.group(1)
+    if "sk-" in text:
+        for m in _SK_UNPREFIXED_CANDIDATE_RE.finditer(text):
+            if is_probable_unprefixed_sk_key(m.group(1)):
+                yield m.start(), m.end(), m.group(0)
 _AUTH_HEADER_RE = re.compile(
     r"\b(?:Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
@@ -529,17 +555,20 @@ _REDACTED_OR_MASK_PLACEHOLDER_PAT = (
 _REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(rf"^{_REDACTED_OR_MASK_PLACEHOLDER_PAT}$")
 _PURE_NUMERIC_VALUE_PAT = r"[+-]?\d+(?:\.\d+)?"
 _PURE_NUMERIC_VALUE_RE = re.compile(rf"^{_PURE_NUMERIC_VALUE_PAT}$")
+_CODE_EXPR_ROOTS_PAT = (
+    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
+)
 _CODE_EXPR_VALUE_PAT = (
     r"(?:"
     r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    r"|[A-Za-z_][A-Za-z0-9_.]*[\(\[]"
-    r"|(?-i:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*"
+    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
+    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
     r")"
 )
 _CODE_EXPR_VALUE_RE = re.compile(rf"^{_CODE_EXPR_VALUE_PAT}$")
-_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;)}])"
-_UNQUOTED_TRAIL_BOUNDARY_PAT = r"(?=[.:]*(?:$|[\s\"'`,;)}]))"
+_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;}])"
+_UNQUOTED_TRAIL_BOUNDARY_PAT = r"(?=[.:)]*(?:$|[\s\"'`,;)}]))"
 # Preserves capture groups 1..4 (quote, quoted_val, empty, unquoted_val) for cross-module callers.
 _LABELED_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_-])_{0,2}"
@@ -568,7 +597,7 @@ _LABELED_SECRET_RE = re.compile(
     rf"(?!{_REDACTED_OR_MASK_PLACEHOLDER_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT}"
     rf"|{_CODE_EXPR_VALUE_PAT}{_UNQUOTED_VALUE_BOUNDARY_PAT}"
     rf"|{_PURE_NUMERIC_VALUE_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT})"
-    r"([^\s\"'`,;)}]{6,})"
+    r"([^\s\"'`,;}]{6,})"
     r")",
     re.IGNORECASE,
 )
@@ -678,9 +707,10 @@ _BSN_STANDALONE_RE = re.compile(
 )
 _SSN_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
 _NON_PII_ID_PREFIX_RE = re.compile(
-    r"\b(?:order|bestelling|invoice|factuur|ticket|issue|pr|pull|commit|ref|reference|"
-    r"tracking|track|parcel|pakket|kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
-    r"(?:[ \t-]+(?:number|nummer|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
+    r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
+    r"kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
+    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
     re.IGNORECASE,
 )
 _DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})$")
@@ -914,7 +944,7 @@ def _has_nested_sensitive_url_secret(decoded: str) -> bool:
     if not decoded:
         return False
     if (
-        _PROVIDER_SECRET_RE.search(decoded)
+        _has_provider_secret(decoded)
         or _PEM_RE.search(decoded)
         or _has_unescaped_userinfo(decoded)
         or _EMAIL_RE.search(decoded)
@@ -934,7 +964,7 @@ def _has_nested_sensitive_url_secret(decoded: str) -> bool:
                 if _is_sensitive_query_param(k) and v_dec.strip().lower() not in _NON_SECRET_WORDS:
                     return True
                 if (
-                    _PROVIDER_SECRET_RE.search(v_dec)
+                    _has_provider_secret(v_dec)
                     or _has_unescaped_userinfo(v_dec)
                     or _EMAIL_RE.search(v_dec)
                 ):
@@ -1020,7 +1050,7 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
                             e = url_start + v_end
                             spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
             # Also check whole fragment if percent-decoded reveals a provider secret.
-            if _PROVIDER_SECRET_RE.search(_unquote_deep(frag_str)):
+            if _has_provider_secret(_unquote_deep(frag_str)):
                 s = url_start + frag_offset
                 e = url_start + len(url_str)
                 spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
@@ -1036,7 +1066,7 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
                 raw_seg = base_str[seg_pos:seg_end]
                 if raw_seg and "%" in raw_seg:
                     dec_seg = _unquote_deep(raw_seg)
-                    if _PROVIDER_SECRET_RE.search(dec_seg):
+                    if _has_provider_secret(dec_seg):
                         s = url_start + seg_pos
                         e = url_start + seg_end
                         spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
@@ -1054,15 +1084,43 @@ def _looks_like_secret_token(tok: str) -> bool:
 def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
     """Detect labeled secret assignments with tight false-positive guards (shared by mask + leak guard)."""
     spans: list[EntitySpan] = []
+    url_bounds: list[tuple[int, int]] | None = None
     for m in _LABELED_SECRET_RE.finditer(text):
         quote = m.group(1)
         val = m.group(2) if quote else m.group(4)
         start = m.start(2) if quote else m.start(4)
         end = m.end(2) if quote else m.end(4)
         if not quote:
-            while val and val[-1] in ".,;:":
-                val = val[:-1]
-                end -= 1
+            # Stop unquoted URL/query/fragment parameter values cleanly at `&` or `#`
+            # without truncating non-URL passwords containing `&` or `#` (e.g. `Tr0ub4dor&3!`).
+            prev_ch = text[m.start() - 1] if m.start() > 0 else ""
+            in_url = prev_ch in {"?", "&", "#"}
+            if not in_url and ("&" in val or "#" in val):
+                tok_start = m.start()
+                while tok_start > 0 and text[tok_start - 1] not in " \t\r\n\"'`<>()[]{}|":
+                    tok_start -= 1
+                tok_prefix = text[tok_start : m.start()]
+                if "://" in tok_prefix or "?" in tok_prefix:
+                    in_url = True
+                elif "http://" in text or "https://" in text or "HTTP://" in text or "HTTPS://" in text:
+                    if url_bounds is None:
+                        url_bounds = [(us, ue) for us, ue, _ in _iter_url_spans(text)]
+                    in_url = any(us <= start < ue for us, ue in url_bounds)
+            if in_url:
+                cut_positions = [idx for ch in ("&", "#") if (idx := val.find(ch)) != -1]
+                if cut_positions:
+                    cut = min(cut_positions)
+                    val = val[:cut]
+                    end = start + cut
+            while val:
+                if val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    val = val[:-1]
+                    end -= 1
+                else:
+                    break
         if not val or len(val) < 6:
             continue
         if _REDACTED_OR_MASK_PLACEHOLDER_RE.fullmatch(val):
@@ -1189,8 +1247,8 @@ class HeuristicEntityDetector:
         # 1. Secrets: PEM keys, provider tokens, auth headers, labeled secrets, sensitive URL params.
         for m in _PEM_RE.finditer(text):
             spans.append(EntitySpan(m.start(), m.end(), "SECRET", m.group(0), source="redactor"))
-        for m in _PROVIDER_SECRET_RE.finditer(text):
-            spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
+        for s_start, s_end, s_val in _iter_provider_secret_spans(text):
+            spans.append(EntitySpan(s_start, s_end, "SECRET", s_val, source="redactor"))
         for m in _AUTH_HEADER_RE.finditer(text):
             tok = m.group(1)
             end = m.end(1)
@@ -1215,7 +1273,7 @@ class HeuristicEntityDetector:
             if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
                 continue
             dec_tok = _unquote_deep(raw_tok)
-            if _PROVIDER_SECRET_RE.search(dec_tok):
+            if _has_provider_secret(dec_tok):
                 s = m.start()
                 e = s + len(raw_tok)
                 spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
@@ -2072,6 +2130,68 @@ def _open_parent_dir_nofollow(target: Path, *, create_missing: bool) -> tuple[in
     return cur_fd, abs_target.name
 
 
+def _resolve_aesgcm(key: bytes, *, aead_cls: Any | None = None) -> Any:
+    """Instantiate an AES-256-GCM AEAD cipher, lazily importing optional `cryptography` fail-closed."""
+    if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+        raise ValueError("AES-256-GCM requires a 32-byte (256-bit) key.")
+    raw_key = bytes(key)
+    if aead_cls is not None:
+        return aead_cls(raw_key)
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise OptionalDependencyError(
+            "Optional dependency 'cryptography' is required for AES-256-GCM encryption. "
+            "Install it explicitly (e.g., `pip install cryptography`)."
+        ) from exc
+    return AESGCM(raw_key)
+
+
+def encrypt_aead_payload(
+    plaintext: bytes,
+    *,
+    key: bytes,
+    aad: bytes,
+    aead_cls: Any | None = None,
+) -> bytes:
+    """Encrypt `plaintext` with AES-256-GCM, a fresh 96-bit nonce, and versioned `APKM1` header."""
+    if not isinstance(plaintext, (bytes, bytearray)):
+        raise ValueError("plaintext must be bytes.")
+    if not isinstance(aad, (bytes, bytearray)):
+        raise ValueError("aad must be bytes.")
+    aead = _resolve_aesgcm(key, aead_cls=aead_cls)
+    nonce = os.urandom(12)
+    ciphertext = bytes(aead.encrypt(nonce, bytes(plaintext), bytes(aad)))
+    return MIRROR_AEAD_MAGIC + nonce + ciphertext
+
+
+def decrypt_aead_payload(
+    blob: bytes,
+    *,
+    key: bytes,
+    aad: bytes,
+    aead_cls: Any | None = None,
+) -> bytes:
+    """Decrypt and authenticate an `APKM1` AES-256-GCM blob fail-closed."""
+    if not isinstance(blob, (bytes, bytearray)):
+        raise AirlockSecurityError("Encrypted payload must be bytes.")
+    raw = bytes(blob)
+    # Minimum valid length: 5-byte magic (`APKM1`) + 12-byte nonce + 16-byte GCM tag.
+    if len(raw) < len(MIRROR_AEAD_MAGIC) + 12 + 16 or not raw.startswith(MIRROR_AEAD_MAGIC):
+        raise AirlockSecurityError("Invalid or truncated encrypted payload header.")
+    if not isinstance(aad, (bytes, bytearray)):
+        raise AirlockSecurityError("AAD must be bytes.")
+    aead = _resolve_aesgcm(key, aead_cls=aead_cls)
+    nonce = raw[len(MIRROR_AEAD_MAGIC) : len(MIRROR_AEAD_MAGIC) + 12]
+    ciphertext = raw[len(MIRROR_AEAD_MAGIC) + 12 :]
+    try:
+        return bytes(aead.decrypt(nonce, ciphertext, bytes(aad)))
+    except Exception as exc:
+        raise AirlockSecurityError(
+            "Encrypted payload decryption/authentication failed (wrong key or tampered data/AAD)."
+        ) from exc
+
+
 class EncryptedVaultStore:
     """Optional AES-256-GCM persistent vault store using lazy-imported ``cryptography``.
 
@@ -2100,16 +2220,7 @@ class EncryptedVaultStore:
         self._aead_cls = aead_cls
 
     def _get_aead(self) -> Any:
-        if self._aead_cls is not None:
-            return self._aead_cls(self._key)
-        try:
-            from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise OptionalDependencyError(
-                "Optional dependency 'cryptography' is required for EncryptedVaultStore. "
-                "Install it explicitly (e.g., `pip install cryptography`) or use in-memory vaults."
-            ) from exc
-        return AESGCM(self._key)
+        return _resolve_aesgcm(self._key, aead_cls=self._aead_cls)
 
     @staticmethod
     def _build_aad(header_version: str, session_id: str, header_meta: bytes = b"") -> bytes:
@@ -3162,7 +3273,7 @@ class AirlockSession:
                 )
             decoded_url = _unquote_deep(urllib.parse.unquote_plus(url_str))
             if (
-                _PROVIDER_SECRET_RE.search(decoded_url)
+                _has_provider_secret(decoded_url)
                 or _PEM_RE.search(decoded_url)
                 or _has_unescaped_userinfo(decoded_url)
             ):
@@ -3179,7 +3290,7 @@ class AirlockSession:
             if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
                 continue
             dec_tok = _unquote_deep(raw_tok)
-            if _PROVIDER_SECRET_RE.search(dec_tok) or _PEM_RE.search(dec_tok):
+            if _has_provider_secret(dec_tok) or _PEM_RE.search(dec_tok):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: percent-encoded secret token survived masking."
                 )
@@ -3542,6 +3653,7 @@ __all__ = [
     "EntitySpan",
     "GlinerSpanDetector",
     "HeuristicEntityDetector",
+    "MIRROR_AEAD_MAGIC",
     "MaskResult",
     "OptionalDependencyError",
     "QuasiIdentifierTracker",
@@ -3551,6 +3663,8 @@ __all__ = [
     "TYPED_TOKEN_RE",
     "VAULT_SCHEMA_VERSION",
     "build_airlock_pipeline",
+    "decrypt_aead_payload",
+    "encrypt_aead_payload",
     "is_clinical_context",
     "is_percentage_or_ratio",
     "is_protected_numeric_span",

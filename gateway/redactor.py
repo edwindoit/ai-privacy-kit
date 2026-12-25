@@ -101,7 +101,7 @@ _PROVIDER_SECRET_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
     r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
     r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|whsec_[A-Za-z0-9+/=_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
@@ -115,16 +115,31 @@ _PROVIDER_SECRET_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")(?![A-Za-z0-9_-])"
 )
+_SK_UNPREFIXED_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
+)
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
 )
-_REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
+_REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
+_PURE_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_CODE_EXPR_ROOTS_PAT = (
+    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
+)
+_CODE_EXPR_VALUE_RE = re.compile(
+    r"^(?:"
+    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
+    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
+    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
+    r")$"
+)
 _LABELED_SECRET_RE = re.compile(
     r"\b(api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
     r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|passphrase)"
     r"([ \t]*[:=][ \t]*)"
-    r"(?:([\"'])([^\"'\r\n]{6,})\3|()([^\s\"'`,;)}]{6,}))",
+    r"(?:([\"'])([^\"'\r\n]{6,})\3|()([^\s\"'`,;}]{6,}))",
     re.IGNORECASE,
 )
 _NON_SECRET_WORDS = frozenset({
@@ -173,9 +188,10 @@ _PHONE_DOMESTIC_RE = re.compile(
 _DATE_LIKE_RE = re.compile(r"^(?:\d{4}[-./]\d{2}[-./]\d{2}|\d{2}[-./]\d{2}[-./]\d{4})$")
 _IPV4_OR_QUAD_RE = re.compile(r"^\d{1,4}(?:\.\d{1,4}){3}$")
 _NON_PII_ID_PREFIX_RE = re.compile(
-    r"\b(?:order|invoice|ticket|issue|pr|pull|commit|ref|reference|"
-    r"tracking|track|parcel|kvk|agb|ura|vat|ein|port|pid|cve|inbox)"
-    r"(?:[ \t-]+(?:number|nr\.?|no\.?|id))?[ \t]*[:#-]?[ \t]*$",
+    r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
+    r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
+    r"kvk|agb|ura|btw|vat|ein|port|pid|cve|inbox)"
+    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -191,6 +207,18 @@ _US_SSN_DASHED_RE = re.compile(r"(?<![A-Za-z0-9._/#+-])(\d{3}-\d{2}-\d{4})(?![A-
 _EMAIL_MASK_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
 )
+
+
+def _redact_provider_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", text)
+    if "sk-" in out:
+        out = _SK_UNPREFIXED_CANDIDATE_RE.sub(
+            lambda m: "[SECRET_REDACTED]" if is_probable_unprefixed_sk_key(m.group(1)) else m.group(0),
+            out,
+        )
+    return out
 
 
 def is_valid_iban(raw: str) -> bool:
@@ -347,24 +375,24 @@ def _redact_url_token(raw_url: str, preserve_emails: frozenset[str]) -> tuple[st
         fallback_url = f"{m_ui.group(1)}[AUTH_REDACTED]@{raw_url[m_ui.end():]}" if m_ui else raw_url
         before_frag, has_frag, frag = fallback_url.partition("#")
         base_part, has_q, query_part = before_frag.partition("?")
-        base_clean = _mask_emails_in_text(_PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", base_part), preserve_emails)
+        base_clean = _mask_emails_in_text(_redact_provider_secrets(base_part), preserve_emails)
         if _has_sensitive_query_blob(query_part) or _has_sensitive_query_blob(frag):
             return f"{base_clean}?[AUTH_REDACTED]", False
-        q_clean = _mask_emails_in_text(_PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", query_part), preserve_emails)
-        f_clean = _mask_emails_in_text(_PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", frag), preserve_emails)
+        q_clean = _mask_emails_in_text(_redact_provider_secrets(query_part), preserve_emails)
+        f_clean = _mask_emails_in_text(_redact_provider_secrets(frag), preserve_emails)
         rebuilt = base_clean + (f"?{q_clean}" if has_q else "") + (f"#{f_clean}" if has_frag else "")
         return rebuilt, False
 
     netloc = f"[AUTH_REDACTED]@{parsed.netloc}" if had_userinfo else parsed.netloc
     base = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
-    base = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", base)
+    base = _redact_provider_secrets(base)
     base = _mask_emails_in_text(base, preserve_emails)
 
     if _has_sensitive_query_blob(parsed.query) or _has_sensitive_query_blob(parsed.fragment):
         return f"{base}?[AUTH_REDACTED]", True
 
-    q = _mask_emails_in_text(_PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", parsed.query), preserve_emails)
-    frag = _mask_emails_in_text(_PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", parsed.fragment), preserve_emails)
+    q = _mask_emails_in_text(_redact_provider_secrets(parsed.query), preserve_emails)
+    frag = _mask_emails_in_text(_redact_provider_secrets(parsed.fragment), preserve_emails)
     rebuilt = base + (f"?{q}" if q else "") + (f"#{frag}" if frag else "")
     return rebuilt, True
 
@@ -510,7 +538,7 @@ def redact_pii_and_secrets(
     out = _MAILTO_URI_RE.sub(repl_mailto, out)
 
     # Step 2: Provider tokens, Bearer/Basic headers, labeled secrets, and context-triggered OTPs.
-    out = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", out)
+    out = _redact_provider_secrets(out)
 
     def repl_auth_header(m: re.Match[str]) -> str:
         tok = m.group(2)
@@ -530,13 +558,42 @@ def redact_pii_and_secrets(
         trailing = ""
         val = raw_val
         if not quote:
-            while val and val[-1] in ".,;:":
-                trailing = val[-1] + trailing
-                val = val[:-1]
-        if not val or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
+            # Skip `${VAR}` / `$VAR` env interpolations (where `}` immediately follows `${VAR`).
+            if val.startswith("${") and m.end() < len(out) and out[m.end()] == "}":
+                if _CODE_EXPR_VALUE_RE.fullmatch(val + "}"):
+                    return m.group(0)
+            # Split query/fragment tails ONLY inside URL contexts (`?`/`&`/`#` prefix or `://`/`?` in the same URL token).
+            prev_ch = out[m.start() - 1] if m.start() > 0 else ""
+            in_url = prev_ch in {"?", "&", "#"}
+            if not in_url and ("&" in val or "#" in val):
+                tok_start = m.start()
+                while tok_start > 0 and out[tok_start - 1] not in " \t\r\n\"'`<>()[]{}|":
+                    tok_start -= 1
+                tok_prefix = out[tok_start : m.start()]
+                if "://" in tok_prefix or "?" in tok_prefix:
+                    in_url = True
+            if in_url:
+                cut_positions = [idx for ch in ("&", "#") if (idx := val.find(ch)) != -1]
+                if cut_positions:
+                    cut = min(cut_positions)
+                    trailing = val[cut:] + trailing
+                    val = val[:cut]
+            while val:
+                if val[-1] in ".,;:":
+                    trailing = val[-1] + trailing
+                    val = val[:-1]
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    trailing = val[-1] + trailing
+                    val = val[:-1]
+                else:
+                    break
+        if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
             return m.group(0)
-        if not quote and len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
-            return m.group(0)
+        if not quote:
+            if _PURE_NUMERIC_VALUE_RE.fullmatch(val) or _CODE_EXPR_VALUE_RE.fullmatch(val):
+                return m.group(0)
+            if len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
+                return m.group(0)
         return f"{m.group(1)}{m.group(2)}{quote}[SECRET_REDACTED]{quote}{trailing}"
 
     out = _LABELED_SECRET_RE.sub(repl_labeled_secret, out)
@@ -679,3 +736,9 @@ def assert_no_leaks(
             f"post-filter leak guard blocked output ({id_hits} private chat_id(s), "
             f"{marker_hits} private marker(s) matched)"
         )
+
+
+# Imported after redactor symbols are defined so eager `gateway.core.__init__` loading
+# never hits a partially-initialized `gateway.redactor` module while preserving a single
+# canonical implementation of `is_probable_unprefixed_sk_key` in `gateway.core.router`.
+from gateway.core.router import is_probable_unprefixed_sk_key  # noqa: E402

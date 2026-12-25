@@ -494,30 +494,28 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         self.assertEqual(report.overall.fp, sum(r.fp for r in report.case_results))
         self.assertEqual(report.overall.fp, sum(d.fp for d in report.per_domain.values()))
 
-        # Checksummed hard-floor identifiers already meet >= 0.995 recall
-        for lbl in ("IBAN", "NATIONAL_ID", "CARD"):
+        # Hard-Floor Recall >= 0.995, Hard-Floor Precision >= 0.99, and 0 LEAK_GUARD blocks (Phase 2 gate)
+        for lbl in HARD_FLOOR_LABELS:
             self.assertGreaterEqual(
                 report.per_class[lbl].recall,
                 0.995,
                 f"{lbl} recall dropped below 0.995: {report.per_class[lbl]}",
             )
 
-        # Hard-Floor Precision >= 0.95
         self.assertGreaterEqual(
             report.hard_floor.precision,
-            0.95,
-            f"Hard-Floor Precision {report.hard_floor.precision:.4f} < 0.95",
+            0.99,
+            f"Hard-Floor Precision {report.hard_floor.precision:.4f} < 0.99",
         )
-
-        # Honest measured baseline on origin/main (9e5da09):
-        # Hard-Floor Recall is 97.96% (96/98) due to 2 real core/airlock.py SECRET
-        # partial-span bugs surfaced by the corpus (adv_03_unquoted_parens_password
-        # leaking ')123' and code_15_url_fragment_token over-masking '&state=ok').
-        # TODO(Phase 2): tighten this assertion to >= 0.995 once core/airlock.py fixes both!
         self.assertGreaterEqual(
             report.hard_floor.recall,
-            0.97,
-            f"Hard-Floor Recall regressed below 0.97: {report.hard_floor.recall:.4f}",
+            0.995,
+            f"Hard-Floor Recall {report.hard_floor.recall:.4f} < 0.995",
+        )
+        self.assertEqual(
+            len(report.leak_guard_blocked_cases),
+            0,
+            f"Unexpected strict_outbound_leak_check blocks: {report.leak_guard_blocked_cases}",
         )
 
         # Honest measured floors for Soft NLP micro F2 and overall micro F2
@@ -528,20 +526,13 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         )
         self.assertGreaterEqual(
             report.overall.f2,
-            0.93,
-            f"Overall micro F2 regressed below 0.93: {report.overall.f2:.4f}",
+            0.95,
+            f"Overall micro F2 regressed below 0.95: {report.overall.f2:.4f}",
         )
 
-        # Clinical numeric guard: zero false positives on pure clinical negative docs
+        # Clinical numeric guard and clean negative docs: zero false positives
         self.assertEqual(report.per_domain["clinical_medical"].clean_case_fp_count, 0)
-        # Honest uninflated baseline on origin/main (9e5da09):
-        # 3 clean-negative FPs total: 1 SECRET FP (fin_22_fp_sk_hynix_slug) +
-        # 2 live strict_outbound_leak_check FPs (code_23_fp_env_lookup_python,
-        # code_24_fp_yaml_env_interpolation).
-        # TODO(Phase 2): tighten clean_case_fp_count and leak_guard_blocked_cases
-        # once core/airlock.py + redactor.py fix code_23/code_24 and fin_22!
-        self.assertLessEqual(report.clean_case_fp_count, 3)
-        self.assertLessEqual(len(report.leak_guard_blocked_cases), 2)
+        self.assertEqual(report.clean_case_fp_count, 0)
 
         table = render_span_eval_table(report)
         self.assertIn("HARD FLOOR (micro)", table)
@@ -560,18 +551,16 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         self.assertEqual(payload["gate"]["leak_guard_blocked_count"], 0)
         self.assertEqual(payload["hard_floor"]["recall"], 1.0)
 
-        # 2. Full corpus passes with honest baseline floor
+        # 2. Full corpus passes the strict default Phase 2 gate (--min-hard-recall 0.995, 0 leak_guard blocks)
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out2:
-            rc2 = bench_cli.main(
-                ["span-eval", "--json", "--min-hard-recall", "0.97", "--min-f2", "0.85"]
-            )
+            rc2 = bench_cli.main(["span-eval", "--json"])
         self.assertEqual(rc2, 0)
         payload2 = json.loads(out2.getvalue())
         self.assertTrue(payload2["gate"]["passed"])
-        self.assertEqual(
-            payload2["gate"]["leak_guard_blocked_count"],
-            len(payload2["leak_guard_blocked_cases"]),
-        )
+        self.assertGreaterEqual(payload2["hard_floor"]["recall"], 0.995)
+        self.assertGreaterEqual(payload2["hard_floor"]["precision"], 0.99)
+        self.assertEqual(payload2["gate"]["leak_guard_blocked_count"], 0)
+        self.assertEqual(payload2["leak_guard_blocked_cases"], [])
         self.assertGreaterEqual(payload2["case_count"], 200)
 
         # 3. Impossible threshold (--min-f2 1.01) MUST exit non-zero

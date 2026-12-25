@@ -86,7 +86,7 @@ class PortabilityAndHygieneTests(unittest.TestCase):
         source = mod_path.read_text(encoding="utf-8")
         tree = ast.parse(source)
 
-        allowed_sibling_modules = {"contracts", "airlock", "telemetry", "vault_index"}
+        allowed_sibling_modules = {"contracts", "airlock", "keystore", "telemetry", "vault_index"}
         found_sibling_modules: set[str] = set()
 
         for node in ast.walk(tree):
