@@ -89,6 +89,7 @@ TRACK_A_MODULES = (
     "browser_agent",
     "desktop_agent",
     "keystore",
+    "tool_restore",
 )
 
 
@@ -129,6 +130,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "web_search",
             },
             "vision_reader": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
+            "tool_restore": {"airlock", "contracts", "telemetry", "vision_reader"},
             "web_search": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
             "browser_agent": {"contracts", "egress", "telemetry", "vault_index"},
             "desktop_agent": {"airlock", "contracts", "telemetry"},
@@ -147,6 +149,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "sandbox_agent",
                 "schema_exec",
                 "telemetry",
+                "tool_restore",
                 "vault_gate",
                 "vault_index",
                 "vision_reader",
