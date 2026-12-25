@@ -72,6 +72,9 @@ CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"
 
 MAX_CUSTOM_STRIP_TERMS = 100
 MAX_MIRROR_STRICT_ALLOWLIST = 1000
+MIN_MIRROR_ROTATION_DAYS = 0
+MAX_MIRROR_ROTATION_DAYS = 365
+DEFAULT_MIRROR_ROTATION_DAYS = 30
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
@@ -399,6 +402,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "off",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": False,
+        "wire_token_remapping": True,
+        "mirror_rotation_days": 14,
         "strict_file_policy": "block_and_notify",
         "reconciler_review_mode": "always",
         "comms_personal_mode": "off",
@@ -431,6 +436,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": True,
+        "wire_token_remapping": True,
+        "mirror_rotation_days": 14,
         "strict_file_policy": "block_and_notify",
         "reconciler_review_mode": "always",
         "comms_personal_mode": "ask_first",
@@ -463,6 +470,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
+        "wire_token_remapping": True,
+        "mirror_rotation_days": 30,
         "strict_file_policy": "auto_local",
         "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
@@ -495,6 +504,8 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "auto_commit",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
+        "wire_token_remapping": True,
+        "mirror_rotation_days": 30,
         "strict_file_policy": "auto_local",
         "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
@@ -844,6 +855,9 @@ class ControlCenterSettings:
     mirror_auto_onboard_projects: bool = True
     mirror_strict_allowlist: tuple[str, ...] = ()
     mirror_strict_additions: tuple[str, ...] = ()
+    encrypt_pseudonym_maps: bool = False
+    wire_token_remapping: bool = True
+    mirror_rotation_days: int = DEFAULT_MIRROR_ROTATION_DAYS
     strict_file_policy: str = "auto_local"
     reconciler_review_mode: str = "auto"
     sandbox_allow_edits: bool = True
@@ -922,6 +936,8 @@ class ControlCenterSettings:
             "enable_ocr_fallback",
             "openweight_zdr_enabled",
             "gliner_auto_learn_enabled",
+            "encrypt_pseudonym_maps",
+            "wire_token_remapping",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -1025,6 +1041,16 @@ class ControlCenterSettings:
                 "sandbox_max_wall_seconds",
                 MIN_SANDBOX_MAX_WALL_SECONDS,
                 MAX_SANDBOX_MAX_WALL_SECONDS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "mirror_rotation_days",
+            _validate_int_range(
+                self.mirror_rotation_days,
+                "mirror_rotation_days",
+                MIN_MIRROR_ROTATION_DAYS,
+                MAX_MIRROR_ROTATION_DAYS,
             ),
         )
         if not isinstance(self.strict_file_policy, str):
@@ -1139,6 +1165,9 @@ class ControlCenterSettings:
             _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
         )
 
+        if self.posture in ("lockdown", "strict"):
+            object.__setattr__(self, "wire_token_remapping", True)
+
         # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
         # full settings form under Lockdown can never retain cloud search, raw images,
         # open-weight ZDR, or non-local presets.
@@ -1241,6 +1270,13 @@ class ControlCenterSettings:
             mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
             mirror_strict_allowlist=src.mirror_strict_allowlist,
             mirror_strict_additions=src.mirror_strict_additions,
+            encrypt_pseudonym_maps=src.encrypt_pseudonym_maps,
+            wire_token_remapping=(
+                True
+                if key in ("lockdown", "strict")
+                else p.get("wire_token_remapping", src.wire_token_remapping)
+            ),
+            mirror_rotation_days=p.get("mirror_rotation_days", src.mirror_rotation_days),
             strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
             reconciler_review_mode=p.get("reconciler_review_mode", src.reconciler_review_mode),
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
@@ -1297,6 +1333,9 @@ class ControlCenterSettings:
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
             "mirror_strict_additions": list(self.mirror_strict_additions),
+            "encrypt_pseudonym_maps": self.encrypt_pseudonym_maps,
+            "wire_token_remapping": self.wire_token_remapping,
+            "mirror_rotation_days": self.mirror_rotation_days,
             "strict_file_policy": self.strict_file_policy,
             "reconciler_review_mode": self.reconciler_review_mode,
             "sandbox_allow_edits": self.sandbox_allow_edits,
@@ -1381,6 +1420,9 @@ class ControlCenterSettings:
             "mirror_auto_onboard_projects",
             "mirror_strict_allowlist",
             "mirror_strict_additions",
+            "encrypt_pseudonym_maps",
+            "wire_token_remapping",
+            "mirror_rotation_days",
             "strict_file_policy",
             "reconciler_review_mode",
             "sandbox_allow_edits",
@@ -2731,6 +2773,7 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
+    "DEFAULT_MIRROR_ROTATION_DAYS",
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
@@ -2743,10 +2786,12 @@ __all__ = [
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
+    "MAX_MIRROR_ROTATION_DAYS",
     "MAX_MIRROR_STRICT_ALLOWLIST",
     "MAX_SANDBOX_MAX_WALL_SECONDS",
     "MAX_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "MAX_SANDBOX_TEXT_CHARS",
+    "MIN_MIRROR_ROTATION_DAYS",
     "MIN_SANDBOX_MAX_WALL_SECONDS",
     "MIN_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "NORMIE_PRESETS",

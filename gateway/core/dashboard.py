@@ -1107,6 +1107,12 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
         "learned_count": 451,
         "can_run_now": True,
     },
+    "pseudonym_security": {
+        "encryption_available": True,
+        "keystore_backend": "macos_keychain",
+        "cipher": "AES-256-GCM",
+        "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
+    },
     "recommended_tee_model": "google/gemma-4-31b-it:tee",
     "tee_models": [
         {
@@ -1149,6 +1155,8 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
             "project_id": project_id,
             "profile": profile,
             "mode": "persistent",
+            "encrypted": bool(extra.get("encrypted", False)),
+            "generation": int(extra.get("generation", 1)),
             "tracked_files": len(SYNTHETIC_DEMO_FILES[project_id]),
             "strict_excluded_count": len(reasons),
             "locked_secret_files_count": locked,
@@ -1819,13 +1827,18 @@ _DASHBOARD_JS = r"""
     "Password in a file": "Staging script /opt/deploy/secrets/prod.env accidentally logged API key sk-proj-syntheticDemoKey1234567890abcdef and notified ops@beacon.example. Write a secret rotation checklist."
   };
 
-  var VERDICT_META = {
+  var VERDICT_META = Object.assign(Object.create(null), {
     blocked: { label: "Stopped", cls: "b-blocked" },
     kept_local: { label: "Kept local", cls: "b-local" },
     schema_sql: { label: "Local Math", cls: "b-schema" },
     airlock_cloud: { label: "Sent (masked)", cls: "b-cloud" },
     error: { label: "Error", cls: "b-error" }
-  };
+  });
+  var ROUTE_WORDS = Object.assign(Object.create(null), {
+    airlock_cloud: "Sent",
+    kept_local: "Local",
+    schema_sql: "Local Math"
+  });
 
   // Plain words for internal values. The audit log and other server text can still use the internal names.
   var TIER_WORDS = { tier0_schema_exec: "Local Math (column names only)", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
@@ -1865,6 +1878,7 @@ _DASHBOARD_JS = r"""
     web_search_policy_mode: true, image_policy_mode: true, comms_personal_mode: true, browser_interaction_mode: true,
     desktop_control_mode: true, sandbox_git_mode: true, sandbox_harness_mode: true,
     default_preset: true, preferred_privacy_option: true, openweight_zdr_enabled: true, sandbox_allow_subagents: true,
+    wire_token_remapping: true,
     strict_file_policy: ["route_zdr", "ask_case_by_case", "allow_masked"], mirror_exclude_strict: [false],
     sandbox_edit_approval: ["auto_apply"], sandbox_action_approval: ["auto_safe"]
   };
@@ -2466,6 +2480,9 @@ _DASHBOARD_JS = r"""
     if (ctrl.settings.posture === "lockdown" && LOCKED_IN_LOCKDOWN[key] === true) {
       return "Locked by Lockdown. Choose another protection level in Advanced, Safety & Posture to change it.";
     }
+    if (ctrl.settings.posture === "strict" && key === "wire_token_remapping") {
+      return "Locked on in Strict posture. Choose Balanced or Full Assistant in Advanced, Safety & Posture to change it.";
+    }
     return "";
   }
   function valueLocked(key, value) {
@@ -2965,8 +2982,8 @@ _DASHBOARD_JS = r"""
 
   // ---- Pending edits ----
 
-  var EDIT_WORDS = { added: "b-local", modified: "b-masked", deleted: "b-warn" };
-  var CONFLICT_WORDS = {
+  var EDIT_WORDS = Object.assign(Object.create(null), { added: "b-local", modified: "b-masked", deleted: "b-warn" });
+  var CONFLICT_WORDS = Object.assign(Object.create(null), {
     strict_excluded_file: "This is a Sensitive File. The Sandbox can never change it.",
     real_file_modified_since_sync: "Your real file changed after the last sync.",
     real_file_deleted_since_sync: "Your real file was deleted after the last sync.",
@@ -2976,7 +2993,7 @@ _DASHBOARD_JS = r"""
     real_file_already_exists: "A real file with this name already exists.",
     ambiguous_redacted_region_edited: "The edit touches a removed secret.",
     unresolved_placeholders: "The real details could not be put back for a stand-in."
-  };
+  });
 
   function editState(id) { return editUi[id] || (editUi[id] = { open: Object.create(null), busy: "", result: null }); }
   function findEdit(id) { return live.proposals.items.filter(function (p) { return p.proposal_id === id; })[0]; }
@@ -3002,14 +3019,18 @@ _DASHBOARD_JS = r"""
       el("span", { class: "plus", text: "+" + fmtNum(plus) }), " ", el("span", { class: "minus", text: "\u2212" + fmtNum(minus) })
     ]);
   }
-  function conflictText(file) { return CONFLICT_WORDS[file.conflict_reason] || CONFLICT_WORDS[file.status] || String(file.conflict_reason || "This edit is in conflict with your real file."); }
+  function conflictText(file) {
+    if (has(CONFLICT_WORDS, file.conflict_reason)) return CONFLICT_WORDS[file.conflict_reason];
+    if (has(CONFLICT_WORDS, file.status)) return CONFLICT_WORDS[file.status];
+    return String(file.conflict_reason || "This edit is in conflict with your real file.");
+  }
 
   function editFile(id, file, index) {
     var ui = editState(id), key = String(index) + ":" + file.project_id + ":" + file.relpath, open = Boolean(ui.open[key]);
-    var executable = file.action !== "deleted" && (Number(file.file_mode) & 73) !== 0;
+    var executable = file.action !== "deleted" && typeof file.file_mode === "number" && (file.file_mode & 73) !== 0;
     return el("li", null, [
       el("div", { class: "edit-file" }, [
-        el("span", { class: "badge " + (EDIT_WORDS[file.action] || "b-off"), text: String(file.action || "changed") }),
+        el("span", { class: "badge " + (has(EDIT_WORDS, file.action) ? EDIT_WORDS[file.action] : "b-off"), text: String(file.action || "changed") }),
         el("span", { class: "strict-path", text: String(file.relpath || "") }),
         lineCounts([file]),
         executable ? el("span", { class: "badge b-ask", title: "This file can run as a program.", text: "+x " + String(file.file_mode_octal || "0755") }) : null,
@@ -3023,7 +3044,7 @@ _DASHBOARD_JS = r"""
 
   function plainWarning(text) {
     var code = Object.keys(CONFLICT_WORDS).filter(function (k) { return text.indexOf(k) !== -1; })[0];
-    return code ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
+    return code && has(CONFLICT_WORDS, code) ? CONFLICT_WORDS[code] : text.replace(/;\s*pass force_\w+=True to override/i, "");
   }
 
   // Turns a refused apply into plain words. Sensitive Files can never be forced.
@@ -3151,6 +3172,7 @@ _DASHBOARD_JS = r"""
     if (n) count.setAttribute("aria-label", plural(n, "pending edit", "pending edits"));
     byId("pending-count").hidden = !n;
     byId("pending-count").textContent = plural(n, "waiting", "waiting");
+    syncWindows();
   }
 
   // ---- Folders ----
@@ -3205,6 +3227,40 @@ _DASHBOARD_JS = r"""
     }).then(function () { reloadList("mirrors"); });
   }
 
+  function rotateFolder(id) {
+    if ((folderUi[id] || {}).busy) return;
+    folderUi[id] = { busy: "rotate" };
+    renderFolders();
+    request(controlApiBase + "/mirrors/rotate", { project_id: id }).then(function (data) {
+      var gen = Number(data && data.generation);
+      folderUi[id] = { note: "Keys rotated" + (gen ? " to generation " + gen : "") + ". Masked copy rebuilt cleanly." };
+      showToast("Mirror keys rotated: " + id, false);
+    }, function (err) {
+      folderUi[id] = { note: "Not rotated. " + err.message, bad: true };
+      showToast("Keys were not rotated: " + err.message, true);
+    }).then(function () {
+      renderFolders();
+      reloadList("mirrors");
+    });
+  }
+
+  function confirmRotateFolder(id, m) {
+    var gen = Number((m && m.generation) || 1);
+    openDialog({ id: "rotate-keys", title: "Rotate mirror keys for " + id + "?", icon: "loop", width: 520, build: function (win) {
+      win.body.appendChild(el("p", { text: "This creates a fresh pseudonym generation (next: " + (gen + 1) + ") and rebuilds the masked copy cleanly. Deleted names are pruned, and encryption at rest is preserved if enabled." }));
+      win.body.appendChild(el("p", { class: "muted small", text: "Rotation is blocked automatically if pending edits exist for this folder. Your real files never change." }));
+      win.foot.appendChild(button("Cancel", "btn-quiet", function () { win.close(); }));
+      win.foot.appendChild(button("Rotate keys", "btn-primary", function () { win.close(); rotateFolder(id); }));
+    } });
+  }
+
+  function syncFoldersEncryptionBadge() {
+    var badge = byId("folders-enc-badge");
+    if (!badge) return;
+    var anyEnc = ctrl.settings.encrypt_pseudonym_maps === true || live.mirrors.items.some(function (m) { return m.encrypted === true; });
+    badge.hidden = !anyEnc;
+  }
+
   function openLabels(id) { strictFolder = id; syncStrictFiles(); goTo(2, "strict-title"); }
 
   // The word Blocked is the same as in Stage 1: these files never leave, and no label can change that.
@@ -3213,18 +3269,21 @@ _DASHBOARD_JS = r"""
     var id = String(m.project_id || ""), ui = folderUi[id] || {}, extra = extraCount(m), tracked = fmtNum(m.tracked_files), blocked = fmtNum(m.locked_secret_files_count), sensitive;
     if (extra) sensitive = el("button", { type: "button", class: "link-btn num-t", "data-k": "label:" + id, "aria-label": plural(extra, "Sensitive File", "Sensitive Files") + " in " + id, text: fmtNum(extra), onclick: function () { openLabels(id); } });
     else sensitive = listsHidden(m) ? el("span", { class: "muted", title: "Not listed while Auto-send is on in Stage 5.", text: "\u2013" }) : "0";
-    var when = ui.busy ? el("span", { class: "nw muted" }, [el("span", { class: "spin", "aria-hidden": "true" }), " " + (ui.busy === "sync" ? "Syncing\u2026" : "Removing\u2026")])
+    var busyLabel = ui.busy === "sync" ? "Syncing\u2026" : (ui.busy === "rotate" ? "Rotating\u2026" : "Removing\u2026");
+    var when = ui.busy ? el("span", { class: "nw muted" }, [el("span", { class: "spin", "aria-hidden": "true" }), " " + busyLabel])
       : (needsSync(m) ? el("button", { type: "button", class: "sync-pill", "data-k": "sync:" + id, "data-action": "sync", "aria-label": "Sync now: " + id, title: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet", onclick: function () { syncFolders(id); } }, [el("span", { class: "dot" }), "Sync now"])
         : el("span", { class: "muted num-t", text: friendlyTime(m.last_sync_at) }));
+    var encBadge = m.encrypted === true ? el("span", { class: "badge b-local", title: "Pseudonym map encrypted at rest (AES-256-GCM)" }, [icon("lock"), "Encrypted"]) : null;
     return [
       el("tr", { "data-folder": id }, [
         el("td", null, [
-          el("span", { class: "fname" }, [el("span", { class: "nw" }, [icon("folder"), id]), m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn small", "data-k": "pending:" + id, text: plural(m.pending_diffs, "edit", "edits") + " waiting", onclick: function () { goTo(7, "pending-title"); } }) : null]),
+          el("span", { class: "fname" }, [el("span", { class: "nw" }, [icon("folder"), id]), encBadge, m.pending_diffs > 0 ? el("button", { type: "button", class: "link-btn small", "data-k": "pending:" + id, text: plural(m.pending_diffs, "edit", "edits") + " waiting", onclick: function () { goTo(7, "pending-title"); } }) : null]),
           el("span", { class: "fsub", text: tracked + " tracked \u00b7 " + blocked + " blocked" })
         ]),
         el("td", { class: "r hide", text: tracked }), el("td", { class: "r hide", text: blocked }), el("td", { class: "r" }, sensitive), el("td", null, when),
         el("td", null, ui.busy ? null : menuButton("Actions for " + id, [
           { icon: "sync", text: "Sync mirror", run: function () { syncFolders(id); } },
+          { icon: "loop", text: "Rotate keys", run: function () { confirmRotateFolder(id, m); } },
           { icon: "trash", text: "Remove", bad: true, sure: "Really remove?", run: function () { removeFolder(id); } }
         ], "menu:" + id, function (open) { if (!open) setTimeout(renderFolders, 0); }))
       ]),
@@ -3236,6 +3295,7 @@ _DASHBOARD_JS = r"""
     var list = live.mirrors, rows = [], body = byId("folder-rows");
     function line(node) { return el("tr", { class: "msg" }, el("td", { colspan: "6" }, node)); }
     syncFolderForm();
+    syncFoldersEncryptionBadge();
     // An open menu stays open. The table is drawn again when it closes.
     if (openMenus) return;
     if (list.state === "error") rows.push(line(el("p", { class: "inline-note bad", role: "alert", text: list.error })));
@@ -3993,17 +4053,18 @@ _DASHBOARD_JS = r"""
     { key: "local_chat", name: "Local LLM", url: "local_chat_url", model: "local_chat_model" },
     { key: "local_vision", name: "Image reader", url: "local_vision_url", model: "local_vision_model" }
   ];
-  var HEALTH_WORDS = {
+  var HEALTH_WORDS = Object.assign(Object.create(null), {
     online: ["Online", "is-good"], degraded: ["Slow or partly working", "is-ask"], loading: ["Starting", "is-ask"], offline: ["Offline", "is-warn"],
     blocked: ["Address not allowed", "is-warn"], unconfigured: ["Not set up", "is-idle"], checking: ["Checking\u2026", "is-idle"]
-  };
+  });
   var LOCAL_APPS = [["Ollama", "http://127.0.0.1:11434"], ["LM Studio", "http://127.0.0.1:1234"], ["llama.cpp", "http://127.0.0.1:8080"]];
   var RAM_ROWS = [["8 to 16 GB", "Qwen 3 8B (Q4)", "Or Gemma 4 12B (Q4) with 16 GB"], ["24 GB", "Gemma 4 27B (Q4)", ""], ["32 GB or more", "Muse Glimmer 1.5 30B (INT4)", "Or Qwen 4 35B-A3B (Q4)"]];
   var probing = false;
 
   function healthOf(key) {
     var h = (ctrl.model_health || {})[key] || {};
-    var w = HEALTH_WORDS[probing ? "checking" : h.status] || ["Not checked yet", "is-idle"];
+    var hk = probing ? "checking" : h.status;
+    var w = (has(HEALTH_WORDS, hk) && HEALTH_WORDS[hk]) || ["Not checked yet", "is-idle"];
     return { status: h.status || "", text: w[0] + (!probing && h.status === "online" && h.latency_ms != null ? ", " + Math.round(h.latency_ms) + " ms" : ""), cls: w[1] };
   }
   function healthLine(key) {
@@ -4546,29 +4607,37 @@ _DASHBOARD_JS = r"""
   // An edit is safe to apply from here when it only changes normal files: no conflict, no deleted file, no program.
   // You must also be able to see each change in full. A longer text is cut at 16 KB, so that edit goes to Review & Apply.
   function safeEdit(p) {
-    var files = Array.isArray(p.files) ? p.files : [];
+    var files = Array.isArray(p && p.files) ? p.files : [];
     return files.length > 0 && files.every(function (f) {
-      var text = String((f && f.unified_diff) || "");
-      return text.length > 0 && text.length < 16384 && !f.has_conflict && f.action !== "deleted" && !(Number(f.file_mode) & 73);
+      if (!f || typeof f !== "object") return false;
+      var text = String(f.unified_diff || "");
+      return text.length > 0 && text.length < 16384 && !f.has_conflict && (f.action === "modified" || f.action === "added") && typeof f.file_mode === "number" && isFinite(f.file_mode) && (f.file_mode & 73) === 0;
     });
   }
 
   // Shows the changes of the safe edits, and applies them from there. It can never force an edit.
   function openSafeEdits() {
     openDialog({ id: "safe-edits", title: "Safe edits from your AI", icon: "loop", width: 720, build: function (win) {
-      var list = el("div", { class: "edits" });
+      var list = el("div", { class: "edits" }), seen = Object.create(null);
       win.body.appendChild(el("p", { class: "muted", text: "Your real files change only after you select Apply. The normal checks still run first." }));
       win.body.appendChild(list);
       win.foot.appendChild(button("Open Review & Apply", "btn-quiet", function () { win.close(); goTo(7, "pending-title"); }));
       win.foot.appendChild(doneButton(win));
       syncers.push(function () {
-        var items = live.proposals.items.filter(safeEdit);
+        var safeNow = live.proposals.items.filter(safeEdit);
+        safeNow.forEach(function (p) { seen[String(p.proposal_id || "")] = true; });
+        var items = live.proposals.items.filter(function (p) {
+          var id = String((p && p.proposal_id) || "");
+          return safeEdit(p) || Boolean(seen[id] && editUi[id] && editUi[id].result);
+        });
         fillKeep(list, items.length ? items.map(function (p) {
-          var id = String(p.proposal_id || ""), ui = editState(id), files = p.files, busy = Boolean(ui.busy);
+          var id = String(p.proposal_id || ""), ui = editState(id), files = p.files, busy = Boolean(ui.busy), stillSafe = safeEdit(p);
           return el("article", { class: "edit", "data-safe-edit": id }, [
             el("div", { class: "edit-head" }, [
               el("h4", { text: textList(p.project_ids).join(", ") || String(p.project_id || "Folder") }), el("span", { text: plural(files.length, "file", "files") }), lineCounts(files),
-              el("div", { class: "edit-a" }, el("button", { type: "button", class: "btn-primary", "data-k": "safe:" + id, "data-action": "apply-safe", "aria-disabled": String(busy), text: busy ? "Checking and applying\u2026" : "Apply", onclick: function () { decideEdit(id, "apply", false); } }))
+              el("div", { class: "edit-a" }, stillSafe
+                ? el("button", { type: "button", class: "btn-primary", "data-k": "safe:" + id, "data-action": "apply-safe", "aria-disabled": String(busy), text: busy ? "Checking and applying\u2026" : "Apply", onclick: function () { decideEdit(id, "apply", false); } })
+                : button("Review in Stage 7", "btn", function () { win.close(); goTo(7, "pending-title"); }))
             ]),
             files.map(function (f) { return el("div", null, [el("p", { class: "strict-path small", text: String(f.relpath || "") }), diffBox(f)]); }),
             ui.result ? resultBox(id, Object.assign({}, ui.result, { canForce: false })) : null
@@ -4798,8 +4867,8 @@ _DASHBOARD_JS = r"""
     ].join(" ").toLowerCase().indexOf(threadSearch.toLowerCase()) !== -1;
   }
 
-  function verdictBadge(v) { var m = VERDICT_META[v] || VERDICT_META.kept_local; return el("span", { class: "badge " + m.cls, text: m.label }); }
-  function routeBadge(v) { var m = VERDICT_META[v]; return el("span", { class: "badge " + m.cls, text: { airlock_cloud: "Sent", kept_local: "Local", schema_sql: "Local Math" }[v] || m.label }); }
+  function verdictBadge(v) { var m = (has(VERDICT_META, v) && VERDICT_META[v]) || VERDICT_META.kept_local; return el("span", { class: "badge " + m.cls, text: m.label }); }
+  function routeBadge(v) { var m = (has(VERDICT_META, v) && VERDICT_META[v]) || VERDICT_META.kept_local; return el("span", { class: "badge " + m.cls, text: (has(ROUTE_WORDS, v) && ROUTE_WORDS[v]) || m.label }); }
   function leakBadge(t) {
     return t.leakOk ? el("span", { class: "is-good", text: "\u2713 leak check" })
       : el("span", { class: "is-warn", text: t.bytes ? "leak check failed" : "leak stopped" });
@@ -5112,7 +5181,7 @@ _DASHBOARD_JS = r"""
     byId("log-count").textContent = shown.length + " of " + plural(events.length, "request", "requests") + (filterEntity ? ", only with " + words(filterEntity).toLowerCase() : "");
     var rows = [];
     shown.slice(0, logLimit).forEach(function (ev) {
-      var vm = VERDICT_META[ev.verdict] || VERDICT_META.kept_local;
+      var vm = (has(VERDICT_META, ev.verdict) && VERDICT_META[ev.verdict]) || VERDICT_META.kept_local;
       var tags = [];
       function add(map, cls) {
         Object.keys(map || {}).forEach(function (k) { tags.push(el("span", { class: "etag " + cls, title: k, text: words(k) + " " + map[k] })); });
@@ -5193,9 +5262,21 @@ _DASHBOARD_JS = r"""
     });
   }
   function liveSelect(label, key, options, help) {
-    var sel = el("select", { class: "select-input", "data-advanced": key, onchange: function () { onChange(key, sel.value); } },
-      options.map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
-    follow(sel, key, function (v) { sel.value = (options.filter(function (o) { return sameValue(key, o[0], v); })[0] || [""])[0]; });
+    var numeric = options.length > 0 && typeof options[0][0] === "number";
+    var sel = el("select", { class: "select-input", "data-advanced": key, onchange: function () { onChange(key, numeric ? Number(sel.value) : sel.value); } },
+      options.map(function (o) { return el("option", { value: String(o[0]), text: o[1] }); }));
+    follow(sel, key, function (v) {
+      var hit = options.filter(function (o) { return numeric ? Number(o[0]) === Number(v) : sameValue(key, o[0], v); })[0];
+      if (!hit && numeric && typeof v === "number" && isFinite(v)) {
+        var custom = sel.querySelector('option[data-custom="1"]');
+        if (!custom) { custom = el("option", { "data-custom": "1" }); sel.appendChild(custom); }
+        custom.value = String(v);
+        custom.textContent = "Every " + v + " days (custom)";
+        sel.value = String(v);
+        return;
+      }
+      sel.value = hit ? String(hit[0]) : "";
+    });
     return field(label, sel, help);
   }
   function liveRange(label, key, min, max, step, help, unit) {
@@ -5417,6 +5498,22 @@ _DASHBOARD_JS = r"""
         ])
       ]],
       ["Safety & history", [
+        section("keys", "Pseudonym map encryption & key rotation", "At-rest encryption, per-session wire remapping, and idle rotation", [
+          encryptPseudonymControl(),
+          liveCheck("Per-session wire-edge remapping", "wire_token_remapping", [
+            "Each chat session gets fresh random wire tokens before leaving this computer so cloud providers cannot correlate tokens across separate chats, with zero mirror rebuilds.",
+            ["Locked on", "Always on in Strict and Lockdown postures."]
+          ]),
+          liveSelect("Rotate mirror keys automatically", "mirror_rotation_days", [
+            [0, "Manual only (0)"],
+            [14, "Every 14 days"],
+            [30, "Every 30 days"],
+            [90, "Every 90 days"]
+          ], [
+            "Quietly rotates mirror pseudonym maps only when no edits are pending and prunes deleted names.",
+            ["Manual only", "Set to 0 to rotate keys only when you choose Rotate keys in Stage 2."]
+          ])
+        ]),
         section("floor", "Protections that are always on", "No setting can change these", (ctrl.locked_invariants || []).map(function (inv) {
           return el("div", null, [el("strong", { text: plain(inv.label) }), el("div", { class: "field-help", text: plain(inv.detail) })]);
         })),
@@ -5432,6 +5529,86 @@ _DASHBOARD_JS = r"""
     buildSettingCards("engine-cards", CARDS.engine);
     buildDanger();
     renderAdvancedLab();
+  }
+
+  function encryptPseudonymControl() {
+    var busy = false, note = el("p", { class: "inline-note", role: "status", hidden: true });
+    var help = [
+      "Encrypts each folder's pseudonym map on disk with AES-256-GCM (256-bit NIST PQ Level 5) and keeps wrapping keys separated in your OS Keychain / Keystore.",
+      ["Migration", "Turning this on or off migrates your registered mirrors cleanly with round-trip verification."]
+    ];
+    var btn = el("button", {
+      type: "button", class: "switch", role: "switch", "aria-label": "Encrypt pseudonym maps at rest",
+      onclick: function () {
+        if (busy) return;
+        var next = ctrl.settings.encrypt_pseudonym_maps !== true;
+        var sec = capability("pseudonym_security") || {};
+        if (!liveWritable) {
+          save({ encrypt_pseudonym_maps: next }, { message: "Encrypt pseudonym maps at rest: " + (next ? "on" : "off") });
+          if (state.is_demo && demoLists && Array.isArray(demoLists.mirrors)) {
+            demoLists.mirrors.forEach(function (m) { m.encrypted = next; });
+            live.mirrors.items.forEach(function (m) { m.encrypted = next; });
+            renderFolders();
+          }
+          return;
+        }
+        if (next && sec.encryption_available === false) {
+          note.textContent = "Install optional package: pip install cryptography (with OS Keychain/Keystore) to enable encryption at rest.";
+          note.className = "inline-note bad";
+          note.hidden = false;
+          return;
+        }
+        busy = true;
+        btn.disabled = true;
+        note.textContent = next ? "Encrypting pseudonym maps (AES-256-GCM)\u2026" : "Switching pseudonym maps back to local 0600 JSON\u2026";
+        note.className = "inline-note";
+        note.hidden = false;
+        request(controlApiBase + "/mirrors/encrypt", { enable: next }).then(function (data) {
+          ctrl.settings.encrypt_pseudonym_maps = data && data.encrypt_pseudonym_maps !== undefined ? Boolean(data.encrypt_pseudonym_maps) : next;
+          note.textContent = ctrl.settings.encrypt_pseudonym_maps
+            ? "Pseudonym maps encrypted at rest (AES-256-GCM + OS Keystore)."
+            : "Pseudonym map encryption turned off.";
+          note.className = "inline-note";
+          note.hidden = false;
+          showToast(ctrl.settings.encrypt_pseudonym_maps ? "Pseudonym maps encrypted at rest" : "Pseudonym map encryption turned off", false);
+          reloadList("mirrors");
+          refreshLive();
+        }, function (err) {
+          note.textContent = err.message;
+          note.className = "inline-note bad";
+          note.hidden = false;
+          showError(err);
+        }).then(function () {
+          busy = false;
+          syncControls();
+        });
+      }
+    });
+    syncers.push(function () {
+      var on = ctrl.settings.encrypt_pseudonym_maps === true;
+      var sec = capability("pseudonym_security") || {};
+      var unavailable = liveWritable && sec.encryption_available === false;
+      var reason = lockReason("encrypt_pseudonym_maps");
+      btn.setAttribute("aria-checked", String(on));
+      btn.disabled = busy || Boolean(reason) || (unavailable && !on);
+      btn.title = reason || (unavailable && !on ? "Install optional cryptography (pip install cryptography) with a supported OS keystore." : "");
+      if (!busy && unavailable && !on) {
+        note.textContent = "Unavailable on this host. Run pip install cryptography with a supported OS Keychain/Keystore to enable.";
+        note.className = "inline-note";
+        note.hidden = false;
+      } else if (!busy && !note.classList.contains("bad") && !note.textContent) {
+        note.hidden = true;
+      }
+    });
+    return el("div", null, [
+      el("div", { class: "line", "data-setting": "encrypt_pseudonym_maps" }, [
+        el("b", { class: "small", text: "Encrypt pseudonym maps at rest" }),
+        info("Encrypt pseudonym maps at rest", help),
+        el("span", { class: "grow" }),
+        btn
+      ]),
+      note
+    ]);
   }
 
   function rollbackView() {
@@ -5602,6 +5779,22 @@ _DASHBOARD_JS = r"""
       list.mirrors = list.mirrors.filter(function (m) { return m.project_id !== body.project_id; });
       return ok({});
     }
+    if (path === "/mirrors/encrypt") {
+      var en = Boolean(body && body.enable);
+      list.mirrors.forEach(function (m) {
+        if (!body.project_id || m.project_id === body.project_id) m.encrypted = en;
+      });
+      ctrl.settings.encrypt_pseudonym_maps = en;
+      return ok({ ok: true, enabled: en, encrypt_pseudonym_maps: en, migrated_count: list.mirrors.length, results: list.mirrors.map(function (m) { return { project_id: m.project_id, encrypted: Boolean(m.encrypted), changed: true, generation: Number(m.generation || 1) }; }) });
+    }
+    if (path === "/mirrors/rotate") {
+      var hitRot = list.mirrors.filter(function (m) { return m.project_id === body.project_id; })[0];
+      if (!hitRot) return fail(404, "Onboarded mirror project not found.");
+      if (hitRot.pending_diffs > 0) return fail(409, "Cannot rotate mirror keys while pending edits exist for this folder.");
+      hitRot.generation = Number(hitRot.generation || 1) + 1;
+      hitRot.last_sync_at = new Date().toISOString();
+      return ok({ ok: true, project_id: hitRot.project_id, generation: hitRot.generation, encrypted: Boolean(hitRot.encrypted) });
+    }
     var edit = /^\/proposals\/([^/]+)\/(apply|reject)$/.exec(path), item = edit && list.proposals.filter(function (p) { return p.proposal_id === decodeURIComponent(edit[1]); })[0];
     if (item) {
       var clash = item.files.filter(function (f) { return f.has_conflict; }).map(function (f) { return f.relpath; });
@@ -5616,6 +5809,7 @@ _DASHBOARD_JS = r"""
 
   function syncControls() {
     syncers.forEach(function (fn) { fn(); });
+    syncFoldersEncryptionBadge();
     syncWindows();
     syncLevel();
     renderStatus();
@@ -5827,6 +6021,9 @@ def _default_preview_control_state() -> dict[str, Any]:
             "mirror_auto_onboard_projects": True,
             "mirror_strict_allowlist": [],
             "mirror_strict_additions": [],
+            "encrypt_pseudonym_maps": False,
+            "wire_token_remapping": True,
+            "mirror_rotation_days": 30,
             "strict_file_policy": "auto_local",
             "reconciler_review_mode": "auto",
             "sandbox_prefer_deterministic_tables": True,
@@ -5925,10 +6122,10 @@ def _default_preview_control_state() -> dict[str, Any]:
             ],
         },
         "posture_presets": {
-            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
-            "strict": {"title": "Strict (Strip Contacts & Block Sensitive Files)", "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
+            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 14, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
+            "strict": {"title": "Strict (Strip Contacts & Block Sensitive Files)", "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 14, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 30, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "wire_token_remapping": True, "mirror_rotation_days": 30, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
         },
         "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
         "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],
@@ -5978,7 +6175,7 @@ _STAGES_MARKUP = "".join(
             "Masked Folders &amp; Sensitive Files",
             """
             <section class="row full" aria-labelledby="folders-title">
-              <div class="ttl"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18.5V6a1.5 1.5 0 011.5-1.5H9l2.2 2.500h8.300A1.5 1.5 0 0121 8.500v10a1.5 1.5 0 01-1.500 1.500h-15A1.5 1.5 0 013 18.500z"></path></svg><h3 id="folders-title" tabindex="-1">Masked folders</h3></div>
+              <div class="ttl"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18.5V6a1.5 1.5 0 011.5-1.5H9l2.2 2.500h8.300A1.5 1.5 0 0121 8.500v10a1.5 1.5 0 01-1.500 1.500h-15A1.5 1.5 0 013 18.500z"></path></svg><h3 id="folders-title" tabindex="-1">Masked folders</h3><span id="folders-enc-badge" class="badge b-local" hidden title="Pseudonym maps encrypted at rest (AES-256-GCM)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 11h10a2 2 0 0 1 2 2v5.5a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-5.5a2 2 0 0 1 2 -2zM8 11V7.5a4 4 0 018 0V11M12 15v2"></path></svg>Encrypted</span></div>
               <div id="folders-root"></div>
             </section>
             <div id="folder-cards"></div>

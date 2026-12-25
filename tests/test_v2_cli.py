@@ -2701,6 +2701,47 @@ class TestConfigCLI(unittest.TestCase):
                     env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)}
                 )
 
+    def test_config_cli_schema_and_set_for_pseudonym_encryption_wire_remap_and_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "state" / "control-center.json"
+
+            rc_sch, out_sch, err_sch = self._run_cli([
+                "config", "schema", "--settings-path", str(settings_path), "--json",
+            ])
+            self.assertEqual(rc_sch, 0, err_sch)
+            fields = json.loads(out_sch)["fields"]
+            self.assertEqual(fields["encrypt_pseudonym_maps"]["type"], "boolean")
+            self.assertIs(fields["encrypt_pseudonym_maps"]["default"], False)
+            self.assertEqual(fields["wire_token_remapping"]["type"], "boolean")
+            self.assertIs(fields["wire_token_remapping"]["default"], True)
+            self.assertEqual(fields["mirror_rotation_days"]["type"], "integer")
+            self.assertEqual(fields["mirror_rotation_days"]["min"], 0)
+            self.assertEqual(fields["mirror_rotation_days"]["max"], 365)
+            self.assertEqual(fields["mirror_rotation_days"]["default"], 30)
+
+            rc_set, _, err_set = self._run_cli([
+                "config", "set", "--settings-path", str(settings_path),
+                "encrypt_pseudonym_maps=true",
+                "wire_token_remapping=false",
+                "mirror_rotation_days=90",
+            ])
+            self.assertEqual(rc_set, 0, err_set)
+
+            rc_show, out_show, err_show = self._run_cli([
+                "config", "show", "--settings-path", str(settings_path), "--json",
+            ])
+            self.assertEqual(rc_show, 0, err_show)
+            cur = json.loads(out_show)["settings"]
+            self.assertTrue(cur["encrypt_pseudonym_maps"])
+            self.assertFalse(cur["wire_token_remapping"])
+            self.assertEqual(cur["mirror_rotation_days"], 90)
+
+            for bad_kv in ("mirror_rotation_days=-1", "mirror_rotation_days=366", "encrypt_pseudonym_maps=maybe"):
+                rc_bad, _, _ = self._run_cli([
+                    "config", "set", "--settings-path", str(settings_path), bad_kv,
+                ])
+                self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_kv}")
+
 
 if __name__ == "__main__":
     unittest.main()

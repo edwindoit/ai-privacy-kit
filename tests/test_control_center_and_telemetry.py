@@ -942,6 +942,108 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(schema["gliner_auto_learn_enabled"]["type"], "boolean")
             self.assertFalse(schema["gliner_auto_learn_enabled"]["current"])
 
+    def test_phase2_phase3_pseudonym_encryption_wire_remap_and_rotation_settings(self) -> None:
+        from gateway.core.control_center import POSTURE_PRESETS  # noqa: PLC0415
+
+        base = ControlCenterSettings()
+        self.assertFalse(base.encrypt_pseudonym_maps)
+        self.assertTrue(base.wire_token_remapping)
+        self.assertEqual(base.mirror_rotation_days, 30)
+
+        # POSTURE_PRESETS defaults for wire_token_remapping and mirror_rotation_days
+        self.assertEqual(POSTURE_PRESETS["lockdown"]["mirror_rotation_days"], 14)
+        self.assertEqual(POSTURE_PRESETS["strict"]["mirror_rotation_days"], 14)
+        self.assertEqual(POSTURE_PRESETS["balanced"]["mirror_rotation_days"], 30)
+        self.assertEqual(POSTURE_PRESETS["fast"]["mirror_rotation_days"], 30)
+        for posture_name in ("lockdown", "strict", "balanced", "fast"):
+            self.assertTrue(POSTURE_PRESETS[posture_name]["wire_token_remapping"])
+
+        # Balanced / fast can disable wire_token_remapping and customize mirror_rotation_days
+        patched = base.apply_patch(
+            {
+                "encrypt_pseudonym_maps": True,
+                "wire_token_remapping": False,
+                "mirror_rotation_days": 90,
+            }
+        )
+        self.assertTrue(patched.encrypt_pseudonym_maps)
+        self.assertFalse(patched.wire_token_remapping)
+        self.assertEqual(patched.mirror_rotation_days, 90)
+
+        # Round-trip to_dict / from_dict
+        rebuilt = ControlCenterSettings.from_dict(patched.to_dict())
+        self.assertTrue(rebuilt.encrypt_pseudonym_maps)
+        self.assertFalse(rebuilt.wire_token_remapping)
+        self.assertEqual(rebuilt.mirror_rotation_days, 90)
+
+        # Posture switches preserve encrypt_pseudonym_maps, force wire_token_remapping in strict/lockdown,
+        # and update mirror_rotation_days to posture defaults (14 in strict/lockdown, 30 in balanced/fast).
+        strict_s = ControlCenterSettings.default_for_posture("strict", base=patched)
+        self.assertTrue(strict_s.encrypt_pseudonym_maps)
+        self.assertTrue(strict_s.wire_token_remapping)
+        self.assertEqual(strict_s.mirror_rotation_days, 14)
+
+        lockdown_s = ControlCenterSettings.default_for_posture("lockdown", base=patched)
+        self.assertTrue(lockdown_s.encrypt_pseudonym_maps)
+        self.assertTrue(lockdown_s.wire_token_remapping)
+        self.assertEqual(lockdown_s.mirror_rotation_days, 14)
+
+        fast_s = ControlCenterSettings.default_for_posture("fast", base=strict_s)
+        self.assertTrue(fast_s.encrypt_pseudonym_maps)
+        self.assertTrue(fast_s.wire_token_remapping)
+        self.assertEqual(fast_s.mirror_rotation_days, 30)
+
+        # Direct strict/lockdown instantiation or patch clamps wire_token_remapping=True
+        self.assertTrue(ControlCenterSettings(posture="strict", wire_token_remapping=False).wire_token_remapping)
+        self.assertTrue(ControlCenterSettings(posture="lockdown", wire_token_remapping=False).wire_token_remapping)
+        self.assertTrue(strict_s.apply_patch({"wire_token_remapping": False}).wire_token_remapping)
+        self.assertTrue(lockdown_s.apply_patch({"wire_token_remapping": False}).wire_token_remapping)
+
+        # Manual-only 0 and max 365 are valid
+        self.assertEqual(base.apply_patch({"mirror_rotation_days": 0}).mirror_rotation_days, 0)
+        self.assertEqual(base.apply_patch({"mirror_rotation_days": 365}).mirror_rotation_days, 365)
+
+        # Strict validation rejects non-bools and out-of-range rotation days
+        for bad_bool in ("true", "false", 0, 1, None, []):
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"encrypt_pseudonym_maps": bad_bool})
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"wire_token_remapping": bad_bool})
+        for bad_days in (-1, 366, True, False, 30.5, "30", None):
+            with self.assertRaises(ControlCenterValidationError):
+                ControlCenterSettings.from_dict({"mirror_rotation_days": bad_days})
+
+        # Persistence in 0600 control-center.json + v2_cli schema 1:1 parity
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "control-center.json"
+            store = ControlCenterStore(path=cfg_path)
+            store.update(
+                {
+                    "encrypt_pseudonym_maps": True,
+                    "wire_token_remapping": False,
+                    "mirror_rotation_days": 14,
+                }
+            )
+            reloaded = ControlCenterStore(path=cfg_path).get()
+            self.assertTrue(reloaded.encrypt_pseudonym_maps)
+            self.assertFalse(reloaded.wire_token_remapping)
+            self.assertEqual(reloaded.mirror_rotation_days, 14)
+
+            from gateway.v2_cli import build_control_settings_schema  # noqa: PLC0415
+
+            schema = build_control_settings_schema(reloaded)
+            self.assertEqual(schema["encrypt_pseudonym_maps"]["type"], "boolean")
+            self.assertIs(schema["encrypt_pseudonym_maps"]["default"], False)
+            self.assertIs(schema["encrypt_pseudonym_maps"]["current"], True)
+            self.assertEqual(schema["wire_token_remapping"]["type"], "boolean")
+            self.assertIs(schema["wire_token_remapping"]["default"], True)
+            self.assertIs(schema["wire_token_remapping"]["current"], False)
+            self.assertEqual(schema["mirror_rotation_days"]["type"], "integer")
+            self.assertEqual(schema["mirror_rotation_days"]["min"], 0)
+            self.assertEqual(schema["mirror_rotation_days"]["max"], 365)
+            self.assertEqual(schema["mirror_rotation_days"]["default"], 30)
+            self.assertEqual(schema["mirror_rotation_days"]["current"], 14)
+
 
 if __name__ == "__main__":
     unittest.main()

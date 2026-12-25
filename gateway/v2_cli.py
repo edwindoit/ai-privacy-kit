@@ -63,9 +63,11 @@ from .core.control_center import (
     HARD_LOCKED_STRIP_ENTITIES,
     MAX_CUSTOM_STRIP_TERMS,
     MAX_EXTRA_SYSTEM_PROMPT_CHARS,
+    MAX_MIRROR_ROTATION_DAYS,
     MAX_MIRROR_STRICT_ALLOWLIST,
     MAX_SANDBOX_MAX_WALL_SECONDS,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    MIN_MIRROR_ROTATION_DAYS,
     MIN_SANDBOX_MAX_WALL_SECONDS,
     MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
@@ -3946,6 +3948,20 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "items_type": "string",
             "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
             "description": "Relative path / fnmatch patterns manually marked Sensitive (STRICT) for mirror exclusion.",
+        },
+        "encrypt_pseudonym_maps": {
+            "type": "boolean",
+            "description": "Encrypt mirror pseudonym maps at rest with AES-256-GCM (NIST PQ Level 5) and separated OS Keychain/Keystore.",
+        },
+        "wire_token_remapping": {
+            "type": "boolean",
+            "description": "Per-session wire-edge token remapping so cloud providers cannot link persistent mirror tokens across sessions.",
+        },
+        "mirror_rotation_days": {
+            "type": "integer",
+            "min": MIN_MIRROR_ROTATION_DAYS,
+            "max": MAX_MIRROR_ROTATION_DAYS,
+            "description": "Automatic idle rotation cadence in days for mirror pseudonym maps (0 = manual only, 0-365, default 30).",
         },
         "strict_file_policy": {
             "type": "string",

@@ -33,12 +33,14 @@ import hmac
 import html
 import http.server
 import importlib.resources
+import importlib.util
 import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import shutil
 import socket
 import stat
 import sys
@@ -62,6 +64,7 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     EntitySpan,
+    OptionalDependencyError,
     StreamRehydrator,
     is_clinical_context,
 )
@@ -115,6 +118,11 @@ from .dashboard import (
     render_dashboard_html,
 )
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
+from .keystore import (
+    KeyStoreError,
+    MirrorKeyStore,
+    resolve_default_keystore,
+)
 from .masked_mirror import (
     DEFAULT_PROPOSAL_MAX_AGE_SECONDS,
     MirrorConflictError,
@@ -135,6 +143,8 @@ from .masked_mirror import (
     _validate_safe_relpath,
     apply_staged_proposal,
     classify_note_sensitivity,
+    inspect_mirror_diff,
+    migrate_pseudonym_store_encryption,
     onboard_project_mirror,
     resolve_strict_override,
     sync_project_mirror,
@@ -188,6 +198,11 @@ _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
     "Grant Accessibility and Screen Recording permissions in System Settings "
     "to enable local desktop control."
 )
+_VALID_KEYSTORE_BACKENDS: frozenset[str] = frozenset(
+    {"macos_keychain", "linux_secret_service", "key_file", "none"}
+)
+_DEFAULT_PSEUDONYM_CIPHER = "AES-256-GCM"
+_DEFAULT_PSEUDONYM_PQ_LEVEL = "NIST Level 5 (128-bit quantum symmetric)"
 _PERMANENT_EXTRA_ENTITY_LABELS: frozenset[str] = frozenset(HARD_LOCKED_STRIP_ENTITIES) | frozenset({
     "API_KEY",
     "PRIVATE_KEY",
@@ -2419,6 +2434,10 @@ class ProxyConfig:
     shield_events_path: Path | str | None = None
     mirrors_root: Path | str | None = None
     proposals_dir: Path | str | None = None
+    mirror_keystore_dir: Path | str | None = None
+    pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None
+    mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None
+    mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
@@ -2641,6 +2660,11 @@ class _ProxyRuntimeState:
     mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None
     mirrors_root: Path | None = None
     proposals_dir: Path | None = None
+    mirror_keystore_dir: Path | None = None
+    mirror_keystore: MirrorKeyStore | None = None
+    pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None
+    mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None
+    mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None
     reconciler_reviewer: LocalReconcilerReviewer | None = None
     browser_driver_available: bool | Callable[[], Any] | None = None
     gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None
@@ -3046,6 +3070,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/onboard",
             "/v1/control/mirrors/sync",
             "/v1/control/mirrors/remove",
+            "/v1/control/mirrors/encrypt",
+            "/v1/control/mirrors/rotate",
             "/v1/control/gliner/run",
         ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
             return "POST"
@@ -3618,6 +3644,71 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             enabled=enabled,
         )
 
+    def _build_pseudonym_security_capability(self) -> dict[str, Any]:
+        """Return compact metadata-only pseudonym encryption capability (never invokes Keychain CLI)."""
+        if self._state.pseudonym_security_provider is not None:
+            try:
+                raw = self._state.pseudonym_security_provider()
+            except Exception:
+                raw = None
+            if isinstance(raw, Mapping):
+                raw_be = str(raw.get("keystore_backend") or "none").strip()
+                backend = raw_be if raw_be in _VALID_KEYSTORE_BACKENDS else "none"
+                avail = bool(raw.get("encryption_available", False)) and backend != "none"
+                cipher = (
+                    sanitize_audit_text(str(raw.get("cipher") or _DEFAULT_PSEUDONYM_CIPHER), max_length=64)
+                    or _DEFAULT_PSEUDONYM_CIPHER
+                )
+                pq_level = (
+                    sanitize_audit_text(
+                        str(raw.get("pq_level") or _DEFAULT_PSEUDONYM_PQ_LEVEL), max_length=96
+                    )
+                    or _DEFAULT_PSEUDONYM_PQ_LEVEL
+                )
+                return {
+                    "encryption_available": avail,
+                    "keystore_backend": backend,
+                    "cipher": cipher,
+                    "pq_level": pq_level,
+                }
+            return {
+                "encryption_available": False,
+                "keystore_backend": "none",
+                "cipher": _DEFAULT_PSEUDONYM_CIPHER,
+                "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
+            }
+
+        crypto_ok = False
+        try:
+            if importlib.util.find_spec("cryptography") is not None:
+                crypto_ok = (
+                    importlib.util.find_spec("cryptography.hazmat.primitives.ciphers.aead") is not None
+                )
+        except (ImportError, ValueError):
+            crypto_ok = False
+
+        backend = "none"
+        if self._state.mirror_keystore is not None:
+            ks_be = str(getattr(self._state.mirror_keystore, "backend_name", "") or "").strip()
+            backend = ks_be if ks_be in _VALID_KEYSTORE_BACKENDS else "key_file"
+        elif self._state.mirror_keystore_dir is not None:
+            backend = "key_file"
+        elif (
+            sys.platform == "darwin"
+            and Path("/usr/bin/security").is_file()
+            and os.access("/usr/bin/security", os.X_OK)
+        ):
+            backend = "macos_keychain"
+        elif sys.platform.startswith("linux") and shutil.which("secret-tool"):
+            backend = "linux_secret_service"
+
+        return {
+            "encryption_available": bool(crypto_ok and backend != "none"),
+            "keystore_backend": backend,
+            "cipher": _DEFAULT_PSEUDONYM_CIPHER,
+            "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
+        }
+
     def _build_capabilities_payload(
         self,
         *,
@@ -3631,6 +3722,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         gliner_learner = self._build_gliner_learner_capability(
             enabled=bool(settings.gliner_auto_learn_enabled),
         )
+        pseudonym_security = self._build_pseudonym_security_capability()
         chat_url = _scrub_local_model_url(settings.local_chat_url)
         chat_model = self._scrub_activity_field(settings.local_chat_model, max_length=64)
         vision_url = _scrub_local_model_url(settings.local_vision_url)
@@ -3718,6 +3810,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "tee_models": [dict(m) for m in CURATED_ZDR_TEE_MODELS],
             "model_roles": model_roles,
             "gliner_learner": gliner_learner,
+            "pseudonym_security": pseudonym_security,
         }
 
     def _pending_diff_counts_by_project(self) -> dict[str, int]:
@@ -3747,6 +3840,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         strict_files: list[str] = []
         raw_strict_reasons: dict[str, str] = {}
         state_dir = Path(entry.state_dir)
+        encrypted = False
+        generation = 1
+        try:
+            manifest = ProjectPseudonymStore.load_manifest(state_dir, entry.project_id)
+            encrypted = bool(manifest.get("encrypted", False))
+            raw_gen = manifest.get("generation", 1)
+            if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 1:
+                generation = raw_gen
+        except Exception:
+            encrypted = False
+            generation = 1
         map_path = state_dir / ProjectPseudonymStore.FILENAME
         try:
             mst = os.lstat(map_path)
@@ -3778,6 +3882,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "project_id": clean_pid,
             "profile": entry.profile if entry.profile in ("vault", "code") else "code",
             "mode": entry.mode if entry.mode in ("persistent", "ephemeral") else "persistent",
+            "encrypted": encrypted,
+            "generation": generation,
             "tracked_files": _safe_nonneg_int(int(entry.files_synced)),
             "strict_excluded_count": max(_safe_nonneg_int(int(entry.strict_excluded_count)), len(flat_strict)),
             "locked_secret_files_count": locked_secret_count,
@@ -4975,6 +5081,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "project_id": _sanitize_mirror_ident(report.entry.project_id),
             "profile": report.entry.profile,
             "mode": report.entry.mode,
+            "encrypted": False,
+            "generation": 1,
             "tracked_files": _safe_nonneg_int(report.entry.files_synced),
             "strict_excluded_count": _safe_nonneg_int(report.entry.strict_excluded_count),
             "locked_secret_files_count": _safe_nonneg_int(report.entry.blocked_files_count),
@@ -5006,15 +5114,44 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _resolve_mirror_keystore(self, state_dir: Path) -> MirrorKeyStore:
+        """Resolve the separated keystore for mirror encryption/rotation operations."""
+        if self._state.mirror_keystore is not None:
+            return self._state.mirror_keystore
+        return resolve_default_keystore(
+            key_file_dir=self._state.mirror_keystore_dir,
+            state_dir=state_dir,
+        )
+
+    @staticmethod
+    def _mirror_store_is_encrypted(state_dir: Path, project_id: str) -> bool:
+        """Return True when the mirror's pseudonym store is encrypted (zero Keychain calls)."""
+        try:
+            manifest = ProjectPseudonymStore.load_manifest(state_dir, project_id)
+            return bool(manifest.get("encrypted", False))
+        except Exception:
+            enc_path = state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+            try:
+                st = os.lstat(enc_path)
+                return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+            except OSError:
+                return False
+
     def _build_live_mirror_config_for_entry(
         self,
         entry: MirrorProjectEntry,
         ctrl_settings: ControlCenterSettings,
+        *,
+        keystore: MirrorKeyStore | None = None,
     ) -> ProjectMirrorConfig:
         airlock_cfg = ctrl_settings.to_airlock_config(strict_outbound_leak_check=True)
         stored_airlock_mode: AirlockMode = "typed_token"
         try:
-            pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
+            pstore = ProjectPseudonymStore.load(
+                Path(entry.state_dir),
+                entry.project_id,
+                keystore=keystore,
+            )
             if pstore.airlock_mode in ("typed_token", "plausible_surrogate"):
                 stored_airlock_mode = pstore.airlock_mode
         except Exception:
@@ -5100,8 +5237,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 pending_counts = self._pending_diff_counts_by_project()
 
                 for item_entry in targets:
-                    cfg = self._build_live_mirror_config_for_entry(item_entry, ctrl_settings)
-                    sync_res = sync_project_mirror(cfg, force_full=force_full)
+                    item_state_dir = Path(item_entry.state_dir)
+                    item_encrypted = self._mirror_store_is_encrypted(item_state_dir, item_entry.project_id)
+                    item_ks = self._resolve_mirror_keystore(item_state_dir) if item_encrypted else None
+                    cfg = self._build_live_mirror_config_for_entry(
+                        item_entry,
+                        ctrl_settings,
+                        keystore=item_ks,
+                    )
+                    sync_res = sync_project_mirror(
+                        cfg,
+                        force_full=force_full,
+                        encrypt_at_rest=item_encrypted,
+                        keystore=item_ks,
+                    )
                     updated_entry = reg.upsert(cfg, sync_res)
                     scrubbed_warns = [
                         self._scrub_warning(w, item_entry.source_root) for w in sync_res.warnings if str(w).strip()
@@ -5187,6 +5336,484 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ) from exc
         self._invalidate_mirrors_cache()
         self._send_json(200, {"ok": True, "project_id": project_id, "removed": bool(removed)})
+
+    def _handle_post_mirrors_encrypt(self, payload: Mapping[str, Any]) -> None:
+        allowed_keys = {"enable", "project_id"}
+        unknown_keys = [k for k in payload.keys() if k not in allowed_keys]
+        if unknown_keys:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_encrypt_request",
+                "Unexpected field in mirror encryption request.",
+            )
+        enable = payload.get("enable")
+        if not isinstance(enable, bool):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_enable",
+                "Field 'enable' must be a boolean.",
+            )
+        raw_pid = payload.get("project_id")
+        target_pid: str | None = None
+        if raw_pid is not None:
+            target_pid = _validate_mirror_project_id_strict(raw_pid, field_name="project_id")
+
+        if self._state.mirror_encrypt_fn is not None:
+            try:
+                with self._state.mirrors_lock:
+                    cb_res = self._state.mirror_encrypt_fn(enable, target_pid)
+            except OptionalDependencyError as exc:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "encryption_unavailable",
+                    "Optional 'cryptography' package is required for AES-256-GCM pseudonym map encryption.",
+                ) from exc
+            except KeyStoreError as exc:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "keystore_unavailable",
+                    "Separated OS keystore backend is unavailable or locked; encryption migration failed closed.",
+                ) from exc
+            except MirrorSecurityError as exc:
+                raise _HttpRequestError(
+                    403,
+                    "forbidden",
+                    "mirror_security_error",
+                    "Mirror security validation refused encryption migration.",
+                ) from exc
+            except (FileNotFoundError, KeyError) as exc:
+                raise _HttpRequestError(
+                    404,
+                    "not_found",
+                    "mirror_not_found",
+                    "Onboarded mirror project not found.",
+                ) from exc
+            except (ContractValidationError, MirrorConflictError, ValueError) as exc:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "mirror_encrypt_failed",
+                    "Mirror encryption migration could not be completed due to invalid or conflicting mirror state.",
+                ) from exc
+            except OSError as exc:
+                raise _HttpRequestError(
+                    500,
+                    "internal_error",
+                    "mirror_encrypt_io_error",
+                    "Mirror encryption migration encountered a local storage error.",
+                ) from exc
+
+            if isinstance(cb_res, Mapping) and cb_res.get("ok") is False:
+                raw_status = cb_res.get("status")
+                status_code = 503 if raw_status == 503 else 400
+                err_code = (
+                    "encryption_unavailable" if status_code == 503 else "mirror_encrypt_failed"
+                )
+                raise _HttpRequestError(
+                    status_code,
+                    "service_unavailable" if status_code == 503 else "invalid_request_error",
+                    err_code,
+                    "Pseudonym map encryption migration is unavailable or failed closed.",
+                )
+
+            self._invalidate_mirrors_cache()
+            self._state.control_store.update({"encrypt_pseudonym_maps": enable})
+            self._sync_runtime_from_control_store()
+            raw_results = (
+                cb_res.get("results")
+                if isinstance(cb_res, Mapping) and isinstance(cb_res.get("results"), Sequence)
+                and not isinstance(cb_res.get("results"), (str, bytes))
+                else ()
+            )
+            clean_results: list[dict[str, Any]] = []
+            for item in raw_results:
+                if not isinstance(item, Mapping):
+                    continue
+                pid_clean = _sanitize_mirror_ident(item.get("project_id"))
+                if not pid_clean:
+                    continue
+                clean_results.append(
+                    {
+                        "project_id": pid_clean,
+                        "encrypted": bool(item.get("encrypted", enable)),
+                        "changed": bool(item.get("changed", False)),
+                        "generation": max(1, _safe_nonneg_int(item.get("generation", 1))),
+                    }
+                )
+            migrated_cnt = (
+                _safe_nonneg_int(cb_res.get("migrated_count"))
+                if isinstance(cb_res, Mapping) and cb_res.get("migrated_count") is not None
+                else sum(1 for r in clean_results if r["changed"])
+            )
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "enabled": enable,
+                    "encrypt_pseudonym_maps": self._state.control_store.get().encrypt_pseudonym_maps,
+                    "migrated_count": migrated_cnt,
+                    "results": clean_results,
+                },
+            )
+            return
+
+        sec_cap = self._build_pseudonym_security_capability()
+        if enable and not sec_cap["encryption_available"]:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "encryption_unavailable",
+                "Pseudonym map encryption is unavailable on this host. Install the optional 'cryptography' package and ensure a supported OS keystore backend is available.",
+            )
+
+        if self._state.mirrors_root is None:
+            if target_pid is not None:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "mirrors_not_configured",
+                    "Mirror management is not configured on this server.",
+                )
+            self._state.control_store.update({"encrypt_pseudonym_maps": enable})
+            self._sync_runtime_from_control_store()
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "enabled": enable,
+                    "encrypt_pseudonym_maps": self._state.control_store.get().encrypt_pseudonym_maps,
+                    "migrated_count": 0,
+                    "results": [],
+                },
+            )
+            return
+
+        results: list[dict[str, Any]] = []
+        any_remaining_encrypted = False
+        try:
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                all_entries = reg.list_entries()
+                if target_pid is not None:
+                    entry = reg.get(target_pid)
+                    if entry is None:
+                        raise _HttpRequestError(
+                            404,
+                            "not_found",
+                            "mirror_not_found",
+                            "Onboarded mirror project not found.",
+                        )
+                    targets = (entry,)
+                else:
+                    targets = all_entries
+
+                for item_entry in targets:
+                    state_dir = Path(item_entry.state_dir)
+                    needs_keystore = enable or self._mirror_store_is_encrypted(
+                        state_dir, item_entry.project_id
+                    )
+                    if needs_keystore and not sec_cap["encryption_available"]:
+                        raise _HttpRequestError(
+                            503,
+                            "service_unavailable",
+                            "encryption_unavailable",
+                            "Pseudonym map encryption backend is unavailable on this host; cannot migrate encrypted mirror store.",
+                        )
+                    eff_ks = self._resolve_mirror_keystore(state_dir) if needs_keystore else None
+                    mig = migrate_pseudonym_store_encryption(
+                        state_dir,
+                        project_id=item_entry.project_id,
+                        enable=enable,
+                        keystore=eff_ks,
+                    )
+                    results.append(
+                        {
+                            "project_id": _sanitize_mirror_ident(mig.get("project_id")) or item_entry.project_id,
+                            "encrypted": bool(mig.get("encrypted", enable)),
+                            "changed": bool(mig.get("changed", False)),
+                            "generation": max(1, _safe_nonneg_int(mig.get("generation", 1))),
+                        }
+                    )
+                if target_pid is not None and not enable:
+                    for other in all_entries:
+                        if other.project_id != target_pid and self._mirror_store_is_encrypted(
+                            Path(other.state_dir), other.project_id
+                        ):
+                            any_remaining_encrypted = True
+                            break
+        except _HttpRequestError:
+            raise
+        except OptionalDependencyError as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "encryption_unavailable",
+                "Optional 'cryptography' package is required for AES-256-GCM pseudonym map encryption.",
+            ) from exc
+        except KeyStoreError as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "keystore_unavailable",
+                "Separated OS keystore backend is unavailable or locked; encryption migration failed closed.",
+            ) from exc
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "mirror_security_error",
+                "Mirror security validation refused encryption migration.",
+            ) from exc
+        except (ContractValidationError, MirrorConflictError, ValueError) as exc:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "mirror_encrypt_failed",
+                "Mirror encryption migration could not be completed due to invalid or conflicting mirror state.",
+            ) from exc
+        except (FileNotFoundError, OSError) as exc:
+            raise _HttpRequestError(
+                500,
+                "internal_error",
+                "mirror_encrypt_io_error",
+                "Mirror encryption migration encountered a local storage error.",
+            ) from exc
+
+        self._invalidate_mirrors_cache()
+        if target_pid is None or enable or not any_remaining_encrypted:
+            self._state.control_store.update({"encrypt_pseudonym_maps": enable})
+            self._sync_runtime_from_control_store()
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "enabled": enable,
+                "encrypt_pseudonym_maps": self._state.control_store.get().encrypt_pseudonym_maps,
+                "migrated_count": sum(1 for r in results if r["changed"]),
+                "results": results,
+            },
+        )
+
+    def _handle_post_mirrors_rotate(self, payload: Mapping[str, Any]) -> None:
+        allowed_keys = {"project_id"}
+        unknown_keys = [k for k in payload.keys() if k not in allowed_keys]
+        if unknown_keys:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_rotate_request",
+                "Unexpected field in mirror rotate request.",
+            )
+        project_id = _validate_mirror_project_id_strict(
+            payload.get("project_id"), field_name="project_id"
+        )
+
+        if self._state.mirror_rotate_fn is not None:
+            try:
+                with self._state.mirrors_lock:
+                    cb_res = self._state.mirror_rotate_fn(project_id)
+            except MirrorConflictError as exc:
+                raise _HttpRequestError(
+                    409,
+                    "conflict",
+                    "mirror_pending_diffs",
+                    "Cannot rotate mirror keys while pending diffs exist. Apply or reject pending edits first.",
+                ) from exc
+            except OptionalDependencyError as exc:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "encryption_unavailable",
+                    "Optional 'cryptography' package is required to rotate an encrypted mirror.",
+                ) from exc
+            except KeyStoreError as exc:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "keystore_unavailable",
+                    "Separated OS keystore backend is unavailable or locked; mirror rotation failed closed.",
+                ) from exc
+            except MirrorSecurityError as exc:
+                raise _HttpRequestError(
+                    403,
+                    "forbidden",
+                    "mirror_security_error",
+                    "Mirror security validation refused key rotation.",
+                ) from exc
+            except (FileNotFoundError, KeyError) as exc:
+                raise _HttpRequestError(
+                    404,
+                    "not_found",
+                    "mirror_not_found",
+                    "Onboarded mirror project not found.",
+                ) from exc
+            except (ContractValidationError, ValueError) as exc:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "mirror_rotate_failed",
+                    "Mirror key rotation request was invalid.",
+                ) from exc
+            except OSError as exc:
+                raise _HttpRequestError(
+                    500,
+                    "internal_error",
+                    "mirror_rotate_io_error",
+                    "Mirror key rotation encountered a local storage error.",
+                ) from exc
+
+            if isinstance(cb_res, Mapping) and cb_res.get("ok") is False:
+                if cb_res.get("pending_diffs") or cb_res.get("status") == 409:
+                    raise _HttpRequestError(
+                        409,
+                        "conflict",
+                        "mirror_pending_diffs",
+                        "Cannot rotate mirror keys while pending diffs exist. Apply or reject pending edits first.",
+                    )
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "mirror_rotate_failed",
+                    "Mirror key rotation failed closed.",
+                )
+
+            self._invalidate_mirrors_cache()
+            gen = (
+                max(1, _safe_nonneg_int(cb_res.get("generation", 1)))
+                if isinstance(cb_res, Mapping)
+                else 1
+            )
+            enc = bool(cb_res.get("encrypted", False)) if isinstance(cb_res, Mapping) else False
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "project_id": project_id,
+                    "generation": gen,
+                    "encrypted": enc,
+                },
+            )
+            return
+
+        if self._state.mirrors_root is None:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "mirrors_not_configured",
+                "Mirror management is not configured on this server.",
+            )
+
+        pending_counts = self._pending_diff_counts_by_project()
+        if pending_counts.get(project_id, 0) > 0:
+            raise _HttpRequestError(
+                409,
+                "conflict",
+                "mirror_pending_diffs",
+                "Cannot rotate mirror keys while pending edits exist for this folder. Apply or reject pending edits first.",
+            )
+
+        ctrl_settings = self._state.control_store.get()
+        try:
+            with self._state.mirrors_lock:
+                reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
+                entry = reg.get(project_id)
+                if entry is None:
+                    raise _HttpRequestError(
+                        404,
+                        "not_found",
+                        "mirror_not_found",
+                        "Onboarded mirror project not found.",
+                    )
+                state_dir = Path(entry.state_dir)
+                was_encrypted = self._mirror_store_is_encrypted(state_dir, project_id)
+                eff_ks = self._resolve_mirror_keystore(state_dir) if was_encrypted else None
+                cfg = self._build_live_mirror_config_for_entry(
+                    entry,
+                    ctrl_settings,
+                    keystore=eff_ks,
+                )
+                diff_rep = inspect_mirror_diff(cfg, keystore=eff_ks)
+                if diff_rep.files:
+                    raise _HttpRequestError(
+                        409,
+                        "conflict",
+                        "mirror_pending_diffs",
+                        "Cannot rotate mirror keys while uncommitted mirror diffs exist. Review, apply, or discard pending changes first.",
+                    )
+                store = ProjectPseudonymStore.load(
+                    state_dir,
+                    project_id,
+                    keystore=eff_ks,
+                )
+                store.rotate()
+                sync_res = sync_project_mirror(
+                    cfg,
+                    force_full=True,
+                    encrypt_at_rest=was_encrypted,
+                    keystore=eff_ks,
+                )
+                reg.upsert(cfg, sync_res)
+                reg.save()
+        except _HttpRequestError:
+            raise
+        except OptionalDependencyError as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "encryption_unavailable",
+                "Optional 'cryptography' package is required to rotate an encrypted mirror.",
+            ) from exc
+        except KeyStoreError as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "keystore_unavailable",
+                "Separated OS keystore backend is unavailable or locked; mirror rotation failed closed.",
+            ) from exc
+        except MirrorSecurityError as exc:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "mirror_security_error",
+                "Mirror security validation refused key rotation.",
+            ) from exc
+        except MirrorConflictError as exc:
+            raise _HttpRequestError(
+                409,
+                "conflict",
+                "mirror_pending_diffs",
+                "Mirror key rotation blocked due to conflicting or uninitialized mirror state.",
+            ) from exc
+        except (ContractValidationError, ValueError) as exc:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "mirror_rotate_failed",
+                "Mirror key rotation request was invalid.",
+            ) from exc
+        except (FileNotFoundError, OSError) as exc:
+            raise _HttpRequestError(
+                500,
+                "internal_error",
+                "mirror_rotate_io_error",
+                "Mirror key rotation encountered a local storage error.",
+            ) from exc
+
+        self._invalidate_mirrors_cache()
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "project_id": project_id,
+                "generation": int(sync_res.generation),
+                "encrypted": was_encrypted,
+                "synced_files": _safe_nonneg_int(sync_res.synced_files),
+            },
+        )
 
     def _handle_get_mirrors_preview(self, query: str) -> None:
         # Strictly loopback-only + requires valid Control Center token (NEVER open unauthenticated).
@@ -6236,6 +6863,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/onboard",
                     "/v1/control/mirrors/sync",
                     "/v1/control/mirrors/remove",
+                    "/v1/control/mirrors/encrypt",
+                    "/v1/control/mirrors/rotate",
                     "/v1/control/gliner/run",
                 ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
                     raise _HttpRequestError(
@@ -6462,6 +7091,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     payload = self._read_guarded_control_json()
                     body_consumed = True
                     self._handle_post_mirrors_remove(payload)
+                    return
+
+                if route_path == "/v1/control/mirrors/encrypt":
+                    payload = self._read_guarded_control_json()
+                    body_consumed = True
+                    self._handle_post_mirrors_encrypt(payload)
+                    return
+
+                if route_path == "/v1/control/mirrors/rotate":
+                    payload = self._read_guarded_control_json()
+                    body_consumed = True
+                    self._handle_post_mirrors_rotate(payload)
                     return
 
                 if route_path == "/v1/control/gliner/run":
@@ -7737,6 +8378,11 @@ class PrivacyProxyServer:
         mirror_status_provider: Callable[[], list[dict[str, Any]] | dict[str, Any]] | None = None,
         mirrors_root: Path | str | None = None,
         proposals_dir: Path | str | None = None,
+        mirror_keystore_dir: Path | str | None = None,
+        mirror_keystore: MirrorKeyStore | None = None,
+        pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None,
+        mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None,
+        mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None,
         reconciler_reviewer: LocalReconcilerReviewer | None = None,
         browser_driver_available: bool | Callable[[], Any] | None = None,
         gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
@@ -7761,6 +8407,23 @@ class PrivacyProxyServer:
         raw_proposals_dir = proposals_dir if proposals_dir is not None else cfg.proposals_dir
         resolved_proposals_dir = (
             Path(raw_proposals_dir).expanduser() if raw_proposals_dir is not None else None
+        )
+        raw_keystore_dir = (
+            mirror_keystore_dir if mirror_keystore_dir is not None else cfg.mirror_keystore_dir
+        )
+        resolved_keystore_dir = (
+            Path(raw_keystore_dir).expanduser() if raw_keystore_dir is not None else None
+        )
+        resolved_pseudonym_sec_provider = (
+            pseudonym_security_provider
+            if pseudonym_security_provider is not None
+            else cfg.pseudonym_security_provider
+        )
+        resolved_mirror_encrypt_fn = (
+            mirror_encrypt_fn if mirror_encrypt_fn is not None else cfg.mirror_encrypt_fn
+        )
+        resolved_mirror_rotate_fn = (
+            mirror_rotate_fn if mirror_rotate_fn is not None else cfg.mirror_rotate_fn
         )
 
         bind_host, bind_mode = validate_bind_host(
@@ -7848,6 +8511,11 @@ class PrivacyProxyServer:
             mirror_status_provider=mirror_status_provider,
             mirrors_root=resolved_mirrors_root,
             proposals_dir=resolved_proposals_dir,
+            mirror_keystore_dir=resolved_keystore_dir,
+            mirror_keystore=mirror_keystore,
+            pseudonym_security_provider=resolved_pseudonym_sec_provider,
+            mirror_encrypt_fn=resolved_mirror_encrypt_fn,
+            mirror_rotate_fn=resolved_mirror_rotate_fn,
             reconciler_reviewer=reconciler_reviewer,
             browser_driver_available=browser_driver_available,
             gliner_status_provider=gliner_status_provider,

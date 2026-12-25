@@ -573,13 +573,14 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
             "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "default_cloud_target",
             "browser_allowed_domains",
+            "encrypt_pseudonym_maps", "wire_token_remapping", "mirror_rotation_days",
         ):
             self.assertIn(f'"{key}"', advanced)
         # Three groups, and the search engine is now in the window of its pill.
         self.assertEqual(re.findall(r'^      \["([^"]+)", \[$', advanced, re.M), ["Tune", "Test", "Safety & history"])
         self.assertEqual(
             re.findall(r'section\("(\w+)", "', advanced),
-            ["routing", "prompt", "limits", "engine", "web", "simulator", "ab", "quality", "floor", "rollback", "raw"],
+            ["routing", "prompt", "limits", "engine", "web", "simulator", "ab", "quality", "keys", "floor", "rollback", "raw"],
         )
         search = _js_block("function searchParts() {", "function browserParts() {")
         for key in ("web_search_backend", "searxng_url"):
@@ -1436,7 +1437,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('[icon("plus"), "Add folder"]', table)
         row = _js_block("function folderRow(m) {", "function renderFolders() {")
         self.assertIn('menuButton("Actions for " + id, [', row)
-        self.assertEqual(re.findall(r'\{ icon: "\w+", text: "([^"]+)"', row), ["Sync mirror", "Remove"])
+        self.assertEqual(re.findall(r'\{ icon: "\w+", text: "([^"]+)"', row), ["Sync mirror", "Rotate keys", "Remove"])
         self.assertIn('sure: "Really remove?"', row)
         self.assertIn("fmtNum(m.locked_secret_files_count)", row)
         # Remove runs only on the second click.
@@ -1509,6 +1510,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.strictEqual(safe(f(), f({ has_conflict: true })), false);",
             'assert.strictEqual(safe(f({ action: "deleted" })), false);',
             "assert.strictEqual(safe(f({ file_mode: 0o755 })), false);",
+            'assert.strictEqual(safe(f({ action: "renamed" })), false);',
+            'assert.strictEqual(safe(f({ file_mode: "0644" })), false);',
+            "assert.strictEqual(safe(f({ file_mode: null })), false);",
+            "assert.strictEqual(safe(f({ file_mode: undefined })), false);",
             'assert.strictEqual(safe(f({ unified_diff: "" })), false);',
             'assert.strictEqual(safe(f({ unified_diff: "+".repeat(16384) })), false);',
             "assert.strictEqual(safe(null), false);",
@@ -1552,6 +1557,58 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         caps = _page_payload(self.demo)["control_state"]["capabilities"]
         self.assertFalse(caps["desktop_driver"]["available"])
         self.assertIn("desktop_driver", _js_block("function demoAnswer(", "// ---- Page ----"))
+
+    def test_phase2_phase3_controls_and_v24_polish_invariants(self) -> None:
+        # 1. Advanced -> Safety & history has the 3 new pseudonym security controls
+        keys_block = _js_block('section("keys",', 'section("floor",')
+        self.assertIn("encryptPseudonymControl()", keys_block)
+        self.assertIn('"Per-session wire-edge remapping", "wire_token_remapping"', keys_block)
+        self.assertIn('"Rotate mirror keys automatically", "mirror_rotation_days"', keys_block)
+        for label in ("Manual only (0)", "Every 14 days", "Every 30 days", "Every 90 days"):
+            self.assertIn(label, keys_block)
+
+        enc_fn = _js_block("function encryptPseudonymControl() {", "function rollbackView() {")
+        self.assertIn('controlApiBase + "/mirrors/encrypt"', enc_fn)
+        self.assertIn("pip install cryptography", enc_fn)
+        self.assertIn("AES-256-GCM", enc_fn)
+        self.assertIn("NIST PQ Level 5", enc_fn)
+
+        # 2. Stage 2 Masked folders has Encrypted badge and Rotate keys confirm dialog
+        self.assertIn('id="folders-enc-badge"', self.demo)
+        self.assertIn('controlApiBase + "/mirrors/rotate"', _js_block("function rotateFolder(id) {", "function confirmRotateFolder("))
+        self.assertIn('openDialog({ id: "rotate-keys"', _js_block("function confirmRotateFolder(id, m) {", "function syncFoldersEncryptionBadge()"))
+
+        # 3. Null-prototype lookup maps (S1 polish) reject prototype keys cleanly
+        for map_name in ("VERDICT_META", "EDIT_WORDS", "CONFLICT_WORDS", "HEALTH_WORDS"):
+            self.assertIn(f"var {map_name} = Object.assign(Object.create(null),", _DASHBOARD_JS)
+        self._node(
+            "function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key); }",
+            _js_block("var VERDICT_META = Object.assign(", "  // Plain words"),
+            _js_block("var EDIT_WORDS = Object.assign(", "  function editState("),
+            _js_block("function conflictText(file) {", "  function editFile("),
+            "assert.strictEqual(Object.getPrototypeOf(VERDICT_META), null);",
+            "assert.strictEqual(Object.getPrototypeOf(EDIT_WORDS), null);",
+            "assert.strictEqual(Object.getPrototypeOf(CONFLICT_WORDS), null);",
+            'assert.strictEqual(conflictText({ conflict_reason: "toString", status: "constructor" }), "toString");',
+            'assert.strictEqual(conflictText({ conflict_reason: "strict_excluded_file" }), "This is a Sensitive File. The Sandbox can never change it.");',
+        )
+
+        # 4. P2 polish: renderPending calls syncWindows() and openSafeEdits retains 409 conflict results
+        render_pending_js = _js_block("function renderPending() {", "// ---- Folders ----")
+        self.assertIn("syncWindows();", render_pending_js)
+        safe_edits_js = _js_block("function openSafeEdits() {", "// Each item says what waits")
+        self.assertIn("editUi[id] && editUi[id].result", safe_edits_js)
+        self.assertIn("Review in Stage 7", safe_edits_js)
+
+        # 5. Published docs/dashboard.html has exact CSP SHA-256 parity with dashboard_csp_header()
+        published = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        expected_csp = dashboard_csp_header()
+        self.assertIn(html.escape(expected_csp, quote=True), published)
+        m = re.search(r"<script>([\s\S]*)</script>\s*</body>", published)
+        self.assertIsNotNone(m)
+        assert m is not None
+        actual_hash = base64.b64encode(hashlib.sha256(m.group(1).encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"'sha256-{actual_hash}'", expected_csp)
 
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):

@@ -250,6 +250,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
                 "control_center",
                 "dashboard",
                 "egress",
+                "keystore",
                 "masked_mirror",
                 "reconciler_review",
                 "router",
@@ -6467,6 +6468,296 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                         "invalid_query",
                         f"Expected invalid_query for q={bad_q}",
                     )
+
+    def test_pseudonym_security_capabilities_mirror_encrypt_and_rotate_endpoints(self) -> None:
+        from gateway.core.airlock import OptionalDependencyError
+        from gateway.core.keystore import InMemoryKeyStore, KeyStoreError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "notes-src"
+            src_dir.mkdir()
+            (src_dir / "note.md").write_text(
+                "# Project Update\n\nMet Alice Mercer (alice@example.invalid) about Q4.\n",
+                encoding="utf-8",
+            )
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            ks = InMemoryKeyStore()
+
+            # 1. Capabilities pseudonym_security override + fail-closed encrypt when unavailable
+            cfg_unavail = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+                pseudonym_security_provider=lambda: {
+                    "encryption_available": False,
+                    "keystore_backend": "none",
+                    "cipher": "AES-256-GCM",
+                    "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
+                },
+            )
+            with PrivacyProxyServer(cfg_unavail, mirror_keystore=ks) as srv_u:
+                hdrs_u = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv_u.control_token,
+                }
+                st_cap, _, raw_cap = _http_raw_request(
+                    "127.0.0.1", srv_u.port, "GET", "/v1/control/capabilities"
+                )
+                self.assertEqual(st_cap, 200)
+                psec = json.loads(raw_cap.decode("utf-8"))["pseudonym_security"]
+                self.assertFalse(psec["encryption_available"])
+                self.assertEqual(psec["keystore_backend"], "none")
+                self.assertEqual(psec["cipher"], "AES-256-GCM")
+                self.assertIn("NIST Level 5", psec["pq_level"])
+
+                # Auth / method guards
+                st_get_enc, _, _ = _http_raw_request(
+                    "127.0.0.1", srv_u.port, "GET", "/v1/control/mirrors/encrypt"
+                )
+                self.assertEqual(st_get_enc, 405)
+                st_get_rot, _, _ = _http_raw_request(
+                    "127.0.0.1", srv_u.port, "GET", "/v1/control/mirrors/rotate"
+                )
+                self.assertEqual(st_get_rot, 405)
+                st_notok, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv_u.port,
+                    "POST",
+                    "/v1/control/mirrors/encrypt",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"enable": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_notok, 403)
+                st_cross, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv_u.port,
+                    "POST",
+                    "/v1/control/mirrors/rotate",
+                    headers={**hdrs_u, "Origin": "https://evil.example"},
+                    body=json.dumps({"project_id": "demo-notes"}).encode("utf-8"),
+                )
+                self.assertEqual(st_cross, 403)
+
+                # Fail-closed 503 when cryptography/keystore unavailable (canned safe message, no paths)
+                st_unavail, _, raw_unavail = _http_raw_request(
+                    "127.0.0.1",
+                    srv_u.port,
+                    "POST",
+                    "/v1/control/mirrors/encrypt",
+                    headers=hdrs_u,
+                    body=json.dumps({"enable": True}).encode("utf-8"),
+                )
+                self.assertEqual(st_unavail, 503)
+                err_body = json.loads(raw_unavail.decode("utf-8"))
+                self.assertEqual(err_body["error"]["code"], "encryption_unavailable")
+                self.assertNotIn(str(root), raw_unavail.decode("utf-8"))
+                self.assertFalse(srv_u.control_store.get().encrypt_pseudonym_maps)
+
+                # Invalid body -> 400
+                st_bad, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv_u.port,
+                    "POST",
+                    "/v1/control/mirrors/encrypt",
+                    headers=hdrs_u,
+                    body=json.dumps({"enable": "yes"}).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400)
+
+            # 2. Core onboard, manifest-only GET /mirrors, rotate (409 on dirty diff + 200 clean),
+            #    and real AES-256-GCM encryption migration when cryptography is installed.
+            cfg_live = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                mirrors_root=mirrors_root,
+                proposals_dir=proposals_dir,
+            )
+            with PrivacyProxyServer(cfg_live, mirror_keystore=ks) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                st_cap2, _, raw_cap2 = _http_raw_request(
+                    "127.0.0.1", srv.port, "GET", "/v1/control/capabilities"
+                )
+                self.assertEqual(st_cap2, 200)
+                psec2 = json.loads(raw_cap2.decode("utf-8"))["pseudonym_security"]
+                self.assertIn(psec2["keystore_backend"], ("macos_keychain", "linux_secret_service", "key_file"))
+                self.assertEqual(psec2["cipher"], "AES-256-GCM")
+
+                st_onb, _, raw_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps({"source_path": str(src_dir), "project_id": "sec-notes", "profile": "vault"}).encode("utf-8"),
+                )
+                self.assertEqual(st_onb, 200, raw_onb.decode("utf-8"))
+
+                st_m, _, raw_m = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_m, 200)
+                mirrors = json.loads(raw_m.decode("utf-8"))["mirrors"]
+                self.assertEqual(len(mirrors), 1)
+                self.assertFalse(mirrors[0]["encrypted"])
+                self.assertEqual(mirrors[0]["generation"], 1)
+
+                # Dirty mirror edit blocks rotate with HTTP 409
+                from gateway.core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
+
+                reg_entry = MirrorProjectRegistry.load_or_create(mirrors_root).get("sec-notes")
+                assert reg_entry is not None
+                mirror_note = Path(reg_entry.mirror_root) / "note.md"
+                orig_mirror_text = mirror_note.read_text(encoding="utf-8")
+                mirror_note.write_text(orig_mirror_text + "\nPending edit line.\n", encoding="utf-8")
+
+                st_rot_409, _, raw_rot_409 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/rotate",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
+                )
+                self.assertEqual(st_rot_409, 409, raw_rot_409.decode("utf-8"))
+                self.assertEqual(json.loads(raw_rot_409.decode("utf-8"))["error"]["code"], "mirror_pending_diffs")
+
+                # Restore clean mirror -> rotate succeeds (generation 1 -> 2)
+                mirror_note.write_text(orig_mirror_text, encoding="utf-8")
+                st_rot_ok, _, raw_rot_ok = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/rotate",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
+                )
+                self.assertEqual(st_rot_ok, 200, raw_rot_ok.decode("utf-8"))
+                rot_data = json.loads(raw_rot_ok.decode("utf-8"))
+                self.assertTrue(rot_data["ok"])
+                self.assertEqual(rot_data["project_id"], "sec-notes")
+                self.assertEqual(rot_data["generation"], 2)
+                self.assertFalse(rot_data["encrypted"])
+
+                st_m2, _, raw_m2 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                self.assertEqual(st_m2, 200)
+                self.assertEqual(json.loads(raw_m2.decode("utf-8"))["mirrors"][0]["generation"], 2)
+
+                # If optional cryptography is installed in this environment, verify live encrypt + encrypted rotate + decrypt!
+                if psec2["encryption_available"]:
+                    st_enc_on, _, raw_enc_on = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/encrypt",
+                        headers=hdrs,
+                        body=json.dumps({"enable": True}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_enc_on, 200, raw_enc_on.decode("utf-8"))
+                    enc_on_data = json.loads(raw_enc_on.decode("utf-8"))
+                    self.assertTrue(enc_on_data["ok"])
+                    self.assertTrue(enc_on_data["encrypt_pseudonym_maps"])
+                    self.assertEqual(enc_on_data["migrated_count"], 1)
+                    self.assertTrue(srv.control_store.get().encrypt_pseudonym_maps)
+
+                    # GET /mirrors reads manifest with zero decryption and reports encrypted=True
+                    st_me, _, raw_me = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
+                    self.assertEqual(st_me, 200)
+                    self.assertTrue(json.loads(raw_me.decode("utf-8"))["mirrors"][0]["encrypted"])
+
+                    # Rotate preserves encryption and bumps generation 2 -> 3
+                    st_rot_enc, _, raw_rot_enc = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/rotate",
+                        headers=hdrs,
+                        body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_rot_enc, 200, raw_rot_enc.decode("utf-8"))
+                    rot_enc_data = json.loads(raw_rot_enc.decode("utf-8"))
+                    self.assertEqual(rot_enc_data["generation"], 3)
+                    self.assertTrue(rot_enc_data["encrypted"])
+
+                    # Decrypt back to plaintext cleanly
+                    st_enc_off, _, raw_enc_off = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/mirrors/encrypt",
+                        headers=hdrs,
+                        body=json.dumps({"enable": False}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_enc_off, 200, raw_enc_off.decode("utf-8"))
+                    self.assertFalse(srv.control_store.get().encrypt_pseudonym_maps)
+
+            # 3. Callback overrides on ProxyConfig (mirror_encrypt_fn & mirror_rotate_fn)
+            cb_calls: list[tuple[str, Any]] = []
+
+            def _enc_cb(enable: bool, pid: str | None) -> dict[str, Any]:
+                cb_calls.append(("encrypt", (enable, pid)))
+                if pid == "missing-crypto":
+                    raise OptionalDependencyError("no cryptography")
+                if pid == "locked-ks":
+                    raise KeyStoreError("keychain locked")
+                return {
+                    "ok": True,
+                    "migrated_count": 1,
+                    "results": [{"project_id": pid or "demo", "encrypted": enable, "changed": True, "generation": 1}],
+                }
+
+            def _rot_cb(pid: str) -> dict[str, Any]:
+                cb_calls.append(("rotate", pid))
+                if pid == "dirty-proj":
+                    return {"ok": False, "pending_diffs": True}
+                return {"ok": True, "project_id": pid, "generation": 4, "encrypted": True}
+
+            cfg_cb = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                mirror_encrypt_fn=_enc_cb,
+                mirror_rotate_fn=_rot_cb,
+            )
+            with PrivacyProxyServer(cfg_cb) as srv_cb:
+                hdrs_cb = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv_cb.control_token,
+                }
+                st_ce, _, raw_ce = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
+                    headers=hdrs_cb, body=json.dumps({"enable": True, "project_id": "demo"}).encode("utf-8"),
+                )
+                self.assertEqual(st_ce, 200)
+                self.assertTrue(srv_cb.control_store.get().encrypt_pseudonym_maps)
+
+                st_ce_503a, _, _ = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
+                    headers=hdrs_cb, body=json.dumps({"enable": True, "project_id": "missing-crypto"}).encode("utf-8"),
+                )
+                self.assertEqual(st_ce_503a, 503)
+
+                st_ce_503b, _, _ = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/encrypt",
+                    headers=hdrs_cb, body=json.dumps({"enable": True, "project_id": "locked-ks"}).encode("utf-8"),
+                )
+                self.assertEqual(st_ce_503b, 503)
+
+                st_cr_409, _, _ = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/rotate",
+                    headers=hdrs_cb, body=json.dumps({"project_id": "dirty-proj"}).encode("utf-8"),
+                )
+                self.assertEqual(st_cr_409, 409)
+
+                st_cr_ok, _, raw_cr_ok = _http_raw_request(
+                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/rotate",
+                    headers=hdrs_cb, body=json.dumps({"project_id": "demo"}).encode("utf-8"),
+                )
+                self.assertEqual(st_cr_ok, 200)
+                self.assertEqual(json.loads(raw_cr_ok.decode("utf-8"))["generation"], 4)
+                self.assertTrue(json.loads(raw_cr_ok.decode("utf-8"))["encrypted"])
 
 
 if __name__ == "__main__":
