@@ -1098,7 +1098,15 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
     "browser_driver_available": True,
     "browser_driver": {"available": True, "name": "OpenCode Browse", "version": "1.0.0", "install_command": ""},
     # Not ready yet, so the demo shows the guided setup. Its re-check button then finds the driver.
-    "desktop_driver": {"available": False, "name": "macOS Desktop Driver", "permissions_hint": "Allow Screen Recording and Accessibility."},
+    "desktop_driver": {
+        "available": False,
+        "name": "macOS Desktop Driver",
+        "permissions_hint": "Allow Screen Recording and Accessibility.",
+        "screen_recording_granted": False,
+        "accessibility_granted": False,
+        "grant_target_name": "Python",
+        "can_request_permission": True,
+    },
     "web_search": {"backend": "duckduckgo", "backends": ["duckduckgo", "searxng", "brave"]},
     "gliner_learner": {
         "installed": True,
@@ -1738,6 +1746,7 @@ dialog::backdrop { background: rgba(10, 18, 18, .5); }
 .steps { display: grid; gap: 10px; margin-bottom: 0; padding: 0; list-style: none; } .step { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 0 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; }
 .step > .n { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--surface-2); font-size: 13px; font-weight: 700; } .step.done > .n { background: var(--accent); color: var(--accent-ink); } .step .n .i { width: 15px; height: 15px; }
 .step h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; line-height: 26px; } .step p { font-size: 13.5px; color: var(--muted); } .step .code { margin-top: 8px; }
+.step-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; } .step-row > div { flex: 1 1 240px; min-width: 0; } .step-manual { display: grid; gap: 8px; margin-top: 8px; }
 .browse { display: grid; grid-template-columns: 218px minmax(0, 1fr); flex: 1 1 auto; min-height: 0; height: 430px; }
 .tree { overflow-y: auto; padding: 8px; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--surface-2) 45%, transparent); } .tree button { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 31px; padding: 2px 8px; border: 0; border-radius: 7px; background: none; font-size: 13px; text-align: left; } .tree button .i { width: 15px; height: 15px; color: var(--muted); }
 .tree button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .tree button em { margin-left: auto; font-style: normal; font-size: 12px; font-weight: 600; color: var(--ask); } .tree button:hover { background: var(--surface-2); } .tree button[aria-current="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650; } .tree button:focus-visible { outline-offset: -3px; }
@@ -2712,7 +2721,13 @@ _DASHBOARD_JS = r"""
     },
     desktop: {
       look: "w-os", name: function () { return "macOS Desktop Driver"; }, icon: function () { return "macos"; }, place: here,
-      status: function () { var d = capability("desktop_driver"); return !d ? ["Not checked yet", "idle"] : (d.available === true ? ["Ready", "good"] : ["Needs permission", "ask"]); }
+      status: function () {
+        var d = capability("desktop_driver");
+        if (!d) return ["Not checked yet", "idle"];
+        if (d.screen_recording_granted === false || d.accessibility_granted === false) return ["Needs permission", "ask"];
+        var ready = (d.screen_recording_granted === true && d.accessibility_granted === true) || d.available === true;
+        return ready ? ["Ready", "good"] : ["Needs permission", "ask"];
+      }
     }
   };
   function engineStatus(id) { return ENG[id].status(); }
@@ -2882,37 +2897,129 @@ _DASHBOARD_JS = r"""
     return btn;
   }
 
-  // ---- Desktop driver: two steps in one window ----
-  // macOS gives these permissions only to you. This page can open no settings, so it gives the commands to copy.
+  // ---- Desktop driver: 1-click macOS permission setup ----
 
   var DESKTOP_STEPS = [
-    ["Allow Screen Recording", "So your Local Vision model can see your open windows.", "Privacy_ScreenCapture"],
-    ["Allow Accessibility", "So clicks and typing can reach the app you choose.", "Privacy_Accessibility"]
+    { key: "screen_recording", field: "screen_recording_granted", title: "Screen Recording", grantLabel: "Grant Screen Recording", desc: "So your Local Vision model can see your open windows.", pane: "Privacy_ScreenCapture" },
+    { key: "accessibility", field: "accessibility_granted", title: "Accessibility", grantLabel: "Grant Accessibility", desc: "So clicks and typing can reach the app you choose.", pane: "Privacy_Accessibility" }
   ];
   function openDesktopSetup() {
-    var note = "";
     openDialog({ id: "desktop-setup", title: "macOS Desktop Driver", icon: "macos", look: "w-os", width: 580, build: function (win) {
-      var lead = el("p"), steps = el("ol", { class: "steps" }), said = el("p", { class: "inline-note", role: "status" }), facts = el("dl", { class: "dl" }, factList([["Used for", "Desktop Control"], ["Project", projectLink("macos")]]));
-      [lead, steps, said, facts].forEach(function (n) { win.body.appendChild(n); });
+      var inFlight = Object.create(null);
+      var lead = el("p"), steps = el("ol", { class: "steps" }), said = el("p", { class: "inline-note", role: "status" });
+      var remoteHint = el("p", { class: "field-help", text: "If you opened this page from another device, the macOS prompt opens on the Mac running Privacy Shield." });
+      var manual = el("details", { class: "care", id: "desktop-manual-cmds" }, [
+        el("summary", { text: "Manual Terminal commands" }),
+        el("div", { class: "step-manual" }, DESKTOP_STEPS.map(function (step) {
+          return copyBox('open "x-apple.systempreferences:com.apple.preference.security?' + step.pane + '"', step.title);
+        }))
+      ]);
+      var facts = el("dl", { class: "dl" }, factList([["Used for", "Desktop Control"], ["Project", projectLink("macos")]]));
+
+      function targetName() {
+        var d = capability("desktop_driver") || {};
+        return plain(d.grant_target_name || "") || "Python";
+      }
+      function permState(d, step) {
+        if (!d) return null;
+        if (typeof d[step.field] === "boolean") return d[step.field];
+        if (d.available === true) return true;
+        return null;
+      }
+
+      var rows = DESKTOP_STEPS.map(function (step, i) {
+        var num = el("span", { class: "n" }, String(i + 1));
+        var pill = el("span", { class: "badge b-off", text: "Unknown" });
+        var btn = el("button", { type: "button", class: "btn btn-primary", "data-desktop-perm": step.key, text: step.grantLabel, onclick: function () { requestPerm(step); } });
+        var li = el("li", { class: "step" }, [
+          num,
+          el("div", { class: "step-row" }, [
+            el("div", null, [
+              el("h3", null, [step.title, pill]),
+              el("p", { text: step.desc })
+            ]),
+            btn
+          ])
+        ]);
+        steps.appendChild(li);
+        return { step: step, index: i, li: li, num: num, pill: pill, btn: btn };
+      });
+
+      function syncModal() {
+        var d = capability("desktop_driver") || {}, s = engineStatus("desktop"), ready = s[1] === "good", target = targetName();
+        var canReq = d.can_request_permission !== false;
+        fill(win.tags, [
+          el("span", { class: "badge " + (ready ? "b-good" : (s[1] === "ask" ? "b-ask" : "b-off")), text: s[0] }),
+          el("span", { class: "badge b-good", text: here()[0] })
+        ]);
+        fill(lead, ready
+          ? ["All set for ", el("code", { class: "mono", text: target }), ". Password managers, the terminal and system settings stay blocked. Turn the two switches on again if a macOS update resets them."]
+          : ["Turn on Screen Recording and Accessibility for ", el("code", { class: "mono", text: target }), " on the Mac running Privacy Shield."]);
+        rows.forEach(function (r) {
+          var granted = permState(d, r.step), busy = Boolean(inFlight[r.step.key]);
+          r.li.className = "step" + (granted === true ? " done" : "");
+          fill(r.num, granted === true ? icon("check") : String(r.index + 1));
+          r.pill.className = "badge " + (granted === true ? "b-good" : (granted === false ? "b-ask" : "b-off"));
+          r.pill.textContent = granted === true ? "Granted" : (granted === false ? "Missing" : "Unknown");
+          r.btn.className = granted === true ? "btn" : "btn btn-primary";
+          r.btn.textContent = busy ? "Opening\u2026" : (granted === true ? "Open Settings" : r.step.grantLabel);
+          r.btn.disabled = busy || !canReq;
+          r.btn.title = !canReq ? "Native desktop permission prompts are only supported on macOS." : "";
+        });
+        remoteHint.hidden = ready;
+      }
+
+      function requestPerm(step) {
+        if (inFlight[step.key]) return;
+        inFlight[step.key] = true;
+        said.className = "inline-note";
+        said.textContent = "";
+        syncModal();
+        request(controlApiBase + "/desktop/request-permission", { permission: step.key }).then(function (data) {
+          inFlight[step.key] = false;
+          if (data && typeof data === "object") {
+            ctrl.capabilities = Object.assign({}, ctrl.capabilities || {});
+            var cur = Object.assign({}, capability("desktop_driver") || {});
+            if (typeof data.screen_recording_granted === "boolean") cur.screen_recording_granted = data.screen_recording_granted;
+            if (typeof data.accessibility_granted === "boolean") cur.accessibility_granted = data.accessibility_granted;
+            if (typeof data.grant_target_name === "string" && data.grant_target_name.trim()) cur.grant_target_name = data.grant_target_name.trim();
+            if (typeof cur.screen_recording_granted === "boolean" && typeof cur.accessibility_granted === "boolean") {
+              cur.available = cur.screen_recording_granted && cur.accessibility_granted;
+            }
+            ctrl.capabilities.desktop_driver = cur;
+          }
+          var t = plain((data && data.grant_target_name) || "") || targetName();
+          said.className = "inline-note";
+          said.textContent = data && data.already_granted === true
+            ? ("Opened macOS System Settings for " + step.title + " on the Mac running Privacy Shield. " + step.title + " is already granted for " + t + ".")
+            : ("Opened macOS System Settings for " + step.title + " on the Mac running Privacy Shield. Turn on " + t + ", then click Re-check status.");
+          syncControls();
+          renderTodo();
+        }, function (err) {
+          inFlight[step.key] = false;
+          said.className = "inline-note bad";
+          said.textContent = plain((err && err.message) || "") || "Could not open macOS System Settings.";
+          syncModal();
+        });
+      }
+
+      [lead, steps, said, remoteHint, manual, facts].forEach(function (n) { win.body.appendChild(n); });
       win.foot.appendChild(checkButton("Re-check status", function () {
-        note = engineStatus("desktop")[1] === "good" ? "" : "Still not ready. Turn on both switches, restart Privacy Shield, then check again. Your host setup must also connect the desktop driver.";
-        said.textContent = note;
-        if (!note) showToast("Desktop Control is ready", false);
+        var d = capability("desktop_driver") || {};
+        if (engineStatus("desktop")[1] === "good") {
+          said.className = "inline-note";
+          said.textContent = "";
+          showToast("Desktop Control is ready", false);
+        } else {
+          var missing = DESKTOP_STEPS.filter(function (st) { return d[st.field] === false; }).map(function (st) { return st.title; });
+          said.className = "inline-note";
+          said.textContent = missing.length
+            ? ("Still missing: " + missing.join(" and ") + " for " + targetName() + ". Turn on the switch in System Settings, then click Re-check status.")
+            : ("Still not ready. Turn on both switches for " + targetName() + ", restart Privacy Shield if macOS asks, then click Re-check status.");
+        }
       }));
       win.foot.appendChild(doneButton(win));
-      syncers.push(function () {
-        var s = engineStatus("desktop"), ready = s[1] === "good";
-        fill(win.tags, [el("span", { class: "badge " + (ready ? "b-good" : "b-ask"), text: s[0] }), el("span", { class: "badge b-good", text: here()[0] })]);
-        lead.textContent = ready ? "All set. Password managers, the terminal and system settings stay blocked. Turn the two switches on again if a macOS update resets them."
-          : "macOS asks you to allow this yourself. It takes about one minute. Paste each command in the terminal: it opens the correct settings page. Then turn on the switch for your terminal or AI app.";
-        fill(steps, DESKTOP_STEPS.map(function (step, i) {
-          return el("li", { class: "step" + (ready ? " done" : "") }, [
-            el("span", { class: "n" }, ready ? icon("check") : String(i + 1)),
-            el("div", null, [el("h3", { text: step[0] }), el("p", { text: step[1] }), ready ? null : copyBox('open "x-apple.systempreferences:com.apple.preference.security?' + step[2] + '"', step[0])])
-          ]);
-        }));
-        if (ready) said.textContent = "";
-      });
+      syncers.push(syncModal);
     } });
   }
 
@@ -5759,7 +5866,14 @@ _DASHBOARD_JS = r"""
     function ok(data) { return new Promise(function (done) { setTimeout(function () { done(clone(data)); }, 220); }); }
     if (path === "/mirrors") return ok({ configured: true, mirrors: list.mirrors });
     // In the demo the first re-check finds the desktop driver, so you can see both states.
-    if (path === "/capabilities") return ok(Object.assign({}, ctrl.capabilities, all('dialog[data-window="desktop-setup"]').length ? { desktop_driver: { available: true, name: "macOS Desktop Driver" } } : null));
+    if (path === "/capabilities") return ok(Object.assign({}, ctrl.capabilities, all('dialog[data-window="desktop-setup"]').length ? { desktop_driver: { available: true, name: "macOS Desktop Driver", screen_recording_granted: true, accessibility_granted: true, grant_target_name: "Python", can_request_permission: true } } : null));
+    if (path === "/desktop/request-permission") {
+      var perm = body && body.permission;
+      if (perm !== "screen_recording" && perm !== "accessibility") return fail(400, "Invalid permission.");
+      var curD = Object.assign({ screen_recording_granted: false, accessibility_granted: false, grant_target_name: "Python", can_request_permission: true }, capability("desktop_driver") || {});
+      var already = perm === "screen_recording" ? curD.screen_recording_granted === true : curD.accessibility_granted === true;
+      return ok({ ok: true, permission: perm, prompted: !already, opened_settings: true, already_granted: already, screen_recording_granted: curD.screen_recording_granted, accessibility_granted: curD.accessibility_granted, grant_target_name: curD.grant_target_name || "Python" });
+    }
     if (path === "/gliner/run") {
       var g = capability("gliner_learner") || {};
       g.learned_count = Number(g.learned_count || 0) + 2;

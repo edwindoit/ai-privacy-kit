@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import ctypes
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -38,11 +39,13 @@ import ipaddress
 import json
 import math
 import os
+import plistlib
 import re
 import secrets
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -198,6 +201,12 @@ _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
     "Grant Accessibility and Screen Recording permissions in System Settings "
     "to enable local desktop control."
 )
+_ALLOWED_DESKTOP_PERMISSIONS: frozenset[str] = frozenset({"screen_recording", "accessibility"})
+_MACOS_PRIVACY_SETTINGS_URLS: dict[str, str] = {
+    "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+}
+_PYTHON_BASENAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
 _VALID_KEYSTORE_BACKENDS: frozenset[str] = frozenset(
     {"macos_keychain", "linux_secret_service", "key_file", "none"}
 )
@@ -956,6 +965,273 @@ def _sanitize_gliner_run_result(raw: Any) -> dict[str, Any]:
         "new_names_added": _safe_nonneg_int(raw.get("new_names_added", 0)),
         "files_scanned": _safe_nonneg_int(raw.get("files_scanned", 0)),
         "last_run_at": _sanitize_iso8601_timestamp(raw.get("last_run_at")),
+    }
+
+
+def _sanitize_grant_target_name(raw: Any) -> str:
+    """Return a safe short app display name (1-64 chars, [A-Za-z0-9 ._-] only, zero host paths)."""
+    if isinstance(raw, os.PathLike):
+        raw = os.fspath(raw)
+    if not isinstance(raw, str):
+        return ""
+    text = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not text:
+        return ""
+    if "/" in text or "\\" in text:
+        parts = [seg.strip() for seg in re.split(r"[/\\]+", text) if seg.strip()]
+        if not parts:
+            return ""
+        app_parts = [seg for seg in parts if seg.lower().endswith(".app") and len(seg) > 4]
+        candidate = app_parts[-1] if app_parts else parts[-1]
+    else:
+        candidate = text
+    if candidate.lower().endswith(".app") and len(candidate) > 4:
+        candidate = candidate[:-4]
+    cleaned = re.sub(r"[^A-Za-z0-9 ._-]+", "", candidate)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lstrip(".")
+    if not cleaned:
+        return ""
+    return cleaned[:64].strip()
+
+
+def _read_app_bundle_display_name(app_dir: Path) -> str:
+    """Safely read CFBundleDisplayName or CFBundleName from a macOS `.app` Info.plist."""
+    plist_path = app_dir / "Contents" / "Info.plist"
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(plist_path), flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 262_144:
+            return ""
+        raw_bytes = os.read(fd, 262_144)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    try:
+        info = plistlib.loads(raw_bytes)
+    except Exception:
+        return ""
+    if not isinstance(info, Mapping):
+        return ""
+    for key in ("CFBundleDisplayName", "CFBundleName"):
+        cand = _sanitize_grant_target_name(info.get(key))
+        if cand:
+            return cand
+    return ""
+
+
+def _detect_macos_grant_target_name() -> str:
+    """Inspect the running process safely on macOS and return its short display name."""
+    if sys.platform != "darwin":
+        return ""
+    raw_exe = str(sys.executable or "").strip()
+    candidates: list[Path] = []
+    if raw_exe:
+        exe_path = Path(raw_exe)
+        candidates.append(exe_path)
+        try:
+            real_path = Path(os.path.realpath(raw_exe))
+            if real_path != exe_path:
+                candidates.append(real_path)
+        except OSError:
+            pass
+    for candidate_path in candidates:
+        for parent in candidate_path.parents:
+            if parent.name.lower().endswith(".app"):
+                from_plist = _read_app_bundle_display_name(parent)
+                if from_plist:
+                    return from_plist
+                from_dir = _sanitize_grant_target_name(parent.name)
+                if from_dir:
+                    return from_dir
+    base = os.path.basename(raw_exe) if raw_exe else ""
+    if base:
+        if _PYTHON_BASENAME_RE.fullmatch(base):
+            return "Python"
+        cleaned = _sanitize_grant_target_name(base)
+        if cleaned:
+            return cleaned
+    return "Python"
+
+
+def _probe_macos_desktop_permissions() -> dict[str, Any]:
+    """Read-only, non-prompting macOS TCC check for Screen Recording and Accessibility."""
+    if sys.platform != "darwin":
+        return {
+            "screen_recording_granted": None,
+            "accessibility_granted": None,
+            "grant_target_name": "",
+        }
+    screen_recording: bool | None = None
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        preflight = cg.CGPreflightScreenCaptureAccess
+        preflight.argtypes = []
+        preflight.restype = ctypes.c_bool
+        screen_recording = bool(preflight())
+    except Exception:
+        screen_recording = None
+
+    accessibility: bool | None = None
+    try:
+        app_services = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        is_trusted = app_services.AXIsProcessTrusted
+        is_trusted.argtypes = []
+        is_trusted.restype = ctypes.c_bool
+        accessibility = bool(is_trusted())
+    except Exception:
+        accessibility = None
+
+    return {
+        "screen_recording_granted": screen_recording,
+        "accessibility_granted": accessibility,
+        "grant_target_name": _detect_macos_grant_target_name() or "Python",
+    }
+
+
+def _reap_subprocess_quietly(proc: Any) -> None:
+    try:
+        proc.wait(timeout=15.0)
+    except Exception:
+        pass
+
+
+def _request_macos_desktop_permission(permission: str) -> dict[str, Any]:
+    """Trigger the native macOS permission dialog and open the matching System Settings pane."""
+    if not isinstance(permission, str) or permission not in _ALLOWED_DESKTOP_PERMISSIONS:
+        raise ValueError("permission must be 'screen_recording' or 'accessibility'.")
+    if sys.platform != "darwin":
+        return {
+            "ok": False,
+            "unsupported": True,
+            "permission": permission,
+            "prompted": False,
+            "opened_settings": False,
+            "already_granted": False,
+            "screen_recording_granted": None,
+            "accessibility_granted": None,
+            "grant_target_name": "",
+        }
+
+    before = _probe_macos_desktop_permissions()
+    already_granted = (
+        before.get("screen_recording_granted") is True
+        if permission == "screen_recording"
+        else before.get("accessibility_granted") is True
+    )
+    prompted = False
+
+    if not already_granted:
+        if permission == "screen_recording":
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            req_fn = cg.CGRequestScreenCaptureAccess
+            req_fn.argtypes = []
+            req_fn.restype = ctypes.c_bool
+            req_fn()
+            prompted = True
+        else:
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            app_services = ctypes.CDLL(
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+            )
+            prompt_key = ctypes.c_void_p.in_dll(app_services, "kAXTrustedCheckOptionPrompt")
+            cf_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+            key_cbs = ctypes.addressof(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+            val_cbs = ctypes.addressof(ctypes.c_byte.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+
+            cf_dict_create = cf.CFDictionaryCreate
+            cf_dict_create.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_ssize_t,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            cf_dict_create.restype = ctypes.c_void_p
+
+            cf_release = cf.CFRelease
+            cf_release.argtypes = [ctypes.c_void_p]
+            cf_release.restype = None
+
+            ax_with_opts = app_services.AXIsProcessTrustedWithOptions
+            ax_with_opts.argtypes = [ctypes.c_void_p]
+            ax_with_opts.restype = ctypes.c_bool
+
+            keys_arr = (ctypes.c_void_p * 1)(prompt_key.value)
+            vals_arr = (ctypes.c_void_p * 1)(cf_true.value)
+            opts_ref = cf_dict_create(None, keys_arr, vals_arr, 1, key_cbs, val_cbs)
+            if not opts_ref:
+                raise RuntimeError("Failed to allocate CoreFoundation options dictionary.")
+            try:
+                ax_with_opts(opts_ref)
+                prompted = True
+            finally:
+                cf_release(opts_ref)
+
+    settings_url = _MACOS_PRIVACY_SETTINGS_URLS[permission]
+    opened_settings = False
+    proc = subprocess.Popen(
+        ["/usr/bin/open", settings_url],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    opened_settings = True
+    if callable(getattr(proc, "wait", None)):
+        threading.Thread(
+            target=_reap_subprocess_quietly,
+            args=(proc,),
+            name="macos-settings-open-reaper",
+            daemon=True,
+        ).start()
+
+    after = _probe_macos_desktop_permissions()
+    return {
+        "ok": True,
+        "permission": permission,
+        "prompted": prompted,
+        "opened_settings": opened_settings,
+        "already_granted": already_granted,
+        "screen_recording_granted": after.get("screen_recording_granted"),
+        "accessibility_granted": after.get("accessibility_granted"),
+        "grant_target_name": _sanitize_grant_target_name(after.get("grant_target_name")) or "Python",
+    }
+
+
+def _sanitize_desktop_permission_response(
+    raw: Mapping[str, Any],
+    *,
+    permission: str,
+) -> dict[str, Any]:
+    """Return strict allowlisted desktop permission request metadata (zero paths/secrets)."""
+    sr_raw = raw.get("screen_recording_granted")
+    ax_raw = raw.get("accessibility_granted")
+    sr = sr_raw if isinstance(sr_raw, bool) else None
+    ax = ax_raw if isinstance(ax_raw, bool) else None
+    target = _sanitize_grant_target_name(raw.get("grant_target_name"))
+    if not target and sys.platform == "darwin":
+        target = _detect_macos_grant_target_name() or "Python"
+    return {
+        "ok": True,
+        "permission": permission,
+        "prompted": raw.get("prompted") if isinstance(raw.get("prompted"), bool) else False,
+        "opened_settings": (
+            raw.get("opened_settings") if isinstance(raw.get("opened_settings"), bool) else False
+        ),
+        "already_granted": (
+            raw.get("already_granted") if isinstance(raw.get("already_granted"), bool) else False
+        ),
+        "screen_recording_granted": sr,
+        "accessibility_granted": ax,
+        "grant_target_name": target,
     }
 
 
@@ -2438,6 +2714,7 @@ class ProxyConfig:
     pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None
     mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None
     mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None
+    desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
@@ -2670,6 +2947,7 @@ class _ProxyRuntimeState:
     gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None
     gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None
     desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None
+    desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None
     gliner_run_lock: threading.Lock = field(default_factory=threading.Lock)
     gliner_running: bool = False
     browser_driver_cache_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -3073,6 +3351,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/encrypt",
             "/v1/control/mirrors/rotate",
             "/v1/control/gliner/run",
+            "/v1/control/desktop/request-permission",
         ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
             return "POST"
         return "GET, POST"
@@ -3601,33 +3880,74 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         }
 
     def _build_desktop_driver_capability(self) -> dict[str, Any]:
-        default_cap: dict[str, Any] = {
-            "available": False,
-            "name": _DEFAULT_DESKTOP_DRIVER_NAME,
-            "permissions_hint": _DEFAULT_DESKTOP_PERMISSIONS_HINT,
-        }
+        can_request = bool(
+            self._state.desktop_permission_request_fn is not None or sys.platform == "darwin"
+        )
         provider = self._state.desktop_driver_info_provider
-        if provider is None:
-            return default_cap
-        try:
-            raw = provider()
-        except Exception:
-            return default_cap
-        if not isinstance(raw, Mapping):
-            return default_cap
-        avail = raw.get("available") if isinstance(raw.get("available"), bool) else False
-        clean_name = self._scrub_activity_field(raw.get("name") or "", max_length=80)
-        if not clean_name or _LOCAL_PATH_REDACTED_MARKER in clean_name:
+        raw: Mapping[str, Any] | None = None
+        if provider is not None:
+            try:
+                candidate = provider()
+                if isinstance(candidate, Mapping):
+                    raw = candidate
+            except Exception:
+                raw = None
+
+        need_probe = raw is None or any(
+            k not in raw
+            for k in ("screen_recording_granted", "accessibility_granted", "grant_target_name")
+        )
+        probe: dict[str, Any] | None = _probe_macos_desktop_permissions() if need_probe else None
+
+        def _pick_bool_or_none(key: str) -> bool | None:
+            if raw is not None and key in raw:
+                val = raw.get(key)
+                return val if isinstance(val, bool) else None
+            if probe is not None:
+                pval = probe.get(key)
+                return pval if isinstance(pval, bool) else None
+            return None
+
+        sr_granted = _pick_bool_or_none("screen_recording_granted")
+        ax_granted = _pick_bool_or_none("accessibility_granted")
+
+        target_name = ""
+        if raw is not None and "grant_target_name" in raw:
+            target_name = _sanitize_grant_target_name(raw.get("grant_target_name"))
+        if not target_name and probe is not None:
+            target_name = _sanitize_grant_target_name(probe.get("grant_target_name"))
+        if not target_name and sys.platform == "darwin":
+            target_name = _detect_macos_grant_target_name() or "Python"
+
+        if raw is not None and isinstance(raw.get("available"), bool):
+            avail = raw["available"]
+        elif isinstance(sr_granted, bool) and isinstance(ax_granted, bool):
+            avail = bool(sr_granted and ax_granted)
+        else:
+            avail = False
+
+        if raw is not None:
+            clean_name = self._scrub_activity_field(raw.get("name") or "", max_length=80)
+            if not clean_name or _LOCAL_PATH_REDACTED_MARKER in clean_name:
+                clean_name = _DEFAULT_DESKTOP_DRIVER_NAME
+            clean_hint = self._scrub_activity_field(raw.get("permissions_hint") or "", max_length=200)
+            if not clean_hint or _LOCAL_PATH_REDACTED_MARKER in clean_hint:
+                clean_hint = _DEFAULT_DESKTOP_PERMISSIONS_HINT
+            clean_ver = sanitize_driver_version(raw.get("version"))
+        else:
             clean_name = _DEFAULT_DESKTOP_DRIVER_NAME
-        clean_hint = self._scrub_activity_field(raw.get("permissions_hint") or "", max_length=200)
-        if not clean_hint or _LOCAL_PATH_REDACTED_MARKER in clean_hint:
             clean_hint = _DEFAULT_DESKTOP_PERMISSIONS_HINT
+            clean_ver = ""
+
         out: dict[str, Any] = {
             "available": avail,
             "name": clean_name,
             "permissions_hint": clean_hint,
+            "screen_recording_granted": sr_granted,
+            "accessibility_granted": ax_granted,
+            "grant_target_name": target_name,
+            "can_request_permission": can_request,
         }
-        clean_ver = sanitize_driver_version(raw.get("version"))
         if clean_ver:
             out["version"] = clean_ver
         return out
@@ -6818,6 +7138,85 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json(200, _sanitize_gliner_run_result(outcome.get("result")))
 
+    def _handle_post_desktop_request_permission(self, payload: Mapping[str, Any]) -> None:
+        allowed_keys = {"permission"}
+        unknown_keys = [k for k in payload.keys() if k not in allowed_keys]
+        if unknown_keys:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_permission",
+                "Unexpected field in desktop permission request.",
+            )
+        permission = payload.get("permission")
+        if not isinstance(permission, str) or permission not in _ALLOWED_DESKTOP_PERMISSIONS:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "invalid_permission",
+                "Field 'permission' must be 'screen_recording' or 'accessibility'.",
+            )
+
+        req_fn = self._state.desktop_permission_request_fn
+        if req_fn is not None:
+            try:
+                raw_res = req_fn(permission)
+            except Exception as exc:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "desktop_permission_request_failed",
+                    "Desktop permission request could not be completed.",
+                ) from exc
+            if not isinstance(raw_res, Mapping) or raw_res.get("ok") is False:
+                raise _HttpRequestError(
+                    503,
+                    "service_unavailable",
+                    "desktop_permission_request_failed",
+                    "Desktop permission request could not be completed.",
+                )
+            self._send_json(
+                200,
+                _sanitize_desktop_permission_response(raw_res, permission=permission),
+            )
+            return
+
+        if sys.platform != "darwin":
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                "desktop_permission_unsupported",
+                "Native desktop permission prompts are only supported on macOS.",
+            )
+
+        try:
+            raw_res = _request_macos_desktop_permission(permission)
+        except Exception as exc:
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "desktop_permission_request_failed",
+                "Desktop permission request could not be completed.",
+            ) from exc
+        if not isinstance(raw_res, Mapping) or raw_res.get("ok") is False:
+            if isinstance(raw_res, Mapping) and raw_res.get("unsupported") is True:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "desktop_permission_unsupported",
+                    "Native desktop permission prompts are only supported on macOS.",
+                )
+            raise _HttpRequestError(
+                503,
+                "service_unavailable",
+                "desktop_permission_request_failed",
+                "Desktop permission request could not be completed.",
+            )
+        self._send_json(
+            200,
+            _sanitize_desktop_permission_response(raw_res, permission=permission),
+        )
+
     def _dispatch_request(self) -> None:
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
         method = (self.command or "").upper()
@@ -6990,6 +7389,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/encrypt",
                     "/v1/control/mirrors/rotate",
                     "/v1/control/gliner/run",
+                    "/v1/control/desktop/request-permission",
                 ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
                     raise _HttpRequestError(
                         405,
@@ -7238,6 +7638,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     body_consumed = True
                     self._handle_post_gliner_run()
+                    return
+
+                if route_path == "/v1/control/desktop/request-permission":
+                    payload = self._read_guarded_control_json()
+                    body_consumed = True
+                    self._handle_post_desktop_request_permission(payload)
                     return
 
                 prop_match = _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path)
@@ -8514,6 +8920,7 @@ class PrivacyProxyServer:
         gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
         gliner_run_fn: Callable[[], Mapping[str, Any]] | None = None,
         desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
+        desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
         expose_local_shield_originals: bool | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
@@ -8550,6 +8957,11 @@ class PrivacyProxyServer:
         )
         resolved_mirror_rotate_fn = (
             mirror_rotate_fn if mirror_rotate_fn is not None else cfg.mirror_rotate_fn
+        )
+        resolved_desktop_permission_request_fn = (
+            desktop_permission_request_fn
+            if desktop_permission_request_fn is not None
+            else cfg.desktop_permission_request_fn
         )
 
         bind_host, bind_mode = validate_bind_host(
@@ -8647,6 +9059,7 @@ class PrivacyProxyServer:
             gliner_status_provider=gliner_status_provider,
             gliner_run_fn=gliner_run_fn,
             desktop_driver_info_provider=desktop_driver_info_provider,
+            desktop_permission_request_fn=resolved_desktop_permission_request_fn,
             expose_local_shield_originals=eff_expose_originals,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None

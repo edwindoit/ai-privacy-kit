@@ -993,16 +993,31 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_desktop_driver_window_has_two_steps_and_a_live_check(self) -> None:
         status = _js_block('name: function () { return "macOS Desktop Driver"; }', "function engineStatus(")
+        self.assertIn("screen_recording_granted", status)
+        self.assertIn("accessibility_granted", status)
         self.assertIn('["Ready", "good"] : ["Needs permission", "ask"]', status)
         self.assertNotIn("Not installed", status)
         window_js = _js_block("var DESKTOP_STEPS = [", "// ---- ")
         self.assertEqual(
-            re.findall(r'\["(Allow [^"]+)", "[^"]+", "(\w+)"\]', window_js),
-            [("Allow Screen Recording", "Privacy_ScreenCapture"), ("Allow Accessibility", "Privacy_Accessibility")],
+            re.findall(r'key: "([^"]+)", field: "([^"]+)", title: "([^"]+)", grantLabel: "([^"]+)", desc: "[^"]+", pane: "(\w+)"', window_js),
+            [
+                ("screen_recording", "screen_recording_granted", "Screen Recording", "Grant Screen Recording", "Privacy_ScreenCapture"),
+                ("accessibility", "accessibility_granted", "Accessibility", "Grant Accessibility", "Privacy_Accessibility"),
+            ],
         )
-        self.assertIn('copyBox(\'open "x-apple.systempreferences:com.apple.preference.security?\' + step[2]', window_js)
+        self.assertIn("grant_target_name", window_js)
+        self.assertIn('request(controlApiBase + "/desktop/request-permission", { permission: step.key })', window_js)
+        self.assertIn('"Granted"', window_js)
+        self.assertIn('"Missing"', window_js)
+        self.assertIn('"Unknown"', window_js)
+        self.assertIn('"Open Settings"', window_js)
+        self.assertIn('"Manual Terminal commands"', window_js)
+        self.assertIn('copyBox(\'open "x-apple.systempreferences:com.apple.preference.security?\' + step.pane', window_js)
         self.assertIn('checkButton("Re-check status"', window_js)
         self.assertIn("macOS update", window_js)
+        self.assertIn("from another device", window_js)
+        for forbidden_dom in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
+            self.assertNotIn(forbidden_dom, window_js)
         self.assertIn("loadCapabilities().catch(showError)", _js_block("function checkButton(", "// ---- Desktop driver"))
         self.assertIn('request(controlApiBase + "/capabilities")', _js_block("function loadCapabilities() {", "function projectLink("))
 
@@ -1555,8 +1570,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_demo_shows_the_desktop_driver_before_and_after_setup(self) -> None:
         caps = _page_payload(self.demo)["control_state"]["capabilities"]
-        self.assertFalse(caps["desktop_driver"]["available"])
-        self.assertIn("desktop_driver", _js_block("function demoAnswer(", "// ---- Page ----"))
+        dd = caps["desktop_driver"]
+        self.assertFalse(dd["available"])
+        self.assertFalse(dd["screen_recording_granted"])
+        self.assertFalse(dd["accessibility_granted"])
+        self.assertEqual(dd["grant_target_name"], "Python")
+        self.assertTrue(dd["can_request_permission"])
+        demo_js = _js_block("function demoAnswer(", "// ---- Page ----")
+        self.assertIn("desktop_driver", demo_js)
+        self.assertIn('"/desktop/request-permission"', demo_js)
 
     def test_phase2_phase3_controls_and_v24_polish_invariants(self) -> None:
         # 1. Advanced -> Safety & history has the 3 new pseudonym security controls

@@ -4821,9 +4821,21 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
 
             # Desktop driver metadata (allowlisted keys only)
             dd = caps["desktop_driver"]
-            self.assertEqual(set(dd.keys()), {"available", "name", "permissions_hint"})
+            self.assertEqual(
+                set(dd.keys()),
+                {
+                    "available",
+                    "name",
+                    "permissions_hint",
+                    "screen_recording_granted",
+                    "accessibility_granted",
+                    "grant_target_name",
+                    "can_request_permission",
+                },
+            )
             self.assertTrue(dd["available"])
             self.assertEqual(dd["name"], "macOS Accessibility + Local Vision")
+            self.assertNotIn("secret_path", dd)
 
             # Web search metadata
             self.assertEqual(
@@ -7185,6 +7197,493 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 finally:
                     srv._state.proposals_lock = orig_prop_lock
                     srv._state.mirrors_lock = orig_mir_lock
+
+    def test_desktop_grant_target_sanitization_and_detection(self) -> None:
+        import plistlib
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        # Path stripping, .app suffix trimming, character allowlist, and length cap
+        self.assertEqual(
+            proxy_mod._sanitize_grant_target_name("/opt/homebrew/Cellar/python/3.12/Resources/Python.app"),
+            "Python",
+        )
+        self.assertEqual(
+            proxy_mod._sanitize_grant_target_name(
+                "/opt/homebrew/Cellar/python/3.12/Resources/Python.app/Contents/MacOS/Python"
+            ),
+            "Python",
+        )
+        self.assertEqual(
+            proxy_mod._sanitize_grant_target_name("/Applications/iTerm.app/Contents/MacOS/iTerm2"),
+            "iTerm",
+        )
+        self.assertEqual(proxy_mod._sanitize_grant_target_name("Visual Studio Code.app"), "Visual Studio Code")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name("Terminal"), "Terminal")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name("../../etc/passwd"), "passwd")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name(".."), "")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name("   "), "")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name(None), "")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name(123), "")
+        self.assertEqual(proxy_mod._sanitize_grant_target_name(True), "")
+        self.assertEqual(len(proxy_mod._sanitize_grant_target_name("A" * 100)), 64)
+        scrubbed_xss = proxy_mod._sanitize_grant_target_name("App<script>alert(1)</script>")
+        self.assertNotIn("<", scrubbed_xss)
+        self.assertNotIn(">", scrubbed_xss)
+        self.assertNotIn("/", scrubbed_xss)
+
+        # Detection inside a synthetic .app bundle reads CFBundleDisplayName / CFBundleName
+        app_bin = self.root / "DemoRunner.app" / "Contents" / "MacOS" / "runner"
+        app_bin.parent.mkdir(parents=True, exist_ok=True)
+        app_bin.write_bytes(b"")
+        plist_path = self.root / "DemoRunner.app" / "Contents" / "Info.plist"
+        plist_path.write_bytes(plistlib.dumps({"CFBundleDisplayName": "Privacy Runner", "CFBundleName": "Fallback"}))
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(sys, "executable", str(app_bin)):
+            self.assertEqual(proxy_mod._detect_macos_grant_target_name(), "Privacy Runner")
+
+        plist_path.write_bytes(plistlib.dumps({"CFBundleName": "BundleShort"}))
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(sys, "executable", str(app_bin)):
+            self.assertEqual(proxy_mod._detect_macos_grant_target_name(), "BundleShort")
+
+        # Standalone python3.12 maps cleanly to "Python"
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(sys, "executable", "/opt/bin/python3.12"):
+            self.assertEqual(proxy_mod._detect_macos_grant_target_name(), "Python")
+
+        # Non-macOS returns empty string
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(proxy_mod._detect_macos_grant_target_name(), "")
+
+    def test_desktop_permission_request_endpoint_guards_validation_and_callback(self) -> None:
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        calls: list[str] = []
+
+        def _ok_request_fn(permission: str) -> dict[str, Any]:
+            calls.append(permission)
+            return {
+                "ok": True,
+                "permission": permission,
+                "prompted": True,
+                "opened_settings": True,
+                "already_granted": False,
+                "screen_recording_granted": permission == "screen_recording",
+                "accessibility_granted": permission == "accessibility",
+                "grant_target_name": "/opt/private/profile/bin/CustomHost.app/Contents/MacOS/CustomHost",
+                "secret_raw_path": "/opt/private/profile/secret.db",
+                "stderr": "raw stderr should never leak",
+            }
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "desk_perm_cb.jsonl",
+            desktop_permission_request_fn=_ok_request_fn,
+        )
+        with PrivacyProxyServer(
+            cfg,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "name": "macOS Desktop Driver",
+                "permissions_hint": "Allow permissions",
+                "screen_recording_granted": True,
+                "accessibility_granted": False,
+                "grant_target_name": "/opt/private/profile/apps/Runner.app/Contents/MacOS/Runner",
+            },
+        ) as srv:
+            # Capabilities computes truthful available=False and strips path from grant_target_name
+            st_cap, _, raw_cap = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st_cap, 200)
+            dd = json.loads(raw_cap.decode("utf-8"))["desktop_driver"]
+            self.assertFalse(dd["available"])
+            self.assertTrue(dd["screen_recording_granted"])
+            self.assertFalse(dd["accessibility_granted"])
+            self.assertEqual(dd["grant_target_name"], "Runner")
+            self.assertTrue(dd["can_request_permission"])
+            self.assertNotIn("/opt/private", raw_cap.decode("utf-8"))
+
+            # GET -> 405 Allow: POST
+            st_405, hdrs_405, _ = _http_raw_request(
+                "127.0.0.1", srv.port, "GET", "/v1/control/desktop/request-permission"
+            )
+            self.assertEqual(st_405, 405)
+            self.assertEqual(hdrs_405.get("allow"), "POST")
+
+            # Missing control token -> 403
+            st_403, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/desktop/request-permission",
+                headers={"Content-Type": "application/json"},
+                body=b'{"permission":"screen_recording"}',
+            )
+            self.assertEqual(st_403, 403)
+
+            # Non-loopback forwarded request -> 403 loopback_only
+            st_fwd, _, raw_fwd = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/desktop/request-permission",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "X-Forwarded-For": "100.64.0.25",
+                },
+                body=b'{"permission":"screen_recording"}',
+            )
+            self.assertEqual(st_fwd, 403)
+            self.assertEqual(json.loads(raw_fwd.decode("utf-8"))["error"]["code"], "loopback_only")
+
+            # Wrong Content-Type -> 415
+            st_415, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/desktop/request-permission",
+                headers={
+                    "Content-Type": "text/plain",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+                body=b'{"permission":"screen_recording"}',
+            )
+            self.assertEqual(st_415, 415)
+
+            hdrs = {
+                "Content-Type": "application/json",
+                "X-Privacy-Control-Token": srv.control_token,
+            }
+
+            # Reject unknown keys and disallowed permission values -> 400 invalid_permission
+            for bad_body in (
+                {"permission": "screen_recording", "extra": True},
+                {"permission": "camera"},
+                {"permission": ""},
+                {},
+                {"permission": 123},
+            ):
+                st_bad, _, raw_bad = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/desktop/request-permission",
+                    headers=hdrs,
+                    body=json.dumps(bad_body).encode("utf-8"),
+                )
+                self.assertEqual(st_bad, 400, bad_body)
+                self.assertEqual(json.loads(raw_bad.decode("utf-8"))["error"]["code"], "invalid_permission")
+
+            # Valid POST invokes callback and strictly sanitizes response
+            st_ok, _, raw_ok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/desktop/request-permission",
+                headers=hdrs,
+                body=json.dumps({"permission": "screen_recording"}).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200)
+            body_text = raw_ok.decode("utf-8")
+            parsed = json.loads(body_text)
+            self.assertEqual(
+                parsed,
+                {
+                    "ok": True,
+                    "permission": "screen_recording",
+                    "prompted": True,
+                    "opened_settings": True,
+                    "already_granted": False,
+                    "screen_recording_granted": True,
+                    "accessibility_granted": False,
+                    "grant_target_name": "CustomHost",
+                },
+            )
+            self.assertNotIn("secret_raw_path", body_text)
+            self.assertNotIn("raw stderr", body_text)
+            self.assertNotIn("/opt/private", body_text)
+            self.assertEqual(calls, ["screen_recording"])
+
+        # Callback raising exception fails closed -> 503 with zero raw exception/path leakage
+        def _boom_fn(permission: str) -> dict[str, Any]:
+            raise RuntimeError("boom at /opt/private/profile/secret.py")
+
+        cfg_boom = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "desk_perm_boom.jsonl",
+            desktop_permission_request_fn=_boom_fn,
+        )
+        with PrivacyProxyServer(
+            cfg_boom,
+            browser_driver_available=False,
+            desktop_driver_info_provider=lambda: {
+                "screen_recording_granted": True,
+                "accessibility_granted": True,
+                "grant_target_name": "Python",
+            },
+        ) as srv_boom:
+            st_c2, _, raw_c2 = _http_raw_request("127.0.0.1", srv_boom.port, "GET", "/v1/control/capabilities")
+            self.assertEqual(st_c2, 200)
+            self.assertTrue(json.loads(raw_c2.decode("utf-8"))["desktop_driver"]["available"])
+
+            st_503, _, raw_503 = _http_raw_request(
+                "127.0.0.1",
+                srv_boom.port,
+                "POST",
+                "/v1/control/desktop/request-permission",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv_boom.control_token,
+                },
+                body=json.dumps({"permission": "accessibility"}).encode("utf-8"),
+            )
+            self.assertEqual(st_503, 503)
+            err_text = raw_503.decode("utf-8")
+            self.assertEqual(json.loads(err_text)["error"]["code"], "desktop_permission_request_failed")
+            self.assertNotIn("/opt/private", err_text)
+            self.assertNotIn("secret.py", err_text)
+
+        # Non-macOS without callback returns 400 desktop_permission_unsupported & can_request_permission=False
+        cfg_plain = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root.resolve() / "desk_perm_linux.jsonl")
+        with PrivacyProxyServer(cfg_plain, browser_driver_available=False) as srv_lin:
+            with mock.patch.object(sys, "platform", "linux"):
+                st_cl, _, raw_cl = _http_raw_request("127.0.0.1", srv_lin.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_cl, 200)
+                dd_lin = json.loads(raw_cl.decode("utf-8"))["desktop_driver"]
+                self.assertFalse(dd_lin["available"])
+                self.assertIsNone(dd_lin["screen_recording_granted"])
+                self.assertIsNone(dd_lin["accessibility_granted"])
+                self.assertEqual(dd_lin["grant_target_name"], "")
+                self.assertFalse(dd_lin["can_request_permission"])
+
+                st_400, _, raw_400 = _http_raw_request(
+                    "127.0.0.1",
+                    srv_lin.port,
+                    "POST",
+                    "/v1/control/desktop/request-permission",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv_lin.control_token,
+                    },
+                    body=json.dumps({"permission": "screen_recording"}).encode("utf-8"),
+                )
+                self.assertEqual(st_400, 400)
+                err_lin = json.loads(raw_400.decode("utf-8"))["error"]
+                self.assertEqual(err_lin["code"], "desktop_permission_unsupported")
+                self.assertIn("macOS", err_lin["message"])
+
+    def test_macos_native_permission_probe_and_request_fully_mocked_zero_popups(self) -> None:
+        import subprocess
+        import types
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        # Invalid permission always raises ValueError before touching OS APIs
+        with self.assertRaises(ValueError):
+            proxy_mod._request_macos_desktop_permission("microphone")
+
+        state = {
+            "sr": False,
+            "ax": False,
+            "sr_preflight_calls": 0,
+            "sr_request_calls": 0,
+            "ax_trusted_calls": 0,
+            "ax_with_opts_calls": 0,
+            "cf_dict_create_calls": 0,
+            "cf_release_refs": [],
+            "ax_raise": False,
+        }
+
+        class _FakeVoidPMeta(type):
+            def __mul__(cls, count: int) -> Any:
+                return lambda *args: list(args)
+
+            def __rmul__(cls, count: int) -> Any:
+                return lambda *args: list(args)
+
+        class _FakeVoidP(metaclass=_FakeVoidPMeta):
+            def __init__(self, value: Any = None) -> None:
+                self.value = value
+
+            @classmethod
+            def in_dll(cls, lib: Any, sym: str) -> "_FakeVoidP":
+                return cls(f"sym:{sym}")
+
+        class _FakeByte:
+            @classmethod
+            def in_dll(cls, lib: Any, sym: str) -> str:
+                return f"cb:{sym}"
+
+        def _cg_preflight() -> bool:
+            state["sr_preflight_calls"] += 1
+            return bool(state["sr"])
+
+        def _cg_request() -> bool:
+            state["sr_request_calls"] += 1
+            return bool(state["sr"])
+
+        def _ax_trusted() -> bool:
+            state["ax_trusted_calls"] += 1
+            return bool(state["ax"])
+
+        def _ax_with_opts(opts_ref: Any) -> bool:
+            state["ax_with_opts_calls"] += 1
+            if state["ax_raise"]:
+                raise RuntimeError("simulated ax failure")
+            return bool(state["ax"])
+
+        def _cf_dict_create(alloc: Any, keys: Any, vals: Any, count: int, kcb: Any, vcb: Any) -> int:
+            state["cf_dict_create_calls"] += 1
+            assert count == 1
+            assert keys == ["sym:kAXTrustedCheckOptionPrompt"]
+            assert vals == ["sym:kCFBooleanTrue"]
+            return 0xCAFEBABE
+
+        def _cf_release(ref: Any) -> None:
+            state["cf_release_refs"].append(ref)
+
+        fake_cg = types.SimpleNamespace(
+            CGPreflightScreenCaptureAccess=_cg_preflight,
+            CGRequestScreenCaptureAccess=_cg_request,
+        )
+        fake_ax = types.SimpleNamespace(
+            AXIsProcessTrusted=_ax_trusted,
+            AXIsProcessTrustedWithOptions=_ax_with_opts,
+        )
+        fake_cf = types.SimpleNamespace(
+            CFDictionaryCreate=_cf_dict_create,
+            CFRelease=_cf_release,
+        )
+
+        def _fake_cdll(path: str) -> Any:
+            if "CoreGraphics" in path:
+                return fake_cg
+            if "ApplicationServices" in path:
+                return fake_ax
+            if "CoreFoundation" in path:
+                return fake_cf
+            raise OSError(f"unexpected dylib {path}")
+
+        fake_ctypes = types.SimpleNamespace(
+            CDLL=_fake_cdll,
+            c_bool=bool,
+            c_ssize_t=int,
+            c_void_p=_FakeVoidP,
+            c_byte=_FakeByte,
+            POINTER=lambda x: x,
+            addressof=lambda x: x,
+        )
+
+        popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        class _FakeProc:
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        def _fake_popen(argv: list[str], **kwargs: Any) -> _FakeProc:
+            popen_calls.append((list(argv), dict(kwargs)))
+            return _FakeProc()
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(proxy_mod, "ctypes", fake_ctypes),
+            mock.patch.object(proxy_mod.subprocess, "Popen", side_effect=_fake_popen),
+            mock.patch.object(proxy_mod, "_detect_macos_grant_target_name", return_value="Python"),
+        ):
+            # 1. Read-only probe NEVER triggers prompt APIs or /usr/bin/open
+            probe = proxy_mod._probe_macos_desktop_permissions()
+            self.assertEqual(
+                probe,
+                {
+                    "screen_recording_granted": False,
+                    "accessibility_granted": False,
+                    "grant_target_name": "Python",
+                },
+            )
+            self.assertEqual(state["sr_preflight_calls"], 1)
+            self.assertEqual(state["ax_trusted_calls"], 1)
+            self.assertEqual(state["sr_request_calls"], 0)
+            self.assertEqual(state["ax_with_opts_calls"], 0)
+            self.assertEqual(popen_calls, [])
+
+            # 2. Screen Recording request triggers CGRequestScreenCaptureAccess + /usr/bin/open
+            res_sr = proxy_mod._request_macos_desktop_permission("screen_recording")
+            self.assertTrue(res_sr["ok"])
+            self.assertEqual(res_sr["permission"], "screen_recording")
+            self.assertTrue(res_sr["prompted"])
+            self.assertTrue(res_sr["opened_settings"])
+            self.assertFalse(res_sr["already_granted"])
+            self.assertEqual(state["sr_request_calls"], 1)
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(
+                popen_calls[0][0],
+                [
+                    "/usr/bin/open",
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                ],
+            )
+            self.assertEqual(popen_calls[0][1]["stdin"], subprocess.DEVNULL)
+            self.assertEqual(popen_calls[0][1]["stdout"], subprocess.DEVNULL)
+            self.assertEqual(popen_calls[0][1]["stderr"], subprocess.DEVNULL)
+            self.assertTrue(popen_calls[0][1]["start_new_session"])
+
+            # 3. Accessibility request creates CFDictionary, calls AXIsProcessTrustedWithOptions, and calls CFRelease
+            res_ax = proxy_mod._request_macos_desktop_permission("accessibility")
+            self.assertTrue(res_ax["ok"])
+            self.assertEqual(res_ax["permission"], "accessibility")
+            self.assertTrue(res_ax["prompted"])
+            self.assertTrue(res_ax["opened_settings"])
+            self.assertFalse(res_ax["already_granted"])
+            self.assertEqual(state["cf_dict_create_calls"], 1)
+            self.assertEqual(state["ax_with_opts_calls"], 1)
+            self.assertEqual(state["cf_release_refs"], [0xCAFEBABE])
+            self.assertEqual(
+                popen_calls[1][0],
+                [
+                    "/usr/bin/open",
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                ],
+            )
+
+            # 4. CFRelease is still called in finally even when AXIsProcessTrustedWithOptions raises
+            state["ax_raise"] = True
+            with self.assertRaises(RuntimeError):
+                proxy_mod._request_macos_desktop_permission("accessibility")
+            self.assertEqual(state["cf_release_refs"], [0xCAFEBABE, 0xCAFEBABE])
+            state["ax_raise"] = False
+
+            # 5. When already granted, skips prompt and still opens System Settings
+            state["sr"] = True
+            sr_before = state["sr_request_calls"]
+            res_sr2 = proxy_mod._request_macos_desktop_permission("screen_recording")
+            self.assertFalse(res_sr2["prompted"])
+            self.assertTrue(res_sr2["already_granted"])
+            self.assertTrue(res_sr2["opened_settings"])
+            self.assertTrue(res_sr2["screen_recording_granted"])
+            self.assertEqual(state["sr_request_calls"], sr_before)
+
+            # 6. End-to-end HTTP POST with default macOS path (no custom callback)
+            cfg_mac = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=self.root / "desk_perm_mac.jsonl")
+            with PrivacyProxyServer(cfg_mac, browser_driver_available=False) as srv_mac:
+                st_http, _, raw_http = _http_raw_request(
+                    "127.0.0.1",
+                    srv_mac.port,
+                    "POST",
+                    "/v1/control/desktop/request-permission",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv_mac.control_token,
+                    },
+                    body=json.dumps({"permission": "accessibility"}).encode("utf-8"),
+                )
+                self.assertEqual(st_http, 200)
+                resp = json.loads(raw_http.decode("utf-8"))
+                self.assertTrue(resp["ok"])
+                self.assertEqual(resp["permission"], "accessibility")
+                self.assertTrue(resp["prompted"])
+                self.assertTrue(resp["opened_settings"])
+                self.assertEqual(resp["grant_target_name"], "Python")
 
 
 if __name__ == "__main__":
