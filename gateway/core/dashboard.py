@@ -39,6 +39,8 @@ from .telemetry import (
     open_parent_dir_nofollow,
     sanitize_audit_text,
     sanitize_error_code,
+    sanitize_tool_decisions,
+    sanitize_tool_sink_decisions,
 )
 
 DASHBOARD_SCHEMA_VERSION = "privacy_dashboard.v1"
@@ -82,6 +84,8 @@ _BLOCK_REASON_LABELS: dict[str, str] = {
     "approval_not_found": "Approval Expired or Unknown",
     "invalid_vault_target_model": "Disallowed Target Model Blocked",
     "strict_tier_blocked": "Sensitive File Kept from the Cloud",
+    "image_policy_blocked": "Image Stopped by Privacy Policy",
+    "remote_image_url_blocked": "Remote Image Link Stopped",
 }
 
 
@@ -240,6 +244,7 @@ def compute_dashboard_analytics(
     by_provider: Counter[str] = Counter()
     by_product: Counter[str] = Counter()
     by_verdict: Counter[str] = Counter()
+    tool_sink_totals: Counter[str] = Counter()
 
     daily_map: dict[str, dict[str, int]] = defaultdict(
         lambda: {
@@ -269,6 +274,10 @@ def compute_dashboard_analytics(
     total_table_rows_kept_local = 0
     total_private_messages_filtered = 0
     total_custom_stripped = 0
+    total_tool_calls = 0
+    total_tool_calls_restored = 0
+    total_tool_calls_kept_masked = 0
+    total_images_processed_local = 0
     leak_guard_failures = 0
 
     events_chronological: list[dict[str, Any]] = []
@@ -331,6 +340,19 @@ def compute_dashboard_analytics(
         total_private_messages_filtered += details["private_messages_filtered"]
         total_bytes_outbound += bytes_outbound
         total_actual_cost_usd += actual_cost
+
+        ev_tool_total = _safe_int(item.get("tool_calls_total", 0))
+        ev_tool_restored = _safe_int(item.get("tool_calls_restored", 0))
+        ev_tool_kept = _safe_int(item.get("tool_calls_kept_masked", 0))
+        ev_tool_sinks = sanitize_tool_sink_decisions(item.get("tool_sink_decisions"))
+        ev_images_local = _safe_int(item.get("images_processed_local", 0))
+        ev_tool_decisions = sanitize_tool_decisions(item.get("tool_decisions"))
+        total_tool_calls += ev_tool_total
+        total_tool_calls_restored += ev_tool_restored
+        total_tool_calls_kept_masked += ev_tool_kept
+        total_images_processed_local += ev_images_local
+        for dec_k, dec_v in ev_tool_sinks.items():
+            tool_sink_totals[dec_k] += dec_v
 
         verdict = _classify_event_verdict(
             status=status,
@@ -402,6 +424,12 @@ def compute_dashboard_analytics(
                 "items_protected": items_protected,
                 "table_rows_kept_local": details["table_rows_kept_local"],
                 "private_messages_filtered": details["private_messages_filtered"],
+                "tool_calls_total": ev_tool_total,
+                "tool_calls_restored": ev_tool_restored,
+                "tool_calls_kept_masked": ev_tool_kept,
+                "tool_sink_decisions": ev_tool_sinks,
+                "images_processed_local": ev_images_local,
+                "tool_decisions": ev_tool_decisions,
                 "warnings": warnings,
                 "blocked_tiers": blocked_tiers,
                 "summary": summary,
@@ -460,6 +488,10 @@ def compute_dashboard_analytics(
             "custom_stripped_total": total_custom_stripped,
             "table_rows_kept_local": total_table_rows_kept_local,
             "private_messages_filtered": total_private_messages_filtered,
+            "tool_calls_total": total_tool_calls,
+            "tool_calls_restored": total_tool_calls_restored,
+            "tool_calls_kept_masked": total_tool_calls_kept_masked,
+            "images_processed_local": total_images_processed_local,
             "total_bytes_outbound": total_bytes_outbound,
             "total_actual_cost_usd": round(total_actual_cost_usd, 6),
             "local_protection_pct": local_protection_pct,
@@ -471,6 +503,7 @@ def compute_dashboard_analytics(
         },
         "permanently_removed_by_type": dict(perm_totals.most_common()),
         "reversibly_masked_by_type": dict(rev_totals.most_common()),
+        "tool_sink_decisions": dict(tool_sink_totals.most_common()),
         "block_reasons": block_reasons_list,
         "by_verdict": dict(by_verdict),
         "by_tier": dict(by_tier.most_common()),
@@ -1325,6 +1358,8 @@ def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
                 "model": _text(event.get("model"), 64),
                 "bytes_outbound": _safe_int(event.get("bytes_outbound")),
                 "hidden_items": norm_items,
+                "tool_decisions": sanitize_tool_decisions(event.get("tool_decisions")),
+                "images_processed_local": _safe_int(event.get("images_processed_local")),
             }
         )
     return events
@@ -4858,6 +4893,54 @@ _DASHBOARD_JS = r"""
   }
   function firstOf(obj, keys) { for (var i = 0; i < keys.length; i += 1) if (obj[keys[i]] !== undefined && obj[keys[i]] !== null && obj[keys[i]] !== "") return obj[keys[i]]; }
 
+  var TOOL_DECISION_WORDS = Object.assign(Object.create(null), {
+    restored: "restored",
+    no_placeholders: "no placeholders",
+    kept_masked_network_guard: "kept masked (network guard)",
+    kept_masked_shell_evasion_guard: "kept masked (shell guard)",
+    kept_masked_unsafe_shell_context: "kept masked (unsafe shell)",
+    kept_masked_unknown_tool: "kept masked (unknown tool)",
+    kept_masked_mcp_provenance: "kept masked (MCP provenance)",
+    kept_masked_invalid_json: "kept masked (invalid JSON)",
+    kept_masked_truncated_stream: "kept masked (truncated)"
+  });
+  function normalizeToolDecisions(raw) {
+    return (Array.isArray(raw) ? raw : []).filter(function (d) { return d && typeof d === "object" && d.tool_name; }).slice(0, 64).map(function (d) {
+      return {
+        tool_name: String(d.tool_name || ""),
+        decision: String(d.decision || "unknown"),
+        sink_policy: d.sink_policy === "full" ? "full" : "none",
+        restored_count: Math.max(0, Number(d.restored_count) || 0),
+        blocked_count: Math.max(0, Number(d.blocked_count) || 0)
+      };
+    });
+  }
+  function toolDecisionLabel(code) {
+    var k = String(code || "unknown");
+    return has(TOOL_DECISION_WORDS, k) ? TOOL_DECISION_WORDS[k] : k.replace(/_/g, " ");
+  }
+  function toolRestoreSummary(obj) {
+    var total = Math.max(0, Number(obj.toolCallsTotal !== undefined ? obj.toolCallsTotal : obj.tool_calls_total) || 0);
+    var restored = Math.max(0, Number(obj.toolCallsRestored !== undefined ? obj.toolCallsRestored : obj.tool_calls_restored) || 0);
+    var kept = Math.max(0, Number(obj.toolCallsKeptMasked !== undefined ? obj.toolCallsKeptMasked : obj.tool_calls_kept_masked) || 0);
+    if (!total && !restored && !kept) return "";
+    var parts = [];
+    if (restored) parts.push(plural(restored, "tool call", "tool calls") + " restored");
+    if (kept) parts.push((restored ? fmtNum(kept) : plural(kept, "tool call", "tool calls")) + " kept masked");
+    if (!parts.length && total) parts.push(plural(total, "tool call", "tool calls"));
+    return parts.join(" \u00b7 ");
+  }
+  function localImageSummary(count) {
+    var n = Math.max(0, Number(count) || 0);
+    return n > 0 ? plural(n, "local image OCR", "local images OCR") : "";
+  }
+  function toolDecisionTags(decisions) {
+    return normalizeToolDecisions(decisions).map(function (d) {
+      var cls = d.decision.indexOf("kept_masked_") === 0 ? "perm" : (d.decision === "restored" ? "rev" : "");
+      return el("span", { class: "etag" + (cls ? " " + cls : ""), "data-tool-decision": d.decision, text: d.tool_name + ": " + toolDecisionLabel(d.decision) });
+    });
+  }
+
   // One request in one shape, from the audit log, the local shield log, or the gateway's own threads.
   function normalizeTurn(ev, facts) {
     var hidden = hiddenList(ev.hidden_items), perm = firstOf(ev, ["permanently_removed", "permanently_removed_counts"]), rev = firstOf(ev, ["reversibly_masked", "reversibly_masked_counts"]), more = facts[ev.trace_id] || {};
@@ -4865,10 +4948,20 @@ _DASHBOARD_JS = r"""
     if (!rev || typeof rev !== "object") rev = countItems(hidden, "masked");
     var bytes = Number(firstOf(ev, ["bytes_outbound", "bytes"]) || 0), latency = firstOf(ev, ["latency_ms"]);
     if (latency === undefined) latency = more.latency_ms;
+    var tDecs = normalizeToolDecisions(Array.isArray(ev.tool_decisions) && ev.tool_decisions.length ? ev.tool_decisions : more.tool_decisions);
+    var tTotal = Math.max(Number(firstOf(ev, ["tool_calls_total"]) || more.tool_calls_total || 0), tDecs.length);
+    var tRestored = Number(firstOf(ev, ["tool_calls_restored"]) || more.tool_calls_restored || 0);
+    var tKept = Number(firstOf(ev, ["tool_calls_kept_masked"]) || more.tool_calls_kept_masked || 0);
+    if (!tRestored && !tKept && tDecs.length) {
+      tRestored = tDecs.filter(function (d) { return d.restored_count > 0; }).length;
+      tKept = tDecs.filter(function (d) { return d.decision.indexOf("kept_masked_") === 0; }).length;
+    }
+    var imgLocal = Number(firstOf(ev, ["images_processed_local"]) || more.images_processed_local || 0);
     return {
       trace: String(firstOf(ev, ["trace_id", "event_id"]) || ""), time: String(firstOf(ev, ["timestamp", "created_at"]) || ""), model: String(firstOf(ev, ["model", "selected_model"]) || more.selected_model || ""),
       verdict: String(ev.verdict || (bytes ? "airlock_cloud" : "kept_local")), bytes: bytes, latency: latency, product: String(ev.product || ""), summary: plain(ev.summary || ev.kept_local_summary || ev.status),
       items: Math.max(Number(ev.items_protected || 0), sum(perm) + sum(rev)), rows: Number(firstOf(ev, ["table_rows_kept_local"]) || more.table_rows_kept_local || 0), messages: Number(firstOf(ev, ["private_messages_filtered"]) || more.private_messages_filtered || 0),
+      toolCallsTotal: tTotal, toolCallsRestored: tRestored, toolCallsKeptMasked: tKept, imagesLocal: imgLocal, toolDecisions: tDecs,
       level: [ev.sensitivity, more.sensitivity].filter(function (v) { return has(LEVEL_WORDS, v); })[0] || "", gate: String(ev.gate_action || more.gate_action || ""),
       question: String(ev.question || ""), code: String(ev.error_code || more.error_code || ""), leakOk: ev.leak_guard_passed !== false, perm: perm, rev: rev, hidden: hidden, tool: String(ev.tool_name || ""), calls: ev.tool_name ? [ev] : (Array.isArray(ev.tool_calls) ? ev.tool_calls : []), group: String(firstOf(ev, ["thread_key", "thread_id", "session_id"]) || "")
     };
@@ -4898,7 +4991,7 @@ _DASHBOARD_JS = r"""
     // A tool call is shown in its own list, so it is a turn only when the thread holds nothing else.
     if (requests.length) turns = requests;
     turns.sort(function (a, b) { return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
-    var last = turns[turns.length - 1] || {}, perm = {}, rev = {}, models = [], leakOk = true, bytes = 0, items = 0, rows = 0, messages = 0;
+    var last = turns[turns.length - 1] || {}, perm = {}, rev = {}, models = [], leakOk = true, bytes = 0, items = 0, rows = 0, messages = 0, toolCallsTotal = 0, toolCallsRestored = 0, toolCallsKeptMasked = 0, imagesLocal = 0, toolDecisions = [];
     turns.forEach(function (t) {
       Object.keys(t.perm).forEach(function (k) { perm[k] = (perm[k] || 0) + Number(t.perm[k] || 0); });
       Object.keys(t.rev).forEach(function (k) { rev[k] = (rev[k] || 0) + Number(t.rev[k] || 0); });
@@ -4908,7 +5001,17 @@ _DASHBOARD_JS = r"""
       items += t.items;
       rows += t.rows;
       messages += t.messages;
+      toolCallsTotal += t.toolCallsTotal || 0;
+      toolCallsRestored += t.toolCallsRestored || 0;
+      toolCallsKeptMasked += t.toolCallsKeptMasked || 0;
+      imagesLocal += t.imagesLocal || 0;
+      if (Array.isArray(t.toolDecisions) && t.toolDecisions.length) toolDecisions = toolDecisions.concat(t.toolDecisions);
     });
+    if (Array.isArray(given.tool_decisions) && given.tool_decisions.length) toolDecisions = normalizeToolDecisions(given.tool_decisions);
+    toolCallsTotal = Math.max(Number(given.tool_calls_total || 0), toolCallsTotal, toolDecisions.length);
+    toolCallsRestored = Math.max(Number(given.tool_calls_restored || 0), toolCallsRestored);
+    toolCallsKeptMasked = Math.max(Number(given.tool_calls_kept_masked || 0), toolCallsKeptMasked);
+    imagesLocal = Math.max(Number(given.images_processed_local || 0), imagesLocal);
     bytes = Math.max(Number(firstOf(given, ["total_bytes_outbound"]) || bytes), calls.reduce(function (n, c) { return n + (c.bytes || 0); }, 0));
     perm = firstOf(given, ["permanently_removed", "permanently_removed_counts"]) || perm;
     rev = firstOf(given, ["reversibly_masked", "reversibly_masked_counts"]) || rev;
@@ -4927,6 +5030,7 @@ _DASHBOARD_JS = r"""
       start: String(given.started_at || (turns[0] || {}).time || ""), last: String(given.last_at || last.time || ""), count: Number(firstOf(given, ["request_count", "turn_count"]) || turns.length),
       bytes: bytes, calls: calls, perm: perm, rev: rev, items: Number(given.total_items_protected || 0) || Math.max(items, sum(perm) + sum(rev)),
       rows: Number(given.table_rows_kept_local || 0) || rows, messages: Number(given.private_messages_filtered || 0) || messages, level: level,
+      toolCallsTotal: toolCallsTotal, toolCallsRestored: toolCallsRestored, toolCallsKeptMasked: toolCallsKeptMasked, imagesLocal: imagesLocal, toolDecisions: toolDecisions,
       models: textList(given.models).length ? textList(given.models) : models, product: prod, leakOk: given.leak_guard_passed === undefined ? leakOk : given.leak_guard_passed !== false, turns: turns
     };
   }
@@ -4946,7 +5050,11 @@ _DASHBOARD_JS = r"""
       var turns = audit.map(function (ev) {
         var match = shield[ev.trace_id];
         if (match) used[ev.trace_id] = true;
-        return turn(match ? Object.assign({}, ev, { hidden_items: match.hidden_items }) : ev);
+        return turn(match ? Object.assign({}, ev, {
+          hidden_items: match.hidden_items,
+          tool_decisions: Array.isArray(ev.tool_decisions) && ev.tool_decisions.length ? ev.tool_decisions : match.tool_decisions,
+          images_processed_local: Math.max(Number(ev.images_processed_local || 0), Number(match.images_processed_local || 0))
+        }) : ev);
       }).concat((state.shield_events || []).filter(function (ev) { return !used[ev.event_id]; }).map(turn));
       turns.sort(function (a, b) { return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
       turns.forEach(function (t) {
@@ -4972,7 +5080,7 @@ _DASHBOARD_JS = r"""
     if (threadFilter === "local" && t.bytes) return false;
     if (threadFilter === "stopped" && !t.turns.some(function (x) { return x.verdict === "blocked" || !x.leakOk; }) && !t.calls.some(function (c) { return c.blocked; })) return false;
     if (!threadSearch) return true;
-    return [t.label, t.key, t.models.join(" "), t.calls.map(function (c) { return c.name + " " + c.kept; }).join(" "), PRODUCT_WORDS[t.product] || t.product, Object.keys(t.perm).concat(Object.keys(t.rev)).map(function (k) { return k + " " + words(k); }).join(" "),
+    return [t.label, t.key, t.models.join(" "), t.calls.map(function (c) { return c.name + " " + c.kept; }).join(" "), (t.toolDecisions || []).map(function (d) { return d.tool_name + " " + d.decision; }).join(" "), PRODUCT_WORDS[t.product] || t.product, Object.keys(t.perm).concat(Object.keys(t.rev)).map(function (k) { return k + " " + words(k); }).join(" "),
       t.turns.map(function (x) { return x.summary + " " + x.trace + " " + x.hidden.map(function (h) { return h.placeholder; }).join(" "); }).join(" ")
     ].join(" ").toLowerCase().indexOf(threadSearch.toLowerCase()) !== -1;
   }
@@ -5095,6 +5203,19 @@ _DASHBOARD_JS = r"""
     ]);
   }
 
+  function toolRestoreSection(t) {
+    var toolSummary = toolRestoreSummary(t), imgSummary = localImageSummary(t.imagesLocal), badges = toolDecisionTags(t.toolDecisions);
+    if (!toolSummary && !imgSummary && !badges.length) return null;
+    var summaryTags = [];
+    if (toolSummary) summaryTags.push(el("span", { class: "etag local-data", text: toolSummary }));
+    if (imgSummary) summaryTags.push(el("span", { class: "etag local-data", text: imgSummary }));
+    return el("section", { "data-part": "tool-restore", "aria-label": "Tool calls and local images" }, [
+      el("h4", { text: "Tool calls & local images" }),
+      summaryTags.length ? el("div", { class: "tags" }, summaryTags) : null,
+      badges.length ? el("div", { class: "tags", style: summaryTags.length ? "margin-top:6px" : "" }, badges) : null
+    ]);
+  }
+
   function threadDetail(t) {
     if (!t) return [el("p", { class: "muted", text: "Select a thread to see what was hidden in it." })];
     var gone = uniqueItems(t, "stripped"), masked = uniqueItems(t, "masked"), nPerm = sum(t.perm), nRev = sum(t.rev), kept = threadRoute(t) === "kept_local", tags = localTags({ messages: t.messages, rows: t.rows });
@@ -5108,6 +5229,7 @@ _DASHBOARD_JS = r"""
       ]),
       kept ? keptBox(t) : null,
       toolCalls(t),
+      toolRestoreSection(t),
       kept ? null : (nPerm || nRev || tags.length ? el("p", { class: "kept-label", text: "Kept on your device (never sent to cloud):" }) : el("p", { class: "muted small", text: noDetails(t) })),
       !kept && tags.length ? el("div", { class: "tags" }, tags) : null,
       !kept && !t.turns.some(function (x) { return x.question; }) && t.turns.length ? el("p", { class: "small", text: t.turns[t.turns.length - 1].summary }) : null,
@@ -5151,13 +5273,20 @@ _DASHBOARD_JS = r"""
     var nodes = [], at = list.scrollTop;
     if (activity.state === "loading" && !threads.length) nodes = [skeleton(), skeleton()];
     shown.slice(0, threadLimit).forEach(function (t) {
-      var now = picked === t;
+      var now = picked === t, toolSum = toolRestoreSummary(t), imgSum = localImageSummary(t.imagesLocal);
       nodes.push(el("button", {
         type: "button", class: "thread", "data-k": "thread:" + t.key, "data-thread": t.key, "aria-expanded": String(now), "aria-controls": "thread-detail",
         onclick: function () { selectedThread = now && narrow() ? "" : t.key; renderThreads(); }
       }, [
         el("b", { text: clip(t.label, 110) }), el("time", { datetime: t.last, text: friendlyTime(t.last) }),
-        el("span", { class: "meta" }, [routeBadge(threadRoute(t)), el("span", { text: !t.items && t.messages ? plural(t.messages, "message", "messages") + " kept local" : (!t.items && t.rows ? plural(t.rows, "row", "rows") + " kept local" : plural(t.items, "item", "items") + " hidden") }), t.count > 1 ? el("span", { text: plural(t.count, "turn", "turns") }) : null, leakBadge(t)])
+        el("span", { class: "meta" }, [
+          routeBadge(threadRoute(t)),
+          el("span", { text: !t.items && t.messages ? plural(t.messages, "message", "messages") + " kept local" : (!t.items && t.rows ? plural(t.rows, "row", "rows") + " kept local" : plural(t.items, "item", "items") + " hidden") }),
+          toolSum ? el("span", { class: "etag local-data", text: toolSum }) : null,
+          imgSum ? el("span", { class: "etag local-data", text: imgSum }) : null,
+          t.count > 1 ? el("span", { text: plural(t.count, "turn", "turns") }) : null,
+          leakBadge(t)
+        ])
       ]));
       if (slim && now) nodes.push(el("div", { class: "thread-detail" }, threadDetail(t)));
     });
@@ -5300,6 +5429,9 @@ _DASHBOARD_JS = r"""
       add(ev.reversibly_masked, "rev");
       if (ev.table_rows_kept_local) tags.push(el("span", { class: "etag local-data", text: plural(ev.table_rows_kept_local, "row", "rows") + " kept here" }));
       if (ev.private_messages_filtered) tags.push(el("span", { class: "etag local-data", text: plural(ev.private_messages_filtered, "message", "messages") + " left out" }));
+      var evToolSum = toolRestoreSummary(ev), evImgSum = localImageSummary(ev.images_processed_local);
+      if (evToolSum) tags.push(el("span", { class: "etag local-data", text: evToolSum }));
+      if (evImgSum) tags.push(el("span", { class: "etag local-data", text: evImgSum }));
       if (!tags.length) tags.push(el("span", { class: "etag", text: ev.error_code || "None" }));
       var open = expandedTrace === ev.trace_id;
       rows.push(el("tr", null, [
@@ -5312,13 +5444,24 @@ _DASHBOARD_JS = r"""
         el("td", { text: plain(ev.summary || ev.status) })
       ]));
       if (open) {
-        rows.push(el("tr", null, el("td", { colspan: "4" }, el("dl", { class: "receipt" }, [
+        var evDecBadges = toolDecisionTags(ev.tool_decisions);
+        var receiptRows = [
           ["Trace ID", ev.trace_id], ["Sensitivity", LEVEL_WORDS[ev.sensitivity] || ev.sensitivity], ["Route and guarantee", (TIER_WORDS[ev.tier] || ev.tier) + ", " + (PROMISE_WORDS[ev.trust_guarantee] || ev.trust_guarantee || "none")],
           ["Model and providers", (ev.selected_model || "none") + ", " + ((ev.providers || []).join(", ") || "none")],
           ["Product and step", product(ev.product) + (ev.gate_action ? ", " + (STEP_WORDS[ev.gate_action] || ev.gate_action) : "")], ["Text sent", fmtBytes(ev.bytes_outbound)], ["Time taken", Math.round(ev.latency_ms || 0) + " ms"],
           ["Stop code", ev.error_code || "none"], ["Leak check", ev.leak_guard_passed ? "Passed" : "Failed, request stopped"],
           ["Notes", [].concat((ev.warnings || []).map(plain), Object.keys(ev.blocked_tiers || {}).map(function (k) { return (TIER_WORDS[k] || k) + ": " + String(ev.blocked_tiers[k]).replace(/_/g, " "); })).join("; ") || "none"]
-        ].map(function (p) { return el("div", null, [el("dt", { text: p[0] }), el("dd", { text: String(p[1] || "-") })]); })))));
+        ].map(function (p) { return el("div", null, [el("dt", { text: p[0] }), el("dd", { text: String(p[1] || "-") })]); });
+        if (evToolSum || evDecBadges.length) {
+          receiptRows.push(el("div", null, [
+            el("dt", { text: "Tool calls" }),
+            el("dd", null, [evToolSum ? el("div", { text: evToolSum }) : null, evDecBadges.length ? el("div", { class: "tags", style: evToolSum ? "margin-top:4px" : "" }, evDecBadges) : null])
+          ]));
+        }
+        if (evImgSum) {
+          receiptRows.push(el("div", null, [el("dt", { text: "Local images" }), el("dd", { text: evImgSum })]));
+        }
+        rows.push(el("tr", null, el("td", { colspan: "4" }, el("dl", { class: "receipt" }, receiptRows))));
       }
     });
     if (!rows.length) rows.push(el("tr", null, el("td", { colspan: "4", class: "muted", text: "No requests match these filters." })));

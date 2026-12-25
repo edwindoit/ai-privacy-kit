@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gateway.core.contracts import (  # noqa: E402
+    AUDIT_SCHEMA_VERSION,
     ContractValidationError,
     FORCED_LOCAL_FALLBACK,
     Preset,
@@ -1075,6 +1076,160 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertFalse(store.get().encrypt_pseudonym_maps)
             after_rb_false = store.rollback()
             self.assertFalse(after_rb_false.encrypt_pseudonym_maps)
+
+    def test_tool_call_and_image_telemetry_sanitization_and_legacy_deserialization(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            audit_path = root / "audit_v2.jsonl"
+            shield_path = root / "shield_v1.json"
+
+            # 1. Legacy audit.jsonl row lacking Layer-B tool/image fields deserializes cleanly with 0 / {} defaults.
+            legacy_row = {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "trace_id": "tr_legacy_001",
+                "timestamp": "2026-12-20T09:00:00Z",
+                "request_id": "req_legacy_001",
+                "pipeline_name": "privacy_proxy_v2",
+                "preset": "safe-frontier",
+                "selected_tier": "tier3a_airlock",
+                "sensitivity": "high",
+                "bytes_outbound": 256,
+                "status": "ok",
+                "leak_guard_passed": True,
+                "entities_masked_counts": {"PERSON": 1},
+            }
+            audit_path.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+
+            ledger = AuditLedger(audit_path)
+            legacy_loaded = ledger.recent(limit=5)
+            self.assertEqual(len(legacy_loaded), 1)
+            self.assertEqual(legacy_loaded[0]["tool_calls_total"], 0)
+            self.assertEqual(legacy_loaded[0]["tool_calls_restored"], 0)
+            self.assertEqual(legacy_loaded[0]["tool_calls_kept_masked"], 0)
+            self.assertEqual(legacy_loaded[0]["tool_sink_decisions"], {})
+            self.assertEqual(legacy_loaded[0]["images_processed_local"], 0)
+
+            # 2. Recording tool-call & local-image metadata persists counts while stripping smuggled args/secrets.
+            decision = RoutingDecision(
+                tier=Tier.TIER_3A_AIRLOCK,
+                preset=Preset.SAFE_FRONTIER,
+                reason="Airlock tool-call turn.",
+                leaves_machine_summary="512 bytes sent after Airlock masking.",
+                fallback_policy=FORCED_LOCAL_FALLBACK,
+                estimated_max_cost_usd=0.01,
+                detected_sensitivity=SensitivityLevel.HIGH,
+                trust_guarantee=TrustGuarantee.PSEUDONYMIZED_FRONTIER,
+                selected_model="frontier-airlock",
+            )
+            rec = build_audit_record(
+                request_id="req_tools_002",
+                routing=decision,
+                outcome="ok",
+                egress_bytes=512,
+                entities_masked_counts={"PERSON": 2},
+                provider_calls_metadata=[
+                    {
+                        "provider_id": "frontier-airlock",
+                        "arguments": '{"secret":"RAW_ARGS_MUST_DROP"}',
+                        "extracted_text": "RAW_OCR_MUST_DROP",
+                    }
+                ],
+            )
+            ledger.record(
+                rec,
+                tool_calls_total=3,
+                tool_calls_restored=2,
+                tool_calls_kept_masked=1,
+                tool_sink_decisions={
+                    "restored": 2,
+                    "kept_masked_network_guard": 1,
+                    "bad_smuggled_str": "RAW_SMUGGLED_PII",  # type: ignore[dict-item]
+                    "INVALID KEY!!": 99,
+                },
+                images_processed_local=1,
+            )
+            raw_jsonl = audit_path.read_text(encoding="utf-8")
+            self.assertNotIn("RAW_ARGS_MUST_DROP", raw_jsonl)
+            self.assertNotIn("RAW_OCR_MUST_DROP", raw_jsonl)
+            self.assertNotIn("RAW_SMUGGLED_PII", raw_jsonl)
+
+            newest = ledger.recent(limit=5)[0]
+            self.assertEqual(newest["tool_calls_total"], 3)
+            self.assertEqual(newest["tool_calls_restored"], 2)
+            self.assertEqual(newest["tool_calls_kept_masked"], 1)
+            self.assertEqual(
+                newest["tool_sink_decisions"],
+                {"restored": 2, "kept_masked_network_guard": 1},
+            )
+            self.assertEqual(newest["images_processed_local"], 1)
+
+            stats = ledger.summary_stats()
+            self.assertEqual(stats["tool_calls_total"], 3)
+            self.assertEqual(stats["tool_calls_restored"], 2)
+            self.assertEqual(stats["tool_calls_kept_masked"], 1)
+            self.assertEqual(stats["images_processed_local"], 1)
+            self.assertEqual(
+                stats["tool_sink_decisions"],
+                {"restored": 2, "kept_masked_network_guard": 1},
+            )
+
+            # 3. LocalShieldEvent & LocalShieldEventLog persist strictly metadata-only tool_decisions + images_processed_local
+            #    and load legacy shield_events.json rows cleanly.
+            legacy_shield = {
+                "schema_version": "local_shield_events.v1",
+                "local_only": True,
+                "max_events": 10,
+                "events": [
+                    {
+                        "event_id": "sh_legacy_1",
+                        "timestamp": "2026-12-20T09:00:00Z",
+                        "product": "connector",
+                        "summary": "Legacy event",
+                        "model": "frontier-airlock",
+                        "bytes_outbound": 100,
+                        "hidden_items": [],
+                    }
+                ],
+            }
+            shield_path.write_text(json.dumps(legacy_shield) + "\n", encoding="utf-8")
+
+            slog = LocalShieldEventLog(max_events=10, path=shield_path)
+            self.assertEqual(len(slog), 1)
+            self.assertEqual(slog.snapshot()[0]["tool_decisions"], [])
+            self.assertEqual(slog.snapshot()[0]["images_processed_local"], 0)
+
+            slog.record(
+                product="connector",
+                summary="Protected 1 item and evaluated 2 tool calls",
+                model="frontier-airlock",
+                bytes_outbound=512,
+                tool_decisions=[
+                    {
+                        "tool_name": "WebFetch",
+                        "canonical_tool_name": "webfetch",
+                        "sink_policy": "none",
+                        "decision": "kept_masked_network_guard",
+                        "restored_count": 0,
+                        "blocked_count": 1,
+                        "mcp_server": None,
+                        "matched_rule": "denied_tool:webfetch",
+                        "arguments": "MUST_NEVER_PERSIST_ARGS",
+                        "restored_arguments_json": "MUST_NEVER_PERSIST_RESTORED",
+                    }
+                ],
+                images_processed_local=2,
+            )
+            disk_shield = shield_path.read_text(encoding="utf-8")
+            self.assertNotIn("MUST_NEVER_PERSIST_ARGS", disk_shield)
+            self.assertNotIn("MUST_NEVER_PERSIST_RESTORED", disk_shield)
+
+            reloaded_slog = LocalShieldEventLog(max_events=10, path=shield_path)
+            top = reloaded_slog.snapshot()[0]
+            self.assertEqual(top["images_processed_local"], 2)
+            self.assertEqual(len(top["tool_decisions"]), 1)
+            self.assertEqual(top["tool_decisions"][0]["tool_name"], "WebFetch")
+            self.assertEqual(top["tool_decisions"][0]["decision"], "kept_masked_network_guard")
+            self.assertNotIn("arguments", top["tool_decisions"][0])
 
 
 if __name__ == "__main__":
