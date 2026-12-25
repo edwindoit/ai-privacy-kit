@@ -137,22 +137,29 @@ class RoundTripModeTests(unittest.TestCase):
         ):
             self.assertNotIn(secret, res.masked_text, f"Leaked {secret!r} in typed_token output")
 
-        # Verify strict session-nonce-bound <<TYPE_<nonce>_N>> grammar.
+        # Verify strict session-nonce-bound <<TYPE_<nonce>_<1000..99999>>> grammar.
         tag = session.vault.session_nonce
         self.assertRegex(tag, r"^[0-9a-f]{6}$")
         tokens = TYPED_TOKEN_RE.findall(res.masked_text)
         self.assertGreaterEqual(len(tokens), 11)
-        self.assertIn(f"<<PERSON_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<EMAIL_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<PHONE_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<NATIONAL_ID_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<IBAN_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<CARD_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<ORG_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<LOC_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<DATE_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<SECRET_{tag}_1>>", res.masked_text)
-        self.assertIn(f"<<AMOUNT_{tag}_1>>", res.masked_text)
+        for lbl in (
+            "PERSON",
+            "EMAIL",
+            "PHONE",
+            "NATIONAL_ID",
+            "IBAN",
+            "CARD",
+            "ORG",
+            "LOC",
+            "DATE",
+            "SECRET",
+            "AMOUNT",
+        ):
+            self.assertRegex(
+                res.masked_text,
+                rf"<<{lbl}_{tag}_[1-9]\d{{3,4}}>>",
+                f"Expected opaque random 1000..99999 token for {lbl}",
+            )
 
         # Percentage must remain untouched.
         self.assertIn("20% earn-out", res.masked_text)
@@ -212,14 +219,16 @@ class RoundTripModeTests(unittest.TestCase):
         self.assertEqual(res.masked_text, res_replay.masked_text)
 
     def test_strict_exact_match_only_and_word_boundaries(self) -> None:
-        # Unbracketed PERSON_<nonce>_1 must NEVER be falsely re-hydrated in typed_token mode.
+        # Unbracketed PERSON_<nonce>_<id> must NEVER be falsely re-hydrated in typed_token mode.
         s_typed = AirlockSession("sess-strict-typed", mode="typed_token")
         s_typed.mask("Contact: Maya Lin (maya.lin@example.org)")
-        tag = s_typed.vault.session_nonce
-        reply = f"Refer to PERSON_{tag}_1 in table, while <<PERSON_{tag}_1>> signed."
+        person_tok = s_typed.vault.lookup_mask("Maya Lin")
+        assert person_tok is not None
+        person_bare = person_tok[2:-2]
+        reply = f"Refer to {person_bare} in table, while {person_tok} signed."
         self.assertEqual(
             s_typed.rehydrate(reply),
-            f"Refer to PERSON_{tag}_1 in table, while Maya Lin signed.",
+            f"Refer to {person_bare} in table, while Maya Lin signed.",
         )
 
         # Word boundary in surrogate mode prevents corrupting substrings inside longer words.
@@ -235,9 +244,10 @@ class RoundTripModeTests(unittest.TestCase):
         session = AirlockSession("sess-prop", mode="typed_token")
         text = "Relocated from Utrecht on 2026-07-01. The Utrecht apartment stayed leased."
         res = session.mask(text)
-        tag = session.vault.session_nonce
+        loc_tok = session.vault.lookup_mask("Utrecht")
+        assert loc_tok is not None
         self.assertNotIn("Utrecht", res.masked_text)
-        self.assertEqual(res.masked_text.count(f"<<LOC_{tag}_1>>"), 2)
+        self.assertEqual(res.masked_text.count(loc_tok), 2)
         self.assertEqual(session.rehydrate(res.masked_text), text)
 
 
@@ -355,18 +365,21 @@ class StreamRehydratorTests(unittest.TestCase):
     def test_adjacent_typed_tokens_split_mid_token(self) -> None:
         session = AirlockSession("stream-adj", mode="typed_token")
         session.mask("Patient: Elena Kovacs at Veritas Energy", known_entities={"Elena Kovacs": "PERSON", "Veritas Energy": "ORG"})
-        tag = session.vault.session_nonce
-        chunks = ["<<PER", f"SON_{tag}_1", ">><<O", f"RG_{tag}_", "1>>!"]
+        p_tok = session.vault.lookup_mask("Elena Kovacs")
+        o_tok = session.vault.lookup_mask("Veritas Energy")
+        assert p_tok is not None and o_tok is not None
+        chunks = [p_tok[:5], p_tok[5:-2], ">>" + o_tok[:3], o_tok[3:-3], o_tok[-3:] + "!"]
         self.assertEqual(self._run_stream(session, chunks), "Elena KovacsVeritas Energy!")
 
     def test_partial_token_finish_vs_abort(self) -> None:
         session = AirlockSession("stream-partial", mode="typed_token")
         session.mask("Patient: Elena Kovacs", known_entities={"Elena Kovacs": "PERSON"})
-        tag = session.vault.session_nonce
+        p_tok = session.vault.lookup_mask("Elena Kovacs")
+        assert p_tok is not None
 
         # Normal finish() at EOF preserves literal text without dropping or corrupting.
         r_ok = session.new_stream_rehydrator()
-        part1 = r_ok.feed(f"Draft note for <<PER")
+        part1 = r_ok.feed("Draft note for <<PER")
         self.assertEqual(part1, "Draft note for ")
         self.assertEqual(r_ok.pending_buffer_len, len("<<PER"))
         part2 = r_ok.finish()
@@ -382,7 +395,7 @@ class StreamRehydratorTests(unittest.TestCase):
         self.assertEqual(r_abort.pending_buffer_len, 0)
         self.assertEqual(r_abort.finish(), "")
         with self.assertRaises(AirlockError):
-            r_abort.feed(f"SON_{tag}_1>>")
+            r_abort.feed(p_tok[5:])
 
     def test_long_amount_surrogate_bounded_and_long_mask_1char_streaming_no_partial_flush(self) -> None:
         # 1. Huge 260-digit/decimal currency amounts MUST produce compact bounded surrogates (never 276 chars).
@@ -1349,6 +1362,91 @@ class HygieneAndLazyImportTests(unittest.TestCase):
 
         gliner_spans = GlinerSpanDetector(model=_AmountDateGliner()).detect(clinical_text)
         self.assertEqual([sp for sp in gliner_spans if sp.label in {"DATE", "AMOUNT"}], [])
+
+
+class OpaqueRandomEntityIdTests(unittest.TestCase):
+    """Phase 3: opaque CSPRNG random entity IDs (1000..99999), saturation, and legacy load."""
+
+    def test_opaque_non_sequential_random_ids_and_bijective_uniqueness(self) -> None:
+        vault = SessionVault("sess-rand-ids", mode="typed_token")
+        ids: list[int] = []
+        masks: set[str] = set()
+        for i in range(150):
+            real_name = f"Synthetic Person {i}"
+            mask = vault.get_or_create(real_name, "PERSON")
+            self.assertRegex(mask, rf"^<<PERSON_{vault.session_nonce}_[1-9]\d{{3,4}}>>$")
+            num = int(mask.rstrip(">").rsplit("_", 1)[1])
+            self.assertGreaterEqual(num, 1000)
+            self.assertLessEqual(num, 99999)
+            ids.append(num)
+            masks.add(mask)
+            # Re-requesting returns the exact same mask.
+            self.assertEqual(vault.get_or_create(real_name, "PERSON"), mask)
+            self.assertEqual(vault.lookup_real(mask), real_name)
+
+        # Strictly bijective (150 unique masks & IDs) and never sequential 1..150 or monotonic.
+        self.assertEqual(len(masks), 150)
+        self.assertEqual(len(set(ids)), 150)
+        self.assertNotEqual(ids, sorted(ids))
+
+    def test_legacy_sequential_payload_deserializes_deterministically_without_collision(self) -> None:
+        legacy_payload = {
+            "schema_version": "airlock_vault.v1",
+            "session_id": "legacy-sess",
+            "session_nonce": "a1b2c3",
+            "mode": "typed_token",
+            "preserve_weekday": True,
+            "date_offset_days": 7,
+            "amount_scale": 1.15,
+            "real_to_mask": {
+                "Clara Vance": "<<PERSON_a1b2c3_1>>",
+                "Sander Verhoeven": "<<PERSON_a1b2c3_48291>>",
+            },
+            "mask_to_real": {
+                "<<PERSON_a1b2c3_1>>": "Clara Vance",
+                "<<PERSON_a1b2c3_48291>>": "Sander Verhoeven",
+            },
+            "real_to_label": {
+                "Clara Vance": "PERSON",
+                "Sander Verhoeven": "PERSON",
+            },
+            "counters": {"PERSON": 2},
+            "reserved_literals": [],
+        }
+        restored = SessionVault.from_payload_dict(legacy_payload)
+        self.assertEqual(restored.lookup_mask("Clara Vance"), "<<PERSON_a1b2c3_1>>")
+        self.assertEqual(restored.lookup_real("<<PERSON_a1b2c3_1>>"), "Clara Vance")
+        self.assertEqual(restored.lookup_mask("Sander Verhoeven"), "<<PERSON_a1b2c3_48291>>")
+        self.assertIn(48291, restored._used_ids["PERSON"])
+
+        # New entity gets a fresh opaque random ID in 1000..99999 without colliding with 48291.
+        new_mask = restored.get_or_create("Maya Lin", "PERSON")
+        self.assertRegex(new_mask, r"^<<PERSON_a1b2c3_[1-9]\d{3,4}>>$")
+        self.assertNotEqual(new_mask, "<<PERSON_a1b2c3_48291>>")
+
+    def test_saturation_draws_from_remaining_pool_and_fails_closed_when_exhausted(self) -> None:
+        vault = SessionVault("sess-sat", mode="typed_token")
+        # Pre-populate 98,998 of the 99,000 slots so only 2 IDs remain (99998, 99999).
+        vault._used_ids["PERSON"] = set(range(1000, 99998))
+        m1 = vault.get_or_create("Entity Alpha", "PERSON")
+        m2 = vault.get_or_create("Entity Beta", "PERSON")
+        got_ids = {
+            int(m1.rstrip(">").rsplit("_", 1)[1]),
+            int(m2.rstrip(">").rsplit("_", 1)[1]),
+        }
+        self.assertEqual(got_ids, {99998, 99999})
+
+        # Next allocation MUST fail closed cleanly instead of hanging.
+        with self.assertRaises(AirlockSecurityError):
+            vault.get_or_create("Entity Overflow", "PERSON")
+
+        # Removing a mask frees its slot and preserves bijection.
+        removed = vault.remove_masks([m1])
+        self.assertEqual(removed, 1)
+        self.assertIsNone(vault.lookup_real(m1))
+        self.assertIsNone(vault.lookup_mask("Entity Alpha"))
+        m3 = vault.get_or_create("Entity Gamma", "PERSON")
+        self.assertEqual(int(m3.rstrip(">").rsplit("_", 1)[1]), int(m1.rstrip(">").rsplit("_", 1)[1]))
 
 
 if __name__ == "__main__":

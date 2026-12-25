@@ -554,6 +554,31 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Pairs with `core/airlock.py` structured detectors and optional `extra_known_names` for domain-specific rare names"],
     },
     {
+        "id": "core/wire_remap.py",
+        "rel_path": "core/wire_remap.py",
+        "name": "Per-Session Wire-Edge Token Remapper",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Zero-dependency thread-safe per-session wire-edge token remapper (`WireTokenRemapper` "
+            "and bounded-holdback `StreamingWireRemapper`) translating persistent Masked Mirror disk "
+            "tokens (`<<LABEL_<disk_nonce>_<id>>>`, URL-encoded `%3C%3C...%3E%3E`, and registered bare "
+            "filename/wikilink tokens) into fresh per-session random wire tokens "
+            "(`<<LABEL_<wire_nonce>_<rand_id>>>`) outbound and back to disk tokens inbound."
+        ),
+        "inputs": ["Persistent disk/session tokens, registered disk nonces, and streaming SSE chunks"],
+        "outputs": ["Unlinkable per-session wire tokens outbound", "Restored disk tokens inbound"],
+        "guarantees": [
+            "100% Python stdlib with zero internal `gateway` imports (strictly acyclic DAG leaf)",
+            "Fresh per-session CSPRNG 48-bit `wire_nonce` and random non-sequential wire IDs (`1000..99999`) eliminate cross-session and cross-provider token linkability without rebuilding mirrors",
+            "Never modifies permanent `[..._REDACTED]` markers and never fabricates mappings for unknown wire tokens",
+            "Bounded-holdback `StreamingWireRemapper` handles 1-char and arbitrary chunk boundaries cleanly",
+        ],
+        "caveats": ["Remapping state lives strictly in RAM for the duration of one session"],
+    },
+    {
         "id": "core/airlock.py",
         "rel_path": "core/airlock.py",
         "name": "Bidirectional Airlock & StreamRehydrator",

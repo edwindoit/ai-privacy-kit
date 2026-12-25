@@ -77,6 +77,7 @@ from .desktop_agent import (
     sanitize_desktop_snapshot,
     validate_desktop_app,
 )
+from .keystore import MirrorKeyStore
 from .masked_mirror import (
     LIVE_DIR_PREFIX,
     MirrorConflictError,
@@ -119,6 +120,7 @@ from .web_search import (
     _unquote_deep,
     _validate_public_page_url,
 )
+from .wire_remap import ENTITY_LABELS as _WIRE_ENTITY_LABELS, WireTokenRemapper
 
 SandboxStatus = Literal["ok", "blocked_policy", "blocked_leak", "max_turns", "error"]
 SandboxEditApprovalMode = Literal["ask", "auto_apply", "read_only"]
@@ -442,6 +444,7 @@ class SandboxAgentConfig:
     allow_unsandboxed_fallback: bool = False
     custom_strip_terms: tuple[str, ...] = ()
     inherit_workspace_rules: bool = True
+    wire_token_remapping: bool = True
     _explicit_browser_interaction_mode: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -451,6 +454,7 @@ class SandboxAgentConfig:
             "local_only_lockdown",
             "allow_unsandboxed_fallback",
             "inherit_workspace_rules",
+            "wire_token_remapping",
         ):
             if not isinstance(getattr(self, bfield), bool):
                 raise ContractValidationError(f"{bfield} must be a bool.")
@@ -638,6 +642,9 @@ class SandboxAgentConfig:
             "custom_strip_terms": tuple(getattr(settings, "custom_strip_terms", ()) or ()),
             "inherit_workspace_rules": bool(
                 getattr(settings, "sandbox_inherit_workspace_rules", True)
+            ),
+            "wire_token_remapping": bool(
+                getattr(settings, "wire_token_remapping", True)
             ),
         }
         kwargs.update(overrides)
@@ -895,6 +902,29 @@ def _run_grep(args):
         rx = re.compile(re.escape(pat) if literal else pat, re.IGNORECASE)
     except re.error:
         rx = re.compile(re.escape(pat), re.IGNORECASE)
+    def _clip_line(s, lim):
+        if len(s) <= lim:
+            return s
+        c = s[:lim]
+        lo = c.rfind("<<")
+        if lo != -1 and c.find(">>", lo) == -1 and len(c) - lo <= 64:
+            c = c[:lo]
+        bm = re.search(
+            r"(?:(?<![A-Za-z0-9<])|(?<=%[0-9A-Fa-f]{2}))"
+            r"(?:NATIONAL_ID|PERSON|AMOUNT|SECRET|EMAIL|PHONE|IBAN|CARD|DATE|ORG|LOC)"
+            r"_(?:[0-9a-f]{1,16}(?:_\d{0,5})?)?$",
+            c,
+        )
+        if bm is not None:
+            nxt = s[len(c) : len(c) + 1]
+            full_bare = re.fullmatch(
+                r"(?:NATIONAL_ID|PERSON|AMOUNT|SECRET|EMAIL|PHONE|IBAN|CARD|DATE|ORG|LOC)_[0-9a-f]{6,16}_[1-9]\d{0,4}",
+                bm.group(0),
+            )
+            if not full_bare or (nxt and ((nxt.isascii() and nxt.isalnum()) or nxt == ">")):
+                c = c[: bm.start()]
+        return c
+
     hits = []
     def _scan_file(fp):
         if fp.is_symlink():
@@ -909,7 +939,7 @@ def _run_grep(args):
         relp = fp.relative_to(ROOT).as_posix()
         for idx, line in enumerate(txt.splitlines(), 1):
             if rx.search(line):
-                snippet = line.strip()[:220]
+                snippet = _clip_line(line.strip(), 220)
                 hits.append(f"{relp}:{idx}: {snippet}")
                 if len(hits) >= limit:
                     return
@@ -946,7 +976,29 @@ def _run_read_file(args, max_lines):
     total = len(lines)
     chunk = lines[start - 1 : end]
     header = f"--- {rel} (lines {start}-{min(end, total)} of {total}) ---"
-    numbered = [f"{i}: {ln[:400]}" for i, ln in enumerate(chunk, start)]
+    def _clip_read_line(s, lim):
+        if len(s) <= lim:
+            return s
+        c = s[:lim]
+        lo = c.rfind("<<")
+        if lo != -1 and c.find(">>", lo) == -1 and len(c) - lo <= 64:
+            c = c[:lo]
+        bm = re.search(
+            r"(?:(?<![A-Za-z0-9<])|(?<=%[0-9A-Fa-f]{2}))"
+            r"(?:NATIONAL_ID|PERSON|AMOUNT|SECRET|EMAIL|PHONE|IBAN|CARD|DATE|ORG|LOC)"
+            r"_(?:[0-9a-f]{1,16}(?:_\d{0,5})?)?$",
+            c,
+        )
+        if bm is not None:
+            nxt = s[len(c) : len(c) + 1]
+            full_bare = re.fullmatch(
+                r"(?:NATIONAL_ID|PERSON|AMOUNT|SECRET|EMAIL|PHONE|IBAN|CARD|DATE|ORG|LOC)_[0-9a-f]{6,16}_[1-9]\d{0,4}",
+                bm.group(0),
+            )
+            if not full_bare or (nxt and ((nxt.isascii() and nxt.isalnum()) or nxt == ">")):
+                c = c[: bm.start()]
+        return c
+    numbered = [f"{i}: {_clip_read_line(ln, 400)}" for i, ln in enumerate(chunk, start)]
     return {
         "ok": True,
         "output": header + "\n" + "\n".join(numbered),
@@ -1115,6 +1167,95 @@ def _rewrite_source_paths_to_mirror_paths(
             if prefix in out:
                 out = out.replace(prefix, f"[{ws.name}_root]")
     return out, mirror_to_display
+
+
+_CLIP_ENTITY_LABELS_PAT = "|".join(sorted(_WIRE_ENTITY_LABELS, key=len, reverse=True))
+_CLIP_STRADDLE_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(rf"<<(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}>>"),
+    re.compile(rf"(?i:%3C%3C)(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}(?i:%3E%3E)"),
+    re.compile(r"<<[A-Z]+(?:\\?_[A-Z]+)*\\_[0-9a-f]{6,16}\\_[1-9]\d{0,4}>>"),
+    re.compile(
+        rf"(?:(?<![A-Za-z0-9<])|(?<=%[0-9A-Fa-f]{{2}}))"
+        rf"(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}"
+        rf"(?![A-Za-z0-9>])"
+    ),
+    re.compile(r"\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]"),
+)
+_CLIP_TRAILING_WRAPPED_FRAGMENT_RE = re.compile(
+    rf"<<(?:(?:{_CLIP_ENTITY_LABELS_PAT})(?:\\?_[0-9a-f]{{0,16}}(?:\\?_\d{{0,5}})?(?:>)?)?|[A-Z_]{{0,11}})$"
+)
+_CLIP_TRAILING_URL_FRAGMENT_RE = re.compile(
+    rf"(?i:%3C%3C)(?:(?:{_CLIP_ENTITY_LABELS_PAT})(?:_[0-9a-f]{{0,16}}(?:_\d{{0,5}})?(?:%3[Ee](?:%3?)?)?)?|[A-Z_]{{0,11}})$"
+)
+_CLIP_TRAILING_BARE_FRAGMENT_RE = re.compile(
+    rf"(?:(?<![A-Za-z0-9<])|(?<=%[0-9A-Fa-f]{{2}}))"
+    rf"(?:{_CLIP_ENTITY_LABELS_PAT})_(?:[0-9a-f]{{1,16}}(?:_\d{{0,5}})?)?$"
+)
+
+
+def _clip_preserving_tokens(text: str, limit: int) -> str:
+    """Slice ``text`` to at most ``limit`` chars without cutting Airlock/mirror tokens in half.
+
+    Prevents history compaction or tool-output clipping from truncating a wrapped
+    ``<<LABEL_<disk_nonce>_<id>>>``, URL-encoded ``%3C%3C...%3E%3E``, markdown-escaped,
+    bare ``LABEL_<disk_nonce>_<id>``, or ``[..._REDACTED]`` token so a partial persistent
+    ``disk_nonce`` can never leak unremapped on subsequent wire turns.
+    """
+    if limit <= 0 or not text:
+        return ""
+    if len(text) <= limit:
+        return text
+
+    cut_pos = limit
+    win_start = max(0, limit - 64)
+    win_end = min(len(text), limit + 64)
+    window = text[win_start:win_end]
+
+    for pat in _CLIP_STRADDLE_TOKEN_PATTERNS:
+        for m in pat.finditer(window):
+            abs_start = win_start + m.start()
+            abs_end = win_start + m.end()
+            if abs_start < cut_pos < abs_end:
+                cut_pos = abs_start
+
+    cut = text[:cut_pos]
+
+    # Belt-and-suspenders: trim any incomplete trailing `<<...`, `%3C%3C...`, bare
+    # `LABEL_<nonce_prefix>`, or `[..._REDACTED` fragment even if the source text itself
+    # ended mid-token.
+    tail_start = max(0, len(cut) - 64)
+    tail = cut[tail_start:]
+    for frag_re in (
+        _CLIP_TRAILING_WRAPPED_FRAGMENT_RE,
+        _CLIP_TRAILING_URL_FRAGMENT_RE,
+        _CLIP_TRAILING_BARE_FRAGMENT_RE,
+    ):
+        fm = frag_re.search(tail)
+        if fm is not None:
+            # For bare fragments, keep complete `LABEL_<6..16 hex>_<id>` tokens when the next
+            # character in `text` does not continue the token; trim incomplete fragments.
+            if frag_re is _CLIP_TRAILING_BARE_FRAGMENT_RE:
+                frag_txt = fm.group(0)
+                is_complete = bool(
+                    re.fullmatch(
+                        rf"(?:{_CLIP_ENTITY_LABELS_PAT})_[0-9a-f]{{6,16}}_[1-9]\d{{0,4}}",
+                        frag_txt,
+                    )
+                )
+                next_ch = text[cut_pos : cut_pos + 1]
+                if is_complete and not (next_ch and ((next_ch.isascii() and next_ch.isalnum()) or next_ch == ">")):
+                    continue
+            cut = cut[: tail_start + fm.start()]
+            tail_start = max(0, len(cut) - 64)
+            tail = cut[tail_start:]
+
+    if cut.endswith("<") and text[len(cut) : len(cut) + 1] == "<":
+        cut = cut[:-1]
+    last_brk = cut.rfind("[")
+    if last_brk != -1 and cut.find("]", last_brk) == -1 and len(cut) - last_brk <= 48:
+        if re.fullmatch(r"\[[A-Z0-9_]*", cut[last_brk:]):
+            cut = cut[:last_brk]
+    return cut
 
 
 def _parse_agent_response(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | None]:
@@ -2057,6 +2198,9 @@ class MaskedSandboxAgent:
         model_name: str = "",
         resolve_browse_dns: bool = True,
         extra_path_rewrites: Mapping[str | Path, str] | None = None,
+        wire_remapper: WireTokenRemapper | None = None,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
     ) -> None:
         if not workspaces:
             raise ContractValidationError("MaskedSandboxAgent requires at least one SandboxWorkspace.")
@@ -2109,6 +2253,10 @@ class MaskedSandboxAgent:
         self._shield_event_log = shield_event_log
         self._model_name = str(model_name or "").strip()
         self._resolve_browse_dns = bool(resolve_browse_dns)
+        self._wire_remapper = wire_remapper
+        self._last_wire_remapper: WireTokenRemapper | None = wire_remapper
+        self._keystore = keystore
+        self._aead_cls = aead_cls
         rewrites: dict[str, str] = {}
         if extra_path_rewrites:
             for k, v in extra_path_rewrites.items():
@@ -2163,7 +2311,12 @@ class MaskedSandboxAgent:
         stores: dict[str, ProjectPseudonymStore] = {}
         sessions: dict[str, AirlockSession] = {}
         for ws in self._workspaces:
-            store = ProjectPseudonymStore.load(ws.config.state_dir, project_id=ws.config.project_id)
+            store = ProjectPseudonymStore.load(
+                ws.config.state_dir,
+                project_id=ws.config.project_id,
+                keystore=self._keystore,
+                aead_cls=self._aead_cls,
+            )
             stores[ws.name] = store
             sessions[ws.name] = store.build_airlock_session(ws.config)
         return stores, sessions
@@ -2491,6 +2644,29 @@ class MaskedSandboxAgent:
                 )
             )
 
+        # Configure per-session wire-edge token remapper (auto-enabled by default when
+        # persistent mirrors are attached and wire_token_remapping=True).
+        disk_nonces: list[str] = []
+        for st_obj in stores.values():
+            if st_obj.session_nonce:
+                disk_nonces.append(st_obj.session_nonce)
+        for s_obj in sessions.values():
+            if s_obj.vault.session_nonce:
+                disk_nonces.append(s_obj.vault.session_nonce)
+        for ext_s in extra_rehydrate_sessions:
+            if ext_s.vault.session_nonce:
+                disk_nonces.append(ext_s.vault.session_nonce)
+
+        has_persistent_mirror = any(ws.config.mode == "persistent" for ws in self._workspaces)
+        active_wire_remapper: WireTokenRemapper | None = None
+        if self._wire_remapper is not None:
+            active_wire_remapper = self._wire_remapper
+            for dn in disk_nonces:
+                active_wire_remapper.register_disk_nonce(dn)
+        elif self.config.wire_token_remapping and has_persistent_mirror:
+            active_wire_remapper = WireTokenRemapper(disk_nonces=disk_nonces)
+        self._last_wire_remapper = active_wire_remapper
+
         # Turn-0 local semantic pre-check (0 cloud bytes):
         # 1) If ALL matching vault notes are STRICT-excluded and `strict_local_fn` is wired,
         #    answer 100% locally with 0 bytes sent to cloud.
@@ -2808,6 +2984,10 @@ class MaskedSandboxAgent:
                     permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
                 ),
             )
+            if active_wire_remapper is not None:
+                d_nonce = desktop_mask_session.vault.session_nonce
+                if d_nonce:
+                    active_wire_remapper.register_disk_nonce(d_nonce)
             runtime_extra_sessions.append(desktop_mask_session)
             return desktop_mask_session
 
@@ -2929,6 +3109,31 @@ class MaskedSandboxAgent:
                 out_c.append({"role": msg_item["role"], "content": c_txt})
             return out_c, None
 
+        def _call_llm_wire(
+            sys_prompt: str,
+            conv_list: Sequence[Mapping[str, str]],
+        ) -> str:
+            nonlocal bytes_outbound
+            if active_wire_remapper is not None:
+                wire_sys = active_wire_remapper.remap_outbound(sys_prompt)
+                wire_conv = tuple(
+                    {
+                        "role": m["role"],
+                        "content": active_wire_remapper.remap_outbound(m["content"]),
+                    }
+                    for m in conv_list
+                )
+            else:
+                wire_sys = sys_prompt
+                wire_conv = tuple(conv_list)
+            bytes_outbound += len(wire_sys.encode("utf-8")) + sum(
+                len(m["content"].encode("utf-8")) for m in wire_conv
+            )
+            wire_reply = self._llm_fn(wire_sys, wire_conv)
+            if active_wire_remapper is not None and isinstance(wire_reply, str):
+                return active_wire_remapper.remap_inbound(wire_reply)
+            return wire_reply
+
         wall_budget = float(self.config.max_wall_seconds)
         wall_soft_deadline = wall_budget * _WALL_SOFT_DEADLINE_RATIO
         strict_dead_end_final_turn = False
@@ -3044,7 +3249,10 @@ class MaskedSandboxAgent:
                         break
                     msg_c = conversation[idx_m]["content"]
                     if len(msg_c) > 4000 and msg_c.startswith("Tool results from OS-sandboxed"):
-                        trimmed = msg_c[:3600] + "\n... [earlier tool output compacted to keep context fast]"
+                        trimmed = (
+                            _clip_preserving_tokens(msg_c, 3600)
+                            + "\n... [earlier tool output compacted to keep context fast]"
+                        )
                         total_conv_chars -= len(msg_c) - len(trimmed)
                         conversation[idx_m] = {"role": conversation[idx_m]["role"], "content": trimmed}
 
@@ -3071,14 +3279,9 @@ class MaskedSandboxAgent:
                 )
             conversation = sanitized_conv
 
-            # Account exact outbound payload bytes sent to frontier LLM.
-            turn_bytes = len(eff_system.encode("utf-8")) + sum(
-                len(m["content"].encode("utf-8")) for m in conversation
-            )
-            bytes_outbound += turn_bytes
-
+            # Account exact outbound payload bytes and dispatch through wire-edge remapper.
             try:
-                raw_reply = self._llm_fn(eff_system, tuple(conversation))
+                raw_reply = _call_llm_wire(eff_system, conversation)
             except Exception as exc:
                 # If evidence was already gathered on earlier turns and this turn timed out,
                 # aggressively compact history and retry ONCE as a tool-free final Markdown answer
@@ -3095,7 +3298,7 @@ class MaskedSandboxAgent:
                         {
                             "role": m["role"],
                             "content": (
-                                m["content"][:2200] + "\n... [compacted]"
+                                _clip_preserving_tokens(m["content"], 2200) + "\n... [compacted]"
                                 if len(m["content"]) > 2400
                                 else m["content"]
                             ),
@@ -3115,12 +3318,8 @@ class MaskedSandboxAgent:
                     )
                     compact_clean, _ = _sanitize_outbound_conv(compact_conv)
                     if compact_clean is not None and not _is_cancelled():
-                        retry_b = len(compact_sys.encode("utf-8")) + sum(
-                            len(m["content"].encode("utf-8")) for m in compact_clean
-                        )
-                        bytes_outbound += retry_b
                         try:
-                            raw_reply = self._llm_fn(compact_sys, tuple(compact_clean))
+                            raw_reply = _call_llm_wire(compact_sys, compact_clean)
                             is_last_turn = True
                             recovered = True
                             warnings.append("Recovered from upstream turn timeout via compacted final synthesis.")
@@ -3174,6 +3373,14 @@ class MaskedSandboxAgent:
                     )
 
             tool_calls, final_text = _parse_agent_response(raw_reply)
+            # Intentionally re-run inbound remapping after JSON decoding so wire tokens
+            # that arrived JSON-escaped (e.g. `\\_` or `\u003c`/`\u003e`) in the raw
+            # reply are still remapped back to disk tokens after `json.loads`.
+            if active_wire_remapper is not None:
+                if tool_calls is not None:
+                    tool_calls = active_wire_remapper.remap_inbound_value(tool_calls)
+                if final_text is not None:
+                    final_text = active_wire_remapper.remap_inbound(final_text)
             looks_like_broken_tool_json = bool(
                 tool_calls is None
                 and final_text
@@ -3182,7 +3389,7 @@ class MaskedSandboxAgent:
             )
             if looks_like_broken_tool_json and not is_last_turn:
                 # Recover cleanly instead of returning truncated/malformed JSON to the user.
-                conversation.append({"role": "assistant", "content": raw_reply[:500]})
+                conversation.append({"role": "assistant", "content": _clip_preserving_tokens(raw_reply, 500)})
                 conversation.append(
                     {
                         "role": "user",
@@ -3268,7 +3475,7 @@ class MaskedSandboxAgent:
                             error="strict_file_blocked",
                         )
                     )
-                conversation.append({"role": "assistant", "content": raw_reply[:600]})
+                conversation.append({"role": "assistant", "content": _clip_preserving_tokens(raw_reply, 600)})
                 conversation.append(
                     {
                         "role": "user",
@@ -3299,22 +3506,27 @@ class MaskedSandboxAgent:
                         )
                     )
                 conversation = retry_clean
-                retry_bytes = len(eff_system.encode("utf-8")) + sum(
-                    len(m["content"].encode("utf-8")) for m in conversation
-                )
-                bytes_outbound += retry_bytes
                 try:
-                    raw_reply = self._llm_fn(eff_system, tuple(conversation))
+                    raw_reply = _call_llm_wire(eff_system, conversation)
                     _, final_text = _parse_agent_response(raw_reply)
+                    if active_wire_remapper is not None and final_text is not None:
+                        final_text = active_wire_remapper.remap_inbound(final_text)
                 except Exception:
                     pass
                 tool_calls = None
 
             if tool_calls is None or is_last_turn:
                 masked_final = final_text if final_text is not None else raw_reply
+                if active_wire_remapper is not None:
+                    masked_final = active_wire_remapper.remap_inbound(masked_final)
                 tracker.record_tokens_in_text(masked_final, stores, sessions, runtime_extra_sessions)
                 rehydrated, unrestored = self._rehydrate_answer(
                     masked_final, stores, sessions, path_map, extra_sessions=runtime_extra_sessions
+                )
+                wire_masked_final = (
+                    active_wire_remapper.remap_outbound(masked_final)
+                    if active_wire_remapper is not None
+                    else masked_final
                 )
                 if unrestored:
                     warnings.append(f"{len(unrestored)} unresolved placeholder token(s) remained after re-hydration.")
@@ -3322,7 +3534,7 @@ class MaskedSandboxAgent:
                     SandboxAgentResult(
                         status="ok",
                         final_answer=rehydrated,
-                        masked_final_answer=masked_final,
+                        masked_final_answer=wire_masked_final,
                         turns_used=turn_idx,
                         steps=tuple(steps),
                         files_read=tuple(dict.fromkeys(files_read)),
@@ -5947,10 +6159,11 @@ class MaskedSandboxAgent:
                 tracker.record_hard_redactions(combined_t, safe_t, perm_t)
                 tracker.record_tokens_in_text(safe_t, stores, sessions, extra_rehydrate_sessions)
                 dt_ms = (time.monotonic() - t_rt) * 1000.0
+                safe_t_clipped = _clip_preserving_tokens(safe_t, 4500)
                 outputs_by_idx[c_idx] = (
-                    safe_t[:4500],
+                    safe_t_clipped,
                     SandboxToolStep(
-                        turn_idx, "run_tests", ws_name, (rc_t == 0 and not to_t), dt_ms, len(safe_t[:4500]), detail=f"{runner}:{target}"
+                        turn_idx, "run_tests", ws_name, (rc_t == 0 and not to_t), dt_ms, len(safe_t_clipped), detail=f"{runner}:{target}"
                     ),
                 )
 
@@ -5969,7 +6182,9 @@ class MaskedSandboxAgent:
                     turn_any_ok = True
                     turn_all_dead_end = False
                 elif step_rec.error_code in SANDBOX_DEAD_END_ERROR_CODES:
-                    turn_dead_end_summaries.append(f"- `{step_rec.tool}` ({step_rec.error_code}): {out_txt[:220]}")
+                    turn_dead_end_summaries.append(
+                        f"- `{step_rec.tool}` ({step_rec.error_code}): {_clip_preserving_tokens(out_txt, 220)}"
+                    )
                     if (
                         step_rec.error_code in ("disabled_by_policy", "read_only_mode")
                         and not step_rec.detail.startswith("strict_excluded")
@@ -5980,7 +6195,10 @@ class MaskedSandboxAgent:
                     turn_all_dead_end = False
                 header = f"### Tool #{c_idx + 1}: `{step_rec.tool}` ({step_rec.workspace}) ok={step_rec.ok}"
                 if len(out_txt) > budget_left:
-                    out_txt = out_txt[: max(200, budget_left - 40)] + "\n... [output clipped]"
+                    out_txt = (
+                        _clip_preserving_tokens(out_txt, max(200, budget_left - 40))
+                        + "\n... [output clipped]"
+                    )
                 budget_left = max(0, budget_left - len(out_txt))
                 obs_blocks.append(f"{header}\n{out_txt}")
 
@@ -6124,7 +6342,7 @@ class MaskedSandboxAgent:
                     'Continue with `{"tool_calls": [...]}` if more files are needed, '
                     'or finish with `{"final_answer": "..."}`.'
                 )
-            conversation.append({"role": "assistant", "content": raw_reply[:2500]})
+            conversation.append({"role": "assistant", "content": _clip_preserving_tokens(raw_reply, 2500)})
             conversation.append(
                 {
                     "role": "user",

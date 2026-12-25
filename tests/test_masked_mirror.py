@@ -4171,5 +4171,500 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                 masked_mirror._read_regular_file_and_mode_nofollow(fifo_path, label="fifo test")
 
 
+class _StubMirrorAEAD:
+    """Stdlib-only AEAD stub for encrypted mirror rotation & staged proposal tests."""
+
+    def __init__(self, key: bytes) -> None:
+        self._key = key
+
+    def encrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        import hashlib
+        import hmac
+
+        aad = associated_data or b""
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(data):
+            stream.extend(hashlib.sha256(self._key + nonce + counter.to_bytes(4, "big")).digest())
+            counter += 1
+        ct = bytes(a ^ b for a, b in zip(data, stream))
+        tag = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        return ct + tag
+
+    def decrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        import hashlib
+        import hmac
+
+        if len(data) < 16:
+            raise ValueError("Truncated ciphertext")
+        ct, tag = data[:-16], data[-16:]
+        aad = associated_data or b""
+        expected = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("Invalid AEAD tag")
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(ct):
+            stream.extend(hashlib.sha256(self._key + nonce + counter.to_bytes(4, "big")).digest())
+            counter += 1
+        return bytes(a ^ b for a, b in zip(ct, stream))
+
+
+class ScheduledRotationPruningAndEncryptedKeystoreTests(unittest.TestCase):
+    """Phase 3: idle-safe scheduled rotation, dead-entity pruning, and end-to-end keystore threading."""
+
+    def test_prune_orphaned_entities_drops_dead_mappings_on_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-prune-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "people").mkdir()
+            (src / "people" / "Elena Vance.md").write_text(
+                "Contact: Elena Vance at Meridian Grid Systems.\n",
+                encoding="utf-8",
+            )
+            (src / "people" / "Sander Verhoeven.md").write_text(
+                "Contact: Sander Verhoeven at Helios Freight Analytics.\n",
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="prune-vault",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg)
+            store1 = ProjectPseudonymStore.load(st, project_id="prune-vault")
+            self.assertIn("Elena Vance", store1.real_to_mask)
+            self.assertIn("Sander Verhoeven", store1.real_to_mask)
+
+            # Remove Sander Verhoeven's file and sync with prune_orphaned=True.
+            (src / "people" / "Sander Verhoeven.md").unlink()
+            sync_project_mirror(cfg, prune_orphaned=True)
+            store2 = ProjectPseudonymStore.load(st, project_id="prune-vault")
+            self.assertIn("Elena Vance", store2.real_to_mask)
+            self.assertNotIn("Sander Verhoeven", store2.real_to_mask)
+            self.assertNotIn("Helios Freight Analytics", store2.real_to_mask)
+            self.assertNotIn("Sander Verhoeven", store2.real_stem_to_mirror_stem)
+
+    def test_rotate_project_mirror_if_due_manual_not_due_pending_diffs_lock_and_encrypted_rotation(self) -> None:
+        import threading
+        from datetime import datetime, timedelta, timezone
+        from gateway.core.keystore import InMemoryKeyStore
+        from gateway.core.masked_mirror import _pseudonym_store_lock, rotate_project_mirror_if_due
+
+        with tempfile.TemporaryDirectory(prefix="mir-sched-rot-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "notes.md").write_text(
+                "Lead: Elena Vance at Meridian Grid Systems.\nLegacy: Sander Verhoeven.\n",
+                encoding="utf-8",
+            )
+
+            ks = InMemoryKeyStore()
+            cfg = ProjectMirrorConfig(
+                project_id="rot-enc-vault",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg, encrypt_at_rest=True, keystore=ks, aead_cls=_StubMirrorAEAD)
+            store_before = ProjectPseudonymStore.load(st, project_id="rot-enc-vault", keystore=ks, aead_cls=_StubMirrorAEAD)
+            old_nonce = store_before.session_nonce
+            manifest_before = ProjectPseudonymStore.load_manifest(st, project_id="rot-enc-vault")
+            created_dt = datetime.fromisoformat(manifest_before["created_at"].replace("Z", "+00:00"))
+
+            # 1. Manual-only (`rotation_days <= 0`) skips without touching keystore.
+            with mock.patch.object(ks, "get_key", side_effect=AssertionError("keystore must not be called")):
+                r_manual = rotate_project_mirror_if_due(
+                    cfg,
+                    rotation_days=0,
+                    keystore=ks,
+                    aead_cls=_StubMirrorAEAD,
+                )
+            self.assertEqual(r_manual, {"rotated": False, "reason": "manual_only"})
+
+            # 2. Not due (5 days old < 30 days) skips via load_manifest() with ZERO decryption.
+            with mock.patch.object(ks, "get_key", side_effect=AssertionError("keystore must not be called")):
+                r_not_due = rotate_project_mirror_if_due(
+                    cfg,
+                    rotation_days=30,
+                    keystore=ks,
+                    now=created_dt + timedelta(days=5),
+                    aead_cls=_StubMirrorAEAD,
+                )
+            self.assertFalse(r_not_due["rotated"])
+            self.assertEqual(r_not_due["reason"], "not_due")
+            self.assertAlmostEqual(r_not_due["age_days"], 5.0, places=2)
+
+            # 3. Pending uncommitted mirror diff -> skips cleanly and NEVER destroys active edit!
+            mir_note = mir / "notes.md"
+            original_mir_content = mir_note.read_text(encoding="utf-8")
+            mir_note.write_text(original_mir_content + "Pending agent edit.\n", encoding="utf-8")
+            r_pending = rotate_project_mirror_if_due(
+                cfg,
+                rotation_days=30,
+                keystore=ks,
+                now=created_dt + timedelta(days=40),
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertFalse(r_pending["rotated"])
+            self.assertEqual(r_pending["reason"], "pending_diffs")
+            self.assertIn("Pending agent edit.", mir_note.read_text(encoding="utf-8"))
+            # Restore clean mirror state.
+            mir_note.write_text(original_mir_content, encoding="utf-8")
+
+            # 4. Active lock held by another thread -> skips cleanly with reason='pending_diffs'.
+            if masked_mirror.fcntl is not None:
+                lock_acquired = threading.Event()
+                release_lock = threading.Event()
+
+                def _hold_lock() -> None:
+                    with _pseudonym_store_lock(st):
+                        lock_acquired.set()
+                        release_lock.wait(timeout=5.0)
+
+                holder = threading.Thread(target=_hold_lock)
+                holder.start()
+                self.assertTrue(lock_acquired.wait(timeout=2.0))
+                try:
+                    r_busy = rotate_project_mirror_if_due(
+                        cfg,
+                        rotation_days=30,
+                        keystore=ks,
+                        now=created_dt + timedelta(days=40),
+                        aead_cls=_StubMirrorAEAD,
+                    )
+                    self.assertFalse(r_busy["rotated"])
+                    self.assertEqual(r_busy["reason"], "pending_diffs")
+                    self.assertTrue(r_busy.get("lock_busy"))
+                finally:
+                    release_lock.set()
+                    holder.join(timeout=2.0)
+
+            # 5. Remove Sander Verhoeven from source, then run due idle rotation -> rotates,
+            #    preserves `.enc` encryption, prunes dead entity, records `rotated_at`!
+            (src / "notes.md").write_text(
+                "Lead: Elena Vance at Meridian Grid Systems.\n",
+                encoding="utf-8",
+            )
+            rot_now = created_dt + timedelta(days=45)
+            r_rot = rotate_project_mirror_if_due(
+                cfg,
+                rotation_days=30,
+                keystore=ks,
+                now=rot_now,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_rot["rotated"])
+            self.assertEqual(r_rot["old_generation"], 1)
+            self.assertEqual(r_rot["new_generation"], 2)
+            self.assertGreaterEqual(r_rot["pruned_entities"], 1)
+            self.assertTrue(r_rot["encrypted"])
+            self.assertTrue((st / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+            self.assertFalse((st / ProjectPseudonymStore.FILENAME).exists())
+
+            store_after = ProjectPseudonymStore.load(st, project_id="rot-enc-vault", keystore=ks, aead_cls=_StubMirrorAEAD)
+            self.assertEqual(store_after.generation, 2)
+            self.assertNotEqual(store_after.session_nonce, old_nonce)
+            self.assertIn("Elena Vance", store_after.real_to_mask)
+            self.assertNotIn("Sander Verhoeven", store_after.real_to_mask)
+
+            # Manifest records rotated_at so a subsequent check 2 days later is not_due (zero decryption!).
+            manifest_after = ProjectPseudonymStore.load_manifest(st, project_id="rot-enc-vault")
+            self.assertIsNotNone(manifest_after.get("rotated_at"))
+            with mock.patch.object(ks, "get_key", side_effect=AssertionError("keystore must not be called")):
+                r_after = rotate_project_mirror_if_due(
+                    cfg,
+                    rotation_days=30,
+                    keystore=ks,
+                    now=rot_now + timedelta(days=2),
+                    aead_cls=_StubMirrorAEAD,
+                )
+            self.assertFalse(r_after["rotated"])
+            self.assertEqual(r_after["reason"], "not_due")
+
+    def test_onboard_and_staged_proposal_end_to_end_on_encrypted_mirror(self) -> None:
+        from gateway.core.keystore import InMemoryKeyStore
+        from gateway.core.masked_mirror import onboard_project_mirror, stage_mirror_proposal
+
+        with tempfile.TemporaryDirectory(prefix="mir-enc-stage-") as td:
+            root = Path(td).resolve()
+            src = root / "vault_src"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            src.mkdir()
+            (src / "client.md").write_text(
+                "Account owner: Clara Vance at Meridian Grid Systems.\nStatus: open\n",
+                encoding="utf-8",
+            )
+
+            ks = InMemoryKeyStore()
+            onboard_rep = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="enc-onboard",
+                profile="vault",
+                verify_sandbox=False,
+                encrypt_at_rest=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            cfg = ProjectMirrorConfig(
+                project_id=onboard_rep.entry.project_id,
+                source_root=Path(onboard_rep.entry.source_root),
+                mirror_root=Path(onboard_rep.entry.mirror_root),
+                state_dir=Path(onboard_rep.entry.state_dir),
+                profile="vault",
+            )
+            self.assertTrue((cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+            self.assertFalse((cfg.state_dir / ProjectPseudonymStore.FILENAME).exists())
+
+            # Edit mirror file using masked token.
+            mir_file = cfg.mirror_root / "client.md"
+            cur_mir = mir_file.read_text(encoding="utf-8")
+            m_tok = re.search(r"<<PERSON_[0-9a-f]{6,16}_[1-9]\d{3,4}>>", cur_mir)
+            self.assertIsNotNone(m_tok)
+            assert m_tok is not None
+            mir_file.write_text(
+                cur_mir.replace("Status: open", f"Status: approved by {m_tok.group(0)}"),
+                encoding="utf-8",
+            )
+
+            prop_store = StagedProposalStore(proposals_dir)
+            proposal = stage_mirror_proposal(
+                {"enc-onboard": cfg},
+                store=prop_store,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertIsNotNone(proposal)
+            assert proposal is not None
+            self.assertEqual(len(proposal.files), 1)
+            self.assertEqual(proposal.files[0].status, "ready")
+            self.assertIn("Status: approved by Clara Vance", proposal.files[0].restored_content or "")
+
+            apply_map = apply_staged_proposal(
+                proposal,
+                {"enc-onboard": cfg},
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertEqual(apply_map["enc-onboard"].applied_files, ("client.md",))
+            self.assertIn(
+                "Status: approved by Clara Vance",
+                (src / "client.md").read_text(encoding="utf-8"),
+            )
+            # Re-sync after apply MUST preserve `.enc` encryption (zero plaintext map created).
+            self.assertTrue((cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+            self.assertFalse((cfg.state_dir / ProjectPseudonymStore.FILENAME).exists())
+
+    def test_prune_orphaned_entities_preserves_live_files_custom_max_bytes_and_aborts_on_unreadable(self) -> None:
+        from gateway.core.masked_mirror import DEFAULT_MAX_FILE_BYTES, LIVE_DIR_PREFIX
+
+        # (a) `_live/` entity preservation (with tracked files, symlinks skipped, and even when tracked files are removed).
+        with tempfile.TemporaryDirectory(prefix="mir-prune-live-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "a.md").write_text("Owner: Elena Vance.\n", encoding="utf-8")
+            (src / "b.md").write_text("Owner: Sander Verhoeven.\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="prune-live",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(
+                cfg,
+                live_files={"calendar.md": "Upcoming sync with Clara Vance at Meridian Grid Systems.\n"},
+            )
+            store1 = ProjectPseudonymStore.load(st, project_id="prune-live")
+            self.assertIn("Elena Vance", store1.real_to_mask)
+            self.assertIn("Sander Verhoeven", store1.real_to_mask)
+            self.assertIn("Clara Vance", store1.real_to_mask)
+
+            # Place a symlink inside _live/ pointing outside mirror_root — scanner must NOT follow it.
+            outside_secret = root / "outside.txt"
+            outside_secret.write_text("Do not follow me\n", encoding="utf-8")
+            (mir / LIVE_DIR_PREFIX / "link_outside.md").symlink_to(outside_secret)
+
+            # Delete Sander's source file and sync with prune_orphaned=True (preserving existing _live/ files).
+            (src / "b.md").unlink()
+            sync_project_mirror(cfg, prune_orphaned=True)
+            store2 = ProjectPseudonymStore.load(st, project_id="prune-live")
+            self.assertIn("Elena Vance", store2.real_to_mask)
+            self.assertIn("Clara Vance", store2.real_to_mask)
+            self.assertNotIn("Sander Verhoeven", store2.real_to_mask)
+
+            # Even if all tracked files are removed while _live/ remains, Clara Vance MUST stay preserved.
+            (src / "a.md").unlink()
+            sync_project_mirror(cfg, prune_orphaned=True)
+            store3 = ProjectPseudonymStore.load(st, project_id="prune-live")
+            self.assertIn("Clara Vance", store3.real_to_mask)
+            self.assertNotIn("Elena Vance", store3.real_to_mask)
+
+        # (b) Custom raised `config.max_file_bytes` (> DEFAULT_MAX_FILE_BYTES) preserves entities in large files.
+        with tempfile.TemporaryDirectory(prefix="mir-prune-big-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            big_limit = DEFAULT_MAX_FILE_BYTES + 262_144
+            filler = "routine status line\n" * ((DEFAULT_MAX_FILE_BYTES // 20) + 2000)
+            self.assertGreater(len(filler.encode("utf-8")), DEFAULT_MAX_FILE_BYTES)
+            (src / "large.md").write_text(f"Lead: Elena Vance.\n{filler}", encoding="utf-8")
+            (src / "dead.md").write_text("Lead: Sander Verhoeven.\n", encoding="utf-8")
+
+            cfg_big = ProjectMirrorConfig(
+                project_id="prune-big",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                max_file_bytes=big_limit,
+            )
+            sync_project_mirror(cfg_big)
+            (src / "dead.md").unlink()
+            sync_project_mirror(cfg_big, prune_orphaned=True)
+            store_big = ProjectPseudonymStore.load(st, project_id="prune-big")
+            self.assertIn("Elena Vance", store_big.real_to_mask)
+            self.assertNotIn("Sander Verhoeven", store_big.real_to_mask)
+
+        # (c) Fail-safe abort: unreadable / invalid-UTF8 / oversized tracked or _live/ file aborts vault pruning.
+        with tempfile.TemporaryDirectory(prefix="mir-prune-abort-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "live_keep.md").write_text("Lead: Elena Vance.\n", encoding="utf-8")
+            cfg_ab = ProjectMirrorConfig(
+                project_id="prune-abort",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg_ab, live_files={"ctx.md": "Notes for Clara Vance.\n"})
+            store_ab = ProjectPseudonymStore.load(st, project_id="prune-abort")
+            # Seed a synthetic orphan token in the vault to verify abort preserves ALL mappings.
+            store_ab._vault.get_or_create("Orphan Ghost", "PERSON")
+            self.assertIn("Orphan Ghost", store_ab.real_to_mask)
+
+            mir_rel = store_ab.file_manifest["live_keep.md"]["mirror_relpath"]
+            mir_file = mir / mir_rel
+            orig_bytes = mir_file.read_bytes()
+
+            # 1. Invalid UTF-8 in tracked mirror file -> abort (return 0, zero mappings removed).
+            mir_file.write_bytes(b"\xff\xfe\xfd")
+            self.assertEqual(store_ab.prune_orphaned_entities(mirror_root=mir), 0)
+            self.assertIn("Elena Vance", store_ab.real_to_mask)
+            self.assertIn("Orphan Ghost", store_ab.real_to_mask)
+
+            # 2. Oversized tracked mirror file relative to max_file_bytes -> abort (return 0).
+            mir_file.write_bytes(orig_bytes)
+            self.assertEqual(store_ab.prune_orphaned_entities(mirror_root=mir, max_file_bytes=4), 0)
+            self.assertIn("Elena Vance", store_ab.real_to_mask)
+            self.assertIn("Orphan Ghost", store_ab.real_to_mask)
+
+            # 3. Invalid UTF-8 in `_live/` file -> abort (return 0).
+            live_bad = mir / LIVE_DIR_PREFIX / "corrupt.md"
+            live_bad.write_bytes(b"\x80\x81\x82")
+            self.assertEqual(store_ab.prune_orphaned_entities(mirror_root=mir), 0)
+            self.assertIn("Clara Vance", store_ab.real_to_mask)
+            self.assertIn("Orphan Ghost", store_ab.real_to_mask)
+
+            # 4. Once readable again, only the true orphan is pruned while Elena + Clara survive.
+            live_bad.unlink()
+            removed = store_ab.prune_orphaned_entities(mirror_root=mir)
+            self.assertEqual(removed, 1)
+            self.assertIn("Elena Vance", store_ab.real_to_mask)
+            self.assertIn("Clara Vance", store_ab.real_to_mask)
+            self.assertNotIn("Orphan Ghost", store_ab.real_to_mask)
+
+    def test_rotate_rechecks_authenticated_store_timestamp_and_clears_base_commit_sha(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from gateway.core.keystore import InMemoryKeyStore
+        from gateway.core.masked_mirror import rotate_project_mirror_if_due
+
+        with tempfile.TemporaryDirectory(prefix="mir-rot-auth-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "notes.md").write_text("Owner: Elena Vance at Meridian Grid Systems.\n", encoding="utf-8")
+
+            ks = InMemoryKeyStore()
+            cfg = ProjectMirrorConfig(
+                project_id="rot-auth-check",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg, encrypt_at_rest=True, keystore=ks, aead_cls=_StubMirrorAEAD)
+            manifest0 = ProjectPseudonymStore.load_manifest(st, project_id="rot-auth-check")
+            created_dt = datetime.fromisoformat(manifest0["created_at"].replace("Z", "+00:00")).astimezone(timezone.utc)
+
+            # Rotate at day 40 -> generation 2 with authenticated store.rotated_at = created_dt + 40d.
+            rot1_now = created_dt + timedelta(days=40)
+            r1 = rotate_project_mirror_if_due(
+                cfg,
+                rotation_days=30,
+                keystore=ks,
+                now=rot1_now,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r1["rotated"])
+            self.assertEqual(r1["new_generation"], 2)
+            store_gen2 = ProjectPseudonymStore.load(st, project_id="rot-auth-check", keystore=ks, aead_cls=_StubMirrorAEAD)
+            gen2_nonce = store_gen2.session_nonce
+
+            # Tamper unauthenticated mirror_manifest.json by backdating created_at & rotated_at to day 0!
+            manifest_path = st / ProjectPseudonymStore.MANIFEST_FILENAME
+            tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+            old_iso = created_dt.isoformat().replace("+00:00", "Z")
+            tampered["created_at"] = old_iso
+            tampered["rotated_at"] = old_iso
+            manifest_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
+
+            # At day 45 (only 5 days after authenticated rotation), under-lock re-verification MUST reject rotation!
+            r_tampered = rotate_project_mirror_if_due(
+                cfg,
+                rotation_days=30,
+                keystore=ks,
+                now=created_dt + timedelta(days=45),
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertFalse(r_tampered["rotated"])
+            self.assertEqual(r_tampered["reason"], "not_due")
+            self.assertEqual(r_tampered["age_days"], 5.0)
+
+            store_check = ProjectPseudonymStore.load(st, project_id="rot-auth-check", keystore=ks, aead_cls=_StubMirrorAEAD)
+            self.assertEqual(store_check.generation, 2)
+            self.assertEqual(store_check.session_nonce, gen2_nonce)
+
+            # S1 check: explicit store.rotate() clears base_commit_sha so post-rotation sync emits no spurious policy warning.
+            store_check.rotate(save=True)
+            self.assertIsNone(store_check.base_commit_sha)
+            sync_after_rot = sync_project_mirror(
+                cfg,
+                encrypt_at_rest=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertFalse(
+                any("policy changed" in w.lower() for w in sync_after_rot.warnings),
+                f"Unexpected spurious policy-change warning after rotation: {sync_after_rot.warnings}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
