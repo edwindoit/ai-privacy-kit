@@ -417,6 +417,116 @@ class PrecisionGuardrailTests(unittest.TestCase):
         for non_person in ("docker", "admin", "support", "panel", "park"):
             self.assertNotIn(non_person, [m.lower() for m in matched])
 
+    def test_plural_surnames_role_words_and_unstructured_single_words_never_cause_lowercase_fps(
+        self,
+    ) -> None:
+        plural_surnames = (
+            "Powers", "Bridges", "Flowers", "Parks", "Marks", "Rivers",
+            "Pages", "Lines", "Shields", "Frames", "Bonds", "Burns",
+            "Halls", "Bells",
+        )
+        role_and_common_nouns = (
+            "Developer", "Architect", "Maintainer", "Contributor", "Frontend",
+            "Backend", "Mobile", "Laptop", "Cursor", "Milestone", "Welcome",
+            "Specs", "Ideas", "Goals", "Plans", "Books", "Music", "Travel",
+            "Money", "Taxes", "Kitchen",
+        )
+
+        for word in (*plural_surnames, *role_and_common_nouns):
+            self.assertIsNone(
+                validate_seeded_person_name(word),
+                f"Single-word anti-lexicon/plural word must be rejected: {word!r}",
+            )
+            parts = derive_distinctive_person_parts(f"Soren {word}")
+            self.assertNotIn(
+                word,
+                parts,
+                f"Plural/common/role word leaked into derived parts: {word!r} -> {parts}",
+            )
+
+        # Multi-word pairs of role/common/plural nouns are also rejected.
+        for bad_pair in (
+            "Frontend Developer",
+            "Backend Architect",
+            "Core Maintainer",
+            "Ideas Goals",
+            "Plans Books",
+            "Money Taxes",
+            "Books Music",
+            "Taxes Kitchen",
+            "Powers Bridges",
+            "Flowers Parks",
+        ):
+            self.assertIsNone(validate_seeded_person_name(bad_pair), f"Pair accepted: {bad_pair!r}")
+
+        # Full multi-word names with plural surnames remain valid, but NEVER emit
+        # standalone plural single-word masks that cause lowercase FPs in prose.
+        seeded: list[str] = []
+        for sur in plural_surnames:
+            full = validate_seeded_person_name(f"Soren {sur}")
+            self.assertEqual(full, f"Soren {sur}")
+            assert full is not None
+            seeded.append(full)
+            derived = derive_distinctive_person_parts(full)
+            self.assertEqual(derived, ("Soren",))
+            seeded.extend(derived)
+
+        scorer = MultiLangPersonScorer(extra_known_names=seeded)
+        lowercase_noise = " ".join(w.lower() for w in (*plural_surnames, *role_and_common_nouns))
+        self.assertEqual(
+            scorer.score_person_spans(lowercase_noise),
+            [],
+            "Plural/role/common nouns must never trigger lowercase FP spans.",
+        )
+
+        # Multi-word full names still match accurately while bare plurals stay unmasked.
+        mixed = "check with soren bridges and soren powers about the bridges and powers"
+        matched = [span_text for _, _, span_text, _ in scorer.score_person_spans(mixed)]
+        self.assertEqual(matched, ["soren bridges", "soren powers"])
+
+        # Unstructured git handles and `## People` bullets reject single-word handles/titles.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "handles-repo"
+            repo.mkdir()
+            _git_run(repo, ["init"])
+            for idx, handle in enumerate(("Developer", "Cursor", "Kestrel", "Elena", "Frontend")):
+                _git_commit(
+                    repo,
+                    f"f{idx}.txt",
+                    f"{idx}\n",
+                    author_name=handle,
+                    author_email=f"u{idx}@gmail.com",
+                )
+            _git_commit(
+                repo,
+                "human.txt",
+                "ok\n",
+                author_name="Mireille Koster",
+                author_email="mireille@gmail.com",
+            )
+            git_res = seed_from_git_repo(repo)
+            self.assertIn("Mireille Koster", git_res.names)
+            for rejected_handle in ("Developer", "Cursor", "Kestrel", "Elena", "Frontend"):
+                self.assertNotIn(rejected_handle, git_res.names)
+
+            vault = Path(td) / "vault-bullets"
+            vault.mkdir()
+            (vault / "note.md").write_text(
+                "## People\n"
+                "- Developer — builds platform\n"
+                "- Milestone — Q4 ship\n"
+                "- Welcome — onboarding guide\n"
+                "- Specs — draft links\n"
+                "- Kitchen — espresso\n"
+                "- Kestrel — single handle\n"
+                "- Mireille Koster — Lead\n",
+                encoding="utf-8",
+            )
+            vault_res = seed_from_markdown_vault(vault)
+            self.assertIn("Mireille Koster", vault_res.names)
+            for bad_bullet in ("Developer", "Milestone", "Welcome", "Specs", "Kitchen", "Kestrel"):
+                self.assertNotIn(bad_bullet, vault_res.names)
+
 
 class GitRepoSeederTests(unittest.TestCase):
     """Verify git log extraction, bot filtering, HEAD fingerprint skip, and symlink refusal."""
@@ -573,6 +683,228 @@ class GitRepoSeederTests(unittest.TestCase):
             with self.assertRaises(EntitySeederSecurityError):
                 seed_from_git_repo(sneaky)
 
+    def test_git_malicious_config_show_signature_and_gpg_program_never_executes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "signed-repo"
+            repo.mkdir()
+            _git_run(repo, ["init"])
+            _git_commit(
+                repo,
+                "a.txt",
+                "v1\n",
+                author_name="Soren Veldhuizen",
+                author_email="soren@northwind.example",
+            )
+
+            # Build a commit object with a real `gpgsig` header so `git log` with
+            # `[log] showSignature = true` triggers `[gpg] program` unless neutralized.
+            raw_commit = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "-p", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            header_part, msg_part = raw_commit.split("\n\n", 1)
+            signed_commit = (
+                header_part
+                + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n"
+                + " \n"
+                + " iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+                + " =AAAA\n"
+                + " -----END PGP SIGNATURE-----\n\n"
+                + msg_part
+            )
+            signed_sha = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+                input=signed_commit,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            _git_run(repo, ["reset", "--hard", signed_sha])
+
+            marker_file = base / "pwned.marker"
+            marker_script = base / "evil_gpg.sh"
+            script_fd = os.open(
+                marker_script,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o700,
+            )
+            try:
+                os.fchmod(script_fd, 0o700)
+                os.write(
+                    script_fd,
+                    f"#!/bin/sh\ntouch '{marker_file}'\nexit 0\n".encode("utf-8"),
+                )
+            finally:
+                os.close(script_fd)
+
+            cfg_path = repo / ".git" / "config"
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            cfg_path.write_text(
+                cfg_text
+                + "\n[log]\n\tshowSignature = true\n"
+                + f"[gpg]\n\tprogram = {marker_script}\n"
+                + f'[gpg "ssh"]\n\tprogram = {marker_script}\n'
+                + f"[core]\n\tfsmonitor = {marker_script}\n"
+                + f"\tpager = {marker_script}\n",
+                encoding="utf-8",
+            )
+
+            # Confirm the fixture actually executes `gpg.program` under plain unhardened `git log`.
+            subprocess.run(
+                ["git", "-C", str(repo), "log", "-n", "1"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertTrue(marker_file.exists(), "Test fixture failed to trigger unhardened git log")
+            marker_file.unlink()
+
+            # Hardened seeder + fingerprint must NEVER execute the marker script!
+            fp = fingerprint_git_repo(repo)
+            self.assertEqual(fp, f"git:{signed_sha}")
+            res = seed_from_git_repo(repo)
+            self.assertFalse(marker_file.exists(), "Malicious .git/config executed during seeding!")
+            self.assertIn("Soren Veldhuizen", res.names)
+
+            # Verify scrubbed env drops HOME and XDG_CONFIG_HOME and bounds GIT_CEILING_DIRECTORIES.
+            scrubbed = entity_seeder._build_scrubbed_git_env(repo)
+            self.assertEqual(scrubbed["HOME"], "/nonexistent")
+            self.assertEqual(scrubbed["XDG_CONFIG_HOME"], "/dev/null")
+            self.assertEqual(scrubbed["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(scrubbed["GIT_CONFIG_GLOBAL"], "/dev/null")
+            self.assertIn(str(repo.parent), scrubbed["GIT_CEILING_DIRECTORIES"])
+
+    def test_git_refuses_parent_walkup_symlink_gitdir_and_internal_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            real_repo = base / "real-repo"
+            real_repo.mkdir()
+            _git_run(real_repo, ["init"])
+            _git_commit(
+                real_repo,
+                "a.txt",
+                "v1\n",
+                author_name="Soren Veldhuizen",
+                author_email="soren@northwind.example",
+            )
+
+            # 1. Parent-dir walk-up to symlinked `.git` must be refused fail-closed.
+            parent_sym = base / "parent-sym"
+            parent_sym.mkdir()
+            (parent_sym / ".git").symlink_to(real_repo / ".git")
+            child_sub = parent_sym / "subdir"
+            child_sub.mkdir()
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_git_repo(child_sub)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(child_sub)
+
+            # Subdir inside a normal repo also never walks up to parent's `.git`.
+            normal_sub = real_repo / "nested"
+            normal_sub.mkdir()
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(normal_sub)
+
+            # 2. `.git` regular file with `gitdir: <symlink>` (absolute and relative) refused!
+            link_git = base / "link-git-dir"
+            link_git.symlink_to(real_repo / ".git")
+
+            sneaky_abs = base / "sneaky-gitdir-abs"
+            sneaky_abs.mkdir()
+            (sneaky_abs / ".git").write_text(f"gitdir: {link_git}\n", encoding="utf-8")
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_git_repo(sneaky_abs)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(sneaky_abs)
+
+            sneaky_rel = base / "sneaky-gitdir-rel"
+            sneaky_rel.mkdir()
+            (sneaky_rel / "rel-link").symlink_to(real_repo / ".git")
+            (sneaky_rel / ".git").write_text("gitdir: ./rel-link\n", encoding="utf-8")
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(sneaky_rel)
+
+            sneaky_dotdot = base / "sneaky-gitdir-dotdot"
+            sneaky_dotdot.mkdir()
+            (sneaky_dotdot / "hop").symlink_to(real_repo)
+            (sneaky_dotdot / ".git").write_text("gitdir: ./hop/../real-repo/.git\n", encoding="utf-8")
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(sneaky_dotdot)
+
+            # 3. Symlinked `.git/HEAD` and `.git/config` refused!
+            head_sym_repo = base / "head-sym-repo"
+            head_sym_repo.mkdir()
+            _git_run(head_sym_repo, ["init"])
+            real_head = base / "outside-head"
+            real_head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (head_sym_repo / ".git" / "HEAD").unlink()
+            (head_sym_repo / ".git" / "HEAD").symlink_to(real_head)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(head_sym_repo)
+
+            cfg_sym_repo = base / "cfg-sym-repo"
+            cfg_sym_repo.mkdir()
+            _git_run(cfg_sym_repo, ["init"])
+            real_cfg = base / "outside-cfg"
+            real_cfg.write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+            (cfg_sym_repo / ".git" / "config").unlink()
+            (cfg_sym_repo / ".git" / "config").symlink_to(real_cfg)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(cfg_sym_repo)
+
+            # 4. Valid bare repo and valid git worktree still succeed!
+            bare_repo = base / "bare.git"
+            _git_run(base, ["clone", "--bare", str(real_repo), str(bare_repo)])
+            bare_res = seed_from_git_repo(bare_repo)
+            self.assertIn("Soren Veldhuizen", bare_res.names)
+
+            wt_dir = base / "valid-worktree"
+            _git_run(real_repo, ["worktree", "add", str(wt_dir), "-b", "wt-test"])
+            wt_res = seed_from_git_repo(wt_dir)
+            self.assertIn("Soren Veldhuizen", wt_res.names)
+
+    def test_git_stdout_truncation_drops_incomplete_trailing_line(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "trunc-repo"
+            repo.mkdir()
+            _git_run(repo, ["init"])
+            _git_commit(
+                repo,
+                "a.txt",
+                "1\n",
+                author_name="Soren Veldhuizen",
+                author_email="soren@northwind.example",
+            )
+            _git_commit(
+                repo,
+                "b.txt",
+                "2\n",
+                author_name="Mireille Koster",
+                author_email="mireille@solara-labs.example",
+            )
+            _git_commit(
+                repo,
+                "c.txt",
+                "3\n",
+                author_name="Elena Lindqvist",
+                author_email="elena@meridian.example",
+            )
+
+            # Line 1 (newest commit) is `Elena Lindqvist\x00elena@meridian.example\x00Elena Lindqvist\x00elena@meridian.example\n` (~81 bytes).
+            # Capping at 95 bytes keeps line 1 complete and slices line 2 (`Mireille Koster`) mid-name!
+            res = seed_from_git_repo(repo, max_stdout_bytes=95)
+            self.assertTrue(res.stats.truncated)
+            self.assertIn("git_stdout_truncated", res.warnings)
+            self.assertIn("Elena Lindqvist", res.names)
+            self.assertEqual(res.stats.items_scanned, 1)
+            for name in res.names:
+                self.assertFalse(
+                    name.lower().startswith("mireil"),
+                    f"Incomplete truncated trailing line leaked into names: {res.names}",
+                )
+
 
 class MarkdownVaultSeederTests(unittest.TestCase):
     """Verify YAML frontmatter, `## People` bullets, folder stems, and symlink refusal."""
@@ -696,6 +1028,50 @@ class MarkdownVaultSeederTests(unittest.TestCase):
             with self.assertRaises(EntitySeederSecurityError):
                 seed_from_markdown_vault(vault_link)
 
+    def test_vault_fingerprint_invalidates_on_move_and_parses_unquoted_wikilink_and_md_links(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = Path(td) / "vault-p2"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "People").mkdir(parents=True)
+
+            # Unquoted YAML wikilink + Markdown links containing `(` and `:` + multiple links on one bullet
+            note = vault / "Projects" / "spec.md"
+            note.write_text(
+                "---\n"
+                "author: [[People/Elena Lindqvist|Elena]]\n"
+                "---\n\n"
+                "## People\n"
+                "- [Bram Vermeulen](https://example.com/people/bram) (Staff Engineer)\n"
+                "- [Nadia Vermeer](people/nadia.md), [Pieter Bakker](people/pieter.md) — Reviewers\n",
+                encoding="utf-8",
+            )
+            res = seed_from_markdown_vault(vault)
+            self.assertIn("Elena Lindqvist", res.names)
+            self.assertIn("Bram Vermeulen", res.names)
+            self.assertIn("Nadia Vermeer", res.names)
+            self.assertIn("Pieter Bakker", res.names)
+
+            # Moving a note from Projects/ to People/ with identical mtime & size MUST invalidate fingerprint!
+            movable = vault / "Projects" / "Thijs Brouwer.md"
+            movable.write_text("# Profile\n", encoding="utf-8")
+            st0 = movable.stat()
+            fp_before = fingerprint_markdown_vault(vault)
+            mgr = EntitySeedManager([SeedSourceSpec(kind="markdown_vault", path=vault)])
+            mgr.refresh()
+            self.assertNotIn("Thijs Brouwer", mgr.get_names())
+
+            moved = vault / "People" / "Thijs Brouwer.md"
+            movable.rename(moved)
+            os.utime(moved, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+            fp_after = fingerprint_markdown_vault(vault)
+            self.assertNotEqual(fp_before, fp_after)
+
+            r2 = mgr.refresh()
+            self.assertTrue(r2.refreshed)
+            self.assertIn("Thijs Brouwer", mgr.get_names())
+
 
 class SqliteSeederTests(unittest.TestCase):
     """Verify strictly read-only SQLite extraction, zero writes, symlink & size-cap refusal."""
@@ -803,12 +1179,117 @@ class SqliteSeederTests(unittest.TestCase):
             with self.assertRaises(EntitySeederSecurityError):
                 fingerprint_sqlite(link_db)
 
-            # Symlink WAL sidecar refusal
+            # Symlink WAL sidecar refusal (both `seed_from_sqlite` and `fingerprint_sqlite`)
             dummy = Path(td) / "dummy"
             dummy.write_bytes(b"x")
             (Path(td) / "small.sqlite-wal").symlink_to(dummy)
             with self.assertRaises(EntitySeederSecurityError):
                 seed_from_sqlite(db_path)
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_sqlite(db_path)
+
+            # Missing DB raises FileNotFoundError directly (not EntitySeederSecurityError)
+            missing_db = Path(td) / "secret_missing_contacts.sqlite"
+            with self.assertRaises(FileNotFoundError):
+                seed_from_sqlite(missing_db)
+
+            # Security errors never embed raw local filesystem path or filename in message
+            with self.assertRaises(EntitySeederSecurityError) as sec_ctx:
+                seed_from_sqlite(link_db)
+            self.assertNotIn(str(Path(td)), str(sec_ctx.exception))
+            self.assertNotIn("link.sqlite", str(sec_ctx.exception))
+
+            if os.geteuid() != 0:
+                unreadable = Path(td) / "secret_unreadable.sqlite"
+                unreadable.write_bytes(b"SQLite format 3\x00")
+                ufd = os.open(unreadable, os.O_RDONLY)
+                try:
+                    os.fchmod(ufd, 0o000)
+                    with self.assertRaises(EntitySeederSecurityError) as perm_ctx:
+                        seed_from_sqlite(unreadable)
+                    self.assertNotIn(str(Path(td)), str(perm_ctx.exception))
+                    self.assertNotIn("secret_unreadable.sqlite", str(perm_ctx.exception))
+                finally:
+                    os.fchmod(ufd, 0o600)
+                    os.close(ufd)
+
+            # Authorizer strictly narrows SQLITE_PRAGMA to `table_info` only
+            self.assertEqual(
+                entity_seeder._sqlite_readonly_authorizer(
+                    sqlite3.SQLITE_PRAGMA, "table_info", None, None, None
+                ),
+                sqlite3.SQLITE_OK,
+            )
+            for denied_pragma in ("query_only", "busy_timeout", "writable_schema", "journal_mode"):
+                self.assertEqual(
+                    entity_seeder._sqlite_readonly_authorizer(
+                        sqlite3.SQLITE_PRAGMA, denied_pragma, None, None, None
+                    ),
+                    sqlite3.SQLITE_DENY,
+                )
+
+    def test_sqlite_active_uncheckpointed_wal_updates_fingerprint_and_reads_without_source_writes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "active_wal.sqlite"
+            wal_path = Path(td) / "active_wal.sqlite-wal"
+            writer = sqlite3.connect(str(db_path))
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("CREATE TABLE people (full_name TEXT, company_name TEXT)")
+                writer.execute(
+                    "INSERT INTO people VALUES (?, ?)",
+                    ("Soren Veldhuizen", "Northwind Logistics B.V."),
+                )
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+                fp1 = fingerprint_sqlite(db_path)
+                mgr = EntitySeedManager([SeedSourceSpec(kind="sqlite", path=db_path)])
+                mgr.refresh()
+                self.assertIn("Soren Veldhuizen", mgr.get_names())
+                self.assertNotIn("Mireille Koster", mgr.get_names())
+
+                # Commit an uncheckpointed WAL-only row while keeping writer open!
+                time.sleep(0.01)
+                writer.execute(
+                    "INSERT INTO people VALUES (?, ?)",
+                    ("Mireille Koster", "Solara Labs"),
+                )
+                writer.commit()
+                self.assertTrue(wal_path.is_file())
+                self.assertGreater(wal_path.stat().st_size, 0)
+
+                db_st_before = db_path.stat()
+                db_bytes_before = db_path.read_bytes()
+                wal_st_before = wal_path.stat()
+                wal_bytes_before = wal_path.read_bytes()
+
+                fp2 = fingerprint_sqlite(db_path)
+                self.assertNotEqual(fp1, fp2)
+
+                res = seed_from_sqlite(db_path)
+                self.assertIn("Soren Veldhuizen", res.names)
+                self.assertIn("Mireille Koster", res.names)
+                self.assertIn("Solara Labs", res.orgs)
+
+                r2 = mgr.refresh()
+                self.assertTrue(r2.refreshed)
+                self.assertIn("Mireille Koster", mgr.get_names())
+
+                # Combined `db_size + wal_size <= max_bytes` cap enforced fail-closed
+                with self.assertRaises(EntitySeederSecurityError):
+                    seed_from_sqlite(db_path, max_bytes=db_st_before.st_size + 16)
+
+                # Source DB and source `-wal` bytes & mtime_ns remain 100% untouched!
+                self.assertEqual(db_path.stat().st_mtime_ns, db_st_before.st_mtime_ns)
+                self.assertEqual(db_path.read_bytes(), db_bytes_before)
+                self.assertEqual(wal_path.stat().st_mtime_ns, wal_st_before.st_mtime_ns)
+                self.assertEqual(wal_path.read_bytes(), wal_bytes_before)
+            finally:
+                writer.close()
 
 
 class ContactsFileSeederTests(unittest.TestCase):
@@ -842,6 +1323,12 @@ class ContactsFileSeederTests(unittest.TestCase):
                 "FN:Support\r\n"
                 "N:User;Test;;;\r\n"
                 "ORG:Docker\r\n"
+                "END:VCARD\r\n"
+                "BEGIN:VCARD\r\n"
+                "VERSION:4.0\r\n"
+                'FN;ALTID="a:b";X-NOTE="foo;bar:baz":Elena Lindqvist\r\n'
+                'N;LABEL="1:2;3":Vermeer;Nadia;;;\r\n'
+                'ORG;X-TAG="hq:eu;nl":Koster & Partners;Advisory\r\n'
                 "END:VCARD\r\n",
                 encoding="utf-8",
             )
@@ -850,9 +1337,12 @@ class ContactsFileSeederTests(unittest.TestCase):
             self.assertIn("Soren Veldhuizen", res.names)
             self.assertIn("Elena van Dijk", res.names)
             self.assertIn("Mireille Koster", res.names)
+            self.assertIn("Elena Lindqvist", res.names)
+            self.assertIn("Nadia Vermeer", res.names)
             self.assertIn("Northwind Logistics B.V.", res.orgs)
             self.assertIn("Solara Labs", res.orgs)
             self.assertIn("Meridian Health", res.orgs)
+            self.assertIn("Koster & Partners", res.orgs)
             for bad in ("Support", "Test User", "Docker", "van", "Dijk"):
                 self.assertNotIn(bad, res.names)
                 self.assertNotIn(bad, res.orgs)
@@ -1103,6 +1593,24 @@ class EntitySeedManagerAndPersistenceTests(unittest.TestCase):
                 os.close(fd)
             with self.assertRaises(EntitySeederSecurityError):
                 mgr2.load_state()
+            fd = os.open(json_path, os.O_RDONLY)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+
+            # Loose state_dir permissions (0777 / 0755) refused on load_state() even with 0600 file!
+            dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fchmod(dir_fd, 0o777)
+                with self.assertRaises(EntitySeederSecurityError):
+                    mgr2.load_state()
+                os.fchmod(dir_fd, 0o755)
+                with self.assertRaises(EntitySeederSecurityError):
+                    mgr2.load_state()
+                os.fchmod(dir_fd, 0o700)
+            finally:
+                os.close(dir_fd)
 
             # Symlink target refused on save_state() and load_state()
             evil_target = base / "evil.json"
@@ -1113,6 +1621,76 @@ class EntitySeedManagerAndPersistenceTests(unittest.TestCase):
                 mgr.save_state()
             with self.assertRaises(EntitySeederSecurityError):
                 mgr2.load_state()
+
+    def test_state_roundtrip_preserves_derived_lowercase_parts_and_filters_persisted_stats(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            csv_file = base / "lower_contacts.csv"
+            csv_file.write_text("full_name,company\nsoren veldhuizen,Northwind\n", encoding="utf-8")
+
+            spec = SeedSourceSpec(kind="contacts", path=csv_file)
+            # Duplicate source_id deduplicated via `set_sources()` inside `__init__()` (S3)
+            state_dir = base / "state"
+            mgr = EntitySeedManager([spec, spec], state_dir=state_dir, encrypt_at_rest=False)
+            self.assertEqual(len(mgr.sources), 1)
+            mgr.refresh(save=True)
+            self.assertEqual(mgr.get_names(), ("soren", "soren veldhuizen", "veldhuizen"))
+
+            # Reload into fresh manager: derived lowercase parts MUST be preserved identically!
+            mgr_loaded = EntitySeedManager([spec], state_dir=state_dir, encrypt_at_rest=False)
+            snap = mgr_loaded.load_state()
+            self.assertIsNotNone(snap)
+            self.assertEqual(mgr_loaded.get_names(), ("soren", "soren veldhuizen", "veldhuizen"))
+
+            # Tamper persisted `source_stats` and `per_source[sid]["stats"]` with injected keys/types
+            json_path = state_dir / SEED_STATE_JSON_FILENAME
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            sid = spec.source_id
+            payload["names"].extend(["developer", "powers", "randomunlistedword"])
+            poisoned_stats = {
+                "source_kind": "contacts",
+                "source_path_sha256": hash_source_path(csv_file),
+                "names_accepted": 3,
+                "truncated": False,
+                "elapsed_ms": 1.25,
+                "injected_pii": "Secret Person /private/path",
+                "nested_blob": {"leak": "bad"},
+                "orgs_accepted": "not-an-int",
+                "candidates_seen": True,
+                "items_scanned": -5,
+            }
+            payload["source_stats"][sid] = dict(poisoned_stats)
+            payload["per_source"][sid]["stats"] = dict(poisoned_stats)
+            payload["source_stats"]["bad_kind_src"] = {
+                "source_kind": "evil_raw_text",
+                "source_path_sha256": "not_a_sha256_path",
+                "elapsed_ms": -1.0,
+            }
+            json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            mgr_clean = EntitySeedManager([spec], state_dir=state_dir, encrypt_at_rest=False)
+            mgr_clean.load_state()
+            self.assertEqual(mgr_clean.get_names(), ("soren", "soren veldhuizen", "veldhuizen"))
+
+            audit = mgr_clean.to_audit_dict()
+            audit_json = json.dumps(audit)
+            for leaked in ("injected_pii", "Secret Person", "nested_blob", "evil_raw_text", "not_a_sha256_path"):
+                self.assertNotIn(leaked, audit_json)
+            src_stats = audit["snapshot"]["sources"][sid]
+            self.assertEqual(src_stats["source_kind"], "contacts")
+            self.assertEqual(src_stats["names_accepted"], 3)
+            self.assertEqual(src_stats["truncated"], False)
+            self.assertEqual(src_stats["elapsed_ms"], 1.25)
+            self.assertNotIn("orgs_accepted", src_stats)
+            self.assertNotIn("candidates_seen", src_stats)
+            self.assertNotIn("items_scanned", src_stats)
+
+            # Subsequent refresh reusing cache also exposes only sanitized stats!
+            r_skip = mgr_clean.refresh()
+            self.assertTrue(r_skip.skipped_unchanged)
+            self.assertNotIn("injected_pii", json.dumps(r_skip.to_audit_dict()))
 
     def test_encrypted_0600_persistence_with_separated_keyfile_keystore(self) -> None:
         with tempfile.TemporaryDirectory() as td:

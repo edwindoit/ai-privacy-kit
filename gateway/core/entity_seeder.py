@@ -43,19 +43,22 @@ import errno
 import hashlib
 import io
 import json
+import math
 import os
 import quopri
 import re
 import secrets
 import selectors
+import shutil
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
 import urllib.parse
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -99,7 +102,12 @@ from .person_scorer import (
     _is_camel_case,
     _is_prefixed_surname,
 )
-from .telemetry import open_parent_dir_nofollow, reject_symlinks, utc_now_iso
+from .telemetry import (
+    is_macos_system_root_symlink,
+    open_parent_dir_nofollow,
+    reject_symlinks,
+    utc_now_iso,
+)
 
 # ---------------------------------------------------------------------------
 # Constants & Defaults
@@ -311,6 +319,27 @@ _SEEDER_ROLE_AND_SYSTEM_WORDS: frozenset[str] = frozenset({
     "status", "report", "audit", "alert", "monitor", "backup", "sync", "import",
     "export", "upload", "download", "public", "private", "internal", "external",
     "personal", "work", "home", "todo", "done", "open", "closed", "pending",
+    # Engineering roles, tech surfaces, and workspace section titles
+    "developer", "engineer", "architect", "maintainer", "contributor", "reviewer",
+    "committer", "author", "editor", "analyst", "designer", "researcher",
+    "scientist", "operator", "coordinator", "specialist", "executive", "president",
+    "principal", "assistant", "moderator", "curator", "speaker", "mentor",
+    "frontend", "backend", "fullstack", "mobile", "desktop", "laptop", "tablet",
+    "browser", "cursor", "terminal", "console", "debugger", "compiler", "runtime",
+    "kernel", "driver", "plugin", "extension", "module", "package", "library",
+    "framework", "toolkit", "platform", "cluster", "container", "instance",
+    "worker", "scheduler", "router", "firewall", "endpoint", "webhook", "socket",
+    "queue", "cache", "broker", "ledger", "vault", "keystore", "milestone",
+    "roadmap", "backlog", "feature", "bugfix", "hotfix", "upgrade", "migration",
+    "refactor", "benchmark", "telemetry", "metrics", "logging", "tracing",
+    "dashboard", "cockpit", "atlas", "welcome", "onboarding", "handbook",
+    "playbook", "runbook", "guide", "manual", "tutorial", "reference", "spec",
+    "proposal", "agenda", "minutes", "retro", "standup", "handoff", "brief",
+    "checklist", "journal", "diary", "calendar", "schedule", "reminder",
+    "notification", "digest", "channel", "thread", "message", "email", "folder",
+    "workspace", "project", "task", "goal", "plan", "idea", "topic", "resource",
+    "asset", "budget", "expense", "receipt", "payment", "payroll", "salary",
+    "contract", "policy", "brand", "campaign", "revenue", "profit", "equity",
 })
 
 # Common everyday nouns/adjectives/colors/nature words that should NEVER be
@@ -335,7 +364,33 @@ _COMMON_NOUN_COLLISIONS: frozenset[str] = frozenset({
     "baker", "miller", "taylor", "hunter", "fisher", "walker", "turner",
     "cooper", "porter", "carter", "mason", "grant", "price", "cross", "grace",
     "chase", "faith", "angel", "sunny", "happy", "lucky", "major", "minor",
-    "royal", "sterling", "diamond", "frank", "penny", "robin", "raven", "miles",
+    "sterling", "frank", "penny", "robin", "raven", "miles",
+    # Everyday nouns/verbs whose singular or plural forms collide with surnames/notes
+    "power", "flower", "mark", "page", "line", "shield", "frame", "bond", "burn",
+    "book", "music", "travel", "money", "tax", "kitchen", "grave", "moor",
+    "seller", "spark", "spear", "watt", "tool", "role", "card", "hand", "wave",
+    "gate", "wall", "mill", "well", "bank", "star", "moon", "wind", "rain",
+    "snow", "fire", "tree", "leaf", "seed", "rock", "sand", "rose", "lily",
+    "iris", "sage", "moss", "fern", "reed", "bush", "lane", "road", "path",
+    "trail", "track", "shore", "coast", "beach", "dune", "cliff", "ridge",
+    "peak", "crest", "slope", "dale", "glen", "vale", "grove", "pond", "pool",
+    "creek", "stream", "tide", "port", "dock", "pier", "cape", "cove", "reef",
+    "room", "door", "floor", "roof", "window", "chair", "lamp", "clock", "watch",
+    "phone", "screen", "chart", "graph", "slide", "sheet", "block", "layer",
+    "stage", "phase", "step", "level", "grade", "score", "point", "round",
+    "match", "game", "sport", "coach", "judge", "guard", "scout", "pilot",
+    "chief", "mayor", "clerk", "smith", "wright", "clark", "cook", "ward",
+    "dean", "duke", "earl", "baron", "knight", "bishop", "priest", "monk",
+    "saint", "crown", "sword", "blade", "arrow", "lance", "helm", "badge",
+    "stamp", "seal", "coin", "cash", "bill", "gift", "prize", "award", "medal",
+    "flag", "sign", "label", "tag", "code", "lock", "chain", "ring", "band",
+    "wire", "cord", "rope", "pipe", "nail", "bolt", "hook", "clip", "grid",
+    "mesh", "edge", "loop", "stack", "heap", "deck", "tile", "pane", "panel",
+    "song", "tune", "chord", "beat", "pulse", "voice", "sound", "echo", "film",
+    "show", "play", "crew", "food", "meal", "snack", "bread", "cake", "wine",
+    "beer", "coffee", "plate", "bowl", "cup", "shirt", "coat", "shoe", "boot",
+    "bag", "wallet", "flight", "hotel", "train", "bike", "boat", "ship", "trip",
+    "hood", "ware", "kern", "jack", "nick", "hale", "huff", "peck", "jean",
 })
 
 _KNOWN_NAMES_ANY: frozenset[str] = (
@@ -964,6 +1019,29 @@ def _strip_leading_honorific(words: list[str]) -> list[str]:
     return words
 
 
+def _plural_base_stems(low: str) -> tuple[str, ...]:
+    """Return candidate singular base stems for regular English `-s`/`-es`/`-ies` plurals."""
+    if len(low) < 4 or not low.endswith("s") or low.endswith("ss"):
+        return ()
+    stems: list[str] = []
+    if low.endswith("ies") and len(low) >= 5:
+        stems.append(low[:-3] + "y")
+    if low.endswith(("ses", "xes", "zes", "ches", "shes", "oes")) and len(low) >= 5:
+        stems.append(low[:-2])
+    stems.append(low[:-1])
+    return tuple(stems)
+
+
+def _is_single_word_person_blocked(low: str) -> bool:
+    """Return True if `low` or its pluralized singular stem hits any anti-lexicon."""
+    if low in _SINGLE_WORD_PERSON_BLOCKLIST:
+        return True
+    for stem in _plural_base_stems(low):
+        if stem in _SINGLE_WORD_PERSON_BLOCKLIST:
+            return True
+    return False
+
+
 def validate_seeded_person_name(
     raw: str,
     *,
@@ -1009,18 +1087,21 @@ def validate_seeded_person_name(
             return None
 
     # ---- Single-word candidate ----
+    # Tight standalone gate: single-word entries become unconditional lowercase masks
+    # in `MultiLangPersonScorer`, so require TitleCase, >= 5 chars, membership in the
+    # unambiguous name lexicon, and zero direct/plural-stem anti-lexicon collisions.
     if not is_multi:
         if not allow_single_word:
             return None
         w = words[0]
         low = w.lower()
-        if len(low) < MIN_SINGLE_WORD_CHARS:
+        if len(low) < MIN_DERIVED_PART_CHARS:
             return None
-        if not (w[0].isupper() or low in _KNOWN_UNAMB_NAMES):
+        if not w[0].isupper():
             return None
-        if low in _SINGLE_WORD_PERSON_BLOCKLIST:
+        if _is_single_word_person_blocked(low):
             return None
-        if _has_derivational_suffix(low) and low not in _KNOWN_UNAMB_NAMES:
+        if low not in _KNOWN_UNAMB_NAMES:
             return None
         return w
 
@@ -1058,11 +1139,15 @@ def validate_seeded_person_name(
         return None
 
     common_or_ambig_count = 0
+    pure_common_count = 0
     for cw in content_words:
         clow = cw.lower()
         if len(clow) < 2:
             return None
+        plural_stems = _plural_base_stems(clow)
         if clow in _HARD_BLOCKED_IN_MULTIWORD_PERSON:
+            return None
+        if clow not in _KNOWN_NAMES_ANY and any(s in _SEEDER_ROLE_AND_SYSTEM_WORDS for s in plural_stems):
             return None
         if clow in _PLAIN_COMMON_NON_NAMES:
             return None
@@ -1070,10 +1155,19 @@ def validate_seeded_person_name(
             return None
         if _has_derivational_suffix(clow) and clow not in _KNOWN_UNAMB_NAMES:
             return None
-        if (
+        is_pure_common = (
             clow in _COMMON_WORDS
             or clow in _COMMON_NOUN_COLLISIONS
             or clow in _MONTHS_AND_DAYS
+            or any(
+                s in _COMMON_WORDS or s in _COMMON_NOUN_COLLISIONS or s in _SEEDER_ROLE_AND_SYSTEM_WORDS
+                for s in plural_stems
+            )
+        )
+        if is_pure_common:
+            pure_common_count += 1
+        if (
+            is_pure_common
             or clow in AMBIGUOUS_GIVEN_NAMES
             or clow in AMBIGUOUS_SURNAMES
         ):
@@ -1084,11 +1178,7 @@ def validate_seeded_person_name(
     # two common/adjective/month words (`Green Park`, `Long Short`, `May March`).
     if common_or_ambig_count == len(content_words):
         first_low = content_words[0].lower()
-        all_pure_common = all(
-            (cw.lower() in _COMMON_WORDS or cw.lower() in _COMMON_NOUN_COLLISIONS or cw.lower() in _MONTHS_AND_DAYS)
-            for cw in content_words
-        )
-        if all_pure_common:
+        if pure_common_count == len(content_words):
             if not (
                 len(content_words) == 2
                 and first_low in (UNAMBIGUOUS_GIVEN_NAMES | AMBIGUOUS_GIVEN_NAMES)
@@ -1128,7 +1218,7 @@ def derive_distinctive_person_parts(validated_full_name: str) -> tuple[str, ...]
             continue
         if low in _ALL_PARTICLES:
             continue
-        if low in _SINGLE_WORD_PERSON_BLOCKLIST:
+        if _is_single_word_person_blocked(low):
             continue
         if _has_derivational_suffix(low) and low not in _KNOWN_UNAMB_NAMES:
             continue
@@ -1300,6 +1390,25 @@ def _dedup_and_cap(
     return (tuple(ordered[:cap]), truncated)
 
 
+def _dedup_names_and_orgs_budgeted(
+    names: Iterable[str],
+    orgs: Iterable[str],
+    *,
+    max_total_entries: int,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """Deduplicate names and orgs under one shared total-entry budget."""
+    cap = _validate_positive_int(max_total_entries, "max_total_entries")
+    dedup_names, trunc_n = _dedup_and_cap(names, max_entries=cap)
+    remaining_for_orgs = max(0, cap - len(dedup_names))
+    if remaining_for_orgs == 0:
+        has_org = any(isinstance(o, str) and o.strip() for o in orgs)
+        dedup_orgs: tuple[str, ...] = ()
+        trunc_o = has_org
+    else:
+        dedup_orgs, trunc_o = _dedup_and_cap(orgs, max_entries=remaining_for_orgs)
+    return (dedup_names, dedup_orgs, trunc_n or trunc_o)
+
+
 def merge_known_entities(
     seeded_names: Iterable[str],
     external_names: Iterable[str],
@@ -1429,6 +1538,15 @@ def _read_regular_file_nofollow(
         label=label,
     )
     try:
+        if require_owner_only_mode:
+            parent_st = os.fstat(parent_fd)
+            if not stat.S_ISDIR(parent_st.st_mode):
+                raise EntitySeederSecurityError(f"Parent of {label} is not a directory.")
+            if (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
+                raise EntitySeederSecurityError(
+                    f"Refusing {label} inside parent directory with loose permissions "
+                    "(group/other bits set); expected 0700."
+                )
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
@@ -1635,33 +1753,183 @@ class _EntityCollector:
         return True
 
     def finalize(self, *, max_total_entries: int) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-        cap = _validate_positive_int(max_total_entries, "max_total_entries")
-        dedup_names, trunc_n = _dedup_and_cap(self.names, max_entries=cap)
-        remaining_for_orgs = max(0, cap - len(dedup_names))
-        if remaining_for_orgs == 0:
-            dedup_orgs: tuple[str, ...] = ()
-            trunc_o = bool(self.orgs)
-        else:
-            dedup_orgs, trunc_o = _dedup_and_cap(self.orgs, max_entries=remaining_for_orgs)
-        return (dedup_names, dedup_orgs, trunc_n or trunc_o)
+        return _dedup_names_and_orgs_budgeted(
+            self.names,
+            self.orgs,
+            max_total_entries=max_total_entries,
+        )
 
 
 # ---------------------------------------------------------------------------
 # Extractor 1: Git Repository Contributor Seeder
 # ---------------------------------------------------------------------------
 
+_SAFE_GIT_FLAGS: tuple[str, ...] = (
+    "--no-pager",
+    "-c", "log.showSignature=false",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    "-c", "gpg.program=false",
+    "-c", "gpg.ssh.program=false",
+    "-c", "gpg.x509.program=false",
+    "-c", "core.hooksPath=/dev/null",
+)
 
-def _build_scrubbed_git_env() -> dict[str, str]:
+
+def _build_scrubbed_git_env(repo: Path) -> dict[str, str]:
     path_val = os.environ.get("PATH") or "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+    ceilings: list[str] = [str(repo.parent)]
+    resolved_parent = str(repo.parent.resolve())
+    if resolved_parent not in ceilings:
+        ceilings.append(resolved_parent)
     return {
         "PATH": path_val,
-        "HOME": os.environ.get("HOME", ""),
+        "HOME": "/nonexistent",
+        "XDG_CONFIG_HOME": "/dev/null",
         "LC_ALL": "C.UTF-8",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
     }
+
+
+def _resolve_git_indirection_target(
+    base_dir: Path,
+    raw_target: str,
+    *,
+    label: str,
+) -> Path:
+    """Resolve a `.git` `gitdir:` or `commondir` target cleanly while refusing any symlink component."""
+    if not raw_target or _CONTROL_CHAR_RE.search(raw_target):
+        raise EntitySeederSecurityError(f"Refusing invalid {label} target.")
+    target_path = Path(raw_target)
+    if target_path.is_absolute():
+        cur = Path(target_path.anchor)
+        parts = target_path.parts[1:]
+    else:
+        cur = base_dir
+        parts = target_path.parts
+
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise EntitySeederSecurityError(f"Unable to inspect {label} target component.") from None
+        if stat.S_ISLNK(st.st_mode) and not is_macos_system_root_symlink(cur):
+            raise EntitySeederSecurityError(f"Refusing symlink component in {label} target.")
+
+    reject_symlinks(cur, error_cls=EntitySeederSecurityError, label=label)
+    return cur
+
+
+def _validate_git_dir_fd(
+    git_fd: int,
+    git_dir_path: Path,
+    *,
+    is_bare: bool = False,
+    depth: int = 0,
+) -> None:
+    """Validate git metadata directory entries anchored on `git_fd`, refusing symlinks."""
+    try:
+        head_st = os.lstat("HEAD", dir_fd=git_fd)
+    except FileNotFoundError:
+        raise EntitySeederSecurityError(
+            "Refusing git repo_path without a local .git or bare repository layout."
+        ) from None
+    except OSError:
+        raise EntitySeederSecurityError("Unable to inspect git HEAD entry.") from None
+    if stat.S_ISLNK(head_st.st_mode):
+        raise EntitySeederSecurityError("Refusing symlink .git/HEAD entry.")
+    if not stat.S_ISREG(head_st.st_mode):
+        raise EntitySeederSecurityError("Refusing non-regular .git/HEAD entry.")
+
+    try:
+        cfg_st = os.lstat("config", dir_fd=git_fd)
+    except FileNotFoundError:
+        cfg_st = None
+    except OSError:
+        raise EntitySeederSecurityError("Unable to inspect git config entry.") from None
+    if cfg_st is not None:
+        if stat.S_ISLNK(cfg_st.st_mode):
+            raise EntitySeederSecurityError("Refusing symlink .git/config entry.")
+        if not stat.S_ISREG(cfg_st.st_mode):
+            raise EntitySeederSecurityError("Refusing non-regular .git/config entry.")
+    elif is_bare:
+        raise EntitySeederSecurityError(
+            "Refusing git repo_path without a valid bare repository config."
+        )
+
+    if is_bare:
+        for req_dir in ("objects", "refs"):
+            try:
+                sub_st = os.lstat(req_dir, dir_fd=git_fd)
+            except FileNotFoundError:
+                raise EntitySeederSecurityError(
+                    "Refusing git repo_path without a local .git or bare repository layout."
+                ) from None
+            except OSError:
+                raise EntitySeederSecurityError("Unable to inspect bare git directory entry.") from None
+            if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
+                raise EntitySeederSecurityError(
+                    f"Refusing symlink or non-directory {req_dir} in bare git repo_path."
+                )
+    else:
+        for opt_entry in ("objects", "refs", "packed-refs"):
+            try:
+                opt_st = os.lstat(opt_entry, dir_fd=git_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise EntitySeederSecurityError(f"Unable to inspect .git/{opt_entry} entry.") from None
+            if stat.S_ISLNK(opt_st.st_mode):
+                raise EntitySeederSecurityError(f"Refusing symlink .git/{opt_entry} entry.")
+
+    # Validate optional worktree `commondir` indirection (refuse symlinked `commondir` or target).
+    try:
+        cd_st = os.lstat("commondir", dir_fd=git_fd)
+    except FileNotFoundError:
+        cd_st = None
+    except OSError:
+        raise EntitySeederSecurityError("Unable to inspect git commondir entry.") from None
+    if cd_st is not None:
+        if stat.S_ISLNK(cd_st.st_mode):
+            raise EntitySeederSecurityError("Refusing symlink git commondir entry.")
+        if not stat.S_ISREG(cd_st.st_mode):
+            raise EntitySeederSecurityError("Refusing non-regular git commondir entry.")
+        if depth >= 2:
+            raise EntitySeederSecurityError("Refusing nested git commondir indirection.")
+        rflags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            rflags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            rflags |= os.O_NONBLOCK
+        try:
+            cd_fd = os.open("commondir", rflags, dir_fd=git_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise EntitySeederSecurityError("Refusing symlink git commondir entry.") from None
+            raise EntitySeederSecurityError("Unable to open git commondir entry.") from None
+        try:
+            raw_cd, _ = _read_fd_bounded(cd_fd, max_bytes=4096, label="git commondir", fail_on_exceed=True)
+        finally:
+            os.close(cd_fd)
+        cd_text = raw_cd.decode("utf-8", errors="strict").strip()
+        common_path = _resolve_git_indirection_target(git_dir_path, cd_text, label="git commondir")
+        common_fd = _open_dir_nofollow(common_path, label="git commondir target")
+        try:
+            _validate_git_dir_fd(common_fd, common_path, is_bare=False, depth=depth + 1)
+        finally:
+            os.close(common_fd)
 
 
 def _validate_git_repo_dir(repo_path: Path | str) -> Path:
@@ -1670,14 +1938,70 @@ def _validate_git_repo_dir(repo_path: Path | str) -> Path:
     repo = Path(repo_path)
     abs_repo = repo if repo.is_absolute() else (Path.cwd() / repo)
     fd = _open_dir_nofollow(abs_repo, label="git repo_path")
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+    file_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        file_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        file_flags |= os.O_NONBLOCK
     try:
-        # Check `.git` entry if present: refuse symlink `.git` escape.
         try:
             git_st = os.lstat(".git", dir_fd=fd)
         except FileNotFoundError:
             git_st = None
-        if git_st is not None and stat.S_ISLNK(git_st.st_mode):
+        if git_st is None:
+            # Require a validated bare repo directly in `repo_path`; never walk up to parents.
+            _validate_git_dir_fd(fd, abs_repo, is_bare=True)
+        elif stat.S_ISLNK(git_st.st_mode):
             raise EntitySeederSecurityError("Refusing symlink .git entry inside git repo_path.")
+        elif stat.S_ISDIR(git_st.st_mode):
+            try:
+                git_fd = os.open(".git", dir_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise EntitySeederSecurityError(
+                        "Refusing symlink or non-directory .git inside git repo_path."
+                    ) from None
+                raise EntitySeederSecurityError("Unable to open .git directory.") from None
+            try:
+                _validate_git_dir_fd(git_fd, abs_repo / ".git", is_bare=False)
+            finally:
+                os.close(git_fd)
+        elif stat.S_ISREG(git_st.st_mode):
+            try:
+                git_file_fd = os.open(".git", file_flags, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise EntitySeederSecurityError("Refusing symlink .git entry inside git repo_path.") from None
+                raise EntitySeederSecurityError("Unable to open .git file.") from None
+            try:
+                raw_gitfile, _ = _read_fd_bounded(
+                    git_file_fd,
+                    max_bytes=4096,
+                    label=".git file",
+                    fail_on_exceed=True,
+                )
+            finally:
+                os.close(git_file_fd)
+            try:
+                first_line = raw_gitfile.decode("utf-8", errors="strict").splitlines()[0].strip()
+            except (UnicodeDecodeError, IndexError):
+                raise EntitySeederSecurityError("Refusing invalid .git gitdir file.") from None
+            if not first_line.startswith("gitdir:"):
+                raise EntitySeederSecurityError("Refusing invalid .git file without gitdir pointer.")
+            raw_gitdir = first_line[len("gitdir:") :].strip()
+            gitdir_path = _resolve_git_indirection_target(abs_repo, raw_gitdir, label=".git gitdir")
+            gitdir_fd = _open_dir_nofollow(gitdir_path, label=".git gitdir target")
+            try:
+                _validate_git_dir_fd(gitdir_fd, gitdir_path, is_bare=False)
+            finally:
+                os.close(gitdir_fd)
+        else:
+            raise EntitySeederSecurityError("Refusing non-directory/non-regular .git entry inside git repo_path.")
     finally:
         os.close(fd)
     return abs_repo
@@ -1690,9 +2014,9 @@ def _run_git_bounded(
     timeout_s: float,
     max_stdout_bytes: int,
 ) -> tuple[int, bytes, bytes, bool]:
-    """Run git with `shell=False`, scrubbed env, bounded timeout, and bounded stdout (zero threads)."""
-    cmd = ["git", "-C", str(repo), *args]
-    env = _build_scrubbed_git_env()
+    """Run git with `shell=False`, scrubbed env, hardened `-c` overrides, bounded timeout & stdout."""
+    cmd = ["git", *_SAFE_GIT_FLAGS, "-C", str(repo), *args]
+    env = _build_scrubbed_git_env(repo)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1711,6 +2035,7 @@ def _run_git_bounded(
     total_err = 0
     truncated = False
     timed_out = False
+    stop_reading = False
     deadline = time.monotonic() + timeout_s
 
     sel = selectors.DefaultSelector()
@@ -1782,6 +2107,21 @@ def _run_git_bounded(
                     total_err += len(chunk)
             if stop_reading:
                 break
+
+        if stop_reading or truncated:
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except (KeyError, ValueError):
+                    pass
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
 
         if not timed_out:
             rem = max(0.05, deadline - time.monotonic())
@@ -1968,6 +2308,7 @@ def seed_from_git_repo(
         [
             "log",
             "--no-mailmap",
+            "--no-show-signature",
             "--format=%an%x00%ae%x00%cn%x00%ce",
             "-n",
             str(mc),
@@ -1992,7 +2333,11 @@ def seed_from_git_repo(
             )
         raise EntitySeederError("git log failed while seeding entities.")
 
-    collector = _EntityCollector(derive_name_parts=derive_name_parts)
+    if stdout_truncated and out and not out.endswith(b"\n"):
+        last_nl = out.rfind(b"\n")
+        out = out[: last_nl + 1] if last_nl != -1 else b""
+
+    collector = _EntityCollector(derive_name_parts=derive_name_parts, allow_single_word_person=False)
     commits_scanned = 0
     seen_identities: set[tuple[str, str]] = set()
 
@@ -2017,7 +2362,7 @@ def seed_from_git_repo(
                 collector.candidates_rejected += 1
                 continue
             if name_val:
-                collector.add_person(name_val)
+                collector.add_person(name_val, allow_single_word=False)
             if extract_orgs_from_email and email_val:
                 org = _extract_org_from_corporate_email(email_val)
                 if org is not None:
@@ -2175,7 +2520,11 @@ def _parse_yaml_frontmatter_entities(text: str) -> tuple[list[str], list[str]]:
             continue
 
         active_target = None
-        if val_str.startswith("[") and val_str.endswith("]"):
+        if (
+            val_str.startswith("[")
+            and val_str.endswith("]")
+            and not (val_str.startswith("[[") and val_str.endswith("]]") and not val_str.startswith("[[["))
+        ):
             for elem in _split_yaml_inline_list(val_str[1:-1]):
                 cleaned = _strip_yaml_quotes_and_comment(elem)
                 if cleaned:
@@ -2189,12 +2538,13 @@ def _parse_yaml_frontmatter_entities(text: str) -> tuple[list[str], list[str]]:
 
 
 def _strip_role_suffix_outside_wikilinks(item: str) -> str:
-    """Strip trailing role/title notes (`— Role`, `- Role`, `: Role`, `(Role)`) outside `[[...]]`."""
-    # Replace `[[...]]` with placeholders of equal length so split indices align.
+    """Strip trailing role/title notes (`— Role`, `- Role`, `: Role`, `(Role)`) outside links."""
+    # Replace `[[...]]` and `[label](url)` with placeholders of equal length so split indices align.
     masked_chars = list(item)
-    for m in _WIKILINK_RE.finditer(item):
-        for idx in range(m.start(), m.end()):
-            masked_chars[idx] = "X"
+    for pattern in (_WIKILINK_RE, _MD_LINK_RE):
+        for m in pattern.finditer(item):
+            for idx in range(m.start(), m.end()):
+                masked_chars[idx] = "X"
     masked = "".join(masked_chars)
     split_m = _ROLE_SPLIT_RE.search(masked)
     if split_m and split_m.start() > 0:
@@ -2398,12 +2748,25 @@ def _walk_markdown_vault_nofollow(
     return (records, symlinks_skipped, truncated)
 
 
+def _compute_vault_fingerprint(
+    records: Sequence[tuple[tuple[str, ...], str, os.stat_result, str]],
+) -> str:
+    """Hash `(rel_dirs, name, st_mtime_ns, st_size)` so edits, moves, and renames invalidate cache."""
+    h = hashlib.sha256()
+    ordered = sorted(records, key=lambda rec: (rec[0], rec[1]))
+    for rel_dirs, name, st, _ in ordered:
+        rel_path = "/".join((*rel_dirs, name))
+        h.update(rel_path.encode("utf-8", errors="surrogateescape"))
+        h.update(f"\x00{st.st_mtime_ns}:{st.st_size}\n".encode("ascii"))
+    return f"md:{len(ordered)}:{h.hexdigest()[:24]}"
+
+
 def fingerprint_markdown_vault(
     vault_path: Path | str,
     *,
     max_files: int = DEFAULT_VAULT_MAX_FILES,
 ) -> str:
-    """Cheap metadata-only fingerprint `(file_count, max_mtime_ns, total_size)` over `.md` files."""
+    """Cheap metadata-only fingerprint over `.md` relative paths, mtimes, and sizes."""
     if not isinstance(vault_path, (Path, str)) or not str(vault_path).strip():
         raise EntitySeederValidationError("vault_path must be a non-empty Path or str.")
     mf = _validate_positive_int(max_files, "max_files", maximum=100_000)
@@ -2412,10 +2775,7 @@ def fingerprint_markdown_vault(
         max_files=mf,
         read_contents=False,
     )
-    file_count = len(records)
-    max_mtime_ns = max((st.st_mtime_ns for _, _, st, _ in records), default=0)
-    total_size = sum(st.st_size for _, _, st, _ in records)
-    return f"md:{file_count}:{max_mtime_ns}:{total_size}"
+    return _compute_vault_fingerprint(records)
 
 
 def seed_from_markdown_vault(
@@ -2449,9 +2809,7 @@ def seed_from_markdown_vault(
     )
 
     file_count = len(records)
-    max_mtime_ns = max((st.st_mtime_ns for _, _, st, _ in records), default=0)
-    total_size = sum(st.st_size for _, _, st, _ in records)
-    fp = f"md:{file_count}:{max_mtime_ns}:{total_size}"
+    fp = _compute_vault_fingerprint(records)
 
     collector = _EntityCollector(derive_name_parts=derive_name_parts)
 
@@ -2477,10 +2835,10 @@ def seed_from_markdown_vault(
             for cand in _extract_markdown_entity_candidates(raw_o, is_org=True):
                 collector.add_org(cand)
 
-        # 3. `## People` / `### People` bullet sections
+        # 3. `## People` / `### People` bullet sections (require multi-word full names)
         for bullet in _extract_people_section_bullets(content):
             for cand in _extract_markdown_entity_candidates(bullet, is_org=False):
-                collector.add_person(cand)
+                collector.add_person(cand, allow_single_word=False)
 
     names, orgs, cap_truncated = collector.finalize(max_total_entries=max_total_entries)
     elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -2527,11 +2885,11 @@ def _sqlite_readonly_authorizer(
     db_name: str | None,
     trigger_name: str | None,
 ) -> int:
-    """Strictly allow read-only SELECT/READ/FUNCTION and safe read-only PRAGMAs."""
+    """Strictly allow read-only SELECT/READ/FUNCTION and `PRAGMA table_info` only."""
     if action_code in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
         return sqlite3.SQLITE_OK
     if action_code == sqlite3.SQLITE_PRAGMA:
-        if isinstance(arg1, str) and arg1.strip().lower() in {"table_info", "query_only", "busy_timeout"}:
+        if isinstance(arg1, str) and arg1.strip().lower() in {"table_info"}:
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_DENY
@@ -2541,12 +2899,142 @@ def _normalize_column_name(name: str) -> str:
     return re.sub(r"[\s\-]+", "_", name.strip().lower())
 
 
+def _open_optional_wal_nofollow(
+    parent_fd: int,
+    leaf_name: str,
+) -> tuple[int | None, os.stat_result | None]:
+    """Open an optional `<db>-wal` sidecar safely via `O_NOFOLLOW | O_NONBLOCK`; refuse symlinks."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        wal_fd = os.open(leaf_name + "-wal", flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return (None, None)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise EntitySeederSecurityError("Refusing symlink SQLite sidecar -wal.") from None
+        raise EntitySeederSecurityError(
+            f"Unable to open SQLite sidecar -wal ({type(exc).__name__})."
+        ) from None
+    try:
+        wal_st = os.fstat(wal_fd)
+        if not stat.S_ISREG(wal_st.st_mode):
+            raise EntitySeederSecurityError("Refusing non-regular SQLite sidecar -wal.")
+        return (wal_fd, wal_st)
+    except Exception:
+        os.close(wal_fd)
+        raise
+
+
+def _format_sqlite_fingerprint(
+    db_st: os.stat_result,
+    wal_st: os.stat_result | None,
+) -> str:
+    if wal_st is None:
+        return f"sqlite:{db_st.st_mtime_ns}:{db_st.st_size}"
+    return f"sqlite:{db_st.st_mtime_ns}:{db_st.st_size}:wal:{wal_st.st_mtime_ns}:{wal_st.st_size}"
+
+
+def _copy_fd_bounded_to_dir(
+    src_fd: int,
+    dst_dir_fd: int,
+    dst_name: str,
+    *,
+    max_bytes: int,
+    label: str,
+) -> int:
+    """Stream-copy a regular file descriptor into a `0600` file inside `dst_dir_fd` up to `max_bytes`."""
+    if max_bytes < 0:
+        raise EntitySeederSecurityError(f"{label} exceeds max_bytes.")
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        wflags |= os.O_NOFOLLOW
+    out_fd = os.open(dst_name, wflags, 0o600, dir_fd=dst_dir_fd)
+    total = 0
+    try:
+        os.fchmod(out_fd, 0o600)
+        while True:
+            remaining = max_bytes - total
+            if remaining <= 0:
+                probe = os.read(src_fd, 1)
+                if probe:
+                    raise EntitySeederSecurityError(f"{label} exceeded max_bytes during copy.")
+                break
+            to_read = min(65_536, remaining + 1)
+            buf = os.read(src_fd, to_read)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise EntitySeederSecurityError(f"{label} exceeded max_bytes during copy.")
+            view = memoryview(buf)
+            written = 0
+            while written < len(buf):
+                n = os.write(out_fd, view[written:])
+                if n <= 0:
+                    raise EntitySeederError(f"Short write while copying {label}.")
+                written += n
+        return total
+    finally:
+        os.close(out_fd)
+
+
+def _sample_sqlite_column(
+    conn: sqlite3.Connection,
+    quoted_table: str,
+    col_name: str,
+    *,
+    max_rows: int,
+    sink: Callable[[str], bool],
+) -> bool:
+    """Sample distinct non-null strings from a single SQLite column; returns True if truncated."""
+    qc = _quote_sqlite_ident(col_name)
+    try:
+        rows = conn.execute(
+            f"SELECT DISTINCT {qc} FROM {quoted_table} WHERE {qc} IS NOT NULL LIMIT ?",
+            (max_rows + 1,),
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    truncated = len(rows) > max_rows
+    if truncated:
+        rows = rows[:max_rows]
+    for (val,) in rows:
+        if isinstance(val, str) and val.strip():
+            sink(val)
+    return truncated
+
+
 def fingerprint_sqlite(db_path: Path | str) -> str:
-    """Cheap symlink-refusing `(st_mtime_ns, st_size)` fingerprint for a SQLite DB."""
+    """Cheap symlink-refusing `(st_mtime_ns, st_size)` fingerprint for a SQLite DB + optional `-wal`."""
     if not isinstance(db_path, (Path, str)) or not str(db_path).strip():
         raise EntitySeederValidationError("db_path must be a non-empty Path or str.")
-    st = _lstat_regular_file_nofollow(Path(db_path), label="sqlite db_path")
-    return f"sqlite:{st.st_mtime_ns}:{st.st_size}"
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            Path(db_path),
+            create_missing=False,
+            error_cls=EntitySeederSecurityError,
+            label="sqlite db_path",
+        )
+    except FileNotFoundError:
+        raise
+    except EntitySeederSecurityError:
+        raise EntitySeederSecurityError("Refusing unsafe sqlite db_path.") from None
+    try:
+        st = os.lstat(leaf_name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise EntitySeederSecurityError("Refusing symlink for sqlite db_path.")
+        if not stat.S_ISREG(st.st_mode):
+            raise EntitySeederSecurityError("Refusing non-regular file for sqlite db_path.")
+        wal_fd, wal_st = _open_optional_wal_nofollow(parent_fd, leaf_name)
+        if wal_fd is not None:
+            os.close(wal_fd)
+        return _format_sqlite_fingerprint(st, wal_st)
+    finally:
+        os.close(parent_fd)
 
 
 def seed_from_sqlite(
@@ -2558,7 +3046,13 @@ def seed_from_sqlite(
     max_total_entries: int = DEFAULT_MAX_TOTAL_ENTRIES,
     derive_name_parts: bool = True,
 ) -> SeedExtractionResult:
-    """Inspect a local SQLite DB strictly read-only (zero writes, zero `-wal`/`-shm` creation)."""
+    """Inspect a local SQLite DB strictly read-only (zero writes on source DB or sidecars).
+
+    When an active non-empty ``-wal`` sidecar exists, copies the DB and ``-wal`` via
+    bounded ``O_NOFOLLOW`` descriptors into a private ``0700`` temporary directory
+    (``0600`` files, cleaned up in ``finally:``) so uncheckpointed WAL rows are read
+    without ever writing to the source directory.
+    """
     t0 = time.monotonic()
     if not isinstance(db_path, (Path, str)) or not str(db_path).strip():
         raise EntitySeederValidationError("db_path must be a non-empty Path or str.")
@@ -2570,26 +3064,40 @@ def seed_from_sqlite(
     path_hash = hash_source_path(db)
     sid = _opaque_source_id("sqlite", db)
 
-    # Validate non-symlink, regular file, size cap, and SQLite header magic BEFORE opening.
-    parent_fd, leaf_name = open_parent_dir_nofollow(
-        db,
-        create_missing=False,
-        error_cls=EntitySeederSecurityError,
-        label="sqlite db_path",
-    )
+    tmp_dir: Path | None = None
+    fd: int | None = None
+    wal_fd: int | None = None
+
+    # Validate non-symlink, regular file, size cap, SQLite header magic, and optional `-wal`.
     try:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_NONBLOCK"):
-            flags |= os.O_NONBLOCK
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            db,
+            create_missing=False,
+            error_cls=EntitySeederSecurityError,
+            label="sqlite db_path",
+        )
+    except FileNotFoundError:
+        raise
+    except EntitySeederSecurityError:
+        raise EntitySeederSecurityError("Refusing unsafe sqlite db_path.") from None
+    try:
         try:
-            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise EntitySeederSecurityError("Refusing symlink for sqlite db_path.") from exc
-            raise EntitySeederSecurityError(f"Unable to open sqlite db_path: {exc}") from exc
-        try:
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
+            try:
+                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise EntitySeederSecurityError("Refusing symlink for sqlite db_path.") from None
+                raise EntitySeederSecurityError(
+                    f"Unable to open sqlite db_path ({type(exc).__name__})."
+                ) from None
+
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise EntitySeederSecurityError("Refusing non-regular file for sqlite db_path.")
@@ -2598,114 +3106,133 @@ def seed_from_sqlite(
             header = os.read(fd, len(_SQLITE_HEADER_MAGIC))
             if st.st_size > 0 and header != _SQLITE_HEADER_MAGIC:
                 raise EntitySeederError("File does not have a valid SQLite 3 header.")
-        finally:
-            os.close(fd)
-        # Refuse symlinked WAL/SHM sidecars next to the DB.
-        for suffix in ("-wal", "-shm", "-journal"):
-            try:
-                side_st = os.lstat(leaf_name + suffix, dir_fd=parent_fd)
-                if stat.S_ISLNK(side_st.st_mode):
-                    raise EntitySeederSecurityError(f"Refusing symlink SQLite sidecar {suffix}.")
-            except FileNotFoundError:
-                pass
-    finally:
-        os.close(parent_fd)
 
-    fp = f"sqlite:{st.st_mtime_ns}:{st.st_size}"
-    if st.st_size == 0:
-        return SeedExtractionResult(
-            names=(),
-            orgs=(),
-            source_fingerprints={sid: fp},
-            stats=SeedExtractionStats(
-                source_kind="sqlite",
-                source_path_sha256=path_hash,
-                elapsed_ms=(time.monotonic() - t0) * 1000.0,
-            ),
-            warnings=("sqlite_db_empty",),
-        )
-
-    # RFC-3986 percent-encode path so `?`, `#`, `%`, `&` cannot inject URI params.
-    # `mode=ro&immutable=1` guarantees zero writes and zero `-wal`/`-shm` creation.
-    abs_posix = db.resolve().as_posix()
-    encoded_path = urllib.parse.quote(abs_posix, safe="/")
-    uri = f"file:{encoded_path}?mode=ro&immutable=1"
-
-    collector = _EntityCollector(derive_name_parts=derive_name_parts)
-    tables_scanned = 0
-    truncated = False
-
-    conn = sqlite3.connect(uri, uri=True, timeout=1.0)
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA trusted_schema = OFF")
-        conn.execute("PRAGMA busy_timeout = 1000")
-        conn.set_authorizer(_sqlite_readonly_authorizer)
-
-        cur = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
-            "ORDER BY name LIMIT ?",
-            (mt + 1,),
-        )
-        table_names = [row[0] for row in cur.fetchall() if isinstance(row[0], str)]
-        if len(table_names) > mt:
-            truncated = True
-            table_names = table_names[:mt]
-
-        for tname in table_names:
-            tables_scanned += 1
-            qt = _quote_sqlite_ident(tname)
-            try:
-                col_rows = conn.execute(f"PRAGMA table_info({qt})").fetchall()
-            except sqlite3.Error:
-                continue
-
-            first_cols: list[str] = []
-            last_cols: list[str] = []
-            full_cols: list[str] = []
-            org_cols: list[str] = []
-
-            for col_row in col_rows:
-                if len(col_row) < 2 or not isinstance(col_row[1], str):
-                    continue
-                col_name = col_row[1]
-                norm_col = _normalize_column_name(col_name)
-                if norm_col in _SQLITE_FIRST_NAME_COLS:
-                    first_cols.append(col_name)
-                elif norm_col in _SQLITE_LAST_NAME_COLS:
-                    last_cols.append(col_name)
-                elif norm_col in _SQLITE_FULL_PERSON_COLS:
-                    full_cols.append(col_name)
-                elif norm_col in _SQLITE_ORG_COLS:
-                    org_cols.append(col_name)
-
-            # Compose `first_name + " " + last_name` when both exist on the same table.
-            if first_cols and last_cols:
-                qf = _quote_sqlite_ident(first_cols[0])
-                ql = _quote_sqlite_ident(last_cols[0])
+            # Refuse symlinked SHM/journal sidecars next to the DB.
+            for suffix in ("-shm", "-journal"):
                 try:
-                    rows = conn.execute(
-                        f"SELECT DISTINCT {qf}, {ql} FROM {qt} "
-                        f"WHERE ({qf} IS NOT NULL OR {ql} IS NOT NULL) LIMIT ?",
-                        (mr + 1,),
-                    ).fetchall()
+                    side_st = os.lstat(leaf_name + suffix, dir_fd=parent_fd)
+                    if stat.S_ISLNK(side_st.st_mode):
+                        raise EntitySeederSecurityError(f"Refusing symlink SQLite sidecar {suffix}.")
+                except FileNotFoundError:
+                    pass
+
+            # Inspect optional `-wal` sidecar safely (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`).
+            wal_fd, wal_st = _open_optional_wal_nofollow(parent_fd, leaf_name)
+            has_active_wal = wal_st is not None and wal_st.st_size > 0
+            if has_active_wal and (st.st_size + wal_st.st_size > mb):
+                raise EntitySeederSecurityError(f"SQLite DB + WAL exceeds max_bytes ({mb}).")
+
+            fp = _format_sqlite_fingerprint(st, wal_st)
+            if st.st_size == 0:
+                return SeedExtractionResult(
+                    names=(),
+                    orgs=(),
+                    source_fingerprints={sid: fp},
+                    stats=SeedExtractionStats(
+                        source_kind="sqlite",
+                        source_path_sha256=path_hash,
+                        elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                    ),
+                    warnings=("sqlite_db_empty",),
+                )
+
+            if has_active_wal and wal_fd is not None:
+                tmp_dir = Path(tempfile.mkdtemp(prefix="ai-privacy-kit-sqlite-"))
+                tmp_dir_fd = _open_dir_nofollow(tmp_dir, label="sqlite temp dir")
+                try:
+                    os.fchmod(tmp_dir_fd, 0o700)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    db_copied = _copy_fd_bounded_to_dir(
+                        fd,
+                        tmp_dir_fd,
+                        "copy.sqlite",
+                        max_bytes=mb,
+                        label="sqlite db copy",
+                    )
+                    _copy_fd_bounded_to_dir(
+                        wal_fd,
+                        tmp_dir_fd,
+                        "copy.sqlite-wal",
+                        max_bytes=mb - db_copied,
+                        label="sqlite wal copy",
+                    )
+                finally:
+                    os.close(tmp_dir_fd)
+        finally:
+            if wal_fd is not None:
+                os.close(wal_fd)
+            if fd is not None:
+                os.close(fd)
+            os.close(parent_fd)
+
+        # RFC-3986 percent-encode path so `?`, `#`, `%`, `&` cannot inject URI params.
+        # Use `?mode=ro` on the private temp copy when an active WAL exists; keep
+        # `?mode=ro&immutable=1` directly on source when no non-empty WAL exists.
+        if tmp_dir is not None:
+            copy_posix = (tmp_dir / "copy.sqlite").resolve().as_posix()
+            encoded_path = urllib.parse.quote(copy_posix, safe="/")
+            uri = f"file:{encoded_path}?mode=ro"
+        else:
+            abs_posix = db.resolve().as_posix()
+            encoded_path = urllib.parse.quote(abs_posix, safe="/")
+            uri = f"file:{encoded_path}?mode=ro&immutable=1"
+
+        collector = _EntityCollector(derive_name_parts=derive_name_parts)
+        tables_scanned = 0
+        truncated = False
+
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.execute("PRAGMA busy_timeout = 1000")
+            conn.set_authorizer(_sqlite_readonly_authorizer)
+
+            cur = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name LIMIT ?",
+                (mt + 1,),
+            )
+            table_names = [row[0] for row in cur.fetchall() if isinstance(row[0], str)]
+            if len(table_names) > mt:
+                truncated = True
+                table_names = table_names[:mt]
+
+            for tname in table_names:
+                tables_scanned += 1
+                qt = _quote_sqlite_ident(tname)
+                try:
+                    col_rows = conn.execute(f"PRAGMA table_info({qt})").fetchall()
                 except sqlite3.Error:
-                    rows = []
-                if len(rows) > mr:
-                    truncated = True
-                    rows = rows[:mr]
-                for f_val, l_val in rows:
-                    f_str = f_val.strip() if isinstance(f_val, str) else ""
-                    l_str = l_val.strip() if isinstance(l_val, str) else ""
-                    composed = f"{f_str} {l_str}".strip()
-                    if composed:
-                        collector.add_person(composed)
-            else:
-                for solo_col in (*first_cols, *last_cols):
-                    qc = _quote_sqlite_ident(solo_col)
+                    continue
+
+                first_cols: list[str] = []
+                last_cols: list[str] = []
+                full_cols: list[str] = []
+                org_cols: list[str] = []
+
+                for col_row in col_rows:
+                    if len(col_row) < 2 or not isinstance(col_row[1], str):
+                        continue
+                    col_name = col_row[1]
+                    norm_col = _normalize_column_name(col_name)
+                    if norm_col in _SQLITE_FIRST_NAME_COLS:
+                        first_cols.append(col_name)
+                    elif norm_col in _SQLITE_LAST_NAME_COLS:
+                        last_cols.append(col_name)
+                    elif norm_col in _SQLITE_FULL_PERSON_COLS:
+                        full_cols.append(col_name)
+                    elif norm_col in _SQLITE_ORG_COLS:
+                        org_cols.append(col_name)
+
+                # Compose `first_name + " " + last_name` when both exist on the same table.
+                if first_cols and last_cols:
+                    qf = _quote_sqlite_ident(first_cols[0])
+                    ql = _quote_sqlite_ident(last_cols[0])
                     try:
                         rows = conn.execute(
-                            f"SELECT DISTINCT {qc} FROM {qt} WHERE {qc} IS NOT NULL LIMIT ?",
+                            f"SELECT DISTINCT {qf}, {ql} FROM {qt} "
+                            f"WHERE ({qf} IS NOT NULL OR {ql} IS NOT NULL) LIMIT ?",
                             (mr + 1,),
                         ).fetchall()
                     except sqlite3.Error:
@@ -2713,43 +3240,35 @@ def seed_from_sqlite(
                     if len(rows) > mr:
                         truncated = True
                         rows = rows[:mr]
-                    for (val,) in rows:
-                        if isinstance(val, str) and val.strip():
-                            collector.add_person(val)
+                    for f_val, l_val in rows:
+                        f_str = f_val.strip() if isinstance(f_val, str) else ""
+                        l_str = l_val.strip() if isinstance(l_val, str) else ""
+                        composed = f"{f_str} {l_str}".strip()
+                        if composed:
+                            collector.add_person(composed)
+                else:
+                    for solo_col in (*first_cols, *last_cols):
+                        if _sample_sqlite_column(
+                            conn, qt, solo_col, max_rows=mr, sink=collector.add_person
+                        ):
+                            truncated = True
 
-            for full_col in full_cols:
-                qc = _quote_sqlite_ident(full_col)
-                try:
-                    rows = conn.execute(
-                        f"SELECT DISTINCT {qc} FROM {qt} WHERE {qc} IS NOT NULL LIMIT ?",
-                        (mr + 1,),
-                    ).fetchall()
-                except sqlite3.Error:
-                    rows = []
-                if len(rows) > mr:
-                    truncated = True
-                    rows = rows[:mr]
-                for (val,) in rows:
-                    if isinstance(val, str) and val.strip():
-                        collector.add_person(val)
+                for full_col in full_cols:
+                    if _sample_sqlite_column(
+                        conn, qt, full_col, max_rows=mr, sink=collector.add_person
+                    ):
+                        truncated = True
 
-            for org_col in org_cols:
-                qc = _quote_sqlite_ident(org_col)
-                try:
-                    rows = conn.execute(
-                        f"SELECT DISTINCT {qc} FROM {qt} WHERE {qc} IS NOT NULL LIMIT ?",
-                        (mr + 1,),
-                    ).fetchall()
-                except sqlite3.Error:
-                    rows = []
-                if len(rows) > mr:
-                    truncated = True
-                    rows = rows[:mr]
-                for (val,) in rows:
-                    if isinstance(val, str) and val.strip():
-                        collector.add_org(val)
+                for org_col in org_cols:
+                    if _sample_sqlite_column(
+                        conn, qt, org_col, max_rows=mr, sink=collector.add_org
+                    ):
+                        truncated = True
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     names, orgs, cap_truncated = collector.finalize(max_total_entries=max_total_entries)
     elapsed_ms = (time.monotonic() - t0) * 1000.0
@@ -2786,6 +3305,44 @@ def fingerprint_contacts_file(file_path: Path | str) -> str:
     return f"contacts:{st.st_mtime_ns}:{st.st_size}"
 
 
+def _split_vcard_contentline(line: str) -> tuple[str, list[str], str] | None:
+    """Split an RFC 6350 content line `PROP;PARAM="a:b":VALUE` respecting quoted parameters."""
+    in_quote = False
+    colon_idx = -1
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == ":" and not in_quote:
+            colon_idx = idx
+            break
+    if colon_idx <= 0:
+        return None
+    prop_spec = line[:colon_idx]
+    raw_val = line[colon_idx + 1 :]
+
+    spec_parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    for ch in prop_spec:
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+        elif ch == ";" and not in_quote:
+            spec_parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    spec_parts.append("".join(buf))
+
+    prop_name = spec_parts[0].strip().upper()
+    if not prop_name:
+        return None
+    # Strip optional vCard item group prefix (`item1.FN` -> `FN`).
+    if "." in prop_name:
+        prop_name = prop_name.rsplit(".", 1)[-1]
+    return (prop_name, spec_parts[1:], raw_val)
+
+
 def _unfold_vcard_lines(text: str) -> list[str]:
     """Unfold RFC 2425 / RFC 6350 folded vCard lines and vCard 2.1 QP soft wraps."""
     norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -2801,8 +3358,12 @@ def _unfold_vcard_lines(text: str) -> list[str]:
             unfolded[-1] += line[1:]
             continue
         unfolded.append(line)
-        upper_head = line.split(":", 1)[0].upper() if ":" in line else ""
-        qp_continuation = ("QUOTED-PRINTABLE" in upper_head) and line.endswith("=")
+        parsed = _split_vcard_contentline(line)
+        qp_continuation = (
+            parsed is not None
+            and any("QUOTED-PRINTABLE" in p.upper() for p in parsed[1])
+            and line.endswith("=")
+        )
     return unfolded
 
 
@@ -2843,7 +3404,7 @@ def _decode_vcard_value(params: Sequence[str], raw_val: str) -> str:
     charset = "utf-8"
     for p in params:
         if p.upper().startswith("CHARSET="):
-            cs = p.split("=", 1)[1].strip()
+            cs = p.split("=", 1)[1].strip().strip('"')
             if cs:
                 charset = cs
     try:
@@ -2877,16 +3438,13 @@ def _parse_vcard_contacts(
         if upper == "END:VCARD":
             in_card = False
             continue
-        if not in_card or ":" not in line:
+        if not in_card:
             continue
 
-        prop_spec, raw_val = line.split(":", 1)
-        spec_parts = prop_spec.split(";")
-        prop_name = spec_parts[0].strip().upper()
-        # Strip optional vCard item group prefix (`item1.FN` -> `FN`).
-        if "." in prop_name:
-            prop_name = prop_name.rsplit(".", 1)[-1]
-        params = spec_parts[1:]
+        parsed = _split_vcard_contentline(line)
+        if parsed is None:
+            continue
+        prop_name, params, raw_val = parsed
 
         if prop_name == "FN":
             decoded = _decode_vcard_value(params, raw_val)
@@ -3045,6 +3603,95 @@ def seed_from_contacts_file(
 # ---------------------------------------------------------------------------
 
 
+_STATS_INT_KEYS: frozenset[str] = frozenset({
+    "candidates_seen",
+    "names_accepted",
+    "orgs_accepted",
+    "candidates_rejected",
+    "derived_parts_added",
+    "items_scanned",
+    "symlinks_skipped",
+})
+_STATS_BOOL_KEYS: frozenset[str] = frozenset({"truncated"})
+_STATS_FLOAT_KEYS: frozenset[str] = frozenset({"elapsed_ms"})
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sanitize_persisted_stats_dict(raw: Any) -> dict[str, Any]:
+    """Filter persisted stats strictly to known `SeedExtractionStats` keys and safe bounded scalars."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    sk = raw.get("source_kind")
+    if isinstance(sk, str) and sk in VALID_SOURCE_KINDS:
+        out["source_kind"] = sk
+    sha = raw.get("source_path_sha256")
+    if isinstance(sha, str) and _HEX_SHA256_RE.fullmatch(sha):
+        out["source_path_sha256"] = sha
+    for key in _STATS_INT_KEYS:
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    for key in _STATS_BOOL_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    for key in _STATS_FLOAT_KEYS:
+        val = raw.get(key)
+        if (
+            isinstance(val, (int, float))
+            and not isinstance(val, bool)
+            and math.isfinite(val)
+            and val >= 0.0
+        ):
+            out[key] = round(float(val), 3)
+    return out
+
+
+def _revalidate_persisted_names(
+    raw_names: Sequence[Any],
+    *,
+    max_entries: int,
+) -> tuple[str, ...]:
+    """Re-validate persisted names while preserving valid derived parts (including lowercase)."""
+    validated_multi: list[str] = []
+    single_candidates: list[str] = []
+    for item in raw_names:
+        if not isinstance(item, str):
+            continue
+        cleaned = _normalize_candidate(item, preserve_trailing_dot=False)
+        if not cleaned:
+            continue
+        if " " in cleaned:
+            v = validate_seeded_person_name(item, allow_single_word=False)
+            if v is not None:
+                validated_multi.append(v)
+        else:
+            single_candidates.append(item)
+
+    allowed_derived: dict[str, str] = {}
+    for full_name in validated_multi:
+        for part in derive_distinctive_person_parts(full_name):
+            key = part.casefold()
+            prev = allowed_derived.get(key)
+            allowed_derived[key] = part if prev is None else _prefer_cased_form(prev, part)
+
+    validated_all: list[str] = list(validated_multi)
+    for item in single_candidates:
+        v = validate_seeded_person_name(item, allow_single_word=True)
+        if v is not None:
+            validated_all.append(v)
+            continue
+        cleaned = _normalize_candidate(item, preserve_trailing_dot=False)
+        if cleaned and " " not in cleaned:
+            key = cleaned.casefold()
+            if key in allowed_derived:
+                validated_all.append(allowed_derived[key])
+
+    dedup_names, _ = _dedup_and_cap(validated_all, max_entries=max_entries)
+    return dedup_names
+
+
 @dataclass(frozen=True)
 class _CachedSourceData:
     fingerprint: str
@@ -3087,10 +3734,6 @@ class EntitySeedManager:
 
         self._refresh_lock = threading.Lock()
         self._sources: list[SeedSourceSpec] = []
-        for src in sources:
-            if not isinstance(src, SeedSourceSpec):
-                raise EntitySeederValidationError("All sources must be SeedSourceSpec instances.")
-            self._sources.append(src)
         self._source_cache: dict[str, _CachedSourceData] = {}
         self._snapshot: SeedSnapshot = SeedSnapshot(
             names=(),
@@ -3099,6 +3742,7 @@ class EntitySeedManager:
             updated_at=utc_now_iso(),
             source_stats={},
         )
+        self.set_sources(sources)
 
     @property
     def max_total_entries(self) -> int:
@@ -3258,12 +3902,11 @@ class EntitySeedManager:
             fingerprints[sid] = entry.fingerprint
             stats_map[sid] = dict(entry.stats_audit)
 
-        dedup_names, _ = _dedup_and_cap(all_names, max_entries=self._max_total_entries)
-        remaining_orgs = max(0, self._max_total_entries - len(dedup_names))
-        if remaining_orgs == 0:
-            dedup_orgs: tuple[str, ...] = ()
-        else:
-            dedup_orgs, _ = _dedup_and_cap(all_orgs, max_entries=remaining_orgs)
+        dedup_names, dedup_orgs, _ = _dedup_names_and_orgs_budgeted(
+            all_names,
+            all_orgs,
+            max_total_entries=self._max_total_entries,
+        )
 
         return SeedSnapshot(
             names=dedup_names,
@@ -3561,16 +4204,17 @@ class EntitySeedManager:
         if not isinstance(raw_fps, dict):
             raise EntitySeederError("Persisted entity seed state has invalid source_fingerprints.")
 
-        # Defense in depth: re-validate every loaded entity against precision guardrails.
-        valid_names = [
-            v for item in raw_names if isinstance(item, str) and (v := validate_seeded_person_name(item)) is not None
-        ]
+        # Defense in depth: re-validate every loaded entity against precision guardrails
+        # while preserving valid derived parts (including lowercase) consistently.
+        valid_names = _revalidate_persisted_names(raw_names, max_entries=self._max_total_entries)
         valid_orgs = [
             v for item in raw_orgs if isinstance(item, str) and (v := validate_seeded_org_name(item)) is not None
         ]
-        dedup_names, _ = _dedup_and_cap(valid_names, max_entries=self._max_total_entries)
-        rem_orgs = max(0, self._max_total_entries - len(dedup_names))
-        dedup_orgs = _dedup_and_cap(valid_orgs, max_entries=rem_orgs)[0] if rem_orgs > 0 else ()
+        dedup_names, dedup_orgs, _ = _dedup_names_and_orgs_budgeted(
+            valid_names,
+            valid_orgs,
+            max_total_entries=self._max_total_entries,
+        )
 
         clean_fps = {
             str(k): str(v) for k, v in raw_fps.items() if isinstance(k, str) and isinstance(v, str)
@@ -3578,8 +4222,8 @@ class EntitySeedManager:
         clean_stats: dict[str, dict[str, Any]] = {}
         if isinstance(raw_stats, dict):
             for k, v in raw_stats.items():
-                if isinstance(k, str) and isinstance(v, dict):
-                    clean_stats[k] = dict(v)
+                if isinstance(k, str) and len(k) <= 128 and not _CONTROL_CHAR_RE.search(k):
+                    clean_stats[k] = _sanitize_persisted_stats_dict(v)
 
         loaded_cache: dict[str, _CachedSourceData] = {}
         if isinstance(raw_per_source, dict):
@@ -3592,10 +4236,7 @@ class EntitySeedManager:
                 s_stats = item.get("stats")
                 if not isinstance(fp_val, str) or not isinstance(s_names, list) or not isinstance(s_orgs, list):
                     continue
-                vn = _dedup_and_cap(
-                    (v for x in s_names if isinstance(x, str) and (v := validate_seeded_person_name(x)) is not None),
-                    max_entries=self._max_total_entries,
-                )[0]
+                vn = _revalidate_persisted_names(s_names, max_entries=self._max_total_entries)
                 vo = _dedup_and_cap(
                     (v for x in s_orgs if isinstance(x, str) and (v := validate_seeded_org_name(x)) is not None),
                     max_entries=self._max_total_entries,
@@ -3604,7 +4245,7 @@ class EntitySeedManager:
                     fingerprint=fp_val,
                     names=vn,
                     orgs=vo,
-                    stats_audit=dict(s_stats) if isinstance(s_stats, dict) else {},
+                    stats_audit=_sanitize_persisted_stats_dict(s_stats),
                 )
 
         snap = SeedSnapshot(
