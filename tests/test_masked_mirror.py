@@ -2243,6 +2243,19 @@ class FileModePreservationTests(unittest.TestCase):
         finally:
             os.close(fd)
 
+    @staticmethod
+    def _fchmod_existing(path: Path, mode: int) -> None:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(str(path), flags)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+
     def test_apply_mirror_diff_preserves_existing_modes_and_sets_new_script_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mir-modes-") as td:
             root = Path(td).resolve()
@@ -2428,7 +2441,8 @@ class FileModePreservationTests(unittest.TestCase):
             self.assertFalse(noop_res.committed)
 
             # Removing +x on source without changing mtime/size self-heals mirror back to 0o600.
-            masked_mirror._fchmod_regular_file_nofollow(hook_src, 0o644, label="source hook non-exec")
+            self._fchmod_existing(hook_src, 0o644)
+            self.assertEqual(stat.S_IMODE(os.lstat(hook_src).st_mode), 0o644)
             downgrade_res = sync_project_mirror(cfg, force_full=False)
             self.assertEqual(stat.S_IMODE(os.lstat(mir_hook).st_mode), 0o600)
             self.assertEqual(downgrade_res.synced_files, 1)
@@ -2488,6 +2502,82 @@ class FileModePreservationTests(unittest.TestCase):
             self.assertEqual(report_with_edit.files[0].real_relpath, "bin/agent-route-hook")
             self.assertEqual(report_with_edit.files[0].file_mode, 0o755)
             self.assertIn("echo hook-v2", report_with_edit.files[0].unified_diff)
+
+    def test_fchmod_regular_file_nofollow_security_and_owner_only_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-fchmod-sec-") as td:
+            root = Path(td).resolve()
+
+            # 1. Strict <= 0o700 owner-only cap (zero group/other/special bits ever).
+            target = root / "regular.sh"
+            self._write_with_mode(target, b"#!/usr/bin/env sh\necho ok\n", 0o600)
+            for requested_mode, expected_mode in (
+                (0o755, 0o700),
+                (0o644, 0o600),
+                (0o4777, 0o700),
+                (0o2644, 0o600),
+                (0o0077, 0o600),
+            ):
+                masked_mirror._fchmod_regular_file_nofollow(
+                    target,
+                    requested_mode,
+                    label="regular file",
+                )
+                actual_mode = stat.S_IMODE(os.lstat(target).st_mode)
+                self.assertEqual(actual_mode, expected_mode)
+                self.assertEqual(actual_mode & 0o7077, 0)
+
+            # 2. Immediate FIFO rejection without blocking (O_NONBLOCK).
+            if hasattr(os, "mkfifo"):
+                fifo_path = root / "named.fifo"
+                os.mkfifo(fifo_path, 0o600)
+                started = time.monotonic()
+                with self.assertRaises(MirrorSecurityError):
+                    masked_mirror._fchmod_regular_file_nofollow(
+                        fifo_path,
+                        0o700,
+                        label="fifo",
+                    )
+                self.assertLess(time.monotonic() - started, 2.0)
+                self.assertEqual(stat.S_IMODE(os.lstat(fifo_path).st_mode), 0o600)
+
+            # 3. Leaf symlink rejection (real target mode stays untouched).
+            real_file = root / "real.txt"
+            self._write_with_mode(real_file, b"secret\n", 0o600)
+            leaf_link = root / "leaf_link.txt"
+            leaf_link.symlink_to(real_file)
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._fchmod_regular_file_nofollow(
+                    leaf_link,
+                    0o700,
+                    label="leaf symlink",
+                )
+            self.assertEqual(stat.S_IMODE(os.lstat(real_file).st_mode), 0o600)
+
+            # 4. Parent directory symlink rejection (nested target stays untouched).
+            real_dir = root / "real_dir"
+            real_dir.mkdir(mode=0o700)
+            nested_file = real_dir / "inside.txt"
+            self._write_with_mode(nested_file, b"nested\n", 0o600)
+            dir_link = root / "dir_link"
+            dir_link.symlink_to(real_dir)
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._fchmod_regular_file_nofollow(
+                    dir_link / "inside.txt",
+                    0o700,
+                    label="parent symlink",
+                )
+            self.assertEqual(stat.S_IMODE(os.lstat(nested_file).st_mode), 0o600)
+
+            # 5. Directory rejection (directory mode stays untouched).
+            subdir = root / "subdir"
+            subdir.mkdir(mode=0o700)
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._fchmod_regular_file_nofollow(
+                    subdir,
+                    0o600,
+                    label="directory",
+                )
+            self.assertEqual(stat.S_IMODE(os.lstat(subdir).st_mode), 0o700)
 
 
 class CowMirrorCloneTests(unittest.TestCase):

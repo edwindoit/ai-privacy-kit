@@ -1332,7 +1332,7 @@ def _mirror_file_mode_from_source(source_mode: int) -> int:
 
 
 def _fchmod_regular_file_nofollow(path: Path, mode: int, *, label: str = "file") -> None:
-    """Update POSIX mode of an existing regular file safely via `O_NOFOLLOW` + `os.fchmod`."""
+    """Update POSIX mode of an existing regular file safely via `O_NOFOLLOW` + `os.fchmod` (capped `<= 0o700`)."""
     parent_fd, leaf_name = open_parent_dir_nofollow(
         path,
         create_missing=False,
@@ -1343,6 +1343,8 @@ def _fchmod_regular_file_nofollow(path: Path, mode: int, *, label: str = "file")
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             fd = os.open(leaf_name, flags, dir_fd=parent_fd)
         except OSError as exc:
@@ -1351,7 +1353,8 @@ def _fchmod_regular_file_nofollow(path: Path, mode: int, *, label: str = "file")
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise MirrorSecurityError(f"{label} is not a regular file: {path}")
-            os.fchmod(fd, _sanitize_file_mode(mode, default=0o600))
+            safe_mode = (_sanitize_file_mode(mode, default=0o600) & 0o700) or 0o600
+            os.fchmod(fd, safe_mode)
         finally:
             os.close(fd)
     finally:
@@ -3396,30 +3399,25 @@ def sync_project_mirror(
                 unchanged_files += 1
                 strict_excluded_count += 1
                 continue
-            if mir_path.is_file() and not mir_path.is_symlink():
-                if not was_strict:
-                    cur_mir_mode = _lstat_regular_file_mode_nofollow(
-                        mir_path,
-                        label=f"mirror file {mir_rel}",
-                    )
-                    if cur_mir_mode is not None:
-                        if cur_mir_mode != expected_mirror_mode:
-                            _fchmod_regular_file_nofollow(
-                                mir_path,
-                                expected_mirror_mode,
-                                label=f"mirror file {mir_rel}",
-                            )
-                            active_mirror_paths.add(mir_rel)
-                            synced_files += 1
-                            continue
-                        unchanged_files += 1
-                        active_mirror_paths.add(mir_rel)
-                        continue
-                else:
+            cur_mir_mode = _lstat_regular_file_mode_nofollow(
+                mir_path,
+                label=f"mirror file {mir_rel}",
+            )
+            if cur_mir_mode is not None:
+                if was_strict:
                     unchanged_files += 1
                     strict_excluded_count += 1
-                    active_mirror_paths.add(mir_rel)
-                    continue
+                elif cur_mir_mode != expected_mirror_mode:
+                    _fchmod_regular_file_nofollow(
+                        mir_path,
+                        expected_mirror_mode,
+                        label=f"mirror file {mir_rel}",
+                    )
+                    synced_files += 1
+                else:
+                    unchanged_files += 1
+                active_mirror_paths.add(mir_rel)
+                continue
 
         # Read source file safely (`O_NOFOLLOW`), skip binary files.
         try:
@@ -3986,8 +3984,13 @@ def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
             )
         )
 
-        if real_exists and real_mode is not None:
-            computed_file_mode = _sanitize_file_mode(real_mode, default=0o644)
+        sanitized_real_mode = (
+            _sanitize_file_mode(real_mode, default=0o644)
+            if real_mode is not None
+            else None
+        )
+        if real_exists and sanitized_real_mode is not None:
+            computed_file_mode = sanitized_real_mode
         elif status != "deleted":
             if (
                 (mir_mode is not None and (mir_mode & 0o100) != 0)
@@ -4006,8 +4009,8 @@ def inspect_mirror_diff(config: ProjectMirrorConfig) -> MirrorDiffReport:
             and not conflict
             and not unresolved
             and after_text == real_before_text
-            and real_mode is not None
-            and computed_file_mode == _sanitize_file_mode(real_mode, default=0o644)
+            and sanitized_real_mode is not None
+            and computed_file_mode == sanitized_real_mode
         ):
             continue
 
