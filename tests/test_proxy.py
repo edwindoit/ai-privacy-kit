@@ -10949,6 +10949,238 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             self.assertEqual(json.loads(raw_blk.decode("utf-8"))["error"]["code"], "image_policy_blocked")
             self.assertEqual(len(disp2.requests), 0)
 
+    def test_p1_thinking_block_skip_scoped_to_anthropic_assistant_and_preserve_code_syntax_no_fence_bleed(
+        self,
+    ) -> None:
+        """Round-2 P1 + P2 regressions: thinking/redacted_thinking skip scoped strictly to Anthropic assistant content; no cross-string fence bleed."""
+        synth_secret = "sk_" + "live_" + "synthetic0123456789abcd"
+
+        class _CountingDispatcher:
+            def __init__(self) -> None:
+                self.requests: list[UpstreamRequest] = []
+
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                self.requests.append(request)
+                return UpstreamResult(provider_id="mock-cloud", model=request.model, content="OK")
+
+        disp = _CountingDispatcher()
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "p1_thinking_scope.jsonl",
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=disp) as srv:
+            def _post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                st, _, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    path,
+                    body=json.dumps(payload).encode("utf-8"),
+                )
+                return st, json.loads(raw.decode("utf-8"))
+
+            # 1. OpenAI tools const = {"type": "redacted_thinking", "data": synth_secret} -> 403, 0 outbound bytes
+            st1, body1 = _post(
+                "/v1/chat/completions",
+                {
+                    "model": "privacy:safe-frontier/gpt-5.4",
+                    "messages": [{"role": "user", "content": "Run tool."}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "Inspect",
+                                "description": "Inspect value.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "payload": {
+                                            "const": {
+                                                "type": "redacted_thinking",
+                                                "data": synth_secret,
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st1, 403, body1)
+            self.assertEqual(body1["error"]["code"], "airlock_leak_blocked")
+            self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
+
+            # 2. OpenAI tools default = {"type": "thinking", "signature": synth_secret, "thinking": "ok"} -> 403, 0 outbound bytes
+            st2, body2 = _post(
+                "/v1/chat/completions",
+                {
+                    "model": "privacy:safe-frontier/gpt-5.4",
+                    "messages": [{"role": "user", "content": "Run tool."}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "Inspect",
+                                "description": "Inspect value.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "payload": {
+                                            "default": {
+                                                "type": "thinking",
+                                                "signature": synth_secret,
+                                                "thinking": "ok",
+                                            }
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st2, 403, body2)
+            self.assertEqual(body2["error"]["code"], "airlock_leak_blocked")
+            self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
+
+            # 3. Anthropic tools enum = [{"type": "redacted_thinking", "data": synth_secret}] -> 403, 0 outbound bytes
+            st3, body3 = _post(
+                "/v1/messages",
+                {
+                    "model": "privacy:safe-frontier/claude-sonnet",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Run tool."}],
+                    "tools": [
+                        {
+                            "name": "Inspect",
+                            "description": "Inspect value.",
+                            "input_schema": {
+                                "type": "object",
+                                "properties": {
+                                    "payload": {
+                                        "enum": [
+                                            {
+                                                "type": "redacted_thinking",
+                                                "data": synth_secret,
+                                            }
+                                        ]
+                                    }
+                                },
+                            },
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(st3, 403, body3)
+            self.assertEqual(body3["error"]["code"], "airlock_leak_blocked")
+            self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
+
+            # 4a. Anthropic user message containing redacted_thinking (secret AND person name) -> 403, 0 outbound bytes
+            for user_redacted_data in (synth_secret, "Clara Vance"):
+                st4, body4 = _post(
+                    "/v1/messages",
+                    {
+                        "model": "privacy:safe-frontier/claude-sonnet",
+                        "max_tokens": 128,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "redacted_thinking",
+                                        "data": user_redacted_data,
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(st4, 403, f"expected 403 for {user_redacted_data!r}, got {body4}")
+                self.assertEqual(body4["error"]["code"], "airlock_leak_blocked")
+                self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
+
+            # Zero upstream dispatches occurred for all 4 P1 attack vectors!
+            self.assertEqual(len(disp.requests), 0)
+
+            # 4b. Genuine Anthropic assistant redacted_thinking & signed thinking still pass cleanly!
+            signed_thinking = {
+                "type": "thinking",
+                "thinking": "Reasoning step complete.",
+                "signature": "ErUBCkYIBRgC_valid_opaque_sig_987",
+            }
+            redacted_thinking = {
+                "type": "redacted_thinking",
+                "data": "opaque_assistant_redacted_blob_789",
+            }
+            st_ok, body_ok = _post(
+                "/v1/messages",
+                {
+                    "model": "privacy:safe-frontier/claude-sonnet",
+                    "max_tokens": 128,
+                    "messages": [
+                        {"role": "user", "content": "Start."},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                signed_thinking,
+                                redacted_thinking,
+                                {"type": "text", "text": "Done."},
+                            ],
+                        },
+                        {"role": "user", "content": "Continue."},
+                    ],
+                },
+            )
+            self.assertEqual(st_ok, 200, body_ok)
+            self.assertEqual(len(disp.requests), 1)
+            self.assertEqual(disp.requests[0].messages[1]["content"][0], signed_thinking)
+            self.assertEqual(disp.requests[0].messages[1]["content"][1], redacted_thinking)
+
+        # 5. P2 bonus: preserve_code_syntax=True MUST NOT suffer cross-string fence bleed!
+        disp_code = _CountingDispatcher()
+        cfg_code = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            airlock_config=AirlockConfig(preserve_code_syntax=True),
+            audit_ledger_path=self.root / "p2_fence_bleed.jsonl",
+        )
+        with PrivacyProxyServer(cfg_code, availability=_default_availability(), dispatcher=disp_code) as srv:
+            st_fb, _, raw_fb = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": "Pick one."}],
+                        "tools": [
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "SelectOption",
+                                    "description": "Pick an option.",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "a": {"type": "string", "const": "```"},
+                                            "b": {"type": "string", "const": "note `x` Clara Vance"},
+                                        },
+                                    },
+                                },
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+            body_fb = json.loads(raw_fb.decode("utf-8"))
+            self.assertEqual(st_fb, 403, body_fb)
+            self.assertEqual(body_fb["error"]["code"], "airlock_leak_blocked")
+            self.assertEqual(srv.ledger.recent(limit=1)[0]["bytes_outbound"], 0)
+            self.assertEqual(len(disp_code.requests), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

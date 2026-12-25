@@ -3300,7 +3300,13 @@ def _collect_json_strings(node: Any, out: list[str], *, depth: int = 0) -> None:
             _collect_json_strings(v, out, depth=depth + 1)
 
 
-def _extract_routing_parts_from_block(block: Any, out: list[str], *, depth: int = 0) -> None:
+def _extract_routing_parts_from_block(
+    block: Any,
+    out: list[str],
+    *,
+    depth: int = 0,
+    allow_opaque_thinking: bool = False,
+) -> None:
     if depth > _PROXY_MAX_JSON_DEPTH:
         raise ToolProtocolError(
             f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
@@ -3317,9 +3323,19 @@ def _extract_routing_parts_from_block(block: Any, out: list[str], *, depth: int 
     if btype in ("image", "image_url", "input_image"):
         out.append("[image]")
         return
-    if btype == "redacted_thinking":
+    if (
+        allow_opaque_thinking
+        and btype == "redacted_thinking"
+        and isinstance(block.get("data"), str)
+        and block["data"].strip()
+    ):
         return
-    if btype == "thinking":
+    if (
+        allow_opaque_thinking
+        and btype == "thinking"
+        and isinstance(block.get("signature"), str)
+        and block["signature"].strip()
+    ):
         t_val = block.get("thinking")
         if isinstance(t_val, str) and t_val.strip():
             out.append(t_val)
@@ -3353,20 +3369,27 @@ def _extract_routing_parts_from_block(block: Any, out: list[str], *, depth: int 
             _collect_json_strings(sub, out, depth=depth + 1)
         return
     for k, v in block.items():
-        if k in ("type", "cache_control", "id", "tool_use_id", "is_error", "signature", "source"):
+        if k in ("type", "cache_control", "id", "tool_use_id", "is_error", "source"):
             continue
         _collect_json_strings(v, out, depth=depth + 1)
 
 
-def _extract_routing_text_from_message(msg: Mapping[str, Any]) -> str:
+def _extract_routing_text_from_message(
+    msg: Mapping[str, Any],
+    *,
+    protocol: Literal["openai", "anthropic"] = "openai",
+) -> str:
     parts: list[str] = []
+    allow_opaque_thinking = protocol == "anthropic" and msg.get("role") == "assistant"
     content = msg.get("content")
     if isinstance(content, str):
         if content.strip():
             parts.append(content)
     elif isinstance(content, list):
         for blk in content:
-            _extract_routing_parts_from_block(blk, parts, depth=1)
+            _extract_routing_parts_from_block(
+                blk, parts, depth=1, allow_opaque_thinking=allow_opaque_thinking
+            )
     name = msg.get("name")
     if isinstance(name, str) and name.strip():
         parts.append(name)
@@ -3756,12 +3779,11 @@ def _collect_wire_envelope_strings(
     *,
     depth: int = 0,
 ) -> None:
-    """Recursively collect EVERY string key and string value in the final outbound wire envelope.
+    """Recursively collect EVERY string key and string value in an outbound wire structure.
 
-    Skips ONLY opaque ``redacted_thinking.data`` and valid signed ``thinking.signature``;
-    signed ``thinking.thinking`` text and every other key/value (``enum``, ``default``,
-    ``const``, tool ``name``, ``tool_choice``, ``msg["name"]``, ``tool_call_id``, and extra
-    schema fields) are always collected for outbound leak & custom-strip checks.
+    Strictly collects every key/value with ZERO skips (used for ``tool_choice``,
+    ``outbound_tools``, ``outbound_system``, ``outbound_raw_system``, OpenAI messages,
+    Anthropic non-assistant messages, nested tool inputs/results, and Pass-1 tool schemas).
     """
     if depth > _PROXY_MAX_JSON_DEPTH:
         raise ToolProtocolError(
@@ -3778,25 +3800,94 @@ def _collect_wire_envelope_strings(
             _collect_wire_envelope_strings(item, out, depth=depth + 1)
         return
     if isinstance(node, Mapping):
-        btype = node.get("type")
-        is_valid_redacted = (
-            btype == "redacted_thinking"
-            and isinstance(node.get("data"), str)
-            and bool(node["data"].strip())
-        )
-        is_valid_signed_thinking = (
-            btype == "thinking"
-            and isinstance(node.get("signature"), str)
-            and bool(node["signature"].strip())
-        )
         for k, v in node.items():
-            if is_valid_redacted and k == "data":
-                continue
-            if is_valid_signed_thinking and k == "signature":
-                continue
             if isinstance(k, str) and k:
                 out.append(k)
             _collect_wire_envelope_strings(v, out, depth=depth + 1)
+
+
+def _collect_wire_message_strings(
+    messages: Sequence[Any],
+    out: list[str],
+    *,
+    protocol: Literal["openai", "anthropic"],
+) -> None:
+    """Collect every outbound wire string across ``messages``.
+
+    Strictly collects every key/value with ZERO skips, EXCEPT when walking direct
+    top-level ``content`` block dicts of an Anthropic ``assistant`` message where
+    opaque ``redacted_thinking.data`` and valid signed ``thinking.signature`` are
+    skipped (while ``thinking.thinking``, extra fields, and nested objects remain
+    strictly audited).
+    """
+    for msg in messages:
+        if (
+            protocol != "anthropic"
+            or not isinstance(msg, Mapping)
+            or msg.get("role") != "assistant"
+        ):
+            _collect_wire_envelope_strings(msg, out, depth=1)
+            continue
+        for k, v in msg.items():
+            if isinstance(k, str) and k:
+                out.append(k)
+            if k == "content" and isinstance(v, list):
+                for blk in v:
+                    if not isinstance(blk, Mapping):
+                        _collect_wire_envelope_strings(blk, out, depth=3)
+                        continue
+                    btype = blk.get("type")
+                    is_valid_redacted = (
+                        btype == "redacted_thinking"
+                        and isinstance(blk.get("data"), str)
+                        and bool(blk["data"].strip())
+                    )
+                    is_valid_signed_thinking = (
+                        btype == "thinking"
+                        and isinstance(blk.get("signature"), str)
+                        and bool(blk["signature"].strip())
+                    )
+                    for bk, bv in blk.items():
+                        if is_valid_redacted and bk == "data":
+                            continue
+                        if is_valid_signed_thinking and bk == "signature":
+                            continue
+                        if isinstance(bk, str) and bk:
+                            out.append(bk)
+                        _collect_wire_envelope_strings(bv, out, depth=4)
+            else:
+                _collect_wire_envelope_strings(v, out, depth=2)
+
+
+def _contains_thinking_block(node: Any, *, depth: int = 0) -> bool:
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        return False
+    if isinstance(node, Mapping):
+        if node.get("type") in ("thinking", "redacted_thinking"):
+            return True
+        for v in node.values():
+            if _contains_thinking_block(v, depth=depth + 1):
+                return True
+    elif isinstance(node, list):
+        for item in node:
+            if _contains_thinking_block(item, depth=depth + 1):
+                return True
+    return False
+
+
+def _has_non_assistant_thinking_block(
+    messages: Sequence[Mapping[str, Any]],
+    raw_system: Any,
+) -> bool:
+    if isinstance(raw_system, list) and _contains_thinking_block(raw_system, depth=1):
+        return True
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list) and _contains_thinking_block(content, depth=1):
+            return True
+    return False
 
 
 def _collect_pass1_segments(
@@ -3804,13 +3895,14 @@ def _collect_pass1_segments(
     system_text: str | None,
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]],
+    protocol: Literal["openai", "anthropic"] = "openai",
 ) -> list[str]:
     """Collect text segments across system, messages, and tool schemas for Pass-1 vault pre-seeding."""
     segments: list[str] = []
     if system_text and system_text.strip():
         segments.append(system_text)
     for msg in messages:
-        seg = _extract_routing_text_from_message(msg)
+        seg = _extract_routing_text_from_message(msg, protocol=protocol)
         if seg.strip():
             segments.append(seg)
     for raw_tool in tools:
@@ -3819,7 +3911,12 @@ def _collect_pass1_segments(
         tool_parts: list[str] = []
         _collect_wire_envelope_strings(raw_tool, tool_parts, depth=1)
         if tool_parts:
-            segments.append("\n".join(tool_parts))
+            plain_parts = [p for p in tool_parts if "`" not in p]
+            if plain_parts:
+                segments.append("\n".join(plain_parts))
+            for p in tool_parts:
+                if "`" in p:
+                    segments.append(p)
     return segments
 
 
@@ -9138,7 +9235,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 envelope_msgs.append({"role": "system", "content": system_text})
             for msg in structured_messages:
                 envelope_msgs.append(
-                    {"role": msg["role"], "content": _extract_routing_text_from_message(msg)}
+                    {
+                        "role": msg["role"],
+                        "content": _extract_routing_text_from_message(msg, protocol=protocol),
+                    }
                 )
         except ToolProtocolError as exc:
             self._record_routing_failure(
@@ -9334,8 +9434,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             system_text=system_text,
                             messages=structured_messages,
                             tools=structured_tools,
+                            protocol=protocol,
                         )
-                        if len(pass1_segments) > 1 or bool(structured_tools):
+                        if (
+                            len(pass1_segments) > 1
+                            or bool(structured_tools)
+                            or (
+                                protocol == "anthropic"
+                                and _has_non_assistant_thinking_block(
+                                    structured_messages, eff_raw_system
+                                )
+                            )
+                        ):
                             for seg in pass1_segments:
                                 p1_res = airlock_session.mask(
                                     seg, domain=clinical_domain, record_qi_turn=False
@@ -9486,7 +9596,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         # Record QI turns for user messages.
                         for orig_msg in structured_messages:
                             if orig_msg.get("role") == "user":
-                                user_txt = _extract_routing_text_from_message(orig_msg)
+                                user_txt = _extract_routing_text_from_message(
+                                    orig_msg, protocol=protocol
+                                )
                                 if user_txt.strip():
                                     for qw in airlock_session.qi_tracker.record_turn(user_txt):
                                         qw_str = f"{qw.code}: {qw.message}"
@@ -9579,18 +9691,19 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             outbound_tools,
                             outbound_system,
                             outbound_raw_system,
-                            outbound_messages,
                         ):
                             if env_part is not None:
                                 _collect_wire_envelope_strings(env_part, wire_envelope_strings)
-
-                        combined_outbound = "\n".join(
-                            sorted(
-                                (t for t in (*wire_envelope_strings, *combined_audit_texts) if t),
-                                key=lambda s: "`" in s,
-                            )
+                        _collect_wire_message_strings(
+                            outbound_messages,
+                            wire_envelope_strings,
+                            protocol=protocol,
                         )
-                        if combined_outbound:
+
+                        all_outbound_texts = [
+                            t for t in (*wire_envelope_strings, *combined_audit_texts) if t
+                        ]
+                        if all_outbound_texts:
                             if airlock_session.config.strict_outbound_leak_check:
                                 vault_spans = [
                                     EntitySpan(
@@ -9604,13 +9717,28 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     for real_val, label in airlock_session.vault.real_to_label.items()
                                     if real_val
                                 ]
-                                airlock_session.verify_no_outbound_leaks(
-                                    combined_outbound, [*all_spans, *vault_spans]
-                                )
+                                spans_to_check = [*all_spans, *vault_spans]
+                                if airlock_session.config.preserve_code_syntax:
+                                    plain_outbound = [t for t in all_outbound_texts if "`" not in t]
+                                    if plain_outbound:
+                                        airlock_session.verify_no_outbound_leaks(
+                                            "\n".join(plain_outbound), spans_to_check
+                                        )
+                                    seen_bt: set[str] = set()
+                                    for s in all_outbound_texts:
+                                        if "`" in s and s not in seen_bt:
+                                            seen_bt.add(s)
+                                            airlock_session.verify_no_outbound_leaks(
+                                                s, spans_to_check
+                                            )
+                                else:
+                                    airlock_session.verify_no_outbound_leaks(
+                                        "\n".join(all_outbound_texts), spans_to_check
+                                    )
                             if ctrl_settings.custom_strip_terms:
                                 protected = tuple(airlock_session.vault.mask_to_real.keys())
                                 _, surviving_custom_hits = apply_settings_custom_strip(
-                                    combined_outbound,
+                                    "\n".join(all_outbound_texts),
                                     ctrl_settings.custom_strip_terms,
                                     protected_tokens=protected,
                                 )
