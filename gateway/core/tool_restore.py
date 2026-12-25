@@ -118,17 +118,18 @@ _SHELL_COMMAND_KEYS: frozenset[str] = frozenset({
     "command", "cmd", "commandline", "command_line", "script",
 })
 _SHELL_ARGV_KEYS: frozenset[str] = frozenset({"argv", "args"})
+_SHELL_ENV_KEYS: frozenset[str] = frozenset({"env", "environment", "env_vars"})
 
 # Strict default-deny local shell binary allowlist.
 # Every binary NOT in this set (including sh/bash/zsh/python/node/perl/ruby/php/awk/
-# env/xargs/nohup/timeout/command/npx/npm/pip/docker/curl/wget/nc/ssh/scp/rsync/
-# base64/xxd/od/etc.) is DENIED (`sink_policy="none"`) by default.
+# sed/ag/pytest/jest/vitest/env/xargs/nohup/timeout/command/npx/npm/pip/docker/curl/
+# wget/nc/ssh/scp/rsync/base64/xxd/od/etc.) is DENIED (`sink_policy="none"`) by default.
 _SAFE_LOCAL_SHELL_BINARIES: frozenset[str] = frozenset({
-    "ls", "cat", "head", "tail", "rg", "grep", "egrep", "fgrep", "ag", "fd",
+    "ls", "cat", "head", "tail", "rg", "grep", "egrep", "fgrep", "fd",
     "wc", "sort", "uniq", "cut", "tr", "diff", "cmp", "comm", "echo", "printf",
     "mkdir", "cp", "mv", "rm", "touch", "stat", "file", "pwd", "cd", "tree",
     "dirname", "basename", "realpath", "true", "false", "test", "[",
-    "find", "sed", "git", "pytest", "jest", "vitest",
+    "find", "git",
 })
 
 _SAFE_BINARY_DIRS: frozenset[str] = frozenset({"/bin", "/usr/bin", "/opt/homebrew/bin"})
@@ -142,6 +143,15 @@ _SAFE_GIT_SUBCOMMANDS: frozenset[str] = frozenset({
 _SAFE_GIT_GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset({
     "--no-pager", "--no-optional-locks", "--literal-pathspecs",
     "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+})
+
+_SAFE_GIT_REBASE_LONG_FLAGS: frozenset[str] = frozenset({
+    "--continue", "--abort", "--skip", "--quit", "--show-current-patch",
+    "--onto", "--root", "--quiet", "--verbose", "--stat", "--no-stat",
+    "--autostash", "--no-autostash", "--autosquash", "--no-autosquash",
+    "--ff-only", "--no-ff", "--force-rebase", "--keep-base",
+    "--reapply-cherry-picks", "--no-reapply-cherry-picks",
+    "--update-refs", "--no-update-refs",
 })
 
 _GIT_NETWORK_SUBCOMMANDS: frozenset[str] = frozenset({
@@ -171,18 +181,10 @@ _KNOWN_NETWORK_BINARIES: frozenset[str] = frozenset({
     "apt-get", "yum", "dnf", "apk",
 })
 
-# Strictly inert locale/color/timezone env vars permitted in leading `VAR=val cmd`.
+# Strictly inert locale/color/timezone env vars permitted in leading `VAR=val cmd`
+# and shell tool `env`/`environment`/`env_vars` mappings.
 _SAFE_LEADING_ENV_VARS: frozenset[str] = frozenset({
     "LC_ALL", "LANG", "LC_CTYPE", "LC_COLLATE", "TZ", "NO_COLOR", "CLICOLOR", "TERM", "CI",
-})
-
-_DANGEROUS_SHELL_ENV_VARS: frozenset[str] = frozenset({
-    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
-    "PATH", "IFS", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONSTARTUP", "PYTHONPATH",
-    "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND",
-    "GIT_EXEC_PATH", "GIT_PAGER", "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "PYTEST_ADDOPTS",
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
 })
 
 _FIND_DISALLOWED_FLAGS: frozenset[str] = frozenset({
@@ -197,13 +199,6 @@ _DEV_NET_SOCKET_RE = re.compile(r"/dev/(?:tcp|udp)/", re.IGNORECASE)
 _IFS_VAR_RE = re.compile(r"\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_]))")
 _PRINTF_BYTE_ESCAPE_RE = re.compile(r"\\(?:x[0-9a-fA-F]{2}|[0-7]{2,3}|u[0-9a-fA-F]{4})")
 _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_SED_SUBST_EXEC_RE = re.compile(
-    r"(?:^|[;\n\s0-9$/!{])s(?P<d>[^\s\\A-Za-z0-9])(?:\\.|(?!(?P=d)).)*(?P=d)"
-    r"(?:\\.|(?!(?P=d)).)*(?P=d)[a-zA-Z0-9]*e(?=[a-zA-Z0-9]*(?:\s|;|}|$))"
-)
-_SED_STANDALONE_EXEC_RE = re.compile(
-    r"(?:^|[;\n{])\s*(?:(?:\d+|\$|/[^/\n]*/)(?:\s*,\s*(?:\d+|\$|/[^/\n]*/))?\s*!?\s*)?e(?:\s|;|}|$)"
-)
 _SAFE_TYPE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 # Data URI regex: strictly `data:image/<subtype>;base64,<payload>`.
@@ -432,6 +427,43 @@ def _raise_json_depth_exceeded(kind: str = "JSON") -> None:
         error_code="json_depth_exceeded",
         http_status=400,
     )
+
+
+def _bounded_json_copy(node: Any, *, max_depth: int = _MAX_JSON_WALK_DEPTH) -> Any:
+    """Deep-copy a JSON-like structure with a strict depth bound (fail-closed before recursing)."""
+
+    def _copy(val: Any, depth: int) -> Any:
+        if depth > max_depth:
+            _raise_json_depth_exceeded("JSON")
+        if val is None or isinstance(val, (bool, int, float, str, bytes)):
+            return val
+        if isinstance(val, Mapping):
+            if depth >= max_depth and val:
+                _raise_json_depth_exceeded("JSON")
+            return {_copy(k, depth + 1): _copy(v, depth + 1) for k, v in val.items()}
+        if isinstance(val, list):
+            if depth >= max_depth and val:
+                _raise_json_depth_exceeded("JSON")
+            return [_copy(item, depth + 1) for item in val]
+        if isinstance(val, tuple):
+            if depth >= max_depth and val:
+                _raise_json_depth_exceeded("JSON")
+            return tuple(_copy(item, depth + 1) for item in val)
+        if isinstance(val, set):
+            if depth >= max_depth and val:
+                _raise_json_depth_exceeded("JSON")
+            return {_copy(item, depth + 1) for item in val}
+        if isinstance(val, frozenset):
+            if depth >= max_depth and val:
+                _raise_json_depth_exceeded("JSON")
+            return frozenset(_copy(item, depth + 1) for item in val)
+        return copy.deepcopy(val)
+
+    try:
+        return _copy(node, 0)
+    except RecursionError as exc:
+        _raise_json_depth_exceeded("JSON")
+        raise AssertionError("unreachable") from exc  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
@@ -701,10 +733,12 @@ def _scan_shell_command(
                     i = sp_end
                     continue
                 nxt = command[i + 1]
+                if nxt == "\n" or (nxt == "\r" and i + 2 < n and command[i + 2] == "\n"):
+                    return _scan_err("shell_line_continuation")
                 cur_raw.append(command[i : i + 2])
                 if nxt in ('"', "\\", "$", "`"):
                     cur_unq.append(nxt)
-                elif nxt != "\n":
+                else:
                     cur_unq.append("\\" + nxt)
                 prev_was_dollar = False
                 i += 2
@@ -947,10 +981,11 @@ def _scan_shell_command(
                 i = sp_end
                 continue
             nxt = command[i + 1]
+            if nxt == "\n" or (nxt == "\r" and i + 2 < n and command[i + 2] == "\n"):
+                return _scan_err("shell_line_continuation")
             in_word = cur_has_backslash = True
             cur_raw.append(command[i : i + 2])
-            if nxt != "\n":
-                cur_unq.append(nxt)
+            cur_unq.append(nxt)
             prev_was_dollar = False
             i += 2
             continue
@@ -977,6 +1012,14 @@ def _scan_shell_command(
     return _ShellScanResult(segments=tuple(segments), span_contexts=span_contexts)
 
 
+def _is_dynamic_flag_word(rw: _ShellWord) -> bool:
+    """Return True if a word could dynamically expand into an option flag via brace/dollar/glob."""
+    if not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+        return False
+    u = rw.unquoted
+    return u.startswith(("-", "{", "$")) or "{-" in u or ",-" in u
+
+
 def _validate_git_args(args: Sequence[_ShellWord]) -> ShellInspectionResult | None:
     """Validate `git` global flags and subcommand strictly against the local allowlist."""
     idx = 0
@@ -989,16 +1032,26 @@ def _validate_git_args(args: Sequence[_ShellWord]) -> ShellInspectionResult | No
             if idx + 1 >= total:
                 return _deny_shell("git_missing_chdir_arg")
             dir_w = args[idx + 1]
-            if dir_w.unquoted.startswith("-") or dir_w.has_unquoted_or_dq_dollar or dir_w.has_unquoted_brace:
+            if (
+                dir_w.unquoted.startswith("-")
+                or dir_w.has_unquoted_or_dq_dollar
+                or dir_w.has_unquoted_brace
+                or dir_w.has_unquoted_glob
+            ):
                 return _deny_shell("git_disallowed_flag")
             idx += 2
             continue
-        if u in _SAFE_GIT_GLOBAL_BOOL_FLAGS and not w.has_unquoted_or_dq_dollar and not w.has_unquoted_brace:
+        if (
+            u in _SAFE_GIT_GLOBAL_BOOL_FLAGS
+            and not w.has_unquoted_or_dq_dollar
+            and not w.has_unquoted_brace
+            and not w.has_unquoted_glob
+        ):
             idx += 1
             continue
         if u.startswith("-"):
             # Reject `-c`, `-calias.x=...`, `--config-env`, `--upload-pack`, `--exec`,
-            # `--git-dir`, `--work-tree`, and EVERY unknown global flag fail-closed.
+            # `--git-dir`, `--work-tree`, `--paginate`, and EVERY unknown global flag fail-closed.
             return _deny_shell("git_disallowed_flag")
         break
 
@@ -1018,22 +1071,40 @@ def _validate_git_args(args: Sequence[_ShellWord]) -> ShellInspectionResult | No
     if sub not in _SAFE_GIT_SUBCOMMANDS:
         return _deny_shell(f"git_disallowed_subcommand:{sub}")
 
-    forbidden_long = (
-        "--upload-pack", "--receive-pack", "--exec", "--config-env",
-        "--git-dir", "--work-tree", "--open-files-in-pager", "--ext-diff",
+    # Reject unambiguous `parse-options` prefix abbreviations AND dangerous long flags.
+    forbidden_prefixes = (
+        "--ex", "--op", "--up", "--rec", "--conf",
+        "--git-d", "--work-t", "--ext-d", "--textc", "--pag", "--str",
     )
     for rw in args[idx + 1 :]:
         u = rw.unquoted
-        if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
+        if u == "--" and not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+            break
+        if _is_dynamic_flag_word(rw):
             return _deny_shell("git_dynamic_flag")
         u_low = u.lower()
-        for pref in forbidden_long:
-            if u_low == pref or u_low.startswith(pref + "="):
-                return _deny_shell(f"git_disallowed_flag:{pref}")
-        if sub == "rebase" and u.startswith("-") and not u.startswith("--") and "x" in u[1:]:
-            return _deny_shell("git_rebase_exec")
-        if sub == "grep" and u.startswith("-") and not u.startswith("--") and "O" in u[1:]:
-            return _deny_shell("git_grep_pager")
+        if u_low.startswith("--"):
+            if any(ch in u_low for ch in ("{", "$", "*")):
+                return _deny_shell("git_dynamic_flag")
+            for pref in forbidden_prefixes:
+                if u_low.startswith(pref):
+                    return _deny_shell(f"git_disallowed_flag:{pref}")
+            if sub == "rebase":
+                flag_name = u_low.split("=", 1)[0]
+                if flag_name not in _SAFE_GIT_REBASE_LONG_FLAGS:
+                    return _deny_shell("git_rebase_disallowed_flag")
+        elif u.startswith("-") and len(u) > 1:
+            short_chars = u[1:]
+            if "c" in short_chars:
+                return _deny_shell("git_disallowed_flag:-c")
+            if "x" in short_chars:
+                return _deny_shell("git_disallowed_flag:-x")
+            if sub in ("merge", "rebase", "cherry-pick") and "s" in short_chars:
+                return _deny_shell("git_strategy_flag")
+            if sub == "rebase" and "i" in short_chars:
+                return _deny_shell("git_rebase_interactive")
+            if sub == "grep" and "O" in short_chars:
+                return _deny_shell("git_grep_pager")
     return None
 
 
@@ -1050,46 +1121,52 @@ def _validate_allowlisted_binary_args(
             u = rw.unquoted
             if u in _FIND_DISALLOWED_FLAGS:
                 return _deny_shell(f"find_disallowed_flag:{u}")
-            if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
+            if _is_dynamic_flag_word(rw):
                 return _deny_shell("find_dynamic_flag")
         return None
 
-    if exe == "sed":
+    if exe == "printf":
+        parsing_opts = True
         for rw in args:
             u = rw.unquoted
-            if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
-                return _deny_shell("sed_dynamic_flag")
-            if u in ("-f", "--file") or u.startswith("--file=") or (
-                u.startswith("-") and not u.startswith("--") and "f" in u[1:]
-            ):
-                return _deny_shell("sed_file_flag")
-            if _SED_SUBST_EXEC_RE.search(u) or _SED_STANDALONE_EXEC_RE.search(u):
-                return _deny_shell("sed_exec_flag")
-        return None
-
-    if exe == "printf":
-        for rw in args:
-            if _PRINTF_BYTE_ESCAPE_RE.search(rw.unquoted):
+            if _PRINTF_BYTE_ESCAPE_RE.search(u):
                 return _deny_shell("printf_byte_escape")
+            if parsing_opts:
+                if u == "--" and not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+                    parsing_opts = False
+                    continue
+                if rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob:
+                    return _deny_shell("printf_dynamic_flag")
+                if u.startswith("-"):
+                    if u == "-v" or u.startswith("-v"):
+                        return _deny_shell("printf_var_assign_flag")
+                    return _deny_shell("printf_disallowed_flag")
+                parsing_opts = False
         return None
 
     if exe == "rg":
         for rw in args:
             u = rw.unquoted
-            if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
+            if u == "--" and not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+                break
+            if _is_dynamic_flag_word(rw):
                 return _deny_shell("rg_dynamic_flag")
-            if u in ("--pre", "--pre-glob", "--hostname-bin") or u.startswith(
-                ("--pre=", "--pre-glob=", "--hostname-bin=")
-            ):
+            u_low = u.lower()
+            if u_low.startswith(("--pr", "--ho", "--fil")):
+                return _deny_shell("rg_disallowed_flag")
+            if u.startswith("-") and not u.startswith("--") and "f" in u[1:]:
                 return _deny_shell("rg_disallowed_flag")
         return None
 
     if exe == "fd":
         for rw in args:
             u = rw.unquoted
-            if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
+            if u == "--" and not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+                break
+            if _is_dynamic_flag_word(rw):
                 return _deny_shell("fd_dynamic_flag")
-            if u in ("--exec", "--exec-batch") or u.startswith(("--exec=", "--exec-batch=")) or (
+            u_low = u.lower()
+            if u_low.startswith("--ex") or (
                 u.startswith("-") and not u.startswith("--") and ("x" in u[1:] or "X" in u[1:])
             ):
                 return _deny_shell("fd_exec_flag")
@@ -1098,24 +1175,17 @@ def _validate_allowlisted_binary_args(
     if exe == "sort":
         for rw in args:
             u = rw.unquoted
-            if u == "--compress-program" or u.startswith("--compress-program="):
-                return _deny_shell("sort_compress_program")
-        return None
-
-    if exe in ("pytest", "jest", "vitest"):
-        blocked_long = (
-            "--eval", "--config", "--override-ini", "--confcutdir",
-            "--setupfiles", "--globalsetup", "--globalteardown", "--testrunner",
-        )
-        for rw in args:
-            u = rw.unquoted
-            if u.startswith("-") and (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar):
-                return _deny_shell(f"{exe}_dynamic_flag")
+            if u == "--" and not (rw.has_unquoted_brace or rw.has_unquoted_or_dq_dollar or rw.has_unquoted_glob):
+                break
+            if _is_dynamic_flag_word(rw):
+                return _deny_shell("sort_dynamic_flag")
             u_low = u.lower()
-            if any(u_low == fl or u_low.startswith(fl + "=") for fl in blocked_long):
-                return _deny_shell(f"{exe}_disallowed_flag")
-            if u.startswith("-") and not u.startswith("--") and any(ch in u[1:] for ch in ("c", "e", "o")):
-                return _deny_shell(f"{exe}_disallowed_flag")
+            if u_low.startswith("--co"):
+                return _deny_shell("sort_compress_program")
+            if u_low.startswith("--o") or (
+                u.startswith("-") and not u.startswith("--") and "o" in u[1:]
+            ):
+                return _deny_shell("sort_output_flag")
         return None
 
     return None
@@ -1248,13 +1318,23 @@ def _inspect_shell_arguments(arguments: Mapping[str, Any]) -> ShellInspectionRes
     if not isinstance(arguments, Mapping):
         return _deny_shell("missing_shell_command")
 
-    env_map = arguments.get("env")
-    if env_map is not None:
-        if not isinstance(env_map, Mapping):
-            return _deny_shell("invalid_shell_env")
-        for ek in env_map:
-            if not isinstance(ek, str) or ek.strip().upper() in _DANGEROUS_SHELL_ENV_VARS:
-                return _deny_shell(f"disallowed_env:{str(ek).strip().upper()}")
+    for k, v in arguments.items():
+        if not isinstance(k, str):
+            continue
+        if k.strip().lower() in _SHELL_ENV_KEYS:
+            if not isinstance(v, Mapping):
+                return _deny_shell("invalid_shell_env")
+            for ek, ev in v.items():
+                if not isinstance(ek, str) or ek not in _SAFE_LEADING_ENV_VARS:
+                    return _deny_shell(f"disallowed_env:{str(ek).strip().upper() or 'INVALID'}")
+                if not isinstance(ev, str):
+                    return _deny_shell(f"invalid_shell_env_value:{ek}")
+                if "\x00" in ev or any(ord(c) < 32 or ord(c) == 127 for c in ev):
+                    return _deny_shell(f"invalid_shell_env_value:{ek}")
+                if _URL_SCHEME_RE.search(ev):
+                    return _deny_shell("url_scheme", network=True)
+                if _DEV_NET_SOCKET_RE.search(ev):
+                    return _deny_shell("dev_socket", network=True)
 
     found_any = False
     for k, v in arguments.items():
@@ -1520,48 +1600,72 @@ def _restore_shell_command_safe(
         return command, 0, len(active_span_bounds) + blocked_unallowed, True
 
     out: list[str] = []
+    out_len = 0
+    remaining_span_bounds: dict[int, int] = {}
     pos = restored = blocked = 0
     unsafe_hit = False
 
+    def _append(chunk: str) -> None:
+        nonlocal out_len
+        out.append(chunk)
+        out_len += len(chunk)
+
+    def _append_kept_masked(raw_tok: str) -> None:
+        start_idx = out_len
+        _append(raw_tok)
+        remaining_span_bounds[start_idx] = out_len
+
     for sp in spans:
-        out.append(command[pos : sp.start])
+        _append(command[pos : sp.start])
         pos = sp.end
         if sp.real_value is None:
-            out.append(sp.raw_token)
+            _append(sp.raw_token)
             continue
         if sp.start not in active_span_bounds:
-            out.append(sp.raw_token)
+            _append_kept_masked(sp.raw_token)
             blocked += 1
             continue
         if "\x00" in sp.real_value:
-            out.append(sp.raw_token)
+            _append_kept_masked(sp.raw_token)
             blocked += 1
             unsafe_hit = True
             continue
 
         ctx = scan.span_contexts.get(sp.start, "UNSAFE")
         if ctx == "UNQUOTED":
-            out.append(shlex.quote(sp.real_value))
+            _append(shlex.quote(sp.real_value))
             restored += 1
         elif ctx == "SINGLE":
-            out.append(_escape_for_single_quotes(sp.real_value))
+            _append(_escape_for_single_quotes(sp.real_value))
             restored += 1
         elif ctx == "DOUBLE":
             escaped = _escape_for_double_quotes(sp.real_value)
             if escaped is None:
-                out.append(sp.raw_token)
+                _append_kept_masked(sp.raw_token)
                 blocked += 1
                 unsafe_hit = True
             else:
-                out.append(escaped)
+                _append(escaped)
                 restored += 1
         else:
-            out.append(sp.raw_token)
+            _append_kept_masked(sp.raw_token)
             blocked += 1
             unsafe_hit = True
 
-    out.append(command[pos:])
-    return "".join(out), restored, blocked, unsafe_hit
+    _append(command[pos:])
+    restored_cmd = "".join(out)
+
+    if restored > 0:
+        # Defense-in-depth: re-scan and re-validate every segment post-restore
+        # so vaulted values cannot smuggle disallowed flags (e.g. `rg --pre=evil`) or shell syntax.
+        post_scan = _scan_shell_command(restored_cmd, span_by_start=remaining_span_bounds)
+        if post_scan.error_reason is not None:
+            return command, 0, restored + blocked, True
+        for seg in post_scan.segments:
+            if not _inspect_shell_segment(seg).safe:
+                return command, 0, restored + blocked, True
+
+    return restored_cmd, restored, blocked, unsafe_hit
 
 
 def _restore_shell_argv_safe(
@@ -1613,13 +1717,8 @@ def _restore_shell_argv_safe(
         out_argv.append("".join(parts))
 
     if restored > 0:
-        # Defense-in-depth: re-verify binary-specific flag rules post-restore.
-        exe_base = posixpath.basename(out_argv[0])
-        post_err = _validate_allowlisted_binary_args(
-            exe_base,
-            tuple(_ShellWord(raw=a, unquoted=a) for a in out_argv[1:]),
-        )
-        if post_err is not None:
+        # Defense-in-depth: re-verify full argv safety and binary-specific flag rules post-restore.
+        if not _inspect_shell_argv_for_egress(out_argv).safe:
             return list(argv), 0, restored + blocked, True
 
     return out_argv, restored, blocked, unsafe_hit
@@ -1775,7 +1874,7 @@ def restore_tool_call_arguments(
         parsed_obj = loaded
     elif isinstance(arguments, Mapping):
         try:
-            parsed_obj = copy.deepcopy(dict(arguments))
+            parsed_obj = _bounded_json_copy(arguments)
             json.dumps(parsed_obj, ensure_ascii=False, allow_nan=False)
         except RecursionError:
             _raise_json_depth_exceeded("JSON")
@@ -1847,6 +1946,17 @@ def restore_tool_call_arguments(
         nonlocal total_restored, total_blocked, unsafe_shell_hit
         if depth > _MAX_JSON_WALK_DEPTH:
             _raise_json_depth_exceeded("JSON")
+        if (
+            classification.is_shell_tool
+            and field_key is not None
+            and field_key.strip().lower() in _SHELL_ENV_KEYS
+        ):
+            # Never restore placeholders inside shell env/environment/env_vars mappings.
+            blocked_env = _count_placeholders_in_obj(node, find_spans, depth=depth)
+            if blocked_env > 0:
+                total_blocked += blocked_env
+                unsafe_shell_hit = True
+            return node
         if (
             classification.is_shell_tool
             and field_key is not None
@@ -2178,7 +2288,7 @@ class _OutboundMaskContext:
         if result.status == "raw_passthrough":
             if self.allow_raw_passthrough and result.allow_raw_passthrough:
                 self.warnings.append("raw_image_passthrough_allowed")
-                return copy.deepcopy(original_block)
+                return _bounded_json_copy(original_block)
             raise ImagePolicyBlockedError(
                 "Raw image passthrough is blocked on cloud airlock turns (allow_raw_passthrough=False).",
                 error_code="image_raw_passthrough_blocked",
@@ -2290,7 +2400,7 @@ def mask_tool_definitions(
     for raw_tool in tools:
         if not isinstance(raw_tool, Mapping):
             continue
-        tool_copy = copy.deepcopy(dict(raw_tool))
+        tool_copy = _bounded_json_copy(raw_tool)
         is_openai = protocol == "openai" or (
             protocol == "auto" and tool_copy.get("type") == "function" and isinstance(tool_copy.get("function"), dict)
         )
@@ -2348,7 +2458,7 @@ def _mask_protocol_block_fields(
         if k == "type" and _is_safe_type_id(v):
             out[k] = v
         elif k == "cache_control" and _is_safe_cache_control(v):
-            out[k] = copy.deepcopy(v)
+            out[k] = _bounded_json_copy(v)
         elif k in preserve_keys and (isinstance(v, bool) or v is None or _is_safe_type_id(v)):
             out[k] = v
         elif k == "content" and content_handler is not None:
@@ -2389,7 +2499,7 @@ def mask_openai_request_content(
     if not isinstance(payload, Mapping):
         raise ContractValidationError("payload must be a mapping.")
 
-    out_payload = copy.deepcopy(dict(payload))
+    out_payload = _bounded_json_copy(payload)
     ctx = _OutboundMaskContext(
         session=session,
         mask_fn=mask_fn,
@@ -2487,7 +2597,7 @@ def mask_anthropic_request_content(
     if not isinstance(payload, Mapping):
         raise ContractValidationError("payload must be a mapping.")
 
-    out_payload = copy.deepcopy(dict(payload))
+    out_payload = _bounded_json_copy(payload)
     ctx = _OutboundMaskContext(
         session=session,
         mask_fn=mask_fn,
@@ -2523,23 +2633,37 @@ def mask_anthropic_request_content(
                 _assert_no_hard_secrets_in_thinking_block(block)
                 if block["thinking"]:
                     ctx.audit_texts.append(block["thinking"])
-                out_signed = copy.deepcopy(block)
+                out_signed = _bounded_json_copy(block, max_depth=max(0, _MAX_JSON_WALK_DEPTH - depth))
                 for extra_k in list(out_signed.keys()):
-                    if extra_k not in ("type", "thinking", "signature", "cache_control"):
-                        val = out_signed.pop(extra_k)
-                        new_k = ctx.mask_text(extra_k) if isinstance(extra_k, str) else extra_k
-                        out_signed[new_k] = _mask_json_leaves_recursive(val, ctx.mask_text, depth=depth + 1)
+                    if extra_k in ("type", "thinking", "signature"):
+                        continue
+                    if extra_k == "cache_control" and _is_safe_cache_control(out_signed[extra_k]):
+                        continue
+                    val = out_signed.pop(extra_k)
+                    new_k = (
+                        extra_k
+                        if (isinstance(extra_k, str) and extra_k in _KNOWN_PROTOCOL_BLOCK_KEYS)
+                        else (ctx.mask_text(extra_k) if isinstance(extra_k, str) else extra_k)
+                    )
+                    out_signed[new_k] = _mask_json_leaves_recursive(val, ctx.mask_text, depth=depth + 1)
                 return out_signed
             return _mask_protocol_block_fields(block, ctx.mask_text, depth=depth)
 
         if btype == "redacted_thinking":
             if isinstance(block.get("data"), str) and block["data"].strip():
-                out_redacted = copy.deepcopy(block)
+                out_redacted = _bounded_json_copy(block, max_depth=max(0, _MAX_JSON_WALK_DEPTH - depth))
                 for extra_k in list(out_redacted.keys()):
-                    if extra_k not in ("type", "data", "cache_control"):
-                        val = out_redacted.pop(extra_k)
-                        new_k = ctx.mask_text(extra_k) if isinstance(extra_k, str) else extra_k
-                        out_redacted[new_k] = _mask_json_leaves_recursive(val, ctx.mask_text, depth=depth + 1)
+                    if extra_k in ("type", "data"):
+                        continue
+                    if extra_k == "cache_control" and _is_safe_cache_control(out_redacted[extra_k]):
+                        continue
+                    val = out_redacted.pop(extra_k)
+                    new_k = (
+                        extra_k
+                        if (isinstance(extra_k, str) and extra_k in _KNOWN_PROTOCOL_BLOCK_KEYS)
+                        else (ctx.mask_text(extra_k) if isinstance(extra_k, str) else extra_k)
+                    )
+                    out_redacted[new_k] = _mask_json_leaves_recursive(val, ctx.mask_text, depth=depth + 1)
                 return out_redacted
             return _mask_protocol_block_fields(block, ctx.mask_text, depth=depth)
 
@@ -2803,7 +2927,7 @@ class OpenAIToolCallStreamBuffer:
 
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
-            return [copy.deepcopy(dict(chunk))]
+            return [_bounded_json_copy(chunk)]
 
         out_chunks: list[dict[str, Any]] = []
         passthrough_choices: list[dict[str, Any]] = []
@@ -2812,7 +2936,7 @@ class OpenAIToolCallStreamBuffer:
         for raw_choice in choices:
             if not isinstance(raw_choice, Mapping):
                 continue
-            choice_copy = copy.deepcopy(dict(raw_choice))
+            choice_copy = _bounded_json_copy(raw_choice)
             c_idx = _require_stream_index(choice_copy, field_name="choice", default_if_missing=0)
             delta = choice_copy.get("delta")
             finish_reason = choice_copy.get("finish_reason")
@@ -2853,26 +2977,26 @@ class OpenAIToolCallStreamBuffer:
 
             if finish_reason is not None:
                 if isinstance(delta, dict) and delta:
-                    text_choice = copy.deepcopy(choice_copy)
+                    text_choice = _bounded_json_copy(choice_copy)
                     text_choice["finish_reason"] = None
                     passthrough_choices.append(text_choice)
                 out_chunks.extend(self._flush_choice_calls(c_idx, is_eof=False))
-                final_choice = copy.deepcopy(choice_copy)
+                final_choice = _bounded_json_copy(choice_copy)
                 final_choice["delta"] = {}
                 finished_choices.append(final_choice)
             elif not had_tool_calls or (isinstance(delta, dict) and bool(delta)):
                 passthrough_choices.append(choice_copy)
 
         if passthrough_choices:
-            base = copy.deepcopy(dict(chunk))
+            base = _bounded_json_copy(chunk)
             base["choices"] = passthrough_choices
             out_chunks.insert(0, base)
         if finished_choices:
-            base = copy.deepcopy(dict(chunk))
+            base = _bounded_json_copy(chunk)
             base["choices"] = finished_choices
             out_chunks.append(base)
         elif not out_chunks and "usage" in chunk and chunk["usage"] is not None:
-            base = copy.deepcopy(dict(chunk))
+            base = _bounded_json_copy(chunk)
             base["choices"] = []
             out_chunks.append(base)
 
@@ -2999,8 +3123,16 @@ class AnthropicToolCallStreamBuffer:
                     )
                 tool_id = str(cb.get("id") or "")
                 name = str(cb.get("name") or "")
-                initial_input = copy.deepcopy(cb.get("input"))
-                extra = {k: copy.deepcopy(v) for k, v in cb.items() if k not in ("type", "id", "name", "input")}
+                try:
+                    initial_input = _bounded_json_copy(cb.get("input"))
+                    extra = {
+                        k: _bounded_json_copy(v)
+                        for k, v in cb.items()
+                        if k not in ("type", "id", "name", "input")
+                    }
+                except ToolProtocolError:
+                    self.abort()
+                    raise
 
                 try:
                     initial_json = json.dumps(initial_input, ensure_ascii=False, allow_nan=False) if initial_input is not None else ""
@@ -3020,7 +3152,7 @@ class AnthropicToolCallStreamBuffer:
                     self._add_bytes(extra_json, blk)
                 self._pending[idx] = blk
                 return []
-            return [copy.deepcopy(dict(event))]
+            return [_bounded_json_copy(event)]
 
         if etype == "content_block_delta":
             idx = _require_stream_index(event, field_name="content_block_delta")
@@ -3038,7 +3170,7 @@ class AnthropicToolCallStreamBuffer:
                     error_code="invalid_tool_stream_delta",
                     http_status=400,
                 )
-            return [copy.deepcopy(dict(event))]
+            return [_bounded_json_copy(event)]
 
         if etype == "content_block_stop":
             idx = _require_stream_index(event, field_name="content_block_stop")
@@ -3088,12 +3220,12 @@ class AnthropicToolCallStreamBuffer:
                     },
                     {"type": "content_block_stop", "index": blk.index},
                 ]
-            return [copy.deepcopy(dict(event))]
+            return [_bounded_json_copy(event)]
 
         if etype == "message_stop" and self._pending:
             self._record_truncated_pending()
 
-        return [copy.deepcopy(dict(event))]
+        return [_bounded_json_copy(event)]
 
     def flush(self) -> list[dict[str, Any]]:
         """Fail closed on truncated/aborted streams without `content_block_stop` (emits nothing)."""

