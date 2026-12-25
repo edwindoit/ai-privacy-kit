@@ -1770,9 +1770,13 @@ _SAFE_GIT_FLAGS: tuple[str, ...] = (
     "-c", "core.fsmonitor=false",
     "-c", "core.pager=cat",
     "-c", "gpg.program=false",
+    "-c", "gpg.openpgp.program=false",
     "-c", "gpg.ssh.program=false",
     "-c", "gpg.x509.program=false",
     "-c", "core.hooksPath=/dev/null",
+    "-c", "core.sshCommand=false",
+    "-c", "protocol.allow=never",
+    "-c", "credential.helper=",
 )
 
 
@@ -1791,6 +1795,9 @@ def _build_scrubbed_git_env(repo: Path) -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_SSH_COMMAND": "false",
         "GIT_CEILING_DIRECTORIES": os.pathsep.join(ceilings),
     }
 
@@ -2307,6 +2314,7 @@ def seed_from_git_repo(
         repo,
         [
             "log",
+            "--no-patch",
             "--no-mailmap",
             "--no-show-signature",
             "--format=%an%x00%ae%x00%cn%x00%ce",

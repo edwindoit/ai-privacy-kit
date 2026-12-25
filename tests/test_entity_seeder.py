@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -746,6 +747,7 @@ class GitRepoSeederTests(unittest.TestCase):
                 cfg_text
                 + "\n[log]\n\tshowSignature = true\n"
                 + f"[gpg]\n\tprogram = {marker_script}\n"
+                + f'[gpg "openpgp"]\n\tprogram = {marker_script}\n'
                 + f'[gpg "ssh"]\n\tprogram = {marker_script}\n'
                 + f"[core]\n\tfsmonitor = {marker_script}\n"
                 + f"\tpager = {marker_script}\n",
@@ -768,13 +770,211 @@ class GitRepoSeederTests(unittest.TestCase):
             self.assertFalse(marker_file.exists(), "Malicious .git/config executed during seeding!")
             self.assertIn("Soren Veldhuizen", res.names)
 
-            # Verify scrubbed env drops HOME and XDG_CONFIG_HOME and bounds GIT_CEILING_DIRECTORIES.
+            # Verify scrubbed env drops HOME and XDG_CONFIG_HOME, disables lazy fetch/protocols/ssh,
+            # and bounds GIT_CEILING_DIRECTORIES.
             scrubbed = entity_seeder._build_scrubbed_git_env(repo)
             self.assertEqual(scrubbed["HOME"], "/nonexistent")
             self.assertEqual(scrubbed["XDG_CONFIG_HOME"], "/dev/null")
             self.assertEqual(scrubbed["GIT_CONFIG_NOSYSTEM"], "1")
             self.assertEqual(scrubbed["GIT_CONFIG_GLOBAL"], "/dev/null")
+            self.assertEqual(scrubbed["GIT_NO_LAZY_FETCH"], "1")
+            self.assertEqual(scrubbed["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(scrubbed["GIT_SSH_COMMAND"], "false")
             self.assertIn(str(repo.parent), scrubbed["GIT_CEILING_DIRECTORIES"])
+            for flag in (
+                "gpg.openpgp.program=false",
+                "core.sshCommand=false",
+                "protocol.allow=never",
+                "credential.helper=",
+            ):
+                self.assertIn(flag, entity_seeder._SAFE_GIT_FLAGS)
+
+    def test_git_partial_clone_promisor_never_executes_uploadpack_ssh_or_tcp_egress(self) -> None:
+        def _write_marker_script(script_path: Path, marker_path: Path) -> None:
+            fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+            try:
+                os.fchmod(fd, 0o700)
+                os.write(
+                    fd,
+                    f"#!/bin/sh\ntouch '{marker_path}'\nexit 1\n".encode("utf-8"),
+                )
+            finally:
+                os.close(fd)
+
+        def _make_missing_head_partial_repo(repo_dir: Path, extra_config: str) -> str:
+            repo_dir.mkdir()
+            _git_run(repo_dir, ["init"])
+            _git_commit(
+                repo_dir,
+                "a.txt",
+                "v1\n",
+                author_name="Soren Veldhuizen",
+                author_email="soren@northwind.example",
+            )
+            head_sha = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            # Remove HEAD's loose commit object so `git log` hits a missing object
+            # and attempts a promisor lazy fetch unless lazy fetch & protocols are blocked.
+            head_obj = repo_dir / ".git" / "objects" / head_sha[:2] / head_sha[2:]
+            self.assertTrue(head_obj.is_file(), "Expected loose object for HEAD commit")
+            head_obj.unlink()
+
+            cfg_path = repo_dir / ".git" / "config"
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("repositoryformatversion = 0", cfg_text)
+            cfg_text = cfg_text.replace("repositoryformatversion = 0", "repositoryformatversion = 1", 1)
+            cfg_path.write_text(
+                cfg_text
+                + "\n[extensions]\n\tpartialclone = origin\n"
+                + extra_config,
+                encoding="utf-8",
+            )
+            return head_sha
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # 1. Partial-clone promisor with malicious `remote.origin.uploadpack` script
+            dummy_remote = base / "dummy-remote"
+            dummy_remote.mkdir()
+            _git_run(dummy_remote, ["init", "--bare"])
+            uploadpack_marker = base / "uploadpack.marker"
+            uploadpack_script = base / "evil_uploadpack.sh"
+            _write_marker_script(uploadpack_script, uploadpack_marker)
+
+            repo_uploadpack = base / "promisor-uploadpack"
+            head_up = _make_missing_head_partial_repo(
+                repo_uploadpack,
+                f'[remote "origin"]\n'
+                f"\turl = {dummy_remote}\n"
+                f"\tpromisor = true\n"
+                f"\tpartialclonefilter = blob:none\n"
+                f"\tuploadpack = {uploadpack_script}\n",
+            )
+
+            # Confirm unhardened `git log` actually executes the `uploadpack` script!
+            subprocess.run(
+                ["git", "-C", str(repo_uploadpack), "log", "--no-patch", "-n", "5"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertTrue(
+                uploadpack_marker.exists(),
+                "Fixture failed to trigger unhardened uploadpack lazy fetch",
+            )
+            uploadpack_marker.unlink()
+
+            # Hardened fingerprint & seeder must NEVER execute `uploadpack`!
+            self.assertEqual(fingerprint_git_repo(repo_uploadpack), f"git:{head_up}")
+            with self.assertRaises(EntitySeederError):
+                seed_from_git_repo(repo_uploadpack)
+            self.assertFalse(
+                uploadpack_marker.exists(),
+                "Partial-clone promisor executed uploadpack script during seeding!",
+            )
+
+            # 2. Partial-clone promisor with malicious `core.sshCommand` script
+            ssh_marker = base / "ssh.marker"
+            ssh_script = base / "evil_ssh.sh"
+            _write_marker_script(ssh_script, ssh_marker)
+
+            repo_ssh = base / "promisor-ssh"
+            head_ssh = _make_missing_head_partial_repo(
+                repo_ssh,
+                f"[core]\n\tsshCommand = {ssh_script}\n"
+                f'[remote "origin"]\n'
+                f"\turl = ssh://user@127.0.0.1/repo.git\n"
+                f"\tpromisor = true\n"
+                f"\tpartialclonefilter = blob:none\n",
+            )
+
+            # Confirm unhardened `git log` actually executes `core.sshCommand`!
+            subprocess.run(
+                ["git", "-C", str(repo_ssh), "log", "--no-patch", "-n", "5"],
+                capture_output=True,
+                check=False,
+            )
+            self.assertTrue(
+                ssh_marker.exists(),
+                "Fixture failed to trigger unhardened core.sshCommand lazy fetch",
+            )
+            ssh_marker.unlink()
+
+            # Hardened fingerprint & seeder must NEVER execute `core.sshCommand`!
+            self.assertEqual(fingerprint_git_repo(repo_ssh), f"git:{head_ssh}")
+            with self.assertRaises(EntitySeederError):
+                seed_from_git_repo(repo_ssh)
+            self.assertFalse(
+                ssh_marker.exists(),
+                "Partial-clone promisor executed core.sshCommand script during seeding!",
+            )
+
+            # 3. Partial-clone promisor with `git://127.0.0.1:<ephemeral_port>/repo.git` TCP listener
+            connections: list[tuple[str, int]] = []
+            stop_srv = threading.Event()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                port = srv.getsockname()[1]
+                srv.listen(5)
+                srv.settimeout(0.1)
+
+                def _accept_loop() -> None:
+                    while not stop_srv.is_set():
+                        try:
+                            conn, addr = srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        connections.append(addr)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+
+                srv_thread = threading.Thread(target=_accept_loop, daemon=True)
+                srv_thread.start()
+                try:
+                    repo_tcp = base / "promisor-tcp"
+                    head_tcp = _make_missing_head_partial_repo(
+                        repo_tcp,
+                        f'[remote "origin"]\n'
+                        f"\turl = git://127.0.0.1:{port}/repo.git\n"
+                        f"\tpromisor = true\n"
+                        f"\tpartialclonefilter = blob:none\n",
+                    )
+
+                    # Confirm unhardened `git log` opens a TCP connection to our listener!
+                    subprocess.run(
+                        ["git", "-C", str(repo_tcp), "log", "--no-patch", "-n", "5"],
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertGreaterEqual(
+                        len(connections),
+                        1,
+                        "Fixture failed to trigger unhardened git:// TCP lazy fetch",
+                    )
+                    connections.clear()
+
+                    # Hardened fingerprint & seeder must NEVER open a TCP connection!
+                    self.assertEqual(fingerprint_git_repo(repo_tcp), f"git:{head_tcp}")
+                    with self.assertRaises(EntitySeederError):
+                        seed_from_git_repo(repo_tcp)
+                    self.assertEqual(
+                        connections,
+                        [],
+                        f"Partial-clone promisor opened TCP connection during seeding: {connections!r}",
+                    )
+                finally:
+                    stop_srv.set()
+                    srv_thread.join(timeout=2.0)
 
     def test_git_refuses_parent_walkup_symlink_gitdir_and_internal_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
