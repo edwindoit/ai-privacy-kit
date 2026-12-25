@@ -2356,16 +2356,20 @@ def _iter_openai_sse_text_chunks(
     max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
     max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
 ) -> Iterator[str]:
-    for evt in _iter_openai_sse_events(
+    inner = _iter_openai_sse_events(
         resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
-    ):
-        choices = evt.get("choices")
-        if isinstance(choices, list) and choices:
-            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
-            if isinstance(delta, dict):
-                content = delta.get("content")
-                if isinstance(content, str) and content:
-                    yield content
+    )
+    try:
+        for evt in inner:
+            choices = evt.get("choices")
+            if isinstance(choices, list) and choices:
+                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        yield content
+    finally:
+        inner.close()
 
 
 def _iter_anthropic_sse_events(
@@ -2428,21 +2432,25 @@ def _iter_anthropic_sse_text_chunks(
     max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
     max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
 ) -> Iterator[tuple[int, str]]:
-    for evt in _iter_anthropic_sse_events(
+    inner = _iter_anthropic_sse_events(
         resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
-    ):
-        if evt.get("type") == "content_block_delta":
-            idx = evt.get("index", 0)
-            delta = evt.get("delta")
-            if (
-                isinstance(idx, int)
-                and not isinstance(idx, bool)
-                and isinstance(delta, dict)
-                and delta.get("type") == "text_delta"
-            ):
-                text = delta.get("text")
-                if isinstance(text, str) and text:
-                    yield (idx, text)
+    )
+    try:
+        for evt in inner:
+            if evt.get("type") == "content_block_delta":
+                idx = evt.get("index", 0)
+                delta = evt.get("delta")
+                if (
+                    isinstance(idx, int)
+                    and not isinstance(idx, bool)
+                    and isinstance(delta, dict)
+                    and delta.get("type") == "text_delta"
+                ):
+                    text = delta.get("text")
+                    if isinstance(text, str) and text:
+                        yield (idx, text)
+    finally:
+        inner.close()
 
 
 class HttpUpstreamDispatcher:
@@ -2543,19 +2551,35 @@ class HttpUpstreamDispatcher:
             raise UpstreamUnavailableError(f"Upstream {endpoint.provider_id} unreachable: {exc}") from exc
 
         if request.stream:
-            chunk_iter = (
-                _iter_anthropic_sse_events(
-                    resp,
-                    max_line_bytes=endpoint.max_sse_line_bytes,
-                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+            same_protocol = endpoint.protocol == request.protocol
+            if endpoint.protocol == "anthropic":
+                chunk_iter: Iterator[Any] = (
+                    _iter_anthropic_sse_events(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
+                    if same_protocol
+                    else _iter_anthropic_sse_text_chunks(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
                 )
-                if endpoint.protocol == "anthropic"
-                else _iter_openai_sse_events(
-                    resp,
-                    max_line_bytes=endpoint.max_sse_line_bytes,
-                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+            else:
+                chunk_iter = (
+                    _iter_openai_sse_events(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
+                    if same_protocol
+                    else _iter_openai_sse_text_chunks(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
                 )
-            )
             return UpstreamResult(
                 provider_id=endpoint.provider_id,
                 model=target_model,
@@ -3122,6 +3146,18 @@ class ProxyConfig:
 # ---------------------------------------------------------------------------
 
 _PROXY_MAX_JSON_DEPTH = 64
+_SAFE_PROTOCOL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_OPENAI_ALLOWED_ROLES: frozenset[str] = frozenset({"system", "developer", "user", "assistant", "tool"})
+_ANTHROPIC_ALLOWED_ROLES: frozenset[str] = frozenset({"user", "assistant"})
+_OPENAI_ALLOWED_MESSAGE_KEYS: frozenset[str] = frozenset(
+    {"role", "content", "name", "tool_calls", "tool_call_id", "refusal"}
+)
+_ANTHROPIC_ALLOWED_MESSAGE_KEYS: frozenset[str] = frozenset({"role", "content"})
+_IMAGE_POLICY_STRICTNESS: dict[ImagePolicyMode, int] = {
+    "strict": 2,
+    "balanced": 1,
+    "permissive": 0,
+}
 _ANTHROPIC_SSE_EVENT_TYPES: frozenset[str] = frozenset({
     "message_start",
     "content_block_start",
@@ -3131,6 +3167,19 @@ _ANTHROPIC_SSE_EVENT_TYPES: frozenset[str] = frozenset({
     "message_stop",
     "ping",
 })
+
+
+def _is_safe_protocol_id(value: Any) -> bool:
+    """Return True when ``value`` is a bounded protocol identifier matching ``^[A-Za-z0-9_.:-]{1,128}$``."""
+    return isinstance(value, str) and bool(_SAFE_PROTOCOL_ID_RE.fullmatch(value))
+
+
+def _stricter_image_policy_mode(
+    a: ImagePolicyMode,
+    b: ImagePolicyMode,
+) -> ImagePolicyMode:
+    """Return the stricter of two image privacy policy modes (strict > balanced > permissive)."""
+    return a if _IMAGE_POLICY_STRICTNESS[a] >= _IMAGE_POLICY_STRICTNESS[b] else b
 
 
 def _check_json_depth(node: Any, *, max_depth: int = _PROXY_MAX_JSON_DEPTH) -> None:
@@ -3318,6 +3367,9 @@ def _extract_routing_text_from_message(msg: Mapping[str, Any]) -> str:
     elif isinstance(content, list):
         for blk in content:
             _extract_routing_parts_from_block(blk, parts, depth=1)
+    name = msg.get("name")
+    if isinstance(name, str) and name.strip():
+        parts.append(name)
     refusal = msg.get("refusal")
     if isinstance(refusal, str) and refusal.strip():
         parts.append(refusal)
@@ -3331,12 +3383,6 @@ def _extract_routing_text_from_message(msg: Mapping[str, Any]) -> str:
                         parts.append(fn["name"])
                     if isinstance(fn.get("arguments"), str) and fn["arguments"].strip():
                         parts.append(fn["arguments"])
-    func_call = msg.get("function_call")
-    if isinstance(func_call, Mapping):
-        if isinstance(func_call.get("name"), str) and func_call["name"].strip():
-            parts.append(func_call["name"])
-        if isinstance(func_call.get("arguments"), str) and func_call["arguments"].strip():
-            parts.append(func_call["arguments"])
     return "\n".join(parts)
 
 
@@ -3366,6 +3412,10 @@ def _validate_structured_messages(
             "Field 'messages' must be a non-empty array.",
         )
     _check_json_depth(raw_messages)
+    allowed_roles = _OPENAI_ALLOWED_ROLES if protocol == "openai" else _ANTHROPIC_ALLOWED_ROLES
+    allowed_keys = (
+        _OPENAI_ALLOWED_MESSAGE_KEYS if protocol == "openai" else _ANTHROPIC_ALLOWED_MESSAGE_KEYS
+    )
     normalized: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_messages):
         if not isinstance(item, dict):
@@ -3373,16 +3423,27 @@ def _validate_structured_messages(
                 400, "invalid_request_error", "invalid_message",
                 f"messages[{idx}] must be an object.",
             )
+        unknown_keys = set(item.keys()) - allowed_keys
+        if unknown_keys:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_message_field",
+                f"messages[{idx}] contains unsupported field(s) for protocol {protocol!r}.",
+            )
         role = item.get("role")
         if not isinstance(role, str) or not role.strip():
             raise _HttpRequestError(
                 400, "invalid_request_error", "invalid_role",
                 f"messages[{idx}].role must be a non-empty string.",
             )
+        role_norm = role.strip()
+        if role_norm not in allowed_roles:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_role",
+                f"messages[{idx}].role {role_norm!r} is not valid for protocol {protocol!r}.",
+            )
         content = item.get("content")
         has_tool_or_refusal = bool(
             item.get("tool_calls") is not None
-            or item.get("function_call") is not None
             or item.get("refusal") is not None
         )
         if isinstance(content, str):
@@ -3401,15 +3462,70 @@ def _validate_structured_messages(
                 400, "invalid_request_error", "invalid_content",
                 f"messages[{idx}].content must be a string or list of content blocks.",
             )
-        if "tool_calls" in item and item["tool_calls"] is not None:
-            tcs = item["tool_calls"]
-            if not isinstance(tcs, list) or not all(isinstance(tc, dict) for tc in tcs):
+
+        if protocol == "openai":
+            if "name" in item and not _is_safe_protocol_id(item["name"]):
                 raise _HttpRequestError(
-                    400, "invalid_request_error", "invalid_tool_calls",
-                    f"messages[{idx}].tool_calls must be a list of objects.",
+                    400, "invalid_request_error", "invalid_message_field",
+                    f"messages[{idx}].name must be a safe identifier matching ^[A-Za-z0-9_.:-]{{1,128}}$.",
                 )
+            if "tool_call_id" in item and not _is_safe_protocol_id(item["tool_call_id"]):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_call_id",
+                    f"messages[{idx}].tool_call_id must be a safe identifier matching ^[A-Za-z0-9_.:-]{{1,128}}$.",
+                )
+            if "refusal" in item and item["refusal"] is not None and not isinstance(item["refusal"], str):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_message_field",
+                    f"messages[{idx}].refusal must be a string or null.",
+                )
+            if "tool_calls" in item and item["tool_calls"] is not None:
+                tcs = item["tool_calls"]
+                if not isinstance(tcs, list):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_calls",
+                        f"messages[{idx}].tool_calls must be a list of objects.",
+                    )
+                for tc_idx, tc in enumerate(tcs):
+                    if not isinstance(tc, dict):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}] must be an object.",
+                        )
+                    if set(tc.keys()) - {"id", "type", "function"}:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}] contains unsupported field(s).",
+                        )
+                    if not _is_safe_protocol_id(tc.get("id")):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].id must be a safe identifier.",
+                        )
+                    if tc.get("type") != "function":
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].type must be 'function'.",
+                        )
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict) or set(fn.keys()) != {"name", "arguments"}:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function must contain only 'name' and 'arguments'.",
+                        )
+                    if not _is_safe_protocol_id(fn.get("name")):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function.name must be a safe identifier.",
+                        )
+                    if not isinstance(fn.get("arguments"), str):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function.arguments must be a JSON string.",
+                        )
+
         msg_copy = copy.deepcopy(item)
-        msg_copy["role"] = role.strip()
+        msg_copy["role"] = role_norm
         normalized.append(msg_copy)
     return normalized
 
@@ -3468,12 +3584,66 @@ def _validate_tools_and_choice(
     raw_tool_choice = payload.get("tool_choice")
     tool_choice: Any = None
     if raw_tool_choice is not None:
-        if not isinstance(raw_tool_choice, (str, dict)):
-            raise _HttpRequestError(
-                400, "invalid_request_error", "invalid_tool_choice",
-                "Field 'tool_choice' must be a string or object.",
-            )
         _check_json_depth(raw_tool_choice)
+        if protocol == "openai":
+            if isinstance(raw_tool_choice, str):
+                if raw_tool_choice not in ("none", "auto", "required"):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "OpenAI string 'tool_choice' must be one of 'none', 'auto', or 'required'.",
+                    )
+            elif isinstance(raw_tool_choice, dict):
+                fn_obj = raw_tool_choice.get("function")
+                if (
+                    set(raw_tool_choice.keys()) != {"type", "function"}
+                    or raw_tool_choice.get("type") != "function"
+                    or not isinstance(fn_obj, dict)
+                    or set(fn_obj.keys()) != {"name"}
+                    or not _is_safe_protocol_id(fn_obj.get("name"))
+                ):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "OpenAI object 'tool_choice' must be {'type': 'function', 'function': {'name': <safe_id>}}.",
+                    )
+            else:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "OpenAI 'tool_choice' must be 'none', 'auto', 'required', or a valid function selector.",
+                )
+        else:
+            if not isinstance(raw_tool_choice, dict):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice' must be a valid tool_choice object.",
+                )
+            tc_type = raw_tool_choice.get("type")
+            if tc_type in ("auto", "any", "none"):
+                if set(raw_tool_choice.keys()) - {"type", "disable_parallel_tool_use"}:
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "Anthropic 'tool_choice' contains unsupported field(s).",
+                    )
+            elif tc_type == "tool":
+                if (
+                    set(raw_tool_choice.keys()) - {"type", "name", "disable_parallel_tool_use"}
+                    or not _is_safe_protocol_id(raw_tool_choice.get("name"))
+                ):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "Anthropic tool 'tool_choice' must specify only 'type', a safe 'name', and optional bool 'disable_parallel_tool_use'.",
+                    )
+            else:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice.type' must be one of 'auto', 'any', 'none', or 'tool'.",
+                )
+            if "disable_parallel_tool_use" in raw_tool_choice and not isinstance(
+                raw_tool_choice["disable_parallel_tool_use"], bool
+            ):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice.disable_parallel_tool_use' must be a boolean.",
+                )
         tool_choice = copy.deepcopy(raw_tool_choice)
 
     parallel_tool_calls: bool | None = None
@@ -3492,6 +3662,8 @@ def _validate_tools_and_choice(
 def _validate_images_no_ssrf(
     messages: Sequence[Mapping[str, Any]],
     protocol: Literal["openai", "anthropic"],
+    *,
+    raw_system: Any = None,
 ) -> None:
     """Enforce zero-SSRF image URL & base64 validation fail-closed (even on preset=local)."""
 
@@ -3552,6 +3724,10 @@ def _validate_images_no_ssrf(
             for sub in nested:
                 _walk_anthropic_block(sub, depth + 1)
 
+    if protocol == "anthropic" and isinstance(raw_system, list):
+        for sys_blk in raw_system:
+            _walk_anthropic_block(sys_blk, 1)
+
     for msg in messages:
         content = msg.get("content")
         if not isinstance(content, list):
@@ -3574,6 +3750,55 @@ def _validate_images_no_ssrf(
                 _walk_anthropic_block(part, 1)
 
 
+def _collect_wire_envelope_strings(
+    node: Any,
+    out: list[str],
+    *,
+    depth: int = 0,
+) -> None:
+    """Recursively collect EVERY string key and string value in the final outbound wire envelope.
+
+    Skips ONLY opaque ``redacted_thinking.data`` and valid signed ``thinking.signature``;
+    signed ``thinking.thinking`` text and every other key/value (``enum``, ``default``,
+    ``const``, tool ``name``, ``tool_choice``, ``msg["name"]``, ``tool_call_id``, and extra
+    schema fields) are always collected for outbound leak & custom-strip checks.
+    """
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        raise ToolProtocolError(
+            f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
+            error_code="json_depth_exceeded",
+            http_status=400,
+        )
+    if isinstance(node, str):
+        if node:
+            out.append(node)
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_wire_envelope_strings(item, out, depth=depth + 1)
+        return
+    if isinstance(node, Mapping):
+        btype = node.get("type")
+        is_valid_redacted = (
+            btype == "redacted_thinking"
+            and isinstance(node.get("data"), str)
+            and bool(node["data"].strip())
+        )
+        is_valid_signed_thinking = (
+            btype == "thinking"
+            and isinstance(node.get("signature"), str)
+            and bool(node["signature"].strip())
+        )
+        for k, v in node.items():
+            if is_valid_redacted and k == "data":
+                continue
+            if is_valid_signed_thinking and k == "signature":
+                continue
+            if isinstance(k, str) and k:
+                out.append(k)
+            _collect_wire_envelope_strings(v, out, depth=depth + 1)
+
+
 def _collect_pass1_segments(
     *,
     system_text: str | None,
@@ -3591,48 +3816,11 @@ def _collect_pass1_segments(
     for raw_tool in tools:
         if not isinstance(raw_tool, Mapping):
             continue
-        target = raw_tool.get("function") if isinstance(raw_tool.get("function"), Mapping) else raw_tool
-        if not isinstance(target, Mapping):
-            continue
         tool_parts: list[str] = []
-        for k in ("title", "description"):
-            v = target.get(k)
-            if isinstance(v, str) and v.strip():
-                tool_parts.append(v)
-        for ex_k in ("examples", "input_examples"):
-            if ex_k in target:
-                _collect_json_strings(target.get(ex_k), tool_parts, depth=1)
-        for sch_k in ("parameters", "input_schema"):
-            sch = target.get(sch_k)
-            if isinstance(sch, Mapping):
-                _collect_schema_text_strings(sch, tool_parts, depth=1)
+        _collect_wire_envelope_strings(raw_tool, tool_parts, depth=1)
         if tool_parts:
             segments.append("\n".join(tool_parts))
     return segments
-
-
-def _collect_schema_text_strings(schema: Any, out: list[str], *, depth: int = 0) -> None:
-    if depth > _PROXY_MAX_JSON_DEPTH or not isinstance(schema, Mapping):
-        return
-    for tk in ("title", "description"):
-        v = schema.get(tk)
-        if isinstance(v, str) and v.strip():
-            out.append(v)
-    if "examples" in schema:
-        _collect_json_strings(schema.get("examples"), out, depth=depth + 1)
-    for map_k in ("properties", "patternProperties", "$defs", "definitions"):
-        sub_map = schema.get(map_k)
-        if isinstance(sub_map, Mapping):
-            for sub in sub_map.values():
-                _collect_schema_text_strings(sub, out, depth=depth + 1)
-    for sub_k in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
-        if isinstance(schema.get(sub_k), Mapping):
-            _collect_schema_text_strings(schema.get(sub_k), out, depth=depth + 1)
-    for list_k in ("anyOf", "oneOf", "allOf", "prefixItems"):
-        sub_list = schema.get(list_k)
-        if isinstance(sub_list, list):
-            for item in sub_list:
-                _collect_schema_text_strings(item, out, depth=depth + 1)
 
 
 def _apply_custom_strip_to_string(
@@ -3648,137 +3836,6 @@ def _apply_custom_strip_to_string(
             if term.lower() in low_before and term not in matched_terms:
                 matched_terms.append(term)
     return new_text, hits
-
-
-def _apply_custom_strip_recursive(
-    node: Any,
-    terms: Sequence[str],
-    protected_tokens: tuple[str, ...],
-    matched_terms: list[str],
-    *,
-    preserve_keys: frozenset[str] = frozenset(),
-    depth: int = 0,
-) -> tuple[Any, int]:
-    if depth > _PROXY_MAX_JSON_DEPTH:
-        return node, 0
-    if isinstance(node, str):
-        return _apply_custom_strip_to_string(node, terms, protected_tokens, matched_terms)
-    if isinstance(node, list):
-        total = 0
-        out_list: list[Any] = []
-        for item in node:
-            new_item, h = _apply_custom_strip_recursive(
-                item, terms, protected_tokens, matched_terms, depth=depth + 1
-            )
-            total += h
-            out_list.append(new_item)
-        return out_list, total
-    if isinstance(node, dict):
-        btype = node.get("type")
-        if btype in ("thinking", "redacted_thinking"):
-            return node, 0
-        local_preserve = set(preserve_keys)
-        if btype in ("tool_use", "server_tool_use", "mcp_tool_use"):
-            local_preserve.update({"type", "id", "name", "server_name", "cache_control"})
-        elif btype in ("tool_result", "mcp_tool_result"):
-            local_preserve.update({"type", "tool_use_id", "is_error", "cache_control"})
-        else:
-            local_preserve.update({"type", "role", "id", "tool_call_id", "tool_use_id", "cache_control"})
-        total = 0
-        out_dict: dict[str, Any] = {}
-        for k, v in node.items():
-            if k in local_preserve:
-                out_dict[k] = v
-                continue
-            if k == "tool_calls" and isinstance(v, list):
-                new_tcs: list[Any] = []
-                for tc in v:
-                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and isinstance(tc["function"].get("arguments"), str):
-                        tc_copy = copy.deepcopy(tc)
-                        raw_args = tc_copy["function"]["arguments"]
-                        try:
-                            parsed_args = json.loads(raw_args)
-                            new_args_obj, h = _apply_custom_strip_recursive(
-                                parsed_args, terms, protected_tokens, matched_terms, depth=depth + 2
-                            )
-                            total += h
-                            tc_copy["function"]["arguments"] = json.dumps(
-                                new_args_obj, ensure_ascii=False, allow_nan=False
-                            )
-                        except (ValueError, TypeError):
-                            new_raw, h = _apply_custom_strip_to_string(
-                                raw_args, terms, protected_tokens, matched_terms
-                            )
-                            total += h
-                            tc_copy["function"]["arguments"] = new_raw
-                        new_tcs.append(tc_copy)
-                    else:
-                        new_tcs.append(tc)
-                out_dict[k] = new_tcs
-                continue
-            new_v, h = _apply_custom_strip_recursive(
-                v, terms, protected_tokens, matched_terms, depth=depth + 1
-            )
-            total += h
-            out_dict[k] = new_v
-        return out_dict, total
-    return node, 0
-
-
-def _apply_custom_strip_to_tool_schemas(
-    tools: list[dict[str, Any]],
-    terms: Sequence[str],
-    protected_tokens: tuple[str, ...],
-    matched_terms: list[str],
-) -> tuple[list[dict[str, Any]], int]:
-    total_hits = 0
-
-    def _strip_schema(sch: Any, depth: int = 0) -> None:
-        nonlocal total_hits
-        if depth > _PROXY_MAX_JSON_DEPTH or not isinstance(sch, dict):
-            return
-        for tk in ("title", "description"):
-            if isinstance(sch.get(tk), str):
-                sch[tk], h = _apply_custom_strip_to_string(sch[tk], terms, protected_tokens, matched_terms)
-                total_hits += h
-        if "examples" in sch:
-            sch["examples"], h = _apply_custom_strip_recursive(
-                sch["examples"], terms, protected_tokens, matched_terms, depth=depth + 1
-            )
-            total_hits += h
-        for map_k in ("properties", "patternProperties", "$defs", "definitions"):
-            sub_map = sch.get(map_k)
-            if isinstance(sub_map, dict):
-                for sub in sub_map.values():
-                    _strip_schema(sub, depth + 1)
-        for sub_k in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
-            if isinstance(sch.get(sub_k), dict):
-                _strip_schema(sch.get(sub_k), depth + 1)
-        for list_k in ("anyOf", "oneOf", "allOf", "prefixItems"):
-            sub_list = sch.get(list_k)
-            if isinstance(sub_list, list):
-                for item in sub_list:
-                    _strip_schema(item, depth + 1)
-
-    out_tools: list[dict[str, Any]] = []
-    for raw_tool in tools:
-        t_copy = copy.deepcopy(raw_tool)
-        target = t_copy["function"] if (t_copy.get("type") == "function" and isinstance(t_copy.get("function"), dict)) else t_copy
-        for tk in ("title", "description"):
-            if isinstance(target.get(tk), str):
-                target[tk], h = _apply_custom_strip_to_string(target[tk], terms, protected_tokens, matched_terms)
-                total_hits += h
-        for ex_k in ("examples", "input_examples"):
-            if ex_k in target:
-                target[ex_k], h = _apply_custom_strip_recursive(
-                    target[ex_k], terms, protected_tokens, matched_terms, depth=1
-                )
-                total_hits += h
-        for sch_k in ("parameters", "input_schema"):
-            if isinstance(target.get(sch_k), dict):
-                _strip_schema(target[sch_k], depth=1)
-        out_tools.append(t_copy)
-    return out_tools, total_hits
 
 
 def _summarize_tool_decisions(
@@ -3858,6 +3915,24 @@ def _normalize_chunk_item(item: str | tuple[int, str] | Mapping[str, Any]) -> tu
     if isinstance(item, Mapping):
         if item.get("type") == "error" or ("error" in item and item["error"] is not None):
             raise UpstreamDispatchError("Upstream stream emitted an error event.")
+        # Cross-protocol fallback: Anthropic content_block_delta text_delta -> OpenAI text chunk.
+        if item.get("type") == "content_block_delta":
+            delta = item.get("delta")
+            idx = item.get("index", 0)
+            if (
+                isinstance(idx, int)
+                and not isinstance(idx, bool)
+                and isinstance(delta, Mapping)
+                and delta.get("type") == "text_delta"
+                and isinstance(delta.get("text"), str)
+            ):
+                return max(0, idx), delta["text"]
+        # Cross-protocol fallback: OpenAI choices[].delta.content -> Anthropic text chunk.
+        choices = item.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+            delta = choices[0].get("delta")
+            if isinstance(delta, Mapping) and isinstance(delta.get("content"), str):
+                return 0, delta["content"]
         idx = item.get("index", 0)
         text = item.get("text", "")
         if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(text, str):
@@ -9044,7 +9119,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             structured_tools, tool_choice, parallel_tool_calls = _validate_tools_and_choice(
                 payload, protocol
             )
-            _validate_images_no_ssrf(structured_messages, protocol)
+            _validate_images_no_ssrf(structured_messages, protocol, raw_system=raw_system_obj)
             envelope_msgs: list[dict[str, str]] = []
             system_text: str | None = raw_system_text
             eff_raw_system: Any = copy.deepcopy(raw_system_obj) if preserve_system_list else None
@@ -9212,6 +9287,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     clinical_domain = "clinical" if combined_clinical else None
                     request_clinical = combined_clinical
 
+                    effective_image_policy = _stricter_image_policy_mode(
+                        self._state.config.image_policy_mode,
+                        parse_image_policy_mode(ctrl_settings.image_policy_mode),
+                    )
                     active_vision_reader = (
                         self._state.vision_reader
                         if self._state.vision_reader is not None
@@ -9220,10 +9299,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     if active_vision_reader is None:
                         active_vision_reader = LocalVisionReader(
                             VisionReaderConfig(
-                                policy_mode=self._state.config.image_policy_mode,
+                                policy_mode=effective_image_policy,
                                 endpoints=(),
                                 enable_ocr_fallback=True,
                             )
+                        )
+                    elif hasattr(active_vision_reader, "config") and hasattr(
+                        active_vision_reader.config, "policy_mode"
+                    ):
+                        effective_image_policy = _stricter_image_policy_mode(
+                            effective_image_policy,
+                            parse_image_policy_mode(active_vision_reader.config.policy_mode),
                         )
 
                     def _image_handler(
@@ -9236,6 +9322,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             declared_mime_type=media_type,
                             display_name=display_name,
                             session=airlock_session,
+                            policy_mode=effective_image_policy,
+                            domain=clinical_domain,
                         )
 
                     with session_lock:
@@ -9247,7 +9335,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             messages=structured_messages,
                             tools=structured_tools,
                         )
-                        if len(pass1_segments) > 1:
+                        if len(pass1_segments) > 1 or bool(structured_tools):
                             for seg in pass1_segments:
                                 p1_res = airlock_session.mask(
                                     seg, domain=clinical_domain, record_qi_turn=False
@@ -9258,6 +9346,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
                         all_spans: list[EntitySpan] = []
                         seen_warnings: set[str] = set()
+                        matched_custom_terms: list[str] = []
 
                         def _mask_text_for_turn(text: str) -> str:
                             nonlocal request_clinical, request_has_date_masks
@@ -9284,13 +9373,29 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     warnings.append(w_str)
                             return res.masked_text
 
+                        outbound_transform_fn: Callable[[str], str] | None = None
+                        if ctrl_settings.custom_strip_terms:
+                            def _apply_custom_strip_cb(text: str) -> str:
+                                nonlocal custom_strip_hits_total
+                                protected = tuple(airlock_session.vault.mask_to_real.keys())
+                                new_text, hits = _apply_custom_strip_to_string(
+                                    text,
+                                    ctrl_settings.custom_strip_terms,
+                                    protected,
+                                    matched_custom_terms,
+                                )
+                                custom_strip_hits_total += hits
+                                return new_text
+
+                            outbound_transform_fn = _apply_custom_strip_cb
+
                         proto_payload: dict[str, Any] = {
                             "messages": copy.deepcopy(structured_messages),
                         }
                         if structured_tools:
                             proto_payload["tools"] = copy.deepcopy(structured_tools)
 
-                        allow_raw_img = self._state.config.image_policy_mode == "permissive"
+                        allow_raw_img = effective_image_policy == "permissive"
                         extra_audit_texts: list[str] = []
 
                         if protocol == "anthropic":
@@ -9302,6 +9407,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                 proto_payload,
                                 session=airlock_session,
                                 mask_fn=_mask_text_for_turn,
+                                outbound_transform=outbound_transform_fn,
                                 image_handler=_image_handler,
                                 allow_raw_passthrough=allow_raw_img,
                                 domain=clinical_domain,
@@ -9319,12 +9425,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         else:
                             if system_text is not None:
                                 outbound_system = _mask_text_for_turn(system_text)
+                                if outbound_transform_fn is not None:
+                                    outbound_system = outbound_transform_fn(outbound_system)
                                 extra_audit_texts.append(outbound_system)
                             outbound_raw_system = None
                             masked_req = mask_openai_request_content(
                                 proto_payload,
                                 session=airlock_session,
                                 mask_fn=_mask_text_for_turn,
+                                outbound_transform=outbound_transform_fn,
                                 image_handler=_image_handler,
                                 allow_raw_passthrough=allow_raw_img,
                                 domain=clinical_domain,
@@ -9388,55 +9497,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         combined_audit_texts: list[str] = list(extra_audit_texts) + list(
                             masked_req.audit_texts
                         )
-
-                        if ctrl_settings.custom_strip_terms:
-                            protected = tuple(airlock_session.vault.mask_to_real.keys())
-                            matched_custom_terms: list[str] = []
-                            if outbound_system:
-                                outbound_system, s_hits = _apply_custom_strip_to_string(
-                                    outbound_system,
-                                    ctrl_settings.custom_strip_terms,
-                                    protected,
-                                    matched_custom_terms,
-                                )
-                                custom_strip_hits_total += s_hits
-                            if outbound_raw_system is not None:
-                                outbound_raw_system, rs_hits = _apply_custom_strip_recursive(
-                                    outbound_raw_system,
-                                    ctrl_settings.custom_strip_terms,
-                                    protected,
-                                    matched_custom_terms,
-                                )
-                                if not outbound_system:
-                                    custom_strip_hits_total += rs_hits
-                            stripped_msgs: list[dict[str, Any]] = []
-                            for m in outbound_messages:
-                                new_m, m_hits = _apply_custom_strip_recursive(
-                                    m,
-                                    ctrl_settings.custom_strip_terms,
-                                    protected,
-                                    matched_custom_terms,
-                                )
-                                custom_strip_hits_total += m_hits
-                                stripped_msgs.append(new_m)
-                            outbound_messages = stripped_msgs
-                            if outbound_tools:
-                                outbound_tools, t_hits = _apply_custom_strip_to_tool_schemas(
-                                    outbound_tools,
-                                    ctrl_settings.custom_strip_terms,
-                                    protected,
-                                    matched_custom_terms,
-                                )
-                                custom_strip_hits_total += t_hits
-                            stripped_audit: list[str] = []
-                            for at in combined_audit_texts:
-                                new_at, _ = apply_settings_custom_strip(
-                                    at, ctrl_settings.custom_strip_terms, protected_tokens=protected
-                                )
-                                stripped_audit.append(new_at)
-                            combined_audit_texts = stripped_audit
-                        else:
-                            matched_custom_terms = []
 
                         # Collect strictly local-only vivid shield items (NEVER sent to audit.jsonl).
                         seen_hidden: set[tuple[str, str, str, str]] = set()
@@ -9510,25 +9570,54 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         if request_clinical:
                             airlock_session._last_turn_clinical = True
 
-                        # Fail-closed outbound leak verification across ALL audit_texts
-                        # (messages, system, tool schemas, signed thinking, and vision/OCR transcripts).
-                        combined_outbound = "\n".join(t for t in combined_audit_texts if t)
-                        if airlock_session.config.strict_outbound_leak_check and combined_outbound:
-                            vault_spans = [
-                                EntitySpan(
-                                    start=0,
-                                    end=len(real_val),
-                                    label=label,
-                                    text=real_val,
-                                    source="session_vault",
-                                    confidence=1.0,
-                                )
-                                for real_val, label in airlock_session.vault.real_to_label.items()
-                                if real_val
-                            ]
-                            airlock_session.verify_no_outbound_leaks(
-                                combined_outbound, [*all_spans, *vault_spans]
+                        # Fail-closed outbound leak verification across BOTH masked audit_texts
+                        # AND every string key/value of the FINAL outbound wire envelope
+                        # (messages, system, raw_system, tools, tool_choice).
+                        wire_envelope_strings: list[str] = []
+                        for env_part in (
+                            tool_choice,
+                            outbound_tools,
+                            outbound_system,
+                            outbound_raw_system,
+                            outbound_messages,
+                        ):
+                            if env_part is not None:
+                                _collect_wire_envelope_strings(env_part, wire_envelope_strings)
+
+                        combined_outbound = "\n".join(
+                            sorted(
+                                (t for t in (*wire_envelope_strings, *combined_audit_texts) if t),
+                                key=lambda s: "`" in s,
                             )
+                        )
+                        if combined_outbound:
+                            if airlock_session.config.strict_outbound_leak_check:
+                                vault_spans = [
+                                    EntitySpan(
+                                        start=0,
+                                        end=len(real_val),
+                                        label=label,
+                                        text=real_val,
+                                        source="session_vault",
+                                        confidence=1.0,
+                                    )
+                                    for real_val, label in airlock_session.vault.real_to_label.items()
+                                    if real_val
+                                ]
+                                airlock_session.verify_no_outbound_leaks(
+                                    combined_outbound, [*all_spans, *vault_spans]
+                                )
+                            if ctrl_settings.custom_strip_terms:
+                                protected = tuple(airlock_session.vault.mask_to_real.keys())
+                                _, surviving_custom_hits = apply_settings_custom_strip(
+                                    combined_outbound,
+                                    ctrl_settings.custom_strip_terms,
+                                    protected_tokens=protected,
+                                )
+                                if surviving_custom_hits > 0:
+                                    raise AirlockSecurityError(
+                                        "Outbound leak check failed: a custom Never-Send term survived in the outbound wire envelope."
+                                    )
             except ImagePolicyBlockedError as exc:
                 if reservation is not None and reservation.status == "reserved":
                     reservation.release()
@@ -9808,87 +9897,124 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             nonstream_decisions: list[ToolRestoreDecision] = []
             sink_policy = self._state.tool_sink_policy
 
-            if protocol == "openai":
-                if airlock_session is not None and final_text:
-                    assert session_lock is not None
-                    with session_lock:
-                        skip_da = request_clinical or (
-                            is_clinical_context(final_text) and not request_has_date_masks
-                        )
-                        rehydrator = airlock_session.new_stream_rehydrator(
-                            exclude_date_amount=skip_da
-                        )
-                        final_text = rehydrator.feed(final_text) + rehydrator.finish()
-                for raw_tc in upstream_res.tool_calls:
-                    tc_copy = copy.deepcopy(raw_tc)
-                    if airlock_session is not None and isinstance(tc_copy.get("function"), dict):
-                        assert session_lock is not None
-                        fn_name = str(tc_copy["function"].get("name") or "")
-                        raw_args = tc_copy["function"].get("arguments")
-                        if raw_args is None:
-                            raw_args = "{}"
-                        with session_lock:
-                            tc_dec = restore_tool_call_arguments(
-                                fn_name,
-                                raw_args,
-                                session=airlock_session,
-                                policy=sink_policy,
-                            )
-                        nonstream_decisions.append(tc_dec)
-                        tc_copy["function"]["arguments"] = tc_dec.restored_arguments_json
-                    restored_tool_calls.append(tc_copy)
-            else:
-                if upstream_res.content_blocks:
-                    for raw_blk in upstream_res.content_blocks:
-                        blk_copy = copy.deepcopy(raw_blk)
-                        btype = blk_copy.get("type")
-                        if btype in ("thinking", "redacted_thinking"):
-                            # Signed thinking blocks pass through byte-for-byte untouched.
-                            restored_content_blocks.append(blk_copy)
-                        elif btype == "text" and isinstance(blk_copy.get("text"), str):
-                            txt_val = blk_copy["text"]
-                            if airlock_session is not None and txt_val:
-                                assert session_lock is not None
-                                with session_lock:
-                                    skip_da = request_clinical or (
-                                        is_clinical_context(txt_val) and not request_has_date_masks
-                                    )
-                                    rehydrator = airlock_session.new_stream_rehydrator(
-                                        exclude_date_amount=skip_da
-                                    )
-                                    blk_copy["text"] = rehydrator.feed(txt_val) + rehydrator.finish()
-                            restored_content_blocks.append(blk_copy)
-                        elif btype == "tool_use":
-                            if airlock_session is not None:
-                                assert session_lock is not None
-                                t_name = str(blk_copy.get("name") or "")
-                                t_input = blk_copy.get("input")
-                                if t_input is None:
-                                    t_input = {}
-                                with session_lock:
-                                    tu_dec = restore_tool_call_arguments(
-                                        t_name,
-                                        t_input,
-                                        session=airlock_session,
-                                        policy=sink_policy,
-                                    )
-                                nonstream_decisions.append(tu_dec)
-                                if tu_dec.restored_input_dict is not None:
-                                    blk_copy["input"] = tu_dec.restored_input_dict
-                            restored_content_blocks.append(blk_copy)
-                        else:
-                            restored_content_blocks.append(blk_copy)
+            def _rehydrate_nonstream_text(text: str) -> str:
+                if airlock_session is None or not text:
+                    return text
+                assert session_lock is not None
+                with session_lock:
+                    skip_da = request_clinical or (
+                        is_clinical_context(text) and not request_has_date_masks
+                    )
+                    rehydrator = airlock_session.new_stream_rehydrator(
+                        exclude_date_amount=skip_da
+                    )
+                    return rehydrator.feed(text) + rehydrator.finish()
+
+            try:
+                if protocol == "openai":
+                    final_text = _rehydrate_nonstream_text(final_text)
+                    for raw_tc in upstream_res.tool_calls:
+                        tc_copy = copy.deepcopy(raw_tc)
+                        if airlock_session is not None and isinstance(tc_copy.get("function"), dict):
+                            assert session_lock is not None
+                            fn_name = str(tc_copy["function"].get("name") or "")
+                            raw_args = tc_copy["function"].get("arguments")
+                            if raw_args is None:
+                                raw_args = "{}"
+                            with session_lock:
+                                tc_dec = restore_tool_call_arguments(
+                                    fn_name,
+                                    raw_args,
+                                    session=airlock_session,
+                                    policy=sink_policy,
+                                )
+                            nonstream_decisions.append(tc_dec)
+                            tc_copy["function"]["arguments"] = tc_dec.restored_arguments_json
+                        restored_tool_calls.append(tc_copy)
                 else:
-                    if airlock_session is not None and final_text:
-                        assert session_lock is not None
-                        with session_lock:
-                            skip_da = request_clinical or (
-                                is_clinical_context(final_text) and not request_has_date_masks
-                            )
-                            rehydrator = airlock_session.new_stream_rehydrator(
-                                exclude_date_amount=skip_da
-                            )
-                            final_text = rehydrator.feed(final_text) + rehydrator.finish()
+                    if upstream_res.content_blocks:
+                        for raw_blk in upstream_res.content_blocks:
+                            blk_copy = copy.deepcopy(raw_blk)
+                            btype = blk_copy.get("type")
+                            if btype in ("thinking", "redacted_thinking"):
+                                # Signed thinking blocks pass through byte-for-byte untouched.
+                                restored_content_blocks.append(blk_copy)
+                            elif btype == "text" and isinstance(blk_copy.get("text"), str):
+                                blk_copy["text"] = _rehydrate_nonstream_text(blk_copy["text"])
+                                restored_content_blocks.append(blk_copy)
+                            elif btype == "tool_use":
+                                if airlock_session is not None:
+                                    assert session_lock is not None
+                                    t_name = str(blk_copy.get("name") or "")
+                                    t_input = blk_copy.get("input")
+                                    if t_input is None:
+                                        t_input = {}
+                                    with session_lock:
+                                        tu_dec = restore_tool_call_arguments(
+                                            t_name,
+                                            t_input,
+                                            session=airlock_session,
+                                            policy=sink_policy,
+                                        )
+                                    nonstream_decisions.append(tu_dec)
+                                    if tu_dec.restored_input_dict is not None:
+                                        blk_copy["input"] = tu_dec.restored_input_dict
+                                restored_content_blocks.append(blk_copy)
+                            else:
+                                restored_content_blocks.append(blk_copy)
+                    else:
+                        final_text = _rehydrate_nonstream_text(final_text)
+            except ToolProtocolError as exc:
+                settled_cost = 0.0
+                if upstream_res.cost_already_committed:
+                    if (
+                        reservation is not None
+                        and reservation.status == "reserved"
+                        and reservation.dispatched_attempts == 0
+                    ):
+                        reservation.release()
+                    settled_cost = _resolve_settled_cost(
+                        decision=decision,
+                        reservation=reservation,
+                        upstream_res=upstream_res,
+                        pricing_map=self._state.availability.pricing,
+                        failed_after_dispatch=True,
+                    )
+                elif reservation is not None and reservation.status == "reserved":
+                    failed_cost = _resolve_settled_cost(
+                        decision=decision,
+                        reservation=reservation,
+                        upstream_res=None,
+                        pricing_map=self._state.availability.pricing,
+                        failed_after_dispatch=True,
+                    )
+                    settled_cost, _ = _commit_reservation_safe(
+                        reservation,
+                        failed_cost,
+                        include_failed_attempts=False,
+                    )
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="error",
+                    bytes_outbound=bytes_outbound,
+                    actual_cost_usd=settled_cost,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=_resolve_result_provider_ids(upstream_res),
+                    warnings=warnings,
+                    leak_guard_passed=True,
+                    error_code="invalid_upstream_tool_response",
+                    extra_call_meta=extra_audit_meta or None,
+                    images_processed_local=images_processed_local,
+                )
+                raise _HttpRequestError(
+                    502,
+                    "upstream_error",
+                    "invalid_upstream_tool_response",
+                    "Upstream returned an invalid or deeply nested tool call.",
+                ) from exc
 
         (
             tc_total,
@@ -10253,15 +10379,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     }
                 )
 
+        raw_iter: Iterable[Any] = (
+            upstream_res.chunks
+            if upstream_res.chunks is not None
+            else ([upstream_res.content] if upstream_res.content else [])
+        )
         try:
             self._begin_sse_response(privacy_headers)
             headers_sent = True
 
-            raw_iter: Iterable[Any] = (
-                upstream_res.chunks
-                if upstream_res.chunks is not None
-                else ([upstream_res.content] if upstream_res.content else [])
-            )
             for raw_item in raw_iter:
                 if _is_structured_openai_sse_chunk(raw_item):
                     if tool_buffer is not None:
@@ -10428,6 +10554,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if headers_sent:
                 self._emit_sse_error("openai", error_code=error_code, message=str(exc))
         finally:
+            close_iter = getattr(raw_iter, "close", None)
+            if callable(close_iter):
+                try:
+                    close_iter()
+                except Exception:
+                    pass
             if on_stream_finally is not None:
                 on_stream_finally()
             elif on_rehydrator_ready is not None:
@@ -10529,15 +10661,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 block_rehydrators[b_idx] = reh
             return reh
 
+        raw_iter: Iterable[Any] = (
+            upstream_res.chunks
+            if upstream_res.chunks is not None
+            else ([upstream_res.content] if upstream_res.content else [])
+        )
         try:
             self._begin_sse_response(privacy_headers)
             headers_sent = True
 
-            raw_iter: Iterable[Any] = (
-                upstream_res.chunks
-                if upstream_res.chunks is not None
-                else ([upstream_res.content] if upstream_res.content else [])
-            )
             for raw_item in raw_iter:
                 if _is_structured_anthropic_sse_event(raw_item):
                     if tool_buffer is not None:
@@ -10762,6 +10894,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if headers_sent:
                 self._emit_sse_error("anthropic", error_code=error_code, message=str(exc))
         finally:
+            close_iter = getattr(raw_iter, "close", None)
+            if callable(close_iter):
+                try:
+                    close_iter()
+                except Exception:
+                    pass
             if on_stream_finally is not None:
                 on_stream_finally()
             elif on_rehydrator_ready is not None:

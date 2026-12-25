@@ -668,18 +668,23 @@ def serialize_audit_entry(
         for entry in audit_record.provider_calls_metadata
     ]
     # Also accept metadata fallback from provider_calls_metadata when caller omitted explicit kwargs.
+    has_explicit_total = eff_tool_total > 0
+    has_explicit_restored = eff_tool_restored > 0
+    has_explicit_kept_masked = eff_tool_kept > 0
+    has_explicit_images_local = eff_images_local > 0
+    has_explicit_sink_decisions = bool(eff_sink_decisions)
     for call_meta in clean_calls:
         if not isinstance(call_meta, Mapping):
             continue
-        if eff_tool_total == 0:
+        if not has_explicit_total:
             eff_tool_total += _coerce_nonneg_int(call_meta.get("tool_calls_total", 0))
-        if eff_tool_restored == 0:
+        if not has_explicit_restored:
             eff_tool_restored += _coerce_nonneg_int(call_meta.get("tool_calls_restored", 0))
-        if eff_tool_kept == 0:
+        if not has_explicit_kept_masked:
             eff_tool_kept += _coerce_nonneg_int(call_meta.get("tool_calls_kept_masked", 0))
-        if eff_images_local == 0:
+        if not has_explicit_images_local:
             eff_images_local += _coerce_nonneg_int(call_meta.get("images_processed_local", 0))
-        if not eff_sink_decisions and isinstance(call_meta.get("tool_sink_decisions"), Mapping):
+        if not has_explicit_sink_decisions and isinstance(call_meta.get("tool_sink_decisions"), Mapping):
             for dec_k, dec_v in sanitize_tool_sink_decisions(call_meta.get("tool_sink_decisions")).items():
                 eff_sink_decisions[dec_k] = eff_sink_decisions.get(dec_k, 0) + dec_v
 

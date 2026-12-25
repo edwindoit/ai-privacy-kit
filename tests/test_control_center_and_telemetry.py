@@ -58,6 +58,7 @@ from gateway.core.telemetry import (  # noqa: E402
     LocalShieldEventLog,
     TelemetrySecurityError,
     build_audit_record,
+    serialize_audit_entry,
 )
 
 
@@ -1230,6 +1231,94 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(top["tool_decisions"][0]["tool_name"], "WebFetch")
             self.assertEqual(top["tool_decisions"][0]["decision"], "kept_masked_network_guard")
             self.assertNotIn("arguments", top["tool_decisions"][0])
+
+    def test_serialize_audit_entry_sums_multi_call_provider_metadata_accurately(self) -> None:
+        """P2 #6: Omitted explicit kwargs sum tool/image counts and sink decisions across ALL provider_calls_metadata entries."""
+        decision = RoutingDecision(
+            tier=Tier.TIER_3A_AIRLOCK,
+            preset=Preset.SAFE_FRONTIER,
+            reason="Multi-call Airlock turn.",
+            leaves_machine_summary="1024 bytes sent after Airlock masking.",
+            fallback_policy=FORCED_LOCAL_FALLBACK,
+            estimated_max_cost_usd=0.02,
+            detected_sensitivity=SensitivityLevel.HIGH,
+            trust_guarantee=TrustGuarantee.PSEUDONYMIZED_FRONTIER,
+            selected_model="frontier-airlock",
+        )
+        rec = build_audit_record(
+            request_id="req_multicall_001",
+            routing=decision,
+            outcome="ok",
+            egress_bytes=1024,
+            entities_masked_counts={"PERSON": 3},
+            provider_calls_metadata=[
+                {
+                    "provider_id": "frontier-a",
+                    "tool_calls_total": 2,
+                    "tool_calls_restored": 1,
+                    "tool_calls_kept_masked": 1,
+                    "images_processed_local": 1,
+                    "tool_sink_decisions": {
+                        "restored": 1,
+                        "kept_masked_network_guard": 1,
+                    },
+                },
+                {
+                    "provider_id": "frontier-b",
+                    "tool_calls_total": 3,
+                    "tool_calls_restored": 2,
+                    "tool_calls_kept_masked": 1,
+                    "images_processed_local": 2,
+                    "tool_sink_decisions": {
+                        "restored": 2,
+                        "kept_masked_unknown_tool": 1,
+                    },
+                },
+                {
+                    "provider_id": "frontier-c",
+                    "tool_calls_total": 1,
+                    "tool_calls_restored": 0,
+                    "tool_calls_kept_masked": 1,
+                    "images_processed_local": 0,
+                    "tool_sink_decisions": {
+                        "kept_masked_network_guard": 1,
+                    },
+                },
+            ],
+        )
+
+        # Fallback path: ALL 3 entries must be summed (not stopped after entry 0!)
+        entry_summed = serialize_audit_entry(rec)
+        self.assertEqual(entry_summed["tool_calls_total"], 6)
+        self.assertEqual(entry_summed["tool_calls_restored"], 3)
+        self.assertEqual(entry_summed["tool_calls_kept_masked"], 3)
+        self.assertEqual(entry_summed["images_processed_local"], 3)
+        self.assertEqual(
+            entry_summed["tool_sink_decisions"],
+            {
+                "restored": 3,
+                "kept_masked_network_guard": 2,
+                "kept_masked_unknown_tool": 1,
+            },
+        )
+
+        # Explicit kwargs path: explicit non-zero values take precedence over fallback without double-adding.
+        entry_explicit = serialize_audit_entry(
+            rec,
+            tool_calls_total=10,
+            tool_calls_restored=7,
+            tool_calls_kept_masked=3,
+            images_processed_local=4,
+            tool_sink_decisions={"restored": 7, "kept_masked_network_guard": 3},
+        )
+        self.assertEqual(entry_explicit["tool_calls_total"], 10)
+        self.assertEqual(entry_explicit["tool_calls_restored"], 7)
+        self.assertEqual(entry_explicit["tool_calls_kept_masked"], 3)
+        self.assertEqual(entry_explicit["images_processed_local"], 4)
+        self.assertEqual(
+            entry_explicit["tool_sink_decisions"],
+            {"restored": 7, "kept_masked_network_guard": 3},
+        )
 
 
 if __name__ == "__main__":
