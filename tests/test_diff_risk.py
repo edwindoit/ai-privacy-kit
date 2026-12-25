@@ -444,6 +444,132 @@ class DiffRiskScannerTests(unittest.TestCase):
         self.assertNotIn("SynthSlackWebhookSecret1234", slack_json)
         self.assertNotIn(synth_slack_webhook, slack_json)
 
+    def test_round2_p1_frontmatter_empty_and_non_alnum_sensitivity_downgrades(self) -> None:
+        from gateway.core.vault_index import parse_frontmatter
+
+        downgrade_lines = [
+            "sensitivity:",
+            "sensitivity:   ",
+            'sensitivity: ""',
+            "sensitivity: ''",
+            "sensitivity: ~",
+            "sensitivity: null",
+            "sensitivity: low value",
+            "sensitivity: low/public",
+            'sensitivity: "low/public"',
+            "sensitivity: # cleared",
+            "SENSITIVITY: low/public",
+        ]
+        old_strict = "---\nsensitivity: strict\n---\nPrivate note.\n"
+        self.assertEqual(parse_frontmatter(old_strict)[0]["sensitivity"].strip().lower(), "strict")
+
+        for line in downgrade_lines:
+            # 1. Appending overriding sensitivity line after `sensitivity: strict`
+            new_appended = f"---\nsensitivity: strict\n{line}\n---\nPrivate note.\n"
+            parsed_meta, _ = parse_frontmatter(new_appended)
+            self.assertNotEqual(
+                parsed_meta["sensitivity"].strip().lower(),
+                "strict",
+                f"Expected parse_frontmatter parity (non-strict) for {line!r}",
+            )
+            with self.subTest(mode="append_content", line=line):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        old_content=old_strict,
+                        new_content=new_appended,
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 3
+                        for f in rep.flags
+                    ),
+                    f"Expected sensitivity_downgraded on appended {line!r}: {rep.flags}",
+                )
+
+            # 2. Directly replacing `sensitivity: strict` with non-strict line
+            new_replaced = f"---\n{line}\n---\nPrivate note.\n"
+            parsed_rep_meta, _ = parse_frontmatter(new_replaced)
+            self.assertNotEqual(
+                parsed_rep_meta["sensitivity"].strip().lower(),
+                "strict",
+                f"Expected parse_frontmatter parity (non-strict) for replaced {line!r}",
+            )
+            with self.subTest(mode="replace_content", line=line):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        old_content=old_strict,
+                        new_content=new_replaced,
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 2
+                        for f in rep.flags
+                    ),
+                    f"Expected sensitivity_downgraded on replaced {line!r}: {rep.flags}",
+                )
+
+            # 3. Diff-only scan appending overriding sensitivity line inside frontmatter
+            with self.subTest(mode="append_diff_only", line=line):
+                rep = scan_diff_risks([
+                    DiffRiskEntry(
+                        path="notes/health.md",
+                        unified_diff=(
+                            "--- a/notes/health.md\n"
+                            "+++ b/notes/health.md\n"
+                            "@@ -1,3 +1,4 @@\n"
+                            " ---\n"
+                            " sensitivity: strict\n"
+                            f"+{line}\n"
+                            " ---\n"
+                        ),
+                    )
+                ])
+                self.assertEqual(rep.risk_level, "high")
+                self.assertTrue(
+                    any(
+                        f.code == "sensitivity_downgraded"
+                        and f.severity == "high"
+                        and f.line == 3
+                        for f in rep.flags
+                    ),
+                    f"Expected diff-only sensitivity_downgraded for {line!r}: {rep.flags}",
+                )
+
+        # Still-strict reformatting remains clean and matches parse_frontmatter parity.
+        still_strict = '---\nsensitivity: "STRICT"\n---\nPrivate note.\n'
+        self.assertEqual(parse_frontmatter(still_strict)[0]["sensitivity"].strip().lower(), "strict")
+        rep_still = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/health.md",
+                old_content=old_strict,
+                new_content=still_strict,
+            )
+        ])
+        self.assertTrue(rep_still.clean)
+
+        # Unquoted inline comments on strict -> downgraded to low still flag.
+        rep_comment_down = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/health.md",
+                old_content="---\nsensitivity: strict # lock\n---\nPrivate note.\n",
+                new_content="---\nsensitivity: low # downgrade\n---\nPrivate note.\n",
+            )
+        ])
+        self.assertEqual(rep_comment_down.risk_level, "high")
+        self.assertTrue(
+            any(f.code == "sensitivity_downgraded" and f.severity == "high" for f in rep_comment_down.flags)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

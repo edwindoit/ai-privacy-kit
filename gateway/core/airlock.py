@@ -2500,10 +2500,12 @@ _NON_AUTHORITY_SCHEME_TAIL_RE = re.compile(
     r"(?:^|[^A-Za-z0-9_])((?:mailto|data|javascript|tel|sms|vbscript):)$",
     re.IGNORECASE,
 )
+_HTML_WS_CHARS: frozenset[str] = frozenset(" \t\r\n\f")
 _URL_WHITESPACE_CHARS: frozenset[str] = frozenset(" \t\r\n\v\f")
 _DOUBLE_SLASH_PRE_CHARS: frozenset[str] = frozenset(" \t\r\n([<'\"`=,;")
 _DOUBLE_SLASH_ABORT_CHARS: frozenset[str] = frozenset(" \t\r\n\v\f/*\"'`)]}>|")
 _SINK_TAIL_LEN = 40
+_MD_REF_LABEL_MAX_LEN = 999
 
 
 class _RehydrationSinkTracker:
@@ -2516,10 +2518,13 @@ class _RehydrationSinkTracker:
          (`mailto:`, `data:`, `javascript:`, `tel:`, `sms:`, `vbscript:`).
       2. Markdown inline link/image targets (`[label](target)`, `![alt](target)`, backslash
          escapes `\)`/`\\)`, angle-bracket `(<target>)`) and reference link definitions
-         (`[id]: target`, `[<<TOKEN>>]: target`, and blockquote-prefixed `> [id]: target`).
+         (`[id]: target`, `[<<TOKEN>>]: target`, multiline/escaped labels, blockquote `>` and
+         CommonMark list-item `- `/` * `/`+ `/`1. `/`1) ` prefixes).
       3. HTML fetch attributes (`href`, `src`, `action`, `formaction`, `poster`, `srcset`,
          `data`, `ping`, `background`, `cite`, `xlink:href`; single-quoted, double-quoted,
-         or unquoted; case-insensitive; optional whitespace around `=`).
+         or unquoted; case-insensitive; HTML5 whitespace including `\x0c` around `=`) strictly
+         inside open HTML start tags `<tagname ...>` so generic code/prose assignments like
+         `data = "..."` or `action = "..."` outside HTML tags still rehydrate cleanly.
     """
 
     __slots__ = (
@@ -2539,8 +2544,15 @@ class _RehydrationSinkTracker:
         "tail",
         "at_line_start",
         "lead_spaces",
+        "line_prefix_state",
+        "ol_digit_count",
         "md_ref_state",
         "md_ref_label_len",
+        "md_ref_label_has_non_ws",
+        "md_ref_label_nl_run",
+        "md_ref_escaped",
+        "html_tag_state",
+        "html_tag_ends_colon",
         "word_buf",
         "word_boundary_ok",
         "pending_html_attr",
@@ -2564,23 +2576,110 @@ class _RehydrationSinkTracker:
         self.tail: str = ""
         self.at_line_start: bool = True
         self.lead_spaces: int = 0
+        self.line_prefix_state: str = "indent"
+        self.ol_digit_count: int = 0
         self.md_ref_state: str = "idle"
         self.md_ref_label_len: int = 0
+        self.md_ref_label_has_non_ws: bool = False
+        self.md_ref_label_nl_run: int = 0
+        self.md_ref_escaped: bool = False
+        self.html_tag_state: str = "none"
+        self.html_tag_ends_colon: bool = False
         self.word_buf: str = ""
         self.word_boundary_ok: bool = True
         self.pending_html_attr: str = ""
         self.prev_ch: str = ""
+
+    def _reset_line_start(self) -> None:
+        self.at_line_start = True
+        self.lead_spaces = 0
+        self.line_prefix_state = "indent"
+        self.ol_digit_count = 0
+
+    def _reset_md_ref(self) -> None:
+        self.md_ref_state = "idle"
+        self.md_ref_label_len = 0
+        self.md_ref_label_has_non_ws = False
+        self.md_ref_label_nl_run = 0
+        self.md_ref_escaped = False
+
+    def _is_oracle_html_attr(self) -> bool:
+        if not self.word_boundary_ok or not self.word_buf:
+            return False
+        return self.word_buf in _HTML_ORACLE_ATTRS or (
+            ":" in self.word_buf and self.word_buf.split(":", 1)[1] == "href"
+        )
+
+    def _advance_line_prefix(self, ch: str) -> bool:
+        """Advance CommonMark line-start container prefixes; return True if `ch == '['` starts a ref label."""
+        if not self.at_line_start:
+            return False
+        if ch == "\n":
+            self._reset_line_start()
+            return False
+        if ch == "\r":
+            return False
+        if self.line_prefix_state == "indent":
+            if ch == " " and self.lead_spaces < 3:
+                self.lead_spaces += 1
+                return False
+            if ch == "\t" and self.lead_spaces < 0:
+                self.lead_spaces = 3
+                return False
+            if ch == ">":
+                # CommonMark blockquote marker consumes 1 optional space + up to 3 indent spaces.
+                self.lead_spaces = -1
+                return False
+            if ch in "-*+":
+                self.line_prefix_state = "list_need_ws"
+                return False
+            if ch.isascii() and ch.isdigit():
+                self.line_prefix_state = "ol_digits"
+                self.ol_digit_count = 1
+                return False
+            if ch == "[":
+                self.at_line_start = False
+                self.line_prefix_state = "indent"
+                self.ol_digit_count = 0
+                return True
+            self.at_line_start = False
+            return False
+        if self.line_prefix_state == "ol_digits":
+            if ch.isascii() and ch.isdigit() and self.ol_digit_count < 9:
+                self.ol_digit_count += 1
+                return False
+            if ch in ".)":
+                self.line_prefix_state = "list_need_ws"
+                self.ol_digit_count = 0
+                return False
+            self.at_line_start = False
+            self.line_prefix_state = "indent"
+            self.ol_digit_count = 0
+            return False
+        if self.line_prefix_state == "list_need_ws":
+            if ch in " \t":
+                self.line_prefix_state = "indent"
+                self.lead_spaces = 0
+                return False
+            self.at_line_start = False
+            self.line_prefix_state = "indent"
+            return False
+        self.at_line_start = False
+        return False
 
     def _enter_url_sink(self, open_delim: str) -> None:
         self.sink = "url"
         self.sink_attr = ""
         self.url_paren_depth = 0
         self.url_bracket_depth = 0
-        self.url_open_delim = open_delim if open_delim in ('"', "'", "`", "<") else ""
+        self.url_open_delim = open_delim if open_delim in ('"', "'", "`", "<", "(", "[") else ""
         self.url_angle_depth = 1 if self.url_open_delim == "<" else 0
         self.url_escaped = False
-        self.md_ref_state = "idle"
-        self.md_ref_label_len = 0
+        if self.url_open_delim == "<" and self.html_tag_state not in ("attr_val_dq", "attr_val_sq"):
+            self.html_tag_state = "none"
+            self.html_tag_ends_colon = False
+        if not (self.md_ref_state == "in_label" and self.url_open_delim == "["):
+            self._reset_md_ref()
         self._reset_inline_recognizers()
 
     def active_sink_for_token(self) -> str | None:
@@ -2612,13 +2711,25 @@ class _RehydrationSinkTracker:
         """Advance auxiliary state past a matched mask token without letting `<`/`>` alter sinks."""
         self.at_line_start = False
         self.lead_spaces = 0
+        self.line_prefix_state = "indent"
+        self.ol_digit_count = 0
         self.md_escaped = False
         self.url_escaped = False
         if self.md_ref_state == "in_label":
-            self.md_ref_label_len = min(255, self.md_ref_label_len + max(1, len(emitted_text)))
+            self.md_ref_label_len = min(
+                _MD_REF_LABEL_MAX_LEN,
+                self.md_ref_label_len + max(1, len(emitted_text)),
+            )
+            self.md_ref_label_has_non_ws = True
+            self.md_ref_label_nl_run = 0
+            self.md_ref_escaped = False
         else:
-            self.md_ref_state = "idle"
-            self.md_ref_label_len = 0
+            self._reset_md_ref()
+        if self.html_tag_state == "tag_open":
+            self.html_tag_state = "none"
+            self.html_tag_ends_colon = False
+        elif self.html_tag_state == "before_attr_val":
+            self.html_tag_state = "attr_val_unquoted"
         self._reset_inline_recognizers()
         self.tail = (self.tail + "\x00")[-_SINK_TAIL_LEN:]
         if emitted_text:
@@ -2645,10 +2756,8 @@ class _RehydrationSinkTracker:
         self.md_ref_newlines = 0
         self._reset_inline_recognizers()
         if line_break:
-            self.at_line_start = True
-            self.lead_spaces = 0
-            self.md_ref_state = "idle"
-            self.md_ref_label_len = 0
+            self._reset_line_start()
+            self._reset_md_ref()
         else:
             self.at_line_start = False
 
@@ -2666,20 +2775,21 @@ class _RehydrationSinkTracker:
                 # Fall through directly into `self.sink == "none"` to process `ch`.
 
         if self.sink == "html_attr_eq":
-            if ch in " \t\r\n":
+            if ch in _HTML_WS_CHARS:
                 pass
             elif ch == '"':
                 self.sink = "html_attr_dq"
             elif ch == "'":
                 self.sink = "html_attr_sq"
             elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
                 self._exit_sink()
             else:
                 self.sink = "html_attr_unquoted"
             if ch == "\n":
-                self.at_line_start = True
-                self.lead_spaces = 0
-                self.md_ref_state = "idle"
+                self._reset_line_start()
+                self._reset_md_ref()
             else:
                 self.at_line_start = False
             self.tail = new_tail
@@ -2690,9 +2800,8 @@ class _RehydrationSinkTracker:
             if ch == '"':
                 self._exit_sink()
             if ch == "\n":
-                self.at_line_start = True
-                self.lead_spaces = 0
-                self.md_ref_state = "idle"
+                self._reset_line_start()
+                self._reset_md_ref()
             else:
                 self.at_line_start = False
             self.tail = new_tail
@@ -2703,9 +2812,8 @@ class _RehydrationSinkTracker:
             if ch == "'":
                 self._exit_sink()
             if ch == "\n":
-                self.at_line_start = True
-                self.lead_spaces = 0
-                self.md_ref_state = "idle"
+                self._reset_line_start()
+                self._reset_md_ref()
             else:
                 self.at_line_start = False
             self.tail = new_tail
@@ -2713,7 +2821,11 @@ class _RehydrationSinkTracker:
             return
 
         if self.sink == "html_attr_unquoted":
-            if ch in " \t\r\n>\"'":
+            if ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+                self._exit_sink()
+            elif ch in _HTML_WS_CHARS:
                 self._exit_sink(line_break=(ch == "\n"))
             else:
                 self.at_line_start = False
@@ -2726,9 +2838,8 @@ class _RehydrationSinkTracker:
                 self.md_angle_open = False
                 self.md_escaped = False
                 self.md_newline_run += 1
-                self.at_line_start = True
-                self.lead_spaces = 0
-                self.md_ref_state = "idle"
+                self._reset_line_start()
+                self._reset_md_ref()
                 if self.md_newline_run >= 2:
                     self._exit_sink(line_break=True)
             elif ch == "\r":
@@ -2819,7 +2930,35 @@ class _RehydrationSinkTracker:
 
         if self.sink == "url":
             if ch in _URL_WHITESPACE_CHARS:
+                if self.html_tag_state == "attr_val_unquoted":
+                    self.html_tag_state = "before_attr"
+                elif self.html_tag_state == "tag_name":
+                    if self.html_tag_ends_colon:
+                        self.html_tag_state = "none"
+                        self.html_tag_ends_colon = False
+                    else:
+                        self.html_tag_state = "before_attr"
+                        self._reset_inline_recognizers()
+                elif self.html_tag_state == "tag_open":
+                    self.html_tag_state = "none"
+                    self.html_tag_ends_colon = False
+                was_ref_label = self.md_ref_state == "in_label" and self.url_open_delim == "["
                 self._exit_sink(line_break=(ch == "\n"))
+                if was_ref_label and ch == "\n":
+                    self.md_ref_state = "in_label"
+                    self.md_ref_label_len = max(1, self.md_ref_label_len)
+                    self.md_ref_label_has_non_ws = True
+                    self.md_ref_label_nl_run = 1
+            elif self.html_tag_state == "attr_val_dq" and ch == '"':
+                self.html_tag_state = "before_attr"
+                self._exit_sink()
+            elif self.html_tag_state == "attr_val_sq" and ch == "'":
+                self.html_tag_state = "before_attr"
+                self._exit_sink()
+            elif self.html_tag_state == "attr_val_unquoted" and ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+                self._exit_sink()
             elif self.url_open_delim in ('"', "'", "`"):
                 if self.url_escaped:
                     self.url_escaped = False
@@ -2828,6 +2967,9 @@ class _RehydrationSinkTracker:
                     self.url_escaped = True
                     self.at_line_start = False
                 elif ch == self.url_open_delim:
+                    if self.html_tag_state in ("tag_open", "tag_name"):
+                        self.html_tag_state = "none"
+                        self.html_tag_ends_colon = False
                     self._exit_sink()
                 else:
                     self.at_line_start = False
@@ -2838,12 +2980,15 @@ class _RehydrationSinkTracker:
                 elif ch == ">":
                     self.url_angle_depth -= 1
                     if self.url_angle_depth <= 0:
+                        if self.html_tag_state in ("tag_open", "tag_name"):
+                            self.html_tag_state = "none"
+                            self.html_tag_ends_colon = False
                         self._exit_sink()
                     else:
                         self.at_line_start = False
                 else:
                     self.at_line_start = False
-            else:
+            elif self.url_open_delim == "(":
                 if ch == "(":
                     self.url_paren_depth += 1
                     self.at_line_start = False
@@ -2852,8 +2997,14 @@ class _RehydrationSinkTracker:
                         self.url_paren_depth -= 1
                         self.at_line_start = False
                     else:
+                        if self.html_tag_state in ("tag_open", "tag_name"):
+                            self.html_tag_state = "none"
+                            self.html_tag_ends_colon = False
                         self._exit_sink()
-                elif ch == "[":
+                else:
+                    self.at_line_start = False
+            elif self.url_open_delim == "[":
+                if ch == "[":
                     self.url_bracket_depth += 1
                     self.at_line_start = False
                 elif ch == "]":
@@ -2861,9 +3012,41 @@ class _RehydrationSinkTracker:
                         self.url_bracket_depth -= 1
                         self.at_line_start = False
                     else:
+                        if self.html_tag_state in ("tag_open", "tag_name"):
+                            self.html_tag_state = "none"
+                            self.html_tag_ends_colon = False
+                        was_ref_label = self.md_ref_state == "in_label"
                         self._exit_sink()
+                        if was_ref_label:
+                            self.md_ref_state = "after_bracket"
                 else:
                     self.at_line_start = False
+            else:
+                self.at_line_start = False
+            if self.sink == "url" and self.html_tag_state in ("none", "tag_open", "tag_name"):
+                if self.html_tag_state == "none":
+                    if ch == "<":
+                        self.html_tag_state = "tag_open"
+                        self.html_tag_ends_colon = False
+                elif self.html_tag_state == "tag_open":
+                    if ch.isascii() and ch.isalpha():
+                        self.html_tag_state = "tag_name"
+                        self.html_tag_ends_colon = False
+                    elif ch == "<":
+                        self.html_tag_state = "tag_open"
+                        self.html_tag_ends_colon = False
+                    else:
+                        self.html_tag_state = "none"
+                        self.html_tag_ends_colon = False
+                elif self.html_tag_state == "tag_name":
+                    if (ch.isascii() and ch.isalnum()) or ch in "-:":
+                        self.html_tag_ends_colon = ch == ":"
+                    elif ch == "<":
+                        self.html_tag_state = "tag_open"
+                        self.html_tag_ends_colon = False
+                    else:
+                        self.html_tag_state = "none"
+                        self.html_tag_ends_colon = False
             self.tail = new_tail
             self.prev_ch = ch
             return
@@ -2878,87 +3061,224 @@ class _RehydrationSinkTracker:
             self.md_newline_run = 0
             self.md_escaped = False
             self.at_line_start = False
-            self.md_ref_state = "idle"
-            self.md_ref_label_len = 0
+            self._reset_md_ref()
+            if self.html_tag_state not in ("attr_val_dq", "attr_val_sq"):
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
             self._reset_inline_recognizers()
             self.tail = new_tail
             self.prev_ch = ch
             return
 
-        # 2. Markdown reference link definition `^[ ]{0,3}(?:> ?)*[id]: target`.
+        # 2. Markdown reference link definition (blockquotes, list items, multiline & escaped labels).
         if self.md_ref_state == "after_bracket":
             if ch == ":":
                 self.sink = "md_ref_pre_target"
                 self.md_ref_newlines = 0
-                self.md_ref_state = "idle"
-                self.md_ref_label_len = 0
+                self._reset_md_ref()
                 self.at_line_start = False
                 self._reset_inline_recognizers()
                 self.tail = new_tail
                 self.prev_ch = ch
                 return
-            self.md_ref_state = "idle"
-            self.md_ref_label_len = 0
+            self._reset_md_ref()
         elif self.md_ref_state == "in_label":
-            if ch == "]":
-                self.md_ref_state = "after_bracket" if self.md_ref_label_len > 0 else "idle"
-            elif ch in "\r\n[" or self.md_ref_label_len >= 256:
-                self.md_ref_state = "idle"
-                self.md_ref_label_len = 0
-            else:
-                self.md_ref_label_len += 1
-        elif self.at_line_start:
-            if ch == " " and self.lead_spaces < 3:
-                self.lead_spaces += 1
-            elif ch == ">":
-                # CommonMark blockquote marker consumes 1 optional space + up to 3 indent spaces.
-                self.lead_spaces = -1
-            elif ch == "[":
+            restarted_label = False
+            if self.at_line_start and not self.md_ref_escaped:
+                restarted_label = self._advance_line_prefix(ch)
+            if restarted_label:
                 self.md_ref_state = "in_label"
                 self.md_ref_label_len = 0
-                self.at_line_start = False
+                self.md_ref_label_has_non_ws = False
+                self.md_ref_label_nl_run = 0
+                self.md_ref_escaped = False
+            elif self.md_ref_escaped:
+                self.md_ref_escaped = False
+                if ch == "\n":
+                    self.md_ref_label_nl_run += 1
+                    self.md_ref_label_len += 1
+                    if self.md_ref_label_nl_run >= 2 or self.md_ref_label_len > _MD_REF_LABEL_MAX_LEN:
+                        self._reset_md_ref()
+                    self._reset_line_start()
+                elif ch == "\r":
+                    pass
+                else:
+                    self.md_ref_label_len += 1
+                    if ch not in " \t":
+                        self.md_ref_label_has_non_ws = True
+                        self.md_ref_label_nl_run = 0
+                    if self.md_ref_label_len > _MD_REF_LABEL_MAX_LEN:
+                        self._reset_md_ref()
+            elif ch == "\\":
+                self.md_ref_escaped = True
+                self.md_ref_label_len += 1
+                self.md_ref_label_has_non_ws = True
+                self.md_ref_label_nl_run = 0
+                if self.md_ref_label_len > _MD_REF_LABEL_MAX_LEN:
+                    self._reset_md_ref()
+            elif ch == "]":
+                if self.md_ref_label_len > 0 and self.md_ref_label_has_non_ws:
+                    self.md_ref_state = "after_bracket"
+                    self.md_ref_label_nl_run = 0
+                    self.md_ref_escaped = False
+                else:
+                    self._reset_md_ref()
+            elif ch == "[":
+                self._reset_md_ref()
             elif ch == "\n":
-                self.lead_spaces = 0
+                self.md_ref_label_nl_run += 1
+                self.md_ref_label_len += 1
+                if self.md_ref_label_nl_run >= 2 or self.md_ref_label_len > _MD_REF_LABEL_MAX_LEN:
+                    self._reset_md_ref()
+                self._reset_line_start()
             elif ch == "\r":
                 pass
             else:
-                self.at_line_start = False
-
-        if ch == "\n":
-            self.at_line_start = True
-            self.lead_spaces = 0
-            self.md_ref_state = "idle"
-            self.md_ref_label_len = 0
-
-        # 3. HTML fetch attribute recognizer (case-insensitive, optional namespace `xlink:href`, spaces around `=`).
-        if ch.isalpha() or (ch == ":" and self.word_buf and ":" not in self.word_buf):
-            if not self.word_buf:
-                self.word_boundary_ok = not (prev.isalnum() or prev in "_-")
-            if len(self.word_buf) < 24:
-                self.word_buf += ch.lower()
-            self.pending_html_attr = ""
-        else:
-            if self.word_buf:
-                cand_attr = self.word_buf
-                if self.word_boundary_ok and (
-                    cand_attr in _HTML_ORACLE_ATTRS
-                    or (":" in cand_attr and cand_attr.split(":", 1)[1] == "href")
+                self.md_ref_label_len += 1
+                if ch not in " \t" and not (
+                    ch == ">" and self.md_ref_label_nl_run == 1 and self.at_line_start
                 ):
-                    self.pending_html_attr = cand_attr
+                    self.md_ref_label_has_non_ws = True
+                    self.md_ref_label_nl_run = 0
+                if self.md_ref_label_len > _MD_REF_LABEL_MAX_LEN:
+                    self._reset_md_ref()
+        elif self.at_line_start:
+            if self._advance_line_prefix(ch):
+                self.md_ref_state = "in_label"
+                self.md_ref_label_len = 0
+                self.md_ref_label_has_non_ws = False
+                self.md_ref_label_nl_run = 0
+                self.md_ref_escaped = False
+
+        if ch == "\n" and self.md_ref_state != "in_label":
+            self._reset_line_start()
+            self._reset_md_ref()
+
+        # 3. HTML start-tag & fetch attribute recognizer (case-insensitive, `xlink:href`, HTML5 `\x0c` ws).
+        if self.html_tag_state == "none":
+            if ch == "<":
+                self.html_tag_state = "tag_open"
+                self.html_tag_ends_colon = False
+        elif self.html_tag_state == "tag_open":
+            if ch.isascii() and ch.isalpha():
+                self.html_tag_state = "tag_name"
+                self.html_tag_ends_colon = False
+            elif ch == "<":
+                self.html_tag_state = "tag_open"
+                self.html_tag_ends_colon = False
+            else:
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+        elif self.html_tag_state == "tag_name":
+            if ch in _HTML_WS_CHARS or ch == "/":
+                if self.html_tag_ends_colon:
+                    self.html_tag_state = "none"
+                    self.html_tag_ends_colon = False
                 else:
-                    self.pending_html_attr = ""
-                self.word_buf = ""
+                    self.html_tag_state = "before_attr"
+                    self._reset_inline_recognizers()
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+            elif (ch.isascii() and ch.isalnum()) or ch in "-:":
+                self.html_tag_ends_colon = ch == ":"
+            elif ch == "<":
+                self.html_tag_state = "tag_open"
+                self.html_tag_ends_colon = False
+            else:
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+        elif self.html_tag_state == "before_attr":
+            if ch in _HTML_WS_CHARS or ch == "/":
+                pass
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+                self._reset_inline_recognizers()
+            else:
+                self.html_tag_state = "attr_name"
+                self.word_buf = ch.lower()
                 self.word_boundary_ok = True
-            if self.pending_html_attr:
-                if ch == "=":
+                self.pending_html_attr = ""
+        elif self.html_tag_state == "attr_name":
+            if ch == "=":
+                if self._is_oracle_html_attr():
                     self.sink = "html_attr_eq"
-                    self.sink_attr = self.pending_html_attr
-                    self.pending_html_attr = ""
+                    self.sink_attr = self.word_buf
+                    self.html_tag_state = "before_attr"
+                    self._reset_inline_recognizers()
                     self.tail = new_tail
                     self.prev_ch = ch
                     return
-                if ch not in " \t\r\n":
-                    self.pending_html_attr = ""
+                self.html_tag_state = "before_attr_val"
+                self._reset_inline_recognizers()
+            elif ch in _HTML_WS_CHARS:
+                self.pending_html_attr = self.word_buf if self._is_oracle_html_attr() else ""
+                self.word_buf = ""
+                self.word_boundary_ok = True
+                self.html_tag_state = "after_attr_name"
+            elif ch == "/":
+                self.html_tag_state = "before_attr"
+                self._reset_inline_recognizers()
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+                self._reset_inline_recognizers()
+            else:
+                if len(self.word_buf) < 64:
+                    self.word_buf += ch.lower()
+                else:
+                    self.word_boundary_ok = False
+        elif self.html_tag_state == "after_attr_name":
+            if ch in _HTML_WS_CHARS:
+                pass
+            elif ch == "=":
+                if self.pending_html_attr:
+                    self.sink = "html_attr_eq"
+                    self.sink_attr = self.pending_html_attr
+                    self.html_tag_state = "before_attr"
+                    self._reset_inline_recognizers()
+                    self.tail = new_tail
+                    self.prev_ch = ch
+                    return
+                self.html_tag_state = "before_attr_val"
+                self._reset_inline_recognizers()
+            elif ch == "/":
+                self.html_tag_state = "before_attr"
+                self._reset_inline_recognizers()
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+                self._reset_inline_recognizers()
+            else:
+                self.html_tag_state = "attr_name"
+                self.word_buf = ch.lower()
+                self.word_boundary_ok = True
+                self.pending_html_attr = ""
+        elif self.html_tag_state == "before_attr_val":
+            if ch in _HTML_WS_CHARS:
+                pass
+            elif ch == '"':
+                self.html_tag_state = "attr_val_dq"
+            elif ch == "'":
+                self.html_tag_state = "attr_val_sq"
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
+            else:
+                self.html_tag_state = "attr_val_unquoted"
+        elif self.html_tag_state == "attr_val_dq":
+            if ch == '"':
+                self.html_tag_state = "before_attr"
+        elif self.html_tag_state == "attr_val_sq":
+            if ch == "'":
+                self.html_tag_state = "before_attr"
+        elif self.html_tag_state == "attr_val_unquoted":
+            if ch in _HTML_WS_CHARS:
+                self.html_tag_state = "before_attr"
+            elif ch == ">":
+                self.html_tag_state = "none"
+                self.html_tag_ends_colon = False
 
         # 4. Generalized URI schemes (`[a-z][a-z0-9+.-]*://`), non-authority schemes, and protocol-relative `//`.
         m_scheme = _AUTHORITY_SCHEME_TAIL_RE.search(new_tail)
@@ -2972,7 +3292,9 @@ class _RehydrationSinkTracker:
             before_slash = self.tail[-2] if len(self.tail) >= 2 else ""
             if not before_slash or before_slash in _DOUBLE_SLASH_PRE_CHARS:
                 self.sink = "url_proto_rel_pending"
-                self.url_open_delim = before_slash if before_slash in ('"', "'", "`", "<") else ""
+                self.url_open_delim = (
+                    before_slash if before_slash in ('"', "'", "`", "<", "(", "[") else ""
+                )
                 self._reset_inline_recognizers()
 
         self.tail = new_tail

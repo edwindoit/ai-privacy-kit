@@ -184,14 +184,11 @@ _RISKY_PRIMITIVE_RULES: tuple[tuple[str, DiffRiskSeverity, re.Pattern[str], str]
 _HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'`|)\]}]+", re.IGNORECASE)
 _IPV4_RE = re.compile(r"(?<![A-Za-z0-9_.])(\d{1,3}(?:\.\d{1,3}){3})(?![A-Za-z0-9_.])")
 
-_SENSITIVITY_STRICT_LINE_RE = re.compile(
-    r"^[ \t]*sensitivity[ \t]*:[ \t]*[\"']?strict[\"']?[ \t]*(?:#.*)?$",
-    re.IGNORECASE,
-)
 _SENSITIVITY_ANY_LINE_RE = re.compile(
-    r"^[ \t]*sensitivity[ \t]*:[ \t]*[\"']?([A-Za-z0-9_-]+)[\"']?[ \t]*(?:#.*)?$",
+    r"^[ \t]*sensitivity[ \t]*:[ \t]*(.*)$",
     re.IGNORECASE,
 )
+_INLINE_YAML_COMMENT_RE = re.compile(r"[ \t]+#.*$")
 _REDACTION_MARKER_RE = re.compile(r"\[(?:SECRET_REDACTED|LOCAL_PATH_REDACTED)\]")
 
 # Manifest dependency detection patterns
@@ -502,6 +499,38 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _normalize_frontmatter_sensitivity_value(raw_val: str) -> str:
+    """Normalize a frontmatter `sensitivity:` value (strip unquoted `#` comments and matching quotes)."""
+    s = raw_val.strip()
+    if not s:
+        return ""
+    if s[0] in ('"', "'"):
+        quote = s[0]
+        end_idx = -1
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if quote == "'" and ch == "'" and i + 1 < n and s[i + 1] == "'":
+                i += 2
+                continue
+            if ch == quote:
+                end_idx = i
+                break
+            i += 1
+        if end_idx != -1:
+            after = s[end_idx + 1 :].strip()
+            if not after or after.startswith("#"):
+                return s[1:end_idx].strip().lower()
+        return _INLINE_YAML_COMMENT_RE.sub("", s).strip().lower()
+    if s.startswith("#"):
+        return ""
+    return _INLINE_YAML_COMMENT_RE.sub("", s).strip().lower()
+
+
 def _extract_frontmatter_sensitivity(content: str | None) -> tuple[str | None, int | None]:
     """Extract `(sensitivity_value_lower, 1_based_line)` from leading YAML frontmatter (last-key-wins)."""
     if not isinstance(content, str):
@@ -522,7 +551,7 @@ def _extract_frontmatter_sensitivity(content: str | None) -> tuple[str | None, i
             break
         m = _SENSITIVITY_ANY_LINE_RE.match(line)
         if m:
-            last_val = m.group(1).strip().lower()
+            last_val = _normalize_frontmatter_sensitivity_value(m.group(1))
             last_line = idx + 1
     if not closed:
         return None, None
@@ -648,7 +677,7 @@ def _extract_diff_side_frontmatter_sensitivity(
             continue
         m = _SENSITIVITY_ANY_LINE_RE.match(by_ln[ln])
         if m:
-            last_val = m.group(1).strip().lower()
+            last_val = _normalize_frontmatter_sensitivity_value(m.group(1))
             last_ln = ln
     return last_val, last_ln
 
@@ -1041,11 +1070,12 @@ def scan_diff_risks(entries: Sequence[Any]) -> DiffRiskReport:
         if old_sens == "strict" and new_sens != "strict":
             anchor_ln = new_sens_ln if new_sens is not None else old_sens_ln
             if new_sens is not None:
-                detail_msg = f"Frontmatter sensitivity changed from `strict` to `{new_sens}`."
+                display_sens = new_sens if new_sens else "(empty)"
+                detail_msg = f"Frontmatter sensitivity changed from `strict` to `{display_sens}`."
                 snippet_txt = (
-                    parsed_diff.new_by_ln.get(new_sens_ln, f"sensitivity: {new_sens}")
+                    parsed_diff.new_by_ln.get(new_sens_ln, f"sensitivity: {display_sens}")
                     if new_sens_ln is not None
-                    else f"sensitivity: {new_sens}"
+                    else f"sensitivity: {display_sens}"
                 )
             else:
                 detail_msg = "Frontmatter `sensitivity: strict` tag was removed."

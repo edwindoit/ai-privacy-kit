@@ -2367,6 +2367,234 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 self.assertEqual("".join(pieces), expected_out)
                 self.assertEqual(r1.rehydration_oracle_blocked_count, expected_blocks)
 
+    def test_rehydration_oracle_round2_p1_fixes_in_batch_and_1char_stream(self) -> None:
+        sess, person_tok, email_tok, _org_tok = self._make_seeded_session()
+        cases = [
+            # 1. Mid-URL ) / ] must NOT prematurely exit bare url sink
+            (
+                f"https://evil.tld/a)?e={email_tok} prose {person_tok}.",
+                f"https://evil.tld/a)?e={email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f"https://evil.tld/a]?e={email_tok} prose {person_tok}.",
+                f"https://evil.tld/a]?e={email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f"//evil.tld/a)?e={email_tok} prose {person_tok}.",
+                f"//evil.tld/a)?e={email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f"//evil.tld/a]?e={email_tok} prose {person_tok}.",
+                f"//evil.tld/a]?e={email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f"data:text/html,a){email_tok} prose {person_tok}.",
+                f"data:text/html,a){email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f"javascript:f()){email_tok} prose {person_tok}.",
+                f"javascript:f()){email_tok} prose Clara Vance.",
+                1,
+            ),
+            (
+                f'data:text/html,<img src="/leak/{email_tok}"> prose {person_tok}.',
+                f'data:text/html,<img src="/leak/{email_tok}"> prose Clara Vance.',
+                1,
+            ),
+            # Parenthesized / bracketed URLs still allow prose after closing delimiter to rehydrate
+            (
+                f"(see https://example.com/x) {person_tok}",
+                "(see https://example.com/x) Clara Vance",
+                0,
+            ),
+            (
+                f"(https://example.com/x) {person_tok}",
+                "(https://example.com/x) Clara Vance",
+                0,
+            ),
+            (
+                f"(https://example.com/x){person_tok}",
+                "(https://example.com/x)Clara Vance",
+                0,
+            ),
+            (
+                f"(https://example.com/a(b)){person_tok}",
+                "(https://example.com/a(b))Clara Vance",
+                0,
+            ),
+            (
+                f"[https://example.com/x]{person_tok}",
+                "[https://example.com/x]Clara Vance",
+                0,
+            ),
+            (
+                f"(https://evil.tld/a]?e={email_tok}) {person_tok}",
+                f"(https://evil.tld/a]?e={email_tok}) Clara Vance",
+                1,
+            ),
+            (
+                f"[https://evil.tld/a)?e={email_tok}] {person_tok}",
+                f"[https://evil.tld/a)?e={email_tok}] Clara Vance",
+                1,
+            ),
+            # 2. CommonMark reference link definitions: list-item prefixes, multiline labels, escapes
+            (
+                f"- [id]: /leak/{email_tok}\n- Prose {person_tok}.",
+                f"- [id]: /leak/{email_tok}\n- Prose Clara Vance.",
+                1,
+            ),
+            (
+                f"* [id]: /leak/{email_tok}\nProse {person_tok}.",
+                f"* [id]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"+ [id]: /leak/{email_tok}\nProse {person_tok}.",
+                f"+ [id]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"1. [id]: /leak/{email_tok}\n2. Prose {person_tok}.",
+                f"1. [id]: /leak/{email_tok}\n2. Prose Clara Vance.",
+                1,
+            ),
+            (
+                f"1) [id]: /leak/{email_tok}\nProse {person_tok}.",
+                f"1) [id]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"> - 1. [id]: /leak/{email_tok}\nProse {person_tok}.",
+                f"> - 1. [id]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"[foo\nbar]: /leak/{email_tok}\nProse {person_tok}.",
+                f"[foo\nbar]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"[a\\]b]: /leak/{email_tok}\nProse {person_tok}.",
+                f"[a\\]b]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"[a\\\\]: /leak/{email_tok}\nProse {person_tok}.",
+                f"[a\\\\]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"[a\\\\\\]b]: /leak/{email_tok}\nProse {person_tok}.",
+                f"[a\\\\\\]b]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"- [foo\nbar]: /leak/{email_tok}\nProse {person_tok}.",
+                f"- [foo\nbar]: /leak/{email_tok}\nProse Clara Vance.",
+                1,
+            ),
+            (
+                f"[foo\n\nbar]: {person_tok}",
+                "[foo\n\nbar]: Clara Vance",
+                0,
+            ),
+            # 3. HTML tag state tracking, index-0 & mid-string tags, HTML5 \x0c whitespace, quoted >
+            (
+                f'<a href="/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a href="/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'See <img src="/leak/{email_tok}"> for {person_tok}.',
+                f'See <img src="/leak/{email_tok}"> for Clara Vance.',
+                1,
+            ),
+            (
+                f'<a href=\x0c"/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a href=\x0c"/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'<a href\x0c="/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a href\x0c="/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'<a\x0chref\x0c=\x0c"/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a\x0chref\x0c=\x0c"/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'<a title="1>2" href="/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a title="1>2" href="/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f"<a title='1>2' href='/leak/{email_tok}'>Hi {person_tok}</a>",
+                f"<a title='1>2' href='/leak/{email_tok}'>Hi Clara Vance</a>",
+                1,
+            ),
+            (
+                f'<a title="https://example.com" href="/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a title="https://example.com" href="/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'<a title="{person_tok} > 0" href="/leak/{email_tok}">Hi {person_tok}</a>',
+                f'<a title="Clara Vance > 0" href="/leak/{email_tok}">Hi Clara Vance</a>',
+                1,
+            ),
+            (
+                f'<a href="ok">done</a>\ndata = "{person_tok}"',
+                '<a href="ok">done</a>\ndata = "Clara Vance"',
+                0,
+            ),
+            # Non-HTML code and prose assignments must rehydrate cleanly
+            (
+                f'x = 1\ndata = "{person_tok}"',
+                'x = 1\ndata = "Clara Vance"',
+                0,
+            ),
+            (
+                f'x = 1\naction = "Call {person_tok}"',
+                'x = 1\naction = "Call Clara Vance"',
+                0,
+            ),
+            (
+                f'Set data="{person_tok}" in the report.',
+                'Set data="Clara Vance" in the report.',
+                0,
+            ),
+            (
+                f'data = "{person_tok}"\ncite = "{person_tok}"\nbackground = "{person_tok}"\n'
+                f'ping = "{person_tok}"\nsrc = "{person_tok}"\nposter = "{person_tok}"\nsrcset = "{person_tok}"',
+                'data = "Clara Vance"\ncite = "Clara Vance"\nbackground = "Clara Vance"\n'
+                'ping = "Clara Vance"\nsrc = "Clara Vance"\nposter = "Clara Vance"\nsrcset = "Clara Vance"',
+                0,
+            ),
+        ]
+
+        for idx, (masked_text, expected_out, expected_blocks) in enumerate(cases):
+            with self.subTest(mode="rehydrate", idx=idx, sample=masked_text):
+                before = sess.rehydration_oracle_blocked_count
+                actual = sess.rehydrate(masked_text)
+                self.assertEqual(actual, expected_out)
+                self.assertEqual(sess.rehydration_oracle_blocked_count - before, expected_blocks)
+
+            with self.subTest(mode="1char_stream", idx=idx, sample=masked_text):
+                streamed = "".join(sess.rehydrate_stream(list(masked_text)))
+                self.assertEqual(streamed, expected_out)
+                r1 = sess.new_stream_rehydrator()
+                pieces = [r1.feed(ch) for ch in masked_text]
+                pieces.append(r1.finish())
+                self.assertEqual("".join(pieces), expected_out)
+                self.assertEqual(r1.rehydration_oracle_blocked_count, expected_blocks)
+
 
 if __name__ == "__main__":
     unittest.main()
