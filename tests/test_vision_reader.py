@@ -1068,5 +1068,184 @@ class ImagePolicyModesTests(unittest.TestCase):
             reader.read_image(b"<html><script>alert(1)</script></html>", display_name="evil.png")
 
 
+# ---------------------------------------------------------------------------
+# 9. In-Memory `LocalVisionReader.read_image_bytes(...)` Tests
+# ---------------------------------------------------------------------------
+
+
+class ReadImageBytesTests(unittest.TestCase):
+    """Test in-memory read_image_bytes: VLM, OCR 0600 temp cleanup, magic bytes, size cap, strict mode."""
+
+    def test_read_image_bytes_vlm_success_masks_and_scrubs(self) -> None:
+        synthetic_key = "sk-" + "proj-" + "1234567890abcdefghij1234567890ab"
+        vlm_text = (
+            "Client: Clara Mercer\n"
+            "Email: clara.mercer@example.invalid\n"
+            "IBAN: NL91ABNA0417164300\n"
+            f"Token: {synthetic_key}\n"
+            "Summary: Quarterly invoice approved."
+        )
+        observed_prompts: list[str] = []
+
+        def _post_fn(_url: str, payload: Any, _headers: Any, _timeout: float) -> dict[str, Any]:
+            observed_prompts.append(payload["messages"][0]["content"][0]["text"])
+            return {"choices": [{"message": {"content": vlm_text}}]}
+
+        session = AirlockSession(
+            "sess_read_image_bytes_vlm",
+            config=AirlockConfig(
+                mode="typed_token",
+                hard_redact_secrets=True,
+                strict_outbound_leak_check=True,
+            ),
+        )
+        reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode="strict",
+                endpoints=(
+                    VisionEndpointConfig(
+                        name="local-vlm",
+                        base_url="http://127.0.0.1:8788",
+                        model="local-vl",
+                    ),
+                ),
+            ),
+            post_fn=_post_fn,
+        )
+        res = reader.read_image_bytes(
+            MINIMAL_PNG,
+            display_name="inline_receipt.png",
+            declared_mime_type="image/png",
+            session=session,
+            vision_prompt="Extract receipt fields verbatim.",
+        )
+
+        self.assertEqual(res.status, "local_vision")
+        self.assertEqual(res.backend_used, "local_vision:local-vlm")
+        self.assertEqual(res.mime_type, "image/png")
+        self.assertEqual(res.display_name, "inline_receipt.png")
+        self.assertEqual(observed_prompts, ["Extract receipt fields verbatim."])
+        self.assertNotIn("Clara Mercer", res.masked_text)
+        self.assertNotIn("clara.mercer@example.invalid", res.masked_text)
+        self.assertNotIn("NL91ABNA0417164300", res.masked_text)
+        self.assertNotIn(synthetic_key, res.masked_text)
+        self.assertIn("[IBAN_REDACTED]", res.masked_text)
+        self.assertIn("[SECRET_REDACTED]", res.masked_text)
+        self.assertNotIn("declared_mime_mismatch", res.warnings)
+
+        rehydrated = session.rehydrate(res.masked_text)
+        self.assertIn("Clara Mercer", rehydrated)
+        self.assertIn("clara.mercer@example.invalid", rehydrated)
+        self.assertNotIn("NL91ABNA0417164300", rehydrated)
+        self.assertNotIn(synthetic_key, rehydrated)
+
+    def test_read_image_bytes_ocr_fallback_enforces_0600_temp_file_and_cleans_up(self) -> None:
+        observed: dict[str, Any] = {}
+
+        def _fake_subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            tmp_file = Path(cmd[1])
+            observed["tmp_file"] = tmp_file
+            observed["tmp_dir"] = tmp_file.parent
+            observed["file_mode"] = os.stat(tmp_file).st_mode & 0o777
+            observed["dir_mode"] = os.stat(tmp_file.parent).st_mode & 0o777
+            observed["exists_during_run"] = tmp_file.is_file()
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=b"Contact: Jonas Vance (jonas.vance@example.invalid)\nIBAN: NL91ABNA0417164300",
+                stderr=b"",
+            )
+
+        reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode="strict",
+                endpoints=(),
+                enable_ocr_fallback=True,
+            )
+        )
+        with mock.patch("gateway.core.vision_reader.subprocess.run", side_effect=_fake_subprocess_run):
+            res = reader.read_image_bytes(
+                MINIMAL_JPEG,
+                display_name="scan.jpg",
+                declared_mime_type="image/jpg",
+            )
+
+        self.assertEqual(res.status, "local_ocr")
+        self.assertEqual(res.mime_type, "image/jpeg")
+        self.assertNotIn("declared_mime_mismatch", res.warnings)
+        self.assertTrue(observed["exists_during_run"])
+        self.assertEqual(observed["file_mode"], 0o600)
+        self.assertEqual(observed["dir_mode"], 0o700)
+        self.assertFalse(observed["tmp_file"].exists(), "OCR temp file must be unlinked after run")
+        self.assertFalse(observed["tmp_dir"].exists(), "OCR temp dir must be removed after run")
+        self.assertNotIn("Jonas Vance", res.masked_text)
+        self.assertNotIn("NL91ABNA0417164300", res.masked_text)
+        self.assertIn("[IBAN_REDACTED]", res.masked_text)
+
+    def test_read_image_bytes_magic_byte_validation_and_mime_mismatch_warning(self) -> None:
+        reader = LocalVisionReader(
+            VisionReaderConfig(policy_mode="strict", endpoints=(), enable_ocr_fallback=True),
+            ocr_fn=lambda *_args: ("Plain text ok", ()),
+        )
+
+        # Disguised non-image payload claiming image/png MUST fail closed.
+        for bad in (b"", b"<html><body>not png</body></html>", b"<svg></svg>", b"%PDF-1.7\n"):
+            with self.assertRaises(VisionSecurityError):
+                reader.read_image_bytes(bad, declared_mime_type="image/png")
+
+        # Valid PNG claiming image/jpeg uses real sniffed image/png and flags warning.
+        res = reader.read_image_bytes(MINIMAL_PNG, declared_mime_type="image/jpeg")
+        self.assertEqual(res.status, "local_ocr")
+        self.assertEqual(res.mime_type, "image/png")
+        self.assertIn("declared_mime_mismatch", res.warnings)
+
+        # Wrong type fails closed with ContractValidationError.
+        with self.assertRaises(ContractValidationError):
+            reader.read_image_bytes("not-bytes")  # type: ignore[arg-type]
+
+    def test_read_image_bytes_enforces_max_image_bytes_cap(self) -> None:
+        reader = LocalVisionReader(
+            VisionReaderConfig(policy_mode="strict", endpoints=(), enable_ocr_fallback=True),
+            ocr_fn=lambda *_args: ("Tiny PNG text", ()),
+        )
+        ok = reader.read_image_bytes(MINIMAL_PNG, max_image_bytes=len(MINIMAL_PNG))
+        self.assertEqual(ok.status, "local_ocr")
+
+        with self.assertRaises(VisionSecurityError):
+            reader.read_image_bytes(MINIMAL_PNG, max_image_bytes=len(MINIMAL_PNG) - 1)
+
+        with self.assertRaises(ContractValidationError):
+            reader.read_image_bytes(MINIMAL_PNG, max_image_bytes=0)
+
+    def test_read_image_bytes_strict_mode_fails_closed_when_vlm_and_ocr_fail(self) -> None:
+        def _fail_post(_url: str, _payload: Any, _headers: Any, _timeout: float) -> Any:
+            raise VisionReaderError("vlm offline")
+
+        def _fail_ocr(*_args: Any) -> tuple[str, tuple[str, ...]]:
+            raise VisionReaderError("ocr offline")
+
+        reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode="strict",
+                endpoints=(
+                    VisionEndpointConfig(
+                        name="down-vlm",
+                        base_url="http://127.0.0.1:8788",
+                        model="local-vl",
+                    ),
+                ),
+                enable_ocr_fallback=True,
+            ),
+            post_fn=_fail_post,
+            ocr_fn=_fail_ocr,
+        )
+        res = reader.read_image_bytes(MINIMAL_PNG, display_name="sensitive.png")
+        self.assertEqual(res.status, "blocked")
+        self.assertFalse(res.allow_raw_passthrough)
+        self.assertIsNone(res.raw_image_data_uri)
+        self.assertIn("image_blocked_strict_policy", res.warnings)
+        self.assertEqual(res.masked_text, "")
+
+
 if __name__ == "__main__":
     unittest.main()

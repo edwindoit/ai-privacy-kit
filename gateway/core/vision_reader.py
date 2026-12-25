@@ -923,73 +923,96 @@ def run_local_ocr(
     warnings: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="omni_vision_ocr_") as tmp_dir:
-        tmp_path = Path(tmp_dir) / f"input{ext}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        tmp_leaf = f"input{ext}"
+        tmp_path = Path(tmp_dir) / tmp_leaf
+        dir_flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            dir_flags |= os.O_DIRECTORY
         if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(tmp_path), flags, 0o600)
+            dir_flags |= os.O_NOFOLLOW
+        dir_fd = os.open(tmp_dir, dir_flags)
         try:
-            view = memoryview(image_bytes)
-            written = 0
-            while written < len(view):
-                written += os.write(fd, view[written:])
-        finally:
-            os.close(fd)
-
-        def _invoke(lang_spec: str) -> subprocess.CompletedProcess[bytes]:
-            cmd = [eff_binary, str(tmp_path), "stdout", "-l", lang_spec]
+            if hasattr(os, "fchmod"):
+                os.fchmod(dir_fd, 0o700)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_leaf, flags, 0o600, dir_fd=dir_fd)
             try:
-                return run_proc(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=eff_timeout,
-                    env=sanitized_env,
-                    shell=False,
-                    check=False,
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                view = memoryview(image_bytes)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+            finally:
+                os.close(fd)
+
+            def _invoke(lang_spec: str) -> subprocess.CompletedProcess[bytes]:
+                cmd = [eff_binary, str(tmp_path), "stdout", "-l", lang_spec]
+                try:
+                    return run_proc(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=eff_timeout,
+                        env=sanitized_env,
+                        shell=False,
+                        check=False,
+                    )
+                except FileNotFoundError as exc:
+                    raise VisionReaderError(
+                        f"Offline OCR binary {eff_binary!r} is not installed."
+                    ) from exc
+                except PermissionError as exc:
+                    raise VisionReaderError(
+                        f"Offline OCR binary {eff_binary!r} is not executable."
+                    ) from exc
+                except subprocess.TimeoutExpired as exc:
+                    raise VisionReaderError(
+                        f"Offline OCR timed out after {eff_timeout:.1f}s."
+                    ) from exc
+                except OSError as exc:
+                    raise VisionReaderError(f"Offline OCR execution error: {exc}") from exc
+
+            try:
+                proc = _invoke(eff_langs)
+                if proc.returncode != 0 and eff_langs != "eng":
+                    stderr_str = (
+                        proc.stderr.decode("utf-8", errors="replace")
+                        if isinstance(proc.stderr, (bytes, bytearray))
+                        else str(proc.stderr or "")
+                    )
+                    if _is_missing_traineddata_error(stderr_str):
+                        warnings.append("ocr_language_fallback:eng")
+                        proc = _invoke("eng")
+
+                if proc.returncode != 0:
+                    stderr_str = (
+                        proc.stderr.decode("utf-8", errors="replace")
+                        if isinstance(proc.stderr, (bytes, bytearray))
+                        else str(proc.stderr or "")
+                    )
+                    detail = (
+                        sanitize_audit_text(stderr_str.strip(), max_length=160)
+                        or f"exit={proc.returncode}"
+                    )
+                    raise VisionReaderError(f"Offline OCR failed (exit {proc.returncode}): {detail}")
+
+                stdout_raw = proc.stdout
+                stdout_text = (
+                    stdout_raw.decode("utf-8", errors="replace")
+                    if isinstance(stdout_raw, (bytes, bytearray))
+                    else str(stdout_raw or "")
                 )
-            except FileNotFoundError as exc:
-                raise VisionReaderError(
-                    f"Offline OCR binary {eff_binary!r} is not installed."
-                ) from exc
-            except PermissionError as exc:
-                raise VisionReaderError(
-                    f"Offline OCR binary {eff_binary!r} is not executable."
-                ) from exc
-            except subprocess.TimeoutExpired as exc:
-                raise VisionReaderError(
-                    f"Offline OCR timed out after {eff_timeout:.1f}s."
-                ) from exc
-            except OSError as exc:
-                raise VisionReaderError(f"Offline OCR execution error: {exc}") from exc
-
-        proc = _invoke(eff_langs)
-        if proc.returncode != 0 and eff_langs != "eng":
-            stderr_str = (
-                proc.stderr.decode("utf-8", errors="replace")
-                if isinstance(proc.stderr, (bytes, bytearray))
-                else str(proc.stderr or "")
-            )
-            if _is_missing_traineddata_error(stderr_str):
-                warnings.append("ocr_language_fallback:eng")
-                proc = _invoke("eng")
-
-        if proc.returncode != 0:
-            stderr_str = (
-                proc.stderr.decode("utf-8", errors="replace")
-                if isinstance(proc.stderr, (bytes, bytearray))
-                else str(proc.stderr or "")
-            )
-            detail = sanitize_audit_text(stderr_str.strip(), max_length=160) or f"exit={proc.returncode}"
-            raise VisionReaderError(f"Offline OCR failed (exit {proc.returncode}): {detail}")
-
-        stdout_raw = proc.stdout
-        stdout_text = (
-            stdout_raw.decode("utf-8", errors="replace")
-            if isinstance(stdout_raw, (bytes, bytearray))
-            else str(stdout_raw or "")
-        )
+            finally:
+                try:
+                    os.unlink(tmp_leaf, dir_fd=dir_fd)
+                except OSError:
+                    pass
+        finally:
+            os.close(dir_fd)
 
     cleaned = stdout_text.replace("\x00", "").replace("\x0c", "\n").strip()
     if len(cleaned) > eff_max_chars:
@@ -1357,47 +1380,22 @@ class LocalVisionReader:
             max_chars=self.config.max_extracted_chars,
         )
 
-    def read_image(
+    def _process_validated_image(
         self,
-        source: Path | str | bytes,
+        image_bytes: bytes,
+        mime_type: str,
         *,
-        display_name: str | None = None,
-        session: AirlockSession | None = None,
-        policy_mode: ImagePolicyMode | None = None,
-        prompt: str | None = None,
-        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        domain: str | None = None,
+        display_name: str,
+        started: float,
+        eff_policy: ImagePolicyMode,
+        session: AirlockSession | None,
+        prompt: str | None,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None,
+        domain: str | None,
+        initial_warnings: Sequence[str] = (),
     ) -> ImageReadResult:
-        """Read one image locally (Vision -> OCR), scrub & Airlock-mask, or enforce policy."""
-        started = time.monotonic()
-        eff_policy = (
-            parse_image_policy_mode(policy_mode)
-            if policy_mode is not None
-            else self.config.policy_mode
-        )
-
-        # Load and validate bytes fail-closed (symlink/magic-byte/size checks).
-        if isinstance(source, (Path, str)):
-            target_path = Path(source)
-            eff_name = _sanitize_display_name(display_name or target_path.name)
-            image_bytes, mime_type = load_image_bytes_safe(
-                target_path,
-                max_image_bytes=self.config.max_image_bytes,
-            )
-        elif isinstance(source, (bytes, bytearray)):
-            image_bytes = bytes(source)
-            eff_name = _sanitize_display_name(display_name or "image")
-            if not image_bytes:
-                raise VisionSecurityError("Image payload is empty.")
-            if len(image_bytes) > self.config.max_image_bytes:
-                raise VisionSecurityError(
-                    f"Image payload exceeds max_image_bytes ({self.config.max_image_bytes})."
-                )
-            mime_type = detect_image_mime_type(image_bytes)
-        else:
-            raise ContractValidationError("source must be a Path, str, or bytes.")
-
-        warnings: list[str] = []
+        """Run shared VLM -> OCR -> Hard Safety Floor -> Airlock -> Policy pipeline."""
+        warnings: list[str] = list(initial_warnings)
         extracted_text = ""
         backend_used = "none"
         extraction_status: Literal["local_vision", "local_ocr"] | None = None
@@ -1470,7 +1468,7 @@ class LocalVisionReader:
             merged_removed = _merge_counts(hard_removed, mask_res.permanent_counts)
             elapsed_ms = (time.monotonic() - started) * 1000.0
             return ImageReadResult(
-                display_name=eff_name,
+                display_name=display_name,
                 mime_type=mime_type,
                 image_bytes_size=len(image_bytes),
                 status=extraction_status,
@@ -1492,7 +1490,7 @@ class LocalVisionReader:
         if eff_policy == "strict":
             warnings.append("image_blocked_strict_policy")
             return ImageReadResult(
-                display_name=eff_name,
+                display_name=display_name,
                 mime_type=mime_type,
                 image_bytes_size=len(image_bytes),
                 status="blocked",
@@ -1515,7 +1513,7 @@ class LocalVisionReader:
         if eff_policy == "balanced":
             warnings.append("raw_image_confirmation_required")
             return ImageReadResult(
-                display_name=eff_name,
+                display_name=display_name,
                 mime_type=mime_type,
                 image_bytes_size=len(image_bytes),
                 status="needs_confirmation",
@@ -1539,7 +1537,7 @@ class LocalVisionReader:
         warnings.append("raw_image_sent_fallback")
         data_uri = f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
         return ImageReadResult(
-            display_name=eff_name,
+            display_name=display_name,
             mime_type=mime_type,
             image_bytes_size=len(image_bytes),
             status="raw_passthrough",
@@ -1554,6 +1552,114 @@ class LocalVisionReader:
             elapsed_ms=elapsed_ms,
             warnings=tuple(warnings),
             error=None,
+        )
+
+    def read_image_bytes(
+        self,
+        data: bytes,
+        *,
+        display_name: str = "inline_image",
+        declared_mime_type: str | None = None,
+        session: AirlockSession | None = None,
+        vision_prompt: str | None = None,
+        max_image_bytes: int | None = None,
+        policy_mode: ImagePolicyMode | None = None,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        domain: str | None = None,
+    ) -> ImageReadResult:
+        """Read in-memory image bytes locally (Vision -> OCR), scrub & Airlock-mask, or enforce policy."""
+        started = time.monotonic()
+        eff_policy = (
+            parse_image_policy_mode(policy_mode)
+            if policy_mode is not None
+            else self.config.policy_mode
+        )
+        if not isinstance(data, (bytes, bytearray)):
+            raise ContractValidationError("data must be bytes.")
+        eff_limit = (
+            self.config.max_image_bytes
+            if max_image_bytes is None
+            else _require_int(max_image_bytes, "max_image_bytes", minimum=1)
+        )
+        image_bytes = bytes(data)
+        if not image_bytes:
+            raise VisionSecurityError("Image payload is empty.")
+        if len(image_bytes) > eff_limit:
+            raise VisionSecurityError(
+                f"Image payload exceeds max_image_bytes ({eff_limit})."
+            )
+        # Never trust declared_mime_type alone; always validate magic bytes fail-closed.
+        mime_type = detect_image_mime_type(image_bytes)
+        initial_warnings: list[str] = []
+        if declared_mime_type is not None:
+            if not isinstance(declared_mime_type, str):
+                raise ContractValidationError("declared_mime_type must be a string or None.")
+            norm_declared = declared_mime_type.strip().lower()
+            if norm_declared == "image/jpg":
+                norm_declared = "image/jpeg"
+            if norm_declared and norm_declared != mime_type:
+                initial_warnings.append("declared_mime_mismatch")
+        eff_name = _sanitize_display_name(display_name or "inline_image")
+        return self._process_validated_image(
+            image_bytes,
+            mime_type,
+            display_name=eff_name,
+            started=started,
+            eff_policy=eff_policy,
+            session=session,
+            prompt=vision_prompt,
+            known_entities=known_entities,
+            domain=domain,
+            initial_warnings=initial_warnings,
+        )
+
+    def read_image(
+        self,
+        source: Path | str | bytes,
+        *,
+        display_name: str | None = None,
+        session: AirlockSession | None = None,
+        policy_mode: ImagePolicyMode | None = None,
+        prompt: str | None = None,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        domain: str | None = None,
+    ) -> ImageReadResult:
+        """Read one image locally (Vision -> OCR), scrub & Airlock-mask, or enforce policy."""
+        if isinstance(source, (bytes, bytearray)):
+            return self.read_image_bytes(
+                bytes(source),
+                display_name=display_name or "image",
+                session=session,
+                vision_prompt=prompt,
+                policy_mode=policy_mode,
+                known_entities=known_entities,
+                domain=domain,
+            )
+        if not isinstance(source, (Path, str)):
+            raise ContractValidationError("source must be a Path, str, or bytes.")
+
+        started = time.monotonic()
+        eff_policy = (
+            parse_image_policy_mode(policy_mode)
+            if policy_mode is not None
+            else self.config.policy_mode
+        )
+        target_path = Path(source)
+        eff_name = _sanitize_display_name(display_name or target_path.name)
+        image_bytes, mime_type = load_image_bytes_safe(
+            target_path,
+            max_image_bytes=self.config.max_image_bytes,
+        )
+        return self._process_validated_image(
+            image_bytes,
+            mime_type,
+            display_name=eff_name,
+            started=started,
+            eff_policy=eff_policy,
+            session=session,
+            prompt=prompt,
+            known_entities=known_entities,
+            domain=domain,
         )
 
     def read_images(

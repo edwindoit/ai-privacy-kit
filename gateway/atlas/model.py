@@ -881,6 +881,38 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Offline OCR fallback requires `tesseract` installed locally"],
     },
     {
+        "id": "core/tool_restore.py",
+        "rel_path": "core/tool_restore.py",
+        "name": "Tool-Call & Multimodal Pass-Through + Safe Restore",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Zero-dependency default-deny tool sink classifier, shell egress and evasion guard, "
+            "JSON- and shell-quote-aware placeholder restoration engine, multimodal SSRF-free "
+            "base64 image interceptor, OpenAI/Anthropic protocol masker (preserving signed thinking "
+            "blocks), and bounded streaming tool-call aggregators."
+        ),
+        "inputs": [
+            "OpenAI & Anthropic request payloads (messages, tool schemas, inline base64 images)",
+            "Tool calls and SSE streaming deltas (`delta.tool_calls`, `input_json_delta`)",
+            "`AirlockSession` or generic masking/rehydration hooks, `ToolSinkPolicy`, and MCP provenance maps",
+        ],
+        "outputs": [
+            "`MaskedProtocolRequest` with unified `audit_texts`",
+            "Syntax-safe `ToolRestoreDecision` (metadata-only telemetry via `to_audit_dict()`)",
+            "Complete valid OpenAI/Anthropic SSE tool-call chunks",
+        ],
+        "guarantees": [
+            "Default-deny sink classifier restricts restoration to explicit local tools, safe local shell commands, or same-server MCP provenance",
+            "Strictly parses JSON and applies stateful POSIX shell-quote escaping; never restores Hard Safety Floor redaction markers",
+            "Blocks remote image URLs (zero SSRF), bounds base64 decoding pre-allocation, and never mutates signed Anthropic thinking blocks",
+            "Bounded streaming tool-call buffers fail closed on overflow or truncated streams without emitting half-restored JSON",
+        ],
+        "caveats": ["Wired into live HTTP/SSE proxy endpoints by Layer B; depends strictly on contracts, airlock, vision_reader, and telemetry"],
+    },
+    {
         "id": "core/web_search.py",
         "rel_path": "core/web_search.py",
         "name": "Privacy-Stripped Web Search & Minimizer",
