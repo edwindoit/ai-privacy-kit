@@ -1072,6 +1072,49 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Model upgrade promotions should check both single-turn and multi-turn group metrics"],
     },
     {
+        "id": "privacy_bench/span_corpus.py",
+        "rel_path": "privacy_bench/span_corpus.py",
+        "name": "Span-Level Gold Evaluation Corpus",
+        "layer": "bench_cli",
+        "subpackage": "privacy_bench",
+        "map_primary": False,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Provides ~200 curated 100% synthetic span-annotated test cases across 6 domains "
+            "(`en_prose`, `nl_prose`, `code_config`, `financial_ids`, `clinical_medical`, "
+            "`adversarial`) with programmatically verified exact character offsets and pure-clean "
+            "negative documents."
+        ),
+        "inputs": ["Optional domain or case-ID filters"],
+        "outputs": ["Frozen `SpanGoldCase` fixtures with verified `GoldSpan` offsets"],
+        "guarantees": [
+            "100% synthetic fixtures (RFC-2606 domains, MOD-97 IBANs, 11-proef BSNs, Luhn cards)",
+            "Inline annotation parser guarantees exact non-overlapping offsets with zero drift",
+        ],
+        "caveats": ["Expand synthetic edge cases honestly as new entity detectors or rules land"],
+    },
+    {
+        "id": "privacy_bench/span_eval.py",
+        "rel_path": "privacy_bench/span_eval.py",
+        "name": "Strict Span-Level Precision/Recall/F2 Evaluator",
+        "layer": "bench_cli",
+        "subpackage": "privacy_bench",
+        "map_primary": False,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Runs `AirlockSession` over the synthetic span corpus and scores exact `(start, end, label)` "
+            "matches while verifying masked text removal, penalizing partial overlaps as 1 FN + 1 FP, "
+            "recording label-mismatch confusion matrices, and reporting Hard-Floor vs Soft-NLP F2 and latency."
+        ),
+        "inputs": ["`SpanGoldCase` corpus", "Optional `AirlockConfig` and `EntityDetector`"],
+        "outputs": ["`SpanEvalReport` (per-class, group, per-domain, confusion matrix, latency, diagnostics)", "Monospace CLI table & JSON"],
+        "guarantees": [
+            "Zero partial-credit inflation: partial overlaps always count as 1 FN + 1 FP",
+            "Verifies masked output actually removed or replaced every matched span",
+        ],
+        "caveats": ["Strict span matching penalizes minor boundary differences transparently"],
+    },
+    {
         "id": "privacy_bench/cli.py",
         "rel_path": "privacy_bench/cli.py",
         "name": "Benchmark CLI",
@@ -1079,10 +1122,10 @@ COMPONENTS: list[dict[str, Any]] = [
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
-        "summary": "CLI for listing synthetic scenarios/pipelines, running offline `--mock` or live local/frontier benchmarks, and writing Markdown/JSON scorecards.",
-        "inputs": ["CLI flags (`--pipelines`, `--domains`, `--mock`, `--live-base-url`, `--json-out`, `--md-out`)"],
-        "outputs": ["Printed scorecard summary and optional saved reports"],
-        "guarantees": ["Enforces same-origin API key inheritance and supports offline `--mock` verification"],
+        "summary": "CLI for listing synthetic scenarios/pipelines, running offline `--mock` or live local/frontier benchmarks, writing Markdown/JSON scorecards, and running the `span-eval` CI gate.",
+        "inputs": ["CLI flags (`--pipelines`, `--domains`, `--mock`, `--live-base-url`, `--json-out`, `--md-out`) or `span-eval` gate flags"],
+        "outputs": ["Printed scorecard or span-eval table/JSON and CI gate exit status"],
+        "guarantees": ["Enforces same-origin API key inheritance, supports offline `--mock`, and fails non-zero when `span-eval` thresholds fail"],
         "caveats": ["Live evaluation requires an explicit endpoint configuration"],
     },
 

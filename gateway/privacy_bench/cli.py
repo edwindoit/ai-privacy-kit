@@ -21,6 +21,8 @@ from .runner import (
     save_scorecard_markdown,
 )
 from .scenarios import list_scenarios
+from .span_corpus import SPAN_DOMAINS
+from .span_eval import evaluate_span_corpus, render_span_eval_table
 
 
 def _endpoint_origin(url: str) -> tuple[str, str, int] | None:
@@ -70,7 +72,16 @@ def _split_csv_args(values: Sequence[str] | None) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python3 -m gateway.privacy_bench",
-        description="100% synthetic Adversarial Privacy & Utility Benchmark Harness.",
+        description=(
+            "100% synthetic Adversarial Privacy & Utility Benchmark Harness "
+            "(use the 'span-eval' subcommand for strict span-level Precision/Recall/F1/F2 & CI gate)."
+        ),
+        epilog=(
+            "Subcommands:\n"
+            "  span-eval   Run strict span-level pseudonymization benchmark & CI gate "
+            "(see 'python3 -m gateway.privacy_bench span-eval --help')."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "--pipelines",
@@ -195,9 +206,106 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
+def build_span_eval_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python3 -m gateway.privacy_bench span-eval",
+        description="Strict span-level Precision / Recall / F1 / F2 pseudonymization benchmark & CI gate.",
+    )
+    p.add_argument(
+        "--domain",
+        "--domains",
+        dest="domains",
+        action="append",
+        default=None,
+        help=(
+            f"Optional domain filter (comma-separated or repeatable). "
+            f"Valid: {', '.join(SPAN_DOMAINS)}."
+        ),
+    )
+    p.add_argument(
+        "--json",
+        dest="stdout_json",
+        action="store_true",
+        help="Print structured JSON report to stdout instead of monospace table.",
+    )
+    p.add_argument(
+        "--min-hard-recall",
+        type=float,
+        default=0.995,
+        help="Minimum required micro Recall on Hard-Floor classes (default: 0.995).",
+    )
+    p.add_argument(
+        "--min-hard-precision",
+        type=float,
+        default=None,
+        help="Optional minimum required micro Precision on Hard-Floor classes.",
+    )
+    p.add_argument(
+        "--min-f2",
+        type=float,
+        default=0.85,
+        help="Minimum required overall micro F2 score (default: 0.85).",
+    )
+    return p
+
+
+def _run_span_eval_cli(argv: Sequence[str]) -> int:
+    parser = build_span_eval_parser()
     args = parser.parse_args(argv)
+    domains = _split_csv_args(args.domains) or None
+
+    try:
+        report = evaluate_span_corpus(domains=domains)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    failures: list[str] = []
+    if report.hard_floor.support > 0 and report.hard_floor.recall < args.min_hard_recall:
+        failures.append(
+            f"hard_floor recall {report.hard_floor.recall:.4f} < --min-hard-recall {args.min_hard_recall:.4f}"
+        )
+    if (
+        args.min_hard_precision is not None
+        and (report.hard_floor.tp + report.hard_floor.fp) > 0
+        and report.hard_floor.precision < args.min_hard_precision
+    ):
+        failures.append(
+            f"hard_floor precision {report.hard_floor.precision:.4f} < --min-hard-precision {args.min_hard_precision:.4f}"
+        )
+    if report.overall.support > 0 and report.overall.f2 < args.min_f2:
+        failures.append(
+            f"overall F2 {report.overall.f2:.4f} < --min-f2 {args.min_f2:.4f}"
+        )
+
+    if args.stdout_json:
+        payload = report.to_dict()
+        payload["gate"] = {
+            "passed": len(failures) == 0,
+            "min_hard_recall": args.min_hard_recall,
+            "min_hard_precision": args.min_hard_precision,
+            "min_f2": args.min_f2,
+            "leak_guard_blocked_count": len(report.leak_guard_blocked_cases),
+            "failures": failures,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(render_span_eval_table(report), end="")
+
+    if failures:
+        for msg in failures:
+            print(f"GATE FAILED: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "span-eval":
+        return _run_span_eval_cli(raw_argv[1:])
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
 
     if args.list_pipelines:
         for name in ALL_PIPELINE_NAMES:
