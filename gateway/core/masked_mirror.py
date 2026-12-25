@@ -58,7 +58,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
 from .airlock import (
     AirlockConfig,
@@ -2434,8 +2434,12 @@ _STORE_LOCK_FILENAME = ".pseudonym_store.lock"
 _STORE_LOCK_LOCAL = threading.local()
 
 
+class _StoreLockBusyError(MirrorConflictError):
+    """Internal sentinel raised when non-blocking store lock acquisition sees an active holder."""
+
+
 @contextlib.contextmanager
-def _pseudonym_store_lock(state_dir: Path | str) -> Iterator[None]:
+def _pseudonym_store_lock(state_dir: Path | str, *, blocking: bool = True) -> Iterator[None]:
     """Acquire a re-entrant per-state_dir exclusive advisory `fcntl.flock` (`0600`, `O_NOFOLLOW`)."""
     sdir = Path(state_dir)
     reject_symlinks(sdir, error_cls=MirrorSecurityError, label="state_dir")
@@ -2480,7 +2484,17 @@ def _pseudonym_store_lock(state_dir: Path | str) -> Iterator[None]:
             raise MirrorSecurityError(f"Refusing non-regular {_STORE_LOCK_FILENAME}.")
         os.fchmod(fd, 0o600)
         if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            lock_op = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, lock_op)
+            except BlockingIOError as exc:
+                raise _StoreLockBusyError("Pseudonym store lock is currently held by another turn.") from exc
+            except OSError as exc:
+                if not blocking and exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise _StoreLockBusyError(
+                        "Pseudonym store lock is currently held by another turn."
+                    ) from exc
+                raise
         held[lock_key] = 1
         try:
             yield
@@ -2570,6 +2584,8 @@ def _normalize_manifest_dict(
 
     created = str(data.get("created_at") or utc_now_iso())
     updated = str(data.get("updated_at") or created)
+    rot_raw = data.get("rotated_at")
+    rotated = str(rot_raw).strip() if isinstance(rot_raw, str) and rot_raw.strip() else None
     return {
         "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
         "project_id": file_pid,
@@ -2579,6 +2595,7 @@ def _normalize_manifest_dict(
         "strict_excluded_count": strict_count,
         "created_at": created,
         "updated_at": updated,
+        "rotated_at": rotated,
     }
 
 
@@ -2626,6 +2643,7 @@ class ProjectPseudonymStore:
         self.session_nonce: str = secrets.token_hex(6)
         self.created_at: str = now
         self.updated_at: str = now
+        self.rotated_at: str | None = None
         self.needs_full_rebuild: bool = False
         self.base_commit_sha: str | None = None
         self.policy_fingerprint: str | None = None
@@ -2760,13 +2778,112 @@ class ProjectPseudonymStore:
             vault=seeded_vault,
         )
 
+    def prune_orphaned_entities(
+        self,
+        *,
+        mirror_root: Path | str | None = None,
+        active_tokens: Iterable[str] | None = None,
+    ) -> int:
+        """Drop mappings for entities, paths, and stems no longer present in any tracked file.
+
+        Returns the number of orphaned entity mappings removed from the pseudonym vault.
+        """
+        tracked_real = set(self.file_manifest.keys())
+
+        # 1. Prune orphaned relpath mappings not in tracked file_manifest.
+        for orphan_real in [
+            r for r in list(self.real_relpath_to_mirror_relpath.keys()) if r not in tracked_real
+        ]:
+            old_mir = self.real_relpath_to_mirror_relpath.pop(orphan_real, None)
+            if old_mir is not None:
+                self.mirror_relpath_to_real_relpath.pop(old_mir, None)
+        for orphan_mir, mapped_real in list(self.mirror_relpath_to_real_relpath.items()):
+            if mapped_real not in tracked_real:
+                self.mirror_relpath_to_real_relpath.pop(orphan_mir, None)
+
+        # 2. Prune orphaned stem mappings whose real stem does not belong to any tracked file.
+        tracked_stems = {Path(rel).stem for rel in tracked_real if Path(rel).stem}
+        for orphan_stem in [
+            s for s in list(self.real_stem_to_mirror_stem.keys()) if s not in tracked_stems
+        ]:
+            old_mstem = self.real_stem_to_mirror_stem.pop(orphan_stem, None)
+            if old_mstem is not None:
+                self.mirror_stem_to_real_stem.pop(old_mstem, None)
+        for orphan_mstem, mapped_rstem in list(self.mirror_stem_to_real_stem.items()):
+            if mapped_rstem not in tracked_stems:
+                self.mirror_stem_to_real_stem.pop(orphan_mstem, None)
+
+        # 3. Determine active entity masks and prune unused mappings from `_vault`.
+        all_masks = list(self._vault.mask_to_real.keys())
+        if not all_masks:
+            return 0
+
+        if active_tokens is not None:
+            active_set = set(active_tokens)
+            orphans = [m for m in all_masks if m not in active_set]
+            removed = self._vault.remove_masks(orphans)
+            if removed:
+                self.updated_at = utc_now_iso()
+            return removed
+
+        if not tracked_real:
+            removed = self._vault.remove_masks(all_masks)
+            if removed:
+                self.updated_at = utc_now_iso()
+            return removed
+
+        if mirror_root is None:
+            return 0
+
+        mroot = Path(mirror_root)
+        reject_symlinks(mroot, error_cls=MirrorSecurityError, label="mirror_root")
+
+        corpus_parts: list[str] = []
+        corpus_parts.extend(self.real_relpath_to_mirror_relpath.values())
+        corpus_parts.extend(self.real_stem_to_mirror_stem.values())
+
+        for rel, meta in self.file_manifest.items():
+            if not isinstance(meta, Mapping) or bool(meta.get("excluded_strict", False)):
+                continue
+            mir_rel = meta.get("mirror_relpath") or self.real_relpath_to_mirror_relpath.get(rel)
+            if not isinstance(mir_rel, str) or not mir_rel:
+                continue
+            mir_path = mroot / mir_rel
+            try:
+                raw_bytes = _read_regular_file_nofollow(
+                    mir_path,
+                    max_bytes=DEFAULT_MAX_FILE_BYTES,
+                    label=f"prune scan {mir_rel}",
+                )
+            except (FileNotFoundError, MirrorSecurityError):
+                continue
+            try:
+                corpus_parts.append(raw_bytes.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+
+        combined = "\n".join(corpus_parts)
+        orphans = []
+        for mask in all_masks:
+            if mask in combined:
+                continue
+            if mask.startswith("<<") and mask.endswith(">>") and mask[2:-2] in combined:
+                continue
+            orphans.append(mask)
+
+        removed = self._vault.remove_masks(orphans)
+        if removed:
+            self.updated_at = utc_now_iso()
+        return removed
+
     def rotate(
         self,
         *,
         airlock_mode: AirlockMode | None = None,
         save: bool = True,
+        rotated_at: str | None = None,
     ) -> int:
-        """Increment generation, mint a fresh session_nonce, clear mappings, and require full rebuild."""
+        """Increment generation, mint a fresh session_nonce, prune/clear mappings, and require full rebuild."""
         if airlock_mode is not None:
             if airlock_mode not in ("typed_token", "plausible_surrogate"):
                 raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
@@ -2777,17 +2894,24 @@ class ProjectPseudonymStore:
         while new_nonce == old_nonce:
             new_nonce = secrets.token_hex(6)
 
+        rot_ts = (
+            rotated_at.strip()
+            if isinstance(rotated_at, str) and rotated_at.strip()
+            else utc_now_iso()
+        )
         self.generation += 1
         self.session_nonce = new_nonce
-        self.updated_at = utc_now_iso()
+        self.rotated_at = rot_ts
+        self.updated_at = rot_ts
         self.needs_full_rebuild = True
         self.policy_fingerprint = None
+        self.file_manifest.clear()
+        self.prune_orphaned_entities()
         self._vault = self._new_empty_vault()
         self.real_relpath_to_mirror_relpath.clear()
         self.mirror_relpath_to_real_relpath.clear()
         self.real_stem_to_mirror_stem.clear()
         self.mirror_stem_to_real_stem.clear()
-        self.file_manifest.clear()
 
         if save:
             self.save()
@@ -2800,7 +2924,7 @@ class ProjectPseudonymStore:
             for meta in self.file_manifest.values()
             if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False))
         )
-        return {
+        manifest_obj: dict[str, Any] = {
             "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
             "project_id": self.project_id,
             "generation": self.generation,
@@ -2810,6 +2934,9 @@ class ProjectPseudonymStore:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.rotated_at is not None:
+            manifest_obj["rotated_at"] = self.rotated_at
+        return manifest_obj
 
     def to_secret_payload_dict(self) -> dict[str, Any]:
         """Return full AEAD-authenticated secret payload persisted inside `pseudonym_map.enc`."""
@@ -2822,6 +2949,7 @@ class ProjectPseudonymStore:
             "generation": self.generation,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "rotated_at": self.rotated_at,
             "needs_full_rebuild": self.needs_full_rebuild,
             "base_commit_sha": self.base_commit_sha,
             "policy_fingerprint": self.policy_fingerprint,
@@ -3008,6 +3136,8 @@ class ProjectPseudonymStore:
 
         store.created_at = str(data.get("created_at") or utc_now_iso())
         store.updated_at = str(data.get("updated_at") or store.created_at)
+        rot_raw = data.get("rotated_at")
+        store.rotated_at = str(rot_raw).strip() if isinstance(rot_raw, str) and rot_raw.strip() else None
         store.needs_full_rebuild = bool(data.get("needs_full_rebuild", False))
         base_sha = data.get("base_commit_sha")
         store.base_commit_sha = str(base_sha).strip() if isinstance(base_sha, str) and base_sha.strip() else None
@@ -4200,6 +4330,8 @@ def sync_project_mirror(
     config: ProjectMirrorConfig,
     *,
     force_full: bool = False,
+    force_full_rebuild: bool = False,
+    prune_orphaned: bool = False,
     live_files: Mapping[str, str] | None = None,
     encrypt_at_rest: bool = False,
     keystore: MirrorKeyStore | None = None,
@@ -4225,7 +4357,7 @@ def sync_project_mirror(
     has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
     policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
 
-    effective_force = bool(force_full or store.needs_full_rebuild)
+    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild)
     purge_git_history = bool(store.needs_full_rebuild)
 
     if config.mode == "ephemeral":
@@ -4610,6 +4742,8 @@ def sync_project_mirror(
 
     # 7. Persist updated vault mappings, manifest, policy_fingerprint, and base_commit_sha atomically.
     store.sync_from_vault(session.vault)
+    if prune_orphaned:
+        store.prune_orphaned_entities(mirror_root=config.mirror_root)
     store.needs_full_rebuild = False
     store.base_commit_sha = commit_sha
     store.policy_fingerprint = cur_policy_fp
@@ -4732,6 +4866,142 @@ def count_mirror_git_pending_changes(
             continue
         count += 1
     return count
+
+
+def _parse_iso_utc(raw: str) -> datetime:
+    cleaned = str(raw or "").strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def rotate_project_mirror_if_due(
+    config: ProjectMirrorConfig,
+    *,
+    rotation_days: int,
+    keystore: MirrorKeyStore | None = None,
+    force: bool = False,
+    now: datetime | None = None,
+    aead_cls: Any | None = None,
+) -> dict[str, Any]:
+    """Rotate a project's persistent mirror pseudonym store when due and strictly idle.
+
+    - Checks `mirror_manifest.json` (`rotated_at` / `created_at`) WITHOUT decrypting the
+      secret pseudonym map when not due or when `rotation_days <= 0`.
+    - Skips cleanly if uncommitted/pending diffs exist in `mirror_root` or if the store
+      lock is held by an active turn (`{"rotated": False, "reason": "pending_diffs"}`).
+    - When due and idle: acquires `_pseudonym_store_lock`, preserves `encrypt_at_rest` +
+      `keystore`, mints a fresh nonce via `store.rotate()`, rebuilds the mirror via
+      `sync_project_mirror(..., force_full_rebuild=True, keystore=keystore)`, and returns
+      a strictly metadata-only summary.
+    """
+    if isinstance(rotation_days, bool) or not isinstance(rotation_days, int):
+        raise ContractValidationError("rotation_days must be an integer.")
+    if not isinstance(force, bool):
+        raise ContractValidationError("force must be a bool.")
+
+    if rotation_days <= 0 and not force:
+        return {"rotated": False, "reason": "manual_only"}
+
+    ref_now = (
+        now.replace(tzinfo=timezone.utc)
+        if (now is not None and now.tzinfo is None)
+        else (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
+    )
+
+    try:
+        manifest = ProjectPseudonymStore.load_manifest(
+            config.state_dir,
+            project_id=config.project_id,
+        )
+    except FileNotFoundError:
+        return {"rotated": False, "reason": "not_initialized"}
+
+    anchor_iso = manifest.get("rotated_at") or manifest.get("created_at")
+    if not anchor_iso:
+        return {"rotated": False, "reason": "not_initialized"}
+    try:
+        anchor_dt = _parse_iso_utc(str(anchor_iso))
+    except ValueError as exc:
+        raise MirrorConflictError(f"Invalid manifest timestamp in mirror_manifest.json: {exc}") from exc
+
+    age_days = max(0.0, (ref_now - anchor_dt).total_seconds() / 86400.0)
+    if not force and age_days < float(rotation_days):
+        return {
+            "rotated": False,
+            "reason": "not_due",
+            "age_days": round(age_days, 4),
+        }
+
+    # Pre-lock fast idle check via git status (zero decryption).
+    pending_before = count_mirror_git_pending_changes(config.mirror_root)
+    if pending_before is None:
+        return {"rotated": False, "reason": "not_initialized"}
+    if pending_before > 0:
+        return {
+            "rotated": False,
+            "reason": "pending_diffs",
+            "pending_changes": pending_before,
+        }
+
+    try:
+        with _pseudonym_store_lock(config.state_dir, blocking=False):
+            # Re-verify pending diffs under the lock to prevent TOCTOU races with active turns.
+            pending_locked = count_mirror_git_pending_changes(config.mirror_root)
+            if pending_locked is None:
+                return {"rotated": False, "reason": "not_initialized"}
+            if pending_locked > 0:
+                return {
+                    "rotated": False,
+                    "reason": "pending_diffs",
+                    "pending_changes": pending_locked,
+                }
+
+            store = ProjectPseudonymStore.load(
+                config.state_dir,
+                project_id=config.project_id,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
+            old_generation = store.generation
+            was_encrypted = bool(store.encrypt_at_rest)
+            old_real_entities = set(store.real_to_mask.keys())
+            rotated_iso = ref_now.isoformat().replace("+00:00", "Z")
+
+            new_generation = store.rotate(save=True, rotated_at=rotated_iso)
+            sync_res = sync_project_mirror(
+                config,
+                force_full_rebuild=True,
+                encrypt_at_rest=was_encrypted,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
+            refreshed = ProjectPseudonymStore.load(
+                config.state_dir,
+                project_id=config.project_id,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
+            pruned_entities = len(old_real_entities - set(refreshed.real_to_mask.keys()))
+
+            return {
+                "rotated": True,
+                "project_id": config.project_id,
+                "old_generation": old_generation,
+                "new_generation": new_generation,
+                "pruned_entities": pruned_entities,
+                "encrypted": was_encrypted,
+                "synced_files": sync_res.synced_files,
+            }
+    except _StoreLockBusyError:
+        return {
+            "rotated": False,
+            "reason": "pending_diffs",
+            "lock_busy": True,
+        }
 
 
 def inspect_mirror_diff(
@@ -6220,6 +6490,9 @@ def onboard_project_mirror(
     extra_exclude_globs: Sequence[str] = (),
     live_files: Mapping[str, str] | None = None,
     verify_sandbox: bool = True,
+    encrypt_at_rest: bool = False,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
 ) -> MirrorOnboardReport:
     """Standard one-step onboarding routine to wrap any local repo or Obsidian vault in a masked mirror."""
     src_path = Path(source_root).expanduser()
@@ -6250,7 +6523,14 @@ def onboard_project_mirror(
         extra_exclude_globs=tuple(extra_exclude_globs),
     )
 
-    sync_res = sync_project_mirror(cfg, force_full=False, live_files=live_files)
+    sync_res = sync_project_mirror(
+        cfg,
+        force_full=False,
+        live_files=live_files,
+        encrypt_at_rest=encrypt_at_rest,
+        keystore=keystore,
+        aead_cls=aead_cls,
+    )
 
     sandbox_verified = False
     sandbox_note = "disabled by caller"
@@ -7208,6 +7488,8 @@ def stage_mirror_diff_as_proposal(
     store: StagedProposalStore,
     proposal_id: str | None = None,
     session_edited_files: Mapping[str, Sequence[str]] | Sequence[str] | None = None,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
 ) -> StagedProposal | None:
     """Inspect mirror diffs across `project_configs` and persist a `StagedProposal` when >= 1 file changed."""
     if not isinstance(store, StagedProposalStore):
@@ -7220,7 +7502,7 @@ def stage_mirror_diff_as_proposal(
 
     for map_key in sorted(project_configs.keys()):
         cfg = project_configs[map_key]
-        report = inspect_mirror_diff(cfg)
+        report = inspect_mirror_diff(cfg, keystore=keystore, aead_cls=aead_cls)
 
         proj_allowed: set[str] | None = None
         if per_proj_filter is not None:
@@ -7320,12 +7602,17 @@ def stage_mirror_diff_as_proposal(
     return proposal
 
 
+stage_mirror_proposal = stage_mirror_diff_as_proposal
+
+
 def apply_staged_proposal(
     proposal: StagedProposal,
     project_configs: Mapping[str, ProjectMirrorConfig],
     *,
     selected_paths: Sequence[str] | None = None,
     force_conflicts: bool = False,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
 ) -> dict[str, MirrorApplyResult]:
     """Re-verify `base_source_sha256` against real disk and atomically apply a `StagedProposal`."""
     if not isinstance(proposal, StagedProposal):
@@ -7351,7 +7638,12 @@ def apply_staged_proposal(
 
         pstore: ProjectPseudonymStore | None = None
         try:
-            pstore = ProjectPseudonymStore.load(cfg.state_dir, project_id=cfg.project_id)
+            pstore = ProjectPseudonymStore.load(
+                cfg.state_dir,
+                project_id=cfg.project_id,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
         except FileNotFoundError:
             pstore = None
 
@@ -7464,7 +7756,12 @@ def apply_staged_proposal(
 
         resync_result: MirrorSyncResult | None = None
         if (applied_files or deleted_files) and (cfg.mirror_root / ".git").is_dir():
-            resync_result = sync_project_mirror(cfg, force_full=False)
+            resync_result = sync_project_mirror(
+                cfg,
+                force_full=False,
+                keystore=keystore,
+                aead_cls=aead_cls,
+            )
 
         results[pid] = MirrorApplyResult(
             project_id=cfg.project_id,
@@ -7582,7 +7879,9 @@ __all__ = [
     "onboard_project_mirror",
     "reoverlay_staged_proposal",
     "resolve_strict_override",
+    "rotate_project_mirror_if_due",
     "run_in_masked_sandbox",
     "stage_mirror_diff_as_proposal",
+    "stage_mirror_proposal",
     "sync_project_mirror",
 ]

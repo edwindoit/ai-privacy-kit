@@ -95,6 +95,14 @@ _ENTITY_PRIORITY: dict[str, int] = {
 TYPED_TOKEN_RE = re.compile(
     r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>"
 )
+_TYPED_TOKEN_PARTS_RE = re.compile(
+    r"^<<(PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_([0-9a-f]{6,16})_([1-9]\d{0,4})>>$"
+)
+
+RANDOM_ENTITY_ID_MIN = 1000
+RANDOM_ENTITY_ID_MAX = 99999
+RANDOM_ENTITY_ID_SPAN = RANDOM_ENTITY_ID_MAX - RANDOM_ENTITY_ID_MIN + 1  # 99,000
+_RANDOM_ENTITY_ID_SATURATION_THRESHOLD = 90000
 
 VAULT_FILE_MAGIC = b"OAV1"
 MIRROR_AEAD_MAGIC = b"APKM1"
@@ -1797,6 +1805,8 @@ class SessionVault:
         self._mask_to_real: dict[str, str] = {}
         self._real_to_label: dict[str, str] = {}
         self._counters: dict[str, int] = {}
+        # Tracks CSPRNG random numeric IDs (1000..99999) drawn without replacement per label.
+        self._used_ids: dict[str, set[int]] = {}
         # Real literals observed unmasked in clinical turns (surrogates must never collide/overwrite).
         self._reserved_literals: set[str] = set()
 
@@ -1918,6 +1928,42 @@ class SessionVault:
                 cand = f"{label[:4].lower()}_{tag}_{idx}"[:MAX_MASK_LEN]
             return cand
 
+    def _allocate_random_id_locked(self, label: str) -> int:
+        """Draw a CSPRNG non-sequential numeric ID in 1000..99999 without replacement."""
+        used = self._used_ids.setdefault(label, set())
+        if len(used) >= RANDOM_ENTITY_ID_SPAN:
+            raise AirlockSecurityError(
+                f"SessionVault random ID space exhausted for label {label!r}; rotate session."
+            )
+        if len(used) >= _RANDOM_ENTITY_ID_SATURATION_THRESHOLD:
+            remaining = [
+                n for n in range(RANDOM_ENTITY_ID_MIN, RANDOM_ENTITY_ID_MAX + 1) if n not in used
+            ]
+            if not remaining:
+                raise AirlockSecurityError(
+                    f"SessionVault random ID space exhausted for label {label!r}; rotate session."
+                )
+            cand = remaining[secrets.randbelow(len(remaining))]
+            used.add(cand)
+            return cand
+
+        for _ in range(128):
+            cand = secrets.randbelow(RANDOM_ENTITY_ID_SPAN) + RANDOM_ENTITY_ID_MIN
+            if cand not in used:
+                used.add(cand)
+                return cand
+
+        remaining = [
+            n for n in range(RANDOM_ENTITY_ID_MIN, RANDOM_ENTITY_ID_MAX + 1) if n not in used
+        ]
+        if not remaining:
+            raise AirlockSecurityError(
+                f"SessionVault random ID space exhausted for label {label!r}; rotate session."
+            )
+        cand = remaining[secrets.randbelow(len(remaining))]
+        used.add(cand)
+        return cand
+
     def get_or_create(self, raw_value: str, label: str) -> str:
         """Bind `raw_value` to a bijective session-scoped mask (or return existing mask)."""
         if label not in _ENTITY_PRIORITY:
@@ -1931,13 +1977,15 @@ class SessionVault:
                 return self._real_to_mask[val]
 
             while True:
-                idx = self._counters.get(label, 0) + 1
-                self._counters[label] = idx
                 if self.mode == "typed_token":
+                    idx = self._allocate_random_id_locked(label)
+                    self._counters[label] = self._counters.get(label, 0) + 1
                     mask = f"<<{label}_{self.session_nonce}_{idx}>>"
                     if len(mask) > MAX_MASK_LEN:
                         mask = f"<<{label[:4]}_{self.session_nonce}_{idx}>>"[:MAX_MASK_LEN]
                 else:
+                    idx = self._counters.get(label, 0) + 1
+                    self._counters[label] = idx
                     mask = self._generate_surrogate(label, idx, val)
                 # Enforce strict bijection AND never mint a surrogate that contains the real value verbatim.
                 if (
@@ -1953,6 +2001,25 @@ class SessionVault:
             self._mask_to_real[mask] = val
             self._real_to_label[val] = label
             return mask
+
+    def remove_masks(self, masks: Iterable[str]) -> int:
+        """Remove a set of orphaned masks while preserving strict bijective invariants."""
+        removed = 0
+        with self._lock:
+            for mask in masks:
+                real_val = self._mask_to_real.pop(mask, None)
+                if real_val is None:
+                    continue
+                self._real_to_mask.pop(real_val, None)
+                self._real_to_label.pop(real_val, None)
+                m = _TYPED_TOKEN_PARTS_RE.fullmatch(mask)
+                if m is not None and m.group(2) == self.session_nonce:
+                    num = int(m.group(3))
+                    used_set = self._used_ids.get(m.group(1))
+                    if used_set is not None:
+                        used_set.discard(num)
+                removed += 1
+        return removed
 
     def lookup_real(self, mask: str) -> str | None:
         with self._lock:
@@ -2005,6 +2072,13 @@ class SessionVault:
         vault._mask_to_real = m2r
         vault._real_to_label = dict(data.get("real_to_label", {}))
         vault._counters = {str(k): int(v) for k, v in dict(data.get("counters", {})).items()}
+        vault._used_ids = {}
+        for mask_val in m2r:
+            m = _TYPED_TOKEN_PARTS_RE.fullmatch(mask_val)
+            if m is not None and m.group(2) == vault.session_nonce:
+                num = int(m.group(3))
+                if RANDOM_ENTITY_ID_MIN <= num <= RANDOM_ENTITY_ID_MAX:
+                    vault._used_ids.setdefault(m.group(1), set()).add(num)
         vault._reserved_literals = {
             str(x) for x in (data.get("reserved_literals") or ()) if isinstance(x, str) and x
         }

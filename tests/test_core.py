@@ -89,6 +89,7 @@ TRACK_A_MODULES = (
     "browser_agent",
     "desktop_agent",
     "keystore",
+    "wire_remap",
 )
 
 
@@ -98,6 +99,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
     def test_core_modules_form_strict_acyclic_dag(self) -> None:
         allowed_internal_deps: dict[str, set[str]] = {
             "contracts": set(),
+            "wire_remap": set(),
             "egress": {"contracts"},
             "keystore": {"contracts", "telemetry"},
             "router": {"contracts", "egress"},
@@ -110,11 +112,13 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "contracts",
                 "control_center",
                 "desktop_agent",
+                "keystore",
                 "masked_mirror",
                 "schema_exec",
                 "telemetry",
                 "vision_reader",
                 "web_search",
+                "wire_remap",
             },
             "reconciler_review": {"contracts", "egress", "vault_index"},
             "rules_inheritance": {"airlock", "contracts", "masked_mirror", "telemetry"},
@@ -122,11 +126,13 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "airlock",
                 "contracts",
                 "desktop_agent",
+                "keystore",
                 "masked_mirror",
                 "rules_inheritance",
                 "schema_exec",
                 "telemetry",
                 "web_search",
+                "wire_remap",
             },
             "vision_reader": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
             "web_search": {"airlock", "contracts", "egress", "telemetry", "vault_index"},
@@ -151,6 +157,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "vault_index",
                 "vision_reader",
                 "web_search",
+                "wire_remap",
             },
         }
         for mod_name in TRACK_A_MODULES:

@@ -88,6 +88,7 @@ from .desktop_agent import (
     sanitize_desktop_snapshot,
     validate_desktop_app,
 )
+from .keystore import MirrorKeyStore
 from .masked_mirror import (
     MirrorSecurityError,
     ProjectMirrorConfig,
@@ -138,6 +139,7 @@ from .web_search import (
     _validate_public_page_url,
     minimize_search_query,
 )
+from .wire_remap import WireTokenRemapper
 
 
 # ---------------------------------------------------------------------------
@@ -1978,6 +1980,9 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings | None = None,
         settings_provider: Callable[[], ControlCenterSettings] | None = None,
         airlock_session: AirlockSession | None = None,
+        wire_remapper: WireTokenRemapper | None = None,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
         mask_fn: Callable[[str], tuple[str, Mapping[str, int]] | str] | None = None,
         leak_guard_fn: Callable[[str], None] | None = None,
         on_shield_event: Callable[[dict[str, Any]], Any] | None = None,
@@ -2024,6 +2029,9 @@ class PrivacyMcpHandlers:
         self._static_settings = settings if settings is not None else ControlCenterSettings()
         self._settings_provider = settings_provider
         self._injected_session = airlock_session
+        self._wire_remapper = wire_remapper
+        self._keystore = keystore
+        self._aead_cls = aead_cls
         self._mask_fn = mask_fn
         self._leak_guard_fn = leak_guard_fn
         self._on_shield_event = on_shield_event
@@ -2071,6 +2079,14 @@ class PrivacyMcpHandlers:
         self._cached_session: AirlockSession | None = None
         self._cached_session_key: tuple[Any, ...] | None = None
         self._workspace_stores: dict[str, ProjectPseudonymStore] = {}
+        if self._wire_remapper is not None and self._injected_session is not None:
+            inj_nonce = self._injected_session.vault.session_nonce
+            if inj_nonce and inj_nonce != self._wire_remapper.wire_nonce:
+                self._wire_remapper.register_disk_nonce(inj_nonce)
+
+    @property
+    def wire_remapper(self) -> WireTokenRemapper | None:
+        return self._wire_remapper
 
     @property
     def proposed_actions(self) -> tuple[McpProposedAction, ...]:
@@ -2159,10 +2175,22 @@ class PrivacyMcpHandlers:
                 vault=self._shared_vault,
             )
             self._cached_session_key = key
+            if self._wire_remapper is not None:
+                v_nonce = self._shared_vault.session_nonce
+                if v_nonce and v_nonce != self._wire_remapper.wire_nonce:
+                    self._wire_remapper.register_disk_nonce(v_nonce)
             return self._cached_session
+
+    def _apply_wire_outbound(self, text: str) -> str:
+        if self._wire_remapper is None or not text:
+            return text
+        return self._wire_remapper.remap_outbound(text)
 
     def _load_workspace_store(self, ws: _WorkspaceEntry) -> ProjectPseudonymStore | None:
         if ws.store is not None:
+            if self._wire_remapper is not None and ws.store.session_nonce:
+                if ws.store.session_nonce != self._wire_remapper.wire_nonce:
+                    self._wire_remapper.register_disk_nonce(ws.store.session_nonce)
             return ws.store
         with self._lock:
             cached = self._workspace_stores.get(ws.name)
@@ -2170,10 +2198,20 @@ class PrivacyMcpHandlers:
                 return cached
         if ws.state_dir is None:
             return None
-        store_path = ws.state_dir / "pseudonym_map.json"
-        if not store_path.exists():
+        json_path = ws.state_dir / ProjectPseudonymStore.FILENAME
+        enc_path = ws.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME
+        if not json_path.exists() and not enc_path.exists():
             return None
-        loaded = ProjectPseudonymStore.load(ws.state_dir)
+        expected_pid = ws.config.project_id if ws.config is not None else None
+        loaded = ProjectPseudonymStore.load(
+            ws.state_dir,
+            project_id=expected_pid,
+            keystore=self._keystore,
+            aead_cls=self._aead_cls,
+        )
+        if self._wire_remapper is not None and loaded.session_nonce:
+            if loaded.session_nonce != self._wire_remapper.wire_nonce:
+                self._wire_remapper.register_disk_nonce(loaded.session_nonce)
         with self._lock:
             self._workspace_stores[ws.name] = loaded
         return loaded
@@ -2192,9 +2230,10 @@ class PrivacyMcpHandlers:
     def _rehydrate_local_str(self, text: str, settings: ControlCenterSettings) -> str:
         if not text:
             return ""
+        cur = self._wire_remapper.remap_inbound(text) if self._wire_remapper is not None else text
         with self._session_lock:
             sess = self._get_airlock_session(settings)
-            restored = sess.rehydrate(text)
+            restored = sess.rehydrate(cur)
         for store in self._all_loaded_stores():
             for mask_tok, real_val in sorted(
                 store.mask_to_real.items(), key=lambda kv: len(kv[0]), reverse=True
@@ -2496,7 +2535,9 @@ class PrivacyMcpHandlers:
                     except AirlockSecurityError:
                         clean_extra[str(k)] = "[redacted]"
 
-        payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
+        payload_text = self._apply_wire_outbound(
+            _structured_policy_error_json(error_code, safe_msg, safe_rem, **clean_extra)
+        )
         err_status, err_blocked = _classify_tool_call_status(ok=False, error_code=error_code)
         self._emit_shield_event(
             tool_name=tool_name,
@@ -2654,7 +2695,8 @@ class PrivacyMcpHandlers:
         bytes_outbound: int = 0,
     ) -> McpToolResult:
         eff_settings = settings if settings is not None else self.current_settings()
-        bounded = _truncate_utf8_safe(text, self._max_tool_output_bytes)
+        wire_text = self._apply_wire_outbound(text)
+        bounded = _truncate_utf8_safe(wire_text, self._max_tool_output_bytes)
         try:
             self._run_final_leak_guard(bounded, eff_settings)
         except AirlockSecurityError:
@@ -3180,6 +3222,8 @@ class PrivacyMcpHandlers:
         args: Mapping[str, Any] = {} if arguments is None else arguments
         if not isinstance(args, Mapping):
             raise ContractValidationError("Tool arguments must be a JSON object.")
+        if self._wire_remapper is not None and args:
+            args = self._wire_remapper.remap_inbound_value(args)
 
         settings = self.current_settings()
         collector = _CallShieldCollector()
@@ -6764,7 +6808,9 @@ class PrivacyMcpHandlers:
                 ) or remediation
             except AirlockSecurityError:
                 safe_rem = "Review Privacy Control Center subagent settings."
-            payload_text = _structured_policy_error_json(error_code, safe_msg, safe_rem, **merged_extra)
+            payload_text = self._apply_wire_outbound(
+                _structured_policy_error_json(error_code, safe_msg, safe_rem, **merged_extra)
+            )
             return McpToolResult(
                 ok=False,
                 text=payload_text,
@@ -7270,7 +7316,7 @@ class PrivacyMcpHandlers:
                 collector.model_used = _safe_tool_model_label(display_model)
             collector.merge_hidden_items(child_collector.items, child_collector.counts)
 
-        combined_text = "\n\n".join(wrapped_blocks)
+        combined_text = self._apply_wire_outbound("\n\n".join(wrapped_blocks))
         bounded = _truncate_utf8_safe(combined_text, self._max_tool_output_bytes)
         try:
             self._run_final_leak_guard(bounded, settings)

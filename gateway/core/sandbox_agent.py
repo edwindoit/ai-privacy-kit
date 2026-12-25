@@ -77,6 +77,7 @@ from .desktop_agent import (
     sanitize_desktop_snapshot,
     validate_desktop_app,
 )
+from .keystore import MirrorKeyStore
 from .masked_mirror import (
     LIVE_DIR_PREFIX,
     MirrorConflictError,
@@ -119,6 +120,7 @@ from .web_search import (
     _unquote_deep,
     _validate_public_page_url,
 )
+from .wire_remap import WireTokenRemapper
 
 SandboxStatus = Literal["ok", "blocked_policy", "blocked_leak", "max_turns", "error"]
 SandboxEditApprovalMode = Literal["ask", "auto_apply", "read_only"]
@@ -442,6 +444,7 @@ class SandboxAgentConfig:
     allow_unsandboxed_fallback: bool = False
     custom_strip_terms: tuple[str, ...] = ()
     inherit_workspace_rules: bool = True
+    wire_token_remapping: bool = True
     _explicit_browser_interaction_mode: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -451,6 +454,7 @@ class SandboxAgentConfig:
             "local_only_lockdown",
             "allow_unsandboxed_fallback",
             "inherit_workspace_rules",
+            "wire_token_remapping",
         ):
             if not isinstance(getattr(self, bfield), bool):
                 raise ContractValidationError(f"{bfield} must be a bool.")
@@ -638,6 +642,9 @@ class SandboxAgentConfig:
             "custom_strip_terms": tuple(getattr(settings, "custom_strip_terms", ()) or ()),
             "inherit_workspace_rules": bool(
                 getattr(settings, "sandbox_inherit_workspace_rules", True)
+            ),
+            "wire_token_remapping": bool(
+                getattr(settings, "wire_token_remapping", True)
             ),
         }
         kwargs.update(overrides)
@@ -2057,6 +2064,9 @@ class MaskedSandboxAgent:
         model_name: str = "",
         resolve_browse_dns: bool = True,
         extra_path_rewrites: Mapping[str | Path, str] | None = None,
+        wire_remapper: WireTokenRemapper | None = None,
+        keystore: MirrorKeyStore | None = None,
+        aead_cls: Any | None = None,
     ) -> None:
         if not workspaces:
             raise ContractValidationError("MaskedSandboxAgent requires at least one SandboxWorkspace.")
@@ -2109,6 +2119,10 @@ class MaskedSandboxAgent:
         self._shield_event_log = shield_event_log
         self._model_name = str(model_name or "").strip()
         self._resolve_browse_dns = bool(resolve_browse_dns)
+        self._wire_remapper = wire_remapper
+        self._last_wire_remapper: WireTokenRemapper | None = wire_remapper
+        self._keystore = keystore
+        self._aead_cls = aead_cls
         rewrites: dict[str, str] = {}
         if extra_path_rewrites:
             for k, v in extra_path_rewrites.items():
@@ -2163,7 +2177,12 @@ class MaskedSandboxAgent:
         stores: dict[str, ProjectPseudonymStore] = {}
         sessions: dict[str, AirlockSession] = {}
         for ws in self._workspaces:
-            store = ProjectPseudonymStore.load(ws.config.state_dir, project_id=ws.config.project_id)
+            store = ProjectPseudonymStore.load(
+                ws.config.state_dir,
+                project_id=ws.config.project_id,
+                keystore=self._keystore,
+                aead_cls=self._aead_cls,
+            )
             stores[ws.name] = store
             sessions[ws.name] = store.build_airlock_session(ws.config)
         return stores, sessions
@@ -2491,6 +2510,30 @@ class MaskedSandboxAgent:
                 )
             )
 
+        # Configure per-session wire-edge token remapper (auto-enabled by default when
+        # persistent mirrors are attached and wire_token_remapping=True).
+        disk_nonces: list[str] = []
+        for st_obj in stores.values():
+            if st_obj.session_nonce:
+                disk_nonces.append(st_obj.session_nonce)
+        for s_obj in sessions.values():
+            if s_obj.vault.session_nonce:
+                disk_nonces.append(s_obj.vault.session_nonce)
+        for ext_s in extra_rehydrate_sessions:
+            if ext_s.vault.session_nonce:
+                disk_nonces.append(ext_s.vault.session_nonce)
+
+        has_persistent_mirror = any(ws.config.mode == "persistent" for ws in self._workspaces)
+        active_wire_remapper: WireTokenRemapper | None = None
+        if self._wire_remapper is not None:
+            active_wire_remapper = self._wire_remapper
+            for dn in disk_nonces:
+                if dn != active_wire_remapper.wire_nonce:
+                    active_wire_remapper.register_disk_nonce(dn)
+        elif self.config.wire_token_remapping and has_persistent_mirror:
+            active_wire_remapper = WireTokenRemapper(disk_nonces=disk_nonces)
+        self._last_wire_remapper = active_wire_remapper
+
         # Turn-0 local semantic pre-check (0 cloud bytes):
         # 1) If ALL matching vault notes are STRICT-excluded and `strict_local_fn` is wired,
         #    answer 100% locally with 0 bytes sent to cloud.
@@ -2808,6 +2851,10 @@ class MaskedSandboxAgent:
                     permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
                 ),
             )
+            if active_wire_remapper is not None:
+                d_nonce = desktop_mask_session.vault.session_nonce
+                if d_nonce and d_nonce != active_wire_remapper.wire_nonce:
+                    active_wire_remapper.register_disk_nonce(d_nonce)
             runtime_extra_sessions.append(desktop_mask_session)
             return desktop_mask_session
 
@@ -2928,6 +2975,31 @@ class MaskedSandboxAgent:
                     return None, "custom_strip_term_leak"
                 out_c.append({"role": msg_item["role"], "content": c_txt})
             return out_c, None
+
+        def _call_llm_wire(
+            sys_prompt: str,
+            conv_list: Sequence[Mapping[str, str]],
+        ) -> str:
+            nonlocal bytes_outbound
+            if active_wire_remapper is not None:
+                wire_sys = active_wire_remapper.remap_outbound(sys_prompt)
+                wire_conv = tuple(
+                    {
+                        "role": m["role"],
+                        "content": active_wire_remapper.remap_outbound(m["content"]),
+                    }
+                    for m in conv_list
+                )
+            else:
+                wire_sys = sys_prompt
+                wire_conv = tuple(conv_list)
+            bytes_outbound += len(wire_sys.encode("utf-8")) + sum(
+                len(m["content"].encode("utf-8")) for m in wire_conv
+            )
+            wire_reply = self._llm_fn(wire_sys, wire_conv)
+            if active_wire_remapper is not None and isinstance(wire_reply, str):
+                return active_wire_remapper.remap_inbound(wire_reply)
+            return wire_reply
 
         wall_budget = float(self.config.max_wall_seconds)
         wall_soft_deadline = wall_budget * _WALL_SOFT_DEADLINE_RATIO
@@ -3071,14 +3143,9 @@ class MaskedSandboxAgent:
                 )
             conversation = sanitized_conv
 
-            # Account exact outbound payload bytes sent to frontier LLM.
-            turn_bytes = len(eff_system.encode("utf-8")) + sum(
-                len(m["content"].encode("utf-8")) for m in conversation
-            )
-            bytes_outbound += turn_bytes
-
+            # Account exact outbound payload bytes and dispatch through wire-edge remapper.
             try:
-                raw_reply = self._llm_fn(eff_system, tuple(conversation))
+                raw_reply = _call_llm_wire(eff_system, conversation)
             except Exception as exc:
                 # If evidence was already gathered on earlier turns and this turn timed out,
                 # aggressively compact history and retry ONCE as a tool-free final Markdown answer
@@ -3115,12 +3182,8 @@ class MaskedSandboxAgent:
                     )
                     compact_clean, _ = _sanitize_outbound_conv(compact_conv)
                     if compact_clean is not None and not _is_cancelled():
-                        retry_b = len(compact_sys.encode("utf-8")) + sum(
-                            len(m["content"].encode("utf-8")) for m in compact_clean
-                        )
-                        bytes_outbound += retry_b
                         try:
-                            raw_reply = self._llm_fn(compact_sys, tuple(compact_clean))
+                            raw_reply = _call_llm_wire(compact_sys, compact_clean)
                             is_last_turn = True
                             recovered = True
                             warnings.append("Recovered from upstream turn timeout via compacted final synthesis.")
@@ -3174,6 +3237,11 @@ class MaskedSandboxAgent:
                     )
 
             tool_calls, final_text = _parse_agent_response(raw_reply)
+            if active_wire_remapper is not None:
+                if tool_calls is not None:
+                    tool_calls = active_wire_remapper.remap_inbound_value(tool_calls)
+                if final_text is not None:
+                    final_text = active_wire_remapper.remap_inbound(final_text)
             looks_like_broken_tool_json = bool(
                 tool_calls is None
                 and final_text
@@ -3299,22 +3367,27 @@ class MaskedSandboxAgent:
                         )
                     )
                 conversation = retry_clean
-                retry_bytes = len(eff_system.encode("utf-8")) + sum(
-                    len(m["content"].encode("utf-8")) for m in conversation
-                )
-                bytes_outbound += retry_bytes
                 try:
-                    raw_reply = self._llm_fn(eff_system, tuple(conversation))
+                    raw_reply = _call_llm_wire(eff_system, conversation)
                     _, final_text = _parse_agent_response(raw_reply)
+                    if active_wire_remapper is not None and final_text is not None:
+                        final_text = active_wire_remapper.remap_inbound(final_text)
                 except Exception:
                     pass
                 tool_calls = None
 
             if tool_calls is None or is_last_turn:
                 masked_final = final_text if final_text is not None else raw_reply
+                if active_wire_remapper is not None:
+                    masked_final = active_wire_remapper.remap_inbound(masked_final)
                 tracker.record_tokens_in_text(masked_final, stores, sessions, runtime_extra_sessions)
                 rehydrated, unrestored = self._rehydrate_answer(
                     masked_final, stores, sessions, path_map, extra_sessions=runtime_extra_sessions
+                )
+                wire_masked_final = (
+                    active_wire_remapper.remap_outbound(masked_final)
+                    if active_wire_remapper is not None
+                    else masked_final
                 )
                 if unrestored:
                     warnings.append(f"{len(unrestored)} unresolved placeholder token(s) remained after re-hydration.")
@@ -3322,7 +3395,7 @@ class MaskedSandboxAgent:
                     SandboxAgentResult(
                         status="ok",
                         final_answer=rehydrated,
-                        masked_final_answer=masked_final,
+                        masked_final_answer=wire_masked_final,
                         turns_used=turn_idx,
                         steps=tuple(steps),
                         files_read=tuple(dict.fromkeys(files_read)),

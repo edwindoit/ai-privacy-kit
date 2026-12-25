@@ -2723,7 +2723,11 @@ class MaskedSandboxAgentTests(unittest.TestCase):
 
             loc_1_wrapped = store._vault.get_or_create("North Star", "LOC")
             loc_1_bare = loc_1_wrapped.strip("<>")
-            self.assertTrue(loc_1_bare.endswith("_1"), f"Expected _1 token, got {loc_1_bare}")
+            self.assertRegex(
+                loc_1_bare,
+                r"^LOC_[0-9a-f]{6,16}_[1-9]\d{3,4}$",
+                f"Expected opaque random 1000..99999 token, got {loc_1_bare}",
+            )
 
             loc_cafe_wrapped = store._vault.get_or_create("Café North", "LOC")
             loc_cafe_bare = loc_cafe_wrapped.strip("<>")
