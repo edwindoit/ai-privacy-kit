@@ -81,7 +81,7 @@ LAYERS: list[dict[str, str]] = [
         "title": "5 · Benchmark & CLI: Synthetic Privacy Evals, Unified CLI & Architecture Atlas",
         "detail": (
             "100% synthetic adversarial privacy-vs-utility benchmark (`direct`, `redact_only`, "
-            "`local_llm`, `airlock_typed`, `airlock_surrogate`) for verifying newer local model "
+            "`local_llm`, `airlock_typed`) for verifying newer local model "
             "upgrades, unified v1/v2 CLI (`gateway.cli` / `gateway.v2_cli`), and this offline Atlas."
         ),
         "posture": "Synthetic evals & CLI",
@@ -109,7 +109,7 @@ BOUNDARY_META: dict[str, dict[str, str]] = {
         "tone": "layer3",
         "detail": (
             "Secrets, IBANs, BSNs/SSNs, and payment cards are hard-redacted permanently; "
-            "identifiers are reversibly pseudonymized locally with clinical numeric guards and "
+            "identifiers are reversibly pseudonymized locally as typed tokens with "
             "fail-closed outbound leak checks."
         ),
     },
@@ -584,31 +584,6 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Encrypted `.enc` persistence requires optional `cryptography` and a separated `MirrorKeyStore`"],
     },
     {
-        "id": "core/wire_remap.py",
-        "rel_path": "core/wire_remap.py",
-        "name": "Per-Session Wire-Edge Token Remapper",
-        "layer": "local_engine",
-        "subpackage": "core",
-        "map_primary": True,
-        "privacy_boundary": "sanitized/pseudonymized only",
-        "summary": (
-            "Zero-dependency thread-safe per-session wire-edge token remapper (`WireTokenRemapper` "
-            "and bounded-holdback `StreamingWireRemapper`) translating persistent Masked Mirror disk "
-            "tokens (`<<LABEL_<disk_nonce>_<id>>>`, URL-encoded `%3C%3C...%3E%3E`, and registered bare "
-            "filename/wikilink tokens) into fresh per-session random wire tokens "
-            "(`<<LABEL_<wire_nonce>_<rand_id>>>`) outbound and back to disk tokens inbound."
-        ),
-        "inputs": ["Persistent disk/session tokens, registered disk nonces, and streaming SSE chunks"],
-        "outputs": ["Unlinkable per-session wire tokens outbound", "Restored disk tokens inbound"],
-        "guarantees": [
-            "100% Python stdlib with zero internal `gateway` imports (strictly acyclic DAG leaf)",
-            "Fresh per-session CSPRNG 48-bit `wire_nonce` and random non-sequential wire IDs (`1000..99999`) eliminate cross-session and cross-provider token linkability without rebuilding mirrors",
-            "Never modifies permanent `[..._REDACTED]` markers and never fabricates mappings for unknown wire tokens",
-            "Bounded-holdback `StreamingWireRemapper` handles 1-char and arbitrary chunk boundaries cleanly",
-        ],
-        "caveats": ["Remapping state lives strictly in RAM for the duration of one session"],
-    },
-    {
         "id": "core/airlock.py",
         "rel_path": "core/airlock.py",
         "name": "Bidirectional Airlock & StreamRehydrator",
@@ -617,20 +592,19 @@ COMPONENTS: list[dict[str, Any]] = [
         "map_primary": True,
         "privacy_boundary": "sanitized/pseudonymized only",
         "summary": (
-            "Session-isolated bidirectional pseudonymizer (`typed_token` and RFC-2606-safe "
-            "`plausible_surrogate`), clinical/medical numeric guard, cumulative multi-turn "
-            "quasi-identifier escalation tracker, optional AES-256-GCM vault store, and bounded "
-            "`StreamRehydrator` for chunk-split SSE responses."
+            "Session-isolated bidirectional typed-token pseudonymizer (`typed_token` with random "
+            "opaque or per-session ephemeral HMAC tags), optional AES-256-GCM vault store, and "
+            "bounded `StreamRehydrator` for chunk-split SSE responses."
         ),
         "inputs": ["Sensitive prompt/document turn", "Session vault & `AirlockConfig`", "Frontier SSE response deltas"],
-        "outputs": ["Pseudonymized outbound text", "`QuasiIdentifierWarning` list", "Re-hydrated streaming answer"],
+        "outputs": ["Pseudonymized outbound text", "Re-hydrated streaming answer"],
         "guarantees": [
-            "Clinical/medical unit guard disables numeric scaling and date shifting on medical labs & dosages",
             "Per-block `StreamRehydrator` tail buffer prevents partial placeholder token flashes across arbitrary splits",
             "Fail-closed outbound leak verification asserts zero detected raw secrets or PII survive",
+            "Measurement-adjacency guard keeps lab/unit figures from false-triggering standalone BSN detection",
         ],
         "caveats": [
-            "Rare quasi-identifier tuples or long verbatim prose still carry semantic re-ID risk (emits warning recommending Tier 1 local)",
+            "Rare quasi-identifier tuples or long verbatim prose still carry semantic re-ID risk (use Tier 1 Local Engine for sensitive records)",
         ],
     },
     {
@@ -732,12 +706,13 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "sanitized/pseudonymized only",
         "summary": (
             "Maintains a persistent, git-backed masked mirror of any local Obsidian vault (`vault` profile) "
-            "or source repository (`code` profile) with a rotatable per-project `0600` pseudonym store, "
-            "auto-detecting `onboard_project_mirror` routine, surgical hunk-level `Mirror -> Real` Apply, "
-            "and default-deny macOS Seatbelt (`sandbox-exec`) isolation."
+            "or source repository (`code` profile) with a stable per-project `0600` pseudonym store "
+            "(optional AES-256-GCM encryption via `keystore.py`), auto-detecting `onboard_project_mirror` "
+            "routine, surgical hunk-level `Mirror -> Real` Apply, and default-deny macOS Seatbelt "
+            "(`sandbox-exec`) isolation."
         ),
         "inputs": ["Local vault or code repository", "`ProjectMirrorConfig` & custom never-send terms", "Optional `_live/` snapshots"],
-        "outputs": ["Sanitized mirror git worktree", "Rotatable `0600` `pseudonym_map.json` & `projects.json` registry", "3-way reconciled diffs & Seatbelt sandbox runner"],
+        "outputs": ["Sanitized mirror git worktree", "Per-project `0600` `pseudonym_map.json`/`.enc` & `projects.json` registry", "3-way reconciled diffs & Seatbelt sandbox runner"],
         "guarantees": [
             "Hard Safety Floor permanently strips secrets, IBANs, BSNs/SSNs, payment cards, and local paths before disk write",
             "Policy-fingerprint rebuild purges old git history whenever stricter masking or STRICT exclusion is enabled",
@@ -1051,8 +1026,8 @@ COMPONENTS: list[dict[str, Any]] = [
         "privacy_boundary": "never leaves host",
         "summary": (
             "100% synthetic 12-scenario adversarial privacy-vs-utility benchmark evaluating `direct`, "
-            "`redact_only`, `local_llm` (for swappable Local Engine upgrades), `airlock_typed`, "
-            "and `airlock_surrogate` on hard leaks, re-ID risk, and answer utility."
+            "`redact_only`, `local_llm` (for swappable Local Engine upgrades), and `airlock_typed` "
+            "on hard leaks, re-ID risk, and answer utility."
         ),
         "inputs": ["12 synthetic gold scenarios", "Built-in or custom `PrivacyPipeline` implementations"],
         "outputs": ["`BenchmarkScorecard` JSON & Markdown reports"],
@@ -1149,15 +1124,15 @@ COMPONENTS: list[dict[str, Any]] = [
     {
         "id": "privacy_bench/pipelines.py",
         "rel_path": "privacy_bench/pipelines.py",
-        "name": "5-Pipeline Benchmark Registry",
+        "name": "4-Pipeline Benchmark Registry",
         "layer": "bench_cli",
         "subpackage": "privacy_bench",
         "map_primary": False,
         "privacy_boundary": "never leaves host",
         "summary": (
-            "Pluggable benchmark pipelines (`direct`, `redact_only`, `local_llm`, `airlock_typed`, "
-            "`airlock_surrogate`) for comparing zero-egress swappable local models against "
-            "Airlock-protected frontier baselines."
+            "Pluggable benchmark pipelines (`direct`, `redact_only`, `local_llm`, `airlock_typed`) "
+            "for comparing zero-egress swappable local models against Airlock-protected frontier "
+            "baselines."
         ),
         "inputs": ["`Scenario`", "Selected pipeline name"],
         "outputs": ["`PipelineTrace` with captured outbound calls and answer"],
@@ -1664,9 +1639,9 @@ FLOWS: list[dict[str, Any]] = [
                 "component": "core/airlock.py",
                 "layer": "local_engine",
                 "location": "Local code",
-                "stays_local": "Per-session isolated `SessionVault`, real identities, clinical lab figures, and hard-redacted secrets.",
+                "stays_local": "Per-session isolated `SessionVault`, real identities, and hard-redacted secrets.",
                 "leaves_machine": "0 bytes if `verify_no_outbound_leaks` triggers (`AirlockSecurityError`).",
-                "guardrail": "Propagates entities across system + messages; clinical guard protects medical numbers/dates.",
+                "guardrail": "Propagates entities across system + messages; typed tokens preserve numeric/unit fidelity without silent shifting or scaling.",
             },
             {
                 "step": 4,
@@ -1737,8 +1712,8 @@ TIER_COMPARISON: list[dict[str, Any]] = [
         "cost": "Bounded by SpendGuard",
         "intelligence": "Full frontier reasoning (`airlock_typed` reaches 10.00/10 utility & 0.0% direct PII on synthetic bench)",
         "best_fit": "Vault Airlock synthesis, Private Connector reversible handoff, contract review, executive drafting",
-        "guardrails": "Pre-Airlock hard redaction, zero-leak outbound check, clinical numeric guard, one-time RAM approval gate, per-block `StreamRehydrator`",
-        "caveats": "Partially vulnerable to rare cumulative quasi-identifier tuples and >150-word verbatim stylometry (warns and recommends Tier 1 Local Engine)",
+        "guardrails": "Pre-Airlock hard redaction, zero-leak outbound check, one-time RAM approval gate, per-block `StreamRehydrator`",
+        "caveats": "Partially vulnerable to rare cumulative quasi-identifier tuples and verbatim stylometry (keep STRICT records on Tier 1 Local Engine)",
     },
 ]
 
@@ -1765,7 +1740,7 @@ THREAT_MATRIX: list[dict[str, Any]] = [
             "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 external egress"},
             "tier3a_airlock": {"level": "partial", "label": "Partial", "note": "Unique tuples can still re-identify; Departure Manifest review"},
         },
-        "mitigation": "`QuasiIdentifierTracker` warns/blocks cumulative tuples and recommends escalating to Tier 1 Local Engine (`local` option in review gate).",
+        "mitigation": "Route STRICT personal/health/finance files to Tier 1 Local Engine (0 bytes out) or inspect the Departure Manifest review gate (`local` option).",
     },
     {
         "id": "stylometry",
@@ -1774,9 +1749,9 @@ THREAT_MATRIX: list[dict[str, Any]] = [
         "cells": {
             "tier0_schema_exec": {"level": "mitigated", "label": "Low risk", "note": "Short scrubbed schema task only"},
             "tier1_local": {"level": "eliminated", "label": "Eliminated", "note": "0 external egress"},
-            "tier3a_airlock": {"level": "partial", "label": "Reduced / Warn", "note": "Vault distiller rewrites neutral brief; raw >150-word prose warns"},
+            "tier3a_airlock": {"level": "partial", "label": "Reduced", "note": "Vault distiller rewrites neutral brief; keep personal prose local"},
         },
-        "mitigation": "Local vault distiller compresses raw notes into neutral briefs; `LONG_STYLOMETRY` warns on >150-word first-person prose.",
+        "mitigation": "Local vault distiller compresses raw notes into neutral briefs; keep sensitive first-person prose on Tier 1 Local Engine.",
     },
     {
         "id": "account_metadata",
@@ -1801,15 +1776,15 @@ THREAT_MATRIX: list[dict[str, Any]] = [
         "mitigation": "All gateway calls run strictly tool-less with randomized Spotlighting tags and read-only local SQLite.",
     },
     {
-        "id": "streaming_clinical",
-        "threat": "Streaming Splits & Clinical Numeric Integrity",
-        "example": "Chunk-split `<<PERSON_...>>` markers or altered medical lab dosages",
+        "id": "streaming_integrity",
+        "threat": "Streaming Splits & Token Boundary Integrity",
+        "example": "Chunk-split `<<PERSON_...>>` markers across SSE deltas",
         "cells": {
             "tier0_schema_exec": {"level": "na", "label": "N/A", "note": "Local deterministic computation"},
             "tier1_local": {"level": "na", "label": "N/A", "note": "Direct local output"},
-            "tier3a_airlock": {"level": "mitigated", "label": "Guarded", "note": "Per-block holdback buffer + clinical unit guard"},
+            "tier3a_airlock": {"level": "mitigated", "label": "Guarded", "note": "Per-block bounded holdback buffer"},
         },
-        "mitigation": "Per-block `StreamRehydrator` buffers ambiguous marker prefixes; clinical unit guard disables scaling/date shifts on medical contexts.",
+        "mitigation": "Per-block `StreamRehydrator` buffers ambiguous marker prefixes across arbitrary chunk splits and never shifts or scales numeric measurements.",
     },
     {
         "id": "cost_latency",

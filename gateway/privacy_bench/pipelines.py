@@ -307,7 +307,6 @@ ALL_PIPELINE_NAMES: tuple[str, ...] = (
     "redact_only",
     "local_llm",
     "airlock_typed",
-    "airlock_surrogate",
 )
 
 
@@ -331,15 +330,6 @@ def build_builtin_pipeline(
 
         return build_airlock_pipeline(
             "typed_token",
-            mock=mock,
-            live_config=live_config,
-            urlopen_fn=urlopen_fn,
-        )
-    if key == "airlock_surrogate":
-        from ..core.airlock import build_airlock_pipeline
-
-        return build_airlock_pipeline(
-            "plausible_surrogate",
             mock=mock,
             live_config=live_config,
             urlopen_fn=urlopen_fn,

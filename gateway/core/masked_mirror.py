@@ -877,9 +877,9 @@ class ProjectMirrorConfig:
             raise ContractValidationError(f"Invalid profile {self.profile!r}; expected 'vault' or 'code'.")
         if self.mode not in ("persistent", "ephemeral"):
             raise ContractValidationError(f"Invalid mode {self.mode!r}; expected 'persistent' or 'ephemeral'.")
-        if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
+        if self.airlock_mode != "typed_token":
             raise ContractValidationError(
-                f"Invalid airlock_mode {self.airlock_mode!r}; expected 'typed_token' or 'plausible_surrogate'."
+                f"Invalid airlock_mode {self.airlock_mode!r}; only 'typed_token' is supported."
             )
         if not isinstance(self.exclude_strict, bool):
             raise ContractValidationError("exclude_strict must be a bool.")
@@ -2703,8 +2703,6 @@ def _normalize_manifest_dict(
 
     created = str(data.get("created_at") or utc_now_iso())
     updated = str(data.get("updated_at") or created)
-    rot_raw = data.get("rotated_at")
-    rotated = str(rot_raw).strip() if isinstance(rot_raw, str) and rot_raw.strip() else None
     return {
         "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
         "project_id": file_pid,
@@ -2714,12 +2712,11 @@ def _normalize_manifest_dict(
         "strict_excluded_count": strict_count,
         "created_at": created,
         "updated_at": updated,
-        "rotated_at": rotated,
     }
 
 
 class ProjectPseudonymStore:
-    """Persistent, rotatable bijective pseudonym and path-mapping store per project.
+    """Persistent bijective pseudonym and path-mapping store per project.
 
     Separates non-sensitive sync/status metadata into `state_dir / "mirror_manifest.json"`
     and persists secret lookup mappings in either `state_dir / "pseudonym_map.json"`
@@ -2746,8 +2743,10 @@ class ProjectPseudonymStore:
             raise ContractValidationError(
                 "project_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$."
             )
-        if airlock_mode not in ("typed_token", "plausible_surrogate"):
-            raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
+        if airlock_mode != "typed_token":
+            raise ContractValidationError(
+                f"Unsupported airlock_mode: {airlock_mode!r}; only 'typed_token' is supported."
+            )
 
         self.state_dir = Path(state_dir)
         self.project_id = project_id.strip()
@@ -2762,7 +2761,6 @@ class ProjectPseudonymStore:
         self.session_nonce: str = secrets.token_hex(6)
         self.created_at: str = now
         self.updated_at: str = now
-        self.rotated_at: str | None = None
         self.needs_full_rebuild: bool = False
         self.base_commit_sha: str | None = None
         self.policy_fingerprint: str | None = None
@@ -2838,7 +2836,6 @@ class ProjectPseudonymStore:
         return SessionVault(
             self.session_id,
             mode=self.airlock_mode,
-            preserve_weekday=True,
             session_nonce=self.session_nonce,
         )
 
@@ -2863,7 +2860,7 @@ class ProjectPseudonymStore:
         if eff_mode != self.airlock_mode:
             raise MirrorConflictError(
                 f"ProjectPseudonymStore airlock_mode ({self.airlock_mode!r}) does not match "
-                f"config.airlock_mode ({eff_mode!r}); rotate the store to change modes."
+                f"config.airlock_mode ({eff_mode!r})."
             )
 
         disabled: set[str] = set(config.disabled_mask_labels) if config is not None else set()
@@ -2883,9 +2880,6 @@ class ProjectPseudonymStore:
 
         airlock_cfg = AirlockConfig(
             mode=eff_mode,
-            enable_numeric_perturbation=not is_code,
-            enable_date_perturbation=not is_code,
-            preserve_weekday=True,
             strict_outbound_leak_check=True,
             hard_redact_secrets=True,
             disabled_mask_labels=airlock_disabled,
@@ -3013,33 +3007,15 @@ class ProjectPseudonymStore:
             self.updated_at = utc_now_iso()
         return removed
 
-    def rotate(
-        self,
-        *,
-        airlock_mode: AirlockMode | None = None,
-        save: bool = True,
-        rotated_at: str | None = None,
-    ) -> int:
-        """Increment generation, mint a fresh session_nonce, clear mappings, and require full rebuild."""
-        if airlock_mode is not None:
-            if airlock_mode not in ("typed_token", "plausible_surrogate"):
-                raise ContractValidationError(f"Unsupported airlock_mode: {airlock_mode!r}")
-            self.airlock_mode = airlock_mode
-
+    def _reset_ephemeral_mappings(self) -> None:
+        """Reset ephemeral mirror mappings in-place with a fresh session nonce."""
         old_nonce = self.session_nonce
         new_nonce = secrets.token_hex(6)
         while new_nonce == old_nonce:
             new_nonce = secrets.token_hex(6)
-
-        rot_ts = (
-            rotated_at.strip()
-            if isinstance(rotated_at, str) and rotated_at.strip()
-            else utc_now_iso()
-        )
         self.generation += 1
         self.session_nonce = new_nonce
-        self.rotated_at = rot_ts
-        self.updated_at = rot_ts
+        self.updated_at = utc_now_iso()
         self.needs_full_rebuild = True
         self.base_commit_sha = None
         self.policy_fingerprint = None
@@ -3050,10 +3026,6 @@ class ProjectPseudonymStore:
         self.real_stem_to_mirror_stem.clear()
         self.mirror_stem_to_real_stem.clear()
 
-        if save:
-            self.save()
-        return self.generation
-
     def to_manifest_dict(self) -> dict[str, Any]:
         """Return strictly path-free, PII-free summary metadata persisted to `mirror_manifest.json`."""
         strict_count = sum(
@@ -3061,7 +3033,7 @@ class ProjectPseudonymStore:
             for meta in self.file_manifest.values()
             if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False))
         )
-        manifest_obj: dict[str, Any] = {
+        return {
             "schema_version": MIRROR_MANIFEST_SCHEMA_VERSION,
             "project_id": self.project_id,
             "generation": self.generation,
@@ -3071,9 +3043,6 @@ class ProjectPseudonymStore:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
-        if self.rotated_at is not None:
-            manifest_obj["rotated_at"] = self.rotated_at
-        return manifest_obj
 
     def to_secret_payload_dict(self) -> dict[str, Any]:
         """Return full AEAD-authenticated secret payload persisted inside `pseudonym_map.enc`."""
@@ -3086,7 +3055,6 @@ class ProjectPseudonymStore:
             "generation": self.generation,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "rotated_at": self.rotated_at,
             "needs_full_rebuild": self.needs_full_rebuild,
             "base_commit_sha": self.base_commit_sha,
             "policy_fingerprint": self.policy_fingerprint,
@@ -3242,7 +3210,7 @@ class ProjectPseudonymStore:
                 f"Pseudonym store project_id mismatch: expected {expected_project_id!r}, found {file_pid!r}."
             )
         mode_raw = data.get("airlock_mode")
-        if mode_raw not in ("typed_token", "plausible_surrogate"):
+        if mode_raw != "typed_token":
             raise MirrorConflictError(f"Invalid airlock_mode in pseudonym store: {mode_raw!r}")
 
         store = cls(
@@ -3273,8 +3241,6 @@ class ProjectPseudonymStore:
 
         store.created_at = str(data.get("created_at") or utc_now_iso())
         store.updated_at = str(data.get("updated_at") or store.created_at)
-        rot_raw = data.get("rotated_at")
-        store.rotated_at = str(rot_raw).strip() if isinstance(rot_raw, str) and rot_raw.strip() else None
         store.needs_full_rebuild = bool(data.get("needs_full_rebuild", False))
         base_sha = data.get("base_commit_sha")
         store.base_commit_sha = str(base_sha).strip() if isinstance(base_sha, str) and base_sha.strip() else None
@@ -4175,15 +4141,13 @@ def _mask_vault_relpath(
         seg_text, _ = hard_redact_mirror_text(stem, preserve_code_syntax=False)
         seg_text, _ = _apply_custom_strip_terms(seg_text, custom_strip_terms)
 
-        # Mask entities in segment without perturbing date prefixes or amounts in filenames.
+        # Mask entities in segment without masking date prefixes or amounts in filenames.
+        seg_disabled = tuple(sorted(set(session.config.disabled_mask_labels) | {"DATE", "AMOUNT"}))
         seg_cfg = AirlockConfig(
             mode=session.mode,
-            enable_numeric_perturbation=False,
-            enable_date_perturbation=False,
-            preserve_weekday=session.config.preserve_weekday,
             strict_outbound_leak_check=False,
             hard_redact_secrets=True,
-            disabled_mask_labels=session.config.disabled_mask_labels,
+            disabled_mask_labels=seg_disabled,
             permanent_strip_labels=session.config.permanent_strip_labels,
             extra_known_names=session.config.extra_known_names,
             extra_known_orgs=session.config.extra_known_orgs,
@@ -4195,7 +4159,7 @@ def _mask_vault_relpath(
             detector=session.detector,
             vault=session.vault,
         )
-        res = seg_session.mask(seg_text, known_entities=known_entities, record_qi_turn=False)
+        res = seg_session.mask(seg_text, known_entities=known_entities)
         masked_stem = res.masked_text
 
         # If masking changed the stem, make it filename-safe. Otherwise keep exact original segment.
@@ -4253,7 +4217,7 @@ def _rewrite_wikilinks_for_mirror(
             return frag
         cleaned, _ = hard_redact_mirror_text(frag, preserve_code_syntax=False)
         cleaned, _ = _apply_custom_strip_terms(cleaned, custom_strip_terms)
-        res = session.mask(cleaned, known_entities=known_entities, record_qi_turn=False)
+        res = session.mask(cleaned, known_entities=known_entities)
         return res.masked_text
 
     def _mask_link_target(target_part: str) -> str:
@@ -4432,7 +4396,7 @@ def _unmask_filename_segment(
         for m_stem in sorted(store.mirror_stem_to_real_stem.keys(), key=len, reverse=True):
             if m_stem in out:
                 out = out.replace(m_stem, store.mirror_stem_to_real_stem[m_stem])
-    # 3. Run full Airlock rehydration (handles `<<...>>` and plausible surrogates).
+    # 3. Run full Airlock rehydration (handles `<<...>>` typed tokens).
     out = session.rehydrate(out)
     return out
 
@@ -4545,7 +4509,6 @@ def _mask_content_for_mirror(
     mask_res = session.mask(
         stage3_safe,
         known_entities=known_entities if not is_code else None,
-        record_qi_turn=False,
     )
     masked_text = mask_res.masked_text
 
@@ -4781,14 +4744,9 @@ def sync_project_mirror(
 
     if config.mode == "ephemeral":
         if has_prior_state:
-            store.rotate(airlock_mode=config.airlock_mode, save=False)
+            store._reset_ephemeral_mappings()
         effective_force = True
         purge_git_history = True
-    elif store.airlock_mode != config.airlock_mode:
-        store.rotate(airlock_mode=config.airlock_mode, save=False)
-        effective_force = True
-        purge_git_history = True
-        warnings.append("Airlock mode changed; rotated pseudonym store and purged prior mirror git history.")
     elif policy_changed:
         effective_force = True
         purge_git_history = True
@@ -5287,159 +5245,6 @@ def count_mirror_git_pending_changes(
     return count
 
 
-def _parse_iso_utc(raw: str) -> datetime:
-    cleaned = str(raw or "").strip()
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    dt = datetime.fromisoformat(cleaned)
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def rotate_project_mirror_if_due(
-    config: ProjectMirrorConfig,
-    *,
-    rotation_days: int,
-    keystore: MirrorKeyStore | None = None,
-    force: bool = False,
-    now: datetime | None = None,
-    aead_cls: Any | None = None,
-) -> dict[str, Any]:
-    """Rotate a project's persistent mirror pseudonym store when due and strictly idle.
-
-    - Checks `mirror_manifest.json` (`rotated_at` / `created_at`) WITHOUT decrypting the
-      secret pseudonym map when not due or when `rotation_days <= 0`.
-    - Skips cleanly if uncommitted/pending diffs exist in `mirror_root` or if the store
-      lock is held by an active turn (`{"rotated": False, "reason": "pending_diffs"}`).
-    - When due and idle: acquires `_pseudonym_store_lock`, preserves `encrypt_at_rest` +
-      `keystore`, mints a fresh nonce via `store.rotate()`, rebuilds the mirror via
-      `sync_project_mirror(..., force_full_rebuild=True, keystore=keystore)`, and returns
-      a strictly metadata-only summary.
-    """
-    if isinstance(rotation_days, bool) or not isinstance(rotation_days, int):
-        raise ContractValidationError("rotation_days must be an integer.")
-    if not isinstance(force, bool):
-        raise ContractValidationError("force must be a bool.")
-
-    if rotation_days <= 0 and not force:
-        return {"rotated": False, "reason": "manual_only"}
-
-    ref_now = (
-        now.replace(tzinfo=timezone.utc)
-        if (now is not None and now.tzinfo is None)
-        else (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
-    )
-
-    try:
-        manifest = ProjectPseudonymStore.load_manifest(
-            config.state_dir,
-            project_id=config.project_id,
-        )
-    except FileNotFoundError:
-        return {"rotated": False, "reason": "not_initialized"}
-
-    anchor_iso = manifest.get("rotated_at") or manifest.get("created_at")
-    if not anchor_iso:
-        return {"rotated": False, "reason": "not_initialized"}
-    try:
-        anchor_dt = _parse_iso_utc(str(anchor_iso))
-    except ValueError as exc:
-        raise MirrorConflictError(f"Invalid manifest timestamp in mirror_manifest.json: {exc}") from exc
-
-    age_days = max(0.0, (ref_now - anchor_dt).total_seconds() / 86400.0)
-    if not force and age_days < float(rotation_days):
-        return {
-            "rotated": False,
-            "reason": "not_due",
-            "age_days": round(age_days, 4),
-        }
-
-    # Pre-lock fast idle check via git status (zero decryption).
-    pending_before = count_mirror_git_pending_changes(config.mirror_root)
-    if pending_before is None:
-        return {"rotated": False, "reason": "not_initialized"}
-    if pending_before > 0:
-        return {
-            "rotated": False,
-            "reason": "pending_diffs",
-            "pending_changes": pending_before,
-        }
-
-    try:
-        with _pseudonym_store_lock(config.state_dir, blocking=False):
-            # Re-verify pending diffs under the lock to prevent TOCTOU races with active turns.
-            pending_locked = count_mirror_git_pending_changes(config.mirror_root)
-            if pending_locked is None:
-                return {"rotated": False, "reason": "not_initialized"}
-            if pending_locked > 0:
-                return {
-                    "rotated": False,
-                    "reason": "pending_diffs",
-                    "pending_changes": pending_locked,
-                }
-
-            store = ProjectPseudonymStore.load(
-                config.state_dir,
-                project_id=config.project_id,
-                keystore=keystore,
-                aead_cls=aead_cls,
-            )
-            if not force:
-                auth_anchor_iso = store.rotated_at or store.created_at
-                if not auth_anchor_iso:
-                    return {"rotated": False, "reason": "not_initialized"}
-                try:
-                    auth_anchor_dt = _parse_iso_utc(str(auth_anchor_iso))
-                except ValueError as exc:
-                    raise MirrorConflictError(
-                        f"Invalid authenticated timestamp in pseudonym store: {exc}"
-                    ) from exc
-                auth_age_days = max(0.0, (ref_now - auth_anchor_dt).total_seconds() / 86400.0)
-                if auth_age_days < float(rotation_days):
-                    return {
-                        "rotated": False,
-                        "reason": "not_due",
-                        "age_days": round(auth_age_days, 4),
-                    }
-            old_generation = store.generation
-            was_encrypted = bool(store.encrypt_at_rest)
-            old_real_entities = set(store.real_to_mask.keys())
-            rotated_iso = ref_now.isoformat().replace("+00:00", "Z")
-
-            new_generation = store.rotate(save=True, rotated_at=rotated_iso)
-            sync_res = sync_project_mirror(
-                config,
-                force_full_rebuild=True,
-                encrypt_at_rest=was_encrypted,
-                keystore=keystore,
-                aead_cls=aead_cls,
-            )
-            refreshed = ProjectPseudonymStore.load(
-                config.state_dir,
-                project_id=config.project_id,
-                keystore=keystore,
-                aead_cls=aead_cls,
-            )
-            pruned_entities = len(old_real_entities - set(refreshed.real_to_mask.keys()))
-
-            return {
-                "rotated": True,
-                "project_id": config.project_id,
-                "old_generation": old_generation,
-                "new_generation": new_generation,
-                "pruned_entities": pruned_entities,
-                "encrypted": was_encrypted,
-                "synced_files": sync_res.synced_files,
-            }
-    except _StoreLockBusyError:
-        return {
-            "rotated": False,
-            "reason": "pending_diffs",
-            "lock_busy": True,
-        }
-
-
 def inspect_mirror_diff(
     config: ProjectMirrorConfig,
     *,
@@ -5573,9 +5378,6 @@ def inspect_mirror_diff(
                 after_links = _restore_wikilinks_from_mirror(fragment, session=session, store=store)
             else:
                 after_links = fragment
-            if session.mode == "typed_token":
-                rehyd = session.new_stream_rehydrator(exclude_date_amount=False)
-                return rehyd.feed(after_links) + rehyd.finish()
             return session.rehydrate(after_links)
 
         if status != "deleted":
@@ -8328,7 +8130,6 @@ __all__ = [
     "onboard_project_mirror",
     "reoverlay_staged_proposal",
     "resolve_strict_override",
-    "rotate_project_mirror_if_due",
     "run_in_masked_sandbox",
     "stage_mirror_diff_as_proposal",
     "stage_mirror_proposal",

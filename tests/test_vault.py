@@ -1676,11 +1676,11 @@ class TestSchemaOnlyAirlockGate(unittest.TestCase):
         )
         self.assertTrue(bare_cte.startswith("WITH agg"))
 
-    def test_round2_schema_sql_forces_typed_token_and_rehydrates_explanation(self) -> None:
+    def test_round2_schema_sql_uses_typed_token_and_rehydrates_explanation(self) -> None:
         gate = VaultAirlockGate(
             retriever=None,
             default_target_model="claude-sonnet",
-            airlock_mode="plausible_surrogate",
+            airlock_mode="typed_token",
         )
         tab = self._sample_tabular_attachment()
         user_msg = (
@@ -1694,7 +1694,6 @@ class TestSchemaOnlyAirlockGate(unittest.TestCase):
         assert turn1.package is not None
         pkg = turn1.package
 
-        # Must force typed_token even when gate was initialized with plausible_surrogate!
         self.assertEqual(pkg.airlock_mode, "typed_token")
         self.assertEqual(pkg.airlock_session.mode, "typed_token")
         self.assertIn("<<PERSON_", pkg.outbound_prompt)
@@ -2320,10 +2319,6 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
                 session_id=res.session_id,
                 mode=res.mode,
                 entity_counts=res.entity_counts,
-                clinical_guard_triggered=res.clinical_guard_triggered,
-                numeric_perturbation_applied=res.numeric_perturbation_applied,
-                date_perturbation_applied=res.date_perturbation_applied,
-                warnings=res.warnings,
                 spans=res.spans,
             )
 
@@ -2353,10 +2348,6 @@ class TestShadowABRepairWave1Regressions(unittest.TestCase):
                 session_id=res.session_id,
                 mode=res.mode,
                 entity_counts=res.entity_counts,
-                clinical_guard_triggered=res.clinical_guard_triggered,
-                numeric_perturbation_applied=res.numeric_perturbation_applied,
-                date_perturbation_applied=res.date_perturbation_applied,
-                warnings=res.warnings,
                 spans=res.spans,
             )
 

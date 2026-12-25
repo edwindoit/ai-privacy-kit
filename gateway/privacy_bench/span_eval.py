@@ -952,7 +952,7 @@ def evaluate_span_corpus(
 
         t0 = time.perf_counter()
         try:
-            mask_result = session.mask(case.text, record_qi_turn=False)
+            mask_result = session.mask(case.text)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             pred_spans = verify_masked_spans(case.text, mask_result.masked_text, mask_result.spans)
         except AirlockSecurityError as exc:

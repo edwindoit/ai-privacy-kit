@@ -72,7 +72,6 @@ from .airlock import (
     OptionalDependencyError,
     StreamRehydrator,
     TokenIdMode,
-    is_clinical_context,
 )
 from .browser_agent import (
     LocalBrowserDriverInfo,
@@ -3058,7 +3057,6 @@ class ProxyConfig:
     mirror_keystore_dir: Path | str | None = None
     pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None
     mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None
-    mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None
     desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
@@ -3125,8 +3123,10 @@ class ProxyConfig:
         if isinstance(self.max_sessions, bool) or not isinstance(self.max_sessions, int) or self.max_sessions < 1:
             raise ContractValidationError("max_sessions must be an integer >= 1.")
         object.__setattr__(self, "default_preset", normalize_preset(self.default_preset))
-        if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
-            raise ContractValidationError(f"Unsupported airlock_mode: {self.airlock_mode!r}.")
+        if self.airlock_mode != "typed_token":
+            raise ContractValidationError(
+                f"Unsupported airlock_mode: {self.airlock_mode!r}; only 'typed_token' is supported."
+            )
         if self.token_id_mode not in ("session_hmac", "random_opaque"):
             raise ContractValidationError(
                 f"Unsupported token_id_mode: {self.token_id_mode!r}."
@@ -4112,7 +4112,6 @@ class _ProxyRuntimeState:
     mirror_keystore: MirrorKeyStore | None = None
     pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None
     mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None
-    mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None
     reconciler_reviewer: LocalReconcilerReviewer | None = None
     browser_driver_available: bool | Callable[[], Any] | None = None
     gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None
@@ -4527,7 +4526,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/sync",
             "/v1/control/mirrors/remove",
             "/v1/control/mirrors/encrypt",
-            "/v1/control/mirrors/rotate",
             "/v1/control/gliner/run",
             "/v1/control/desktop/request-permission",
         ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
@@ -6830,7 +6828,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 entry.project_id,
                 keystore=keystore,
             )
-            if pstore.airlock_mode in ("typed_token", "plausible_surrogate"):
+            if pstore.airlock_mode == "typed_token":
                 stored_airlock_mode = pstore.airlock_mode
         except Exception:
             stored_airlock_mode = "typed_token"
@@ -7306,227 +7304,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "encrypt_pseudonym_maps": self._state.control_store.get().encrypt_pseudonym_maps,
                 "migrated_count": sum(1 for r in results if r["changed"]),
                 "results": results,
-            },
-        )
-
-    def _handle_post_mirrors_rotate(self, payload: Mapping[str, Any]) -> None:
-        allowed_keys = {"project_id"}
-        unknown_keys = [k for k in payload.keys() if k not in allowed_keys]
-        if unknown_keys:
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "invalid_rotate_request",
-                "Unexpected field in mirror rotate request.",
-            )
-        project_id = _validate_mirror_project_id_strict(
-            payload.get("project_id"), field_name="project_id"
-        )
-
-        if self._state.mirror_rotate_fn is not None:
-            try:
-                with self._state.mirrors_lock:
-                    cb_res = self._state.mirror_rotate_fn(project_id)
-            except MirrorConflictError as exc:
-                raise _HttpRequestError(
-                    409,
-                    "conflict",
-                    "mirror_pending_diffs",
-                    "Cannot rotate mirror keys while pending diffs exist. Apply or reject pending edits first.",
-                ) from exc
-            except OptionalDependencyError as exc:
-                raise _HttpRequestError(
-                    503,
-                    "service_unavailable",
-                    "encryption_unavailable",
-                    "Optional 'cryptography' package is required to rotate an encrypted mirror.",
-                ) from exc
-            except KeyStoreError as exc:
-                raise _HttpRequestError(
-                    503,
-                    "service_unavailable",
-                    "keystore_unavailable",
-                    "Separated OS keystore backend is unavailable or locked; mirror rotation failed closed.",
-                ) from exc
-            except MirrorSecurityError as exc:
-                raise _HttpRequestError(
-                    403,
-                    "forbidden",
-                    "mirror_security_error",
-                    "Mirror security validation refused key rotation.",
-                ) from exc
-            except (FileNotFoundError, KeyError) as exc:
-                raise _HttpRequestError(
-                    404,
-                    "not_found",
-                    "mirror_not_found",
-                    "Onboarded mirror project not found.",
-                ) from exc
-            except (ContractValidationError, ValueError) as exc:
-                raise _HttpRequestError(
-                    400,
-                    "invalid_request_error",
-                    "mirror_rotate_failed",
-                    "Mirror key rotation request was invalid.",
-                ) from exc
-            except OSError as exc:
-                raise _HttpRequestError(
-                    500,
-                    "internal_error",
-                    "mirror_rotate_io_error",
-                    "Mirror key rotation encountered a local storage error.",
-                ) from exc
-
-            if isinstance(cb_res, Mapping) and cb_res.get("ok") is False:
-                if cb_res.get("pending_diffs") or cb_res.get("status") == 409:
-                    raise _HttpRequestError(
-                        409,
-                        "conflict",
-                        "mirror_pending_diffs",
-                        "Cannot rotate mirror keys while pending diffs exist. Apply or reject pending edits first.",
-                    )
-                raise _HttpRequestError(
-                    400,
-                    "invalid_request_error",
-                    "mirror_rotate_failed",
-                    "Mirror key rotation failed closed.",
-                )
-
-            self._invalidate_mirrors_cache()
-            gen = (
-                max(1, _safe_nonneg_int(cb_res.get("generation", 1)))
-                if isinstance(cb_res, Mapping)
-                else 1
-            )
-            enc = bool(cb_res.get("encrypted", False)) if isinstance(cb_res, Mapping) else False
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "project_id": project_id,
-                    "generation": gen,
-                    "encrypted": enc,
-                },
-            )
-            return
-
-        if self._state.mirrors_root is None:
-            raise _HttpRequestError(
-                503,
-                "service_unavailable",
-                "mirrors_not_configured",
-                "Mirror management is not configured on this server.",
-            )
-
-        ctrl_settings = self._state.control_store.get()
-        try:
-            # Canonical lock order matching proposal apply: proposals_lock -> mirrors_lock.
-            with self._state.proposals_lock:
-                if self._state.proposals_dir is not None:
-                    prop_store = StagedProposalStore(self._state.proposals_dir)
-                    prop_store.gc_expired()
-                    for prop in prop_store.list_active():
-                        if any(sf.project_id == project_id for sf in prop.files):
-                            raise _HttpRequestError(
-                                409,
-                                "conflict",
-                                "mirror_pending_diffs",
-                                "Cannot rotate mirror keys while pending edits exist for this folder. Apply or reject pending edits first.",
-                            )
-                with self._state.mirrors_lock:
-                    reg = MirrorProjectRegistry.load_or_create(self._state.mirrors_root)
-                    entry = reg.get(project_id)
-                    if entry is None:
-                        raise _HttpRequestError(
-                            404,
-                            "not_found",
-                            "mirror_not_found",
-                            "Onboarded mirror project not found.",
-                        )
-                    state_dir = Path(entry.state_dir)
-                    was_encrypted = self._mirror_store_is_encrypted(state_dir, project_id)
-                    eff_ks = self._resolve_mirror_keystore(state_dir) if was_encrypted else None
-                    cfg = self._build_live_mirror_config_for_entry(
-                        entry,
-                        ctrl_settings,
-                        keystore=eff_ks,
-                    )
-                    diff_rep = inspect_mirror_diff(cfg, keystore=eff_ks)
-                    if diff_rep.files:
-                        raise _HttpRequestError(
-                            409,
-                            "conflict",
-                            "mirror_pending_diffs",
-                            "Cannot rotate mirror keys while uncommitted mirror diffs exist. Review, apply, or discard pending changes first.",
-                        )
-                    store = ProjectPseudonymStore.load(
-                        state_dir,
-                        project_id,
-                        keystore=eff_ks,
-                    )
-                    store.rotate()
-                    sync_res = sync_project_mirror(
-                        cfg,
-                        force_full=True,
-                        encrypt_at_rest=was_encrypted,
-                        keystore=eff_ks,
-                    )
-                    reg.upsert(cfg, sync_res)
-                    reg.save()
-        except _HttpRequestError:
-            raise
-        except OptionalDependencyError as exc:
-            raise _HttpRequestError(
-                503,
-                "service_unavailable",
-                "encryption_unavailable",
-                "Optional 'cryptography' package is required to rotate an encrypted mirror.",
-            ) from exc
-        except KeyStoreError as exc:
-            raise _HttpRequestError(
-                503,
-                "service_unavailable",
-                "keystore_unavailable",
-                "Separated OS keystore backend is unavailable or locked; mirror rotation failed closed.",
-            ) from exc
-        except MirrorSecurityError as exc:
-            raise _HttpRequestError(
-                403,
-                "forbidden",
-                "mirror_security_error",
-                "Mirror security validation refused key rotation.",
-            ) from exc
-        except MirrorConflictError as exc:
-            raise _HttpRequestError(
-                409,
-                "conflict",
-                "mirror_pending_diffs",
-                "Mirror key rotation blocked due to conflicting or uninitialized mirror state.",
-            ) from exc
-        except (ContractValidationError, ValueError) as exc:
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "mirror_rotate_failed",
-                "Mirror key rotation request was invalid.",
-            ) from exc
-        except (FileNotFoundError, OSError) as exc:
-            raise _HttpRequestError(
-                500,
-                "internal_error",
-                "mirror_rotate_io_error",
-                "Mirror key rotation encountered a local storage error.",
-            ) from exc
-
-        self._invalidate_mirrors_cache()
-        self._send_json(
-            200,
-            {
-                "ok": True,
-                "project_id": project_id,
-                "generation": int(sync_res.generation),
-                "encrypted": was_encrypted,
-                "synced_files": _safe_nonneg_int(sync_res.synced_files),
             },
         )
 
@@ -8658,7 +8435,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/sync",
                     "/v1/control/mirrors/remove",
                     "/v1/control/mirrors/encrypt",
-                    "/v1/control/mirrors/rotate",
                     "/v1/control/gliner/run",
                     "/v1/control/desktop/request-permission",
                 ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
@@ -8894,12 +8670,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     payload = self._read_guarded_control_json()
                     body_consumed = True
                     self._handle_post_mirrors_encrypt(payload)
-                    return
-
-                if route_path == "/v1/control/mirrors/rotate":
-                    payload = self._read_guarded_control_json()
-                    body_consumed = True
-                    self._handle_post_mirrors_rotate(payload)
                     return
 
                 if route_path == "/v1/control/gliner/run":
@@ -9353,8 +9123,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         warnings: list[str] = []
         airlock_session: AirlockSession | None = None
         session_lock: threading.Lock | None = None
-        request_clinical = False
-        request_has_date_masks = False
 
         outbound_system: str | None = system_text
         outbound_raw_system: Any = eff_raw_system
@@ -9383,9 +9151,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         )
                     airlock_session, session_lock = self._state.sessions.get_or_create(airlock_session_key)
                     turn_pin_stack.enter_context(airlock_session.vault.pin_active_turn())
-                    combined_clinical = is_clinical_context(combined_text)
-                    clinical_domain = "clinical" if combined_clinical else None
-                    request_clinical = combined_clinical
 
                     effective_image_policy = _stricter_image_policy_mode(
                         self._state.config.image_policy_mode,
@@ -9423,7 +9188,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             display_name=display_name,
                             session=airlock_session,
                             policy_mode=effective_image_policy,
-                            domain=clinical_domain,
                         )
 
                     with session_lock:
@@ -9447,24 +9211,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             )
                         ):
                             for seg in pass1_segments:
-                                p1_res = airlock_session.mask(
-                                    seg, domain=clinical_domain, record_qi_turn=False
-                                )
-                                request_clinical = request_clinical or p1_res.clinical_guard_triggered
-                            if request_clinical:
-                                clinical_domain = "clinical"
+                                airlock_session.mask(seg)
 
                         all_spans: list[EntitySpan] = []
                         seen_warnings: set[str] = set()
                         matched_custom_terms: list[str] = []
 
                         def _mask_text_for_turn(text: str) -> str:
-                            nonlocal request_clinical, request_has_date_masks
-                            res = airlock_session.mask(
-                                text, domain=clinical_domain, record_qi_turn=False
-                            )
-                            request_clinical = request_clinical or res.clinical_guard_triggered
-                            request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
+                            res = airlock_session.mask(text)
                             all_spans.extend(res.spans)
                             for label, count in res.permanent_counts.items():
                                 permanently_removed_counts[label] = (
@@ -9476,11 +9230,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     entities_masked_counts[label] = (
                                         entities_masked_counts.get(label, 0) + rev_cnt
                                     )
-                            for w in res.warnings:
-                                w_str = f"{w.code}: {w.message}"
-                                if w_str not in seen_warnings:
-                                    seen_warnings.add(w_str)
-                                    warnings.append(w_str)
                             return res.masked_text
 
                         outbound_transform_fn: Callable[[str], str] | None = None
@@ -9520,7 +9269,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                 outbound_transform=outbound_transform_fn,
                                 image_handler=_image_handler,
                                 allow_raw_passthrough=allow_raw_img,
-                                domain=clinical_domain,
                                 verify_leaks=False,
                             )
                             masked_sys = masked_req.payload.get("system")
@@ -9546,7 +9294,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                 outbound_transform=outbound_transform_fn,
                                 image_handler=_image_handler,
                                 allow_raw_passthrough=allow_raw_img,
-                                domain=clinical_domain,
                                 verify_leaks=False,
                             )
 
@@ -9592,19 +9339,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             if w_proto not in seen_warnings:
                                 seen_warnings.add(w_proto)
                                 warnings.append(w_proto)
-
-                        # Record QI turns for user messages.
-                        for orig_msg in structured_messages:
-                            if orig_msg.get("role") == "user":
-                                user_txt = _extract_routing_text_from_message(
-                                    orig_msg, protocol=protocol
-                                )
-                                if user_txt.strip():
-                                    for qw in airlock_session.qi_tracker.record_turn(user_txt):
-                                        qw_str = f"{qw.code}: {qw.message}"
-                                        if qw_str not in seen_warnings:
-                                            seen_warnings.add(qw_str)
-                                            warnings.append(qw_str)
 
                         combined_audit_texts: list[str] = list(extra_audit_texts) + list(
                             masked_req.audit_texts
@@ -9678,9 +9412,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     )
                                 except ContractValidationError:
                                     continue
-
-                        if request_clinical:
-                            airlock_session._last_turn_clinical = True
 
                         # Fail-closed outbound leak verification across BOTH masked audit_texts
                         # AND every string key/value of the FINAL outbound wire envelope
@@ -9984,7 +9715,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         upstream_res=upstream_res,
                         airlock_session=airlock_session,
                         session_lock=session_lock,
-                        request_clinical=request_clinical,
                         bytes_outbound=bytes_outbound,
                         entities_masked_counts=entities_masked_counts,
                         warnings=warnings,
@@ -10004,7 +9734,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         upstream_res=upstream_res,
                         airlock_session=airlock_session,
                         session_lock=session_lock,
-                        request_clinical=request_clinical,
                         bytes_outbound=bytes_outbound,
                         entities_masked_counts=entities_masked_counts,
                         warnings=warnings,
@@ -10030,12 +9759,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return text
                 assert session_lock is not None
                 with session_lock:
-                    skip_da = request_clinical or (
-                        is_clinical_context(text) and not request_has_date_masks
-                    )
-                    rehydrator = airlock_session.new_stream_rehydrator(
-                        exclude_date_amount=skip_da
-                    )
+                    rehydrator = airlock_session.new_stream_rehydrator()
                     return rehydrator.feed(text) + rehydrator.finish()
 
             try:
@@ -10445,7 +10169,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_res: UpstreamResult,
         airlock_session: AirlockSession | None,
         session_lock: threading.Lock | None,
-        request_clinical: bool,
         bytes_outbound: int,
         entities_masked_counts: Mapping[str, int],
         warnings: Sequence[str],
@@ -10465,9 +10188,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if airlock_session is not None:
             assert session_lock is not None
             with session_lock:
-                choice_rehydrators[0] = airlock_session.new_stream_rehydrator(
-                    exclude_date_amount=request_clinical
-                )
+                choice_rehydrators[0] = airlock_session.new_stream_rehydrator()
             tool_buffer = OpenAIToolCallStreamBuffer(
                 session=airlock_session,
                 policy=self._state.tool_sink_policy,
@@ -10480,9 +10201,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if reh is None:
                 assert session_lock is not None
                 with session_lock:
-                    reh = airlock_session.new_stream_rehydrator(
-                        exclude_date_amount=request_clinical
-                    )
+                    reh = airlock_session.new_stream_rehydrator()
                 choice_rehydrators[c_idx] = reh
             return reh
 
@@ -10720,7 +10439,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_res: UpstreamResult,
         airlock_session: AirlockSession | None,
         session_lock: threading.Lock | None,
-        request_clinical: bool,
         bytes_outbound: int,
         entities_masked_counts: Mapping[str, int],
         warnings: Sequence[str],
@@ -10783,9 +10501,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if reh is None:
                 assert session_lock is not None
                 with session_lock:
-                    reh = airlock_session.new_stream_rehydrator(
-                        exclude_date_amount=request_clinical
-                    )
+                    reh = airlock_session.new_stream_rehydrator()
                 block_rehydrators[b_idx] = reh
             return reh
 
@@ -11079,7 +10795,6 @@ class PrivacyProxyServer:
         mirror_keystore: MirrorKeyStore | None = None,
         pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None,
         mirror_encrypt_fn: Callable[[bool, str | None], Mapping[str, Any]] | None = None,
-        mirror_rotate_fn: Callable[[str], Mapping[str, Any]] | None = None,
         reconciler_reviewer: LocalReconcilerReviewer | None = None,
         browser_driver_available: bool | Callable[[], Any] | None = None,
         gliner_status_provider: Callable[[], Mapping[str, Any]] | None = None,
@@ -11145,9 +10860,6 @@ class PrivacyProxyServer:
         resolved_mirror_encrypt_fn = (
             mirror_encrypt_fn if mirror_encrypt_fn is not None else cfg.mirror_encrypt_fn
         )
-        resolved_mirror_rotate_fn = (
-            mirror_rotate_fn if mirror_rotate_fn is not None else cfg.mirror_rotate_fn
-        )
         resolved_desktop_permission_request_fn = (
             desktop_permission_request_fn
             if desktop_permission_request_fn is not None
@@ -11180,7 +10892,6 @@ class PrivacyProxyServer:
         resolved_avail = availability or TierAvailability()
         default_ctrl = ControlCenterSettings(
             default_preset=cfg.default_preset.value,
-            airlock_mode=cfg.airlock_mode,
             local_chat_model=resolved_avail.local_model or "local-reader",
             default_cloud_target=resolved_avail.airlock_model or "frontier-airlock",
         )
@@ -11245,7 +10956,6 @@ class PrivacyProxyServer:
             mirror_keystore=mirror_keystore,
             pseudonym_security_provider=resolved_pseudonym_sec_provider,
             mirror_encrypt_fn=resolved_mirror_encrypt_fn,
-            mirror_rotate_fn=resolved_mirror_rotate_fn,
             reconciler_reviewer=reconciler_reviewer,
             browser_driver_available=browser_driver_available,
             gliner_status_provider=gliner_status_provider,

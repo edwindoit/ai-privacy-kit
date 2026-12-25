@@ -842,20 +842,17 @@ class EncryptedProjectPseudonymStoreAndMigrationTests(unittest.TestCase):
                 profile="vault",
             )
             sync_project_mirror(cfg, encrypt_at_rest=True, keystore=ks, aead_cls=_DeterministicTestAEAD)
-            store = ProjectPseudonymStore.load(st, project_id="rot-enc", keystore=ks, aead_cls=_DeterministicTestAEAD)
-            new_gen = store.rotate()
-            self.assertEqual(new_gen, 2)
             self.assertTrue((st / "pseudonym_map.enc").is_file())
             self.assertFalse((st / "pseudonym_map.json").exists())
 
             # S3: sync with default encrypt_at_rest=False must preserve encryption on existing `.enc`.
             res2 = sync_project_mirror(cfg, encrypt_at_rest=False, keystore=ks, aead_cls=_DeterministicTestAEAD)
-            self.assertEqual(res2.generation, 2)
+            self.assertEqual(res2.generation, 1)
             self.assertTrue((st / "pseudonym_map.enc").is_file())
             self.assertFalse((st / "pseudonym_map.json").exists())
             reloaded = ProjectPseudonymStore.load(st, project_id="rot-enc", keystore=ks, aead_cls=_DeterministicTestAEAD)
             self.assertTrue(reloaded.encrypt_at_rest)
-            self.assertEqual(reloaded.generation, 2)
+            self.assertEqual(reloaded.generation, 1)
 
     def test_atomic_migration_enable_disable_idempotency_and_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1063,6 +1060,14 @@ class CliMirrorEncryptTests(unittest.TestCase):
                     "gateway.core.masked_mirror.decrypt_aead_payload",
                     side_effect=lambda blob, *, key, aad, aead_cls=None: orig_dec(blob, key=key, aad=aad, aead_cls=_DeterministicTestAEAD),
                 ),
+                mock.patch(
+                    "gateway.core.entity_seeder.encrypt_aead_payload",
+                    side_effect=lambda pt, *, key, aad, aead_cls=None: orig_enc(pt, key=key, aad=aad, aead_cls=_DeterministicTestAEAD),
+                ),
+                mock.patch(
+                    "gateway.core.entity_seeder.decrypt_aead_payload",
+                    side_effect=lambda blob, *, key, aad, aead_cls=None: orig_dec(blob, key=key, aad=aad, aead_cls=_DeterministicTestAEAD),
+                ),
             ):
                 rc1, out1, err1 = _run_cli([
                     "mirror", "encrypt",
@@ -1094,7 +1099,7 @@ class CliMirrorEncryptTests(unittest.TestCase):
                 self.assertEqual(st_payload["tracked_files"], 1)
                 self.assertEqual(st_payload["pending_diff_files"], 0)
 
-                # S3 + P1-4: CLI mirror sync, diff, status (real pending count=1), apply, rotate on encrypted mirror with --key-dir!
+                # S3 + P1-4: CLI mirror sync, diff, status (real pending count=1), apply on encrypted mirror with --key-dir!
                 rc_sync, out_sync, err_sync = _run_cli([
                     "mirror", "sync",
                     "--mirrors-root", str(mirrors_root),
@@ -1143,17 +1148,6 @@ class CliMirrorEncryptTests(unittest.TestCase):
                 self.assertEqual(rc_apply, 0, f"stderr={err_apply}")
                 self.assertEqual(json.loads(out_apply)["applied_count"], 1)
                 self.assertIn("CLI follow-up.", (src / "readme.md").read_text(encoding="utf-8"))
-
-                rc_rot, out_rot, err_rot = _run_cli([
-                    "mirror", "rotate",
-                    "--mirrors-root", str(mirrors_root),
-                    "--settings-path", ":memory:",
-                    "--project", "cli-enc-proj",
-                    "--key-dir", str(key_dir),
-                    "--json",
-                ])
-                self.assertEqual(rc_rot, 0, f"stderr={err_rot}")
-                self.assertEqual(json.loads(out_rot)["generation"], 2)
                 self.assertTrue((cfg.state_dir / "pseudonym_map.enc").is_file())
                 self.assertFalse((cfg.state_dir / "pseudonym_map.json").exists())
 

@@ -875,8 +875,6 @@ def build_cached_workspace_rules(
         f"rules_{input_sha[:8]}",
         config=AirlockConfig(
             mode="typed_token",
-            enable_numeric_perturbation=False,
-            enable_date_perturbation=False,
             hard_redact_secrets=True,
             strict_outbound_leak_check=True,
             disabled_mask_labels=_RULES_DISABLED_MASK_LABELS,
@@ -897,7 +895,6 @@ def build_cached_workspace_rules(
         m_res = strip_session.mask(
             isolated,
             known_entities=norm_known or None,
-            record_qi_turn=False,
         )
         cur = m_res.masked_text
         for sent, mark in marker_repls:

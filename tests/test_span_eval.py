@@ -259,10 +259,10 @@ class TestSpanEvaluatorMath(unittest.TestCase):
         verified_good = verify_masked_spans(text, good_masked, raw_spans)
         self.assertTrue(all(sp.masked_verified for sp in verified_good))
 
-        # Plausible surrogate with spaces: still aligns and verifies cleanly
-        surrogate_masked = "Hi Alex Mercer, DB_PASSWORD=[SECRET_REDACTED]."
-        verified_surr = verify_masked_spans(text, surrogate_masked, raw_spans)
-        self.assertTrue(all(sp.masked_verified for sp in verified_surr))
+        # Multi-word replacement with spaces: still aligns and verifies cleanly
+        spaced_masked = "Hi [REDACTED PERSON], DB_PASSWORD=[SECRET_REDACTED]."
+        verified_spaced = verify_masked_spans(text, spaced_masked, raw_spans)
+        self.assertTrue(all(sp.masked_verified for sp in verified_spaced))
 
         # Broken masker: returns spans in metadata but leaves SECRET raw in output!
         broken_masked = "Hi <<PERSON_a1b2c3_1>>, DB_PASSWORD=SynthSecret99."

@@ -1350,12 +1350,12 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             self.assertNotIn("Jonas Richter", oai_req.messages[1]["content"])
             self.assertIn("Jonas Richter", json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"])
 
-    def test_multi_message_clinical_guard_not_clobbered_by_trailing_nonclinical_message(self) -> None:
+    def test_multi_message_clinical_measurements_preserved_and_pii_masked(self) -> None:
         dispatcher = _RecordingDispatcher()
         cfg = ProxyConfig(
             host="127.0.0.1",
             port=0,
-            airlock_mode="plausible_surrogate",
+            airlock_mode="typed_token",
             audit_ledger_path=self.root / "clinical_multi.jsonl",
         )
         with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=dispatcher) as srv:
@@ -1389,16 +1389,15 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             )
             self.assertEqual(status, 200, raw.decode("utf-8"))
             req = dispatcher.requests[0]
-            # Clinical values & dates/amounts MUST stay intact across EVERY message (never shifted/scaled).
-            self.assertIn("2026-03-15", req.messages[0]["content"])
+            # Clinical lab measurements stay intact (never masked or scaled).
             self.assertIn("6.8%", req.messages[0]["content"])
             self.assertIn("112 mg/dL", req.messages[0]["content"])
-            self.assertIn("2026-03-15", req.messages[2]["content"])
-            self.assertIn("EUR 1500", req.messages[2]["content"])
-            # PII is still masked across both messages.
+            # Direct PII, dates, and currency amounts are reversibly typed-token masked.
             self.assertNotIn("Clara Vance", req.messages[0]["content"])
             self.assertNotIn("Clara Vance", req.messages[2]["content"])
             self.assertNotIn("clara.vance@example.org", req.messages[0]["content"])
+            self.assertIn("<<DATE_", req.messages[0]["content"])
+            self.assertIn("<<AMOUNT_", req.messages[2]["content"])
 
     def test_sse_premature_eof_and_error_frame_abort_without_flushing_partial_tokens(self) -> None:
         class _BrokenSSEHandler(http.server.BaseHTTPRequestHandler):
@@ -6487,7 +6486,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                         f"Expected invalid_query for q={bad_q}",
                     )
 
-    def test_pseudonym_security_capabilities_mirror_encrypt_and_rotate_endpoints(self) -> None:
+    def test_pseudonym_security_capabilities_and_mirror_encrypt_endpoints(self) -> None:
         from gateway.core.airlock import OptionalDependencyError
         from gateway.core.keystore import InMemoryKeyStore, KeyStoreError
 
@@ -6536,10 +6535,6 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "127.0.0.1", srv_u.port, "GET", "/v1/control/mirrors/encrypt"
                 )
                 self.assertEqual(st_get_enc, 405)
-                st_get_rot, _, _ = _http_raw_request(
-                    "127.0.0.1", srv_u.port, "GET", "/v1/control/mirrors/rotate"
-                )
-                self.assertEqual(st_get_rot, 405)
                 st_notok, _, _ = _http_raw_request(
                     "127.0.0.1",
                     srv_u.port,
@@ -6553,9 +6548,9 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "127.0.0.1",
                     srv_u.port,
                     "POST",
-                    "/v1/control/mirrors/rotate",
+                    "/v1/control/mirrors/encrypt",
                     headers={**hdrs_u, "Origin": "https://evil.example"},
-                    body=json.dumps({"project_id": "demo-notes"}).encode("utf-8"),
+                    body=json.dumps({"enable": True}).encode("utf-8"),
                 )
                 self.assertEqual(st_cross, 403)
 
@@ -6585,8 +6580,8 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 )
                 self.assertEqual(st_bad, 400)
 
-            # 2. Core onboard, manifest-only GET /mirrors, rotate (409 on dirty diff + 200 clean),
-            #    and real AES-256-GCM encryption migration when cryptography is installed.
+            # 2. Core onboard, manifest-only GET /mirrors, and real AES-256-GCM encryption migration
+            #    when cryptography is installed.
             cfg_live = ProxyConfig(
                 host="127.0.0.1",
                 port=0,
@@ -6623,48 +6618,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertFalse(mirrors[0]["encrypted"])
                 self.assertEqual(mirrors[0]["generation"], 1)
 
-                # Dirty mirror edit blocks rotate with HTTP 409
-                from gateway.core.masked_mirror import MirrorProjectRegistry  # noqa: PLC0415
-
-                reg_entry = MirrorProjectRegistry.load_or_create(mirrors_root).get("sec-notes")
-                assert reg_entry is not None
-                mirror_note = Path(reg_entry.mirror_root) / "note.md"
-                orig_mirror_text = mirror_note.read_text(encoding="utf-8")
-                mirror_note.write_text(orig_mirror_text + "\nPending edit line.\n", encoding="utf-8")
-
-                st_rot_409, _, raw_rot_409 = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "POST",
-                    "/v1/control/mirrors/rotate",
-                    headers=hdrs,
-                    body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
-                )
-                self.assertEqual(st_rot_409, 409, raw_rot_409.decode("utf-8"))
-                self.assertEqual(json.loads(raw_rot_409.decode("utf-8"))["error"]["code"], "mirror_pending_diffs")
-
-                # Restore clean mirror -> rotate succeeds (generation 1 -> 2)
-                mirror_note.write_text(orig_mirror_text, encoding="utf-8")
-                st_rot_ok, _, raw_rot_ok = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "POST",
-                    "/v1/control/mirrors/rotate",
-                    headers=hdrs,
-                    body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
-                )
-                self.assertEqual(st_rot_ok, 200, raw_rot_ok.decode("utf-8"))
-                rot_data = json.loads(raw_rot_ok.decode("utf-8"))
-                self.assertTrue(rot_data["ok"])
-                self.assertEqual(rot_data["project_id"], "sec-notes")
-                self.assertEqual(rot_data["generation"], 2)
-                self.assertFalse(rot_data["encrypted"])
-
-                st_m2, _, raw_m2 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/mirrors")
-                self.assertEqual(st_m2, 200)
-                self.assertEqual(json.loads(raw_m2.decode("utf-8"))["mirrors"][0]["generation"], 2)
-
-                # If optional cryptography is installed in this environment, verify live encrypt + encrypted rotate + decrypt!
+                # If optional cryptography is installed in this environment, verify live encrypt + decrypt!
                 if psec2["encryption_available"]:
                     st_enc_on, _, raw_enc_on = _http_raw_request(
                         "127.0.0.1",
@@ -6686,20 +6640,6 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     self.assertEqual(st_me, 200)
                     self.assertTrue(json.loads(raw_me.decode("utf-8"))["mirrors"][0]["encrypted"])
 
-                    # Rotate preserves encryption and bumps generation 2 -> 3
-                    st_rot_enc, _, raw_rot_enc = _http_raw_request(
-                        "127.0.0.1",
-                        srv.port,
-                        "POST",
-                        "/v1/control/mirrors/rotate",
-                        headers=hdrs,
-                        body=json.dumps({"project_id": "sec-notes"}).encode("utf-8"),
-                    )
-                    self.assertEqual(st_rot_enc, 200, raw_rot_enc.decode("utf-8"))
-                    rot_enc_data = json.loads(raw_rot_enc.decode("utf-8"))
-                    self.assertEqual(rot_enc_data["generation"], 3)
-                    self.assertTrue(rot_enc_data["encrypted"])
-
                     # Decrypt back to plaintext cleanly
                     st_enc_off, _, raw_enc_off = _http_raw_request(
                         "127.0.0.1",
@@ -6712,7 +6652,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     self.assertEqual(st_enc_off, 200, raw_enc_off.decode("utf-8"))
                     self.assertFalse(srv.control_store.get().encrypt_pseudonym_maps)
 
-            # 3. Callback overrides on ProxyConfig (mirror_encrypt_fn & mirror_rotate_fn)
+            # 3. Callback override on ProxyConfig (mirror_encrypt_fn)
             cb_calls: list[tuple[str, Any]] = []
 
             def _enc_cb(enable: bool, pid: str | None) -> dict[str, Any]:
@@ -6727,17 +6667,10 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "results": [{"project_id": pid or "demo", "encrypted": enable, "changed": True, "generation": 1}],
                 }
 
-            def _rot_cb(pid: str) -> dict[str, Any]:
-                cb_calls.append(("rotate", pid))
-                if pid == "dirty-proj":
-                    return {"ok": False, "pending_diffs": True}
-                return {"ok": True, "project_id": pid, "generation": 4, "encrypted": True}
-
             cfg_cb = ProxyConfig(
                 host="127.0.0.1",
                 port=0,
                 mirror_encrypt_fn=_enc_cb,
-                mirror_rotate_fn=_rot_cb,
             )
             with PrivacyProxyServer(cfg_cb) as srv_cb:
                 hdrs_cb = {
@@ -6774,21 +6707,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 )
                 self.assertEqual(st_ce_503b, 503)
 
-                st_cr_409, _, _ = _http_raw_request(
-                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/rotate",
-                    headers=hdrs_cb, body=json.dumps({"project_id": "dirty-proj"}).encode("utf-8"),
-                )
-                self.assertEqual(st_cr_409, 409)
-
-                st_cr_ok, _, raw_cr_ok = _http_raw_request(
-                    "127.0.0.1", srv_cb.port, "POST", "/v1/control/mirrors/rotate",
-                    headers=hdrs_cb, body=json.dumps({"project_id": "demo"}).encode("utf-8"),
-                )
-                self.assertEqual(st_cr_ok, 200)
-                self.assertEqual(json.loads(raw_cr_ok.decode("utf-8"))["generation"], 4)
-                self.assertTrue(json.loads(raw_cr_ok.decode("utf-8"))["encrypted"])
-
-    def test_round1_review_encryption_sync_onboard_and_rotate_regressions(self) -> None:
+    def test_round1_review_encryption_sync_and_onboard_regressions(self) -> None:
         """Regression suite for Round-1 P1 #1-#3, P2 #1-#3, and S1 (zero /usr/bin/security calls)."""
         import hashlib
         import hmac
@@ -6906,15 +6825,14 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "POST",
                     "/v1/control/settings",
                     headers=hdrs,
-                    body=json.dumps({"encrypt_pseudonym_maps": False, "mirror_rotation_days": 45}).encode("utf-8"),
+                    body=json.dumps({"encrypt_pseudonym_maps": False, "sandbox_max_turns": 10}).encode("utf-8"),
                 )
                 self.assertEqual(st_noop, 200)
-                self.assertEqual(srv.control_store.get().mirror_rotation_days, 45)
+                self.assertEqual(srv.control_store.get().sandbox_max_turns, 10)
 
                 # --- P2 #1: Reject ".." in _validate_mirror_project_id_strict with HTTP 400 ---
                 for ep, body_obj in (
                     ("/v1/control/mirrors/encrypt", {"enable": True, "project_id": "a..b"}),
-                    ("/v1/control/mirrors/rotate", {"project_id": "a..b"}),
                     ("/v1/control/mirrors/sync", {"project_id": "a..b"}),
                     ("/v1/control/mirrors/onboard", {"source_path": str(src_a), "project_id": "a..b"}),
                 ):
@@ -7007,24 +6925,24 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "POST",
                     "/v1/control/settings",
                     headers=hdrs,
-                    body=json.dumps({"encrypt_pseudonym_maps": True, "mirror_rotation_days": 75}).encode("utf-8"),
+                    body=json.dumps({"encrypt_pseudonym_maps": True, "sandbox_max_turns": 12}).encode("utf-8"),
                 )
                 self.assertEqual(st_noop_true, 200)
-                self.assertEqual(srv.control_store.get().mirror_rotation_days, 75)
+                self.assertEqual(srv.control_store.get().sandbox_max_turns, 12)
 
                 st_rb, _, raw_rb = _http_raw_request(
                     "127.0.0.1", srv.port, "POST", "/v1/control/config/rollback", headers=hdrs, body=b"{}"
                 )
                 self.assertEqual(st_rb, 200)
                 self.assertTrue(json.loads(raw_rb.decode("utf-8"))["settings"]["encrypt_pseudonym_maps"])
-                self.assertEqual(json.loads(raw_rb.decode("utf-8"))["settings"]["mirror_rotation_days"], 45)
+                self.assertEqual(json.loads(raw_rb.decode("utf-8"))["settings"]["sandbox_max_turns"], 10)
 
                 st_rs, _, raw_rs = _http_raw_request(
                     "127.0.0.1", srv.port, "POST", "/v1/control/config/reset", headers=hdrs, body=b"{}"
                 )
                 self.assertEqual(st_rs, 200)
                 self.assertTrue(json.loads(raw_rs.decode("utf-8"))["settings"]["encrypt_pseudonym_maps"])
-                self.assertEqual(json.loads(raw_rs.decode("utf-8"))["settings"]["mirror_rotation_days"], 30)
+                self.assertEqual(json.loads(raw_rs.decode("utf-8"))["settings"]["sandbox_max_turns"], 8)
 
                 # --- P1 #2: POST /v1/control/mirrors/sync catches KeyStoreError & OptionalDependencyError -> 503 ---
                 with mock.patch.object(
@@ -7122,87 +7040,6 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st_s1_none, 200)
                 by_pid_s1_none = {m["project_id"]: m for m in json.loads(raw_s1_none.decode("utf-8"))["mirrors"]}
                 self.assertTrue(by_pid_s1_none["gamma"]["encrypted"])
-
-                # --- P2 #3: Staged proposal blocks rotate under canonical proposals_lock -> mirrors_lock order ---
-                pstore = StagedProposalStore(proposals_dir)
-                pstore.save(
-                    StagedProposal(
-                        proposal_id="prop_a1b2c3d4",
-                        created_at="2026-12-25T12:00:00Z",
-                        project_ids=("gamma",),
-                        files=(
-                            StagedProposalFile(
-                                project_id="gamma",
-                                real_relpath="note.md",
-                                mirror_relpath="note.md",
-                                action="modified",
-                                status="ready",
-                                added_lines=1,
-                                removed_lines=0,
-                                file_mode=0o644,
-                                diff_preview="+staged edit",
-                                restored_content="# Note\nstaged edit\n",
-                                masked_content="# Note\nstaged edit\n",
-                                base_source_sha256=None,
-                            ),
-                        ),
-                    )
-                )
-
-                lock_events: list[str] = []
-                orig_prop_lock = srv._state.proposals_lock
-                orig_mir_lock = srv._state.mirrors_lock
-
-                class _OrderSpyLock:
-                    def __init__(self, name: str, inner: Any) -> None:
-                        self._name = name
-                        self._inner = inner
-
-                    def __enter__(self) -> Any:
-                        lock_events.append(f"enter:{self._name}")
-                        return self._inner.__enter__()
-
-                    def __exit__(self, *args: Any) -> Any:
-                        lock_events.append(f"exit:{self._name}")
-                        return self._inner.__exit__(*args)
-
-                srv._state.proposals_lock = _OrderSpyLock("proposals", orig_prop_lock)  # type: ignore[assignment]
-                srv._state.mirrors_lock = _OrderSpyLock("mirrors", orig_mir_lock)  # type: ignore[assignment]
-                try:
-                    # Staged proposal present -> 409 checked under proposals_lock
-                    st_rot_prop, _, raw_rot_prop = _http_raw_request(
-                        "127.0.0.1",
-                        srv.port,
-                        "POST",
-                        "/v1/control/mirrors/rotate",
-                        headers=hdrs,
-                        body=json.dumps({"project_id": "gamma"}).encode("utf-8"),
-                    )
-                    self.assertEqual(st_rot_prop, 409)
-                    self.assertEqual(json.loads(raw_rot_prop.decode("utf-8"))["error"]["code"], "mirror_pending_diffs")
-                    self.assertIn("enter:proposals", lock_events)
-
-                    # Delete staged proposal -> clean rotate acquires proposals_lock BEFORE mirrors_lock (nested)
-                    pstore.delete("prop_a1b2c3d4")
-                    lock_events.clear()
-                    st_rot_clean, _, raw_rot_clean = _http_raw_request(
-                        "127.0.0.1",
-                        srv.port,
-                        "POST",
-                        "/v1/control/mirrors/rotate",
-                        headers=hdrs,
-                        body=json.dumps({"project_id": "gamma"}).encode("utf-8"),
-                    )
-                    self.assertEqual(st_rot_clean, 200, raw_rot_clean.decode("utf-8"))
-                    self.assertEqual(json.loads(raw_rot_clean.decode("utf-8"))["generation"], 2)
-                    self.assertTrue(json.loads(raw_rot_clean.decode("utf-8"))["encrypted"])
-                    self.assertEqual(
-                        lock_events,
-                        ["enter:proposals", "enter:mirrors", "exit:mirrors", "exit:proposals"],
-                    )
-                finally:
-                    srv._state.proposals_lock = orig_prop_lock
-                    srv._state.mirrors_lock = orig_mir_lock
 
     def test_desktop_grant_target_sanitization_and_detection(self) -> None:
         import plistlib
@@ -8353,15 +8190,11 @@ class PromptCacheAndAutoSessionReuseTests(unittest.TestCase):
                     actual_cost_usd=0.0005,
                 )
 
-        # Verify BOTH typed_token and plausible_surrogate modes across non-streaming,
-        # OpenAI streaming, and Anthropic multi-block streaming!
+        # Verify typed_token mode across non-streaming, OpenAI streaming, and Anthropic multi-block streaming!
         cases: tuple[tuple[str, str, bool], ...] = (
             ("typed_token", "openai", False),
             ("typed_token", "openai", True),
             ("typed_token", "anthropic", True),
-            ("plausible_surrogate", "openai", False),
-            ("plausible_surrogate", "openai", True),
-            ("plausible_surrogate", "anthropic", True),
         )
         for airlock_mode, proto, stream_flag in cases:
             disp = _EchoContentDispatcher()
@@ -10849,7 +10682,6 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             )
             self.assertEqual(st_oai, 200, raw_oai.decode("utf-8"))
             self.assertEqual(len(observed_image_calls), 1)
-            self.assertEqual(observed_image_calls[0]["domain"], "clinical")
             sent_dump = json.dumps({"msgs": disp1.requests[0].messages, "tools": disp1.requests[0].tools})
             self.assertNotIn("ProjectFalcon", sent_dump)
             self.assertIn("[CUSTOM_REDACTED_1]", sent_dump)

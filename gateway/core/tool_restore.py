@@ -1459,9 +1459,8 @@ def _build_token_resolver(
 ) -> Callable[[str], list[_PlaceholderSpan]]:
     """Return a span-finder locating reversible placeholders while never touching Hard Safety Floor markers."""
     vault_map: dict[str, str] = dict(session.vault.mask_to_real) if session is not None else {}
-    reserved: frozenset[str] = session.vault.reserved_literals if session is not None else frozenset()
     vault_keys_sorted = sorted(
-        (k for k in vault_map if k and k not in reserved and not _HARD_FLOOR_MARKER_RE.fullmatch(k)),
+        (k for k in vault_map if k and not _HARD_FLOOR_MARKER_RE.fullmatch(k)),
         key=len,
         reverse=True,
     )
@@ -1488,9 +1487,9 @@ def _build_token_resolver(
                 if isinstance(cand2, str) and cand2 != raw_tok:
                     real = cand2
         elif session is not None:
-            if canonical in vault_map and canonical not in reserved:
+            if canonical in vault_map:
                 real = vault_map[canonical]
-            elif raw_tok in vault_map and raw_tok not in reserved:
+            elif raw_tok in vault_map:
                 real = vault_map[raw_tok]
         return canonical, real
 
@@ -2245,7 +2244,7 @@ class _OutboundMaskContext:
             masked = self.mask_fn(text)
         else:
             assert self.session is not None
-            res = self.session.mask(text, domain=self.domain, record_qi_turn=False)
+            res = self.session.mask(text, domain=self.domain)
             masked = res.masked_text
             _merge_counts(self.entity_counts, res.entity_counts)
             _merge_counts(self.permanent_counts, res.permanent_counts)

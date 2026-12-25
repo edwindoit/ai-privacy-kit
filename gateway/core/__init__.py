@@ -254,7 +254,6 @@ from .masked_mirror import (
     migrate_pseudonym_store_encryption,
     reoverlay_staged_proposal,
     resolve_strict_override,
-    rotate_project_mirror_if_due,
     run_in_masked_sandbox,
     stage_mirror_diff_as_proposal,
     stage_mirror_proposal,
@@ -436,16 +435,6 @@ from .web_search import (
     WebSearchSecurityError,
     minimize_search_query,
     should_trigger_web_search,
-)
-from .wire_remap import (
-    DEFAULT_WIRE_HOLDBACK_CHARS,
-    MIN_WIRE_HOLDBACK_CHARS,
-    StreamingWireRemapper,
-    WIRE_ID_MAX,
-    WIRE_ID_MIN,
-    WIRE_ID_SPAN,
-    WireRemapError,
-    WireTokenRemapper,
 )
 
 __all__ = [
@@ -795,7 +784,6 @@ __all__ = [
     "parse_local_review_response",
     "reoverlay_staged_proposal",
     "resolve_strict_override",
-    "rotate_project_mirror_if_due",
     "run_in_masked_sandbox",
     "run_local_ocr",
     "sanitize_desktop_snapshot",
@@ -811,14 +799,6 @@ __all__ = [
     "sync_project_mirror",
     "validate_seeded_org_name",
     "validate_seeded_person_name",
-    "DEFAULT_WIRE_HOLDBACK_CHARS",
-    "MIN_WIRE_HOLDBACK_CHARS",
-    "StreamingWireRemapper",
-    "WIRE_ID_MAX",
-    "WIRE_ID_MIN",
-    "WIRE_ID_SPAN",
-    "WireRemapError",
-    "WireTokenRemapper",
     "AnthropicToolCallStreamBuffer",
     "DEFAULT_DENIED_NETWORK_TOOLS",
     "DEFAULT_LOCAL_FULL_TOOLS",

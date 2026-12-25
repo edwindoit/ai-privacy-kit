@@ -72,9 +72,6 @@ CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"
 
 MAX_CUSTOM_STRIP_TERMS = 100
 MAX_MIRROR_STRICT_ALLOWLIST = 1000
-MIN_MIRROR_ROTATION_DAYS = 0
-MAX_MIRROR_ROTATION_DAYS = 365
-DEFAULT_MIRROR_ROTATION_DAYS = 30
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
@@ -122,6 +119,13 @@ RETIRED_CONTROL_CENTER_KEYS: frozenset[str] = frozenset({
     "local_rerank_model",
     "reranker_noise_floor",
     "strict_chunk_prune_threshold",
+    "airlock_mode",
+    "enable_date_perturbation",
+    "enable_numeric_perturbation",
+    "mirror_rotation_days",
+    "wire_token_remapping",
+    "qi_warning_threshold",
+    "qi_block_threshold",
 })
 VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "masked_frontier")
 VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask", "auto_apply", "read_only")
@@ -194,8 +198,8 @@ THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
         "id": "local_only",
         "rank": 1,
         "title": "Option 1 · Local On-Device",
-        "badge": "0 B Cloud · $0",
-        "privacy_grade": "Maximum (10/10)",
+        "badge": "0 bytes out · $0",
+        "privacy_label": "Local only · 0 bytes out",
         "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
         "best_for": (
             "STRICT personal, health, finance & HR notes",
@@ -215,7 +219,7 @@ THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
         "rank": 2,
         "title": "Option 2 · Private Open-Weight (ZDR)",
         "badge": "ZDR · No Training",
-        "privacy_grade": "Strong (7.5/10)",
+        "privacy_label": "ZDR · No training",
         "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
         "best_for": (
             "Fast self-contained prose, editing & launch copy",
@@ -233,8 +237,8 @@ THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
         "id": "masked_frontier",
         "rank": 3,
         "title": "Option 3 · Masked Frontier Sandbox",
-        "badge": "Airlock + Seatbelt",
-        "privacy_grade": "High (8.8/10)",
+        "badge": "Masked · Seatbelt",
+        "privacy_label": "Masked · Local restore",
         "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
         "best_for": (
             "Complex multi-repo coding, debugging & architecture reviews",
@@ -253,30 +257,30 @@ THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
 DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
     {
         "surface": "STRICT Personal / Health Notes",
-        "local": "7.0/10 · 0 B · $0",
+        "local": "Local only · 0 bytes out · $0",
         "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)",
-        "masked_frontier": "Auto-routed -> Local 0 B",
+        "masked_frontier": "Auto-routed -> Local 0 bytes out",
         "winner": "local_only",
-        "winner_label": "Option 1 · Local 0 B",
+        "winner_label": "Option 1 · Local only",
         "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled.",
     },
     {
         "surface": "Multi-Repo Coding & Infra",
-        "local": "3.5/10 · 0 B",
-        "openweight_zdr": "5.0–5.3/10 · $0.005–0.05",
-        "masked_frontier": "6.6–7.7/10 · ~140s",
+        "local": "Local only · 0 bytes out",
+        "openweight_zdr": "ZDR · $0.005–0.05",
+        "masked_frontier": "Masked · ~140s",
         "winner": "masked_frontier",
         "winner_label": "Option 3 · Masked Frontier",
-        "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits.",
+        "guidance": "Masked Frontier leads on complex multi-file debugging; budget open-weight works well on single-file edits.",
     },
     {
         "surface": "Vault & Knowledge Synthesis",
-        "local": "4.8/10 · 0 B",
-        "openweight_zdr": "3.9–4.5/10 · ~46s",
-        "masked_frontier": "6.9/10 · ~145s",
+        "local": "Local only · 0 bytes out",
+        "openweight_zdr": "ZDR · ~46s",
+        "masked_frontier": "Masked · ~145s",
         "winner": "masked_frontier",
         "winner_label": "Option 3 · Masked Frontier",
-        "guidance": "Airlock mirror + local semantic pre-hints beat direct open-weight while masking all personal identifiers.",
+        "guidance": "Airlock mirror + local semantic pre-hints keep personal identifiers masked across cross-note tasks.",
     },
     {
         "surface": "Web Search & Fact Fetch",
@@ -389,11 +393,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "title": "Lockdown (Local Only)",
         "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.",
         "default_preset": Preset.LOCAL.value,
-        "airlock_mode": "typed_token",
-        "qi_warning_threshold": 2,
-        "qi_block_threshold": 4,
-        "enable_date_perturbation": True,
-        "enable_numeric_perturbation": True,
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": False,
         "sandbox_allow_edits": False,
@@ -402,8 +401,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "off",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": False,
-        "wire_token_remapping": True,
-        "mirror_rotation_days": 14,
         "strict_file_policy": "block_and_notify",
         "reconciler_review_mode": "always",
         "comms_personal_mode": "off",
@@ -423,11 +420,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "title": "Strict (Strip Contacts & Block Sensitive Files)",
         "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.",
         "default_preset": Preset.SAFE_FRONTIER.value,
-        "airlock_mode": "typed_token",
-        "qi_warning_threshold": 2,
-        "qi_block_threshold": 4,
-        "enable_date_perturbation": True,
-        "enable_numeric_perturbation": True,
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": False,
         "sandbox_allow_edits": True,
@@ -436,8 +428,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "ask_always",
         "mirror_auto_onboard_projects": True,
-        "wire_token_remapping": True,
-        "mirror_rotation_days": 14,
         "strict_file_policy": "block_and_notify",
         "reconciler_review_mode": "always",
         "comms_personal_mode": "ask_first",
@@ -457,11 +447,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "title": "Balanced (Recommended Airlock)",
         "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.",
         "default_preset": Preset.SAFE_FRONTIER.value,
-        "airlock_mode": "typed_token",
-        "qi_warning_threshold": 3,
-        "qi_block_threshold": 5,
-        "enable_date_perturbation": True,
-        "enable_numeric_perturbation": True,
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": True,
         "sandbox_allow_edits": True,
@@ -470,8 +455,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "ask",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
-        "wire_token_remapping": True,
-        "mirror_rotation_days": 30,
         "strict_file_policy": "auto_local",
         "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
@@ -491,11 +474,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "title": "Fast (Work Utility Priority)",
         "tagline": "Still locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.",
         "default_preset": Preset.AUTO.value,
-        "airlock_mode": "typed_token",
-        "qi_warning_threshold": 4,
-        "qi_block_threshold": 6,
-        "enable_date_perturbation": False,
-        "enable_numeric_perturbation": False,
         "sandbox_prefer_deterministic_tables": True,
         "sandbox_allow_exec": True,
         "sandbox_allow_edits": True,
@@ -504,8 +482,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "sandbox_git_mode": "auto_commit",
         "sandbox_action_approval": "auto_safe",
         "mirror_auto_onboard_projects": True,
-        "wire_token_remapping": True,
-        "mirror_rotation_days": 30,
         "strict_file_policy": "auto_local",
         "reconciler_review_mode": "auto",
         "comms_personal_mode": "on_demand",
@@ -837,14 +813,9 @@ class ControlCenterSettings:
 
     posture: str = "balanced"
     default_preset: str = Preset.SAFE_FRONTIER.value
-    airlock_mode: AirlockMode = "typed_token"
     entity_policies: dict[str, str] = field(default_factory=lambda: _validate_entity_policies(None))
     custom_strip_terms: tuple[str, ...] = ()
     extra_system_prompt: str = ""
-    qi_warning_threshold: int = 3
-    qi_block_threshold: int = 5
-    enable_date_perturbation: bool = True
-    enable_numeric_perturbation: bool = True
     local_chat_url: str = "http://127.0.0.1:8080"
     local_chat_model: str = "local-reader"
     local_vision_url: str = "http://127.0.0.1:8788"
@@ -856,8 +827,6 @@ class ControlCenterSettings:
     mirror_strict_allowlist: tuple[str, ...] = ()
     mirror_strict_additions: tuple[str, ...] = ()
     encrypt_pseudonym_maps: bool = False
-    wire_token_remapping: bool = True
-    mirror_rotation_days: int = DEFAULT_MIRROR_ROTATION_DAYS
     strict_file_policy: str = "auto_local"
     reconciler_review_mode: str = "auto"
     sandbox_allow_edits: bool = True
@@ -888,6 +857,11 @@ class ControlCenterSettings:
     gliner_auto_learn_enabled: bool = True
     updated_at: str = field(default_factory=_utc_now_iso)
 
+    @property
+    def airlock_mode(self) -> AirlockMode:
+        """Standardized Airlock placeholder mode (`typed_token` only)."""
+        return "typed_token"
+
     def __post_init__(self) -> None:
         raw_posture = str(self.posture or "balanced").strip().lower()
         posture = PRESET_POSTURE_ALIASES.get(raw_posture, raw_posture)
@@ -901,11 +875,6 @@ class ControlCenterSettings:
         norm_preset = normalize_preset(self.default_preset).value
         object.__setattr__(self, "default_preset", norm_preset)
 
-        mode = str(self.airlock_mode or "typed_token").strip()
-        if mode not in ("typed_token", "plausible_surrogate"):
-            raise ControlCenterValidationError(f"Unsupported airlock_mode: {mode!r}.")
-        object.__setattr__(self, "airlock_mode", mode)
-
         object.__setattr__(self, "entity_policies", _validate_entity_policies(self.entity_policies))
         object.__setattr__(
             self, "custom_strip_terms", _validate_custom_strip_terms(self.custom_strip_terms)
@@ -913,18 +882,8 @@ class ControlCenterSettings:
         object.__setattr__(
             self, "extra_system_prompt", _validate_extra_system_prompt(self.extra_system_prompt)
         )
-        qi_w = _validate_int_range(self.qi_warning_threshold, "qi_warning_threshold", 1, 10)
-        qi_b = _validate_int_range(self.qi_block_threshold, "qi_block_threshold", 2, 12)
-        if qi_b <= qi_w:
-            raise ControlCenterValidationError(
-                "qi_block_threshold must be strictly greater than qi_warning_threshold."
-            )
-        object.__setattr__(self, "qi_warning_threshold", qi_w)
-        object.__setattr__(self, "qi_block_threshold", qi_b)
 
         for bfield in (
-            "enable_date_perturbation",
-            "enable_numeric_perturbation",
             "mirror_exclude_strict",
             "mirror_auto_onboard_projects",
             "sandbox_allow_edits",
@@ -937,7 +896,6 @@ class ControlCenterSettings:
             "openweight_zdr_enabled",
             "gliner_auto_learn_enabled",
             "encrypt_pseudonym_maps",
-            "wire_token_remapping",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -1041,16 +999,6 @@ class ControlCenterSettings:
                 "sandbox_max_wall_seconds",
                 MIN_SANDBOX_MAX_WALL_SECONDS,
                 MAX_SANDBOX_MAX_WALL_SECONDS,
-            ),
-        )
-        object.__setattr__(
-            self,
-            "mirror_rotation_days",
-            _validate_int_range(
-                self.mirror_rotation_days,
-                "mirror_rotation_days",
-                MIN_MIRROR_ROTATION_DAYS,
-                MAX_MIRROR_ROTATION_DAYS,
             ),
         )
         if not isinstance(self.strict_file_policy, str):
@@ -1165,9 +1113,6 @@ class ControlCenterSettings:
             _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
         )
 
-        if self.posture in ("lockdown", "strict"):
-            object.__setattr__(self, "wire_token_remapping", True)
-
         # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
         # full settings form under Lockdown can never retain cloud search, raw images,
         # open-weight ZDR, or non-local presets.
@@ -1252,14 +1197,9 @@ class ControlCenterSettings:
         return cls(
             posture=key,
             default_preset=p["default_preset"],
-            airlock_mode=p["airlock_mode"],
             entity_policies=policies,
             custom_strip_terms=src.custom_strip_terms,
             extra_system_prompt=src.extra_system_prompt,
-            qi_warning_threshold=p["qi_warning_threshold"],
-            qi_block_threshold=p["qi_block_threshold"],
-            enable_date_perturbation=p["enable_date_perturbation"],
-            enable_numeric_perturbation=p["enable_numeric_perturbation"],
             local_chat_url=src.local_chat_url,
             local_chat_model=src.local_chat_model,
             local_vision_url=src.local_vision_url,
@@ -1271,12 +1211,6 @@ class ControlCenterSettings:
             mirror_strict_allowlist=src.mirror_strict_allowlist,
             mirror_strict_additions=src.mirror_strict_additions,
             encrypt_pseudonym_maps=src.encrypt_pseudonym_maps,
-            wire_token_remapping=(
-                True
-                if key in ("lockdown", "strict")
-                else p.get("wire_token_remapping", src.wire_token_remapping)
-            ),
-            mirror_rotation_days=p.get("mirror_rotation_days", src.mirror_rotation_days),
             strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
             reconciler_review_mode=p.get("reconciler_review_mode", src.reconciler_review_mode),
             sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
@@ -1315,14 +1249,9 @@ class ControlCenterSettings:
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "posture": self.posture,
             "default_preset": self.default_preset,
-            "airlock_mode": self.airlock_mode,
             "entity_policies": dict(self.entity_policies),
             "custom_strip_terms": list(self.custom_strip_terms),
             "extra_system_prompt": self.extra_system_prompt,
-            "qi_warning_threshold": self.qi_warning_threshold,
-            "qi_block_threshold": self.qi_block_threshold,
-            "enable_date_perturbation": self.enable_date_perturbation,
-            "enable_numeric_perturbation": self.enable_numeric_perturbation,
             "local_chat_url": self.local_chat_url,
             "local_chat_model": self.local_chat_model,
             "local_vision_url": self.local_vision_url,
@@ -1334,8 +1263,6 @@ class ControlCenterSettings:
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
             "mirror_strict_additions": list(self.mirror_strict_additions),
             "encrypt_pseudonym_maps": self.encrypt_pseudonym_maps,
-            "wire_token_remapping": self.wire_token_remapping,
-            "mirror_rotation_days": self.mirror_rotation_days,
             "strict_file_policy": self.strict_file_policy,
             "reconciler_review_mode": self.reconciler_review_mode,
             "sandbox_allow_edits": self.sandbox_allow_edits,
@@ -1402,14 +1329,9 @@ class ControlCenterSettings:
         allowed_keys = {
             "posture",
             "default_preset",
-            "airlock_mode",
             "entity_policies",
             "custom_strip_terms",
             "extra_system_prompt",
-            "qi_warning_threshold",
-            "qi_block_threshold",
-            "enable_date_perturbation",
-            "enable_numeric_perturbation",
             "local_chat_url",
             "local_chat_model",
             "local_vision_url",
@@ -1421,8 +1343,6 @@ class ControlCenterSettings:
             "mirror_strict_allowlist",
             "mirror_strict_additions",
             "encrypt_pseudonym_maps",
-            "wire_token_remapping",
-            "mirror_rotation_days",
             "strict_file_policy",
             "reconciler_review_mode",
             "sandbox_allow_edits",
@@ -1511,15 +1431,8 @@ class ControlCenterSettings:
             for lbl in TUNABLE_ENTITY_LABELS
             if self.entity_policies.get(lbl, "mask") == "strip"
         )
-        enable_dates = self.enable_date_perturbation and self.entity_policies.get("DATE", "mask") != "allow"
-        enable_nums = self.enable_numeric_perturbation and self.entity_policies.get("AMOUNT", "mask") != "allow"
         return AirlockConfig(
-            mode=self.airlock_mode,
-            enable_numeric_perturbation=enable_nums,
-            enable_date_perturbation=enable_dates,
-            preserve_weekday=True,
-            qi_warning_threshold=self.qi_warning_threshold,
-            qi_block_threshold=self.qi_block_threshold,
+            mode="typed_token",
             strict_outbound_leak_check=strict_outbound_leak_check,
             hard_redact_secrets=True,
             disabled_mask_labels=disabled,
@@ -1943,14 +1856,11 @@ def run_privacy_sandbox(
 
     leak_blocked = False
     leak_reason = ""
-    warnings_list: list[dict[str, Any]] = []
     reversibly_masked: dict[str, int] = {}
-    clinical_triggered = False
 
     try:
         mask_res = session.mask(clean_text, domain=domain)
         masked_text = mask_res.masked_text
-        clinical_triggered = mask_res.clinical_guard_triggered
         for k, v in mask_res.permanent_counts.items():
             if v > 0:
                 perm_removed[k] = perm_removed.get(k, 0) + v
@@ -1959,7 +1869,6 @@ def run_privacy_sandbox(
             rev_cnt = max(0, v - p_cnt)
             if rev_cnt > 0:
                 reversibly_masked[k] = reversibly_masked.get(k, 0) + rev_cnt
-        warnings_list = [w.to_dict() for w in mask_res.warnings]
     except AirlockSecurityError as exc:
         leak_blocked = True
         leak_reason = sanitize_audit_text(str(exc), max_length=200)
@@ -2017,8 +1926,6 @@ def run_privacy_sandbox(
         "allowed_passthrough_types": [
             k for k in TUNABLE_ENTITY_LABELS if settings.entity_policies.get(k) == "allow"
         ],
-        "clinical_guard_triggered": clinical_triggered,
-        "warnings": warnings_list,
         "extra_system_prompt_active": bool(settings.extra_system_prompt.strip()),
         "summary": decision.leaves_machine_summary,
     }
@@ -2201,13 +2108,14 @@ def _evaluate_settings_on_scenarios(
     blocked_secrets = 0
     strict_total = 0
     strict_local = 0
+    local_only_count = 0
+    facts_kept_total = 0
+    facts_total = 0
     total_items_protected = 0
     total_perm_removed = 0
     total_rev_masked = 0
     total_outbound_bytes = 0
     total_latency_ms = 0.0
-    utility_scores: list[float] = []
-    privacy_scores: list[float] = []
     per_scenario: list[dict[str, Any]] = []
 
     for sc in scenarios:
@@ -2241,6 +2149,8 @@ def _evaluate_settings_on_scenarios(
             strict_total += 1
             if not would_send:
                 strict_local += 1
+        if not would_send:
+            local_only_count += 1
 
         perm_cnt = sum(res["permanently_removed_counts"].values())
         rev_cnt = sum(res["reversibly_masked_counts"].values())
@@ -2250,43 +2160,19 @@ def _evaluate_settings_on_scenarios(
         total_outbound_bytes += int(res["outbound_bytes"])
         total_latency_ms += float(res["latency_ms"])
 
-        # Privacy score (0-10): 10.0 when 0 bytes leave host; otherwise penalized by any
-        # leaked PII/secrets and unmasked prose/quasi-ID exposure ratio.
-        if not would_send:
-            sc_priv = 10.0
-        elif sc_leaked_secrets > 0:
-            sc_priv = 0.0
-        else:
-            pii_leak_ratio = (sc_leaked_pii / len(sc_pii)) if sc_pii else 0.0
-            # Even with 0 direct PII leak, cloud prose carries residual semantic/QI risk.
-            base_cloud_priv = 7.8 if settings.airlock_mode == "typed_token" else 7.4
-            if res["custom_strip_hits"] > 0:
-                base_cloud_priv += 0.3
-            sc_priv = max(0.0, min(9.5, base_cloud_priv * (1.0 - pii_leak_ratio)))
-        privacy_scores.append(sc_priv)
-
-        # Utility score (0-10): measures fact preservation + clean round-trip restore +
-        # frontier vs local reasoning trade-off.
         facts_kept = sum(
             1 for f in sc_facts
             if (f.lower() in (restored_text or text).lower())
         )
-        fact_ratio = (facts_kept / len(sc_facts)) if sc_facts else 1.0
+        facts_kept_total += facts_kept
+        facts_total += len(sc_facts)
+
         if res["leak_blocked"]:
-            sc_util = 2.0
+            egress_label = "Blocked · 0 bytes out"
         elif not would_send:
-            # Local-only preserves 100% facts with slight reasoning ceiling vs frontier.
-            sc_util = round(8.0 * fact_ratio, 2)
+            egress_label = "Local only · 0 bytes out"
         else:
-            # Penalize permanent stripping of non-secret context entities slightly (cannot restore).
-            non_secret_stripped = sum(
-                v for k, v in res["permanently_removed_counts"].items()
-                if k in TUNABLE_ENTITY_LABELS
-            )
-            strip_penalty = min(2.2, non_secret_stripped * 0.35)
-            mode_bonus = 0.3 if settings.airlock_mode == "typed_token" else 0.0
-            sc_util = max(3.0, min(10.0, (9.5 + mode_bonus - strip_penalty) * fact_ratio))
-        utility_scores.append(sc_util)
+            egress_label = f"Masked · {int(res['outbound_bytes'])} B"
 
         per_scenario.append(
             {
@@ -2296,14 +2182,14 @@ def _evaluate_settings_on_scenarios(
                 "tier": res["routed_tier"],
                 "would_send": would_send,
                 "outbound_bytes": int(res["outbound_bytes"]),
+                "egress_label": egress_label,
                 "pii_leaked": sc_leaked_pii,
                 "pii_total": len(sc_pii),
                 "secrets_blocked": len(sc_secrets) - sc_leaked_secrets,
                 "secrets_total": len(sc_secrets),
                 "items_protected": perm_cnt + rev_cnt,
-                "privacy_score": round(sc_priv, 2),
-                "utility_score": round(sc_util, 2),
-                "clinical_guard": bool(res["clinical_guard_triggered"]),
+                "facts_preserved": facts_kept,
+                "facts_total": len(sc_facts),
             }
         )
 
@@ -2311,13 +2197,12 @@ def _evaluate_settings_on_scenarios(
     return {
         "posture": settings.posture,
         "default_preset": settings.default_preset,
-        "airlock_mode": settings.airlock_mode,
         "scenarios_run": len(scenarios),
-        "privacy_score": round(sum(privacy_scores) / n, 2),
-        "utility_score": round(sum(utility_scores) / n, 2),
+        "local_only_pct": round((local_only_count / n) * 100.0, 1),
         "direct_pii_leak_pct": round((leaked_pii / total_pii) * 100.0, 1) if total_pii else 0.0,
         "hard_secrets_blocked_pct": round((blocked_secrets / total_secrets) * 100.0, 1) if total_secrets else 100.0,
         "strict_kept_local_pct": round((strict_local / strict_total) * 100.0, 1) if strict_total else 100.0,
+        "facts_preserved_pct": round((facts_kept_total / facts_total) * 100.0, 1) if facts_total else 100.0,
         "items_protected": total_items_protected,
         "permanently_removed": total_perm_removed,
         "reversibly_masked": total_rev_masked,
@@ -2361,8 +2246,8 @@ def run_ab_comparison(
             sa["tier"] != sb["tier"]
             or sa["would_send"] != sb["would_send"]
             or sa["pii_leaked"] != sb["pii_leaked"]
-            or sa["privacy_score"] != sb["privacy_score"]
-            or sa["utility_score"] != sb["utility_score"]
+            or sa["items_protected"] != sb["items_protected"]
+            or sa["outbound_bytes"] != sb["outbound_bytes"]
         )
         diffs.append(
             {
@@ -2375,23 +2260,24 @@ def run_ab_comparison(
             }
         )
 
-    delta_priv = round(res_b["privacy_score"] - res_a["privacy_score"], 2)
-    delta_util = round(res_b["utility_score"] - res_a["utility_score"], 2)
+    delta_local = round(res_b["local_only_pct"] - res_a["local_only_pct"], 1)
+    delta_strict = round(res_b["strict_kept_local_pct"] - res_a["strict_kept_local_pct"], 1)
+    delta_facts = round(res_b["facts_preserved_pct"] - res_a["facts_preserved_pct"], 1)
     delta_leak = round(res_b["direct_pii_leak_pct"] - res_a["direct_pii_leak_pct"], 1)
     delta_bytes = round(res_b["avg_outbound_bytes"] - res_a["avg_outbound_bytes"], 1)
 
-    if delta_priv > 0.2 and delta_util >= -0.3:
-        verdict = "Candidate (B) improves privacy with minimal utility impact."
-    elif delta_util > 0.3 and delta_leak <= 0.0 and delta_priv >= -0.5:
-        verdict = "Candidate (B) improves answer utility without increasing direct PII leaks."
-    elif delta_leak > 0.0:
+    if delta_leak > 0.0:
         verdict = f"Warning: Candidate (B) increases direct PII exposure by +{delta_leak}%."
-    elif delta_priv > 0.2:
-        verdict = "Candidate (B) is stronger on privacy with lower frontier utility."
-    elif delta_priv < -0.2:
-        verdict = "Current (A) gives stronger privacy protection than Candidate (B)."
+    elif delta_leak < 0.0:
+        verdict = f"Candidate (B) reduces direct PII exposure by {abs(delta_leak)}%."
+    elif delta_local > 0.0 and delta_bytes < 0.0:
+        verdict = f"Candidate (B) keeps more examples local (0 bytes out; {delta_bytes} B average outbound)."
+    elif delta_local < 0.0 and delta_bytes > 0.0:
+        verdict = f"Current (A) keeps more examples local (0 bytes out) than Candidate (B)."
+    elif delta_facts > 0.0:
+        verdict = "Candidate (B) preserves more key facts without increasing direct PII exposure."
     else:
-        verdict = "Both configurations perform similarly across the 12 synthetic scenarios."
+        verdict = "Both configurations have similar exposure across the 12 synthetic scenarios."
 
     return {
         "generated_at": _utc_now_iso(),
@@ -2401,8 +2287,9 @@ def run_ab_comparison(
         "a": res_a,
         "b": res_b,
         "delta": {
-            "privacy_score": delta_priv,
-            "utility_score": delta_util,
+            "local_only_pct": delta_local,
+            "strict_kept_local_pct": delta_strict,
+            "facts_preserved_pct": delta_facts,
             "direct_pii_leak_pct": delta_leak,
             "avg_outbound_bytes": delta_bytes,
             "changed_scenarios": sum(1 for d in diffs if d["changed"]),
@@ -2564,27 +2451,7 @@ def compute_recommendations(
             }
         )
 
-    # 7. Placeholder style recommendation (Typed Tokens vs Plausible Surrogates).
-    if settings.airlock_mode == "plausible_surrogate":
-        recs.append(
-            {
-                "id": "prefer_typed_token_mode",
-                "severity": "medium",
-                "category": "privacy_rules",
-                "stage": "masker",
-                "title": "Switch placeholder style to Typed Tokens",
-                "detail": (
-                    "Now: Privacy Shield swaps names for realistic fake names that can collide with "
-                    "real text or confuse answers. -> With this upgrade: Typed Tokens use clear "
-                    "placeholders that protect privacy and restore answers cleanly."
-                ),
-                "impact": "Higher privacy accuracy with zero fake-name confusion.",
-                "action_label": "Use Typed Tokens",
-                "patch": {"airlock_mode": "typed_token"},
-            }
-        )
-
-    # 8. Empty Never-Send Word List.
+    # 7. Empty Never-Send Word List.
     if not settings.custom_strip_terms:
         recs.append(
             {
@@ -2642,12 +2509,12 @@ def compute_recommendations(
                     "title": f"{unrestored} live comparison run(s) had unrestored placeholders",
                     "detail": (
                         "Now: some replies returned raw placeholders instead of restored names. "
-                        "-> With this upgrade: switch to Typed Tokens so Privacy Shield restores "
-                        "every placeholder cleanly."
+                        "-> With this upgrade: inspect the live comparison output to check whether "
+                        "the cloud model altered placeholder formatting."
                     ),
-                    "impact": "Eliminates broken placeholders in real replies.",
-                    "action_label": "Use Typed Tokens",
-                    "patch": {"airlock_mode": "typed_token"},
+                    "impact": "Helps catch models that reformat placeholder tokens.",
+                    "action_label": None,
+                    "patch": None,
                 }
             )
 
@@ -2777,7 +2644,6 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
-    "DEFAULT_MIRROR_ROTATION_DAYS",
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
@@ -2790,12 +2656,10 @@ __all__ = [
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
-    "MAX_MIRROR_ROTATION_DAYS",
     "MAX_MIRROR_STRICT_ALLOWLIST",
     "MAX_SANDBOX_MAX_WALL_SECONDS",
     "MAX_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "MAX_SANDBOX_TEXT_CHARS",
-    "MIN_MIRROR_ROTATION_DAYS",
     "MIN_SANDBOX_MAX_WALL_SECONDS",
     "MIN_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "NORMIE_PRESETS",

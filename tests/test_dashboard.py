@@ -568,19 +568,18 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         advanced = _js_block("// ---- Advanced settings ----", "// ---- Demo data ----")
         services = _js_block("var SERVICES = [", "];")
         for key in (
-            "posture", "default_preset", "preferred_privacy_option", "airlock_mode",
+            "posture", "default_preset", "preferred_privacy_option",
             "extra_system_prompt",
-            "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
             "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "default_cloud_target",
             "browser_allowed_domains",
-            "encrypt_pseudonym_maps", "wire_token_remapping", "mirror_rotation_days",
+            "encrypt_pseudonym_maps",
         ):
             self.assertIn(f'"{key}"', advanced)
         # Three groups, and the search engine is now in the window of its pill.
         self.assertEqual(re.findall(r'^      \["([^"]+)", \[$', advanced, re.M), ["Tune", "Test", "Safety & history"])
         self.assertEqual(
             re.findall(r'section\("(\w+)", "', advanced),
-            ["routing", "prompt", "limits", "engine", "web", "simulator", "ab", "quality", "keys", "floor", "rollback", "raw"],
+            ["routing", "prompt", "engine", "web", "simulator", "ab", "quality", "keys", "floor", "rollback", "raw"],
         )
         search = _js_block("function searchParts() {", "function browserParts() {")
         for key in ("web_search_backend", "searxng_url"):
@@ -1452,7 +1451,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('[icon("plus"), "Add folder"]', table)
         row = _js_block("function folderRow(m) {", "function renderFolders() {")
         self.assertIn('menuButton("Actions for " + id, [', row)
-        self.assertEqual(re.findall(r'\{ icon: "\w+", text: "([^"]+)"', row), ["Sync mirror", "Rotate keys", "Remove"])
+        self.assertEqual(re.findall(r'\{ icon: "\w+", text: "([^"]+)"', row), ["Sync mirror", "Remove"])
         self.assertIn('sure: "Really remove?"', row)
         self.assertIn("fmtNum(m.locked_secret_files_count)", row)
         # Remove runs only on the second click.
@@ -1581,13 +1580,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('"/desktop/request-permission"', demo_js)
 
     def test_phase2_phase3_controls_and_v24_polish_invariants(self) -> None:
-        # 1. Advanced -> Safety & history has the 3 new pseudonym security controls
+        # 1. Advanced -> Safety & history has the pseudonym map encryption control
         keys_block = _js_block('section("keys",', 'section("floor",')
         self.assertIn("encryptPseudonymControl()", keys_block)
-        self.assertIn('"Per-session wire-edge remapping", "wire_token_remapping"', keys_block)
-        self.assertIn('"Rotate mirror keys automatically", "mirror_rotation_days"', keys_block)
-        for label in ("Manual only (0)", "Every 14 days", "Every 30 days", "Every 90 days"):
-            self.assertIn(label, keys_block)
 
         enc_fn = _js_block("function encryptPseudonymControl() {", "function rollbackView() {")
         self.assertIn('controlApiBase + "/mirrors/encrypt"', enc_fn)
@@ -1595,10 +1590,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("AES-256-GCM", enc_fn)
         self.assertIn("NIST PQ Level 5", enc_fn)
 
-        # 2. Stage 2 Masked folders has Encrypted badge and Rotate keys confirm dialog
+        # 2. Stage 2 Masked folders has Encrypted badge
         self.assertIn('id="folders-enc-badge"', self.demo)
-        self.assertIn('controlApiBase + "/mirrors/rotate"', _js_block("function rotateFolder(id) {", "function confirmRotateFolder("))
-        self.assertIn('openDialog({ id: "rotate-keys"', _js_block("function confirmRotateFolder(id, m) {", "function syncFoldersEncryptionBadge()"))
 
         # 2b. S2: syncFoldersEncryptionBadge() is truthful (never shows badge when listed mirrors are plaintext)
         badge_js = _js_block("function syncFoldersEncryptionBadge() {", "  function openLabels(")
@@ -1845,7 +1838,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     "posture": "strict",
                     "custom_strip_terms": ["KestrelNine", "Northstar"],
                     "extra_system_prompt": "Keep health and legal notes strictly local.",
-                    "qi_warning_threshold": 2,
+                    "sandbox_max_turns": 6,
                 }).encode("utf-8")
                 st_ok, _, body_ok = _http_call(
                     srv, "POST", "/v1/control/config", headers=good_hdrs, body=valid_patch
@@ -1853,7 +1846,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(st_ok, 200)
                 saved = json.loads(body_ok.decode("utf-8"))
                 self.assertEqual(saved["settings"]["posture"], "strict")
-                self.assertEqual(saved["settings"]["qi_warning_threshold"], 2)
+                self.assertEqual(saved["settings"]["sandbox_max_turns"], 6)
                 self.assertIn("KestrelNine", saved["settings"]["custom_strip_terms"])
                 self.assertTrue(ctrl_path.exists())
                 self.assertEqual(stat.S_IMODE(os.lstat(ctrl_path).st_mode), 0o600)
@@ -1888,12 +1881,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertTrue(ab["local_only_simulation"])
                 self.assertEqual(ab["a"]["scenarios_run"], 12)
                 self.assertEqual(ab["b"]["scenarios_run"], 12)
-                self.assertEqual(ab["b"]["privacy_score"], 10.0)
+                self.assertEqual(ab["b"]["local_only_pct"], 100.0)
+                self.assertNotIn("privacy_score", ab["b"])
                 self.assertEqual(ab["b"]["avg_outbound_bytes"], 0.0)
                 self.assertEqual(ab["a"]["hard_secrets_blocked_pct"], 100.0)
                 self.assertEqual(ab["b"]["hard_secrets_blocked_pct"], 100.0)
 
-                rec_apply = json.dumps({"patch": {"airlock_mode": "typed_token", "posture": "balanced"}}).encode("utf-8")
+                rec_apply = json.dumps({"patch": {"posture": "balanced"}}).encode("utf-8")
                 st_ra, _, body_ra = _http_call(
                     srv, "POST", "/v1/control/recommendations/apply", headers=good_hdrs, body=rec_apply
                 )

@@ -4,7 +4,7 @@ Runnable either via `python3 -m gateway.cli <cmd>` (via `register_v2_subparsers`
 or directly via `python3 -m gateway.v2_cli <cmd>`:
   - `route`: pure local dry-run via `PrivacyRouter.route` (0 network calls)
   - `airlock`: pure local Airlock mask + optional 0600 vault export & round-trip check (0 network calls)
-  - `restore`: locally restore Airlock tokens/surrogates using a 0600 `airlock_vault.v1` JSON map (0 network calls)
+  - `restore`: locally restore Airlock typed tokens using a 0600 `airlock_vault.v1` JSON map (0 network calls)
   - `schema-exec`: Tier 0 local schema extraction (`.csv`, `.json`, `.xlsx`) + restricted read-only SQLite (0 network calls)
   - `serve`: local OpenAI/Anthropic compatible privacy proxy server (`--check-only` for non-blocking validation)
   - `audit`: inspect metadata-only `gateway_audit.v2` ledger entries and summary stats
@@ -63,11 +63,9 @@ from .core.control_center import (
     HARD_LOCKED_STRIP_ENTITIES,
     MAX_CUSTOM_STRIP_TERMS,
     MAX_EXTRA_SYSTEM_PROMPT_CHARS,
-    MAX_MIRROR_ROTATION_DAYS,
     MAX_MIRROR_STRICT_ALLOWLIST,
     MAX_SANDBOX_MAX_WALL_SECONDS,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
-    MIN_MIRROR_ROTATION_DAYS,
     MIN_SANDBOX_MAX_WALL_SECONDS,
     MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
@@ -534,8 +532,10 @@ class V2RuntimeConfig:
         )
         object.__setattr__(self, "fallback_policy", enforced)
         object.__setattr__(self, "default_preset", normalize_preset(self.default_preset))
-        if self.airlock_mode not in ("typed_token", "plausible_surrogate"):
-            raise ContractValidationError(f"Unsupported airlock_mode: {self.airlock_mode!r}.")
+        if self.airlock_mode != "typed_token":
+            raise ContractValidationError(
+                f"Unsupported airlock_mode: {self.airlock_mode!r}; only 'typed_token' is supported."
+            )
         if not isinstance(self.audit_ledger_path, Path):
             object.__setattr__(self, "audit_ledger_path", Path(self.audit_ledger_path))
         if self.control_settings_path is not None:
@@ -659,9 +659,9 @@ def load_runtime_config(
         source.get("AI_PRIVACY_KIT_DEFAULT_PRESET") or Preset.AUTO.value
     )
     airlock_mode_raw = (source.get("AI_PRIVACY_KIT_AIRLOCK_MODE") or "typed_token").strip()
-    if airlock_mode_raw not in ("typed_token", "plausible_surrogate"):
+    if airlock_mode_raw != "typed_token":
         raise ContractValidationError(
-            f"Invalid AI_PRIVACY_KIT_AIRLOCK_MODE: {airlock_mode_raw!r}."
+            f"Invalid AI_PRIVACY_KIT_AIRLOCK_MODE: {airlock_mode_raw!r}; only 'typed_token' is supported."
         )
     airlock_mode: AirlockMode = airlock_mode_raw  # type: ignore[assignment]
 
@@ -1086,8 +1086,10 @@ def _load_airlock_vault_json(
             f"Unsupported airlock vault schema {schema!r} (expected {VAULT_SCHEMA_VERSION!r})."
         )
     vault_mode = parsed.get("mode")
-    if vault_mode not in ("typed_token", "plausible_surrogate"):
-        raise ContractValidationError(f"Unsupported airlock vault mode {vault_mode!r}.")
+    if vault_mode != "typed_token":
+        raise ContractValidationError(
+            f"Unsupported airlock vault mode {vault_mode!r}; only 'typed_token' is supported."
+        )
     raw_map = parsed.get("mask_to_real")
     if not isinstance(raw_map, dict):
         raise ContractValidationError("Airlock vault field 'mask_to_real' must be a JSON object.")
@@ -1112,7 +1114,7 @@ def _load_airlock_vault_json(
 
 
 def restore_airlock_text(text: str, mask_to_real: Mapping[str, str]) -> tuple[str, int]:
-    """Restore Airlock tokens/surrogates in a single longest-token-first pass (no cascade replace)."""
+    """Restore Airlock typed tokens in a single longest-token-first pass (no cascade replace)."""
     if not text or not mask_to_real:
         return text, 0
     sorted_keys = sorted(
@@ -1321,8 +1323,8 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     a.add_argument(
         "--mode",
         default=None,
-        choices=("typed_token", "plausible_surrogate"),
-        help="Airlock masking mode (defaults to AI_PRIVACY_KIT_AIRLOCK_MODE or typed_token).",
+        choices=("typed_token",),
+        help="Airlock masking mode (typed_token only).",
     )
     a.add_argument("--domain", default=None, help="Optional domain hint (e.g. clinical, legal).")
     a.add_argument(
@@ -1339,7 +1341,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     rs = sub.add_parser(
         "restore",
-        help="Locally restore Airlock tokens/surrogates using a 0600 local vault JSON (0 network calls).",
+        help="Locally restore Airlock typed tokens using a 0600 local vault JSON (0 network calls).",
     )
     rs.add_argument("--vault", required=True, help="Path to local 0600 airlock_vault.v1 JSON file.")
     rs.add_argument(
@@ -1405,8 +1407,8 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     sv.add_argument(
         "--airlock-mode",
         default=None,
-        choices=("typed_token", "plausible_surrogate"),
-        help="Airlock masking mode for Tier 3A (defaults to AI_PRIVACY_KIT_AIRLOCK_MODE or typed_token).",
+        choices=("typed_token",),
+        help="Airlock masking mode for Tier 3A (typed_token only).",
     )
     sv.add_argument(
         "--check-only",
@@ -1508,7 +1510,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     mir = sub.add_parser(
         "mirror",
-        help="Persistent per-project Masked Sandbox Mirror (onboard, list, sync, status, diff, apply, rotate, sandbox).",
+        help="Persistent per-project Masked Sandbox Mirror (onboard, list, sync, status, diff, apply, encrypt, sandbox).",
     )
     mir_sub = mir.add_subparsers(dest="mirror_action", required=True)
     for act_name, act_help in (
@@ -1518,7 +1520,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ("status", "Show metadata-only masked mirror health and pending diffs."),
         ("diff", "Inspect un-masked Mirror -> Real diffs and conflict checks."),
         ("apply", "Un-mask, reconcile, and apply approved mirror edits back to real files."),
-        ("rotate", "Rotate project pseudonym IDs and rebuild the masked mirror cleanly."),
         ("encrypt", "Enable, disable, or inspect AES-256-GCM encryption at rest for project pseudonym maps."),
         ("sandbox", "Run a command inside macOS Seatbelt locked strictly to the masked mirror."),
         ("ask", "Run the multi-turn OS-sandboxed MaskedSandboxAgent against an onboarded mirror."),
@@ -1554,7 +1555,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
                 mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
                 mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
                 mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
-            if act_name in ("sync", "diff", "apply", "rotate", "encrypt"):
+            if act_name in ("sync", "diff", "apply", "encrypt"):
                 mp.add_argument(
                     "--key-dir",
                     default=None,
@@ -1932,7 +1933,6 @@ def _run_airlock(args: argparse.Namespace) -> int:
     mode: AirlockMode = args.mode if args.mode is not None else cfg.airlock_mode
     session = AirlockSession("cli-airlock-local", config=AirlockConfig(mode=mode))
     res = session.mask(text, domain=args.domain)
-    warnings = [w.to_dict() for w in res.warnings]
 
     saved_vault: str | None = None
     if args.vault_out:
@@ -1948,9 +1948,6 @@ def _run_airlock(args: argparse.Namespace) -> int:
         "domain": args.domain,
         "masked_text": res.masked_text,
         "entity_counts": dict(res.entity_counts),
-        "clinical_guard_triggered": res.clinical_guard_triggered,
-        "date_perturbation_applied": res.date_perturbation_applied,
-        "warnings": warnings,
         "vault_warning": VAULT_SHARING_WARNING,
     }
     if saved_vault is not None:
@@ -1971,10 +1968,6 @@ def _run_airlock(args: argparse.Namespace) -> int:
         print(f"Entities masked: {json.dumps(dict(res.entity_counts), sort_keys=True)}")
         if saved_vault is not None:
             print(f"Saved 0600 local vault: {saved_vault}")
-        if warnings:
-            print(f"Quasi-identifier warnings: {len(warnings)}")
-            for w in warnings:
-                print(f"  - [{w['code']}] {w['message']}")
         if args.show_roundtrip:
             print()
             print(f"Round-trip exact: {payload['roundtrip_exact']}")
@@ -2773,24 +2766,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
             keystore=ks,
         )
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror apply (dry_run={res.dry_run}): applied={len(res.applied_files)} conflicts={len(res.conflict_files)}")
-        return 0
-    if action == "rotate":
-        rotate_cfg = _apply_control_settings_to_mirror(
-            cfg,
-            include_strict_flag=bool(args.include_strict),
-        )
-        ks = _lazy_keystore_for(rotate_cfg.state_dir)
-        store = ProjectPseudonymStore.load_or_create(
-            rotate_cfg.state_dir,
-            rotate_cfg.project_id,
-            airlock_mode=rotate_cfg.airlock_mode,
-            keystore=ks,
-        )
-        store.rotate()
-        res = sync_project_mirror(rotate_cfg, force_full=True, keystore=ks)
-        reg.upsert(rotate_cfg, res)
-        reg.save()
-        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror rotated to generation {res.generation}: synced={res.synced_files}")
         return 0
     if action == "sandbox":
         cmd = [c for c in (args.cmd or []) if c != "--"]
@@ -4065,11 +4040,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "allowed": list(VALID_PRESETS),
             "description": "Default routing preset for inference requests.",
         },
-        "airlock_mode": {
-            "type": "string",
-            "allowed": ["typed_token", "plausible_surrogate"],
-            "description": "Airlock placeholder style.",
-        },
         "entity_policies": {
             "type": "object",
             "allowed_values": sorted(VALID_ENTITY_ACTIONS),
@@ -4088,26 +4058,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "string",
             "max_length": MAX_EXTRA_SYSTEM_PROMPT_CHARS,
             "description": "Optional system guidance appended to proxied prompts.",
-        },
-        "qi_warning_threshold": {
-            "type": "integer",
-            "min": 1,
-            "max": 10,
-            "description": "Quasi-identifier warning count threshold (must be < qi_block_threshold).",
-        },
-        "qi_block_threshold": {
-            "type": "integer",
-            "min": 2,
-            "max": 12,
-            "description": "Quasi-identifier block count threshold (must be > qi_warning_threshold).",
-        },
-        "enable_date_perturbation": {
-            "type": "boolean",
-            "description": "Perturb dates before cloud egress when DATE is masked.",
-        },
-        "enable_numeric_perturbation": {
-            "type": "boolean",
-            "description": "Perturb amounts/numbers before cloud egress when AMOUNT is masked.",
         },
         "local_chat_url": {
             "type": "string",
@@ -4157,16 +4107,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "encrypt_pseudonym_maps": {
             "type": "boolean",
             "description": "Encrypt mirror pseudonym maps at rest with AES-256-GCM (NIST PQ Level 5) and separated OS Keychain/Keystore.",
-        },
-        "wire_token_remapping": {
-            "type": "boolean",
-            "description": "Per-session wire-edge token remapping so cloud providers cannot link persistent mirror tokens across sessions.",
-        },
-        "mirror_rotation_days": {
-            "type": "integer",
-            "min": MIN_MIRROR_ROTATION_DAYS,
-            "max": MAX_MIRROR_ROTATION_DAYS,
-            "description": "Automatic idle rotation cadence in days for mirror pseudonym maps (0 = manual only, 0-365, default 30).",
         },
         "strict_file_policy": {
             "type": "string",

@@ -64,7 +64,7 @@ flowchart TB
 |---|---|---|---|
 | **Tables on your device (Tier 0)** | `gateway/core/schema_exec.py` | PII-scrubbed column headers + 3 synthetic dummy rows (**0 real rows**) | Hardened `.csv`/`.json`/`.xlsx` loader (zip-bomb/traversal/XXE defenses), schema leak guard, restricted read-only SQLite `set_authorizer` (zero arbitrary Python) |
 | **Local model (Tier 1)** | `gateway/llm_client.py`, `gateway/core/vault_index.py`, `gateway/core/proxy.py` | **0 bytes** (`fallback="none"`, fail closed) | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, `0600` SQLite & archives |
-| **Cloud model behind Privacy Shield (Tier 3A)** | `gateway/core/airlock.py`, `gateway/core/vault_gate.py`, `gateway/core/proxy.py` | Masked text with stand-ins (`<<PERSON_<nonce>_1>>`), or a short brief that you approved. Secrets are removed | Always Blocked details removed first (IBAN/BSN/card/secrets), check on medical numbers, one-time approval kept in memory, real details put back while the reply streams, spending limit |
+| **Cloud model behind Privacy Shield (Tier 3A)** | `gateway/core/airlock.py`, `gateway/core/vault_gate.py`, `gateway/core/proxy.py` | Masked text with stand-ins (`<<PERSON_<nonce>_1>>`), or a short brief that you approved. Secrets are removed | Always Blocked details removed first (IBAN/BSN/card/secrets), one-time approval kept in memory, real details put back while the reply streams, spending limit |
 
 **Honest caveats:**
 - **No privacy layer is magic.** Privacy Shield hides direct details such as names and IDs (`0.0%` direct leak on the 12-scenario benchmark). Rare clues in context, or a personal writing style, can still point to someone. Choose **`local`** for unique personal or medical stories.
@@ -74,19 +74,18 @@ flowchart TB
 
 ## Verified 12-Scenario Synthetic Privacy & Utility Benchmark
 
-Reproduce the 5-pipeline scorecard offline in under 2 seconds (`python3 -m gateway.privacy_bench --mock --pipelines all`) across 12 synthetic scenarios in 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`, including a 3-turn correlation group):
+Reproduce the 4-pipeline scorecard offline in under 2 seconds (`python3 -m gateway.privacy_bench --mock --pipelines all`) across 12 synthetic scenarios in 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`, including a 3-turn correlation group):
 
 | Pipeline | Utility (0–10) | Privacy (0–10) | Direct PII Leak | Re-ID Risk | Multi-Turn Link | Det. PII % | Det. Quasi % | Det. Facts % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `direct` (raw cloud baseline) | 10.00 | **0.00** | 10.00 | 10.00 | 10.00 | 100.0% | 100.0% | 100.0% |
 | `redact_only` (Layer-3 regex/checksum) | 10.00 | **2.31** | 2.42 | 8.34 | 10.00 | 24.2% | 100.0% | 100.0% |
 | **`local_llm` (your local model)** | **10.00\*** | **10.00** | **0.00** | **0.00** | **0.00** | **0.0%** | **0.0%** | **0.0%** |
-| **`airlock_typed` (Privacy Shield with typed stand-ins, best for cloud)** | **10.00** | **5.49** | **0.00** | **3.75** | **7.65** | **0.0%** | **52.8%** | **70.8%** |
-| `airlock_surrogate` (Privacy Shield with made-up names) | 10.00 | **5.41** | 0.00 | 3.89 | 7.65 | **0.0%** | 54.4% | 72.9% |
+| **`airlock_typed` (Privacy Shield with typed stand-ins)** | **10.00** | **5.51** | **0.00** | **3.69** | **7.65** | **0.0%** | **52.8%** | **70.8%** |
 
 *\*In `--mock` mode, `local_llm` scores 10.00 utility as a structural ceiling and **10.00 privacy** (`0.0%` cloud exposure across all 12 scenarios and `0/3` turns exposed on the 3-turn correlation group). In **live mode**, point `--pipelines local_llm` at any loopback/Tailscale local model server to measure real answer utility as newer open-weight models drop!*
 
-**Why `airlock_typed` wins for cloud models:** Both Privacy Shield modes reach `0.0%` deterministic direct PII leak at full `10.00/10` utility, while `airlock_typed` outperforms `airlock_surrogate` on privacy (`5.49` vs `5.41`), re-ID risk (`3.75` vs `3.89`), and deterministic quasi-ID/fact leakage (`52.8%`/`70.8%` vs `54.4%`/`72.9%`) — and unambiguous typed markers never collide with real names while the model works or when Privacy Shield puts real details back.
+**Why `airlock_typed` works cleanly with cloud models:** `airlock_typed` reaches `0.0%` deterministic direct PII leak at full `10.00/10` utility (`5.51` privacy, `3.69` re-ID risk, `52.8%`/`70.8%` quasi-ID/fact leakage) — and unambiguous typed markers never collide with real names while the model works or when Privacy Shield puts real details back.
 
 See full methodology, real-world local model results, and the new-model benchmark upgrade loop in [docs/06-benchmarking-and-results.md](docs/06-benchmarking-and-results.md).
 

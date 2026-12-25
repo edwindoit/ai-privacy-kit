@@ -333,8 +333,8 @@ class TestGenericRuntimeConfig(unittest.TestCase):
                 srv.shutdown()
 
 
-class TestFivePipelineRegistryAndV2CLI(unittest.TestCase):
-    def test_five_pipeline_registry_and_cli_all(self) -> None:
+class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
+    def test_four_pipeline_registry_and_cli_all(self) -> None:
         self.assertEqual(BUILTIN_PIPELINE_NAMES, ("direct", "redact_only"))
         self.assertEqual(
             ALL_PIPELINE_NAMES,
@@ -343,7 +343,6 @@ class TestFivePipelineRegistryAndV2CLI(unittest.TestCase):
                 "redact_only",
                 "local_llm",
                 "airlock_typed",
-                "airlock_surrogate",
             ),
         )
         for name in ALL_PIPELINE_NAMES:
@@ -824,7 +823,7 @@ class TestHardeningRegressions(unittest.TestCase):
                     "AI_PRIVACY_KIT_LOCAL_FAST": "0",
                     "AI_PRIVACY_KIT_PROXY_PORT": "0",
                     "AI_PRIVACY_KIT_DEFAULT_PRESET": "local",
-                    "AI_PRIVACY_KIT_AIRLOCK_MODE": "plausible_surrogate",
+                    "AI_PRIVACY_KIT_AIRLOCK_MODE": "typed_token",
                 },
             ):
                 with redirect_stdout(out_srv):
@@ -840,7 +839,7 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertFalse(summary["local_available"])
             self.assertFalse(summary["local_fast"])
             self.assertEqual(summary["default_preset"], "local")
-            self.assertEqual(summary["airlock_mode"], "plausible_surrogate")
+            self.assertEqual(summary["airlock_mode"], "typed_token")
 
     def test_stream_disconnect_before_sse_headers_settles_spend_and_audits(self) -> None:
         pricing = {
@@ -1117,7 +1116,7 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertEqual(captured_configs[0].max_turns, 5)
             self.assertIn("ProjectKestrel", captured_configs[0].custom_strip_terms)
 
-    def test_mirror_onboard_and_rotate_honor_persisted_settings_env_and_dangling_symlink_refusal(self) -> None:
+    def test_mirror_onboard_and_sync_honor_persisted_settings_env_and_dangling_symlink_refusal(self) -> None:
         from gateway.core.control_center import ControlCenterStore
         from gateway.core.telemetry import TelemetrySecurityError
 
@@ -1217,28 +1216,29 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertEqual(rc_inc, 0)
             self.assertEqual(json.loads(out_inc.getvalue())["sync"]["strict_excluded_count"], 0)
 
-            # 4. Update persisted settings and run mirror rotate (also via AI_PRIVACY_KIT_MIRRORS_ROOT env).
+            # 4. Update persisted settings and run mirror sync --force (also via AI_PRIVACY_KIT_MIRRORS_ROOT env).
             store.update({
                 "custom_strip_terms": ["ProjectKestrel", "LaterRotateToken"],
                 "mirror_exclude_strict": False,
             })
             with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
-                out_rot = io.StringIO()
-                with redirect_stdout(out_rot):
-                    rc_rot = cli.main([
-                        "mirror", "rotate",
+                out_sync = io.StringIO()
+                with redirect_stdout(out_sync):
+                    rc_sync = cli.main([
+                        "mirror", "sync",
                         "--project-id", "env-vault",
+                        "--force",
                         "--settings-path", str(settings_path),
                         "--json",
                     ])
-            self.assertEqual(rc_rot, 0)
-            rot_data = json.loads(out_rot.getvalue())
-            self.assertEqual(rot_data["strict_excluded_count"], 0)
-            notes_after_rotate = (mirror_dir / "notes.md").read_text(encoding="utf-8")
-            self.assertNotIn("ProjectKestrel", notes_after_rotate)
-            self.assertNotIn("LaterRotateToken", notes_after_rotate)
-            blocked_after_rotate = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
-            self.assertIn("blood panel", blocked_after_rotate)
+            self.assertEqual(rc_sync, 0)
+            sync_data = json.loads(out_sync.getvalue())
+            self.assertEqual(sync_data["strict_excluded_count"], 0)
+            notes_after_sync = (mirror_dir / "notes.md").read_text(encoding="utf-8")
+            self.assertNotIn("ProjectKestrel", notes_after_sync)
+            self.assertNotIn("LaterRotateToken", notes_after_sync)
+            blocked_after_sync = (mirror_dir / "health" / "blocked-strict.md").read_text(encoding="utf-8")
+            self.assertIn("blood panel", blocked_after_sync)
 
 
 class TestConvergencePhase2FriendCli(unittest.TestCase):
@@ -2428,7 +2428,6 @@ class TestConfigCLI(unittest.TestCase):
                 "sandbox_allow_exec=false",
                 "sandbox_max_turns=12",
                 "sandbox_subagent_max_parallel=5",
-                "qi_warning_threshold=4",
                 "strict_file_policy=block_and_notify",
                 'browser_allowed_domains=["example.com","docs.example.org"]',
                 "--json",
@@ -2442,7 +2441,6 @@ class TestConfigCLI(unittest.TestCase):
             self.assertFalse(set_data["settings"]["sandbox_allow_exec"])
             self.assertEqual(set_data["settings"]["sandbox_max_turns"], 12)
             self.assertEqual(set_data["settings"]["sandbox_subagent_max_parallel"], 5)
-            self.assertEqual(set_data["settings"]["qi_warning_threshold"], 4)
             self.assertEqual(set_data["settings"]["strict_file_policy"], "block_and_notify")
             self.assertEqual(
                 set_data["settings"]["browser_allowed_domains"],
@@ -2701,7 +2699,7 @@ class TestConfigCLI(unittest.TestCase):
                     env={"AI_PRIVACY_KIT_CONTROL_SETTINGS_PATH": str(settings_path)}
                 )
 
-    def test_config_cli_schema_and_set_for_pseudonym_encryption_wire_remap_and_rotation(self) -> None:
+    def test_config_cli_schema_and_set_for_pseudonym_encryption(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "state" / "control-center.json"
 
@@ -2712,18 +2710,10 @@ class TestConfigCLI(unittest.TestCase):
             fields = json.loads(out_sch)["fields"]
             self.assertEqual(fields["encrypt_pseudonym_maps"]["type"], "boolean")
             self.assertIs(fields["encrypt_pseudonym_maps"]["default"], False)
-            self.assertEqual(fields["wire_token_remapping"]["type"], "boolean")
-            self.assertIs(fields["wire_token_remapping"]["default"], True)
-            self.assertEqual(fields["mirror_rotation_days"]["type"], "integer")
-            self.assertEqual(fields["mirror_rotation_days"]["min"], 0)
-            self.assertEqual(fields["mirror_rotation_days"]["max"], 365)
-            self.assertEqual(fields["mirror_rotation_days"]["default"], 30)
 
             rc_set, _, err_set = self._run_cli([
                 "config", "set", "--settings-path", str(settings_path),
                 "encrypt_pseudonym_maps=true",
-                "wire_token_remapping=false",
-                "mirror_rotation_days=90",
             ])
             self.assertEqual(rc_set, 0, err_set)
 
@@ -2733,14 +2723,11 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(rc_show, 0, err_show)
             cur = json.loads(out_show)["settings"]
             self.assertTrue(cur["encrypt_pseudonym_maps"])
-            self.assertFalse(cur["wire_token_remapping"])
-            self.assertEqual(cur["mirror_rotation_days"], 90)
 
-            for bad_kv in ("mirror_rotation_days=-1", "mirror_rotation_days=366", "encrypt_pseudonym_maps=maybe"):
-                rc_bad, _, _ = self._run_cli([
-                    "config", "set", "--settings-path", str(settings_path), bad_kv,
-                ])
-                self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_kv}")
+            rc_bad, _, _ = self._run_cli([
+                "config", "set", "--settings-path", str(settings_path), "encrypt_pseudonym_maps=maybe",
+            ])
+            self.assertEqual(rc_bad, 2)
 
 
 class TestSeedAndMirrorNoSeedCli(unittest.TestCase):

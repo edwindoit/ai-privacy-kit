@@ -1610,8 +1610,7 @@ def minimize_search_query(
         f"ws-{uuid.uuid4().hex[:12]}",
         config=AirlockConfig(
             mode="typed_token",
-            enable_numeric_perturbation=False,
-            enable_date_perturbation=False,
+            disabled_mask_labels=("DATE", "AMOUNT"),
             strict_outbound_leak_check=True,
             hard_redact_secrets=True,
         ),
@@ -1621,7 +1620,6 @@ def minimize_search_query(
         mask_result = session.mask(
             working,
             known_entities=airlock_known_pairs or None,
-            record_qi_turn=False,
         )
     except AirlockSecurityError:
         return MinimizedSearchQuery(

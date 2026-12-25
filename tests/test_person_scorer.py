@@ -424,30 +424,29 @@ class AirlockPersonScorerIntegrationTests(unittest.TestCase):
             "Lukas von der Heyden (DE89370400440532013000) over `AirlockSession` in React en "
             "FastAPI. Camille de la Tour en João dos Santos reviewen het verslag."
         )
-        for mode in ("typed_token", "plausible_surrogate"):
-            with self.subTest(mode=mode):
-                sess = AirlockSession(f"e2e-7lang-{mode}", config=AirlockConfig(mode=mode))
-                res = sess.mask(prompt)
-                for secret in (
-                    "Thijs",
-                    "Pieter van der Berg",
-                    "+31 6 12345678",
-                    "pieter@example.invalid",
-                    "Lukas von der Heyden",
-                    "DE89370400440532013000",
-                    "Camille de la Tour",
-                    "João dos Santos",
-                ):
-                    self.assertNotIn(secret, res.masked_text, f"Leaked {secret!r} in {mode}")
-                for preserved in ("`AirlockSession`", "in React", "FastAPI"):
-                    self.assertIn(preserved, res.masked_text)
+        mode = "typed_token"
+        sess = AirlockSession(f"e2e-7lang-{mode}", config=AirlockConfig(mode=mode))
+        res = sess.mask(prompt)
+        for secret in (
+            "Thijs",
+            "Pieter van der Berg",
+            "+31 6 12345678",
+            "pieter@example.invalid",
+            "Lukas von der Heyden",
+            "DE89370400440532013000",
+            "Camille de la Tour",
+            "João dos Santos",
+        ):
+            self.assertNotIn(secret, res.masked_text, f"Leaked {secret!r} in {mode}")
+        for preserved in ("`AirlockSession`", "in React", "FastAPI"):
+            self.assertIn(preserved, res.masked_text)
 
-                # StreamRehydrator 7-char and 1-char chunk re-hydration round-trip.
-                for step in (7, 1):
-                    rehyd = StreamRehydrator(sess.vault)
-                    chunks = [res.masked_text[i : i + step] for i in range(0, len(res.masked_text), step)]
-                    restored = "".join(rehyd.feed(c) for c in chunks) + rehyd.finish()
-                    self.assertEqual(restored, prompt)
+        # StreamRehydrator 7-char and 1-char chunk re-hydration round-trip.
+        for step in (7, 1):
+            rehyd = StreamRehydrator(sess.vault)
+            chunks = [res.masked_text[i : i + step] for i in range(0, len(res.masked_text), step)]
+            restored = "".join(rehyd.feed(c) for c in chunks) + rehyd.finish()
+            self.assertEqual(restored, prompt)
 
 
 if __name__ == "__main__":

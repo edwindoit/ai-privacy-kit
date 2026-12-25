@@ -139,6 +139,13 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             "local_rerank_model",
             "reranker_noise_floor",
             "strict_chunk_prune_threshold",
+            "airlock_mode",
+            "enable_date_perturbation",
+            "enable_numeric_perturbation",
+            "mirror_rotation_days",
+            "wire_token_remapping",
+            "qi_warning_threshold",
+            "qi_block_threshold",
         })
         self.assertEqual(RETIRED_CONTROL_CENTER_KEYS, expected_retired)
 
@@ -152,21 +159,46 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             "local_rerank_model": "old-rerank",
             "reranker_noise_floor": 0.02,
             "strict_chunk_prune_threshold": 0.15,
+            "airlock_mode": "plausible_surrogate",
+            "enable_date_perturbation": True,
+            "enable_numeric_perturbation": True,
+            "mirror_rotation_days": 14,
+            "wire_token_remapping": True,
+            "qi_warning_threshold": 3,
+            "qi_block_threshold": 6,
         }
 
-        # 1. Direct from_dict ignores all 9 retired keys and never emits them in to_dict()
-        loaded = ControlCenterSettings.from_dict({**legacy_retired, "posture": "balanced", "qi_warning_threshold": 2})
+        # 1. Direct from_dict ignores all 16 retired keys (including all 7 deleted fluff keys)
+        #    and coerces airlock_mode to "typed_token" without crashing or emitting them in to_dict().
+        loaded = ControlCenterSettings.from_dict({**legacy_retired, "posture": "balanced", "sandbox_max_turns": 6})
         out_dict = loaded.to_dict()
-        self.assertEqual(loaded.qi_warning_threshold, 2)
+        self.assertEqual(loaded.sandbox_max_turns, 6)
+        self.assertEqual(loaded.airlock_mode, "typed_token")
         for retired_key in expected_retired:
             self.assertNotIn(retired_key, out_dict)
-            self.assertFalse(hasattr(loaded, retired_key))
+            if retired_key != "airlock_mode":
+                self.assertFalse(hasattr(loaded, retired_key))
+
+        # 1b. Any subset of the 7 newly deleted keys (including airlock_mode="plausible_surrogate") loads cleanly.
+        for single_key in (
+            "airlock_mode",
+            "enable_date_perturbation",
+            "enable_numeric_perturbation",
+            "mirror_rotation_days",
+            "wire_token_remapping",
+            "qi_warning_threshold",
+            "qi_block_threshold",
+        ):
+            s_single = ControlCenterSettings.from_dict({single_key: legacy_retired[single_key]})
+            self.assertEqual(s_single.airlock_mode, "typed_token")
+            self.assertNotIn(single_key, s_single.to_dict())
 
         # 2. Genuinely unknown / typo keys still fail closed
         with self.assertRaises(ControlCenterValidationError):
             ControlCenterSettings.from_dict({**legacy_retired, "foo_bar_invalid": True})
 
-        # 3. Loading a legacy control-center.json from disk succeeds cleanly and drops retired keys on persist/rollback
+        # 3. Loading a legacy 0600 control-center.json from disk containing all 7 deleted keys succeeds cleanly
+        #    and drops retired keys on persist/rollback.
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "control-center.json"
             legacy_disk = {
@@ -188,13 +220,15 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
                 os.close(fd)
 
             store = ControlCenterStore(cfg_path)
-            cur = store.get().to_dict()
+            cur_settings = store.get()
+            self.assertEqual(cur_settings.airlock_mode, "typed_token")
+            cur = cur_settings.to_dict()
             self.assertEqual(cur["custom_strip_terms"], ["ProjectKestrel"])
             for retired_key in expected_retired:
                 self.assertNotIn(retired_key, cur)
 
             # Updating and rolling back never re-introduces retired keys
-            store.update({"qi_warning_threshold": 4, **legacy_retired})
+            store.update({"sandbox_max_turns": 10, **legacy_retired})
             persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
             for retired_key in expected_retired:
                 self.assertNotIn(retired_key, persisted["settings"])
@@ -607,7 +641,6 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             reconciler_review_mode="auto",
             mirror_auto_onboard_projects=True,
             sandbox_allow_subagents=True,
-            airlock_mode="typed_token",
         )
         recs_clean = compute_recommendations(noisy_analytics, s_clean)
         clean_ids = {r["id"] for r in recs_clean}
@@ -620,7 +653,7 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden_id, clean_ids)
 
-        # 2. Private Files paused on disabled ZDR + off toggles + plausible_surrogate
+        # 2. Private Files paused on disabled ZDR + off toggles
         s_needs_upgrades = ControlCenterSettings(
             posture="balanced",
             strict_file_policy="route_zdr",
@@ -629,7 +662,6 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             sandbox_allow_edits=True,
             mirror_auto_onboard_projects=False,
             sandbox_allow_subagents=False,
-            airlock_mode="plausible_surrogate",
             custom_strip_terms=(),
         )
         recs = compute_recommendations(noisy_analytics, s_needs_upgrades)
@@ -640,10 +672,10 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             "enable_local_review_checker",
             "enable_auto_masked_mirrors",
             "enable_readonly_subagents",
-            "prefer_typed_token_mode",
             "add_custom_strip_terms",
         }
         self.assertTrue(expected_ids.issubset(by_id.keys()), by_id.keys())
+        self.assertNotIn("prefer_typed_token_mode", by_id)
 
         # Check backward-compatible keys, Now -> With this upgrade format, stage hint, valid patches, zero jargon
         required_keys = {"id", "severity", "category", "title", "detail", "impact", "action_label", "patch", "stage"}
@@ -663,7 +695,6 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(by_id["enable_local_review_checker"]["patch"], {"reconciler_review_mode": "auto"})
         self.assertEqual(by_id["enable_auto_masked_mirrors"]["patch"], {"mirror_auto_onboard_projects": True})
         self.assertEqual(by_id["enable_readonly_subagents"]["patch"], {"sandbox_allow_subagents": True})
-        self.assertEqual(by_id["prefer_typed_token_mode"]["patch"], {"airlock_mode": "typed_token"})
 
         # 3. Private Files blocked completely -> suggests Local LLM (0 cloud bytes)
         s_block_strict = ControlCenterSettings(
@@ -944,92 +975,45 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(schema["gliner_auto_learn_enabled"]["type"], "boolean")
             self.assertFalse(schema["gliner_auto_learn_enabled"]["current"])
 
-    def test_phase2_phase3_pseudonym_encryption_wire_remap_and_rotation_settings(self) -> None:
-        from gateway.core.control_center import POSTURE_PRESETS  # noqa: PLC0415
+    def test_pseudonym_encryption_settings_persistence_and_factual_advisor(self) -> None:
+        from gateway.core.control_center import (  # noqa: PLC0415
+            DEFAULT_ADVISOR_BENCHMARKS,
+            THREE_OPTION_TIERS,
+            run_ab_comparison,
+        )
 
         base = ControlCenterSettings()
         self.assertFalse(base.encrypt_pseudonym_maps)
-        self.assertTrue(base.wire_token_remapping)
-        self.assertEqual(base.mirror_rotation_days, 30)
 
-        # POSTURE_PRESETS defaults for wire_token_remapping and mirror_rotation_days
-        self.assertEqual(POSTURE_PRESETS["lockdown"]["mirror_rotation_days"], 14)
-        self.assertEqual(POSTURE_PRESETS["strict"]["mirror_rotation_days"], 14)
-        self.assertEqual(POSTURE_PRESETS["balanced"]["mirror_rotation_days"], 30)
-        self.assertEqual(POSTURE_PRESETS["fast"]["mirror_rotation_days"], 30)
-        for posture_name in ("lockdown", "strict", "balanced", "fast"):
-            self.assertTrue(POSTURE_PRESETS[posture_name]["wire_token_remapping"])
-
-        # Balanced / fast can disable wire_token_remapping and customize mirror_rotation_days
-        patched = base.apply_patch(
-            {
-                "encrypt_pseudonym_maps": True,
-                "wire_token_remapping": False,
-                "mirror_rotation_days": 90,
-            }
-        )
+        patched = base.apply_patch({"encrypt_pseudonym_maps": True})
         self.assertTrue(patched.encrypt_pseudonym_maps)
-        self.assertFalse(patched.wire_token_remapping)
-        self.assertEqual(patched.mirror_rotation_days, 90)
 
         # Round-trip to_dict / from_dict
         rebuilt = ControlCenterSettings.from_dict(patched.to_dict())
         self.assertTrue(rebuilt.encrypt_pseudonym_maps)
-        self.assertFalse(rebuilt.wire_token_remapping)
-        self.assertEqual(rebuilt.mirror_rotation_days, 90)
 
-        # Posture switches preserve encrypt_pseudonym_maps, force wire_token_remapping in strict/lockdown,
-        # and update mirror_rotation_days to posture defaults (14 in strict/lockdown, 30 in balanced/fast).
+        # Posture switches preserve encrypt_pseudonym_maps
         strict_s = ControlCenterSettings.default_for_posture("strict", base=patched)
         self.assertTrue(strict_s.encrypt_pseudonym_maps)
-        self.assertTrue(strict_s.wire_token_remapping)
-        self.assertEqual(strict_s.mirror_rotation_days, 14)
 
         lockdown_s = ControlCenterSettings.default_for_posture("lockdown", base=patched)
         self.assertTrue(lockdown_s.encrypt_pseudonym_maps)
-        self.assertTrue(lockdown_s.wire_token_remapping)
-        self.assertEqual(lockdown_s.mirror_rotation_days, 14)
 
         fast_s = ControlCenterSettings.default_for_posture("fast", base=strict_s)
         self.assertTrue(fast_s.encrypt_pseudonym_maps)
-        self.assertTrue(fast_s.wire_token_remapping)
-        self.assertEqual(fast_s.mirror_rotation_days, 30)
 
-        # Direct strict/lockdown instantiation or patch clamps wire_token_remapping=True
-        self.assertTrue(ControlCenterSettings(posture="strict", wire_token_remapping=False).wire_token_remapping)
-        self.assertTrue(ControlCenterSettings(posture="lockdown", wire_token_remapping=False).wire_token_remapping)
-        self.assertTrue(strict_s.apply_patch({"wire_token_remapping": False}).wire_token_remapping)
-        self.assertTrue(lockdown_s.apply_patch({"wire_token_remapping": False}).wire_token_remapping)
-
-        # Manual-only 0 and max 365 are valid
-        self.assertEqual(base.apply_patch({"mirror_rotation_days": 0}).mirror_rotation_days, 0)
-        self.assertEqual(base.apply_patch({"mirror_rotation_days": 365}).mirror_rotation_days, 365)
-
-        # Strict validation rejects non-bools and out-of-range rotation days
+        # Strict validation rejects non-bools
         for bad_bool in ("true", "false", 0, 1, None, []):
             with self.assertRaises(ControlCenterValidationError):
                 ControlCenterSettings.from_dict({"encrypt_pseudonym_maps": bad_bool})
-            with self.assertRaises(ControlCenterValidationError):
-                ControlCenterSettings.from_dict({"wire_token_remapping": bad_bool})
-        for bad_days in (-1, 366, True, False, 30.5, "30", None):
-            with self.assertRaises(ControlCenterValidationError):
-                ControlCenterSettings.from_dict({"mirror_rotation_days": bad_days})
 
         # Persistence in 0600 control-center.json + v2_cli schema 1:1 parity
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "control-center.json"
             store = ControlCenterStore(path=cfg_path)
-            store.update(
-                {
-                    "encrypt_pseudonym_maps": True,
-                    "wire_token_remapping": False,
-                    "mirror_rotation_days": 14,
-                }
-            )
+            store.update({"encrypt_pseudonym_maps": True})
             reloaded = ControlCenterStore(path=cfg_path).get()
             self.assertTrue(reloaded.encrypt_pseudonym_maps)
-            self.assertFalse(reloaded.wire_token_remapping)
-            self.assertEqual(reloaded.mirror_rotation_days, 14)
 
             from gateway.v2_cli import build_control_settings_schema  # noqa: PLC0415
 
@@ -1037,30 +1021,21 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(schema["encrypt_pseudonym_maps"]["type"], "boolean")
             self.assertIs(schema["encrypt_pseudonym_maps"]["default"], False)
             self.assertIs(schema["encrypt_pseudonym_maps"]["current"], True)
-            self.assertEqual(schema["wire_token_remapping"]["type"], "boolean")
-            self.assertIs(schema["wire_token_remapping"]["default"], True)
-            self.assertIs(schema["wire_token_remapping"]["current"], False)
-            self.assertEqual(schema["mirror_rotation_days"]["type"], "integer")
-            self.assertEqual(schema["mirror_rotation_days"]["min"], 0)
-            self.assertEqual(schema["mirror_rotation_days"]["max"], 365)
-            self.assertEqual(schema["mirror_rotation_days"]["default"], 30)
-            self.assertEqual(schema["mirror_rotation_days"]["current"], 14)
 
             # P1 #1: reset() and rollback() preserve encrypt_pseudonym_maps atomically
             # without creating extra history drift or desyncing on-disk .enc/.json stores.
-            store.update({"mirror_rotation_days": 60, "posture": "fast"})
+            store.update({"sandbox_max_turns": 10, "posture": "fast"})
             self.assertTrue(store.get().encrypt_pseudonym_maps)
-            self.assertEqual(store.get().mirror_rotation_days, 60)
+            self.assertEqual(store.get().sandbox_max_turns, 10)
             self.assertEqual(store.get().posture, "fast")
 
             rolled1 = store.rollback()
             self.assertTrue(rolled1.encrypt_pseudonym_maps)
-            self.assertEqual(rolled1.mirror_rotation_days, 14)
+            self.assertEqual(rolled1.posture, "balanced")
 
             # Rolling back across the snapshot where encrypt_pseudonym_maps was False STILL keeps True
             rolled2 = store.rollback()
             self.assertTrue(rolled2.encrypt_pseudonym_maps)
-            self.assertEqual(rolled2.mirror_rotation_days, 30)
 
             # Reset restores defaults while preserving encrypt_pseudonym_maps=True (no extra history entry)
             store.update({"posture": "lockdown"})
@@ -1068,7 +1043,6 @@ class LocalShieldEventLogTests(unittest.TestCase):
             after_reset = store.reset()
             self.assertTrue(after_reset.encrypt_pseudonym_maps)
             self.assertEqual(after_reset.posture, "balanced")
-            self.assertEqual(after_reset.mirror_rotation_days, 30)
             self.assertEqual(store.history_count(), min(hist_before_reset + 1, 10))
             self.assertTrue(ControlCenterStore(path=cfg_path).get().encrypt_pseudonym_maps)
 
@@ -1077,6 +1051,24 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertFalse(store.get().encrypt_pseudonym_maps)
             after_rb_false = store.rollback()
             self.assertFalse(after_rb_false.encrypt_pseudonym_maps)
+
+        # Factual privacy labels only (zero synthetic X/10 privacy scores or star ratings)
+        for card in THREE_OPTION_TIERS:
+            self.assertNotIn("privacy_grade", card)
+            self.assertIn("privacy_label", card)
+            self.assertNotRegex(card["privacy_label"], r"/10|[★☆]")
+        for row in DEFAULT_ADVISOR_BENCHMARKS:
+            for col in ("local", "openweight_zdr", "masked_frontier"):
+                self.assertNotRegex(row[col], r"/10|[★☆]")
+        ab = run_ab_comparison(base, ControlCenterSettings.default_for_posture("lockdown"))
+        for side in (ab["a"], ab["b"]):
+            self.assertNotIn("privacy_score", side)
+            self.assertNotIn("utility_score", side)
+            self.assertIn("local_only_pct", side)
+            self.assertIn("strict_kept_local_pct", side)
+            self.assertIn("facts_preserved_pct", side)
+        self.assertEqual(ab["b"]["local_only_pct"], 100.0)
+        self.assertEqual(ab["b"]["avg_outbound_bytes"], 0.0)
 
     def test_tool_call_and_image_telemetry_sanitization_and_legacy_deserialization(self) -> None:
         with tempfile.TemporaryDirectory() as td:

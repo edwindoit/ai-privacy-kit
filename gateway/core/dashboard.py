@@ -1922,7 +1922,6 @@ _DASHBOARD_JS = r"""
     web_search_policy_mode: true, image_policy_mode: true, comms_personal_mode: true, browser_interaction_mode: true,
     desktop_control_mode: true, sandbox_git_mode: true, sandbox_harness_mode: true,
     default_preset: true, preferred_privacy_option: true, openweight_zdr_enabled: true, sandbox_allow_subagents: true,
-    wire_token_remapping: true,
     strict_file_policy: ["route_zdr", "ask_case_by_case", "allow_masked"], mirror_exclude_strict: [false],
     sandbox_edit_approval: ["auto_apply"], sandbox_action_approval: ["auto_safe"]
   };
@@ -2523,9 +2522,6 @@ _DASHBOARD_JS = r"""
     if (!supports(key)) return "Your Privacy Shield version does not offer this yet.";
     if (ctrl.settings.posture === "lockdown" && LOCKED_IN_LOCKDOWN[key] === true) {
       return "Locked by Lockdown. Choose another protection level in Advanced, Safety & Posture to change it.";
-    }
-    if (ctrl.settings.posture === "strict" && key === "wire_token_remapping") {
-      return "Locked on in Strict posture. Choose Balanced or Full Assistant in Advanced, Safety & Posture to change it.";
     }
     return "";
   }
@@ -3369,33 +3365,6 @@ _DASHBOARD_JS = r"""
     }).then(function () { reloadList("mirrors"); });
   }
 
-  function rotateFolder(id) {
-    if ((folderUi[id] || {}).busy) return;
-    folderUi[id] = { busy: "rotate" };
-    renderFolders();
-    request(controlApiBase + "/mirrors/rotate", { project_id: id }).then(function (data) {
-      var gen = Number(data && data.generation);
-      folderUi[id] = { note: "Keys rotated" + (gen ? " to generation " + gen : "") + ". Masked copy rebuilt cleanly." };
-      showToast("Mirror keys rotated: " + id, false);
-    }, function (err) {
-      folderUi[id] = { note: "Not rotated. " + err.message, bad: true };
-      showToast("Keys were not rotated: " + err.message, true);
-    }).then(function () {
-      renderFolders();
-      reloadList("mirrors");
-    });
-  }
-
-  function confirmRotateFolder(id, m) {
-    var gen = Number((m && m.generation) || 1);
-    openDialog({ id: "rotate-keys", title: "Rotate mirror keys for " + id + "?", icon: "loop", width: 520, build: function (win) {
-      win.body.appendChild(el("p", { text: "This creates a fresh pseudonym generation (next: " + (gen + 1) + ") and rebuilds the masked copy cleanly. Deleted names are pruned, and encryption at rest is preserved if enabled." }));
-      win.body.appendChild(el("p", { class: "muted small", text: "Rotation is blocked automatically if pending edits exist for this folder. Your real files never change." }));
-      win.foot.appendChild(button("Cancel", "btn-quiet", function () { win.close(); }));
-      win.foot.appendChild(button("Rotate keys", "btn-primary", function () { win.close(); rotateFolder(id); }));
-    } });
-  }
-
   function syncFoldersEncryptionBadge() {
     var badge = byId("folders-enc-badge");
     if (!badge) return;
@@ -3414,7 +3383,7 @@ _DASHBOARD_JS = r"""
     var id = String(m.project_id || ""), ui = folderUi[id] || {}, extra = extraCount(m), tracked = fmtNum(m.tracked_files), blocked = fmtNum(m.locked_secret_files_count), sensitive;
     if (extra) sensitive = el("button", { type: "button", class: "link-btn num-t", "data-k": "label:" + id, "aria-label": plural(extra, "Sensitive File", "Sensitive Files") + " in " + id, text: fmtNum(extra), onclick: function () { openLabels(id); } });
     else sensitive = listsHidden(m) ? el("span", { class: "muted", title: "Not listed while Auto-send is on in Stage 5.", text: "\u2013" }) : "0";
-    var busyLabel = ui.busy === "sync" ? "Syncing\u2026" : (ui.busy === "rotate" ? "Rotating\u2026" : "Removing\u2026");
+    var busyLabel = ui.busy === "sync" ? "Syncing\u2026" : "Removing\u2026";
     var when = ui.busy ? el("span", { class: "nw muted" }, [el("span", { class: "spin", "aria-hidden": "true" }), " " + busyLabel])
       : (needsSync(m) ? el("button", { type: "button", class: "sync-pill", "data-k": "sync:" + id, "data-action": "sync", "aria-label": "Sync now: " + id, title: m.last_sync_at ? "Last sync " + friendlyTime(m.last_sync_at) : "Not synced yet", onclick: function () { syncFolders(id); } }, [el("span", { class: "dot" }), "Sync now"])
         : el("span", { class: "muted num-t", text: friendlyTime(m.last_sync_at) }));
@@ -3428,7 +3397,6 @@ _DASHBOARD_JS = r"""
         el("td", { class: "r hide", text: tracked }), el("td", { class: "r hide", text: blocked }), el("td", { class: "r" }, sensitive), el("td", null, when),
         el("td", null, ui.busy ? null : menuButton("Actions for " + id, [
           { icon: "sync", text: "Sync mirror", run: function () { syncFolders(id); } },
-          { icon: "loop", text: "Rotate keys", run: function () { confirmRotateFolder(id, m); } },
           { icon: "trash", text: "Remove", bad: true, sure: "Really remove?", run: function () { removeFolder(id); } }
         ], "menu:" + id, function (open) { if (!open) setTimeout(renderFolders, 0); }))
       ]),
@@ -5617,7 +5585,6 @@ _DASHBOARD_JS = r"""
     var r = lastSimResult, result = null;
     if (r) {
       var counts = countTags(r.permanently_removed_counts || {}, "perm").concat(countTags(r.reversibly_masked_counts || {}, "rev"));
-      if (r.clinical_guard_triggered) counts.push(el("span", { class: "etag local-data", text: "Health values protected" }));
       result = el("div", { class: "stack" }, [
         el("div", null, [statPair("Route", TIER_WORDS[r.routed_tier] || r.routed_tier || "-"), statPair("Sensitivity", LEVEL_WORDS[r.detected_sensitivity] || r.detected_sensitivity || "-"), statPair("Would be sent (masked)", fmtBytes(r.outbound_bytes))]),
         el("div", { class: "tags" }, counts),
@@ -5652,14 +5619,14 @@ _DASHBOARD_JS = r"""
 
   function abChart(a, b) {
     var svg = svgEl("svg", { viewBox: "0 0 540 150", class: "chart", role: "img", "aria-label": "Comparison of current and candidate settings" });
-    [["Privacy / 10", "privacy_score", 10], ["Usefulness / 10", "utility_score", 10], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Sensitive local %", "strict_kept_local_pct", 100]].forEach(function (m, i) {
+    [["Kept local %", "local_only_pct", 100], ["Sensitive local %", "strict_kept_local_pct", 100], ["Secrets stopped %", "hard_secrets_blocked_pct", 100], ["Facts kept %", "facts_preserved_pct", 100]].forEach(function (m, i) {
       var y = 10 + i * 35;
       svg.appendChild(svgEl("text", { x: 126, y: y + 14, "text-anchor": "end" }, m[0]));
       [[a, "c-cloud", 0], [b, "c-local", 12]].forEach(function (s) {
         var v = Number(s[0][m[1]] || 0);
         svg.appendChild(svgEl("rect", { x: 136, y: y + s[2], width: 350, height: 9, rx: 3, class: "c-track" }));
         svg.appendChild(svgEl("rect", { x: 136, y: y + s[2], width: Math.max(2, Math.max(0, v) / m[2] * 350), height: 9, rx: 3, class: s[1] }));
-        svg.appendChild(svgEl("text", { x: 492, y: y + s[2] + 8 }, String(v)));
+        svg.appendChild(svgEl("text", { x: 492, y: y + s[2] + 8 }, String(v) + "%"));
       });
     });
     return svg;
@@ -5667,7 +5634,7 @@ _DASHBOARD_JS = r"""
 
   function abView() {
     var sel = el("select", { class: "select-input", "aria-label": "Compare with", onchange: function () { abChoice = sel.value; } }, [
-      ["strict", "Strict"], ["lockdown", "Lockdown"], ["balanced", "Balanced"], ["fast", "Full Assistant"], ["surrogate", "Realistic fake names"]
+      ["strict", "Strict"], ["lockdown", "Lockdown"], ["balanced", "Balanced"], ["fast", "Full Assistant"]
     ].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
     sel.value = abChoice;
     var ab = lastAbResult, result = null;
@@ -5677,15 +5644,18 @@ _DASHBOARD_JS = r"""
         el("p", null, [el("strong", { text: plain(ab.verdict) })]),
         el("div", { class: "legend" }, [el("span", null, [el("i", { class: "swatch c-cloud" }), ab.label_a || "Current"]), el("span", null, [el("i", { class: "swatch c-local" }), ab.label_b || "Candidate"])]),
         el("div", { class: "grid-2" }, [abChart(ab.a, ab.b), el("div", null, [
-          statPair("Privacy change", String(d.privacy_score || 0)), statPair("Usefulness change", String(d.utility_score || 0)),
+          statPair("Kept local change", (d.local_only_pct || 0) + "%"), statPair("Sensitive local change", (d.strict_kept_local_pct || 0) + "%"),
           statPair("Personal details exposed", (d.direct_pii_leak_pct || 0) + "%"), statPair("Average text sent", (d.avg_outbound_bytes || 0) + " B"),
           statPair("Items protected", ab.a.items_protected + " \u2192 " + ab.b.items_protected), statPair("Examples changed", (d.changed_scenarios || 0) + " of " + (ab.a.scenarios_run || 12))
         ])]),
         el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
-          el("thead", null, el("tr", null, ["Example", "Current route", "Candidate route", "Current privacy / use", "Candidate privacy / use"].map(function (t) { return el("th", { text: t }); }))),
+          el("thead", null, el("tr", null, ["Example", "Current", "Candidate", "Current leaks / protected", "Candidate leaks / protected"].map(function (t) { return el("th", { text: t }); }))),
           el("tbody", null, (ab.diffs || []).map(function (row) {
-            return el("tr", null, [el("td", { text: row.title }), el("td", { text: (TIER_WORDS[row.a.tier] || row.a.tier) + ", " + fmtBytes(row.a.outbound_bytes) }), el("td", { text: (TIER_WORDS[row.b.tier] || row.b.tier) + ", " + fmtBytes(row.b.outbound_bytes) }),
-              el("td", { text: row.a.privacy_score + " / " + row.a.utility_score }), el("td", { text: row.b.privacy_score + " / " + row.b.utility_score })]);
+            var aLbl = row.a.egress_label || ((TIER_WORDS[row.a.tier] || row.a.tier) + ", " + fmtBytes(row.a.outbound_bytes));
+            var bLbl = row.b.egress_label || ((TIER_WORDS[row.b.tier] || row.b.tier) + ", " + fmtBytes(row.b.outbound_bytes));
+            return el("tr", null, [el("td", { text: row.title }), el("td", { text: aLbl }), el("td", { text: bLbl }),
+              el("td", { text: (row.a.pii_leaked || 0) + " leaked \u00b7 " + (row.a.items_protected || 0) + " protected" }),
+              el("td", { text: (row.b.pii_leaked || 0) + " leaked \u00b7 " + (row.b.items_protected || 0) + " protected" })]);
           }))
         ]))
       ]);
@@ -5693,8 +5663,7 @@ _DASHBOARD_JS = r"""
     return [
       el("p", { class: "field-help", text: "Compare your settings with another set on 12 made-up examples. Runs on this computer." }),
       el("div", { class: "inline-form" }, [sel, el("button", { type: "button", class: "btn-primary", disabled: !liveWritable, text: "Compare", onclick: function () {
-        if (abChoice === "surrogate") runAb({ candidate_patch: { airlock_mode: "plausible_surrogate" }, label_b: "Realistic fake names (B)" });
-        else runAb({ candidate_posture: abChoice, label_b: sel.options[sel.selectedIndex].text + " (B)" });
+        runAb({ candidate_posture: abChoice, label_b: sel.options[sel.selectedIndex].text + " (B)" });
       } })]),
       result
     ];
@@ -5714,21 +5683,14 @@ _DASHBOARD_JS = r"""
     advancedBuilt = true;
     var groups = [
       ["Tune", [
-        section("routing", "Cloud route and stand-ins", "Where questions go, and what replaces a private detail", [
+        section("routing", "Cloud route", "Where questions go when you use cloud AI", [
           el("div", { class: "fields" }, [
             liveSelect("Where questions go", "default_preset", [["local", "This computer only"], ["safe-frontier", "Masked cloud"], ["auto", "Automatic, by sensitivity"]], [["Trade-off", "This computer sends 0 bytes. The cloud gives stronger answers."]]),
             liveSelect("Preferred AI", "preferred_privacy_option", [["local_only", "Local LLM"], ["openweight_zdr", "Private AI Model (TEE)"], ["masked_frontier", "Masked frontier AI"]], ["Local LLM keeps all work here, and 0 bytes go to the cloud. The other two set what the advice prefers."]),
-            liveSelect("Style of stand-ins", "airlock_mode", [["typed_token", "Labels, such as <<PERSON_1>>"], ["plausible_surrogate", "Realistic fake names"]], [["Trade-off", "Labels are the safest. Fake names read more naturally."]]),
             liveText("Cloud model", "default_cloud_target", ["Receives masked text only. Your own AI agent can also use the model you chose in that app."], function () { return (ctrl.models_catalog || {}).cloud_targets || []; })
-          ]),
-          liveCheck("Shift dates", "enable_date_perturbation", ["Dates move a little before they leave. Medical results never change.", ["When off", "Dates follow only your Entity Masker choice."]]),
-          liveCheck("Scale amounts", "enable_numeric_perturbation", ["Amounts change a little before they leave. Doses and lab values never change.", ["When off", "Amounts follow only your Entity Masker choice."]])
+          ])
         ]),
         section("prompt", "Extra instruction for your AI", "Added to each question", promptField()),
-        section("limits", "Personal clues", "When a text counts as too personal", el("div", { class: "fields" }, [
-          liveRange("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, ["Small clues together can identify a person."]),
-          liveRange("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, ["Must be higher than the warning number."])
-        ])),
         section("engine", "Sandbox engine and work limits", "Time, turns and subagents", [
           el("div", { id: "engine-cards" }),
           el("div", { class: "fields" }, [
@@ -5751,21 +5713,8 @@ _DASHBOARD_JS = r"""
         ])
       ]],
       ["Safety & history", [
-        section("keys", "Pseudonym map encryption & key rotation", "At-rest encryption, per-session wire remapping, and idle rotation", [
-          encryptPseudonymControl(),
-          liveCheck("Per-session wire-edge remapping", "wire_token_remapping", [
-            "Each chat session gets fresh random wire tokens before leaving this computer so cloud providers cannot correlate tokens across separate chats, with zero mirror rebuilds.",
-            ["Locked on", "Always on in Strict and Lockdown postures."]
-          ]),
-          liveSelect("Rotate mirror keys automatically", "mirror_rotation_days", [
-            [0, "Manual only (0)"],
-            [14, "Every 14 days"],
-            [30, "Every 30 days"],
-            [90, "Every 90 days"]
-          ], [
-            "Quietly rotates mirror pseudonym maps only when no edits are pending and prunes deleted names.",
-            ["Manual only", "Set to 0 to rotate keys only when you choose Rotate keys in Stage 2."]
-          ])
+        section("keys", "Pseudonym map encryption", "AES-256-GCM at-rest encryption with separated OS Keychain / Keystore", [
+          encryptPseudonymControl()
         ]),
         section("floor", "Protections that are always on", "No setting can change these", (ctrl.locked_invariants || []).map(function (inv) {
           return el("div", null, [el("strong", { text: plain(inv.label) }), el("div", { class: "field-help", text: plain(inv.detail) })]);
@@ -6047,14 +5996,6 @@ _DASHBOARD_JS = r"""
       ctrl.settings.encrypt_pseudonym_maps = en;
       return ok({ ok: true, enabled: en, encrypt_pseudonym_maps: en, migrated_count: list.mirrors.length, results: list.mirrors.map(function (m) { return { project_id: m.project_id, encrypted: Boolean(m.encrypted), changed: true, generation: Number(m.generation || 1) }; }) });
     }
-    if (path === "/mirrors/rotate") {
-      var hitRot = list.mirrors.filter(function (m) { return m.project_id === body.project_id; })[0];
-      if (!hitRot) return fail(404, "Onboarded mirror project not found.");
-      if (hitRot.pending_diffs > 0) return fail(409, "Cannot rotate mirror keys while pending edits exist for this folder.");
-      hitRot.generation = Number(hitRot.generation || 1) + 1;
-      hitRot.last_sync_at = new Date().toISOString();
-      return ok({ ok: true, project_id: hitRot.project_id, generation: hitRot.generation, encrypted: Boolean(hitRot.encrypted) });
-    }
     var edit = /^\/proposals\/([^/]+)\/(apply|reject)$/.exec(path), item = edit && list.proposals.filter(function (p) { return p.proposal_id === decodeURIComponent(edit[1]); })[0];
     if (item) {
       var clash = item.files.filter(function (f) { return f.has_conflict; }).map(function (f) { return f.relpath; });
@@ -6250,7 +6191,6 @@ def _default_preview_control_state() -> dict[str, Any]:
         "settings": {
             "posture": "balanced",
             "default_preset": "safe-frontier",
-            "airlock_mode": "typed_token",
             "entity_policies": {
                 "SECRET": "strip",
                 "IBAN": "strip",
@@ -6267,10 +6207,6 @@ def _default_preview_control_state() -> dict[str, Any]:
             },
             "custom_strip_terms": [],
             "extra_system_prompt": "",
-            "qi_warning_threshold": 3,
-            "qi_block_threshold": 5,
-            "enable_date_perturbation": True,
-            "enable_numeric_perturbation": True,
             "local_chat_url": "http://127.0.0.1:8080",
             "local_chat_model": "local-reader",
             "local_vision_url": "http://127.0.0.1:8788",
@@ -6282,8 +6218,6 @@ def _default_preview_control_state() -> dict[str, Any]:
             "mirror_strict_allowlist": [],
             "mirror_strict_additions": [],
             "encrypt_pseudonym_maps": False,
-            "wire_token_remapping": True,
-            "mirror_rotation_days": 30,
             "strict_file_policy": "auto_local",
             "reconciler_review_mode": "auto",
             "sandbox_prefer_deterministic_tables": True,
@@ -6325,8 +6259,8 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "id": "local_only",
                     "rank": 1,
                     "title": "Option 1 · Local On-Device",
-                    "badge": "0 B Cloud · $0",
-                    "privacy_grade": "Maximum (10/10)",
+                    "badge": "0 bytes out · $0",
+                    "privacy_label": "Local only · 0 bytes out",
                     "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
                     "best_for": [
                         "Sensitive Files: personal, health, finance & HR notes",
@@ -6343,7 +6277,7 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "rank": 2,
                     "title": "Option 2 · Private AI Model (TEE)",
                     "badge": "TEE · No Training",
-                    "privacy_grade": "Strong (7.5/10)",
+                    "privacy_label": "TEE · No training",
                     "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero Sensitive Files, unless you choose that route) sent to a model in an encrypted enclave (TEE) with zero data retention.",
                     "best_for": [
                         "Fast self-contained prose, editing & launch copy",
@@ -6358,8 +6292,8 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "id": "masked_frontier",
                     "rank": 3,
                     "title": "Option 3 · Masked Frontier",
-                    "badge": "Privacy Shield + Sandbox",
-                    "privacy_grade": "High (8.8/10)",
+                    "badge": "Masked · Sandbox",
+                    "privacy_label": "Masked · Local restore",
                     "leaves_machine": "Only masked text from the Masked Mirror leaves (0 raw secrets, 0 raw pixels, 0 Sensitive Files); real details are restored locally.",
                     "best_for": [
                         "Complex multi-repo coding, debugging & architecture reviews",
@@ -6372,9 +6306,9 @@ def _default_preview_control_state() -> dict[str, Any]:
                 },
             ],
             "benchmarks": [
-                {"surface": "Sensitive Files (health, tax, diary)", "local": "7.0/10 · 0 B · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Goes to your Local LLM, 0 B", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "By default Sensitive Files stay on this computer or are blocked. They go to a Private AI Model (TEE) only when you choose that route."},
-                {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
-                {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints beat direct open-weight while masking all personal identifiers."},
+                {"surface": "Sensitive Files (health, tax, diary)", "local": "Local only · 0 bytes out · $0", "openweight_zdr": "Blocked, unless you allow it", "masked_frontier": "Local only · 0 bytes out", "winner": "local_only", "winner_label": "Option 1 · Local only", "guidance": "By default Sensitive Files stay on this computer or are blocked. They go to a Private AI Model (TEE) only when you choose that route."},
+                {"surface": "Multi-Repo Coding & Infra", "local": "Local only · 0 bytes out", "openweight_zdr": "TEE / ZDR · $0.005–0.05", "masked_frontier": "Masked · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier leads on complex multi-file debugging; budget open-weight works well on single-file edits."},
+                {"surface": "Vault & Knowledge Synthesis", "local": "Local only · 0 bytes out", "openweight_zdr": "TEE / ZDR · ~46s", "masked_frontier": "Masked · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints keep personal identifiers masked across cross-note tasks."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
                 {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Masked DOM/text only", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
                 {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Raw pixels leave", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
@@ -6382,10 +6316,10 @@ def _default_preview_control_state() -> dict[str, Any]:
             ],
         },
         "posture_presets": {
-            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 14, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
-            "strict": {"title": "Strict (Strip Contacts & Block Sensitive Files)", "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 14, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "wire_token_remapping": True, "mirror_rotation_days": 30, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "wire_token_remapping": True, "mirror_rotation_days": 30, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
+            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
+            "strict": {"title": "Strict (Strip Contacts & Block Sensitive Files)", "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.", "default_preset": "safe-frontier", "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
         },
         "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
         "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],

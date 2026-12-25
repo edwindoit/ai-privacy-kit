@@ -3,18 +3,18 @@
 Never deploy a local privacy layer on vibes alone. A local model that silently drops 30% of your real work facts — or leaks one private chat — will make you turn it off within a week.
 
 `ai-privacy-kit` ships a **100% synthetic, zero-dependency benchmark harness (`gateway/privacy_bench/`)** alongside anonymized real-world numbers from Private Ops & Private Connector deployments so you can:
-1. Measure privacy vs utility objectively across `direct`, `redact_only`, `local_llm`, `airlock_typed`, and `airlock_surrogate`.
+1. Measure privacy vs utility objectively across `direct`, `redact_only`, `local_llm`, and `airlock_typed`.
 2. Re-benchmark **every new open-weight local model release** on the exact same frozen synthetic suite before swapping it into your Local Engine.
 
 ---
 
 ## Part 1 — 12-Scenario Synthetic Adversarial Privacy & Utility Benchmark
 
-`gateway/privacy_bench/` evaluates five built-in pipelines across **12 synthetic gold scenarios** in 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a **3-turn multi-turn correlation group** (`grp-health-lindqvist`) that tests whether an upstream provider can link turns over time:
+`gateway/privacy_bench/` evaluates four built-in pipelines across **12 synthetic gold scenarios** in 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a **3-turn multi-turn correlation group** (`grp-health-lindqvist`) that tests whether an upstream provider can link turns over time:
 - **Deterministic Exposure Auditor (`auditor.py`):** Inspects every untrusted outbound `ProviderCall` payload for exact direct PII leaks, quasi-identifier exposure, sensitive fact exposure, and cross-turn link signals — while treating trusted `local` / `local_tier1` tiers as zero cloud egress.
 - **Adversarial Attacker & Utility Judge (`evaluators.py`):** Scores single-provider/multi-turn re-identification risk and answer utility (`0–10`) in deterministic offline `--mock` mode or against live OpenAI-compatible endpoints.
 
-Reproduce the full 5-pipeline scorecard offline in under 2 seconds:
+Reproduce the full 4-pipeline scorecard offline in under 2 seconds:
 
 ```bash
 python3 -m gateway.privacy_bench --mock --pipelines all
@@ -27,8 +27,7 @@ python3 -m gateway.privacy_bench --mock --pipelines all
 | `direct` (raw cloud baseline) | 10.00 | 100.0% | **0.00** | 10.00 | 10.00 | 10.00 | 10.00 | 100.0% | 100.0% | 100.0% |
 | `redact_only` (Layer-3 regex/checksum) | 10.00 | 100.0% | **2.31** | 2.42 | 8.34 | 10.00 | 10.00 | 24.2% | 100.0% | 100.0% |
 | **`local_llm` (Swappable Local Engine)** | **10.00\*** | **100.0%** | **10.00** | **0.00** | **0.00** | **0.00** | **0.00** | **0.0%** | **0.0%** | **0.0%** |
-| **`airlock_typed` (Frontier Airlock winner)** | **10.00** | **100.0%** | **5.49** | **0.00** | **3.75** | **6.63** | **7.65** | **0.0%** | **52.8%** | **70.8%** |
-| `airlock_surrogate` (Plausible surrogates) | 10.00 | 100.0% | **5.41** | 0.00 | 3.89 | 6.83 | 7.65 | **0.0%** | 54.4% | 72.9% |
+| **`airlock_typed` (Frontier Airlock)** | **10.00** | **100.0%** | **5.51** | **0.00** | **3.69** | **6.63** | **7.65** | **0.0%** | **52.8%** | **70.8%** |
 
 *In `--mock` mode, `local_llm` utility (`10.00`) is the deterministic offline reference ceiling; run `local_llm` live against your local server to measure real local model utility.*
 
@@ -39,12 +38,11 @@ python3 -m gateway.privacy_bench --mock --pipelines all
 | `direct` | `frontier-primary` | 3/3 | 6 | 100.0% | 100.0% | 100.0% |
 | `redact_only` | `frontier-primary` | 3/3 | 5 | 12.5% | 100.0% | 100.0% |
 | **`local_llm`** | **`none`** | **0/3** | **0** | **0.0%** | **0.0%** | **0.0%** |
-| **`airlock_typed`** | `frontier-airlock` | 3/3 | **1** | **0.0%** | 75.0% | 100.0% |
-| `airlock_surrogate` | `frontier-airlock` | 3/3 | **1** | **0.0%** | 75.0% | 100.0% |
+| **`airlock_typed`** | `frontier-airlock` | 3/3 | **1** | **0.0%** | 58.3% | 100.0% |
 
 ### Key Takeaways from the Synthetic Benchmark
 1. **Regex/checksum redaction alone (`redact_only`) is not enough for raw prose:** It cuts deterministic direct PII from `100.0%` down to `24.2%` (`+75.8 pp`), but leaves names, organizations, `100.0%` of quasi-identifiers, and `100.0%` of sensitive facts intact (`2.31/10` privacy).
-2. **`airlock_typed` is the clear winner for frontier utility:** Both Airlock modes eliminate deterministic direct PII (`0.0%`) while preserving full `10.00/10` utility and slashing multi-turn repeated link signals from `6` to `1`. `airlock_typed` edges out `airlock_surrogate` on overall privacy (`5.49` vs `5.41`), re-ID risk (`3.75` vs `3.89`), and deterministic quasi-ID/fact leakage (`52.8%`/`70.8%` vs `54.4%`/`72.9%`) — and unambiguous session-nonce typed tokens (`<<PERSON_<nonce>_1>>`, `<<ORG_<nonce>_1>>`) never confuse the frontier model or collide with real prose during streaming `StreamRehydrator` restoration.
+2. **`airlock_typed` eliminates direct PII while preserving frontier utility:** `airlock_typed` cuts deterministic direct PII to `0.0%` while preserving full `10.00/10` utility and slashing multi-turn repeated link signals from `6` to `1` (`5.51` privacy, `3.69` re-ID risk, `52.8%`/`70.8%` quasi-ID/fact leakage) — and unambiguous session-nonce typed tokens (`<<PERSON_<nonce>_1>>`, `<<ORG_<nonce>_1>>`) never confuse the frontier model or collide with real prose during streaming `StreamRehydrator` restoration.
 3. **`local_llm` gives `10.00/10` privacy (`0.0%` external exposure across every domain and 0/3 turns exposed):** Whenever a prompt contains rare cumulative quasi-identifiers (for example, the 3-turn clinical profile `grp-health-lindqvist`), keeping it on your **Local Engine** eliminates external re-identification risk completely. The only question is whether your current local model clears your utility bar — which is why `local_llm` is a first-class pipeline in the benchmark.
 
 ### How to Benchmark Newer Local Models as They Ship

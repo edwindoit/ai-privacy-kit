@@ -522,8 +522,8 @@ class SyntaxAwareRestoreTests(unittest.TestCase):
         self.assertNotIn("111222333", content)
         self.assertNotIn("4111-1111-1111-1111", content)
 
-    def test_wire_remap_and_custom_hmac_placeholder_hooks(self) -> None:
-        # 1. WireTokenRemapper-style inbound_transform + AirlockSession.
+    def test_custom_transform_and_hmac_placeholder_hooks(self) -> None:
+        # 1. Custom inbound_transform + AirlockSession.
         session = _make_session("typed_token")
         internal_tok = session.vault.get_or_create("Clara Mercer", "PERSON")
         wire_tok = "<<PERSON_wire01_1>>"

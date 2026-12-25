@@ -1018,7 +1018,7 @@ def mask_desktop_snapshot(
     def _mask_field(raw_text: str) -> str:
         if not raw_text:
             return ""
-        m_res = eff_session.mask(raw_text, record_qi_turn=False)
+        m_res = eff_session.mask(raw_text)
         eff_session.verify_no_outbound_leaks(m_res.masked_text, m_res.spans)
         masked = m_res.masked_text
 

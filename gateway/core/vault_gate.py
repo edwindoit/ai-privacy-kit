@@ -46,7 +46,6 @@ from .airlock import (
     AirlockSecurityError,
     AirlockSession,
     IBAN_LENGTHS,
-    QuasiIdentifierWarning,
     StreamRehydrator,
     _AUTH_HEADER_RE,
     _BSN_LABELED_RE as _AIRLOCK_BSN_LABELED_RE,
@@ -404,7 +403,6 @@ class StagedAirlockPackage:
     permanently_removed_counts: dict[str, int]
     custom_strip_hits: int
     airlock_session: AirlockSession
-    warnings: tuple[QuasiIdentifierWarning, ...] = ()
     known_entities: tuple[tuple[str, str], ...] = ()
     airlock_mode: AirlockMode = "typed_token"
     package_mode: Literal["vault_text", "schema_sql"] = "vault_text"
@@ -1596,21 +1594,6 @@ def build_staged_package(
     eff_mode: AirlockMode = airlock_config.mode if airlock_config is not None else airlock_mode
     strict_airlock_cfg = AirlockConfig(
         mode=eff_mode,
-        enable_numeric_perturbation=(
-            airlock_config.enable_numeric_perturbation if airlock_config is not None else True
-        ),
-        enable_date_perturbation=(
-            airlock_config.enable_date_perturbation if airlock_config is not None else True
-        ),
-        preserve_weekday=(
-            airlock_config.preserve_weekday if airlock_config is not None else True
-        ),
-        qi_warning_threshold=(
-            airlock_config.qi_warning_threshold if airlock_config is not None else 3
-        ),
-        qi_block_threshold=(
-            airlock_config.qi_block_threshold if airlock_config is not None else 5
-        ),
         hard_redact_secrets=True,
         strict_outbound_leak_check=True,
         disabled_mask_labels=(
@@ -1622,11 +1605,6 @@ def build_staged_package(
     )
     pass1_airlock_cfg = AirlockConfig(
         mode=strict_airlock_cfg.mode,
-        enable_numeric_perturbation=strict_airlock_cfg.enable_numeric_perturbation,
-        enable_date_perturbation=strict_airlock_cfg.enable_date_perturbation,
-        preserve_weekday=strict_airlock_cfg.preserve_weekday,
-        qi_warning_threshold=strict_airlock_cfg.qi_warning_threshold,
-        qi_block_threshold=strict_airlock_cfg.qi_block_threshold,
         hard_redact_secrets=True,
         strict_outbound_leak_check=False,
         disabled_mask_labels=strict_airlock_cfg.disabled_mask_labels,
@@ -1707,7 +1685,6 @@ def build_staged_package(
         permanently_removed_counts=removed_counts,
         custom_strip_hits=strip_hits,
         airlock_session=session,
-        warnings=mask_res.warnings,
         known_entities=known_tuple,
         airlock_mode=airlock_mode,
         package_mode="vault_text",
@@ -1990,8 +1967,6 @@ def build_staged_schema_package(
     clean_req = _replace_source_filenames(clean_req, ext_filename_replacements)
 
     # 2. Fresh isolated AirlockSession for reversible entity masking on user_request.
-    # Always force `mode="typed_token"` in Schema-Only Mode to match `<<TYPE_...>>` prompt
-    # instructions and avoid double-scrubbing plausible surrogates inside `extract_sanitized_schema`.
     effective_airlock_mode: AirlockMode = "typed_token"
     session_nonce = secrets.token_hex(4)
     airlock_cfg = AirlockConfig(
@@ -2131,7 +2106,6 @@ def build_staged_schema_package(
         permanently_removed_counts=removed_counts,
         custom_strip_hits=strip_hits,
         airlock_session=session,
-        warnings=mask_res.warnings,
         known_entities=known_tuple,
         airlock_mode=effective_airlock_mode,
         package_mode="schema_sql",
@@ -2486,9 +2460,6 @@ def _render_schema_departure_manifest(
     else:
         lines.append("- **Custom stripped terms:** none")
 
-    for warn in package.warnings:
-        lines.append(f"- **Notice ({warn.code}):** {warn.message}")
-
     fence = _safe_markdown_fence(package.outbound_prompt, min_ticks=4)
     lines.extend(
         [
@@ -2616,9 +2587,6 @@ def render_departure_manifest(
         )
     else:
         lines.append("- **Custom stripped terms:** none")
-
-    for warn in package.warnings:
-        lines.append(f"- **Notice ({warn.code}):** {warn.message}")
 
     fence = _safe_markdown_fence(package.outbound_prompt, min_ticks=4)
     lines.extend(
