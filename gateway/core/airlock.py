@@ -287,48 +287,25 @@ def _prefer_entity_case(existing: str, candidate: str) -> str:
 
 
 def _normalize_extra_known_entities(
-    raw: Iterable[str] | None,
-    *,
-    field_name: str,
-    cap: int = MAX_EXTRA_KNOWN_ENTITIES,
-) -> tuple[str, ...]:
-    """Normalize an iterable of entity names/orgs into a deduplicated immutable tuple."""
-    if raw is None:
-        return ()
-    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Iterable):
-        raise ValueError(f"{field_name} must be an iterable of strings.")
-    canonical: dict[str, str] = {}
-    order: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            raise ValueError(f"{field_name} entries must be strings.")
-        cleaned = _EXTRA_WS_RE.sub(" ", item.strip())
-        if not cleaned:
-            continue
-        key = cleaned.casefold()
-        prev = canonical.get(key)
-        if prev is None:
-            if len(order) >= cap:
-                break
-            canonical[key] = cleaned
-            order.append(key)
-        else:
-            canonical[key] = _prefer_entity_case(prev, cleaned)
-    return tuple(canonical[k] for k in order)
-
-
-def _merge_extra_known_entities(
     *buckets: Iterable[str] | None,
+    field_name: str = "extra_known_entities",
     cap: int = MAX_EXTRA_KNOWN_ENTITIES,
+    strict_types: bool = True,
 ) -> tuple[str, ...]:
-    """Merge multiple entity iterables via case-insensitive dedup without losing unique entries."""
+    """Normalize and merge entity iterables via case-insensitive dedup into an immutable tuple."""
     canonical: dict[str, str] = {}
     order: list[str] = []
-    for bucket in buckets:
-        if not bucket:
+    for raw in buckets:
+        if raw is None:
             continue
-        for item in bucket:
+        if isinstance(raw, (str, bytes, bytearray)) or not isinstance(raw, Iterable):
+            if strict_types:
+                raise ValueError(f"{field_name} must be an iterable of strings.")
+            continue
+        for item in raw:
             if not isinstance(item, str):
+                if strict_types:
+                    raise ValueError(f"{field_name} entries must be strings.")
                 continue
             cleaned = _EXTRA_WS_RE.sub(" ", item.strip())
             if not cleaned:
@@ -406,7 +383,7 @@ def _build_extra_org_index(
         pat = re.compile(f"{left}{core}{right}", re.IGNORECASE)
         is_single = len(parts) == 1
         entry = (cleaned, pat, is_single)
-        m_anc = re.search(r"[A-Za-z0-9_]+", cleaned.casefold())
+        m_anc = re.search(r"\w+", cleaned.casefold())
         if m_anc:
             buckets.setdefault(m_anc.group(0), []).append(entry)
         else:
@@ -1403,21 +1380,30 @@ class HeuristicEntityDetector:
         extra_known_orgs: Iterable[str] = (),
     ) -> list[EntitySpan]:
         """Match seeded/extra organization names with word bounds & code/identifier exclusion."""
-        if extra_known_orgs:
-            merged_orgs = _merge_extra_known_entities(self._extra_known_orgs, extra_known_orgs)
+        if not extra_known_orgs:
+            buckets, fallback = self._base_org_buckets, self._base_org_fallback
+        elif isinstance(extra_known_orgs, tuple) and (
+            extra_known_orgs is self._extra_known_orgs
+            or extra_known_orgs == self._extra_known_orgs
+        ):
+            buckets, fallback = self._base_org_buckets, self._base_org_fallback
+        else:
+            merged_orgs = _normalize_extra_known_entities(
+                self._extra_known_orgs,
+                extra_known_orgs,
+                strict_types=False,
+            )
             if merged_orgs == self._extra_known_orgs:
                 buckets, fallback = self._base_org_buckets, self._base_org_fallback
             else:
                 buckets, fallback = _build_extra_org_index(merged_orgs)
-        else:
-            buckets, fallback = self._base_org_buckets, self._base_org_fallback
 
         if not buckets and not fallback:
             return []
 
         candidates: list[tuple[str, re.Pattern[str], bool]] = []
         if buckets:
-            text_words = set(re.findall(r"[A-Za-z0-9_]+", text.casefold()))
+            text_words = set(re.findall(r"\w+", text.casefold()))
             for w in text_words:
                 b = buckets.get(w)
                 if b:
@@ -1715,7 +1701,11 @@ class HeuristicEntityDetector:
             elif isinstance(extra_known_names, tuple) and extra_known_names == self._baked_extra_names:
                 call_extra_names = ()
             else:
-                merged_names = _merge_extra_known_entities(self._extra_known_names, extra_known_names)
+                merged_names = _normalize_extra_known_entities(
+                    self._extra_known_names,
+                    extra_known_names,
+                    strict_types=False,
+                )
                 call_extra_names = () if merged_names == self._baked_extra_names else merged_names
             for s, e, p_text, conf in self._person_scorer.score_person_spans(
                 text,
@@ -3687,7 +3677,8 @@ class AirlockSession:
             seen_prop.add(key)
             needle = sp.text
             n_len = len(needle)
-            need_bounds = needle[0].isalnum() and needle[-1].isalnum()
+            need_left_bound = needle[0].isalnum() or needle[0] == "_"
+            need_right_bound = needle[-1].isalnum() or needle[-1] == "_"
             pos = 0
             while True:
                 idx = text.find(needle, pos)
@@ -3697,12 +3688,11 @@ class AirlockSession:
                 pos = end
                 if (idx, end) in merged_exact_bounds:
                     continue
-                if need_bounds:
-                    if (idx > 0 and _is_word_char(text[idx - 1])) or (
-                        end < text_len and _is_word_char(text[end])
-                    ):
-                        pos = idx + 1
-                        continue
+                if (need_left_bound and idx > 0 and _is_word_char(text[idx - 1])) or (
+                    need_right_bound and end < text_len and _is_word_char(text[end])
+                ):
+                    pos = idx + 1
+                    continue
                 if (
                     code_mask is not None
                     and sp.label in {"PERSON", "ORG", "LOC"}
@@ -3947,12 +3937,13 @@ class AirlockSession:
             checked_literals.add(lit_key)
             if sp.text not in masked_text:
                 continue
-            if (
-                sp.label in {"PERSON", "ORG", "LOC", "PHONE"}
-                and sp.text[0].isalnum()
-                and sp.text[-1].isalnum()
+            if sp.label in {"PERSON", "ORG", "LOC", "PHONE"} and (
+                (sp.text[0].isalnum() and sp.text[-1].isalnum())
+                or sp.source == "seeded_org"
             ):
-                matches = list(re.finditer(rf"(?<!\w){re.escape(sp.text)}(?!\w)", masked_text))
+                left_b = r"(?<!\w)" if (sp.text[0].isalnum() or sp.text[0] == "_") else ""
+                right_b = r"(?!\w)" if (sp.text[-1].isalnum() or sp.text[-1] == "_") else ""
+                matches = list(re.finditer(f"{left_b}{re.escape(sp.text)}{right_b}", masked_text))
                 if not matches:
                     continue
                 if (

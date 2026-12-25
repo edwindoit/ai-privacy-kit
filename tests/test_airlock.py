@@ -2133,6 +2133,89 @@ class ExtraKnownEntitiesIntegrationTests(unittest.TestCase):
         self.assertEqual(span_labels.get(iban), "IBAN")
         self.assertEqual(span_labels.get("Solara Dynamics"), "ORG")
 
+    def test_dotted_seeded_orgs_prose_and_code_contexts_in_outbound_leak_guard(self) -> None:
+        cfg = AirlockConfig(
+            mode="typed_token",
+            strict_outbound_leak_check=True,
+            extra_known_orgs=("Veldcore S.L.", "solara b.v."),
+        )
+        sess = AirlockSession("sess-seed-dotted", config=cfg)
+        raw = (
+            "Contract signed with Veldcore S.L. and solara b.v. yesterday.\n"
+            "Inspect `Veldcore S.L.` and `solara b.v.` under /opt/Veldcore S.L./cfg "
+            "and /srv/solara b.v./run.\n"
+            "```python\n"
+            "primary = 'Veldcore S.L.'\n"
+            "secondary = 'solara b.v.'\n"
+            "```\n"
+        )
+        res = sess.mask(raw)
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Veldcore S.L.", first_line)
+        self.assertNotIn("solara b.v.", first_line)
+        for preserved in (
+            "`Veldcore S.L.`",
+            "`solara b.v.`",
+            "/opt/Veldcore S.L./cfg",
+            "/srv/solara b.v./run",
+            "primary = 'Veldcore S.L.'",
+            "secondary = 'solara b.v.'",
+        ):
+            self.assertIn(preserved, res.masked_text)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+        # Fail-closed: an unmasked prose survival of a dotted seeded_org MUST still raise.
+        from gateway.core.airlock import EntitySpan
+
+        seeded_span = EntitySpan(
+            start=0,
+            end=len("Veldcore S.L."),
+            label="ORG",
+            text="Veldcore S.L.",
+            source="seeded_org",
+        )
+        with self.assertRaises(AirlockSecurityError):
+            sess.verify_no_outbound_leaks("Still mentions Veldcore S.L. in plain prose.", [seeded_span])
+
+    def test_unicode_extra_known_orgs_and_tuple_fast_path(self) -> None:
+        from unittest import mock
+
+        from gateway.core import airlock as airlock_mod
+
+        cfg = AirlockConfig(
+            mode="typed_token",
+            extra_known_orgs=("Müller GmbH", "Österreichische Handels AG"),
+        )
+        sess = AirlockSession("sess-seed-unicode", config=cfg)
+        raw = (
+            "Invoice from Müller GmbH and müller gmbh plus Österreichische Handels AG.\n"
+            "Code ref: `Müller GmbH` and /opt/Müller GmbH/config.\n"
+        )
+        # Tuple equality fast path must avoid re-normalizing/re-merging on repeated calls.
+        with mock.patch.object(
+            airlock_mod,
+            "_normalize_extra_known_entities",
+            wraps=airlock_mod._normalize_extra_known_entities,
+        ) as norm_spy:
+            res = sess.mask(raw)
+            self.assertEqual(norm_spy.call_count, 0)
+
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Müller GmbH", first_line)
+        self.assertNotIn("müller gmbh", first_line)
+        self.assertNotIn("Österreichische Handels AG", first_line)
+        self.assertIn("`Müller GmbH`", res.masked_text)
+        self.assertIn("/opt/Müller GmbH/config", res.masked_text)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+        # Shared helper supports strict_types=False for non-strict merges.
+        merged = airlock_mod._normalize_extra_known_entities(
+            ("Müller GmbH",),
+            ["müller gmbh", 123, "Solara"],  # type: ignore[list-item]
+            strict_types=False,
+        )
+        self.assertEqual(merged, ("Müller GmbH", "Solara"))
+
 
 if __name__ == "__main__":
     unittest.main()

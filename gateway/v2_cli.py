@@ -3877,6 +3877,7 @@ def _run_seed(args: argparse.Namespace) -> int:
     from .core.entity_seeder import (  # noqa: PLC0415
         EntitySeedManager,
         EntitySeederSecurityError,
+        SeedSnapshot,
         SeedSourceSpec,
         fingerprint_markdown_vault,
     )
@@ -3889,7 +3890,8 @@ def _run_seed(args: argparse.Namespace) -> int:
     if state_dir is not None:
         reject_symlinks(state_dir, error_cls=EntitySeederSecurityError, label="seed state_dir")
 
-    if not raw_sources and not raw_sqlites and not raw_contacts and state_dir is None:
+    has_input_flags = bool(raw_sources or raw_sqlites or raw_contacts)
+    if not has_input_flags and state_dir is None:
         raise ContractValidationError(
             "Specify at least one --source, --sqlite, --contacts, or existing --state-dir."
         )
@@ -3905,7 +3907,11 @@ def _run_seed(args: argparse.Namespace) -> int:
             st_git = os.lstat(git_entry)
         except OSError:
             st_git = None
-        if st_git is not None and not stat.S_ISLNK(st_git.st_mode):
+        if (
+            st_git is not None
+            and not stat.S_ISLNK(st_git.st_mode)
+            and (stat.S_ISDIR(st_git.st_mode) or stat.S_ISREG(st_git.st_mode))
+        ):
             specs.append(SeedSourceSpec(kind="git", path=src_path))
         has_md = False
         obs_entry = src_path / ".obsidian"
@@ -3932,10 +3938,11 @@ def _run_seed(args: argparse.Namespace) -> int:
         specs.append(SeedSourceSpec(kind="contacts", path=c_path))
 
     mgr = EntitySeedManager(specs, state_dir=state_dir)
-    loaded_snap = mgr.load_state() if state_dir is not None else None
 
     state_saved = False
     if specs:
+        if state_dir is not None:
+            mgr.load_state()
         summary = mgr.refresh(force=False, strict=False, save=False)
         if state_dir is not None and summary.refreshed:
             mgr.save_state()
@@ -3947,7 +3954,16 @@ def _run_seed(args: argparse.Namespace) -> int:
         sources_skipped = summary.sources_skipped
         sources_failed = summary.sources_failed
         errors = dict(summary.errors)
+    elif has_input_flags:
+        snap = SeedSnapshot()
+        refreshed = False
+        skipped_unchanged = False
+        sources_scanned = 0
+        sources_skipped = 0
+        sources_failed = 0
+        errors = {}
     else:
+        loaded_snap = mgr.load_state() if state_dir is not None else None
         if loaded_snap is None:
             raise ContractValidationError("No persisted seed state found in --state-dir.")
         snap = loaded_snap

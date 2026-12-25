@@ -3470,6 +3470,122 @@ class ProjectPseudonymStore:
         )
 
 
+def _migrate_seed_state_encryption(
+    state_dir: Path,
+    *,
+    project_id: str,
+    enable: bool,
+    keystore: MirrorKeyStore | None = None,
+    aead_cls: Any | None = None,
+) -> bool:
+    """Align optional `seeded_entities.{json,enc}` with the target encryption mode.
+
+    - Handles corrupt/unreadable seed cache files safely (`except EntitySeederError:`),
+      removing stale or ambiguous opposite-mode files via `O_NOFOLLOW` regular-file
+      unlink (zero pathname `os.chmod`). Symlink/non-regular attacks still fail closed.
+    - Never leaves plaintext `seeded_entities.json` behind when `enable=True`.
+    - Never leaves `seeded_entities.enc` behind when `enable=False` (must run BEFORE
+      deleting the key when `delete_key_on_disable=True`).
+    - Returns True if any seed state file was migrated or cleaned up.
+    """
+    seed_json = state_dir / SEED_STATE_JSON_FILENAME
+    seed_enc = state_dir / SEED_STATE_ENC_FILENAME
+    json_exists = _lstat_store_file_exists(seed_json, label=SEED_STATE_JSON_FILENAME)
+    enc_exists = _lstat_store_file_exists(seed_enc, label=SEED_STATE_ENC_FILENAME)
+    if not json_exists and not enc_exists:
+        return False
+
+    if enable:
+        if enc_exists and not json_exists:
+            return False
+        if enc_exists and json_exists:
+            # Ambiguous both-files state: remove stray plaintext first, then verify `.enc`.
+            _unlink_regular_file_nofollow(seed_json, label=SEED_STATE_JSON_FILENAME)
+            if keystore is not None:
+                try:
+                    EntitySeedManager(
+                        state_dir=state_dir,
+                        encrypt_at_rest=True,
+                        keystore=keystore,
+                        project_id=project_id,
+                        aead_cls=aead_cls,
+                    ).load_state()
+                except EntitySeederError:
+                    _unlink_regular_file_nofollow(seed_enc, label=SEED_STATE_ENC_FILENAME)
+            return True
+
+        # json_exists and not enc_exists: load plaintext, unlink it, and persist encrypted.
+        seed_mgr = EntitySeedManager(
+            state_dir=state_dir,
+            encrypt_at_rest=False,
+            project_id=project_id,
+            aead_cls=aead_cls,
+        )
+        loaded = None
+        try:
+            loaded = seed_mgr.load_state()
+        except EntitySeederError:
+            loaded = None
+        _unlink_regular_file_nofollow(seed_json, label=SEED_STATE_JSON_FILENAME)
+        if loaded is not None and keystore is not None:
+            try:
+                seed_mgr.save_state(
+                    state_dir,
+                    encrypt_at_rest=True,
+                    keystore=keystore,
+                    project_id=project_id,
+                    aead_cls=aead_cls,
+                )
+            except (EntitySeederError, KeyStoreError):
+                # Re-seed will recreate encrypted state on next sync; never leave plaintext behind.
+                pass
+        return True
+
+    # enable=False: target plaintext JSON (and remove any `.enc` before key deletion).
+    if json_exists and not enc_exists:
+        return False
+    if enc_exists and json_exists:
+        # Ambiguous both-files state: remove `.enc` first, then verify `.json`.
+        _unlink_regular_file_nofollow(seed_enc, label=SEED_STATE_ENC_FILENAME)
+        try:
+            EntitySeedManager(
+                state_dir=state_dir,
+                encrypt_at_rest=False,
+                project_id=project_id,
+                aead_cls=aead_cls,
+            ).load_state()
+        except EntitySeederError:
+            _unlink_regular_file_nofollow(seed_json, label=SEED_STATE_JSON_FILENAME)
+        return True
+
+    # enc_exists and not json_exists: decrypt if keystore available, then unlink `.enc` and save `.json`.
+    loaded_enc = None
+    seed_mgr_dec: EntitySeedManager | None = None
+    if keystore is not None:
+        seed_mgr_dec = EntitySeedManager(
+            state_dir=state_dir,
+            encrypt_at_rest=True,
+            keystore=keystore,
+            project_id=project_id,
+            aead_cls=aead_cls,
+        )
+        try:
+            loaded_enc = seed_mgr_dec.load_state()
+        except (EntitySeederError, KeyStoreError):
+            loaded_enc = None
+    _unlink_regular_file_nofollow(seed_enc, label=SEED_STATE_ENC_FILENAME)
+    if loaded_enc is not None and seed_mgr_dec is not None:
+        try:
+            seed_mgr_dec.save_state(
+                state_dir,
+                encrypt_at_rest=False,
+                project_id=project_id,
+            )
+        except EntitySeederError:
+            pass
+    return True
+
+
 def migrate_pseudonym_store_encryption(
     state_dir: Path | str,
     *,
@@ -3522,10 +3638,17 @@ def migrate_pseudonym_store_encryption(
                 existing = ProjectPseudonymStore.load(sdir, project_id=pid, keystore=eff_ks, aead_cls=aead_cls)
                 if not _lstat_store_file_exists(manifest_path, label=ProjectPseudonymStore.MANIFEST_FILENAME):
                     existing._write_manifest()
+                seed_changed = _migrate_seed_state_encryption(
+                    sdir,
+                    project_id=pid,
+                    enable=True,
+                    keystore=eff_ks,
+                    aead_cls=aead_cls,
+                )
                 return {
                     "project_id": pid,
                     "encrypted": True,
-                    "changed": False,
+                    "changed": bool(seed_changed),
                     "backend": eff_ks.backend_name,
                     "generation": existing.generation,
                     "key_deleted": False,
@@ -3584,31 +3707,13 @@ def migrate_pseudonym_store_encryption(
             verified = ProjectPseudonymStore.load(sdir, project_id=pid, keystore=eff_ks, aead_cls=aead_cls)
             if verified.to_secret_payload_dict() != expected_secret_dict:
                 raise MirrorSecurityError("Post-migration encrypted store load mismatch.")
-            # Migrate optional seeded_entities.json -> seeded_entities.enc cleanly when present.
-            seed_json = sdir / SEED_STATE_JSON_FILENAME
-            seed_enc = sdir / SEED_STATE_ENC_FILENAME
-            if _lstat_store_file_exists(seed_json, label=SEED_STATE_JSON_FILENAME) and not _lstat_store_file_exists(
-                seed_enc, label=SEED_STATE_ENC_FILENAME
-            ):
-                seed_mgr_mig = EntitySeedManager(
-                    state_dir=sdir,
-                    encrypt_at_rest=False,
-                    project_id=pid,
-                    aead_cls=aead_cls,
-                )
-                seed_mgr_mig.load_state()
-                _unlink_regular_file_nofollow(seed_json, label=SEED_STATE_JSON_FILENAME)
-                try:
-                    seed_mgr_mig.save_state(
-                        sdir,
-                        encrypt_at_rest=True,
-                        keystore=eff_ks,
-                        project_id=pid,
-                        aead_cls=aead_cls,
-                    )
-                except Exception:
-                    # Re-seed will recreate encrypted state on next sync; never leave plaintext behind.
-                    pass
+            _migrate_seed_state_encryption(
+                sdir,
+                project_id=pid,
+                enable=True,
+                keystore=eff_ks,
+                aead_cls=aead_cls,
+            )
             return {
                 "project_id": pid,
                 "encrypted": True,
@@ -3624,17 +3729,27 @@ def migrate_pseudonym_store_encryption(
             if not _lstat_store_file_exists(manifest_path, label=ProjectPseudonymStore.MANIFEST_FILENAME):
                 existing_plain._write_manifest()
             key_deleted = False
-            backend_name = keystore.backend_name if keystore is not None else ""
-            if delete_key_on_disable:
-                eff_ks = keystore if keystore is not None else resolve_default_keystore(state_dir=sdir)
-                if isinstance(eff_ks, KeyFileKeyStore):
-                    eff_ks.validate_separated_from(sdir)
-                backend_name = eff_ks.backend_name
-                key_deleted = bool(eff_ks.delete_key(pid))
+            eff_ks_idle: MirrorKeyStore | None = keystore
+            if eff_ks_idle is not None and isinstance(eff_ks_idle, KeyFileKeyStore):
+                eff_ks_idle.validate_separated_from(sdir)
+            if delete_key_on_disable and eff_ks_idle is None:
+                eff_ks_idle = resolve_default_keystore(state_dir=sdir)
+                if isinstance(eff_ks_idle, KeyFileKeyStore):
+                    eff_ks_idle.validate_separated_from(sdir)
+            seed_changed = _migrate_seed_state_encryption(
+                sdir,
+                project_id=pid,
+                enable=False,
+                keystore=eff_ks_idle,
+                aead_cls=aead_cls,
+            )
+            backend_name = eff_ks_idle.backend_name if eff_ks_idle is not None else ""
+            if delete_key_on_disable and eff_ks_idle is not None:
+                key_deleted = bool(eff_ks_idle.delete_key(pid))
             return {
                 "project_id": pid,
                 "encrypted": False,
-                "changed": False,
+                "changed": bool(seed_changed),
                 "backend": backend_name,
                 "generation": existing_plain.generation,
                 "key_deleted": key_deleted,
@@ -3680,27 +3795,13 @@ def migrate_pseudonym_store_encryption(
 
         verified_plain = ProjectPseudonymStore.load(sdir, project_id=pid)
         # Migrate optional seeded_entities.enc -> seeded_entities.json before deleting key.
-        seed_json = sdir / SEED_STATE_JSON_FILENAME
-        seed_enc = sdir / SEED_STATE_ENC_FILENAME
-        if _lstat_store_file_exists(seed_enc, label=SEED_STATE_ENC_FILENAME) and not _lstat_store_file_exists(
-            seed_json, label=SEED_STATE_JSON_FILENAME
-        ):
-            try:
-                seed_mgr_dec = EntitySeedManager(
-                    state_dir=sdir,
-                    encrypt_at_rest=True,
-                    keystore=eff_ks,
-                    project_id=pid,
-                    aead_cls=aead_cls,
-                )
-                seed_mgr_dec.load_state()
-                _unlink_regular_file_nofollow(seed_enc, label=SEED_STATE_ENC_FILENAME)
-                seed_mgr_dec.save_state(sdir, encrypt_at_rest=False, project_id=pid)
-            except Exception:
-                try:
-                    _unlink_regular_file_nofollow(seed_enc, label=SEED_STATE_ENC_FILENAME)
-                except OSError:
-                    pass
+        _migrate_seed_state_encryption(
+            sdir,
+            project_id=pid,
+            enable=False,
+            keystore=eff_ks,
+            aead_cls=aead_cls,
+        )
         key_deleted = bool(eff_ks.delete_key(pid)) if delete_key_on_disable else False
         return {
             "project_id": pid,
@@ -3792,8 +3893,15 @@ def _ensure_mirror_git_repo(mirror_root: Path) -> None:
         _run_git(mirror_root, ["config", "core.fsmonitor", "false"])
 
 
-def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
+def _compute_policy_fingerprint(
+    config: ProjectMirrorConfig,
+    *,
+    seed_entities: bool | None = None,
+    extra_known_names: Sequence[str] = (),
+    extra_known_orgs: Sequence[str] = (),
+) -> str:
     """Compute a deterministic SHA-256 fingerprint of all masking and exclusion policy settings."""
+    eff_seed = config.seed_entities if seed_entities is None else bool(seed_entities)
     payload: dict[str, Any] = {
         "profile": config.profile,
         "airlock_mode": config.airlock_mode,
@@ -3807,8 +3915,22 @@ def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
     }
     if config.strict_additions:
         payload["strict_additions"] = sorted(config.strict_additions)
-    if not config.seed_entities:
+    if not eff_seed:
         payload["seed_entities"] = False
+    canon_names = sorted(
+        {" ".join(n.split()).casefold() for n in extra_known_names if isinstance(n, str) and n.strip()}
+    )
+    canon_orgs = sorted(
+        {" ".join(o.split()).casefold() for o in extra_known_orgs if isinstance(o, str) and o.strip()}
+    )
+    if canon_names or canon_orgs:
+        entities_raw = json.dumps(
+            {"names": canon_names, "orgs": canon_orgs},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        payload["seeded_entities_sha256"] = hashlib.sha256(entities_raw).hexdigest()
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -4526,7 +4648,11 @@ def _detect_mirror_seed_sources(
         st_git = os.lstat(git_entry)
     except OSError:
         st_git = None
-    if st_git is not None and not stat.S_ISLNK(st_git.st_mode):
+    if (
+        st_git is not None
+        and not stat.S_ISLNK(st_git.st_mode)
+        and (stat.S_ISDIR(st_git.st_mode) or stat.S_ISREG(st_git.st_mode))
+    ):
         sources.append(SeedSourceSpec(kind="git", path=source_root))
 
     has_markdown = any(Path(rel).suffix.lower() in _MARKDOWN_DOC_EXTENSIONS for rel, _, _ in discovered)
@@ -4573,50 +4699,6 @@ def sync_project_mirror(
         aead_cls=aead_cls,
     )
 
-    cur_policy_fp = _compute_policy_fingerprint(config)
-    has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
-    policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
-
-    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild)
-    purge_git_history = bool(store.needs_full_rebuild)
-
-    if config.mode == "ephemeral":
-        if has_prior_state:
-            store.rotate(airlock_mode=config.airlock_mode, save=False)
-        effective_force = True
-        purge_git_history = True
-    elif store.airlock_mode != config.airlock_mode:
-        store.rotate(airlock_mode=config.airlock_mode, save=False)
-        effective_force = True
-        purge_git_history = True
-        warnings.append("Airlock mode changed; rotated pseudonym store and purged prior mirror git history.")
-    elif policy_changed:
-        effective_force = True
-        purge_git_history = True
-        warnings.append("Mirror masking/exclusion policy changed; rebuilding mirror and purging prior git history.")
-
-    if effective_force:
-        store.real_relpath_to_mirror_relpath.clear()
-        store.mirror_relpath_to_real_relpath.clear()
-        store.real_stem_to_mirror_stem.clear()
-        store.mirror_stem_to_real_stem.clear()
-        store.file_manifest.clear()
-
-    if purge_git_history:
-        _reset_mirror_git_history(config.mirror_root)
-        store.base_commit_sha = None
-
-    dirty_mirror_paths = _git_dirty_mirror_paths(
-        config.mirror_root,
-        store.base_commit_sha or MIRROR_BRANCH_NAME,
-    )
-
-    # Ensure we are on `mirror-base` branch if the repo already has commits.
-    if _git_ref_exists(config.mirror_root, MIRROR_BRANCH_NAME):
-        cur_branch_res = _run_git(config.mirror_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-        if cur_branch_res.returncode == 0 and str(cur_branch_res.stdout).strip() != MIRROR_BRANCH_NAME:
-            _run_git(config.mirror_root, ["checkout", MIRROR_BRANCH_NAME])
-
     # 1. Discover eligible source files (no symlinks, skipping binary/ignored/oversized).
     discovered, skipped_files = _discover_source_files(
         config.source_root,
@@ -4628,6 +4710,8 @@ def sync_project_mirror(
     discovered_set = set(discovered_relpaths)
 
     # 1b. Optional deterministic local entity seeding (git + markdown) with cached fingerprints.
+    # Run BEFORE computing `cur_policy_fp` so newly seeded entities or `seed_entities=False`
+    # invalidate `policy_fingerprint`, triggering a full re-mask and mirror git history purge.
     eff_seed = config.seed_entities if seed_entities is None else bool(seed_entities)
     seeded_names: tuple[str, ...] = ()
     seeded_orgs: tuple[str, ...] = ()
@@ -4682,6 +4766,55 @@ def sync_project_mirror(
         if (seeded_orgs or extra_known_orgs)
         else ()
     )
+
+    cur_policy_fp = _compute_policy_fingerprint(
+        config,
+        seed_entities=eff_seed,
+        extra_known_names=merged_names,
+        extra_known_orgs=merged_orgs,
+    )
+    has_prior_state = bool(store.file_manifest or store.base_commit_sha or store.real_to_mask)
+    policy_changed = has_prior_state and (store.policy_fingerprint != cur_policy_fp)
+
+    effective_force = bool(force_full or force_full_rebuild or store.needs_full_rebuild)
+    purge_git_history = bool(store.needs_full_rebuild)
+
+    if config.mode == "ephemeral":
+        if has_prior_state:
+            store.rotate(airlock_mode=config.airlock_mode, save=False)
+        effective_force = True
+        purge_git_history = True
+    elif store.airlock_mode != config.airlock_mode:
+        store.rotate(airlock_mode=config.airlock_mode, save=False)
+        effective_force = True
+        purge_git_history = True
+        warnings.append("Airlock mode changed; rotated pseudonym store and purged prior mirror git history.")
+    elif policy_changed:
+        effective_force = True
+        purge_git_history = True
+        warnings.append("Mirror masking/exclusion policy changed; rebuilding mirror and purging prior git history.")
+
+    if effective_force:
+        store.real_relpath_to_mirror_relpath.clear()
+        store.mirror_relpath_to_real_relpath.clear()
+        store.real_stem_to_mirror_stem.clear()
+        store.mirror_stem_to_real_stem.clear()
+        store.file_manifest.clear()
+
+    if purge_git_history:
+        _reset_mirror_git_history(config.mirror_root)
+        store.base_commit_sha = None
+
+    dirty_mirror_paths = _git_dirty_mirror_paths(
+        config.mirror_root,
+        store.base_commit_sha or MIRROR_BRANCH_NAME,
+    )
+
+    # Ensure we are on `mirror-base` branch if the repo already has commits.
+    if _git_ref_exists(config.mirror_root, MIRROR_BRANCH_NAME):
+        cur_branch_res = _run_git(config.mirror_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+        if cur_branch_res.returncode == 0 and str(cur_branch_res.stdout).strip() != MIRROR_BRANCH_NAME:
+            _run_git(config.mirror_root, ["checkout", MIRROR_BRANCH_NAME])
 
     session = store.build_airlock_session(
         config,

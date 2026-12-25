@@ -2850,6 +2850,74 @@ class TestSeedAndMirrorNoSeedCli(unittest.TestCase):
             self.assertNotIn("Soren", out3)
             self.assertNotIn("Solara", out3)
 
+            # 4. --source <empty_dir> returns a clean zero-source summary without raising or returning stale cache!
+            empty_dir = root / "empty_src"
+            empty_dir.mkdir()
+            rc4, out4, err4 = self._run_cli([
+                "seed",
+                "--source", str(empty_dir),
+                "--json",
+            ])
+            self.assertEqual(rc4, 0, err4)
+            data4 = json.loads(out4)
+            self.assertEqual(data4["sources_configured"], 0)
+            self.assertEqual(data4["sources_scanned"], 0)
+            self.assertEqual(data4["name_count"], 0)
+            self.assertEqual(data4["org_count"], 0)
+            self.assertFalse(data4["refreshed"])
+            self.assertFalse(data4["state_saved"])
+
+            # Even when --state-dir has prior cached entities, --source <empty_dir> must NOT return stale cache.
+            rc5, out5, err5 = self._run_cli([
+                "seed",
+                "--source", str(empty_dir),
+                "--state-dir", str(state_dir),
+                "--json",
+            ])
+            self.assertEqual(rc5, 0, err5)
+            data5 = json.loads(out5)
+            self.assertEqual(data5["sources_configured"], 0)
+            self.assertEqual(data5["name_count"], 0)
+            self.assertEqual(data5["org_count"], 0)
+            self.assertEqual(data5["source_fingerprints"], {})
+
+            # Inspecting --state-dir alone (no input flags) still loads persisted state cleanly.
+            rc6, out6, err6 = self._run_cli([
+                "seed",
+                "--state-dir", str(state_dir),
+                "--json",
+            ])
+            self.assertEqual(rc6, 0, err6)
+            data6 = json.loads(out6)
+            self.assertGreaterEqual(data6["name_count"], 4)
+            self.assertTrue(data6["skipped_unchanged"])
+
+            # Inspecting an empty --state-dir alone (no input flags) still fails cleanly.
+            missing_state_dir = root / "missing_seed_state"
+            missing_state_dir.mkdir()
+            rc6b, _out6b, err6b = self._run_cli([
+                "seed",
+                "--state-dir", str(missing_state_dir),
+                "--json",
+            ])
+            self.assertNotEqual(rc6b, 0)
+            self.assertIn("No persisted seed state found", err6b)
+
+            # FIFO .git inside --source is safely ignored (never treated as a git repo).
+            if hasattr(os, "mkfifo"):
+                fifo_dir = root / "fifo_src"
+                fifo_dir.mkdir()
+                os.mkfifo(fifo_dir / ".git")
+                rc7, out7, err7 = self._run_cli([
+                    "seed",
+                    "--source", str(fifo_dir),
+                    "--json",
+                ])
+                self.assertEqual(rc7, 0, err7)
+                data7 = json.loads(out7)
+                self.assertEqual(data7["sources_configured"], 0)
+                self.assertEqual(data7["name_count"], 0)
+
     def test_mirror_onboard_and_sync_no_seed_flag(self) -> None:
         from gateway.core.entity_seeder import SEED_STATE_JSON_FILENAME
 

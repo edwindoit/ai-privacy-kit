@@ -4882,6 +4882,277 @@ class MirrorAutoEntitySeedingTests(unittest.TestCase):
             self.assertEqual(res2.seeded_names_count, res1.seeded_names_count)
             self.assertEqual(res2.seeded_orgs_count, res1.seeded_orgs_count)
 
+    def test_seeded_entities_invalidate_policy_fingerprint_and_purge_history(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-seed-fp-") as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            mir = root / "mirror"
+            st = root / "state"
+            src.mkdir()
+            (src / "notes").mkdir()
+            (src / "notes" / "status.md").write_text(
+                "Ask soren veldhuizen about the timeline.\n",
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="seed-fp-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            # Sync 1: no People note yet, so soren veldhuizen is not seeded yet.
+            res1 = sync_project_mirror(cfg)
+            self.assertEqual(res1.seeded_names_count, 0)
+            store1 = ProjectPseudonymStore.load(st, project_id="seed-fp-proj")
+            fp1 = store1.policy_fingerprint
+
+            # Sync 2 (unchanged): fast incremental sync, same policy_fingerprint.
+            res2 = sync_project_mirror(cfg)
+            self.assertEqual(res2.unchanged_files, 1)
+            self.assertEqual(res2.synced_files, 0)
+            self.assertEqual(ProjectPseudonymStore.load(st, project_id="seed-fp-proj").policy_fingerprint, fp1)
+
+            # Add People/Soren Veldhuizen.md without touching notes/status.md.
+            (src / "People").mkdir()
+            (src / "People" / "Soren Veldhuizen.md").write_text("# Soren Veldhuizen\n", encoding="utf-8")
+
+            # Sync 3: newly seeded entity invalidates policy_fingerprint, re-masks status.md, and purges git history!
+            res3 = sync_project_mirror(cfg)
+            self.assertGreater(res3.seeded_names_count, 0)
+            self.assertEqual(res3.unchanged_files, 0)
+            store3 = ProjectPseudonymStore.load(st, project_id="seed-fp-proj")
+            fp3 = store3.policy_fingerprint
+            self.assertNotEqual(fp3, fp1)
+
+            masked_status = (mir / "notes" / "status.md").read_text(encoding="utf-8")
+            self.assertNotIn("soren veldhuizen", masked_status.lower())
+            git_count = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(git_count, "1")
+            git_log_raw = subprocess.run(
+                ["git", "log", "-p", "--all"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertNotIn("soren veldhuizen", git_log_raw.lower())
+
+            # Sync 4 (unchanged entities): fast incremental sync!
+            res4 = sync_project_mirror(cfg)
+            self.assertTrue(res4.seeding_skipped_unchanged)
+            self.assertEqual(res4.unchanged_files, 2)
+            self.assertEqual(res4.synced_files, 0)
+            self.assertEqual(ProjectPseudonymStore.load(st, project_id="seed-fp-proj").policy_fingerprint, fp3)
+
+            # Sync 5: overriding seed_entities=False invalidates policy_fingerprint and purges history!
+            res5 = sync_project_mirror(cfg, seed_entities=False)
+            self.assertEqual(res5.seeded_names_count, 0)
+            self.assertEqual(res5.unchanged_files, 0)
+            fp5 = ProjectPseudonymStore.load(st, project_id="seed-fp-proj").policy_fingerprint
+            self.assertNotEqual(fp5, fp3)
+            self.assertNotEqual(fp5, fp1)
+            git_count5 = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD"],
+                cwd=str(mir),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(git_count5, "1")
+
+    def test_migrate_pseudonym_store_encryption_seed_state_roundtrip_idempotent_and_ambiguous(self) -> None:
+        from gateway.core.entity_seeder import (
+            EntitySeedManager,
+            SEED_STATE_ENC_FILENAME,
+            SEED_STATE_JSON_FILENAME,
+        )
+        from gateway.core.keystore import KeyFileKeyStore
+        from gateway.core.masked_mirror import migrate_pseudonym_store_encryption
+
+        with tempfile.TemporaryDirectory(prefix="mir-seed-mig-") as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            mir = root / "mirror"
+            st = root / "state"
+            key_dir = root / "keys"
+            src.mkdir()
+            (src / "note.md").write_text(
+                "---\npeople:\n  - Soren Veldhuizen\ncompany: Solara Dynamics\n---\n"
+                "Ask soren veldhuizen about Solara Dynamics.\n",
+                encoding="utf-8",
+            )
+
+            ks = KeyFileKeyStore(key_dir)
+            cfg = ProjectMirrorConfig(
+                project_id="mig-seed-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            sync_project_mirror(cfg)
+            seed_json = st / SEED_STATE_JSON_FILENAME
+            seed_enc = st / SEED_STATE_ENC_FILENAME
+            self.assertTrue(seed_json.is_file())
+            self.assertFalse(seed_enc.exists())
+
+            plain_snap_before = EntitySeedManager(state_dir=st, project_id="mig-seed-proj").load_state()
+            self.assertIsNotNone(plain_snap_before)
+            assert plain_snap_before is not None
+            self.assertIn("Soren Veldhuizen", plain_snap_before.names)
+
+            # 1. Migrate json -> enc.
+            r_enc = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_enc["encrypted"])
+            self.assertTrue(r_enc["changed"])
+            self.assertTrue(seed_enc.is_file())
+            self.assertFalse(seed_json.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(seed_enc).st_mode), 0o600)
+            self.assertNotIn(b"Soren", seed_enc.read_bytes())
+
+            enc_snap = EntitySeedManager(
+                state_dir=st,
+                encrypt_at_rest=True,
+                keystore=ks,
+                project_id="mig-seed-proj",
+                aead_cls=_StubMirrorAEAD,
+            ).load_state()
+            self.assertIsNotNone(enc_snap)
+            assert enc_snap is not None
+            self.assertEqual(enc_snap.names, plain_snap_before.names)
+            self.assertEqual(enc_snap.orgs, plain_snap_before.orgs)
+
+            # 2. Idempotent enc -> enc with stray seeded_entities.json (no .enc) migrates stray .json -> .enc.
+            saved_enc_bytes = seed_enc.read_bytes()
+            seed_enc.unlink()
+            plain_mgr = EntitySeedManager(state_dir=st, project_id="mig-seed-proj")
+            plain_mgr._snapshot = plain_snap_before
+            plain_mgr.save_state(st, encrypt_at_rest=False, project_id="mig-seed-proj")
+            self.assertTrue(seed_json.is_file())
+            self.assertFalse(seed_enc.exists())
+
+            r_idem_stray = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_idem_stray["encrypted"])
+            self.assertTrue(r_idem_stray["changed"])
+            self.assertTrue(seed_enc.is_file())
+            self.assertFalse(seed_json.exists())
+
+            # Pure idempotent enc -> enc with already-aligned .enc reports changed=False.
+            r_idem_clean = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_idem_clean["encrypted"])
+            self.assertFalse(r_idem_clean["changed"])
+
+            # 3. Ambiguous both-files recovery when enable=True (stray .json alongside valid .enc).
+            fd = os.open(seed_json, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, b"{corrupt-stray-json")
+            finally:
+                os.close(fd)
+            self.assertTrue(seed_json.is_file() and seed_enc.is_file())
+            r_ambig_on = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_ambig_on["encrypted"])
+            self.assertFalse(seed_json.exists())
+            self.assertTrue(seed_enc.is_file())
+
+            # 4. Migrate enc -> json with delete_key_on_disable=True migrates seed BEFORE deleting key!
+            r_dec = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=False,
+                keystore=ks,
+                delete_key_on_disable=True,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertFalse(r_dec["encrypted"])
+            self.assertTrue(r_dec["changed"])
+            self.assertTrue(r_dec["key_deleted"])
+            self.assertIsNone(ks.get_key("mig-seed-proj"))
+            self.assertTrue(seed_json.is_file())
+            self.assertFalse(seed_enc.exists())
+
+            plain_snap_after = EntitySeedManager(state_dir=st, project_id="mig-seed-proj").load_state()
+            self.assertIsNotNone(plain_snap_after)
+            assert plain_snap_after is not None
+            self.assertEqual(plain_snap_after.names, plain_snap_before.names)
+            self.assertEqual(plain_snap_after.orgs, plain_snap_before.orgs)
+
+            # 5. Ambiguous both-files recovery when enable=False (stray .enc alongside valid .json).
+            fd_e = os.open(seed_enc, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd_e, saved_enc_bytes)
+            finally:
+                os.close(fd_e)
+            self.assertTrue(seed_json.is_file() and seed_enc.is_file())
+            r_ambig_off = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=False,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertFalse(r_ambig_off["encrypted"])
+            self.assertTrue(r_ambig_off["changed"])
+            self.assertFalse(seed_enc.exists())
+            self.assertTrue(seed_json.is_file())
+
+            # 6. Corrupt seeded_entities.json is cleaned safely during enable=True migration.
+            fd_c = os.open(seed_json, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd_c, b"not-valid-json")
+            finally:
+                os.close(fd_c)
+            r_corrupt = migrate_pseudonym_store_encryption(
+                st,
+                project_id="mig-seed-proj",
+                enable=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(r_corrupt["encrypted"])
+            self.assertFalse(seed_json.exists())
+
+    def test_detect_mirror_seed_sources_rejects_fifo_dot_git(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable on this platform")
+        with tempfile.TemporaryDirectory(prefix="mir-fifo-git-") as td:
+            src = Path(td).resolve() / "src"
+            src.mkdir()
+            os.mkfifo(src / ".git")
+            sources = masked_mirror._detect_mirror_seed_sources(src, [])
+            self.assertEqual(sources, ())
+
 
 if __name__ == "__main__":
     unittest.main()
