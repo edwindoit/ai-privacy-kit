@@ -2023,5 +2023,116 @@ class SessionHmacAndBoundedLruTests(unittest.TestCase):
         self.assertGreater(len(v_rand_surr._loc_pool), 0)
 
 
+class ExtraKnownEntitiesIntegrationTests(unittest.TestCase):
+    """Verify AirlockConfig extra_known_names & extra_known_orgs wiring and safety invariants."""
+
+    def test_config_normalizes_dedups_and_caps_extra_known_entities(self) -> None:
+        cfg = AirlockConfig(
+            extra_known_names=[" soren veldhuizen ", "Soren Veldhuizen", "", "   ", "Mira Lindqvist"],  # type: ignore[arg-type]
+            extra_known_orgs={"Solara Dynamics", "solara dynamics", "Veldcore", ""},  # type: ignore[arg-type]
+        )
+        self.assertIsInstance(cfg.extra_known_names, tuple)
+        self.assertIsInstance(cfg.extra_known_orgs, tuple)
+        self.assertEqual(cfg.extra_known_names, ("Soren Veldhuizen", "Mira Lindqvist"))
+        self.assertEqual(set(cfg.extra_known_orgs), {"Solara Dynamics", "Veldcore"})
+        self.assertEqual(len(cfg.extra_known_orgs), 2)
+
+        # Defensive cap at 10_000 entries.
+        huge = [f"PersonName{i} Surname{i}" for i in range(10_500)]
+        capped_cfg = AirlockConfig(extra_known_names=huge)  # type: ignore[arg-type]
+        self.assertEqual(len(capped_cfg.extra_known_names), 10_000)
+
+        with self.assertRaises(ValueError):
+            AirlockConfig(extra_known_names="soren veldhuizen")  # type: ignore[arg-type]
+
+    def test_extra_known_names_and_orgs_catch_rare_lowercase_and_coexist_with_external_names(self) -> None:
+        from gateway.core.person_scorer import MultiLangPersonScorer
+
+        # External scorer pre-populated (e.g., runtime learned name) must NEVER be overwritten.
+        external_scorer = MultiLangPersonScorer(extra_known_names=("kalev norstrom",))
+        detector = HeuristicEntityDetector(person_scorer=external_scorer)
+        cfg = AirlockConfig(
+            mode="typed_token",
+            extra_known_names=("soren veldhuizen",),
+            extra_known_orgs=("Solara Dynamics", "Veldcore"),
+        )
+        sess = AirlockSession("sess-seed-1", config=cfg, detector=detector)
+        raw = (
+            "Please check with soren veldhuizen and kalev norstrom about "
+            "Solara Dynamics and veldcore before Friday."
+        )
+        res = sess.mask(raw)
+        self.assertNotIn("soren veldhuizen", res.masked_text.lower())
+        self.assertNotIn("kalev norstrom", res.masked_text.lower())
+        self.assertNotIn("solara dynamics", res.masked_text.lower())
+        self.assertNotIn("veldcore", res.masked_text.lower())
+        self.assertGreaterEqual(res.entity_counts.get("PERSON", 0), 2)
+        self.assertGreaterEqual(res.entity_counts.get("ORG", 0), 2)
+        self.assertEqual(sess.rehydrate(res.masked_text), raw)
+
+    def test_extra_known_orgs_exclude_code_identifiers_blocks_urls_and_preserve_hard_floor(self) -> None:
+        cfg = AirlockConfig(
+            mode="typed_token",
+            hard_redact_secrets=True,
+            extra_known_names=("soren veldhuizen",),
+            extra_known_orgs=("Veldcore", "Kestrel Photonics", "Solara Dynamics"),
+        )
+        sess = AirlockSession("sess-seed-code", config=cfg)
+
+        # Prose mentions are masked, while snake_case, CamelCase, inline code, fenced code,
+        # URLs, and code paths are untouched.
+        raw = (
+            "Meeting with Veldcore and Kestrel Photonics and Solara Dynamics today.\n"
+            "Use veldcore_client, VeldcoreClient, solara_dynamics, SolaraDynamicsClient, "
+            "import Veldcore, veldcore.py, /opt/veldcore/run, "
+            "https://veldcore.example/docs, and `Veldcore`.\n"
+            "```python\n"
+            "client = Veldcore()\n"
+            "org = 'Kestrel Photonics'\n"
+            "```\n"
+        )
+        res = sess.mask(raw)
+        # First line prose mentions must be masked.
+        first_line = res.masked_text.splitlines()[0]
+        self.assertNotIn("Veldcore", first_line)
+        self.assertNotIn("Kestrel Photonics", first_line)
+        self.assertNotIn("Solara Dynamics", first_line)
+        # Code identifiers, paths, URLs, inline code, and fenced code must stay intact.
+        for preserved in (
+            "veldcore_client",
+            "VeldcoreClient",
+            "solara_dynamics",
+            "SolaraDynamicsClient",
+            "import Veldcore",
+            "veldcore.py",
+            "/opt/veldcore/run",
+            "https://veldcore.example/docs",
+            "`Veldcore`",
+            "client = Veldcore()",
+            "org = 'Kestrel Photonics'",
+        ):
+            self.assertIn(preserved, res.masked_text)
+
+        # Hard Safety Floor spans (IBAN, secret, email) MUST NEVER be overridden by extra_known_orgs.
+        dyn_secret = "sk-" + "proj-" + "SyntheticSeedFloorGuard9988776655"
+        iban = "NL91ABNA0417164300"
+        cfg_floor = AirlockConfig(
+            mode="typed_token",
+            hard_redact_secrets=True,
+            extra_known_orgs=(iban, dyn_secret, "Solara Dynamics"),
+        )
+        sess_floor = AirlockSession("sess-seed-floor", config=cfg_floor)
+        floor_text = f"Solara Dynamics account {iban} with key {dyn_secret}."
+        floor_res = sess_floor.mask(floor_text)
+        self.assertIn("[SECRET_REDACTED]", floor_res.masked_text)
+        self.assertNotIn(dyn_secret, floor_res.masked_text)
+        self.assertNotIn(iban, floor_res.masked_text)
+        self.assertNotIn("Solara Dynamics", floor_res.masked_text)
+        span_labels = {sp.text: sp.label for sp in floor_res.spans}
+        self.assertEqual(span_labels.get(dyn_secret), "SECRET")
+        self.assertEqual(span_labels.get(iban), "IBAN")
+        self.assertEqual(span_labels.get("Solara Dynamics"), "ORG")
+
+
 if __name__ == "__main__":
     unittest.main()

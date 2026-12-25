@@ -2743,5 +2743,158 @@ class TestConfigCLI(unittest.TestCase):
                 self.assertEqual(rc_bad, 2, f"Expected exit 2 for {bad_kv}")
 
 
+class TestSeedAndMirrorNoSeedCli(unittest.TestCase):
+    """Verify `v2_cli seed` privacy-safe output and `--no-seed` on `mirror onboard`/`sync`."""
+
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = v2_cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_seed_cli_multi_source_counts_only_by_default_and_show_local_opt_in(self) -> None:
+        import sqlite3
+        from gateway.core.entity_seeder import SEED_STATE_JSON_FILENAME
+
+        with tempfile.TemporaryDirectory(prefix="cli-seed-") as td:
+            root = Path(td).resolve()
+            src_dir = root / "vault"
+            src_dir.mkdir()
+            (src_dir / "note.md").write_text(
+                "---\npeople:\n  - Soren Veldhuizen\ncompany: Solara Dynamics\n---\n"
+                "## People\n- Mira Lindqvist\n",
+                encoding="utf-8",
+            )
+
+            db_path = root / "contacts.sqlite3"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE people (full_name TEXT, company_name TEXT)")
+                conn.execute(
+                    "INSERT INTO people (full_name, company_name) VALUES (?, ?)",
+                    ("Tarik Mansouri", "Kestrel Photonics"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            vcf_path = root / "addressbook.vcf"
+            vcf_path.write_text(
+                "BEGIN:VCARD\nVERSION:3.0\nFN:Yael Ben-David\nORG:Veldcore\nEND:VCARD\n",
+                encoding="utf-8",
+            )
+
+            state_dir = root / "seed_state"
+
+            # 1. Default JSON output with --stats prints counts + fingerprints only (ZERO raw names/orgs!).
+            rc, out, err = self._run_cli([
+                "seed",
+                "--source", str(src_dir),
+                "--sqlite", str(db_path),
+                "--contacts", str(vcf_path),
+                "--state-dir", str(state_dir),
+                "--stats",
+                "--json",
+            ])
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            self.assertTrue(data["refreshed"])
+            self.assertFalse(data["skipped_unchanged"])
+            self.assertTrue(data["state_saved"])
+            self.assertGreaterEqual(data["name_count"], 4)
+            self.assertGreaterEqual(data["org_count"], 3)
+            self.assertEqual(data["sources_scanned"], 3)
+            self.assertIn("source_stats", data)
+            self.assertNotIn("names", data)
+            self.assertNotIn("orgs", data)
+            for raw_entity in (
+                "Soren", "Veldhuizen", "Mira", "Lindqvist",
+                "Tarik", "Yael", "Solara", "Kestrel", "Veldcore",
+            ):
+                self.assertNotIn(raw_entity.lower(), out.lower())
+
+            # State file written with 0600 permissions inside 0700 dir.
+            seed_file = state_dir / SEED_STATE_JSON_FILENAME
+            self.assertTrue(seed_file.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(seed_file).st_mode), 0o600)
+
+            # 2. Second run against unchanged sources skips re-scan; --show-local opts in to names/orgs.
+            rc2, out2, err2 = self._run_cli([
+                "seed",
+                "--source", str(src_dir),
+                "--sqlite", str(db_path),
+                "--contacts", str(vcf_path),
+                "--state-dir", str(state_dir),
+                "--show-local",
+                "--json",
+            ])
+            self.assertEqual(rc2, 0, err2)
+            data2 = json.loads(out2)
+            self.assertTrue(data2["skipped_unchanged"])
+            self.assertFalse(data2["refreshed"])
+            self.assertIn("Soren Veldhuizen", data2["names"])
+            self.assertIn("Tarik Mansouri", data2["names"])
+            self.assertIn("Yael Ben-David", data2["names"])
+            self.assertIn("Solara Dynamics", data2["orgs"])
+
+            # 3. Plain-text default output also emits zero raw names.
+            rc3, out3, err3 = self._run_cli([
+                "seed",
+                "--source", str(src_dir),
+                "--stats",
+            ])
+            self.assertEqual(rc3, 0, err3)
+            self.assertIn("Entity seed:", out3)
+            self.assertNotIn("Soren", out3)
+            self.assertNotIn("Solara", out3)
+
+    def test_mirror_onboard_and_sync_no_seed_flag(self) -> None:
+        from gateway.core.entity_seeder import SEED_STATE_JSON_FILENAME
+
+        with tempfile.TemporaryDirectory(prefix="cli-mir-noseed-") as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            mirrors = root / "mirrors"
+            src.mkdir()
+            (src / "note.md").write_text(
+                "## People\n- Soren Veldhuizen\n\nAsk soren veldhuizen.\n",
+                encoding="utf-8",
+            )
+
+            rc_on, out_on, err_on = self._run_cli([
+                "mirror", "onboard", str(src),
+                "--mirrors-root", str(mirrors),
+                "--settings-path", ":memory:",
+                "--project-id", "cli-noseed",
+                "--profile", "vault",
+                "--no-verify-sandbox",
+                "--no-seed",
+                "--json",
+            ])
+            self.assertEqual(rc_on, 0, err_on)
+            rep = json.loads(out_on)
+            self.assertEqual(rep["sync"]["seeded_names_count"], 0)
+            self.assertEqual(rep["sync"]["seeded_orgs_count"], 0)
+            self.assertFalse(rep["project"]["seed_entities"])
+            state_dir = Path(rep["project"]["state_dir"])
+            self.assertFalse((state_dir / SEED_STATE_JSON_FILENAME).exists())
+
+            rc_sy, out_sy, err_sy = self._run_cli([
+                "mirror", "sync",
+                "--mirrors-root", str(mirrors),
+                "--settings-path", ":memory:",
+                "--project-id", "cli-noseed",
+                "--no-seed",
+                "--json",
+            ])
+            self.assertEqual(rc_sy, 0, err_sy)
+            sync_data = json.loads(out_sy)
+            self.assertEqual(sync_data["seeded_names_count"], 0)
+            self.assertEqual(sync_data["seeded_orgs_count"], 0)
+            self.assertFalse((state_dir / SEED_STATE_JSON_FILENAME).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

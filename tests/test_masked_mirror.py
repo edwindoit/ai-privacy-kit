@@ -86,7 +86,7 @@ class PortabilityAndHygieneTests(unittest.TestCase):
         source = mod_path.read_text(encoding="utf-8")
         tree = ast.parse(source)
 
-        allowed_sibling_modules = {"contracts", "airlock", "keystore", "telemetry", "vault_index"}
+        allowed_sibling_modules = {"contracts", "airlock", "entity_seeder", "keystore", "telemetry", "vault_index"}
         found_sibling_modules: set[str] = set()
 
         for node in ast.walk(tree):
@@ -4664,6 +4664,223 @@ class ScheduledRotationPruningAndEncryptedKeystoreTests(unittest.TestCase):
                 any("policy changed" in w.lower() for w in sync_after_rot.warnings),
                 f"Unexpected spurious policy-change warning after rotation: {sync_after_rot.warnings}",
             )
+
+
+class MirrorAutoEntitySeedingTests(unittest.TestCase):
+    """Integration tests for deterministic auto-seeding in onboard/sync_project_mirror."""
+
+    @staticmethod
+    def _init_git_repo_with_commit(
+        repo_dir: Path,
+        *,
+        author_name: str,
+        author_email: str,
+        files: dict[str, str],
+    ) -> None:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_COMMITTER_NAME": author_name,
+            "GIT_COMMITTER_EMAIL": author_email,
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), env=env, check=True)
+        for rel, content in files.items():
+            target = repo_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), env=env, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "initial commit", "--no-verify"],
+            cwd=str(repo_dir),
+            env=env,
+            check=True,
+        )
+
+    def test_onboard_and_sync_auto_seed_git_and_markdown_skip_unchanged_and_merge_external(self) -> None:
+        from gateway.core.entity_seeder import SEED_STATE_JSON_FILENAME
+        from gateway.core.masked_mirror import onboard_project_mirror
+
+        with tempfile.TemporaryDirectory(prefix="mir-seed-") as td:
+            root = Path(td).resolve()
+            src = root / "vault_repo"
+            mirrors_root = root / "mirrors"
+            src.mkdir()
+            (src / ".obsidian").mkdir()
+
+            self._init_git_repo_with_commit(
+                src,
+                author_name="Soren Veldhuizen",
+                author_email="soren@veldcore.example",
+                files={
+                    "People/Yael Ben-David.md": (
+                        "---\n"
+                        "people:\n"
+                        "  - Mira Lindqvist\n"
+                        "company: Solara Dynamics\n"
+                        "---\n"
+                        "# Note\n"
+                        "## People\n"
+                        "- [[Tarik Mansouri]] — Advisor\n"
+                    ),
+                    "notes/status.md": (
+                        "Follow up with soren veldhuizen and mira lindqvist and "
+                        "kalev norstrom regarding Solara Dynamics.\n"
+                    ),
+                },
+            )
+
+            # 1. Onboard auto-seeds git + markdown and merges caller-supplied external names.
+            rep = onboard_project_mirror(
+                src,
+                mirrors_root=mirrors_root,
+                project_id="seeded-vault",
+                profile="vault",
+                verify_sandbox=False,
+                extra_known_names=("kalev norstrom",),
+            )
+            sync1 = rep.sync_result
+            self.assertGreater(sync1.seeded_names_count, 0)
+            self.assertGreater(sync1.seeded_orgs_count, 0)
+            self.assertFalse(sync1.seeding_skipped_unchanged)
+
+            # Metadata-only audit dict never exposes raw names or raw paths.
+            sync1_dict = sync1.to_dict()
+            sync1_json = json.dumps(sync1_dict)
+            self.assertEqual(sync1_dict["seeded_names_count"], sync1.seeded_names_count)
+            self.assertEqual(sync1_dict["seeded_orgs_count"], sync1.seeded_orgs_count)
+            self.assertFalse(sync1_dict["seeding_skipped_unchanged"])
+            for raw_entity in ("Soren Veldhuizen", "Mira Lindqvist", "Solara Dynamics", "kalev norstrom"):
+                self.assertNotIn(raw_entity.lower(), sync1_json.lower())
+
+            # Persisted 0600 seeded_entities.json exists in state_dir.
+            state_dir = Path(rep.entry.state_dir)
+            seed_json_path = state_dir / SEED_STATE_JSON_FILENAME
+            self.assertTrue(seed_json_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(seed_json_path).st_mode), 0o600)
+
+            # Masked mirror note must have caught rare lowercase git + markdown + external names + org!
+            mir_status = Path(rep.entry.mirror_root) / "notes" / "status.md"
+            masked_status = mir_status.read_text(encoding="utf-8")
+            self.assertNotIn("soren veldhuizen", masked_status.lower())
+            self.assertNotIn("mira lindqvist", masked_status.lower())
+            self.assertNotIn("kalev norstrom", masked_status.lower())
+            self.assertNotIn("solara dynamics", masked_status.lower())
+
+            # 2. Second sync with unchanged repo/vault skips re-scanning via cached fingerprints.
+            cfg = rep.entry.to_config()
+            sync2 = sync_project_mirror(cfg, extra_known_names=("kalev norstrom",))
+            self.assertTrue(sync2.seeding_skipped_unchanged)
+            self.assertEqual(sync2.seeded_names_count, sync1.seeded_names_count)
+            self.assertEqual(sync2.seeded_orgs_count, sync1.seeded_orgs_count)
+
+    def test_sync_respects_seed_entities_false_and_handles_zero_commit_git_repo(self) -> None:
+        from gateway.core.entity_seeder import SEED_STATE_JSON_FILENAME
+
+        with tempfile.TemporaryDirectory(prefix="mir-noseed-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            # Initialize an empty git repo with 0 commits.
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=str(src), env=env, check=True)
+            (src / "note.md").write_text(
+                "## People\n- Soren Veldhuizen\n\nAsk soren veldhuizen today.\n",
+                encoding="utf-8",
+            )
+
+            # Opt-out via seed_entities=False writes no seed cache and reports 0 seeded counts.
+            cfg_off = ProjectMirrorConfig(
+                project_id="no-seed-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                seed_entities=False,
+            )
+            res_off = sync_project_mirror(cfg_off)
+            self.assertEqual(res_off.seeded_names_count, 0)
+            self.assertEqual(res_off.seeded_orgs_count, 0)
+            self.assertFalse(res_off.seeding_skipped_unchanged)
+            self.assertFalse((st / SEED_STATE_JSON_FILENAME).exists())
+
+            # Re-enabling seeding on a 0-commit git repo never crashes and still seeds markdown!
+            cfg_on = ProjectMirrorConfig(
+                project_id="no-seed-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                seed_entities=True,
+            )
+            res_on = sync_project_mirror(cfg_on)
+            self.assertGreater(res_on.seeded_names_count, 0)
+            self.assertTrue((st / SEED_STATE_JSON_FILENAME).is_file())
+            masked_note = (mir / "note.md").read_text(encoding="utf-8")
+            self.assertNotIn("soren veldhuizen", masked_note.lower())
+
+    def test_sync_persists_encrypted_seeded_entities_enc_with_keyfile_keystore(self) -> None:
+        from gateway.core.entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME
+        from gateway.core.keystore import KeyFileKeyStore
+
+        with tempfile.TemporaryDirectory(prefix="mir-seed-enc-") as td:
+            root = Path(td).resolve()
+            src = root / "vault"
+            mir = root / "mirror"
+            st = root / "state"
+            key_dir = root / "keys"
+            src.mkdir()
+            (src / "note.md").write_text(
+                "---\npeople:\n  - Soren Veldhuizen\ncompany: Solara Dynamics\n---\n"
+                "Ask soren veldhuizen about Solara Dynamics.\n",
+                encoding="utf-8",
+            )
+
+            ks = KeyFileKeyStore(key_dir)
+            cfg = ProjectMirrorConfig(
+                project_id="enc-seed-proj",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+            )
+            res1 = sync_project_mirror(
+                cfg,
+                encrypt_at_rest=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertGreater(res1.seeded_names_count, 0)
+            self.assertGreater(res1.seeded_orgs_count, 0)
+            self.assertFalse(res1.seeding_skipped_unchanged)
+
+            enc_seed = st / SEED_STATE_ENC_FILENAME
+            json_seed = st / SEED_STATE_JSON_FILENAME
+            self.assertTrue(enc_seed.is_file())
+            self.assertFalse(json_seed.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(enc_seed).st_mode), 0o600)
+            raw_enc = enc_seed.read_bytes()
+            self.assertNotIn(b"Soren", raw_enc)
+            self.assertNotIn(b"Solara", raw_enc)
+
+            # Second encrypted sync reloads encrypted cache and skips unchanged re-scan!
+            res2 = sync_project_mirror(
+                cfg,
+                encrypt_at_rest=True,
+                keystore=ks,
+                aead_cls=_StubMirrorAEAD,
+            )
+            self.assertTrue(res2.seeding_skipped_unchanged)
+            self.assertEqual(res2.seeded_names_count, res1.seeded_names_count)
+            self.assertEqual(res2.seeded_orgs_count, res1.seeded_orgs_count)
 
 
 if __name__ == "__main__":

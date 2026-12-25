@@ -181,6 +181,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "vault-index",
     "vault-search",
     "mirror",
+    "seed",
     "vision",
     "search",
 })
@@ -1543,6 +1544,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             mp.add_argument("--strip", action="append", default=[], help="Custom never-send term to permanently strip (repeatable).")
             mp.add_argument("--include-strict", action="store_true", help="Include strict notes (default: excluded).")
             mp.add_argument("--no-verify-sandbox", action="store_true", help="Skip live OS Seatbelt verification probe.")
+            mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
         elif act_name != "list":
             mp.add_argument("--project-id", "--project", dest="project_id", default=None, help="Registered project ID.")
             mp.add_argument("--source-root", "--source", dest="source_root", default=None, help="Source workspace folder (optional if already onboarded).")
@@ -1551,6 +1553,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "sync":
                 mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
                 mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
+                mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
             if act_name in ("sync", "diff", "apply", "rotate", "encrypt"):
                 mp.add_argument(
                     "--key-dir",
@@ -1747,6 +1750,45 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     srch.add_argument("--minimize-only", action="store_true", help="Only preview minimized query (0 network calls).")
     srch.add_argument("--approved", action="store_true", help="Approve execution under confirm_first.")
     srch.add_argument("--json", action="store_true", help="Output JSON.")
+
+    sd = sub.add_parser(
+        "seed",
+        help="Deterministically seed local person and organization names from git, markdown, SQLite, or contacts.",
+    )
+    sd.add_argument(
+        "--source",
+        action="append",
+        default=None,
+        help="Local repository or Markdown/Obsidian directory to auto-detect and seed (repeatable).",
+    )
+    sd.add_argument(
+        "--sqlite",
+        action="append",
+        default=None,
+        help="Read-only local SQLite database file to seed (repeatable).",
+    )
+    sd.add_argument(
+        "--contacts",
+        action="append",
+        default=None,
+        help="Local contacts file (.vcf, .vcard, or .csv) to seed (repeatable).",
+    )
+    sd.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional 0700 directory to load/persist 0600 seeded_entities.json state.",
+    )
+    sd.add_argument(
+        "--stats",
+        action="store_true",
+        help="Include metadata-only per-source extraction stats and fingerprints.",
+    )
+    sd.add_argument("--json", action="store_true", help="Output JSON.")
+    sd.add_argument(
+        "--show-local",
+        action="store_true",
+        help="Explicitly print local seeded person/org names (never printed by default).",
+    )
 
     cfg_p = sub.add_parser(
         "config",
@@ -2484,6 +2526,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
             strict_additions=strict_additions,
             custom_strip_terms=merged_strip,
             verify_sandbox=not bool(args.no_verify_sandbox),
+            seed_entities=not bool(getattr(args, "no_seed", False)),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
         return 0
@@ -2506,13 +2549,19 @@ def _run_mirror(args: argparse.Namespace) -> int:
 
     if action == "sync" and getattr(args, "all", False):
         results: list[dict[str, Any]] = []
+        no_seed_flag = bool(getattr(args, "no_seed", False))
         for entry in reg.list_entries():
             cfg = _apply_control_settings_to_mirror(
                 entry.to_config(),
                 include_strict_flag=bool(args.include_strict),
             )
             ks = _lazy_keystore_for(cfg.state_dir)
-            res = sync_project_mirror(cfg, force_full=bool(args.force), keystore=ks)
+            res = sync_project_mirror(
+                cfg,
+                force_full=bool(args.force),
+                keystore=ks,
+                seed_entities=False if no_seed_flag else cfg.seed_entities,
+            )
             reg.upsert(cfg, res)
             results.append(res.to_dict())
         if results:
@@ -2666,7 +2715,13 @@ def _run_mirror(args: argparse.Namespace) -> int:
             include_strict_flag=bool(args.include_strict),
         )
         ks = _lazy_keystore_for(sync_cfg.state_dir)
-        res = sync_project_mirror(sync_cfg, force_full=bool(args.force), keystore=ks)
+        no_seed_flag = bool(getattr(args, "no_seed", False))
+        res = sync_project_mirror(
+            sync_cfg,
+            force_full=bool(args.force),
+            keystore=ks,
+            seed_entities=False if no_seed_flag else sync_cfg.seed_entities,
+        )
         reg.upsert(sync_cfg, res)
         reg.save()
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror synced ({res.project_id}): synced={res.synced_files} unchanged={res.unchanged_files} strict_excluded={res.strict_excluded_count} ({res.elapsed_ms:.0f} ms)")
@@ -3818,6 +3873,140 @@ def _run_vision(args: argparse.Namespace) -> int:
     return 0 if res.status in ("local_vision", "local_ocr") else 1
 
 
+def _run_seed(args: argparse.Namespace) -> int:
+    from .core.entity_seeder import (  # noqa: PLC0415
+        EntitySeedManager,
+        EntitySeederSecurityError,
+        SeedSourceSpec,
+        fingerprint_markdown_vault,
+    )
+
+    raw_sources = list(getattr(args, "source", None) or ())
+    raw_sqlites = list(getattr(args, "sqlite", None) or ())
+    raw_contacts = list(getattr(args, "contacts", None) or ())
+    state_dir_raw = getattr(args, "state_dir", None)
+    state_dir = Path(state_dir_raw).expanduser() if state_dir_raw else None
+    if state_dir is not None:
+        reject_symlinks(state_dir, error_cls=EntitySeederSecurityError, label="seed state_dir")
+
+    if not raw_sources and not raw_sqlites and not raw_contacts and state_dir is None:
+        raise ContractValidationError(
+            "Specify at least one --source, --sqlite, --contacts, or existing --state-dir."
+        )
+
+    specs: list[SeedSourceSpec] = []
+    for raw_src in raw_sources:
+        src_path = Path(raw_src).expanduser()
+        reject_symlinks(src_path, error_cls=EntitySeederSecurityError, label="seed source")
+        if not src_path.is_dir():
+            raise ContractValidationError(f"Seed --source must be an existing directory: {src_path}")
+        git_entry = src_path / ".git"
+        try:
+            st_git = os.lstat(git_entry)
+        except OSError:
+            st_git = None
+        if st_git is not None and not stat.S_ISLNK(st_git.st_mode):
+            specs.append(SeedSourceSpec(kind="git", path=src_path))
+        has_md = False
+        obs_entry = src_path / ".obsidian"
+        try:
+            st_obs = os.lstat(obs_entry)
+        except OSError:
+            st_obs = None
+        if st_obs is not None and not stat.S_ISLNK(st_obs.st_mode) and stat.S_ISDIR(st_obs.st_mode):
+            has_md = True
+        else:
+            md_fp = fingerprint_markdown_vault(src_path)
+            has_md = not md_fp.startswith("md:0:")
+        if has_md:
+            specs.append(SeedSourceSpec(kind="markdown_vault", path=src_path))
+
+    for raw_db in raw_sqlites:
+        db_path = Path(raw_db).expanduser()
+        reject_symlinks(db_path, error_cls=EntitySeederSecurityError, label="seed sqlite")
+        specs.append(SeedSourceSpec(kind="sqlite", path=db_path))
+
+    for raw_c in raw_contacts:
+        c_path = Path(raw_c).expanduser()
+        reject_symlinks(c_path, error_cls=EntitySeederSecurityError, label="seed contacts")
+        specs.append(SeedSourceSpec(kind="contacts", path=c_path))
+
+    mgr = EntitySeedManager(specs, state_dir=state_dir)
+    loaded_snap = mgr.load_state() if state_dir is not None else None
+
+    state_saved = False
+    if specs:
+        summary = mgr.refresh(force=False, strict=False, save=False)
+        if state_dir is not None and summary.refreshed:
+            mgr.save_state()
+            state_saved = True
+        snap = summary.snapshot
+        refreshed = summary.refreshed
+        skipped_unchanged = summary.skipped_unchanged
+        sources_scanned = summary.sources_scanned
+        sources_skipped = summary.sources_skipped
+        sources_failed = summary.sources_failed
+        errors = dict(summary.errors)
+    else:
+        if loaded_snap is None:
+            raise ContractValidationError("No persisted seed state found in --state-dir.")
+        snap = loaded_snap
+        refreshed = False
+        skipped_unchanged = True
+        sources_scanned = 0
+        sources_skipped = len(snap.source_fingerprints)
+        sources_failed = 0
+        errors = {}
+
+    show_local = bool(getattr(args, "show_local", False))
+    include_stats = bool(getattr(args, "stats", False))
+    payload: dict[str, Any] = {
+        "schema_version": snap.schema_version,
+        "refreshed": refreshed,
+        "skipped_unchanged": skipped_unchanged,
+        "sources_configured": len(specs),
+        "sources_scanned": sources_scanned,
+        "sources_skipped": sources_skipped,
+        "sources_failed": sources_failed,
+        "name_count": len(snap.names),
+        "org_count": len(snap.orgs),
+        "source_fingerprints": dict(snap.source_fingerprints),
+        "state_saved": state_saved,
+        "errors": errors,
+    }
+    if include_stats:
+        payload["source_stats"] = {k: dict(v) for k, v in sorted(snap.source_stats.items())}
+        payload["snapshot_audit"] = snap.to_audit_dict()
+    if show_local:
+        payload["names"] = list(snap.names)
+        payload["orgs"] = list(snap.orgs)
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Entity seed: names={payload['name_count']} orgs={payload['org_count']} "
+            f"scanned={sources_scanned} skipped={sources_skipped} failed={sources_failed} "
+            f"skipped_unchanged={skipped_unchanged}"
+        )
+        for sid, fp in sorted(snap.source_fingerprints.items()):
+            print(f"  fingerprint {sid}: {fp}")
+        if include_stats and snap.source_stats:
+            for sid, st_dict in sorted(snap.source_stats.items()):
+                print(
+                    f"  stats {sid}: items={st_dict.get('items_scanned', 0)} "
+                    f"names={st_dict.get('names_accepted', 0)} orgs={st_dict.get('orgs_accepted', 0)} "
+                    f"rejected={st_dict.get('candidates_rejected', 0)}"
+                )
+        if errors:
+            for sid, reason in sorted(errors.items()):
+                print(f"  warning {sid}: {reason}")
+        if show_local:
+            print(f"Local names ({len(snap.names)}): {', '.join(snap.names) if snap.names else '(none)'}")
+            print(f"Local orgs ({len(snap.orgs)}): {', '.join(snap.orgs) if snap.orgs else '(none)'}")
+    return 0
+
+
 def _run_search(args: argparse.Namespace) -> int:
     from .core.web_search import (  # noqa: PLC0415
         PrivacyWebSearchClient,
@@ -4610,6 +4799,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_atlas(args)
         if cmd == "mirror":
             return _run_mirror(args)
+        if cmd == "seed":
+            return _run_seed(args)
         if cmd == "vision":
             return _run_vision(args)
         if cmd == "search":
