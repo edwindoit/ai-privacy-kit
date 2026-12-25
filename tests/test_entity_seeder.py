@@ -1,0 +1,1219 @@
+#!/usr/bin/env python3
+"""Comprehensive unit and adversarial security tests for `gateway.core.entity_seeder`."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gateway.core import entity_seeder  # noqa: E402
+from gateway.core.airlock import OptionalDependencyError  # noqa: E402
+from gateway.core.entity_seeder import (  # noqa: E402
+    SEED_STATE_ENC_FILENAME,
+    SEED_STATE_JSON_FILENAME,
+    SEED_STATE_SCHEMA_VERSION,
+    EntitySeedManager,
+    EntitySeederError,
+    EntitySeederSecurityError,
+    EntitySeederValidationError,
+    SeedSourceSpec,
+    derive_distinctive_person_parts,
+    fingerprint_contacts_file,
+    fingerprint_git_repo,
+    fingerprint_markdown_vault,
+    fingerprint_sqlite,
+    hash_source_path,
+    merge_known_entities,
+    seed_from_contacts_file,
+    seed_from_git_repo,
+    seed_from_markdown_vault,
+    seed_from_sqlite,
+    validate_seeded_org_name,
+    validate_seeded_person_name,
+)
+from gateway.core.keystore import (  # noqa: E402
+    InMemoryKeyStore,
+    KeyFileKeyStore,
+    KeyStoreError,
+)
+from gateway.core.person_scorer import MultiLangPersonScorer  # noqa: E402
+
+
+class _FakeAESGCM:
+    """Deterministic authenticated cipher double mimicking `cryptography` AESGCM API."""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) != 32:
+            raise ValueError("Expected 32-byte key")
+        self._key = bytes(key)
+
+    def _keystream(self, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        counter = 0
+        while len(out) < length:
+            block = hashlib.sha256(self._key + nonce + counter.to_bytes(4, "big")).digest()
+            out.extend(block)
+            counter += 1
+        return bytes(out[:length])
+
+    def encrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        if len(nonce) != 12:
+            raise ValueError("Nonce must be 12 bytes")
+        ks = self._keystream(nonce, len(data))
+        ct = bytes(a ^ b for a, b in zip(data, ks))
+        aad = associated_data or b""
+        tag = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        return ct + tag
+
+    def decrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None) -> bytes:
+        if len(nonce) != 12 or len(data) < 16:
+            raise ValueError("Invalid ciphertext or nonce")
+        ct, tag = data[:-16], data[-16:]
+        aad = associated_data or b""
+        expected = hmac.new(self._key, nonce + aad + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(tag, expected):
+            raise ValueError("Authentication tag mismatch")
+        ks = self._keystream(nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, ks))
+
+
+def _git_run(repo: Path, args: list[str], extra_env: dict[str, str] | None = None) -> None:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"git {args} failed ({proc.returncode}): {proc.stderr}")
+
+
+def _git_commit(
+    repo: Path,
+    filename: str,
+    content: str,
+    *,
+    author_name: str,
+    author_email: str,
+    committer_name: str | None = None,
+    committer_email: str | None = None,
+    message: str = "commit",
+) -> None:
+    (repo / filename).write_text(content, encoding="utf-8")
+    _git_run(repo, ["add", filename])
+    _git_run(
+        repo,
+        ["commit", "-m", message],
+        extra_env={
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_COMMITTER_NAME": committer_name or author_name,
+            "GIT_COMMITTER_EMAIL": committer_email or author_email,
+        },
+    )
+
+
+class StaticSecurityAndPurityTests(unittest.TestCase):
+    """Static AST hygiene checks on `gateway/core/entity_seeder.py`."""
+
+    def test_zero_pathname_chmod_zero_shell_true_and_strict_dag(self) -> None:
+        src_path = Path(entity_seeder.__file__).resolve()
+        source = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(src_path))
+
+        allowed_siblings = {"airlock", "contracts", "keystore", "person_scorer", "telemetry"}
+        forbidden_siblings = {"proxy", "masked_mirror", "dashboard", "sandbox_agent", "privacy_mcp"}
+
+        for node in ast.walk(tree):
+            # Verify zero pathname `os.chmod(...)` calls
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "chmod":
+                    self.fail("entity_seeder.py must never call pathname chmod; use os.fchmod on an open fd.")
+            # Verify zero `shell=True` subprocess calls
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        self.fail("entity_seeder.py must never invoke subprocess with shell=True.")
+            # Verify stdlib-only + strict acyclic sibling imports
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    self.assertIn(top, sys.stdlib_module_names, f"Non-stdlib import: {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 1:
+                    self.fail(f"Disallowed parent-level relative import (level={node.level})")
+                elif node.level == 1:
+                    mod = (node.module or "").split(".")[0]
+                    self.assertNotIn(mod, forbidden_siblings)
+                    self.assertIn(mod, allowed_siblings, f"Unexpected sibling import: .{mod}")
+                elif node.level == 0 and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertIn(top, sys.stdlib_module_names, f"Non-stdlib import: {node.module}")
+
+        # Never invoke real OS keychain or open binaries directly
+        self.assertNotIn("/usr/bin/security", source)
+        self.assertNotIn("/usr/bin/open", source)
+
+
+class PrecisionGuardrailTests(unittest.TestCase):
+    """Verify strict zero-FP name/org validation, derived parts, and `MultiLangPersonScorer` recall."""
+
+    def test_person_validator_rejects_anti_lexicon_and_code_tokens(self) -> None:
+        rejected_candidates = [
+            "",
+            "   ",
+            "A",
+            "Li",
+            "Bob",
+            "Jan",
+            "A" * 81,
+            "One Two Three Four Five Six",
+            "Admin",
+            "Support",
+            "Test",
+            "Test User",
+            "Main",
+            "React",
+            "Docker",
+            "Unknown",
+            "None",
+            "Null",
+            "Default",
+            "System",
+            "Guest",
+            "User",
+            "Owner",
+            "Manager",
+            "Team",
+            "Sales",
+            "Info",
+            "Billing",
+            "Privacy",
+            "van",
+            "de",
+            "von",
+            "Park",
+            "White",
+            "Green",
+            "Long",
+            "Short",
+            "Young",
+            "King",
+            "Hill",
+            "Stone",
+            "Wood",
+            "Black",
+            "Brown",
+            "Day",
+            "May",
+            "March",
+            "April",
+            "June",
+            "August",
+            "Airlock Mirror",
+            "GitHub Actions",
+            "San Francisco",
+            "New York",
+            "Den Haag",
+            "Kamer van Koophandel",
+            "Northwind B.V.",
+            "Support Team",
+            "Sales Manager",
+            "Billing Department",
+            "Green Park",
+            "Long Short",
+            "May March",
+            "Elena van",
+            "van Dijk",
+            "myVariable",
+            "UserService",
+            "AirlockConfig",
+            "snake_case",
+            "first_name",
+            "kebab-case",
+            "privacy-kit",
+            "MAX_ROWS",
+            "API",
+            "ADMIN",
+            "foo=bar",
+            "fn(Soren)",
+            "obj{key}",
+            "a<b",
+            "*Soren*",
+            "$Soren",
+            "#Soren",
+            "Soren%",
+            "https://example.com/profile",
+            "www.example.com",
+            "soren@northwind.example",
+            "/opt/data/notes.md",
+            "C:\\temp\\file.txt",
+            "entity_seeder.py",
+            "notes.md",
+            "config.json",
+            "index.ts",
+            "2026-12-25",
+            "123456",
+            "Soren123",
+            "dependabot[bot]",
+            "renovate[bot]",
+            "Soren\nVeldhuizen",
+            "Soren\x00Veldhuizen",
+        ]
+        for cand in rejected_candidates:
+            self.assertIsNone(
+                validate_seeded_person_name(cand),
+                f"Expected person candidate to be REJECTED, got accepted: {cand!r}",
+            )
+
+    def test_person_validator_accepts_clean_names_and_normalizes(self) -> None:
+        cases = {
+            "Soren Veldhuizen": "Soren Veldhuizen",
+            "Mireille Koster": "Mireille Koster",
+            "Elena Lindqvist": "Elena Lindqvist",
+            "Elena van Dijk": "Elena van Dijk",
+            "Pieter van der Berg": "Pieter van der Berg",
+            "J.P. van Dijk": "J.P. van Dijk",
+            "Elena M. Visser": "Elena M. Visser",
+            "Anne-Marie de Vries": "Anne-Marie de Vries",
+            "Clara Park": "Clara Park",
+            "Dr. Soren Veldhuizen": "Soren Veldhuizen",
+            '"  Soren   Veldhuizen, "': "Soren Veldhuizen",
+            "(Mireille Koster)": "Mireille Koster",
+            "So\u0308ren Veldhuizen": "S\u00f6ren Veldhuizen",  # NFD -> NFC
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(validate_seeded_person_name(raw), expected, f"Failed for {raw!r}")
+
+    def test_derive_distinctive_person_parts_blocks_particles_and_common_nouns(self) -> None:
+        self.assertEqual(
+            derive_distinctive_person_parts("Soren Veldhuizen"),
+            ("Soren", "Veldhuizen"),
+        )
+        self.assertEqual(
+            derive_distinctive_person_parts("Mireille Koster"),
+            ("Mireille", "Koster"),
+        )
+        # `van` is a particle and `Dijk` is <5 / ambiguous surname -> only `Elena` derived
+        self.assertEqual(derive_distinctive_person_parts("Elena van Dijk"), ("Elena",))
+        self.assertEqual(derive_distinctive_person_parts("Pieter van der Berg"), ("Pieter",))
+
+        forbidden_standalone = (
+            "Park", "White", "Green", "Long", "Short", "Young", "King", "Hill",
+            "Stone", "Wood", "Black", "Brown", "Day", "May", "March", "April",
+            "June", "August",
+        )
+        for surname in forbidden_standalone:
+            full = f"Soren {surname}"
+            self.assertEqual(validate_seeded_person_name(full), full)
+            parts = derive_distinctive_person_parts(full)
+            self.assertEqual(parts, ("Soren",), f"Common noun {surname!r} leaked into derived parts: {parts}")
+
+    def test_org_validator_precision(self) -> None:
+        accepted = {
+            "Northwind Logistics B.V.": "Northwind Logistics B.V.",
+            "Solara Labs": "Solara Labs",
+            "Koster & Partners": "Koster & Partners",
+            "Meridian Health": "Meridian Health",
+            "Northwind": "Northwind",
+            '"Solara Labs,"': "Solara Labs",
+        }
+        for raw, expected in accepted.items():
+            self.assertEqual(validate_seeded_org_name(raw), expected, f"Org rejected unexpectedly: {raw!r}")
+
+        rejected = [
+            "",
+            "Admin",
+            "Support",
+            "Test",
+            "Test User",
+            "Main",
+            "React",
+            "Docker",
+            "Unknown",
+            "None",
+            "Null",
+            "Default",
+            "System",
+            "Guest",
+            "User",
+            "Owner",
+            "Manager",
+            "Team",
+            "Sales",
+            "Info",
+            "Billing",
+            "Privacy",
+            "Support Group",
+            "Test LLC",
+            "Admin Systems",
+            "Billing Services",
+            "UserService",
+            "AirlockConfig",
+            "myVariable",
+            "snake_case",
+            "privacy-kit",
+            "MAX_ROWS",
+            "Inc",
+            "B.V.",
+            "https://northwind.example",
+            "info@northwind.example",
+            "/opt/northwind",
+            "config.json",
+            "gmail.com",
+            "example.com",
+        ]
+        for raw in rejected:
+            self.assertIsNone(validate_seeded_org_name(raw), f"Org accepted unexpectedly: {raw!r}")
+
+    def test_seeded_rare_names_caught_by_person_scorer_in_lowercase_unanchored_text(self) -> None:
+        seeded = [
+            validate_seeded_person_name("Soren Veldhuizen"),
+            *derive_distinctive_person_parts("Soren Veldhuizen"),
+            validate_seeded_person_name("Mireille Koster"),
+            *derive_distinctive_person_parts("Mireille Koster"),
+        ]
+        seeded_clean = [x for x in seeded if x]
+        scorer = MultiLangPersonScorer(extra_known_names=seeded_clean)
+
+        # Unanchored lowercase prose mentioning synthetic rare names + common non-names
+        text = (
+            "please check with soren veldhuizen and mireille koster before deploying "
+            "the docker admin support panel in the park"
+        )
+        spans = scorer.score_person_spans(text)
+        matched = [span_text for _, _, span_text, _ in spans]
+        self.assertIn("soren veldhuizen", matched)
+        self.assertIn("mireille koster", matched)
+        for non_person in ("docker", "admin", "support", "panel", "park"):
+            self.assertNotIn(non_person, [m.lower() for m in matched])
+
+
+class GitRepoSeederTests(unittest.TestCase):
+    """Verify git log extraction, bot filtering, HEAD fingerprint skip, and symlink refusal."""
+
+    def test_git_extraction_filters_bots_and_free_mail_and_tracks_head_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "sample-repo"
+            repo.mkdir()
+            _git_run(repo, ["init"])
+
+            # Empty repo returns empty result with `git:empty` fingerprint
+            empty_res = seed_from_git_repo(repo)
+            self.assertEqual(empty_res.names, ())
+            self.assertEqual(empty_res.orgs, ())
+            self.assertEqual(fingerprint_git_repo(repo), "git:empty")
+
+            # Commit 1: human author + distinct human committer with corporate .example domains
+            _git_commit(
+                repo,
+                "a.txt",
+                "v1\n",
+                author_name="Soren Veldhuizen",
+                author_email="soren@northwind.example",
+                committer_name="Mireille Koster",
+                committer_email="mireille@solara-labs.example",
+                message="feat: initial",
+            )
+            # Commit 2: human author on free mail providers -> name extracted, NO org from gmail/icloud/example.com
+            _git_commit(
+                repo,
+                "b.txt",
+                "v2\n",
+                author_name="Elena Lindqvist",
+                author_email="elena@gmail.com",
+                committer_name="Elena van Dijk",
+                committer_email="elena@example.com",
+                message="feat: free mail",
+            )
+            # Commit 3-6: bots & synthetic identities -> ALL ignored
+            _git_commit(
+                repo,
+                "c.txt",
+                "v3\n",
+                author_name="dependabot[bot]",
+                author_email="dependabot@" + "users.noreply.github.com",
+                committer_name="GitHub Actions",
+                committer_email="noreply@example.com",
+                message="chore: bump",
+            )
+            _git_commit(
+                repo,
+                "d.txt",
+                "v4\n",
+                author_name="Airlock Mirror",
+                author_email="mirror@localhost.invalid",
+                committer_name="renovate[bot]",
+                committer_email="bot@renovate.example",
+                message="chore: mirror sync",
+            )
+            _git_commit(
+                repo,
+                "e.txt",
+                "v5\n",
+                author_name="root",
+                author_email="root@localhost.invalid",
+                committer_name="admin",
+                committer_email="admin@northwind.example",
+                message="chore: sys",
+            )
+            _git_commit(
+                repo,
+                "f.txt",
+                "v6\n",
+                author_name="Test User",
+                author_email="12345+dev@" + "users.noreply.github.com",
+                committer_name="ci",
+                committer_email="ci@northwind.example",
+                message="chore: ci",
+            )
+
+            res = seed_from_git_repo(repo)
+            self.assertIn("Soren Veldhuizen", res.names)
+            self.assertIn("Veldhuizen", res.names)
+            self.assertIn("Mireille Koster", res.names)
+            self.assertIn("Elena Lindqvist", res.names)
+            self.assertIn("Elena van Dijk", res.names)
+            self.assertNotIn("van", res.names)
+            self.assertNotIn("Dijk", res.names)
+
+            for bad in ("dependabot[bot]", "Airlock Mirror", "GitHub Actions", "renovate[bot]", "root", "admin", "Test User", "ci"):
+                self.assertNotIn(bad, res.names)
+                self.assertNotIn(bad, res.orgs)
+
+            self.assertIn("Northwind", res.orgs)
+            self.assertIn("Solara Labs", res.orgs)
+            for forbidden_org in ("Gmail", "Icloud", "Proton", "Example", "Github", "Localhost"):
+                self.assertNotIn(forbidden_org, res.orgs)
+
+            # Incremental EntitySeedManager HEAD fingerprint skip + refresh after new commit
+            spec = SeedSourceSpec(kind="git", path=repo)
+            mgr = EntitySeedManager([spec])
+            r1 = mgr.refresh()
+            self.assertTrue(r1.refreshed)
+            self.assertFalse(r1.skipped_unchanged)
+            self.assertEqual(r1.sources_scanned, 1)
+
+            with mock.patch.object(entity_seeder, "seed_from_git_repo", wraps=seed_from_git_repo) as spy:
+                r2 = mgr.refresh()
+                self.assertFalse(r2.refreshed)
+                self.assertTrue(r2.skipped_unchanged)
+                self.assertEqual(r2.sources_skipped, 1)
+                self.assertEqual(spy.call_count, 0)
+
+            # Add a new commit -> HEAD changes -> re-scans and seeds the new author!
+            _git_commit(
+                repo,
+                "g.txt",
+                "v7\n",
+                author_name="Nadia Vermeer",
+                author_email="nadia@meridian.example",
+                message="feat: new author",
+            )
+            r3 = mgr.refresh()
+            self.assertTrue(r3.refreshed)
+            self.assertFalse(r3.skipped_unchanged)
+            self.assertEqual(r3.sources_scanned, 1)
+            self.assertIn("Nadia Vermeer", mgr.get_names())
+            self.assertIn("Meridian", mgr.get_orgs())
+
+            # Audit dict contains zero raw names or paths
+            audit_json = json.dumps(res.to_audit_dict())
+            self.assertNotIn("Soren Veldhuizen", audit_json)
+            self.assertNotIn("Northwind", audit_json)
+            self.assertNotIn(str(repo), audit_json)
+            self.assertIn(hash_source_path(repo), audit_json)
+
+    def test_git_refuses_symlink_repo_and_symlink_dot_git(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real_repo = Path(td) / "real-repo"
+            real_repo.mkdir()
+            _git_run(real_repo, ["init"])
+            link_repo = Path(td) / "link-repo"
+            link_repo.symlink_to(real_repo)
+
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(link_repo)
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_git_repo(link_repo)
+
+            # Symlinked `.git` inside non-symlink directory
+            sneaky = Path(td) / "sneaky"
+            sneaky.mkdir()
+            (sneaky / ".git").symlink_to(real_repo / ".git")
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_git_repo(sneaky)
+
+
+class MarkdownVaultSeederTests(unittest.TestCase):
+    """Verify YAML frontmatter, `## People` bullets, folder stems, and symlink refusal."""
+
+    def test_vault_extraction_frontmatter_bullets_folders_and_symlink_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = Path(td) / "vault"
+            (vault / "People").mkdir(parents=True)
+            (vault / "Clients").mkdir(parents=True)
+            (vault / "Projects").mkdir(parents=True)
+            (vault / ".obsidian").mkdir(parents=True)
+            (vault / "node_modules").mkdir(parents=True)
+
+            # Folder note stems (valid + skipped generic/date stems)
+            (vault / "People" / "Soren Veldhuizen.md").write_text("# Profile\nNotes.\n", encoding="utf-8")
+            (vault / "People" / "index.md").write_text("# Index\n", encoding="utf-8")
+            (vault / "People" / "README.md").write_text("# Readme\n", encoding="utf-8")
+            (vault / "People" / "2026-12-25.md").write_text("# Daily\n", encoding="utf-8")
+            (vault / "People" / "Admin.md").write_text("# Admin\n", encoding="utf-8")
+
+            (vault / "Clients" / "Northwind Logistics B.V..md").write_text("# Client\n", encoding="utf-8")
+            (vault / "Clients" / "Solara Labs.md").write_text("# Client\n", encoding="utf-8")
+            (vault / "Clients" / "Docker.md").write_text("# Tool\n", encoding="utf-8")
+
+            # Ignored hidden/vendor folders
+            (vault / ".obsidian" / "secret.md").write_text("---\npeople: [Hidden Ghost]\n---\n", encoding="utf-8")
+            (vault / "node_modules" / "pkg.md").write_text("---\npeople: [Vendor Ghost]\n---\n", encoding="utf-8")
+
+            # Frontmatter (inline list, block list, zero-indent block list) + `## People` bullets
+            (vault / "Projects" / "kickoff.md").write_text(
+                "---\n"
+                "title: Q4 Architecture Review\n"
+                'participants: ["[[People/Elena Lindqvist|Elena]]", "Mireille Koster"]\n'
+                "authors:\n"
+                "  - [[elena-van-dijk|Elena van Dijk]]\n"
+                "  - Test User\n"
+                "clients:\n"
+                "- Meridian Health\n"
+                "- Support\n"
+                "company: Koster & Partners\n"
+                "---\n\n"
+                "# Kickoff\n\n"
+                "## People\n"
+                "- [[Elena Lindqvist]] — Product Lead\n"
+                "- [[People/Clara Park|Clara]] (Design Director)\n"
+                "- [x] **Nadia Vermeer**: Legal Counsel\n"
+                "* [Bram Vermeulen](people/bram.md) - Staff Engineer\n"
+                "- Admin — Owner\n"
+                "- React — Framework\n\n"
+                "```markdown\n"
+                "## People\n"
+                "- Codeblock Phantom\n"
+                "```\n\n"
+                "## Notes\n"
+                "- Unrelated Bullet Person\n",
+                encoding="utf-8",
+            )
+
+            # External secret outside vault targeted by symlinks inside vault
+            outside_dir = Path(td) / "outside_secret_dir"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "Outside Target.md"
+            outside_file.write_text("---\npeople: [Leaked SymlinkName]\n---\n", encoding="utf-8")
+            (vault / "People" / "Symlink Person.md").symlink_to(outside_file)
+            (vault / "People" / "linked_dir").symlink_to(outside_dir)
+
+            res = seed_from_markdown_vault(vault)
+
+            for expected_person in (
+                "Soren Veldhuizen",
+                "Veldhuizen",
+                "Elena Lindqvist",
+                "Lindqvist",
+                "Mireille Koster",
+                "Elena van Dijk",
+                "Clara Park",
+                "Nadia Vermeer",
+                "Bram Vermeulen",
+            ):
+                self.assertIn(expected_person, res.names, f"Missing person: {expected_person}")
+
+            for expected_org in ("Northwind Logistics B.V.", "Solara Labs", "Meridian Health", "Koster & Partners"):
+                self.assertIn(expected_org, res.orgs, f"Missing org: {expected_org}")
+
+            # Symlinks, skipped dirs, codeblocks, non-People sections, and anti-lexicon never seeded
+            for forbidden in (
+                "Leaked SymlinkName",
+                "Symlink Person",
+                "Outside Target",
+                "Hidden Ghost",
+                "Vendor Ghost",
+                "Codeblock Phantom",
+                "Unrelated Bullet Person",
+                "Admin",
+                "Test User",
+                "Support",
+                "React",
+                "Docker",
+                "Park",
+                "van",
+                "Dijk",
+                "index",
+                "README",
+                "2026-12-25",
+            ):
+                self.assertNotIn(forbidden, res.names, f"Forbidden name leaked: {forbidden}")
+                self.assertNotIn(forbidden, res.orgs, f"Forbidden org leaked: {forbidden}")
+
+            self.assertGreaterEqual(res.stats.symlinks_skipped, 2)
+            self.assertIn("symlinks_skipped", res.warnings)
+
+            # Fingerprint updates on edit
+            fp1 = fingerprint_markdown_vault(vault)
+            (vault / "People" / "Thijs Brouwer.md").write_text("# New note\n", encoding="utf-8")
+            fp2 = fingerprint_markdown_vault(vault)
+            self.assertNotEqual(fp1, fp2)
+
+            # Symlink root vault refused fail-closed
+            vault_link = Path(td) / "vault_link"
+            vault_link.symlink_to(vault)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_markdown_vault(vault_link)
+
+
+class SqliteSeederTests(unittest.TestCase):
+    """Verify strictly read-only SQLite extraction, zero writes, symlink & size-cap refusal."""
+
+    def test_sqlite_extraction_and_verified_zero_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Filename includes `?` and `#` to verify RFC-3986 URI percent-encoding!
+            db_path = Path(td) / "crm?mode=rw#anchor.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE contacts (first_name TEXT, last_name TEXT, company_name TEXT)")
+                conn.executemany(
+                    "INSERT INTO contacts VALUES (?, ?, ?)",
+                    [
+                        ("Soren", "Veldhuizen", "Northwind Logistics B.V."),
+                        ("Elena", "van Dijk", "Solara Labs"),
+                        ("Clara", "Park", "Docker"),
+                        ("Test", "User", "Support"),
+                        ("Admin", None, "Billing"),
+                        (None, None, None),
+                    ],
+                )
+                conn.execute('CREATE TABLE "vip ""patients""" (patient_name TEXT, employer_name TEXT)')
+                conn.executemany(
+                    'INSERT INTO "vip ""patients""" VALUES (?, ?)',
+                    [
+                        ("Mireille Koster", "Meridian Health"),
+                        ("React", "Privacy"),
+                    ],
+                )
+                conn.execute("CREATE TABLE dutch_people (voornaam TEXT, achternaam TEXT)")
+                conn.execute("INSERT INTO dutch_people VALUES (?, ?)", ("Nadia", "Vermeer"))
+                conn.commit()
+            finally:
+                conn.close()
+
+            st_before = db_path.stat()
+            raw_before = db_path.read_bytes()
+            dir_before = sorted(p.name for p in Path(td).iterdir())
+
+            res = seed_from_sqlite(db_path)
+
+            st_after = db_path.stat()
+            raw_after = db_path.read_bytes()
+            dir_after = sorted(p.name for p in Path(td).iterdir())
+
+            # ZERO writes to the DB file and ZERO sidecar files created!
+            self.assertEqual(st_before.st_mtime_ns, st_after.st_mtime_ns)
+            self.assertEqual(raw_before, raw_after)
+            self.assertEqual(dir_before, dir_after)
+
+            self.assertIn("Soren Veldhuizen", res.names)
+            self.assertIn("Elena van Dijk", res.names)
+            self.assertIn("Clara Park", res.names)
+            self.assertIn("Mireille Koster", res.names)
+            self.assertIn("Nadia Vermeer", res.names)
+            self.assertNotIn("Park", res.names)
+            self.assertNotIn("Test User", res.names)
+            self.assertNotIn("Admin", res.names)
+            self.assertNotIn("React", res.names)
+
+            self.assertIn("Northwind Logistics B.V.", res.orgs)
+            self.assertIn("Solara Labs", res.orgs)
+            self.assertIn("Meridian Health", res.orgs)
+            for bad_org in ("Docker", "Support", "Billing", "Privacy"):
+                self.assertNotIn(bad_org, res.orgs)
+
+            # Closed WAL-mode DB also gets ZERO `-shm`/`-wal` sidecars created!
+            wal_db = Path(td) / "closed_wal.sqlite"
+            wconn = sqlite3.connect(str(wal_db))
+            try:
+                wconn.execute("PRAGMA journal_mode=WAL")
+                wconn.execute("CREATE TABLE people (full_name TEXT)")
+                wconn.execute("INSERT INTO people VALUES (?)", ("Bram Vermeulen",))
+                wconn.commit()
+            finally:
+                wconn.close()
+            w_st0 = wal_db.stat()
+            w_bytes0 = wal_db.read_bytes()
+            w_res = seed_from_sqlite(wal_db)
+            self.assertIn("Bram Vermeulen", w_res.names)
+            self.assertEqual(wal_db.stat().st_mtime_ns, w_st0.st_mtime_ns)
+            self.assertEqual(wal_db.read_bytes(), w_bytes0)
+            self.assertFalse((Path(td) / "closed_wal.sqlite-shm").exists())
+            self.assertFalse((Path(td) / "closed_wal.sqlite-wal").exists())
+
+    def test_sqlite_symlink_sidecar_and_size_cap_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "small.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE t (full_name TEXT)")
+            conn.execute("INSERT INTO t VALUES (?)", ("Soren Veldhuizen",))
+            conn.commit()
+            conn.close()
+
+            # Size cap refusal (DB is at least 8 KiB)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_sqlite(db_path, max_bytes=1024)
+
+            # Symlink DB refusal
+            link_db = Path(td) / "link.sqlite"
+            link_db.symlink_to(db_path)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_sqlite(link_db)
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_sqlite(link_db)
+
+            # Symlink WAL sidecar refusal
+            dummy = Path(td) / "dummy"
+            dummy.write_bytes(b"x")
+            (Path(td) / "small.sqlite-wal").symlink_to(dummy)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_sqlite(db_path)
+
+
+class ContactsFileSeederTests(unittest.TestCase):
+    """Verify `.vcf` (folded lines, FN/N/ORG, QP) and `.csv` extraction + symlink refusal."""
+
+    def test_vcard_folded_lines_and_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vcf = Path(td) / "contacts.vcf"
+            vcf.write_text(
+                "BEGIN:VCARD\r\n"
+                "VERSION:3.0\r\n"
+                "FN:Soren Veld\r\n"
+                " huizen\r\n"
+                "N:Veldhuizen;Soren;;Dr.;\r\n"
+                "ORG:Northwind Logi\r\n"
+                "\tstics B.V.;Platform;Core\r\n"
+                "END:VCARD\r\n"
+                "BEGIN:VCARD\r\n"
+                "VERSION:3.0\r\n"
+                "item1.N:van Dijk;Elena;;;\r\n"
+                "item1.ORG:Solara Labs;\r\n"
+                "END:VCARD\r\n"
+                "BEGIN:VCARD\r\n"
+                "VERSION:2.1\r\n"
+                "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Mireille=20=\r\n"
+                "Koster\r\n"
+                "ORG:Meridian Health\r\n"
+                "END:VCARD\r\n"
+                "BEGIN:VCARD\r\n"
+                "VERSION:3.0\r\n"
+                "FN:Support\r\n"
+                "N:User;Test;;;\r\n"
+                "ORG:Docker\r\n"
+                "END:VCARD\r\n",
+                encoding="utf-8",
+            )
+
+            res = seed_from_contacts_file(vcf)
+            self.assertIn("Soren Veldhuizen", res.names)
+            self.assertIn("Elena van Dijk", res.names)
+            self.assertIn("Mireille Koster", res.names)
+            self.assertIn("Northwind Logistics B.V.", res.orgs)
+            self.assertIn("Solara Labs", res.orgs)
+            self.assertIn("Meridian Health", res.orgs)
+            for bad in ("Support", "Test User", "Docker", "van", "Dijk"):
+                self.assertNotIn(bad, res.names)
+                self.assertNotIn(bad, res.orgs)
+
+            # Symlink and max_bytes refusal
+            link_vcf = Path(td) / "link.vcf"
+            link_vcf.symlink_to(vcf)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_contacts_file(link_vcf)
+            with self.assertRaises(EntitySeederSecurityError):
+                fingerprint_contacts_file(link_vcf)
+            with self.assertRaises(EntitySeederSecurityError):
+                seed_from_contacts_file(vcf, max_bytes=32)
+
+    def test_csv_contacts_and_unsupported_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "contacts.csv"
+            csv_path.write_text(
+                "\ufeffFirst Name,Tussenvoegsel,Last Name,Display Name,Company\n"
+                "Soren,,Veldhuizen,,Northwind Logistics B.V.\n"
+                "Elena,van,Dijk,,Solara Labs\n"
+                ",,,Mireille Koster,Koster & Partners\n"
+                "Test,,User,Admin,React\n",
+                encoding="utf-8",
+            )
+
+            res = seed_from_contacts_file(csv_path)
+            self.assertIn("Soren Veldhuizen", res.names)
+            self.assertIn("Elena van Dijk", res.names)
+            self.assertIn("Mireille Koster", res.names)
+            self.assertIn("Northwind Logistics B.V.", res.orgs)
+            self.assertIn("Solara Labs", res.orgs)
+            self.assertIn("Koster & Partners", res.orgs)
+            for bad in ("Test User", "Admin", "React"):
+                self.assertNotIn(bad, res.names)
+                self.assertNotIn(bad, res.orgs)
+
+            bad_ext = Path(td) / "contacts.txt"
+            bad_ext.write_text("Soren Veldhuizen\n", encoding="utf-8")
+            with self.assertRaises(EntitySeederValidationError):
+                seed_from_contacts_file(bad_ext)
+
+
+class EntitySeedManagerAndPersistenceTests(unittest.TestCase):
+    """Verify incremental refresh, atomic concurrent reads, merging, audit purity, and 0600/AEAD state."""
+
+    def _build_multi_sources(self, base: Path) -> list[SeedSourceSpec]:
+        # 1. Git repo
+        repo = base / "repo"
+        repo.mkdir()
+        _git_run(repo, ["init"])
+        _git_commit(
+            repo,
+            "README.md",
+            "# Demo\n",
+            author_name="Soren Veldhuizen",
+            author_email="soren@northwind.example",
+        )
+        # 2. Markdown vault
+        vault = base / "vault"
+        (vault / "People").mkdir(parents=True)
+        (vault / "People" / "Elena Lindqvist.md").write_text("# Profile\n", encoding="utf-8")
+        # 3. SQLite DB
+        db = base / "crm.sqlite"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE people (full_name TEXT, company_name TEXT)")
+        conn.execute("INSERT INTO people VALUES (?, ?)", ("Mireille Koster", "Solara Labs"))
+        conn.commit()
+        conn.close()
+        # 4. CSV contacts
+        csv_file = base / "contacts.csv"
+        csv_file.write_text("full_name,company\nNadia Vermeer,Meridian Health\n", encoding="utf-8")
+
+        return [
+            SeedSourceSpec(kind="git", path=repo),
+            SeedSourceSpec(kind="markdown_vault", path=vault),
+            SeedSourceSpec(kind="sqlite", path=db),
+            SeedSourceSpec(kind="contacts", path=csv_file),
+        ]
+
+    def test_incremental_skip_atomic_swap_merging_and_audit_purity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sources = self._build_multi_sources(base)
+            mgr = EntitySeedManager(sources)
+
+            s1 = mgr.refresh()
+            self.assertTrue(s1.refreshed)
+            self.assertFalse(s1.skipped_unchanged)
+            self.assertEqual(s1.sources_scanned, 4)
+            self.assertEqual(s1.sources_skipped, 0)
+            self.assertEqual(s1.sources_failed, 0)
+
+            for expected in ("Soren Veldhuizen", "Elena Lindqvist", "Mireille Koster", "Nadia Vermeer"):
+                self.assertIn(expected, mgr.get_names())
+            for expected_org in ("Northwind", "Solara Labs", "Meridian Health"):
+                self.assertIn(expected_org, mgr.get_orgs())
+
+            # Second refresh skips ALL 4 unchanged sources
+            s2 = mgr.refresh()
+            self.assertFalse(s2.refreshed)
+            self.assertTrue(s2.skipped_unchanged)
+            self.assertEqual(s2.sources_scanned, 0)
+            self.assertEqual(s2.sources_skipped, 4)
+
+            # Mutate ONLY the contacts CSV -> scans 1, skips 3
+            csv_file = base / "contacts.csv"
+            time.sleep(0.01)
+            csv_file.write_text(
+                "full_name,company\nNadia Vermeer,Meridian Health\nBram Vermeulen,Koster & Partners\n",
+                encoding="utf-8",
+            )
+            s3 = mgr.refresh()
+            self.assertTrue(s3.refreshed)
+            self.assertEqual(s3.sources_scanned, 1)
+            self.assertEqual(s3.sources_skipped, 3)
+            self.assertIn("Bram Vermeulen", mgr.get_names())
+            self.assertIn("Koster & Partners", mgr.get_orgs())
+
+            # Coexistence with external `gliner_learner`-style names (no override, case-insensitive dedup)
+            external_learned = ["soren veldhuizen", "Lukas Hendriks", "Anouk de Groot"]
+            merged = mgr.get_merged_names(external_learned)
+            self.assertIn("Soren Veldhuizen", merged)
+            self.assertNotIn("soren veldhuizen", merged)
+            self.assertIn("Lukas Hendriks", merged)
+            self.assertIn("Anouk de Groot", merged)
+            self.assertIn("Mireille Koster", merged)
+
+            # Global cap test
+            capped = merge_known_entities(["Aaa Name", "Bbb Name", "Ccc Name"], ["Ddd Name"], max_entries=2)
+            self.assertEqual(len(capped), 2)
+
+            # Audit dictionary contains ZERO raw names, ZERO raw orgs, ZERO raw paths!
+            audit_blob = json.dumps(
+                {
+                    "manager": mgr.to_audit_dict(),
+                    "refresh": s3.to_audit_dict(),
+                    "snapshot": mgr.get_snapshot().to_audit_dict(),
+                }
+            )
+            for secret_val in (
+                "Soren",
+                "Veldhuizen",
+                "Elena",
+                "Lindqvist",
+                "Mireille",
+                "Koster",
+                "Nadia",
+                "Vermeer",
+                "Bram",
+                "Vermeulen",
+                "Northwind",
+                "Solara",
+                "Meridian",
+                str(base),
+                "contacts.csv",
+                "crm.sqlite",
+            ):
+                self.assertNotIn(secret_val, audit_blob, f"Raw value leaked into audit dict: {secret_val!r}")
+
+            # Concurrent lock-free reader safety while writer atomically swaps snapshots
+            errors: list[Exception] = []
+            stop = threading.Event()
+
+            def reader() -> None:
+                try:
+                    while not stop.is_set():
+                        snap = mgr.get_snapshot()
+                        self.assertIsInstance(snap.names, tuple)
+                        self.assertIsInstance(snap.orgs, tuple)
+                        self.assertGreaterEqual(len(snap.names), 4)
+                        self.assertIn("Soren Veldhuizen", snap.names)
+                        time.sleep(0.0002)
+                except Exception as exc:
+                    errors.append(exc)
+
+            readers = [threading.Thread(target=reader, daemon=True) for _ in range(6)]
+            for t in readers:
+                t.start()
+            try:
+                for _ in range(8):
+                    mgr.refresh(force=True)
+            finally:
+                stop.set()
+                for t in readers:
+                    t.join(timeout=5.0)
+            self.assertEqual(errors, [])
+
+    def test_plaintext_0600_persistence_and_symlink_or_mode_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sources = self._build_multi_sources(base)
+            state_dir = base / "state"
+
+            mgr = EntitySeedManager(sources, state_dir=state_dir, encrypt_at_rest=False)
+            mgr.refresh(save=True)
+
+            json_path = state_dir / SEED_STATE_JSON_FILENAME
+            self.assertTrue(json_path.is_file())
+            self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(json_path.stat().st_mode), 0o600)
+
+            # Persisted JSON contains zero raw local filesystem paths!
+            raw_text = json_path.read_text(encoding="utf-8")
+            self.assertNotIn(str(base), raw_text)
+            self.assertEqual(json.loads(raw_text)["schema_version"], SEED_STATE_SCHEMA_VERSION)
+
+            # Fresh manager loads state and skips unchanged sources on refresh()!
+            mgr2 = EntitySeedManager(sources, state_dir=state_dir, encrypt_at_rest=False)
+            loaded = mgr2.load_state()
+            self.assertIsNotNone(loaded)
+            self.assertIn("Soren Veldhuizen", mgr2.get_names())
+            r_skip = mgr2.refresh()
+            self.assertFalse(r_skip.refreshed)
+            self.assertTrue(r_skip.skipped_unchanged)
+            self.assertEqual(r_skip.sources_skipped, 4)
+
+            # Tampered plaintext state with injected anti-lexicon noise is filtered on load_state()
+            tampered_payload = json.loads(raw_text)
+            tampered_payload["names"].extend(["Admin", "Test User", "Docker", "van", "Park"])
+            tampered_payload["orgs"].extend(["Support", "React", "Billing"])
+            json_path.write_text(json.dumps(tampered_payload), encoding="utf-8")
+            mgr_reval = EntitySeedManager(sources, state_dir=state_dir, encrypt_at_rest=False)
+            reval_snap = mgr_reval.load_state()
+            self.assertIsNotNone(reval_snap)
+            self.assertIn("Soren Veldhuizen", mgr_reval.get_names())
+            for injected in ("Admin", "Test User", "Docker", "van", "Park", "Support", "React", "Billing"):
+                self.assertNotIn(injected, mgr_reval.get_names())
+                self.assertNotIn(injected, mgr_reval.get_orgs())
+
+            # Resilient refresh (`strict=False`) isolates broken/symlink sources with path-free errors
+            missing_src = SeedSourceSpec(kind="contacts", path=base / "missing_secret_contacts.csv")
+            mgr_partial = EntitySeedManager([*sources, missing_src])
+            res_partial = mgr_partial.refresh(strict=False)
+            self.assertEqual(res_partial.sources_scanned, 4)
+            self.assertEqual(res_partial.sources_failed, 1)
+            self.assertIn(missing_src.source_id, res_partial.errors)
+            self.assertNotIn("missing_secret_contacts.csv", json.dumps(res_partial.to_audit_dict()))
+            self.assertNotIn(str(base), json.dumps(res_partial.to_audit_dict()))
+            with self.assertRaises(FileNotFoundError):
+                mgr_partial.refresh(strict=True)
+
+            # Loose file permissions (0644) refused on load_state()
+            fd = os.open(json_path, os.O_RDONLY)
+            try:
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr2.load_state()
+
+            # Symlink target refused on save_state() and load_state()
+            evil_target = base / "evil.json"
+            evil_target.write_text("{}", encoding="utf-8")
+            json_path.unlink()
+            json_path.symlink_to(evil_target)
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr.save_state()
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr2.load_state()
+
+    def test_encrypted_0600_persistence_with_separated_keyfile_keystore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sources = self._build_multi_sources(base)
+            state_dir = base / "seed_state"
+            key_dir = base / "separated_keys"
+
+            ks = KeyFileKeyStore(key_dir)
+            mgr = EntitySeedManager(
+                sources,
+                state_dir=state_dir,
+                encrypt_at_rest=True,
+                keystore=ks,
+                project_id="entity-seeder",
+                aead_cls=_FakeAESGCM,
+            )
+            mgr.refresh()
+            enc_path = mgr.save_state()
+
+            self.assertEqual(enc_path, state_dir / SEED_STATE_ENC_FILENAME)
+            self.assertTrue(enc_path.is_file())
+            self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(enc_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(key_dir.stat().st_mode), 0o700)
+
+            # Ciphertext on disk must NOT expose plaintext entity names
+            raw_enc = enc_path.read_bytes()
+            self.assertTrue(raw_enc.startswith(b"APKM1"))
+            self.assertNotIn(b"Soren Veldhuizen", raw_enc)
+            self.assertNotIn(b"Mireille Koster", raw_enc)
+
+            # Reload with matching keystore succeeds
+            mgr2 = EntitySeedManager(
+                sources,
+                state_dir=state_dir,
+                encrypt_at_rest=True,
+                keystore=ks,
+                project_id="entity-seeder",
+                aead_cls=_FakeAESGCM,
+            )
+            loaded = mgr2.load_state()
+            self.assertIsNotNone(loaded)
+            self.assertIn("Soren Veldhuizen", mgr2.get_names())
+            self.assertIn("Mireille Koster", mgr2.get_names())
+            self.assertIn("Northwind", mgr2.get_orgs())
+
+            # Wrong key fails closed
+            wrong_ks = InMemoryKeyStore({"entity-seeder": hashlib.sha256(b"wrong-key").digest()})
+            mgr_wrong = EntitySeedManager(
+                sources,
+                state_dir=state_dir,
+                encrypt_at_rest=True,
+                keystore=wrong_ks,
+                project_id="entity-seeder",
+                aead_cls=_FakeAESGCM,
+            )
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr_wrong.load_state()
+
+            # Missing keystore fails closed
+            mgr_no_ks = EntitySeedManager(sources, state_dir=state_dir, encrypt_at_rest=True, aead_cls=_FakeAESGCM)
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr_no_ks.load_state()
+
+            # Co-located KeyFileKeyStore inside state_dir fails closed
+            colocated_ks = KeyFileKeyStore(state_dir / "keys_inside_state")
+            mgr_coloc = EntitySeedManager(
+                sources,
+                state_dir=state_dir,
+                encrypt_at_rest=True,
+                keystore=colocated_ks,
+                aead_cls=_FakeAESGCM,
+            )
+            with self.assertRaises(KeyStoreError):
+                mgr_coloc.save_state()
+
+            # Refuses plaintext save while `.enc` exists
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr.save_state(encrypt_at_rest=False)
+
+            # Tampered ciphertext fails closed
+            tampered = bytearray(raw_enc)
+            tampered[-1] ^= 0xFF
+            enc_path.write_bytes(bytes(tampered))
+            with self.assertRaises(EntitySeederSecurityError):
+                mgr2.load_state()
+
+            # Missing optional `cryptography` fails closed with OptionalDependencyError when aead_cls=None
+            with mock.patch.dict(sys.modules, {"cryptography": None, "cryptography.hazmat.primitives.ciphers.aead": None}):
+                enc_path.unlink()
+                mgr_no_crypto = EntitySeedManager(
+                    sources,
+                    state_dir=state_dir,
+                    encrypt_at_rest=True,
+                    keystore=ks,
+                    aead_cls=None,
+                )
+                with self.assertRaises(OptionalDependencyError):
+                    mgr_no_crypto.save_state()
+
+
+if __name__ == "__main__":
+    unittest.main()
