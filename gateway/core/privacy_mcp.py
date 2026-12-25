@@ -96,11 +96,11 @@ from .masked_mirror import (
     SandboxRunResult,
     _ALWAYS_SKIP_DIRS,
     _is_hard_locked_secret_file,
-    _matches_strict_allowlist,
     classify_note_sensitivity,
     cleanup_mirror_symlinks,
     hard_redact_mirror_text,
     list_mirror_symlinks,
+    resolve_strict_override,
     run_in_masked_sandbox,
     validate_sandbox_exec_argv,
 )
@@ -1080,13 +1080,14 @@ def _has_hidden_or_skipped_segment(rel_path: str) -> bool:
 def _matches_case_insensitive_allowlist(rel_path: str, allowlist: Sequence[str]) -> bool:
     if not allowlist:
         return False
-    if _matches_strict_allowlist(rel_path, allowlist):
-        return True
-    low_rel = rel_path.lower()
-    low_allow = tuple(str(p).lower() for p in allowlist if str(p).strip())
-    if _matches_strict_allowlist(low_rel, low_allow):
-        return True
-    return any(fnmatch.fnmatch(low_rel, pat) for pat in low_allow)
+    return (
+        resolve_strict_override(
+            rel_path,
+            strict_allowlist=allowlist,
+            case_insensitive=True,
+        )
+        == "normal"
+    )
 
 
 def _is_strict_relpath(rel_path: str, *, allowlist: Sequence[str] = ()) -> bool:
@@ -5747,15 +5748,16 @@ class PrivacyMcpHandlers:
                 extra={"raw_pixels_sent": 0, "reason_code": "strict_file_blocked"},
             )
 
-        is_allowlisted = _matches_case_insensitive_allowlist(
-            real_rel, settings.mirror_strict_allowlist
+        override = resolve_strict_override(
+            real_rel,
+            strict_allowlist=settings.mirror_strict_allowlist,
+            strict_additions=getattr(settings, "mirror_strict_additions", ()),
+            case_insensitive=True,
         )
-        is_manual_strict = _matches_case_insensitive_allowlist(
-            real_rel, getattr(settings, "mirror_strict_additions", ())
-        )
+        is_allowlisted = override == "normal"
         if settings.mirror_exclude_strict and not is_allowlisted:
             if (
-                is_manual_strict
+                override == "sensitive"
                 or classify_note_sensitivity(real_rel, "") == SensitivityLevel.STRICT
                 or _is_strict_relpath(real_rel, allowlist=())
             ):

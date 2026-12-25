@@ -130,13 +130,13 @@ from .masked_mirror import (
     VALID_SENSITIVE_REASONS,
     _is_hard_locked_secret_file,
     _is_subpath,
-    _matches_strict_allowlist,
     _normalize_filter_relpath,
     _validate_proposal_id,
     _validate_safe_relpath,
     apply_staged_proposal,
     classify_note_sensitivity,
     onboard_project_mirror,
+    resolve_strict_override,
     sync_project_mirror,
 )
 from .reconciler_review import (
@@ -5305,13 +5305,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
 
         ctrl_settings = self._state.control_store.get()
-        is_allowlisted = _matches_strict_allowlist(norm_rel, ctrl_settings.mirror_strict_allowlist)
-        is_manual_sensitive = bool(
-            not is_allowlisted
-            and ctrl_settings.mirror_strict_additions
-            and _matches_strict_allowlist(norm_rel, ctrl_settings.mirror_strict_additions)
+        override = resolve_strict_override(
+            norm_rel,
+            strict_allowlist=ctrl_settings.mirror_strict_allowlist,
+            strict_additions=ctrl_settings.mirror_strict_additions,
         )
-        is_strict = classify_note_sensitivity(norm_rel, content) == SensitivityLevel.STRICT or is_manual_sensitive
+        is_allowlisted = override == "normal"
+        is_manual_sensitive = override == "sensitive"
+        is_strict = (
+            classify_note_sensitivity(norm_rel, content) == SensitivityLevel.STRICT
+            or is_manual_sensitive
+        )
         if not is_strict:
             try:
                 pstore = ProjectPseudonymStore.load(Path(entry.state_dir), entry.project_id)
@@ -5332,6 +5336,40 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "is_allowlisted": is_allowlisted,
             },
         )
+
+    @staticmethod
+    def _parse_single_clean_query_param(
+        qs: Mapping[str, list[str]],
+        name: str,
+        *,
+        error_code: str,
+        max_chars: int,
+    ) -> str:
+        vals = qs.get(name) or []
+        if len(vals) > 1:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Duplicate '{name}' query parameters are not permitted.",
+            )
+        raw_val = vals[0] if vals else ""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_val):
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Control characters are not permitted in '{name}'.",
+            )
+        cleaned = raw_val.strip()
+        if len(cleaned) > max_chars:
+            raise _HttpRequestError(
+                400,
+                "invalid_request_error",
+                error_code,
+                f"Query parameter '{name}' exceeds {max_chars} characters.",
+            )
+        return cleaned
 
     def _handle_get_mirrors_files(self, query: str) -> None:
         # Strictly loopback-only or authenticated private Tailscale tailnet (blocks Funnel/untrusted).
@@ -5363,74 +5401,44 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             error_code="invalid_limit",
         )
 
-        q_vals = qs.get("q") or []
-        if len(q_vals) > 1:
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "invalid_query",
-                "Duplicate 'q' query parameters are not permitted.",
-            )
-        q_raw = q_vals[0] if q_vals else ""
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in q_raw):
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "invalid_query",
-                "Control characters are not permitted in 'q'.",
-            )
-        q_clean = q_raw.strip()
-        if len(q_clean) > MAX_MIRROR_FILES_QUERY_CHARS:
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "invalid_query",
-                f"Query parameter 'q' exceeds {MAX_MIRROR_FILES_QUERY_CHARS} characters.",
-            )
+        q_clean = self._parse_single_clean_query_param(
+            qs,
+            "q",
+            error_code="invalid_query",
+            max_chars=MAX_MIRROR_FILES_QUERY_CHARS,
+        )
         q_lower = q_clean.lower()
 
-        pref_vals = qs.get("prefix") or []
-        if len(pref_vals) > 1:
-            raise _HttpRequestError(
-                400,
-                "invalid_request_error",
-                "invalid_prefix",
-                "Duplicate 'prefix' query parameters are not permitted.",
-            )
+        raw_pref = self._parse_single_clean_query_param(
+            qs,
+            "prefix",
+            error_code="invalid_prefix",
+            max_chars=260,
+        )
         prefix_clean = ""
-        if pref_vals and pref_vals[0].strip():
-            raw_pref = pref_vals[0].strip()
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pref):
+        if raw_pref:
+            if "\\" in raw_pref:
                 raise _HttpRequestError(
                     400,
                     "invalid_request_error",
                     "invalid_prefix",
-                    "Control characters are not permitted in 'prefix'.",
+                    "Backslashes are not permitted in 'prefix'.",
                 )
-            if len(raw_pref) > 260:
-                raise _HttpRequestError(
-                    400,
-                    "invalid_request_error",
-                    "invalid_prefix",
-                    "Query parameter 'prefix' exceeds 260 characters.",
-                )
-            if raw_pref.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", raw_pref):
+            if raw_pref.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", raw_pref):
                 raise _HttpRequestError(
                     400,
                     "invalid_request_error",
                     "invalid_prefix",
                     "Absolute paths are not permitted in 'prefix'.",
                 )
-            norm_pref = raw_pref.replace("\\", "/")
-            if any(part == ".." for part in norm_pref.split("/")):
+            if any(part == ".." for part in raw_pref.split("/")):
                 raise _HttpRequestError(
                     400,
                     "invalid_request_error",
                     "invalid_prefix",
                     "Parent traversal '..' is not permitted in 'prefix'.",
                 )
-            if norm_pref.endswith("/**"):
-                norm_pref = norm_pref[:-3]
+            norm_pref = raw_pref[:-3] if raw_pref.endswith("/**") else raw_pref
             norm_pref = norm_pref.rstrip("/")
             if not norm_pref:
                 raise _HttpRequestError(
@@ -5512,10 +5520,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             else:
                 reason = ""
-            manual_normal = bool(allowlist and _matches_strict_allowlist(norm_rel, allowlist))
-            manual_sensitive = bool(
-                not manual_normal and additions and _matches_strict_allowlist(norm_rel, additions)
-            )
 
             dir_parts = parts[:-1]
             for depth in range(1, len(dir_parts) + 1):
@@ -5539,13 +5543,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if q_lower and q_lower not in norm_rel.lower():
                 continue
             if len(matched_files) < limit:
+                override = resolve_strict_override(
+                    norm_rel,
+                    strict_allowlist=allowlist,
+                    strict_additions=additions,
+                )
                 matched_files.append(
                     {
                         "path": norm_rel,
                         "is_sensitive": is_sensitive,
                         "reason": reason,
-                        "manual_sensitive": manual_sensitive,
-                        "manual_normal": manual_normal,
+                        "manual_sensitive": override == "sensitive",
+                        "manual_normal": override == "normal",
                     }
                 )
 

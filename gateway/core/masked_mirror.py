@@ -1241,29 +1241,132 @@ def _is_hard_locked_secret_file(
     return False
 
 
+_STRICT_GLOB_META_CHARS: frozenset[str] = frozenset("*?[]")
+_STRICT_BRACKET_EXPR_RE = re.compile(r"\[[^\]]*\]")
+
+
+def _strict_pattern_match_specificity(
+    norm_rel: str,
+    pattern: str,
+    *,
+    case_insensitive: bool = False,
+) -> tuple[int, int, int, int] | None:
+    """Return a comparable specificity score if `pattern` matches `norm_rel`, else None.
+
+    Score tuple: ``(is_exact_path, literal_prefix_depth, literal_char_count, non_recursive_flag)``.
+    Higher tuple values indicate a more specific match:
+    exact literal relative path > deeper literal directory prefix > more literal non-wildcard chars
+    > non-recursive glob over ``dir/**``.
+    """
+    if not isinstance(pattern, str):
+        return None
+    raw_pat = pattern.strip()
+    if not raw_pat or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pat):
+        return None
+    if raw_pat.startswith(("/", "\\", "~")) or re.match(r"^[A-Za-z]:", raw_pat):
+        return None
+    norm_pat_parts: list[str] = []
+    for part in raw_pat.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        norm_pat_parts.append(part)
+    if not norm_pat_parts:
+        return None
+    norm_pat = "/".join(norm_pat_parts)
+
+    rel_cmp = norm_rel.lower() if case_insensitive else norm_rel
+    pat_cmp = norm_pat.lower() if case_insensitive else norm_pat
+    basename_cmp = Path(rel_cmp).name
+
+    matched = False
+    is_exact = False
+    if rel_cmp == pat_cmp:
+        matched = True
+        is_exact = True
+    elif "/" not in pat_cmp and (
+        basename_cmp == pat_cmp or fnmatch.fnmatchcase(basename_cmp, pat_cmp)
+    ):
+        matched = True
+    elif fnmatch.fnmatchcase(rel_cmp, pat_cmp):
+        matched = True
+    elif pat_cmp.endswith("/**"):
+        prefix = pat_cmp[:-3].rstrip("/")
+        if prefix and (rel_cmp == prefix or rel_cmp.startswith(prefix + "/")):
+            matched = True
+
+    if not matched:
+        return None
+
+    if is_exact:
+        return (1, len(norm_pat_parts), len(norm_pat.replace("/", "")), 1)
+
+    literal_prefix_depth = 0
+    if "/" in norm_pat:
+        for seg in norm_pat_parts:
+            if any(ch in _STRICT_GLOB_META_CHARS for ch in seg):
+                break
+            literal_prefix_depth += 1
+
+    is_recursive_glob = norm_pat == "**" or norm_pat.endswith("/**")
+    non_recursive_flag = 0 if is_recursive_glob else 1
+
+    stripped_pat = norm_pat[:-3] if norm_pat.endswith("/**") else norm_pat
+    stripped_pat = _STRICT_BRACKET_EXPR_RE.sub("", stripped_pat)
+    literal_char_count = sum(
+        1 for ch in stripped_pat if ch != "/" and ch not in _STRICT_GLOB_META_CHARS
+    )
+    return (0, literal_prefix_depth, literal_char_count, non_recursive_flag)
+
+
+def resolve_strict_override(
+    rel_path: str,
+    *,
+    strict_allowlist: Sequence[str] = (),
+    strict_additions: Sequence[str] = (),
+    case_insensitive: bool = False,
+) -> Literal["sensitive", "normal", "none"]:
+    """Resolve manual STRICT overrides using specificity-first, fail-closed precedence.
+
+    Higher specificity wins between ``strict_additions`` (manual Sensitive) and
+    ``strict_allowlist`` (manual Normal). On equal specificity (e.g. the same path or
+    ``dir/**`` pattern present in both lists), fails closed and returns ``"sensitive"``.
+    Hard-locked secret files remain unconditionally STRICT regardless of manual overrides.
+    """
+    if not strict_allowlist and not strict_additions:
+        return "none"
+    try:
+        norm_rel = _validate_safe_relpath(rel_path, label="relpath")
+    except MirrorSecurityError:
+        return "none"
+
+    best_sensitive: tuple[int, int, int, int] | None = None
+    for pat in strict_additions:
+        score = _strict_pattern_match_specificity(
+            norm_rel, pat, case_insensitive=case_insensitive
+        )
+        if score is not None and (best_sensitive is None or score > best_sensitive):
+            best_sensitive = score
+
+    best_normal: tuple[int, int, int, int] | None = None
+    for pat in strict_allowlist:
+        score = _strict_pattern_match_specificity(
+            norm_rel, pat, case_insensitive=case_insensitive
+        )
+        if score is not None and (best_normal is None or score > best_normal):
+            best_normal = score
+
+    if best_sensitive is None and best_normal is None:
+        return "none"
+    if best_sensitive is not None and (best_normal is None or best_sensitive >= best_normal):
+        return "sensitive"
+    return "normal"
+
+
 def _matches_strict_allowlist(relpath: str, allowlist: Sequence[str]) -> bool:
     """Return True if a safe normalized `relpath` matches an entry in `strict_allowlist`."""
-    if not allowlist:
-        return False
-    try:
-        norm_rel = _validate_safe_relpath(relpath, label="relpath")
-    except MirrorSecurityError:
-        return False
-    basename = Path(norm_rel).name
-    for pat in allowlist:
-        if not pat:
-            continue
-        if norm_rel == pat:
-            return True
-        if "/" not in pat and (basename == pat or fnmatch.fnmatch(basename, pat)):
-            return True
-        if fnmatch.fnmatch(norm_rel, pat):
-            return True
-        if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
-            if norm_rel == prefix or norm_rel.startswith(prefix + "/"):
-                return True
-    return False
+    return resolve_strict_override(relpath, strict_allowlist=allowlist) == "normal"
 
 
 def _validate_safe_relpath(relpath: str, *, label: str = "relative path") -> str:
@@ -1459,6 +1562,8 @@ def _read_regular_file_and_mode_nofollow(
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
         try:
             fd = os.open(leaf_name, flags, dir_fd=parent_fd)
         except FileNotFoundError:
@@ -2699,18 +2804,19 @@ def _ensure_mirror_git_repo(mirror_root: Path) -> None:
 
 def _compute_policy_fingerprint(config: ProjectMirrorConfig) -> str:
     """Compute a deterministic SHA-256 fingerprint of all masking and exclusion policy settings."""
-    payload = {
+    payload: dict[str, Any] = {
         "profile": config.profile,
         "airlock_mode": config.airlock_mode,
         "exclude_strict": bool(config.exclude_strict),
         "strict_allowlist": sorted(config.strict_allowlist),
-        "strict_additions": sorted(config.strict_additions),
         "strict_stub_text": config.strict_stub_text,
         "custom_strip_terms": sorted(config.custom_strip_terms),
         "disabled_mask_labels": sorted(config.disabled_mask_labels),
         "permanent_strip_labels": sorted(config.permanent_strip_labels),
         "extra_exclude_globs": sorted(config.extra_exclude_globs),
     }
+    if config.strict_additions:
+        payload["strict_additions"] = sorted(config.strict_additions)
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3612,6 +3718,7 @@ def sync_project_mirror(
         # so hard-locked files can never be downgraded or bypassed via strict_allowlist.
         is_hard_locked = False
         strict_reason = ""
+        manual_override: Literal["sensitive", "normal", "none"] = "none"
         if config.profile == "vault":
             is_hard_locked = _is_hard_locked_secret_file(
                 rel,
@@ -3624,15 +3731,12 @@ def sync_project_mirror(
                 strict_reason = "hard_secret"
             else:
                 sensitivity, strict_reason = classify_note_sensitivity_with_reason(rel, raw_text)
-                is_in_allowlist = bool(
-                    config.strict_allowlist
-                    and _matches_strict_allowlist(rel, config.strict_allowlist)
+                manual_override = resolve_strict_override(
+                    rel,
+                    strict_allowlist=config.strict_allowlist,
+                    strict_additions=config.strict_additions,
                 )
-                if (
-                    not is_in_allowlist
-                    and config.strict_additions
-                    and _matches_strict_allowlist(rel, config.strict_additions)
-                ):
+                if manual_override == "sensitive":
                     if sensitivity != SensitivityLevel.STRICT:
                         sensitivity = SensitivityLevel.STRICT
                         strict_reason = "manual_sensitive"
@@ -3647,11 +3751,7 @@ def sync_project_mirror(
             and (is_hard_locked or sensitivity == SensitivityLevel.STRICT)
             and config.exclude_strict
         ):
-            if (
-                not is_hard_locked
-                and config.strict_allowlist
-                and _matches_strict_allowlist(rel, config.strict_allowlist)
-            ):
+            if not is_hard_locked and manual_override == "normal":
                 is_strict_allowlisted = True
             else:
                 strict_excluded_count += 1
@@ -6746,6 +6846,7 @@ __all__ = [
     "inspect_mirror_diff",
     "onboard_project_mirror",
     "reoverlay_staged_proposal",
+    "resolve_strict_override",
     "run_in_masked_sandbox",
     "stage_mirror_diff_as_proposal",
     "sync_project_mirror",

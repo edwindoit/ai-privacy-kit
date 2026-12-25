@@ -4886,6 +4886,86 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         snap2 = handlers.tool_call_events
         self.assertEqual(snap2[0]["hidden_counts"], {"PERSON": 1})
 
+    def test_read_image_overlapping_strict_override_specificity_and_fail_closed(self) -> None:
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+            b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        with tempfile.TemporaryDirectory(prefix="mcp-img-ovr-") as td:
+            root = Path(td)
+            src = root / "src"
+            mir = root / "mirror"
+            st_dir = root / "state"
+            (src / "reports").mkdir(parents=True)
+            (src / "reports" / "2026-12-06.png").write_bytes(tiny_png)
+            (src / "reports" / "public.png").write_bytes(tiny_png)
+            (src / "reports" / "tie.png").write_bytes(tiny_png)
+            (src / "notes.md").write_text("# Notes\nOrdinary project note.\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="docs",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st_dir,
+                profile="vault",
+            )
+            sync_project_mirror(cfg)
+
+            vlm_calls: list[str] = []
+
+            def fake_vlm_post(_url: str, _headers: dict[str, str], _payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+                vlm_calls.append("called")
+                return {"choices": [{"message": {"content": "Architecture block diagram with two services."}}]}
+
+            v_reader = LocalVisionReader(
+                VisionReaderConfig(
+                    policy_mode="balanced",
+                    endpoints=(VisionEndpointConfig(name="mock-vlm", base_url="http://127.0.0.1:8788", model="local-vlm"),),
+                    enable_ocr_fallback=False,
+                ),
+                post_fn=fake_vlm_post,
+            )
+
+            # 1. Broad reports/** in allowlist + exact reports/2026-12-06.png in additions -> BLOCKED!
+            #    Exact reports/tie.png in both lists -> BLOCKED (fail-closed)!
+            h_sens_wins = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_exclude_strict=True,
+                    mirror_strict_allowlist=("reports/**", "reports/tie.png"),
+                    mirror_strict_additions=("reports/2026-12-06.png", "reports/tie.png"),
+                ),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+            r_exact_add = h_sens_wins.call_tool("read_image", {"workspace": "docs", "path": "reports/2026-12-06.png"})
+            self.assertEqual(r_exact_add.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", r_exact_add.text)
+
+            r_tie = h_sens_wins.call_tool("read_image", {"workspace": "docs", "path": "reports/tie.png"})
+            self.assertEqual(r_tie.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", r_tie.text)
+            self.assertEqual(vlm_calls, [], "Blocked images must never invoke VLM!")
+
+            # 2. Broad reports/** in additions + exact reports/public.png in allowlist -> ALLOWED!
+            h_norm_wins = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    image_policy_mode="balanced",
+                    mirror_exclude_strict=True,
+                    mirror_strict_allowlist=("reports/public.png",),
+                    mirror_strict_additions=("reports/**",),
+                ),
+                workspaces=[cfg],
+                vision_reader=v_reader,
+            )
+            r_pub = h_norm_wins.call_tool("read_image", {"workspace": "docs", "path": "reports/public.png"})
+            self.assertTrue(r_pub.ok, r_pub.text)
+            self.assertEqual(len(vlm_calls), 1)
+            r_other = h_norm_wins.call_tool("read_image", {"workspace": "docs", "path": "reports/2026-12-06.png"})
+            self.assertEqual(r_other.error_code, "disabled_by_policy")
+            self.assertIn("strict_file_blocked", r_other.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,21 +145,6 @@ _HARD_STRICT_KEY_OR_TOKEN_RE = re.compile(
     r")"
 )
 _HARD_STRICT_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_HARD_STRICT_SECRET_RE = re.compile(
-    r"(?:"
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
-    r"|(?<![A-Za-z0-9_-])(?:"
-    r"gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
-    r"|\b\d{3}-\d{2}-\d{4}\b"
-    r")"
-)
 _HARD_STRICT_BSN_RE = re.compile(
     r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,12}\d{9}\b",
     re.IGNORECASE,

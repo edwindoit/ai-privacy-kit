@@ -6255,6 +6255,219 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertFalse(roles2["private_ai_tee"]["tee_verified"])
                 self.assertEqual(roles2["private_ai_tee"]["recommended_tee_model"], "google/gemma-4-31b-it:tee")
 
+    def test_v23_override_precedence_lazy_files_and_raw_prefix_validation(self) -> None:
+        from unittest import mock
+        from gateway.core import proxy as proxy_mod
+
+        with tempfile.TemporaryDirectory(prefix="proxy-v23-ovr-") as td:
+            root = Path(td).resolve()
+            vault = root / "vault"
+            mirrors_root = root / "mirrors"
+            (vault / "reports").mkdir(parents=True)
+            (vault / "notes").mkdir(parents=True)
+
+            (vault / "reports" / "2026-12-06.md").write_text(
+                "# Daily\nRegular prose made sensitive by exact addition.\n",
+                encoding="utf-8",
+            )
+            (vault / "reports" / "public.md").write_text(
+                "# Public\nRegular report summary.\n",
+                encoding="utf-8",
+            )
+            (vault / "reports" / "tie.md").write_text(
+                "# Tie\nSame path in both lists fails closed.\n",
+                encoding="utf-8",
+            )
+            for idx in range(5):
+                (vault / "notes" / f"extra-{idx}.md").write_text(
+                    f"# Extra {idx}\nOrdinary note {idx}.\n",
+                    encoding="utf-8",
+                )
+
+            cfg = ProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                audit_ledger_path=root / "audit.jsonl",
+                control_settings_path=root / "control-center.json",
+                mirrors_root=mirrors_root,
+            )
+            with PrivacyProxyServer(cfg) as srv:
+                hdrs = {
+                    "Content-Type": "application/json",
+                    "X-Privacy-Control-Token": srv.control_token,
+                }
+                # 1. Broad reports/** in allowlist + exact reports/2026-12-06.md in additions
+                #    + exact reports/tie.md in both lists.
+                st_c1, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "mirror_strict_allowlist": ["reports/**", "reports/tie.md"],
+                            "mirror_strict_additions": ["reports/2026-12-06.md", "reports/tie.md"],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_c1, 200)
+
+                st_onb, _, raw_onb = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/onboard",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {"source_path": str(vault), "project_id": "ovr-proj", "profile": "vault"}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_onb, 200, raw_onb.decode("utf-8", errors="replace"))
+
+                # Preview + files agree: 2026-12-06.md and tie.md are sensitive, public.md is normal.
+                for path, exp_strict, exp_allow in (
+                    ("reports/2026-12-06.md", True, False),
+                    ("reports/tie.md", True, False),
+                    ("reports/public.md", False, True),
+                ):
+                    st_p, _, raw_p = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        f"/v1/control/mirrors/preview?project=ovr-proj&path={path}",
+                        headers={"X-Privacy-Control-Token": srv.control_token},
+                    )
+                    self.assertEqual(st_p, 200, raw_p.decode("utf-8", errors="replace"))
+                    pdata = json.loads(raw_p.decode("utf-8"))
+                    self.assertEqual(pdata["is_strict"], exp_strict, path)
+                    self.assertEqual(pdata["is_allowlisted"], exp_allow, path)
+
+                st_f1, _, raw_f1 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=ovr-proj&prefix=reports&limit=20",
+                )
+                self.assertEqual(st_f1, 200)
+                by_path1 = {it["path"]: it for it in json.loads(raw_f1.decode("utf-8"))["files"]}
+                self.assertTrue(by_path1["reports/2026-12-06.md"]["is_sensitive"])
+                self.assertTrue(by_path1["reports/2026-12-06.md"]["manual_sensitive"])
+                self.assertFalse(by_path1["reports/2026-12-06.md"]["manual_normal"])
+                self.assertTrue(by_path1["reports/tie.md"]["is_sensitive"])
+                self.assertTrue(by_path1["reports/tie.md"]["manual_sensitive"])
+                self.assertFalse(by_path1["reports/tie.md"]["manual_normal"])
+                self.assertFalse(by_path1["reports/public.md"]["is_sensitive"])
+                self.assertFalse(by_path1["reports/public.md"]["manual_sensitive"])
+                self.assertTrue(by_path1["reports/public.md"]["manual_normal"])
+
+                # 2. Broad reports/** in additions + exact reports/public.md in allowlist -> public.md normal.
+                st_c2, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/config",
+                    headers=hdrs,
+                    body=json.dumps(
+                        {
+                            "mirror_strict_allowlist": ["reports/public.md"],
+                            "mirror_strict_additions": ["reports/**"],
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_c2, 200)
+
+                st_sync, _, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/mirrors/sync",
+                    headers=hdrs,
+                    body=json.dumps({"project_id": "ovr-proj"}).encode("utf-8"),
+                )
+                self.assertEqual(st_sync, 200)
+
+                st_p2, _, raw_p2 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/preview?project=ovr-proj&path=reports/public.md",
+                    headers={"X-Privacy-Control-Token": srv.control_token},
+                )
+                self.assertEqual(st_p2, 200)
+                p2 = json.loads(raw_p2.decode("utf-8"))
+                self.assertFalse(p2["is_strict"])
+                self.assertTrue(p2["is_allowlisted"])
+
+                st_f2, _, raw_f2 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/mirrors/files?project=ovr-proj&prefix=reports&limit=20",
+                )
+                self.assertEqual(st_f2, 200)
+                by_path2 = {it["path"]: it for it in json.loads(raw_f2.decode("utf-8"))["files"]}
+                self.assertFalse(by_path2["reports/public.md"]["is_sensitive"])
+                self.assertTrue(by_path2["reports/public.md"]["manual_normal"])
+                self.assertFalse(by_path2["reports/public.md"]["manual_sensitive"])
+                self.assertTrue(by_path2["reports/2026-12-06.md"]["is_sensitive"])
+                self.assertTrue(by_path2["reports/2026-12-06.md"]["manual_sensitive"])
+
+                # 3. Lazy evaluation: resolve_strict_override runs ONLY for matched files within limit.
+                with mock.patch.object(
+                    proxy_mod,
+                    "resolve_strict_override",
+                    wraps=proxy_mod.resolve_strict_override,
+                ) as spy_override:
+                    st_lazy, _, raw_lazy = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        "/v1/control/mirrors/files?project=ovr-proj&prefix=reports&limit=1",
+                    )
+                    self.assertEqual(st_lazy, 200)
+                    lazy_data = json.loads(raw_lazy.decode("utf-8"))
+                    self.assertEqual(len(lazy_data["files"]), 1)
+                    self.assertEqual(spy_override.call_count, 1)
+
+                # 4. Pre-strip control char validation & backslash rejection on prefix (and q).
+                for bad_prefix in (
+                    "%09",
+                    "%09reports",
+                    "reports%09",
+                    "reports%0A",
+                    "%0Areports",
+                    "reports%5Cdaily",
+                    "%5Creports",
+                    "reports%5C",
+                ):
+                    st_bp, _, raw_bp = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        f"/v1/control/mirrors/files?project=ovr-proj&prefix={bad_prefix}",
+                    )
+                    self.assertEqual(st_bp, 400, f"Expected 400 for prefix={bad_prefix}")
+                    self.assertEqual(
+                        json.loads(raw_bp.decode("utf-8"))["error"]["code"],
+                        "invalid_prefix",
+                        f"Expected invalid_prefix for prefix={bad_prefix}",
+                    )
+
+                for bad_q in ("%09notes", "notes%0A"):
+                    st_bq, _, raw_bq = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        f"/v1/control/mirrors/files?project=ovr-proj&q={bad_q}",
+                    )
+                    self.assertEqual(st_bq, 400, f"Expected 400 for q={bad_q}")
+                    self.assertEqual(
+                        json.loads(raw_bq.decode("utf-8"))["error"]["code"],
+                        "invalid_query",
+                        f"Expected invalid_query for q={bad_q}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ from gateway.core.masked_mirror import (
     hard_redact_mirror_text,
     inspect_mirror_diff,
     reoverlay_staged_proposal,
+    resolve_strict_override,
     run_in_masked_sandbox,
     stage_mirror_diff_as_proposal,
     sync_project_mirror,
@@ -3983,6 +3984,191 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
                         state_dir=st,
                         strict_additions=bad,
                     )
+
+    def test_resolve_strict_override_specificity_fail_closed_and_sync(self) -> None:
+        # 1. Direct specificity-first, fail-closed precedence checks.
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/2026-12-06.md",
+                strict_allowlist=("reports/**",),
+                strict_additions=("reports/2026-12-06.md",),
+            ),
+            "sensitive",
+        )
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/public.md",
+                strict_allowlist=("reports/public.md",),
+                strict_additions=("reports/**",),
+            ),
+            "normal",
+        )
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/daily/2026-12-06.md",
+                strict_allowlist=("reports/**",),
+                strict_additions=("reports/daily/**",),
+            ),
+            "sensitive",
+        )
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/daily/public.md",
+                strict_allowlist=("reports/daily/**",),
+                strict_additions=("reports/**",),
+            ),
+            "normal",
+        )
+        # Equal specificity fails closed -> "sensitive" wins.
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/2026-12-06.md",
+                strict_allowlist=("reports/2026-12-06.md",),
+                strict_additions=("reports/2026-12-06.md",),
+            ),
+            "sensitive",
+        )
+        self.assertEqual(
+            resolve_strict_override(
+                "reports/any.md",
+                strict_allowlist=("reports/**",),
+                strict_additions=("reports/**",),
+            ),
+            "sensitive",
+        )
+        self.assertEqual(
+            resolve_strict_override(
+                "notes/other.md",
+                strict_allowlist=("reports/**",),
+                strict_additions=("archive/**",),
+            ),
+            "none",
+        )
+
+        # 2. End-to-end sync_project_mirror behavior for all three overlap scenarios.
+        with tempfile.TemporaryDirectory(prefix="mir-override-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            (src / "reports").mkdir(parents=True)
+            (src / "secrets").mkdir(parents=True)
+
+            (src / "reports" / "2026-12-06.md").write_text(
+                "# Daily note\nRegular prose overridden to sensitive.\n",
+                encoding="utf-8",
+            )
+            (src / "reports" / "public.md").write_text(
+                "# Public summary\nExplicitly allowed normal file.\n",
+                encoding="utf-8",
+            )
+            (src / "reports" / "tie.md").write_text(
+                "# Tie note\nExact same path in both lists must fail closed.\n",
+                encoding="utf-8",
+            )
+            (src / "secrets" / "keys.md").write_text(
+                "# Keys\nHard locked secret file.\n",
+                encoding="utf-8",
+            )
+
+            # Case A: broad reports/** in allowlist + exact reports/2026-12-06.md in additions
+            # plus exact tie.md in both -> both 2026-12-06.md and tie.md are STRICT, public.md is normal.
+            cfg_a = ProjectMirrorConfig(
+                project_id="override-a",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=("reports/**", "reports/tie.md", "secrets/keys.md"),
+                strict_additions=("reports/2026-12-06.md", "reports/tie.md"),
+            )
+            sync_project_mirror(cfg_a)
+            store_a = ProjectPseudonymStore.load(st, "override-a")
+            self.assertTrue(store_a.file_manifest["reports/2026-12-06.md"]["excluded_strict"])
+            self.assertEqual(store_a.file_manifest["reports/2026-12-06.md"]["strict_reason"], "manual_sensitive")
+            self.assertTrue(store_a.file_manifest["reports/tie.md"]["excluded_strict"])
+            self.assertFalse(store_a.file_manifest["reports/public.md"]["excluded_strict"])
+            self.assertTrue(store_a.file_manifest["secrets/keys.md"]["excluded_strict"])
+            self.assertEqual(store_a.file_manifest["secrets/keys.md"]["strict_reason"], "hard_secret")
+
+            # Case B: broad reports/** in additions + exact reports/public.md in allowlist
+            # -> public.md is normal, 2026-12-06.md is STRICT.
+            cfg_b = ProjectMirrorConfig(
+                project_id="override-a",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=("reports/public.md",),
+                strict_additions=("reports/**",),
+            )
+            sync_project_mirror(cfg_b)
+            store_b = ProjectPseudonymStore.load(st, "override-a")
+            self.assertFalse(store_b.file_manifest["reports/public.md"]["excluded_strict"])
+            self.assertTrue(store_b.file_manifest["reports/2026-12-06.md"]["excluded_strict"])
+            self.assertEqual(store_b.file_manifest["reports/2026-12-06.md"]["strict_reason"], "manual_sensitive")
+
+    def test_compute_policy_fingerprint_v22_compat_and_strict_additions_invalidation(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory(prefix="mir-fp-v22-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+
+            cfg_empty = ProjectMirrorConfig(
+                project_id="fp-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=("notes/a.md",),
+                strict_additions=(),
+            )
+            legacy_v22_payload = {
+                "profile": cfg_empty.profile,
+                "airlock_mode": cfg_empty.airlock_mode,
+                "exclude_strict": bool(cfg_empty.exclude_strict),
+                "strict_allowlist": sorted(cfg_empty.strict_allowlist),
+                "strict_stub_text": cfg_empty.strict_stub_text,
+                "custom_strip_terms": sorted(cfg_empty.custom_strip_terms),
+                "disabled_mask_labels": sorted(cfg_empty.disabled_mask_labels),
+                "permanent_strip_labels": sorted(cfg_empty.permanent_strip_labels),
+                "extra_exclude_globs": sorted(cfg_empty.extra_exclude_globs),
+            }
+            expected_legacy_fp = hashlib.sha256(
+                json.dumps(legacy_v22_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+
+            fp_empty = masked_mirror._compute_policy_fingerprint(cfg_empty)
+            self.assertEqual(fp_empty, expected_legacy_fp)
+
+            cfg_with_add = ProjectMirrorConfig(
+                project_id="fp-test",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=True,
+                strict_allowlist=("notes/a.md",),
+                strict_additions=("notes/x.md",),
+            )
+            fp_with_add = masked_mirror._compute_policy_fingerprint(cfg_with_add)
+            self.assertNotEqual(fp_with_add, fp_empty)
+
+    def test_read_regular_file_and_mode_nofollow_rejects_fifo_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable on this platform")
+        with tempfile.TemporaryDirectory(prefix="mir-fifo-") as td:
+            fifo_path = Path(td) / "pipe.md"
+            os.mkfifo(fifo_path)
+            with self.assertRaises(MirrorSecurityError):
+                masked_mirror._read_regular_file_and_mode_nofollow(fifo_path, label="fifo test")
 
 
 if __name__ == "__main__":
