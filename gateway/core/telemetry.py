@@ -109,6 +109,11 @@ _FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset({
     "completion",
     "text",
     "body",
+    "arguments",
+    "restored_arguments_json",
+    "restored_input_dict",
+    "raw_image_data_uri",
+    "extracted_text",
     "authorization",
     "api_key",
     "apikey",
@@ -135,6 +140,8 @@ _ENTITY_COUNT_MAP_KEYS: frozenset[str] = frozenset({
 })
 _SAFE_ENTITY_LABEL_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _STRICT_ENTITY_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_SAFE_TOOL_DECISION_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+MAX_TOOL_DECISIONS_PER_EVENT = 64
 
 
 class TelemetryError(CoreGatewayError):
@@ -229,6 +236,87 @@ def _sanitize_entity_count_map(value: Mapping[str, Any]) -> dict[str, int]:
     return out
 
 
+def _coerce_nonneg_int(value: Any, *, field_name: str = "count", strict: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        if strict:
+            raise ContractValidationError(f"{field_name} must be a non-negative integer.")
+        return 0
+    return value
+
+
+def sanitize_tool_sink_decisions(value: Any) -> dict[str, int]:
+    """Sanitize a metadata-only map of tool-sink decision enum counts (ZERO raw args/PII)."""
+    if not isinstance(value, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in value.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            continue
+        code = k.strip().lower()
+        if not code or not _SAFE_TOOL_DECISION_RE.fullmatch(code):
+            continue
+        if v > 0:
+            out[code] = out.get(code, 0) + v
+    return out
+
+
+def sanitize_tool_decisions(
+    raw: Any,
+    *,
+    max_items: int = MAX_TOOL_DECISIONS_PER_EVENT,
+) -> list[dict[str, Any]]:
+    """Sanitize a sequence of `ToolRestoreDecision.to_audit_dict()` records (ZERO raw args/PII)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[:max_items]:
+        if not isinstance(item, Mapping):
+            continue
+        tool_name = sanitize_audit_text(str(item.get("tool_name") or ""), max_length=96).strip()
+        if not tool_name:
+            continue
+        if "_REDACTED]" in tool_name:
+            tool_name = "redacted_tool"
+        canon_raw = sanitize_audit_text(
+            str(item.get("canonical_tool_name") or tool_name), max_length=96
+        ).strip().lower()
+        if not canon_raw or "_REDACTED]" in canon_raw:
+            canon_raw = "redacted_tool"
+        sink_raw = str(item.get("sink_policy") or "").strip().lower()
+        sink_policy = "full" if sink_raw == "full" else "none"
+        dec_raw = str(item.get("decision") or "").strip().lower()
+        decision = dec_raw if _SAFE_TOOL_DECISION_RE.fullmatch(dec_raw) else "unknown"
+        restored_count = _coerce_nonneg_int(item.get("restored_count", 0))
+        blocked_count = _coerce_nonneg_int(item.get("blocked_count", 0))
+        mcp_raw = item.get("mcp_server")
+        mcp_server: str | None = None
+        if isinstance(mcp_raw, str) and mcp_raw.strip():
+            cleaned_mcp = sanitize_audit_text(mcp_raw, max_length=64).strip()
+            if cleaned_mcp and "_REDACTED]" not in cleaned_mcp:
+                mcp_server = cleaned_mcp
+        rule_raw = item.get("matched_rule")
+        matched_rule: str | None = None
+        if isinstance(rule_raw, str) and rule_raw.strip():
+            cleaned_rule = sanitize_audit_text(rule_raw, max_length=64).strip()
+            if cleaned_rule and "_REDACTED]" not in cleaned_rule:
+                matched_rule = cleaned_rule
+        out.append(
+            {
+                "tool_name": tool_name,
+                "canonical_tool_name": canon_raw,
+                "sink_policy": sink_policy,
+                "decision": decision,
+                "restored_count": restored_count,
+                "blocked_count": blocked_count,
+                "mcp_server": mcp_server,
+                "matched_rule": matched_rule,
+            }
+        )
+    return out
+
+
 def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
     if depth > 4:
         return "[TRUNCATED]"
@@ -246,6 +334,12 @@ def _sanitize_metadata_value(value: Any, *, depth: int = 0) -> Any:
                 continue
             if key_norm in _ENTITY_COUNT_MAP_KEYS and isinstance(v, Mapping):
                 out[k.strip()] = _sanitize_entity_count_map(v)
+                continue
+            if key_norm == "tool_sink_decisions":
+                out[k.strip()] = sanitize_tool_sink_decisions(v)
+                continue
+            if key_norm == "tool_decisions":
+                out[k.strip()] = sanitize_tool_decisions(v)
                 continue
             out[k.strip()] = _sanitize_metadata_value(v, depth=depth + 1)
         return out
@@ -531,10 +625,21 @@ def serialize_audit_entry(
     provider_ids: Sequence[str] = (),
     error_code: str | None = None,
     leaves_machine_summary: str | None = None,
+    tool_calls_total: int = 0,
+    tool_calls_restored: int = 0,
+    tool_calls_kept_masked: int = 0,
+    tool_sink_decisions: Mapping[str, int] | None = None,
+    images_processed_local: int = 0,
 ) -> dict[str, Any]:
     """Convert a `GatewayAuditRecord` into a strictly sanitized disk/API metadata dict."""
     if not isinstance(audit_record, GatewayAuditRecord):
         raise ContractValidationError("audit_record must be a GatewayAuditRecord instance.")
+
+    eff_tool_total = _coerce_nonneg_int(tool_calls_total, field_name="tool_calls_total", strict=True)
+    eff_tool_restored = _coerce_nonneg_int(tool_calls_restored, field_name="tool_calls_restored", strict=True)
+    eff_tool_kept = _coerce_nonneg_int(tool_calls_kept_masked, field_name="tool_calls_kept_masked", strict=True)
+    eff_images_local = _coerce_nonneg_int(images_processed_local, field_name="images_processed_local", strict=True)
+    eff_sink_decisions = sanitize_tool_sink_decisions(tool_sink_decisions)
 
     clean_providers = _extract_provider_ids(audit_record, provider_ids)
     clean_error_code = sanitize_error_code(error_code)
@@ -562,6 +667,26 @@ def serialize_audit_entry(
         _sanitize_metadata_value(dict(entry))
         for entry in audit_record.provider_calls_metadata
     ]
+    # Also accept metadata fallback from provider_calls_metadata when caller omitted explicit kwargs.
+    has_explicit_total = eff_tool_total > 0
+    has_explicit_restored = eff_tool_restored > 0
+    has_explicit_kept_masked = eff_tool_kept > 0
+    has_explicit_images_local = eff_images_local > 0
+    has_explicit_sink_decisions = bool(eff_sink_decisions)
+    for call_meta in clean_calls:
+        if not isinstance(call_meta, Mapping):
+            continue
+        if not has_explicit_total:
+            eff_tool_total += _coerce_nonneg_int(call_meta.get("tool_calls_total", 0))
+        if not has_explicit_restored:
+            eff_tool_restored += _coerce_nonneg_int(call_meta.get("tool_calls_restored", 0))
+        if not has_explicit_kept_masked:
+            eff_tool_kept += _coerce_nonneg_int(call_meta.get("tool_calls_kept_masked", 0))
+        if not has_explicit_images_local:
+            eff_images_local += _coerce_nonneg_int(call_meta.get("images_processed_local", 0))
+        if not has_explicit_sink_decisions and isinstance(call_meta.get("tool_sink_decisions"), Mapping):
+            for dec_k, dec_v in sanitize_tool_sink_decisions(call_meta.get("tool_sink_decisions")).items():
+                eff_sink_decisions[dec_k] = eff_sink_decisions.get(dec_k, 0) + dec_v
 
     clean_selected_model = (
         sanitize_audit_text(audit_record.routing.selected_model, max_length=96)
@@ -615,6 +740,11 @@ def serialize_audit_entry(
         "error_code": clean_error_code,
         "leak_guard_passed": audit_record.leak_guard_passed,
         "warnings": clean_warnings,
+        "tool_calls_total": eff_tool_total,
+        "tool_calls_restored": eff_tool_restored,
+        "tool_calls_kept_masked": eff_tool_kept,
+        "tool_sink_decisions": eff_sink_decisions,
+        "images_processed_local": eff_images_local,
         "provider_calls_metadata": clean_calls,
         "routing": routing_dict,
     }
@@ -641,6 +771,11 @@ class AuditLedger:
         provider_ids: Sequence[str] = (),
         error_code: str | None = None,
         leaves_machine_summary: str | None = None,
+        tool_calls_total: int = 0,
+        tool_calls_restored: int = 0,
+        tool_calls_kept_masked: int = 0,
+        tool_sink_decisions: Mapping[str, int] | None = None,
+        images_processed_local: int = 0,
     ) -> dict[str, Any]:
         """Validate, sanitize, and append one `GatewayAuditRecord` to the `0600` JSONL ledger."""
         entry = serialize_audit_entry(
@@ -648,6 +783,11 @@ class AuditLedger:
             provider_ids=provider_ids,
             error_code=error_code,
             leaves_machine_summary=leaves_machine_summary,
+            tool_calls_total=tool_calls_total,
+            tool_calls_restored=tool_calls_restored,
+            tool_calls_kept_masked=tool_calls_kept_masked,
+            tool_sink_decisions=tool_sink_decisions,
+            images_processed_local=images_processed_local,
         )
         line_bytes = (
             json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
@@ -703,6 +843,11 @@ class AuditLedger:
         provider_ids: Sequence[str] = (),
         error_code: str | None = None,
         leaves_machine_summary: str | None = None,
+        tool_calls_total: int = 0,
+        tool_calls_restored: int = 0,
+        tool_calls_kept_masked: int = 0,
+        tool_sink_decisions: Mapping[str, int] | None = None,
+        images_processed_local: int = 0,
     ) -> dict[str, Any]:
         """Alias for `record()`."""
         return self.record(
@@ -710,6 +855,11 @@ class AuditLedger:
             provider_ids=provider_ids,
             error_code=error_code,
             leaves_machine_summary=leaves_machine_summary,
+            tool_calls_total=tool_calls_total,
+            tool_calls_restored=tool_calls_restored,
+            tool_calls_kept_masked=tool_calls_kept_masked,
+            tool_sink_decisions=tool_sink_decisions,
+            images_processed_local=images_processed_local,
         )
 
     def _read_all_entries(self) -> list[dict[str, Any]]:
@@ -769,6 +919,11 @@ class AuditLedger:
             # Belt-and-suspenders strip on read so no forbidden payload key can ever surface.
             sanitized = _sanitize_metadata_value(parsed)
             if isinstance(sanitized, dict):
+                sanitized.setdefault("tool_calls_total", 0)
+                sanitized.setdefault("tool_calls_restored", 0)
+                sanitized.setdefault("tool_calls_kept_masked", 0)
+                sanitized.setdefault("tool_sink_decisions", {})
+                sanitized.setdefault("images_processed_local", 0)
                 entries.append(sanitized)
         return entries
 
@@ -780,6 +935,7 @@ class AuditLedger:
         by_status: dict[str, int] = {}
         by_provider: dict[str, int] = {}
         entities_masked_by_type: dict[str, int] = {}
+        tool_sink_decisions_totals: dict[str, int] = {}
 
         total_bytes_outbound = 0
         zero_egress_requests = 0
@@ -788,6 +944,10 @@ class AuditLedger:
         total_actual_cost = 0.0
         blocked_requests = 0
         error_requests = 0
+        tool_calls_total = 0
+        tool_calls_restored = 0
+        tool_calls_kept_masked = 0
+        images_processed_local = 0
 
         for item in entries:
             tier = str(item.get("selected_tier") or "unknown")
@@ -831,6 +991,13 @@ class AuditLedger:
                         entities_masked_by_type[etype] = entities_masked_by_type.get(etype, 0) + count
                         total_entities_masked += count
 
+            tool_calls_total += _coerce_nonneg_int(item.get("tool_calls_total", 0))
+            tool_calls_restored += _coerce_nonneg_int(item.get("tool_calls_restored", 0))
+            tool_calls_kept_masked += _coerce_nonneg_int(item.get("tool_calls_kept_masked", 0))
+            images_processed_local += _coerce_nonneg_int(item.get("images_processed_local", 0))
+            for dec_k, dec_v in sanitize_tool_sink_decisions(item.get("tool_sink_decisions")).items():
+                tool_sink_decisions_totals[dec_k] = tool_sink_decisions_totals.get(dec_k, 0) + dec_v
+
         return {
             "schema_version": AUDIT_SCHEMA_VERSION,
             "total_requests": len(entries),
@@ -842,6 +1009,11 @@ class AuditLedger:
             "entities_masked_by_type": entities_masked_by_type,
             "total_estimated_cost_usd": round(total_estimated_cost, 6),
             "total_actual_cost_usd": round(total_actual_cost, 6),
+            "tool_calls_total": tool_calls_total,
+            "tool_calls_restored": tool_calls_restored,
+            "tool_calls_kept_masked": tool_calls_kept_masked,
+            "tool_sink_decisions": tool_sink_decisions_totals,
+            "images_processed_local": images_processed_local,
             "by_tier": by_tier,
             "by_preset": by_preset,
             "by_sensitivity": by_sensitivity,
@@ -967,6 +1139,8 @@ class LocalShieldEvent:
     hidden_items: tuple[LocalHiddenItem, ...] = ()
     event_id: str = ""
     timestamp: str = ""
+    tool_decisions: tuple[dict[str, Any], ...] = ()
+    images_processed_local: int = 0
 
     def __post_init__(self) -> None:
         prod = str(self.product or "").strip().lower()
@@ -1020,6 +1194,22 @@ class LocalShieldEvent:
                 )
         object.__setattr__(self, "hidden_items", tuple(coerced))
 
+        if not isinstance(self.tool_decisions, (tuple, list)):
+            raise ContractValidationError("LocalShieldEvent.tool_decisions must be a sequence.")
+        object.__setattr__(
+            self,
+            "tool_decisions",
+            tuple(sanitize_tool_decisions(self.tool_decisions)),
+        )
+        if (
+            isinstance(self.images_processed_local, bool)
+            or not isinstance(self.images_processed_local, int)
+            or self.images_processed_local < 0
+        ):
+            raise ContractValidationError(
+                "LocalShieldEvent.images_processed_local must be a non-negative integer."
+            )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "event_id": self.event_id,
@@ -1029,6 +1219,8 @@ class LocalShieldEvent:
             "model": self.model,
             "bytes_outbound": self.bytes_outbound,
             "hidden_items": [item.to_dict() for item in self.hidden_items],
+            "tool_decisions": [dict(d) for d in self.tool_decisions],
+            "images_processed_local": self.images_processed_local,
         }
 
     @classmethod
@@ -1043,6 +1235,8 @@ class LocalShieldEvent:
             model=str(data.get("model") or ""),
             bytes_outbound=data.get("bytes_outbound", 0),
             hidden_items=tuple(data.get("hidden_items") or ()),
+            tool_decisions=tuple(data.get("tool_decisions") or ()),
+            images_processed_local=data.get("images_processed_local", 0),
         )
 
 
@@ -1228,6 +1422,8 @@ class LocalShieldEventLog:
         hidden_items: Sequence[LocalHiddenItem | Mapping[str, Any]] = (),
         event_id: str = "",
         timestamp: str = "",
+        tool_decisions: Sequence[Mapping[str, Any]] = (),
+        images_processed_local: int = 0,
     ) -> dict[str, Any]:
         """Append one local-only vivid shield event to the ring buffer."""
         if event is not None:
@@ -1248,6 +1444,8 @@ class LocalShieldEventLog:
                 hidden_items=tuple(hidden_items),
                 event_id=event_id,
                 timestamp=timestamp,
+                tool_decisions=tuple(tool_decisions),
+                images_processed_local=images_processed_local,
             )
 
         with self._lock:
@@ -1266,6 +1464,8 @@ class LocalShieldEventLog:
         hidden_items: Sequence[LocalHiddenItem | Mapping[str, Any]] = (),
         event_id: str = "",
         timestamp: str = "",
+        tool_decisions: Sequence[Mapping[str, Any]] = (),
+        images_processed_local: int = 0,
     ) -> dict[str, Any]:
         """Alias for `record()`."""
         return self.record(
@@ -1277,6 +1477,8 @@ class LocalShieldEventLog:
             hidden_items=hidden_items,
             event_id=event_id,
             timestamp=timestamp,
+            tool_decisions=tool_decisions,
+            images_processed_local=images_processed_local,
         )
 
     def snapshot(
@@ -1327,6 +1529,7 @@ __all__ = [
     "MAX_HIDDEN_ITEMS_PER_EVENT",
     "MAX_RECENT_LIMIT",
     "MAX_SHIELD_RING_EVENTS",
+    "MAX_TOOL_DECISIONS_PER_EVENT",
     "ShieldProduct",
     "TelemetryError",
     "TelemetrySecurityError",
@@ -1340,6 +1543,8 @@ __all__ = [
     "reject_symlinks",
     "sanitize_audit_text",
     "sanitize_error_code",
+    "sanitize_tool_decisions",
+    "sanitize_tool_sink_decisions",
     "serialize_audit_entry",
     "utc_now_iso",
 ]

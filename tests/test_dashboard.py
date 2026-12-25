@@ -2845,6 +2845,108 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertNotIn("private-vault-alpha", serialized)
         self.assertNotIn("nested-secret-repo", serialized)
 
+    def test_tool_call_and_local_image_kpis_activity_ui_and_docs_csp_node_check(self) -> None:
+        # 1. compute_dashboard_analytics aggregates tool-call & local-image KPIs cleanly.
+        entries = [
+            {
+                "schema_version": AUDIT_SCHEMA_VERSION,
+                "trace_id": "tr_tool_ui_1",
+                "timestamp": "2026-12-25T10:00:00Z",
+                "status": "ok",
+                "selected_tier": "tier3a_airlock",
+                "preset": "safe-frontier",
+                "sensitivity": "high",
+                "bytes_outbound": 640,
+                "leak_guard_passed": True,
+                "entities_masked_counts": {"PERSON": 2},
+                "tool_calls_total": 3,
+                "tool_calls_restored": 2,
+                "tool_calls_kept_masked": 1,
+                "tool_sink_decisions": {"restored": 2, "kept_masked_network_guard": 1},
+                "images_processed_local": 1,
+                "tool_decisions": [
+                    {
+                        "tool_name": "Read",
+                        "canonical_tool_name": "read",
+                        "sink_policy": "full",
+                        "decision": "restored",
+                        "restored_count": 1,
+                        "blocked_count": 0,
+                        "arguments": "MUST_BE_STRIPPED_FROM_DASHBOARD",
+                    },
+                    {
+                        "tool_name": "WebFetch",
+                        "canonical_tool_name": "webfetch",
+                        "sink_policy": "none",
+                        "decision": "kept_masked_network_guard",
+                        "restored_count": 0,
+                        "blocked_count": 1,
+                    },
+                ],
+            }
+        ]
+        analytics = compute_dashboard_analytics(entries)
+        kpis = analytics["kpis"]
+        self.assertEqual(kpis["tool_calls_total"], 3)
+        self.assertEqual(kpis["tool_calls_restored"], 2)
+        self.assertEqual(kpis["tool_calls_kept_masked"], 1)
+        self.assertEqual(kpis["images_processed_local"], 1)
+        self.assertEqual(
+            analytics["tool_sink_decisions"],
+            {"restored": 2, "kept_masked_network_guard": 1},
+        )
+        ev0 = analytics["recent_events"][0]
+        self.assertEqual(ev0["tool_calls_restored"], 2)
+        self.assertEqual(ev0["tool_calls_kept_masked"], 1)
+        self.assertEqual(ev0["images_processed_local"], 1)
+        self.assertEqual(len(ev0["tool_decisions"]), 2)
+        self.assertNotIn("MUST_BE_STRIPPED_FROM_DASHBOARD", json.dumps(analytics))
+
+        # 2. Activity UI JS helpers format crisp pills & safe per-tool badges via el()/textContent only.
+        self.assertNotIn("innerHTML", _DASHBOARD_JS)
+        if shutil.which("node"):
+            helper_js = _js_block("var TOOL_DECISION_WORDS =", "// One request in one shape")
+            script = "\n".join(
+                [
+                    'const assert = require("assert");',
+                    "function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key); }",
+                    "function fmtNum(n) { return String(Number(n || 0)); }",
+                    "function plural(n, one, many) { return fmtNum(n) + ' ' + (Number(n) === 1 ? one : many); }",
+                    "function el(tag, attrs, kids) { return { tag, attrs: attrs || {}, kids: kids || [] }; }",
+                    helper_js,
+                    'assert.strictEqual(toolRestoreSummary({ toolCallsTotal: 3, toolCallsRestored: 2, toolCallsKeptMasked: 1 }), "2 tool calls restored \\u00b7 1 kept masked");',
+                    'assert.strictEqual(toolRestoreSummary({ tool_calls_total: 1, tool_calls_kept_masked: 1 }), "1 tool call kept masked");',
+                    'assert.strictEqual(localImageSummary(1), "1 local image OCR");',
+                    'assert.strictEqual(localImageSummary(2), "2 local images OCR");',
+                    'assert.strictEqual(toolDecisionLabel("kept_masked_network_guard"), "kept masked (network guard)");',
+                    'assert.strictEqual(toolDecisionLabel("toString"), "toString");',
+                    'const tags = toolDecisionTags([{ tool_name: "WebFetch", decision: "kept_masked_network_guard" }, { tool_name: "Read", decision: "restored" }]);',
+                    'assert.strictEqual(tags[0].attrs.text, "WebFetch: kept masked (network guard)");',
+                    'assert.strictEqual(tags[0].attrs.class, "etag perm");',
+                    'assert.strictEqual(tags[1].attrs.text, "Read: restored");',
+                    'assert.strictEqual(tags[1].attrs.class, "etag rev");',
+                ]
+            )
+            res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 3. Published docs/dashboard.html CSP SHA-256 parity + `node --check` on extracted inline script!
+        published = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        expected_csp = dashboard_csp_header()
+        self.assertIn(html.escape(expected_csp, quote=True), published)
+        m = re.search(r"<script>([\s\S]*)</script>\s*</body>", published)
+        self.assertIsNotNone(m)
+        assert m is not None
+        inline_js = m.group(1)
+        actual_hash = base64.b64encode(hashlib.sha256(inline_js.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"'sha256-{actual_hash}'", expected_csp)
+        if shutil.which("node"):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as tf:
+                tf.write(inline_js)
+                tf.flush()
+                chk = subprocess.run(["node", "--check", tf.name], capture_output=True, text=True, check=False)
+                self.assertEqual(chk.returncode, 0, chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

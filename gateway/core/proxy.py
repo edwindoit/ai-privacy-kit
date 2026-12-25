@@ -175,6 +175,30 @@ from .telemetry import (
     reject_symlinks,
     sanitize_audit_text,
     sanitize_error_code,
+    sanitize_tool_decisions,
+    sanitize_tool_sink_decisions,
+)
+from .tool_restore import (
+    AnthropicToolCallStreamBuffer,
+    ImagePolicyBlockedError,
+    MaskedProtocolRequest,
+    OpenAIToolCallStreamBuffer,
+    ToolProtocolError,
+    ToolRestoreDecision,
+    ToolSinkPolicy,
+    decode_bounded_base64_image,
+    mask_anthropic_request_content,
+    mask_openai_request_content,
+    parse_image_data_uri,
+    restore_tool_call_arguments,
+)
+from .vision_reader import (
+    ImagePolicyMode,
+    ImageReadResult,
+    LocalVisionReader,
+    VisionReaderConfig,
+    VisionSecurityError,
+    parse_image_policy_mode,
 )
 
 
@@ -2099,18 +2123,22 @@ class UpstreamRequest:
     protocol: Literal["openai", "anthropic"]
     request_id: str
     model: str
-    messages: tuple[dict[str, str], ...]
+    messages: tuple[dict[str, Any], ...]
     system: str | None
     stream: bool
     max_tokens: int | None
     decision: RoutingDecision
     extra_params: dict[str, Any] = field(default_factory=dict)
     session_id: str | None = None
+    tools: tuple[dict[str, Any], ...] = ()
+    tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
+    raw_system: Any = None
 
 
 @dataclass
 class UpstreamResult:
-    """Result returned by an upstream dispatcher (non-streaming text or streaming deltas)."""
+    """Result returned by an upstream dispatcher (non-streaming text/tools or streaming deltas)."""
 
     provider_id: str
     model: str
@@ -2124,6 +2152,8 @@ class UpstreamResult:
     bytes_outbound: int | None = None
     cost_already_committed: bool = False
     exact_cost_settled: bool = False
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    content_blocks: tuple[dict[str, Any], ...] = ()
 
 
 @runtime_checkable
@@ -2268,12 +2298,13 @@ def _commit_reservation_safe(
         return settled, exc
 
 
-def _iter_openai_sse_text_chunks(
+def _iter_openai_sse_events(
     resp: Any,
     *,
     max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
     max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
-) -> Iterator[str]:
+) -> Iterator[dict[str, Any]]:
+    """Yield parsed OpenAI SSE chunk dicts (text, tool_calls, usage, finish_reason)."""
     current_event: str | None = None
     saw_done = False
     try:
@@ -2307,13 +2338,7 @@ def _iter_openai_sse_text_chunks(
                 continue
             if evt.get("type") == "error" or ("error" in evt and evt["error"] is not None):
                 raise UpstreamDispatchError("Upstream OpenAI SSE stream emitted an error frame.")
-            choices = evt.get("choices")
-            if isinstance(choices, list) and choices:
-                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
-                if isinstance(delta, dict):
-                    content = delta.get("content")
-                    if isinstance(content, str) and content:
-                        yield content
+            yield evt
         if not saw_done:
             raise UpstreamDispatchError(
                 "Upstream OpenAI SSE stream ended prematurely before terminal event."
@@ -2325,12 +2350,35 @@ def _iter_openai_sse_text_chunks(
             pass
 
 
-def _iter_anthropic_sse_text_chunks(
+def _iter_openai_sse_text_chunks(
     resp: Any,
     *,
     max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
     max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[str]:
+    inner = _iter_openai_sse_events(
+        resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
+    )
+    try:
+        for evt in inner:
+            choices = evt.get("choices")
+            if isinstance(choices, list) and choices:
+                delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        yield content
+    finally:
+        inner.close()
+
+
+def _iter_anthropic_sse_events(
+    resp: Any,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
+    max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
+) -> Iterator[dict[str, Any]]:
+    """Yield parsed Anthropic SSE event dicts (text, tool_use, thinking, message_delta, etc.)."""
     current_event: str | None = None
     saw_message_stop = False
     try:
@@ -2364,8 +2412,32 @@ def _iter_anthropic_sse_text_chunks(
                 raise UpstreamDispatchError("Upstream Anthropic SSE stream emitted an error frame.")
             if evt_type == "message_stop" or current_event == "message_stop":
                 saw_message_stop = True
+                yield evt
                 break
-            if evt_type == "content_block_delta":
+            yield evt
+        if not saw_message_stop:
+            raise UpstreamDispatchError(
+                "Upstream Anthropic SSE stream ended prematurely before terminal event."
+            )
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def _iter_anthropic_sse_text_chunks(
+    resp: Any,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES,
+    max_stream_bytes: int = DEFAULT_MAX_SSE_STREAM_BYTES,
+) -> Iterator[tuple[int, str]]:
+    inner = _iter_anthropic_sse_events(
+        resp, max_line_bytes=max_line_bytes, max_stream_bytes=max_stream_bytes
+    )
+    try:
+        for evt in inner:
+            if evt.get("type") == "content_block_delta":
                 idx = evt.get("index", 0)
                 delta = evt.get("delta")
                 if (
@@ -2377,15 +2449,8 @@ def _iter_anthropic_sse_text_chunks(
                     text = delta.get("text")
                     if isinstance(text, str) and text:
                         yield (idx, text)
-        if not saw_message_stop:
-            raise UpstreamDispatchError(
-                "Upstream Anthropic SSE stream ended prematurely before terminal event."
-            )
     finally:
-        try:
-            resp.close()
-        except Exception:
-            pass
+        inner.close()
 
 
 class HttpUpstreamDispatcher:
@@ -2427,18 +2492,24 @@ class HttpUpstreamDispatcher:
             payload: dict[str, Any] = {
                 "model": target_model,
                 "max_tokens": request.max_tokens or 1024,
-                "messages": [dict(m) for m in request.messages],
+                "messages": [copy.deepcopy(m) for m in request.messages],
                 "stream": request.stream,
             }
-            if request.system:
+            if request.raw_system is not None:
+                payload["system"] = copy.deepcopy(request.raw_system)
+            elif request.system:
                 payload["system"] = request.system
+            if request.tools:
+                payload["tools"] = [copy.deepcopy(t) for t in request.tools]
+            if request.tool_choice is not None:
+                payload["tool_choice"] = copy.deepcopy(request.tool_choice)
         else:
             if endpoint.api_key:
                 headers["Authorization"] = f"Bearer {endpoint.api_key}"
-            msgs: list[dict[str, str]] = []
+            msgs: list[dict[str, Any]] = []
             if request.system:
                 msgs.append({"role": "system", "content": request.system})
-            msgs.extend(dict(m) for m in request.messages)
+            msgs.extend(copy.deepcopy(m) for m in request.messages)
             payload = {
                 "model": target_model,
                 "messages": msgs,
@@ -2446,6 +2517,12 @@ class HttpUpstreamDispatcher:
             }
             if request.max_tokens is not None:
                 payload["max_tokens"] = request.max_tokens
+            if request.tools:
+                payload["tools"] = [copy.deepcopy(t) for t in request.tools]
+            if request.tool_choice is not None:
+                payload["tool_choice"] = copy.deepcopy(request.tool_choice)
+            if request.parallel_tool_calls is not None:
+                payload["parallel_tool_calls"] = request.parallel_tool_calls
 
         for param_key in ("temperature", "top_p"):
             if param_key in request.extra_params:
@@ -2474,19 +2551,35 @@ class HttpUpstreamDispatcher:
             raise UpstreamUnavailableError(f"Upstream {endpoint.provider_id} unreachable: {exc}") from exc
 
         if request.stream:
-            chunk_iter = (
-                _iter_anthropic_sse_text_chunks(
-                    resp,
-                    max_line_bytes=endpoint.max_sse_line_bytes,
-                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+            same_protocol = endpoint.protocol == request.protocol
+            if endpoint.protocol == "anthropic":
+                chunk_iter: Iterator[Any] = (
+                    _iter_anthropic_sse_events(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
+                    if same_protocol
+                    else _iter_anthropic_sse_text_chunks(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
                 )
-                if endpoint.protocol == "anthropic"
-                else _iter_openai_sse_text_chunks(
-                    resp,
-                    max_line_bytes=endpoint.max_sse_line_bytes,
-                    max_stream_bytes=endpoint.max_sse_stream_bytes,
+            else:
+                chunk_iter = (
+                    _iter_openai_sse_events(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
+                    if same_protocol
+                    else _iter_openai_sse_text_chunks(
+                        resp,
+                        max_line_bytes=endpoint.max_sse_line_bytes,
+                        max_stream_bytes=endpoint.max_sse_stream_bytes,
+                    )
                 )
-            )
             return UpstreamResult(
                 provider_id=endpoint.provider_id,
                 model=target_model,
@@ -2511,17 +2604,23 @@ class HttpUpstreamDispatcher:
             raise UpstreamDispatchError("Upstream response must be a JSON object.")
 
         if endpoint.protocol == "anthropic":
-            blocks = parsed.get("content") or []
+            raw_blocks = parsed.get("content")
+            blocks_list = (
+                [copy.deepcopy(b) for b in raw_blocks if isinstance(b, dict)]
+                if isinstance(raw_blocks, list)
+                else []
+            )
             text_parts = [
                 b.get("text", "")
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                for b in blocks_list
+                if b.get("type") == "text" and isinstance(b.get("text"), str)
             ]
             usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
             return UpstreamResult(
                 provider_id=endpoint.provider_id,
                 model=str(parsed.get("model") or target_model),
                 content="".join(text_parts),
+                content_blocks=tuple(blocks_list),
                 input_tokens=_safe_nonneg_int(usage.get("input_tokens")),
                 output_tokens=_safe_nonneg_int(usage.get("output_tokens")),
                 finish_reason=str(parsed.get("stop_reason") or "end_turn"),
@@ -2529,11 +2628,16 @@ class HttpUpstreamDispatcher:
 
         choices = parsed.get("choices") or []
         content = ""
+        tool_calls_list: list[dict[str, Any]] = []
         finish_reason = "stop"
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             msg = choices[0].get("message")
-            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-                content = msg["content"]
+            if isinstance(msg, dict):
+                if isinstance(msg.get("content"), str):
+                    content = msg["content"]
+                raw_tcs = msg.get("tool_calls")
+                if isinstance(raw_tcs, list):
+                    tool_calls_list = [copy.deepcopy(tc) for tc in raw_tcs if isinstance(tc, dict)]
             if isinstance(choices[0].get("finish_reason"), str):
                 finish_reason = choices[0]["finish_reason"]
         usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
@@ -2541,6 +2645,7 @@ class HttpUpstreamDispatcher:
             provider_id=endpoint.provider_id,
             model=str(parsed.get("model") or target_model),
             content=content,
+            tool_calls=tuple(tool_calls_list),
             input_tokens=_safe_nonneg_int(usage.get("prompt_tokens")),
             output_tokens=_safe_nonneg_int(usage.get("completion_tokens")),
             finish_reason=finish_reason,
@@ -2793,7 +2898,7 @@ class _SessionStore:
         model: str,
         headers: Any = None,
         payload: Mapping[str, Any] | None = None,
-        messages: Sequence[Mapping[str, str]] = (),
+        messages: Sequence[Mapping[str, Any]] = (),
         system_text: str | None = None,
     ) -> str | None:
         """Derive a process-ephemeral opaque session key for single-conversation cache stability.
@@ -2860,7 +2965,7 @@ class _SessionStore:
             sys_parts.append(system_text)
         for msg in messages:
             role = msg.get("role")
-            content = str(msg.get("content") or "")
+            content = _extract_plain_text_from_content(msg.get("content"))
             if role in ("system", "developer") and content:
                 sys_parts.append(content)
             elif role == "user":
@@ -2964,10 +3069,20 @@ class ProxyConfig:
     gliner_run_timeout_s: float = DEFAULT_GLINER_RUN_TIMEOUT_S
     token_id_mode: TokenIdMode = "session_hmac"
     max_vault_entries: int = DEFAULT_PROXY_VAULT_MAX_ENTRIES
+    vision_reader: LocalVisionReader | None = None
+    image_policy_mode: ImagePolicyMode = "strict"
+    tool_sink_policy: ToolSinkPolicy | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool.")
+        if self.vision_reader is not None and not callable(getattr(self.vision_reader, "read_image_bytes", None)):
+            raise ContractValidationError(
+                "vision_reader must be a LocalVisionReader (or provide read_image_bytes) or None."
+            )
+        object.__setattr__(self, "image_policy_mode", parse_image_policy_mode(self.image_policy_mode))
+        if self.tool_sink_policy is not None and not isinstance(self.tool_sink_policy, ToolSinkPolicy):
+            raise ContractValidationError("tool_sink_policy must be a ToolSinkPolicy instance or None.")
         if (
             isinstance(self.mirrors_cache_ttl_s, bool)
             or not isinstance(self.mirrors_cache_ttl_s, (int, float))
@@ -3027,8 +3142,94 @@ class ProxyConfig:
 
 
 # ---------------------------------------------------------------------------
-# Message Normalization & Masking Helpers
+# Message Normalization, Structured Protocol & Masking Helpers
 # ---------------------------------------------------------------------------
+
+_PROXY_MAX_JSON_DEPTH = 64
+_SAFE_PROTOCOL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_OPENAI_ALLOWED_ROLES: frozenset[str] = frozenset({"system", "developer", "user", "assistant", "tool"})
+_ANTHROPIC_ALLOWED_ROLES: frozenset[str] = frozenset({"user", "assistant"})
+_OPENAI_ALLOWED_MESSAGE_KEYS: frozenset[str] = frozenset(
+    {"role", "content", "name", "tool_calls", "tool_call_id", "refusal"}
+)
+_ANTHROPIC_ALLOWED_MESSAGE_KEYS: frozenset[str] = frozenset({"role", "content"})
+_IMAGE_POLICY_STRICTNESS: dict[ImagePolicyMode, int] = {
+    "strict": 2,
+    "balanced": 1,
+    "permissive": 0,
+}
+_ANTHROPIC_SSE_EVENT_TYPES: frozenset[str] = frozenset({
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+    "ping",
+})
+
+
+def _is_safe_protocol_id(value: Any) -> bool:
+    """Return True when ``value`` is a bounded protocol identifier matching ``^[A-Za-z0-9_.:-]{1,128}$``."""
+    return isinstance(value, str) and bool(_SAFE_PROTOCOL_ID_RE.fullmatch(value))
+
+
+def _stricter_image_policy_mode(
+    a: ImagePolicyMode,
+    b: ImagePolicyMode,
+) -> ImagePolicyMode:
+    """Return the stricter of two image privacy policy modes (strict > balanced > permissive)."""
+    return a if _IMAGE_POLICY_STRICTNESS[a] >= _IMAGE_POLICY_STRICTNESS[b] else b
+
+
+def _check_json_depth(node: Any, *, max_depth: int = _PROXY_MAX_JSON_DEPTH) -> None:
+    """Fail closed if a JSON container exceeds `_PROXY_MAX_JSON_DEPTH`."""
+    stack: list[tuple[Any, int]] = [(node, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ToolProtocolError(
+                f"JSON nesting depth exceeded maximum allowed depth ({max_depth}).",
+                error_code="json_depth_exceeded",
+                http_status=400,
+            )
+        if isinstance(cur, Mapping):
+            if depth >= max_depth and cur:
+                raise ToolProtocolError(
+                    f"JSON nesting depth exceeded maximum allowed depth ({max_depth}).",
+                    error_code="json_depth_exceeded",
+                    http_status=400,
+                )
+            for v in cur.values():
+                if isinstance(v, (Mapping, list, tuple)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, (list, tuple)):
+            if depth >= max_depth and cur:
+                raise ToolProtocolError(
+                    f"JSON nesting depth exceeded maximum allowed depth ({max_depth}).",
+                    error_code="json_depth_exceeded",
+                    http_status=400,
+                )
+            for item in cur:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
+
+
+def _extract_plain_text_from_content(raw_content: Any) -> str:
+    """Extract joined plain text from a string or structured list of text blocks."""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for blk in raw_content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, Mapping):
+                btype = blk.get("type")
+                if btype in ("text", "input_text", "output_text") and isinstance(blk.get("text"), str):
+                    parts.append(blk["text"])
+        return "\n".join(parts)
+    return ""
 
 
 def _extract_text_content(raw_content: Any, field_name: str) -> str:
@@ -3081,6 +3282,692 @@ def _normalize_messages(raw_messages: Any) -> tuple[dict[str, str], ...]:
     return tuple(normalized)
 
 
+def _collect_json_strings(node: Any, out: list[str], *, depth: int = 0) -> None:
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        raise ToolProtocolError(
+            f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
+            error_code="json_depth_exceeded",
+            http_status=400,
+        )
+    if isinstance(node, str):
+        if node.strip():
+            out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_json_strings(item, out, depth=depth + 1)
+    elif isinstance(node, Mapping):
+        for v in node.values():
+            _collect_json_strings(v, out, depth=depth + 1)
+
+
+def _extract_routing_parts_from_block(
+    block: Any,
+    out: list[str],
+    *,
+    depth: int = 0,
+    allow_opaque_thinking: bool = False,
+) -> None:
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        raise ToolProtocolError(
+            f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
+            error_code="json_depth_exceeded",
+            http_status=400,
+        )
+    if isinstance(block, str):
+        if block.strip():
+            out.append(block)
+        return
+    if not isinstance(block, Mapping):
+        return
+    btype = block.get("type")
+    if btype in ("image", "image_url", "input_image"):
+        out.append("[image]")
+        return
+    if (
+        allow_opaque_thinking
+        and btype == "redacted_thinking"
+        and isinstance(block.get("data"), str)
+        and block["data"].strip()
+    ):
+        return
+    if (
+        allow_opaque_thinking
+        and btype == "thinking"
+        and isinstance(block.get("signature"), str)
+        and block["signature"].strip()
+    ):
+        t_val = block.get("thinking")
+        if isinstance(t_val, str) and t_val.strip():
+            out.append(t_val)
+        return
+    if btype in ("text", "input_text", "output_text"):
+        txt = block.get("text")
+        if isinstance(txt, str) and txt.strip():
+            out.append(txt)
+        return
+    if btype == "refusal":
+        ref = block.get("refusal")
+        if isinstance(ref, str) and ref.strip():
+            out.append(ref)
+        return
+    if btype in ("tool_use", "server_tool_use", "mcp_tool_use"):
+        tname = block.get("name")
+        if isinstance(tname, str) and tname.strip():
+            out.append(tname)
+        if "input" in block:
+            _collect_json_strings(block.get("input"), out, depth=depth + 1)
+        return
+    if btype in ("tool_result", "mcp_tool_result"):
+        sub = block.get("content")
+        if isinstance(sub, str):
+            if sub.strip():
+                out.append(sub)
+        elif isinstance(sub, list):
+            for sub_blk in sub:
+                _extract_routing_parts_from_block(sub_blk, out, depth=depth + 1)
+        elif sub is not None:
+            _collect_json_strings(sub, out, depth=depth + 1)
+        return
+    for k, v in block.items():
+        if k in ("type", "cache_control", "id", "tool_use_id", "is_error", "source"):
+            continue
+        _collect_json_strings(v, out, depth=depth + 1)
+
+
+def _extract_routing_text_from_message(
+    msg: Mapping[str, Any],
+    *,
+    protocol: Literal["openai", "anthropic"] = "openai",
+) -> str:
+    parts: list[str] = []
+    allow_opaque_thinking = protocol == "anthropic" and msg.get("role") == "assistant"
+    content = msg.get("content")
+    if isinstance(content, str):
+        if content.strip():
+            parts.append(content)
+    elif isinstance(content, list):
+        for blk in content:
+            _extract_routing_parts_from_block(
+                blk, parts, depth=1, allow_opaque_thinking=allow_opaque_thinking
+            )
+    name = msg.get("name")
+    if isinstance(name, str) and name.strip():
+        parts.append(name)
+    refusal = msg.get("refusal")
+    if isinstance(refusal, str) and refusal.strip():
+        parts.append(refusal)
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, Mapping):
+                fn = tc.get("function")
+                if isinstance(fn, Mapping):
+                    if isinstance(fn.get("name"), str) and fn["name"].strip():
+                        parts.append(fn["name"])
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"].strip():
+                        parts.append(fn["arguments"])
+    return "\n".join(parts)
+
+
+def _is_plain_text_only_message(orig_msg: Mapping[str, Any]) -> bool:
+    """Return True when a message has only role+content and content is a list of plain text blocks."""
+    if not (set(orig_msg.keys()) <= {"role", "content"}):
+        return False
+    content = orig_msg.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    return all(
+        isinstance(blk, Mapping)
+        and set(blk.keys()) == {"type", "text"}
+        and blk.get("type") == "text"
+        and isinstance(blk.get("text"), str)
+        for blk in content
+    )
+
+
+def _validate_structured_messages(
+    raw_messages: Any,
+    protocol: Literal["openai", "anthropic"],
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise _HttpRequestError(
+            400, "invalid_request_error", "invalid_messages",
+            "Field 'messages' must be a non-empty array.",
+        )
+    _check_json_depth(raw_messages)
+    allowed_roles = _OPENAI_ALLOWED_ROLES if protocol == "openai" else _ANTHROPIC_ALLOWED_ROLES
+    allowed_keys = (
+        _OPENAI_ALLOWED_MESSAGE_KEYS if protocol == "openai" else _ANTHROPIC_ALLOWED_MESSAGE_KEYS
+    )
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_messages):
+        if not isinstance(item, dict):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_message",
+                f"messages[{idx}] must be an object.",
+            )
+        unknown_keys = set(item.keys()) - allowed_keys
+        if unknown_keys:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_message_field",
+                f"messages[{idx}] contains unsupported field(s) for protocol {protocol!r}.",
+            )
+        role = item.get("role")
+        if not isinstance(role, str) or not role.strip():
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_role",
+                f"messages[{idx}].role must be a non-empty string.",
+            )
+        role_norm = role.strip()
+        if role_norm not in allowed_roles:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_role",
+                f"messages[{idx}].role {role_norm!r} is not valid for protocol {protocol!r}.",
+            )
+        content = item.get("content")
+        has_tool_or_refusal = bool(
+            item.get("tool_calls") is not None
+            or item.get("refusal") is not None
+        )
+        if isinstance(content, str):
+            pass
+        elif isinstance(content, list):
+            for b_idx, block in enumerate(content):
+                if not isinstance(block, dict):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_content_block",
+                        f"messages[{idx}].content[{b_idx}] must be an object.",
+                    )
+        elif content is None and protocol == "openai" and has_tool_or_refusal:
+            pass
+        else:
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_content",
+                f"messages[{idx}].content must be a string or list of content blocks.",
+            )
+
+        if protocol == "openai":
+            if "name" in item and not _is_safe_protocol_id(item["name"]):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_message_field",
+                    f"messages[{idx}].name must be a safe identifier matching ^[A-Za-z0-9_.:-]{{1,128}}$.",
+                )
+            if "tool_call_id" in item and not _is_safe_protocol_id(item["tool_call_id"]):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_call_id",
+                    f"messages[{idx}].tool_call_id must be a safe identifier matching ^[A-Za-z0-9_.:-]{{1,128}}$.",
+                )
+            if "refusal" in item and item["refusal"] is not None and not isinstance(item["refusal"], str):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_message_field",
+                    f"messages[{idx}].refusal must be a string or null.",
+                )
+            if "tool_calls" in item and item["tool_calls"] is not None:
+                tcs = item["tool_calls"]
+                if not isinstance(tcs, list):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_calls",
+                        f"messages[{idx}].tool_calls must be a list of objects.",
+                    )
+                for tc_idx, tc in enumerate(tcs):
+                    if not isinstance(tc, dict):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}] must be an object.",
+                        )
+                    if set(tc.keys()) - {"id", "type", "function"}:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}] contains unsupported field(s).",
+                        )
+                    if not _is_safe_protocol_id(tc.get("id")):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].id must be a safe identifier.",
+                        )
+                    if tc.get("type") != "function":
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].type must be 'function'.",
+                        )
+                    fn = tc.get("function")
+                    if not isinstance(fn, dict) or set(fn.keys()) != {"name", "arguments"}:
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function must contain only 'name' and 'arguments'.",
+                        )
+                    if not _is_safe_protocol_id(fn.get("name")):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function.name must be a safe identifier.",
+                        )
+                    if not isinstance(fn.get("arguments"), str):
+                        raise _HttpRequestError(
+                            400, "invalid_request_error", "invalid_tool_calls",
+                            f"messages[{idx}].tool_calls[{tc_idx}].function.arguments must be a JSON string.",
+                        )
+
+        msg_copy = copy.deepcopy(item)
+        msg_copy["role"] = role_norm
+        normalized.append(msg_copy)
+    return normalized
+
+
+def _validate_structured_system(
+    raw_system: Any,
+) -> tuple[Any, str | None, bool]:
+    """Validate Anthropic `system` (str or list of block dicts).
+
+    Returns ``(copied_raw_system, joined_text_or_none, preserve_structured_list)``.
+    """
+    if raw_system is None:
+        return None, None, False
+    _check_json_depth(raw_system)
+    if isinstance(raw_system, str):
+        return raw_system, raw_system, False
+    if isinstance(raw_system, list):
+        parts: list[str] = []
+        preserve_list = False
+        for idx, block in enumerate(raw_system):
+            if not isinstance(block, dict):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_content_block",
+                    f"system[{idx}] must be an object.",
+                )
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+                if set(block.keys()) != {"type", "text"}:
+                    preserve_list = True
+            else:
+                preserve_list = True
+                _extract_routing_parts_from_block(block, parts, depth=1)
+        return copy.deepcopy(raw_system), "\n".join(parts), preserve_list
+    raise _HttpRequestError(
+        400, "invalid_request_error", "invalid_content",
+        "system must be a string or list of content blocks.",
+    )
+
+
+def _validate_tools_and_choice(
+    payload: Mapping[str, Any],
+    protocol: Literal["openai", "anthropic"],
+) -> tuple[list[dict[str, Any]], Any, bool | None]:
+    raw_tools = payload.get("tools")
+    tools: list[dict[str, Any]] = []
+    if raw_tools is not None:
+        if not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_tools",
+                "Field 'tools' must be a list of tool definition objects.",
+            )
+        _check_json_depth(raw_tools)
+        tools = copy.deepcopy(raw_tools)
+
+    raw_tool_choice = payload.get("tool_choice")
+    tool_choice: Any = None
+    if raw_tool_choice is not None:
+        _check_json_depth(raw_tool_choice)
+        if protocol == "openai":
+            if isinstance(raw_tool_choice, str):
+                if raw_tool_choice not in ("none", "auto", "required"):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "OpenAI string 'tool_choice' must be one of 'none', 'auto', or 'required'.",
+                    )
+            elif isinstance(raw_tool_choice, dict):
+                fn_obj = raw_tool_choice.get("function")
+                if (
+                    set(raw_tool_choice.keys()) != {"type", "function"}
+                    or raw_tool_choice.get("type") != "function"
+                    or not isinstance(fn_obj, dict)
+                    or set(fn_obj.keys()) != {"name"}
+                    or not _is_safe_protocol_id(fn_obj.get("name"))
+                ):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "OpenAI object 'tool_choice' must be {'type': 'function', 'function': {'name': <safe_id>}}.",
+                    )
+            else:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "OpenAI 'tool_choice' must be 'none', 'auto', 'required', or a valid function selector.",
+                )
+        else:
+            if not isinstance(raw_tool_choice, dict):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice' must be a valid tool_choice object.",
+                )
+            tc_type = raw_tool_choice.get("type")
+            if tc_type in ("auto", "any", "none"):
+                if set(raw_tool_choice.keys()) - {"type", "disable_parallel_tool_use"}:
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "Anthropic 'tool_choice' contains unsupported field(s).",
+                    )
+            elif tc_type == "tool":
+                if (
+                    set(raw_tool_choice.keys()) - {"type", "name", "disable_parallel_tool_use"}
+                    or not _is_safe_protocol_id(raw_tool_choice.get("name"))
+                ):
+                    raise _HttpRequestError(
+                        400, "invalid_request_error", "invalid_tool_choice",
+                        "Anthropic tool 'tool_choice' must specify only 'type', a safe 'name', and optional bool 'disable_parallel_tool_use'.",
+                    )
+            else:
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice.type' must be one of 'auto', 'any', 'none', or 'tool'.",
+                )
+            if "disable_parallel_tool_use" in raw_tool_choice and not isinstance(
+                raw_tool_choice["disable_parallel_tool_use"], bool
+            ):
+                raise _HttpRequestError(
+                    400, "invalid_request_error", "invalid_tool_choice",
+                    "Anthropic 'tool_choice.disable_parallel_tool_use' must be a boolean.",
+                )
+        tool_choice = copy.deepcopy(raw_tool_choice)
+
+    parallel_tool_calls: bool | None = None
+    if protocol == "openai" and "parallel_tool_calls" in payload and payload["parallel_tool_calls"] is not None:
+        raw_ptc = payload["parallel_tool_calls"]
+        if not isinstance(raw_ptc, bool):
+            raise _HttpRequestError(
+                400, "invalid_request_error", "invalid_parallel_tool_calls",
+                "Field 'parallel_tool_calls' must be a boolean.",
+            )
+        parallel_tool_calls = raw_ptc
+
+    return tools, tool_choice, parallel_tool_calls
+
+
+def _validate_images_no_ssrf(
+    messages: Sequence[Mapping[str, Any]],
+    protocol: Literal["openai", "anthropic"],
+    *,
+    raw_system: Any = None,
+) -> None:
+    """Enforce zero-SSRF image URL & base64 validation fail-closed (even on preset=local)."""
+
+    def _walk_anthropic_block(blk: Any, depth: int = 0) -> None:
+        if depth > _PROXY_MAX_JSON_DEPTH:
+            raise ToolProtocolError(
+                f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
+                error_code="json_depth_exceeded",
+                http_status=400,
+            )
+        if not isinstance(blk, Mapping):
+            return
+        btype = blk.get("type")
+        if btype == "image":
+            source = blk.get("source")
+            if not isinstance(source, Mapping):
+                raise ToolProtocolError(
+                    "Anthropic image block missing valid 'source' object.",
+                    error_code="invalid_image_data",
+                    http_status=400,
+                )
+            src_type = str(source.get("type") or "").strip().lower()
+            if src_type == "url":
+                raise ToolProtocolError(
+                    "Remote image URLs are blocked for privacy and SSRF protection.",
+                    error_code="remote_image_url_blocked",
+                    http_status=400,
+                )
+            if src_type != "base64":
+                raise ToolProtocolError(
+                    f"Unsupported Anthropic image source type {src_type!r}.",
+                    error_code="unsupported_image_source",
+                    http_status=400,
+                )
+            decode_bounded_base64_image(
+                source.get("data"),  # type: ignore[arg-type]
+                declared_mime_type=source.get("media_type") if isinstance(source.get("media_type"), str) else None,
+            )
+            return
+        if btype == "document":
+            source = blk.get("source")
+            if isinstance(source, Mapping) and str(source.get("type") or "").strip().lower() == "url":
+                raise ToolProtocolError(
+                    "Remote document URLs are blocked for privacy and SSRF protection.",
+                    error_code="remote_image_url_blocked",
+                    http_status=400,
+                )
+            return
+        source_obj = blk.get("source")
+        if isinstance(source_obj, Mapping) and str(source_obj.get("type") or "").strip().lower() == "url":
+            raise ToolProtocolError(
+                "Remote media URLs are blocked for privacy and SSRF protection.",
+                error_code="remote_image_url_blocked",
+                http_status=400,
+            )
+        nested = blk.get("content")
+        if isinstance(nested, list):
+            for sub in nested:
+                _walk_anthropic_block(sub, depth + 1)
+
+    if protocol == "anthropic" and isinstance(raw_system, list):
+        for sys_blk in raw_system:
+            _walk_anthropic_block(sys_blk, 1)
+
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        if protocol == "openai":
+            for part in content:
+                if not isinstance(part, Mapping):
+                    continue
+                if part.get("type") in ("image_url", "input_image"):
+                    img_field = part.get("image_url")
+                    if isinstance(img_field, Mapping):
+                        url_val = img_field.get("url")
+                    elif img_field is not None:
+                        url_val = img_field
+                    else:
+                        url_val = part.get("url")
+                    parse_image_data_uri(url_val)
+        else:
+            for part in content:
+                _walk_anthropic_block(part, 1)
+
+
+def _collect_wire_envelope_strings(
+    node: Any,
+    out: list[str],
+    *,
+    depth: int = 0,
+) -> None:
+    """Recursively collect EVERY string key and string value in an outbound wire structure.
+
+    Strictly collects every key/value with ZERO skips (used for ``tool_choice``,
+    ``outbound_tools``, ``outbound_system``, ``outbound_raw_system``, OpenAI messages,
+    Anthropic non-assistant messages, nested tool inputs/results, and Pass-1 tool schemas).
+    """
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        raise ToolProtocolError(
+            f"JSON nesting depth exceeded maximum allowed depth ({_PROXY_MAX_JSON_DEPTH}).",
+            error_code="json_depth_exceeded",
+            http_status=400,
+        )
+    if isinstance(node, str):
+        if node:
+            out.append(node)
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _collect_wire_envelope_strings(item, out, depth=depth + 1)
+        return
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            if isinstance(k, str) and k:
+                out.append(k)
+            _collect_wire_envelope_strings(v, out, depth=depth + 1)
+
+
+def _collect_wire_message_strings(
+    messages: Sequence[Any],
+    out: list[str],
+    *,
+    protocol: Literal["openai", "anthropic"],
+) -> None:
+    """Collect every outbound wire string across ``messages``.
+
+    Strictly collects every key/value with ZERO skips, EXCEPT when walking direct
+    top-level ``content`` block dicts of an Anthropic ``assistant`` message where
+    opaque ``redacted_thinking.data`` and valid signed ``thinking.signature`` are
+    skipped (while ``thinking.thinking``, extra fields, and nested objects remain
+    strictly audited).
+    """
+    for msg in messages:
+        if (
+            protocol != "anthropic"
+            or not isinstance(msg, Mapping)
+            or msg.get("role") != "assistant"
+        ):
+            _collect_wire_envelope_strings(msg, out, depth=1)
+            continue
+        for k, v in msg.items():
+            if isinstance(k, str) and k:
+                out.append(k)
+            if k == "content" and isinstance(v, list):
+                for blk in v:
+                    if not isinstance(blk, Mapping):
+                        _collect_wire_envelope_strings(blk, out, depth=3)
+                        continue
+                    btype = blk.get("type")
+                    is_valid_redacted = (
+                        btype == "redacted_thinking"
+                        and isinstance(blk.get("data"), str)
+                        and bool(blk["data"].strip())
+                    )
+                    is_valid_signed_thinking = (
+                        btype == "thinking"
+                        and isinstance(blk.get("signature"), str)
+                        and bool(blk["signature"].strip())
+                    )
+                    for bk, bv in blk.items():
+                        if is_valid_redacted and bk == "data":
+                            continue
+                        if is_valid_signed_thinking and bk == "signature":
+                            continue
+                        if isinstance(bk, str) and bk:
+                            out.append(bk)
+                        _collect_wire_envelope_strings(bv, out, depth=4)
+            else:
+                _collect_wire_envelope_strings(v, out, depth=2)
+
+
+def _contains_thinking_block(node: Any, *, depth: int = 0) -> bool:
+    if depth > _PROXY_MAX_JSON_DEPTH:
+        return False
+    if isinstance(node, Mapping):
+        if node.get("type") in ("thinking", "redacted_thinking"):
+            return True
+        for v in node.values():
+            if _contains_thinking_block(v, depth=depth + 1):
+                return True
+    elif isinstance(node, list):
+        for item in node:
+            if _contains_thinking_block(item, depth=depth + 1):
+                return True
+    return False
+
+
+def _has_non_assistant_thinking_block(
+    messages: Sequence[Mapping[str, Any]],
+    raw_system: Any,
+) -> bool:
+    if isinstance(raw_system, list) and _contains_thinking_block(raw_system, depth=1):
+        return True
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list) and _contains_thinking_block(content, depth=1):
+            return True
+    return False
+
+
+def _collect_pass1_segments(
+    *,
+    system_text: str | None,
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]],
+    protocol: Literal["openai", "anthropic"] = "openai",
+) -> list[str]:
+    """Collect text segments across system, messages, and tool schemas for Pass-1 vault pre-seeding."""
+    segments: list[str] = []
+    if system_text and system_text.strip():
+        segments.append(system_text)
+    for msg in messages:
+        seg = _extract_routing_text_from_message(msg, protocol=protocol)
+        if seg.strip():
+            segments.append(seg)
+    for raw_tool in tools:
+        if not isinstance(raw_tool, Mapping):
+            continue
+        tool_parts: list[str] = []
+        _collect_wire_envelope_strings(raw_tool, tool_parts, depth=1)
+        if tool_parts:
+            plain_parts = [p for p in tool_parts if "`" not in p]
+            if plain_parts:
+                segments.append("\n".join(plain_parts))
+            for p in tool_parts:
+                if "`" in p:
+                    segments.append(p)
+    return segments
+
+
+def _apply_custom_strip_to_string(
+    text: str,
+    terms: Sequence[str],
+    protected_tokens: tuple[str, ...],
+    matched_terms: list[str],
+) -> tuple[str, int]:
+    new_text, hits = apply_settings_custom_strip(text, terms, protected_tokens=protected_tokens)
+    if hits > 0:
+        low_before = text.lower()
+        for term in terms:
+            if term.lower() in low_before and term not in matched_terms:
+                matched_terms.append(term)
+    return new_text, hits
+
+
+def _summarize_tool_decisions(
+    decisions: Sequence[ToolRestoreDecision],
+) -> tuple[int, int, int, dict[str, int], list[dict[str, Any]]]:
+    """Return metadata-only counts and safe audit dicts from `ToolRestoreDecision` results."""
+    total = len(decisions)
+    restored = sum(1 for d in decisions if d.restored_count > 0)
+    kept_masked = sum(1 for d in decisions if d.decision.startswith("kept_masked_"))
+    raw_sink_counts: dict[str, int] = {}
+    for d in decisions:
+        raw_sink_counts[d.decision] = raw_sink_counts.get(d.decision, 0) + 1
+    sink_counts = sanitize_tool_sink_decisions(raw_sink_counts)
+    audit_dicts = sanitize_tool_decisions([d.to_audit_dict() for d in decisions])
+    return total, restored, kept_masked, sink_counts, audit_dicts
+
+
+def _is_structured_openai_sse_chunk(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    if item.get("type") == "error" or ("error" in item and item["error"] is not None):
+        return False
+    return bool(
+        isinstance(item.get("choices"), list)
+        or item.get("object") == "chat.completion.chunk"
+        or ("usage" in item and "text" not in item)
+    )
+
+
+def _is_structured_anthropic_sse_event(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    return item.get("type") in _ANTHROPIC_SSE_EVENT_TYPES
+
+
 def _extract_safe_extra_params(payload: Mapping[str, Any]) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     for key in ("temperature", "top_p"):
@@ -3125,6 +4012,24 @@ def _normalize_chunk_item(item: str | tuple[int, str] | Mapping[str, Any]) -> tu
     if isinstance(item, Mapping):
         if item.get("type") == "error" or ("error" in item and item["error"] is not None):
             raise UpstreamDispatchError("Upstream stream emitted an error event.")
+        # Cross-protocol fallback: Anthropic content_block_delta text_delta -> OpenAI text chunk.
+        if item.get("type") == "content_block_delta":
+            delta = item.get("delta")
+            idx = item.get("index", 0)
+            if (
+                isinstance(idx, int)
+                and not isinstance(idx, bool)
+                and isinstance(delta, Mapping)
+                and delta.get("type") == "text_delta"
+                and isinstance(delta.get("text"), str)
+            ):
+                return max(0, idx), delta["text"]
+        # Cross-protocol fallback: OpenAI choices[].delta.content -> Anthropic text chunk.
+        choices = item.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
+            delta = choices[0].get("delta")
+            if isinstance(delta, Mapping) and isinstance(delta.get("content"), str):
+                return 0, delta["content"]
         idx = item.get("index", 0)
         text = item.get("text", "")
         if isinstance(idx, int) and not isinstance(idx, bool) and isinstance(text, str):
@@ -3136,14 +4041,26 @@ def _estimate_outbound_bytes(
     *,
     decision: RoutingDecision,
     model: str,
-    messages: Sequence[Mapping[str, str]],
+    messages: Sequence[Mapping[str, Any]],
     system: str | None,
+    raw_system: Any = None,
+    tools: Sequence[Mapping[str, Any]] = (),
+    tool_choice: Any = None,
+    parallel_tool_calls: bool | None = None,
 ) -> int:
     if decision.tier in (Tier.TIER_0_SCHEMA_EXEC, Tier.TIER_1_LOCAL):
         return 0
-    envelope = {"model": model, "messages": list(messages)}
-    if system:
+    envelope: dict[str, Any] = {"model": model, "messages": list(messages)}
+    if raw_system is not None:
+        envelope["system"] = raw_system
+    elif system:
         envelope["system"] = system
+    if tools:
+        envelope["tools"] = list(tools)
+    if tool_choice is not None:
+        envelope["tool_choice"] = tool_choice
+    if parallel_tool_calls is not None:
+        envelope["parallel_tool_calls"] = parallel_tool_calls
     return len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
@@ -3218,6 +4135,9 @@ class _ProxyRuntimeState:
     proposal_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     expose_local_shield_originals: bool = False
     settings_modified: bool = False
+    vision_reader: Any | None = None
+    default_vision_reader: LocalVisionReader | None = None
+    tool_sink_policy: ToolSinkPolicy | None = None
 
     def invalidate_mirrors_cache(self) -> None:
         """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
@@ -3849,6 +4769,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ):
                 if count_key in entry:
                     entry[count_key] = self._sanitize_activity_count_map(entry.get(count_key))
+            if "tool_sink_decisions" in entry:
+                entry["tool_sink_decisions"] = sanitize_tool_sink_decisions(
+                    entry.get("tool_sink_decisions")
+                )
+            if "tool_decisions" in entry:
+                entry["tool_decisions"] = sanitize_tool_decisions(entry.get("tool_decisions"))
             routing_raw = entry.get("routing")
             if isinstance(routing_raw, Mapping):
                 routing_copy = dict(routing_raw)
@@ -4959,6 +5885,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "total_items_protected": 0,
                     "private_messages_filtered": 0,
                     "table_rows_kept_local": 0,
+                    "tool_calls_total": 0,
+                    "tool_calls_restored": 0,
+                    "tool_calls_kept_masked": 0,
+                    "tool_sink_decisions": {},
+                    "images_processed_local": 0,
+                    "tool_decisions": [],
                     "kept_local_turns": 0,
                     "sent_turns": 0,
                     "blocked_turns": 0,
@@ -5003,6 +5935,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             b["total_items_protected"] += items_protected
             b["private_messages_filtered"] += private_messages_filtered
             b["table_rows_kept_local"] += table_rows_kept_local
+            b["tool_calls_total"] += _safe_nonneg_int(event_record.get("tool_calls_total", 0))
+            b["tool_calls_restored"] += _safe_nonneg_int(event_record.get("tool_calls_restored", 0))
+            b["tool_calls_kept_masked"] += _safe_nonneg_int(event_record.get("tool_calls_kept_masked", 0))
+            b["images_processed_local"] += _safe_nonneg_int(event_record.get("images_processed_local", 0))
+            for dec_k, dec_v in sanitize_tool_sink_decisions(event_record.get("tool_sink_decisions")).items():
+                b["tool_sink_decisions"][dec_k] = b["tool_sink_decisions"].get(dec_k, 0) + dec_v
+            ev_tool_decs = sanitize_tool_decisions(event_record.get("tool_decisions"))
+            if ev_tool_decs:
+                b["tool_decisions"].extend(ev_tool_decs)
             if verdict == "blocked":
                 b["blocked_turns"] += 1
             elif verdict in ("kept_local", "schema_sql"):
@@ -5058,16 +5999,25 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if matched_shields and tid:
                 consumed_shield_ids.add(tid)
             hidden_items: list[dict[str, Any]] = []
+            event_tool_decisions: list[dict[str, Any]] = sanitize_tool_decisions(ev.get("tool_decisions"))
+            shield_images_local = 0
             for sh in matched_shields:
-                if len(hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
-                    break
-                remaining = MAX_HIDDEN_ITEMS_PER_EVENT - len(hidden_items)
-                hidden_items.extend(
-                    self._sanitize_activity_hidden_items(
-                        sh.get("hidden_items") or (),
-                        include_originals=expose_originals,
-                        max_items=remaining,
+                if len(hidden_items) < MAX_HIDDEN_ITEMS_PER_EVENT:
+                    remaining = MAX_HIDDEN_ITEMS_PER_EVENT - len(hidden_items)
+                    hidden_items.extend(
+                        self._sanitize_activity_hidden_items(
+                            sh.get("hidden_items") or (),
+                            include_originals=expose_originals,
+                            max_items=remaining,
+                        )
                     )
+                if not event_tool_decisions:
+                    sh_decs = sanitize_tool_decisions(sh.get("tool_decisions"))
+                    if sh_decs:
+                        event_tool_decisions.extend(sh_decs)
+                shield_images_local = max(
+                    shield_images_local,
+                    _safe_nonneg_int(sh.get("images_processed_local", 0)),
                 )
 
             ts = sanitize_audit_text(str(ev.get("timestamp") or ""), max_length=40)
@@ -5078,6 +6028,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             bytes_out = _safe_nonneg_int(ev.get("bytes_outbound", 0))
             private_msgs_filtered = _safe_nonneg_int(ev.get("private_messages_filtered", 0))
             table_rows_local = _safe_nonneg_int(ev.get("table_rows_kept_local", 0))
+            tool_calls_total = _safe_nonneg_int(ev.get("tool_calls_total", 0)) or len(event_tool_decisions)
+            tool_calls_restored = _safe_nonneg_int(ev.get("tool_calls_restored", 0))
+            tool_calls_kept_masked = _safe_nonneg_int(ev.get("tool_calls_kept_masked", 0))
+            tool_sink_decisions = sanitize_tool_sink_decisions(ev.get("tool_sink_decisions"))
+            images_local = max(_safe_nonneg_int(ev.get("images_processed_local", 0)), shield_images_local)
             perm_map = self._sanitize_activity_count_map(ev.get("permanently_removed"))
             rev_map = self._sanitize_activity_count_map(ev.get("reversibly_masked"))
             items_prot = _safe_nonneg_int(ev.get("items_protected", 0))
@@ -5099,6 +6054,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "bytes_outbound": bytes_out,
                 "private_messages_filtered": private_msgs_filtered,
                 "table_rows_kept_local": table_rows_local,
+                "tool_calls_total": tool_calls_total,
+                "tool_calls_restored": tool_calls_restored,
+                "tool_calls_kept_masked": tool_calls_kept_masked,
+                "tool_sink_decisions": tool_sink_decisions,
+                "images_processed_local": images_local,
+                "tool_decisions": event_tool_decisions,
                 "items_protected": items_prot,
                 "permanently_removed": perm_map,
                 "reversibly_masked": rev_map,
@@ -5353,6 +6314,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 sh.get("summary") or sh.get("kept_local_summary") or "", max_length=240
             )
 
+            sh_tool_decisions = sanitize_tool_decisions(sh.get("tool_decisions"))
+            sh_tool_total = len(sh_tool_decisions)
+            sh_tool_restored = sum(1 for d in sh_tool_decisions if d.get("restored_count", 0) > 0)
+            sh_tool_kept = sum(
+                1 for d in sh_tool_decisions if str(d.get("decision") or "").startswith("kept_masked_")
+            )
+            sh_sink_counts: dict[str, int] = {}
+            for d in sh_tool_decisions:
+                dk = str(d.get("decision") or "unknown")
+                sh_sink_counts[dk] = sh_sink_counts.get(dk, 0) + 1
+            sh_images_local = _safe_nonneg_int(sh.get("images_processed_local", 0))
+
             event_record = {
                 "trace_id": ev_id,
                 "session_id": clean_sid or None,
@@ -5368,6 +6341,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "bytes_outbound": bytes_out,
                 "private_messages_filtered": 0,
                 "table_rows_kept_local": 0,
+                "tool_calls_total": sh_tool_total,
+                "tool_calls_restored": sh_tool_restored,
+                "tool_calls_kept_masked": sh_tool_kept,
+                "tool_sink_decisions": sanitize_tool_sink_decisions(sh_sink_counts),
+                "images_processed_local": sh_images_local,
+                "tool_decisions": sh_tool_decisions,
                 "items_protected": items_prot,
                 "permanently_removed": perm_map,
                 "reversibly_masked": rev_map,
@@ -5406,6 +6385,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             b["permanently_removed_counts"] = dict(b["permanently_removed"])
             b["reversibly_masked_counts"] = dict(b["reversibly_masked"])
             b["tool_calls"] = b["tool_calls"][-MAX_TOOL_CALLS_PER_THREAD:]
+            b["tool_decisions"] = b["tool_decisions"][-MAX_TOOL_CALLS_PER_THREAD:]
             threads.append(b)
 
         threads.sort(
@@ -5449,6 +6429,25 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         total_events = len(all_recent)
         analytics_out = dict(full_analytics)
         scrubbed_recent: list[dict[str, Any]] = []
+        include_originals = (
+            self._state.expose_local_shield_originals or self._is_local_loopback_request()
+        )
+        all_shield_events = self._state.shield_event_log.snapshot(limit=None)
+        shield_decisions_by_id: dict[str, list[dict[str, Any]]] = {}
+        shield_images_by_id: dict[str, int] = {}
+        for sh in all_shield_events:
+            if not isinstance(sh, Mapping):
+                continue
+            sh_id = sanitize_audit_text(str(sh.get("event_id") or ""), max_length=64)
+            if not sh_id:
+                continue
+            sh_decs = sanitize_tool_decisions(sh.get("tool_decisions"))
+            if sh_decs:
+                shield_decisions_by_id.setdefault(sh_id, []).extend(sh_decs)
+            sh_imgs = _safe_nonneg_int(sh.get("images_processed_local", 0))
+            if sh_imgs > 0:
+                shield_images_by_id[sh_id] = max(shield_images_by_id.get(sh_id, 0), sh_imgs)
+
         for ev in all_recent[offset : offset + limit]:
             if isinstance(ev, Mapping):
                 ev_copy = dict(ev)
@@ -5494,6 +6493,19 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     ev_copy["reversibly_masked"] = self._sanitize_activity_count_map(
                         ev_copy.get("reversibly_masked")
                     )
+                ev_tid = sanitize_audit_text(str(ev_copy.get("trace_id") or ""), max_length=64)
+                ev_copy["tool_sink_decisions"] = sanitize_tool_sink_decisions(
+                    ev_copy.get("tool_sink_decisions")
+                )
+                merged_decs = sanitize_tool_decisions(ev_copy.get("tool_decisions"))
+                if not merged_decs and ev_tid in shield_decisions_by_id:
+                    merged_decs = list(shield_decisions_by_id[ev_tid])
+                ev_copy["tool_decisions"] = merged_decs
+                if ev_tid in shield_images_by_id:
+                    ev_copy["images_processed_local"] = max(
+                        _safe_nonneg_int(ev_copy.get("images_processed_local", 0)),
+                        shield_images_by_id[ev_tid],
+                    )
                 scrubbed_recent.append(ev_copy)
         analytics_out["recent_events"] = scrubbed_recent
         for agg_key, max_len in (("by_product", 32), ("by_provider", 48)):
@@ -5530,12 +6542,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         analytics_out["limit"] = limit
         analytics_out["offset"] = offset
 
-        include_originals = (
-            self._state.expose_local_shield_originals or self._is_local_loopback_request()
-        )
-        all_shield_events = self._state.shield_event_log.snapshot(limit=None)
         if include_originals:
-            shield_slice = all_shield_events[offset : offset + limit]
+            shield_slice = []
+            for ev in all_shield_events[offset : offset + limit]:
+                ev_copy = dict(ev)
+                ev_copy["tool_decisions"] = sanitize_tool_decisions(ev.get("tool_decisions"))
+                shield_slice.append(ev_copy)
         else:
             shield_slice = []
             for ev in all_shield_events[offset : offset + limit]:
@@ -5544,6 +6556,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     ev.get("hidden_items") or (),
                     include_originals=False,
                 )
+                ev_copy["tool_decisions"] = sanitize_tool_decisions(ev.get("tool_decisions"))
                 shield_slice.append(ev_copy)
 
         all_threads = self._build_activity_threads(
@@ -8009,6 +9022,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         leak_guard_passed: bool,
         error_code: str | None = None,
         extra_call_meta: Mapping[str, Any] | None = None,
+        tool_calls_total: int = 0,
+        tool_calls_restored: int = 0,
+        tool_calls_kept_masked: int = 0,
+        tool_sink_decisions: Mapping[str, int] | None = None,
+        images_processed_local: int = 0,
     ) -> None:
         summary = format_leaves_machine_summary(
             decision,
@@ -8052,6 +9070,45 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             provider_ids=provider_ids,
             error_code=error_code,
             leaves_machine_summary=summary,
+            tool_calls_total=tool_calls_total,
+            tool_calls_restored=tool_calls_restored,
+            tool_calls_kept_masked=tool_calls_kept_masked,
+            tool_sink_decisions=tool_sink_decisions,
+            images_processed_local=images_processed_local,
+        )
+
+    def _record_shield_turn_event(
+        self,
+        *,
+        trace_id: str,
+        model: str,
+        bytes_outbound: int,
+        shield_hidden_items: Sequence[LocalHiddenItem],
+        tool_decisions_audit: Sequence[Mapping[str, Any]],
+        images_processed_local: int,
+    ) -> None:
+        if not shield_hidden_items and not tool_decisions_audit and images_processed_local <= 0:
+            return
+        if shield_hidden_items:
+            summary = f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
+        elif images_processed_local > 0 and tool_decisions_audit:
+            summary = (
+                f"Processed {images_processed_local} image(s) locally and "
+                f"evaluated {len(tool_decisions_audit)} tool call(s)"
+            )
+        elif images_processed_local > 0:
+            summary = f"Processed {images_processed_local} image(s) locally before cloud send"
+        else:
+            summary = f"Evaluated {len(tool_decisions_audit)} tool call(s) safely on return"
+        self._state.shield_event_log.record(
+            product="connector",
+            summary=summary,
+            model=model,
+            bytes_outbound=bytes_outbound,
+            hidden_items=tuple(shield_hidden_items),
+            event_id=trace_id,
+            tool_decisions=tuple(tool_decisions_audit),
+            images_processed_local=images_processed_local,
         )
 
     def _record_routing_failure(
@@ -8147,27 +9204,62 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             preset = Preset.LOCAL
 
-        messages = _normalize_messages(payload.get("messages"))
-        raw_system_text: str | None = None
-        if protocol == "anthropic" and payload.get("system") is not None:
-            raw_system_text = _extract_text_content(payload.get("system"), "system")
-        system_text: str | None = raw_system_text
-        if ctrl_settings.extra_system_prompt:
-            extra_block = f"User Privacy & Behavior Guidance:\n{ctrl_settings.extra_system_prompt}"
+        try:
+            structured_messages = _validate_structured_messages(payload.get("messages"), protocol)
+            raw_system_obj: Any = None
+            raw_system_text: str | None = None
+            preserve_system_list = False
+            if protocol == "anthropic" and payload.get("system") is not None:
+                raw_system_obj, raw_system_text, preserve_system_list = _validate_structured_system(
+                    payload.get("system")
+                )
+            structured_tools, tool_choice, parallel_tool_calls = _validate_tools_and_choice(
+                payload, protocol
+            )
+            _validate_images_no_ssrf(structured_messages, protocol, raw_system=raw_system_obj)
+            envelope_msgs: list[dict[str, str]] = []
+            system_text: str | None = raw_system_text
+            eff_raw_system: Any = copy.deepcopy(raw_system_obj) if preserve_system_list else None
+            if ctrl_settings.extra_system_prompt:
+                extra_block = f"User Privacy & Behavior Guidance:\n{ctrl_settings.extra_system_prompt}"
+                if system_text:
+                    if extra_block not in system_text:
+                        system_text = f"{system_text}\n\n{extra_block}"
+                        if eff_raw_system is not None and isinstance(eff_raw_system, list):
+                            eff_raw_system.append({"type": "text", "text": extra_block})
+                else:
+                    system_text = extra_block
+                    if eff_raw_system is not None and isinstance(eff_raw_system, list):
+                        eff_raw_system.append({"type": "text", "text": extra_block})
             if system_text:
-                if extra_block not in system_text:
-                    system_text = f"{system_text}\n\n{extra_block}"
-            else:
-                system_text = extra_block
+                envelope_msgs.append({"role": "system", "content": system_text})
+            for msg in structured_messages:
+                envelope_msgs.append(
+                    {
+                        "role": msg["role"],
+                        "content": _extract_routing_text_from_message(msg, protocol=protocol),
+                    }
+                )
+        except ToolProtocolError as exc:
+            self._record_routing_failure(
+                request_id=request_id,
+                trace_id=trace_id,
+                preset=preset,
+                sensitivity=sensitivity_override or SensitivityLevel.MEDIUM,
+                outcome="blocked_policy",
+                error_code=exc.error_code,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                session_id=session_id,
+            )
+            err_status = exc.http_status if exc.http_status in (400, 413, 422) else 400
+            raise _HttpRequestError(
+                err_status, "invalid_request_error", exc.error_code, str(exc)
+            ) from exc
 
         stream = _parse_stream_flag(payload)
         max_tokens = _parse_max_tokens(payload, default=1024 if protocol == "anthropic" else None)
         extra_params = _extract_safe_extra_params(payload)
 
-        envelope_msgs: list[dict[str, str]] = []
-        if system_text:
-            envelope_msgs.append({"role": "system", "content": system_text})
-        envelope_msgs.extend(messages)
         combined_text = "\n".join(m["content"] for m in envelope_msgs if m["content"])
         has_identifier_hints = bool(_IDENTIFIER_HINT_RE.search(combined_text))
 
@@ -8256,6 +9348,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         entities_masked_counts: dict[str, int] = {}
         permanently_removed_counts: dict[str, int] = {}
         custom_strip_hits_total = 0
+        images_processed_local = 0
         shield_hidden_items: list[LocalHiddenItem] = []
         warnings: list[str] = []
         airlock_session: AirlockSession | None = None
@@ -8263,8 +9356,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         request_clinical = False
         request_has_date_masks = False
 
-        outbound_system = system_text
-        outbound_messages: list[dict[str, str]] = [dict(m) for m in messages]
+        outbound_system: str | None = system_text
+        outbound_raw_system: Any = eff_raw_system
+        outbound_tools: list[dict[str, Any]] = copy.deepcopy(structured_tools)
+        outbound_messages: list[dict[str, Any]] = []
+        for orig_msg in structured_messages:
+            msg_copy = copy.deepcopy(orig_msg)
+            if _is_plain_text_only_message(orig_msg):
+                msg_copy["content"] = _extract_plain_text_from_content(msg_copy.get("content"))
+            outbound_messages.append(msg_copy)
         effective_model = decision.selected_model or preferred_model or "default"
 
         with contextlib.ExitStack() as turn_pin_stack:
@@ -8278,7 +9378,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             model=effective_model,
                             headers=self.headers,
                             payload=payload,
-                            messages=messages,
+                            messages=structured_messages,
                             system_text=raw_system_text,
                         )
                     airlock_session, session_lock = self._state.sessions.get_or_create(airlock_session_key)
@@ -8287,101 +9387,228 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     clinical_domain = "clinical" if combined_clinical else None
                     request_clinical = combined_clinical
 
+                    effective_image_policy = _stricter_image_policy_mode(
+                        self._state.config.image_policy_mode,
+                        parse_image_policy_mode(ctrl_settings.image_policy_mode),
+                    )
+                    active_vision_reader = (
+                        self._state.vision_reader
+                        if self._state.vision_reader is not None
+                        else self._state.default_vision_reader
+                    )
+                    if active_vision_reader is None:
+                        active_vision_reader = LocalVisionReader(
+                            VisionReaderConfig(
+                                policy_mode=effective_image_policy,
+                                endpoints=(),
+                                enable_ocr_fallback=True,
+                            )
+                        )
+                    elif hasattr(active_vision_reader, "config") and hasattr(
+                        active_vision_reader.config, "policy_mode"
+                    ):
+                        effective_image_policy = _stricter_image_policy_mode(
+                            effective_image_policy,
+                            parse_image_policy_mode(active_vision_reader.config.policy_mode),
+                        )
+
+                    def _image_handler(
+                        data: bytes,
+                        media_type: str | None,
+                        display_name: str,
+                    ) -> ImageReadResult:
+                        return active_vision_reader.read_image_bytes(
+                            data,
+                            declared_mime_type=media_type,
+                            display_name=display_name,
+                            session=airlock_session,
+                            policy_mode=effective_image_policy,
+                            domain=clinical_domain,
+                        )
+
                     with session_lock:
-                        total_segments = (1 if system_text else 0) + len(outbound_messages)
-                        # Pass 1 (multi-message): detect and register all entities across system + messages
+                        # Pass 1 (multi-segment): detect and register entities across system + messages + tools
                         # into the session vault before final masking so later anchored entities propagate
-                        # back to earlier unanchored mentions (e.g., an unanchored name in `system`).
-                        if total_segments > 1:
-                            if system_text:
-                                p1_sys = airlock_session.mask(
-                                    system_text, domain=clinical_domain, record_qi_turn=False
+                        # back to earlier unanchored mentions (e.g., an unanchored name in `system` or tools).
+                        pass1_segments = _collect_pass1_segments(
+                            system_text=system_text,
+                            messages=structured_messages,
+                            tools=structured_tools,
+                            protocol=protocol,
+                        )
+                        if (
+                            len(pass1_segments) > 1
+                            or bool(structured_tools)
+                            or (
+                                protocol == "anthropic"
+                                and _has_non_assistant_thinking_block(
+                                    structured_messages, eff_raw_system
                                 )
-                                request_clinical = request_clinical or p1_sys.clinical_guard_triggered
-                            for msg in outbound_messages:
+                            )
+                        ):
+                            for seg in pass1_segments:
                                 p1_res = airlock_session.mask(
-                                    msg["content"], domain=clinical_domain, record_qi_turn=False
+                                    seg, domain=clinical_domain, record_qi_turn=False
                                 )
                                 request_clinical = request_clinical or p1_res.clinical_guard_triggered
                             if request_clinical:
                                 clinical_domain = "clinical"
 
-                        # Final pass (Pass 2 for multi-message, Pass 1 for single-message):
-                        # mask original texts with the populated vault and combined clinical guard.
                         all_spans: list[EntitySpan] = []
                         seen_warnings: set[str] = set()
-                        if system_text:
-                            sys_res = airlock_session.mask(
-                                system_text, domain=clinical_domain, record_qi_turn=False
-                            )
-                            outbound_system = sys_res.masked_text
-                            request_clinical = request_clinical or sys_res.clinical_guard_triggered
-                            request_has_date_masks = request_has_date_masks or sys_res.date_perturbation_applied
-                            all_spans.extend(sys_res.spans)
-                            for label, count in sys_res.permanent_counts.items():
-                                permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
-                            for label, count in sys_res.entity_counts.items():
-                                rev_cnt = max(0, count - sys_res.permanent_counts.get(label, 0))
-                                if rev_cnt > 0:
-                                    entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
-                            for w in sys_res.warnings:
-                                w_str = f"{w.code}: {w.message}"
-                                if w_str not in seen_warnings:
-                                    seen_warnings.add(w_str)
-                                    warnings.append(w_str)
+                        matched_custom_terms: list[str] = []
 
-                        masked_msgs: list[dict[str, str]] = []
-                        for msg in outbound_messages:
+                        def _mask_text_for_turn(text: str) -> str:
+                            nonlocal request_clinical, request_has_date_masks
                             res = airlock_session.mask(
-                                msg["content"],
-                                domain=clinical_domain,
-                                record_qi_turn=(msg["role"] == "user"),
+                                text, domain=clinical_domain, record_qi_turn=False
                             )
-                            masked_msgs.append({"role": msg["role"], "content": res.masked_text})
                             request_clinical = request_clinical or res.clinical_guard_triggered
                             request_has_date_masks = request_has_date_masks or res.date_perturbation_applied
                             all_spans.extend(res.spans)
                             for label, count in res.permanent_counts.items():
-                                permanently_removed_counts[label] = permanently_removed_counts.get(label, 0) + count
+                                permanently_removed_counts[label] = (
+                                    permanently_removed_counts.get(label, 0) + count
+                                )
                             for label, count in res.entity_counts.items():
                                 rev_cnt = max(0, count - res.permanent_counts.get(label, 0))
                                 if rev_cnt > 0:
-                                    entities_masked_counts[label] = entities_masked_counts.get(label, 0) + rev_cnt
+                                    entities_masked_counts[label] = (
+                                        entities_masked_counts.get(label, 0) + rev_cnt
+                                    )
                             for w in res.warnings:
                                 w_str = f"{w.code}: {w.message}"
                                 if w_str not in seen_warnings:
                                     seen_warnings.add(w_str)
                                     warnings.append(w_str)
-                        outbound_messages = masked_msgs
+                            return res.masked_text
 
+                        outbound_transform_fn: Callable[[str], str] | None = None
                         if ctrl_settings.custom_strip_terms:
-                            protected = tuple(airlock_session.vault.mask_to_real.keys())
-                            matched_custom_terms: list[str] = []
-                            if outbound_system:
-                                before_sys = outbound_system
-                                outbound_system, s_hits = apply_settings_custom_strip(
-                                    outbound_system, ctrl_settings.custom_strip_terms, protected_tokens=protected
+                            def _apply_custom_strip_cb(text: str) -> str:
+                                nonlocal custom_strip_hits_total
+                                protected = tuple(airlock_session.vault.mask_to_real.keys())
+                                new_text, hits = _apply_custom_strip_to_string(
+                                    text,
+                                    ctrl_settings.custom_strip_terms,
+                                    protected,
+                                    matched_custom_terms,
                                 )
-                                custom_strip_hits_total += s_hits
-                                if s_hits > 0:
-                                    for term in ctrl_settings.custom_strip_terms:
-                                        if term.lower() in before_sys.lower() and term not in matched_custom_terms:
-                                            matched_custom_terms.append(term)
-                            stripped_msgs: list[dict[str, str]] = []
-                            for m in outbound_messages:
-                                before_msg = m["content"]
-                                new_c, m_hits = apply_settings_custom_strip(
-                                    before_msg, ctrl_settings.custom_strip_terms, protected_tokens=protected
+                                custom_strip_hits_total += hits
+                                return new_text
+
+                            outbound_transform_fn = _apply_custom_strip_cb
+
+                        proto_payload: dict[str, Any] = {
+                            "messages": copy.deepcopy(structured_messages),
+                        }
+                        if structured_tools:
+                            proto_payload["tools"] = copy.deepcopy(structured_tools)
+
+                        allow_raw_img = effective_image_policy == "permissive"
+                        extra_audit_texts: list[str] = []
+
+                        if protocol == "anthropic":
+                            if eff_raw_system is not None:
+                                proto_payload["system"] = copy.deepcopy(eff_raw_system)
+                            elif system_text is not None:
+                                proto_payload["system"] = system_text
+                            masked_req: MaskedProtocolRequest = mask_anthropic_request_content(
+                                proto_payload,
+                                session=airlock_session,
+                                mask_fn=_mask_text_for_turn,
+                                outbound_transform=outbound_transform_fn,
+                                image_handler=_image_handler,
+                                allow_raw_passthrough=allow_raw_img,
+                                domain=clinical_domain,
+                                verify_leaks=False,
+                            )
+                            masked_sys = masked_req.payload.get("system")
+                            if preserve_system_list:
+                                outbound_raw_system = masked_sys
+                                outbound_system = _extract_plain_text_from_content(masked_sys) if masked_sys is not None else None
+                            else:
+                                outbound_raw_system = None
+                                outbound_system = masked_sys if isinstance(masked_sys, str) else (
+                                    _extract_plain_text_from_content(masked_sys) if masked_sys is not None else None
                                 )
-                                custom_strip_hits_total += m_hits
-                                if m_hits > 0:
-                                    for term in ctrl_settings.custom_strip_terms:
-                                        if term.lower() in before_msg.lower() and term not in matched_custom_terms:
-                                            matched_custom_terms.append(term)
-                                stripped_msgs.append({"role": m["role"], "content": new_c})
-                            outbound_messages = stripped_msgs
                         else:
-                            matched_custom_terms = []
+                            if system_text is not None:
+                                outbound_system = _mask_text_for_turn(system_text)
+                                if outbound_transform_fn is not None:
+                                    outbound_system = outbound_transform_fn(outbound_system)
+                                extra_audit_texts.append(outbound_system)
+                            outbound_raw_system = None
+                            masked_req = mask_openai_request_content(
+                                proto_payload,
+                                session=airlock_session,
+                                mask_fn=_mask_text_for_turn,
+                                outbound_transform=outbound_transform_fn,
+                                image_handler=_image_handler,
+                                allow_raw_passthrough=allow_raw_img,
+                                domain=clinical_domain,
+                                verify_leaks=False,
+                            )
+
+                        masked_raw_msgs = masked_req.payload.get("messages") or []
+                        outbound_messages = []
+                        for idx, m_out in enumerate(masked_raw_msgs):
+                            if not isinstance(m_out, dict):
+                                continue
+                            m_copy = copy.deepcopy(m_out)
+                            if (
+                                idx < len(structured_messages)
+                                and _is_plain_text_only_message(structured_messages[idx])
+                                and isinstance(m_copy.get("content"), list)
+                            ):
+                                m_copy["content"] = _extract_plain_text_from_content(m_copy.get("content"))
+                            outbound_messages.append(m_copy)
+
+                        outbound_tools = (
+                            list(masked_req.payload.get("tools") or [])
+                            if structured_tools
+                            else []
+                        )
+
+                        # Merge local image OCR/vision telemetry & warnings.
+                        for img_res in masked_req.image_results:
+                            if img_res.status in ("local_vision", "local_ocr"):
+                                images_processed_local += 1
+                            for label, count in img_res.permanently_removed_counts.items():
+                                permanently_removed_counts[label] = (
+                                    permanently_removed_counts.get(label, 0) + count
+                                )
+                            for label, count in img_res.masked_entity_counts.items():
+                                rev_cnt = max(0, count - img_res.permanently_removed_counts.get(label, 0))
+                                if rev_cnt > 0:
+                                    entities_masked_counts[label] = (
+                                        entities_masked_counts.get(label, 0) + rev_cnt
+                                    )
+                            for w_img in img_res.warnings:
+                                if w_img not in seen_warnings:
+                                    seen_warnings.add(w_img)
+                                    warnings.append(w_img)
+                        for w_proto in masked_req.warnings:
+                            if w_proto not in seen_warnings:
+                                seen_warnings.add(w_proto)
+                                warnings.append(w_proto)
+
+                        # Record QI turns for user messages.
+                        for orig_msg in structured_messages:
+                            if orig_msg.get("role") == "user":
+                                user_txt = _extract_routing_text_from_message(
+                                    orig_msg, protocol=protocol
+                                )
+                                if user_txt.strip():
+                                    for qw in airlock_session.qi_tracker.record_turn(user_txt):
+                                        qw_str = f"{qw.code}: {qw.message}"
+                                        if qw_str not in seen_warnings:
+                                            seen_warnings.add(qw_str)
+                                            warnings.append(qw_str)
+
+                        combined_audit_texts: list[str] = list(extra_audit_texts) + list(
+                            masked_req.audit_texts
+                        )
 
                         # Collect strictly local-only vivid shield items (NEVER sent to audit.jsonl).
                         seen_hidden: set[tuple[str, str, str, str]] = set()
@@ -8412,6 +9639,28 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     )
                                 except ContractValidationError:
                                     continue
+                        for img_res in masked_req.image_results:
+                            if img_res.status not in ("local_vision", "local_ocr"):
+                                continue
+                            for ph, real_val in airlock_session.vault.mask_to_real.items():
+                                if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
+                                    break
+                                if ph and ph in img_res.masked_text:
+                                    lbl = airlock_session.vault.real_to_label.get(real_val, "ENTITY")
+                                    item_key = (lbl, real_val, ph, "masked")
+                                    if item_key not in seen_hidden:
+                                        seen_hidden.add(item_key)
+                                        try:
+                                            shield_hidden_items.append(
+                                                LocalHiddenItem(
+                                                    label=lbl,
+                                                    original=real_val,
+                                                    placeholder=ph,
+                                                    action="masked",
+                                                )
+                                            )
+                                        except ContractValidationError:
+                                            continue
                         for term in matched_custom_terms:
                             if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
                                 break
@@ -8433,17 +9682,114 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         if request_clinical:
                             airlock_session._last_turn_clinical = True
 
-                        # Defense-in-depth outbound leak verification across the COMBINED outbound payload.
-                        combined_outbound_parts: list[str] = []
-                        if outbound_system:
-                            combined_outbound_parts.append(outbound_system)
-                        combined_outbound_parts.extend(
-                            m["content"] for m in outbound_messages if m["content"]
+                        # Fail-closed outbound leak verification across BOTH masked audit_texts
+                        # AND every string key/value of the FINAL outbound wire envelope
+                        # (messages, system, raw_system, tools, tool_choice).
+                        wire_envelope_strings: list[str] = []
+                        for env_part in (
+                            tool_choice,
+                            outbound_tools,
+                            outbound_system,
+                            outbound_raw_system,
+                        ):
+                            if env_part is not None:
+                                _collect_wire_envelope_strings(env_part, wire_envelope_strings)
+                        _collect_wire_message_strings(
+                            outbound_messages,
+                            wire_envelope_strings,
+                            protocol=protocol,
                         )
-                        combined_outbound = "\n".join(combined_outbound_parts)
-                        if airlock_session.config.strict_outbound_leak_check:
-                            airlock_session.verify_no_outbound_leaks(combined_outbound, all_spans)
-            except AirlockSecurityError as exc:
+
+                        all_outbound_texts = [
+                            t for t in (*wire_envelope_strings, *combined_audit_texts) if t
+                        ]
+                        if all_outbound_texts:
+                            if airlock_session.config.strict_outbound_leak_check:
+                                vault_spans = [
+                                    EntitySpan(
+                                        start=0,
+                                        end=len(real_val),
+                                        label=label,
+                                        text=real_val,
+                                        source="session_vault",
+                                        confidence=1.0,
+                                    )
+                                    for real_val, label in airlock_session.vault.real_to_label.items()
+                                    if real_val
+                                ]
+                                spans_to_check = [*all_spans, *vault_spans]
+                                if airlock_session.config.preserve_code_syntax:
+                                    plain_outbound = [t for t in all_outbound_texts if "`" not in t]
+                                    if plain_outbound:
+                                        airlock_session.verify_no_outbound_leaks(
+                                            "\n".join(plain_outbound), spans_to_check
+                                        )
+                                    seen_bt: set[str] = set()
+                                    for s in all_outbound_texts:
+                                        if "`" in s and s not in seen_bt:
+                                            seen_bt.add(s)
+                                            airlock_session.verify_no_outbound_leaks(
+                                                s, spans_to_check
+                                            )
+                                else:
+                                    airlock_session.verify_no_outbound_leaks(
+                                        "\n".join(all_outbound_texts), spans_to_check
+                                    )
+                            if ctrl_settings.custom_strip_terms:
+                                protected = tuple(airlock_session.vault.mask_to_real.keys())
+                                _, surviving_custom_hits = apply_settings_custom_strip(
+                                    "\n".join(all_outbound_texts),
+                                    ctrl_settings.custom_strip_terms,
+                                    protected_tokens=protected,
+                                )
+                                if surviving_custom_hits > 0:
+                                    raise AirlockSecurityError(
+                                        "Outbound leak check failed: a custom Never-Send term survived in the outbound wire envelope."
+                                    )
+            except ImagePolicyBlockedError as exc:
+                if reservation is not None and reservation.status == "reserved":
+                    reservation.release()
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="blocked_policy",
+                    bytes_outbound=0,
+                    actual_cost_usd=0.0,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=(),
+                    warnings=[*warnings, exc.error_code] if exc.error_code else warnings,
+                    leak_guard_passed=True,
+                    error_code="image_policy_blocked",
+                    extra_call_meta={"session_id": session_id} if session_id else None,
+                )
+                raise _HttpRequestError(
+                    403, "privacy_policy_error", "image_policy_blocked", str(exc)
+                ) from exc
+            except ToolProtocolError as exc:
+                if reservation is not None and reservation.status == "reserved":
+                    reservation.release()
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="blocked_policy",
+                    bytes_outbound=0,
+                    actual_cost_usd=0.0,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=(),
+                    warnings=warnings,
+                    leak_guard_passed=True,
+                    error_code=exc.error_code,
+                    extra_call_meta={"session_id": session_id} if session_id else None,
+                )
+                err_status = exc.http_status if exc.http_status in (400, 413, 422) else 400
+                raise _HttpRequestError(
+                    err_status, "invalid_request_error", exc.error_code, str(exc)
+                ) from exc
+            except (AirlockSecurityError, VisionSecurityError) as exc:
                 if reservation is not None and reservation.status == "reserved":
                     reservation.release()
                 self._record_audit_safe(
@@ -8487,6 +9833,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 model=effective_model,
                 messages=outbound_messages,
                 system=outbound_system,
+                raw_system=outbound_raw_system,
+                tools=outbound_tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
 
             upstream_req = UpstreamRequest(
@@ -8500,6 +9850,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 decision=decision,
                 extra_params=extra_params,
                 session_id=session_id,
+                tools=tuple(outbound_tools),
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+                raw_system=outbound_raw_system,
             )
 
             def _settle_and_audit_dispatch_error(
@@ -8557,6 +9911,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     leak_guard_passed=True,
                     error_code=error_code,
                     extra_call_meta={"session_id": session_id} if session_id else None,
+                    images_processed_local=images_processed_local,
                 )
 
             try:
@@ -8609,18 +9964,6 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "X-Privacy-Entities-Masked": str(sum(entities_masked_counts.values())),
             }
 
-            if shield_hidden_items:
-                self._state.shield_event_log.record(
-                    product="connector",
-                    summary=(
-                        f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
-                    ),
-                    model=upstream_res.model or effective_model,
-                    bytes_outbound=bytes_outbound,
-                    hidden_items=tuple(shield_hidden_items),
-                    event_id=trace_id,
-                )
-
             extra_audit_meta: dict[str, Any] = {}
             if session_id:
                 extra_audit_meta["session_id"] = session_id
@@ -8630,6 +9973,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
 
             if stream:
+                # Keep `pin_active_turn()` held across the ENTIRE streaming & tool-call
+                # restoration lifecycle; `turn_pin_stack` exits cleanly after streaming completes.
                 if protocol == "openai":
                     self._stream_openai_response(
                         request_id=request_id,
@@ -8646,7 +9991,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         privacy_headers=privacy_headers,
                         reservation=reservation,
                         extra_call_meta=extra_audit_meta or None,
-                        on_rehydrator_ready=turn_pin_stack.close,
+                        shield_hidden_items=tuple(shield_hidden_items),
+                        images_processed_local=images_processed_local,
+                        on_stream_finally=turn_pin_stack.close,
                     )
                 else:
                     self._stream_anthropic_response(
@@ -8664,20 +10011,155 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         privacy_headers=privacy_headers,
                         reservation=reservation,
                         extra_call_meta=extra_audit_meta or None,
-                        on_rehydrator_ready=turn_pin_stack.close,
+                        shield_hidden_items=tuple(shield_hidden_items),
+                        images_processed_local=images_processed_local,
+                        on_stream_finally=turn_pin_stack.close,
                     )
                 return
 
-            # Non-streaming response re-hydration (synchronized per-session).
+            # Non-streaming response re-hydration + sink-aware tool-call restoration
+            # (pin_active_turn() remains held across all text & tool restorations).
             final_text = upstream_res.content
-            if airlock_session is not None and final_text:
+            restored_tool_calls: list[dict[str, Any]] = []
+            restored_content_blocks: list[dict[str, Any]] = []
+            nonstream_decisions: list[ToolRestoreDecision] = []
+            sink_policy = self._state.tool_sink_policy
+
+            def _rehydrate_nonstream_text(text: str) -> str:
+                if airlock_session is None or not text:
+                    return text
                 assert session_lock is not None
                 with session_lock:
                     skip_da = request_clinical or (
-                        is_clinical_context(final_text) and not request_has_date_masks
+                        is_clinical_context(text) and not request_has_date_masks
                     )
-                    rehydrator = airlock_session.new_stream_rehydrator(exclude_date_amount=skip_da)
-                    final_text = rehydrator.feed(final_text) + rehydrator.finish()
+                    rehydrator = airlock_session.new_stream_rehydrator(
+                        exclude_date_amount=skip_da
+                    )
+                    return rehydrator.feed(text) + rehydrator.finish()
+
+            try:
+                if protocol == "openai":
+                    final_text = _rehydrate_nonstream_text(final_text)
+                    for raw_tc in upstream_res.tool_calls:
+                        tc_copy = copy.deepcopy(raw_tc)
+                        if airlock_session is not None and isinstance(tc_copy.get("function"), dict):
+                            assert session_lock is not None
+                            fn_name = str(tc_copy["function"].get("name") or "")
+                            raw_args = tc_copy["function"].get("arguments")
+                            if raw_args is None:
+                                raw_args = "{}"
+                            with session_lock:
+                                tc_dec = restore_tool_call_arguments(
+                                    fn_name,
+                                    raw_args,
+                                    session=airlock_session,
+                                    policy=sink_policy,
+                                )
+                            nonstream_decisions.append(tc_dec)
+                            tc_copy["function"]["arguments"] = tc_dec.restored_arguments_json
+                        restored_tool_calls.append(tc_copy)
+                else:
+                    if upstream_res.content_blocks:
+                        for raw_blk in upstream_res.content_blocks:
+                            blk_copy = copy.deepcopy(raw_blk)
+                            btype = blk_copy.get("type")
+                            if btype in ("thinking", "redacted_thinking"):
+                                # Signed thinking blocks pass through byte-for-byte untouched.
+                                restored_content_blocks.append(blk_copy)
+                            elif btype == "text" and isinstance(blk_copy.get("text"), str):
+                                blk_copy["text"] = _rehydrate_nonstream_text(blk_copy["text"])
+                                restored_content_blocks.append(blk_copy)
+                            elif btype == "tool_use":
+                                if airlock_session is not None:
+                                    assert session_lock is not None
+                                    t_name = str(blk_copy.get("name") or "")
+                                    t_input = blk_copy.get("input")
+                                    if t_input is None:
+                                        t_input = {}
+                                    with session_lock:
+                                        tu_dec = restore_tool_call_arguments(
+                                            t_name,
+                                            t_input,
+                                            session=airlock_session,
+                                            policy=sink_policy,
+                                        )
+                                    nonstream_decisions.append(tu_dec)
+                                    if tu_dec.restored_input_dict is not None:
+                                        blk_copy["input"] = tu_dec.restored_input_dict
+                                restored_content_blocks.append(blk_copy)
+                            else:
+                                restored_content_blocks.append(blk_copy)
+                    else:
+                        final_text = _rehydrate_nonstream_text(final_text)
+            except ToolProtocolError as exc:
+                settled_cost = 0.0
+                if upstream_res.cost_already_committed:
+                    if (
+                        reservation is not None
+                        and reservation.status == "reserved"
+                        and reservation.dispatched_attempts == 0
+                    ):
+                        reservation.release()
+                    settled_cost = _resolve_settled_cost(
+                        decision=decision,
+                        reservation=reservation,
+                        upstream_res=upstream_res,
+                        pricing_map=self._state.availability.pricing,
+                        failed_after_dispatch=True,
+                    )
+                elif reservation is not None and reservation.status == "reserved":
+                    failed_cost = _resolve_settled_cost(
+                        decision=decision,
+                        reservation=reservation,
+                        upstream_res=None,
+                        pricing_map=self._state.availability.pricing,
+                        failed_after_dispatch=True,
+                    )
+                    settled_cost, _ = _commit_reservation_safe(
+                        reservation,
+                        failed_cost,
+                        include_failed_attempts=False,
+                    )
+                self._record_audit_safe(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    decision=decision,
+                    outcome="error",
+                    bytes_outbound=bytes_outbound,
+                    actual_cost_usd=settled_cost,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    entities_masked_counts=entities_masked_counts,
+                    provider_ids=_resolve_result_provider_ids(upstream_res),
+                    warnings=warnings,
+                    leak_guard_passed=True,
+                    error_code="invalid_upstream_tool_response",
+                    extra_call_meta=extra_audit_meta or None,
+                    images_processed_local=images_processed_local,
+                )
+                raise _HttpRequestError(
+                    502,
+                    "upstream_error",
+                    "invalid_upstream_tool_response",
+                    "Upstream returned an invalid or deeply nested tool call.",
+                ) from exc
+
+        (
+            tc_total,
+            tc_restored,
+            tc_kept_masked,
+            tc_sink_counts,
+            tc_audit_dicts,
+        ) = _summarize_tool_decisions(nonstream_decisions)
+
+        self._record_shield_turn_event(
+            trace_id=trace_id,
+            model=upstream_res.model or effective_model,
+            bytes_outbound=bytes_outbound,
+            shield_hidden_items=shield_hidden_items,
+            tool_decisions_audit=tc_audit_dicts,
+            images_processed_local=images_processed_local,
+        )
 
         actual_cost = _resolve_settled_cost(
             decision=decision,
@@ -8718,6 +10200,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 leak_guard_passed=True,
                 error_code="spend_blocked",
                 extra_call_meta=extra_audit_meta or None,
+                tool_calls_total=tc_total,
+                tool_calls_restored=tc_restored,
+                tool_calls_kept_masked=tc_kept_masked,
+                tool_sink_decisions=tc_sink_counts,
+                images_processed_local=images_processed_local,
             )
             raise _HttpRequestError(402, "budget_error", "spend_blocked", str(commit_err)) from commit_err
 
@@ -8734,9 +10221,23 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             warnings=warnings,
             leak_guard_passed=True,
             extra_call_meta=extra_audit_meta or None,
+            tool_calls_total=tc_total,
+            tool_calls_restored=tc_restored,
+            tool_calls_kept_masked=tc_kept_masked,
+            tool_sink_decisions=tc_sink_counts,
+            images_processed_local=images_processed_local,
         )
 
         if protocol == "openai":
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": (final_text if final_text else None) if restored_tool_calls else final_text,
+            }
+            if restored_tool_calls:
+                assistant_msg["tool_calls"] = restored_tool_calls
+            finish_reason = upstream_res.finish_reason or (
+                "tool_calls" if restored_tool_calls else "stop"
+            )
             resp_body: dict[str, Any] = {
                 "id": f"chatcmpl-{request_id}",
                 "object": "chat.completion",
@@ -8745,8 +10246,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": final_text},
-                        "finish_reason": upstream_res.finish_reason or "stop",
+                        "message": assistant_msg,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": {
@@ -8756,13 +10257,24 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 },
             }
         else:
+            out_blocks = (
+                restored_content_blocks
+                if restored_content_blocks
+                else [{"type": "text", "text": final_text}]
+            )
+            has_tool_use_block = any(
+                isinstance(b, Mapping) and b.get("type") == "tool_use" for b in out_blocks
+            )
+            stop_reason = upstream_res.finish_reason or (
+                "tool_use" if has_tool_use_block else "end_turn"
+            )
             resp_body = {
                 "id": f"msg_{request_id}",
                 "type": "message",
                 "role": "assistant",
                 "model": upstream_res.model or effective_model,
-                "content": [{"type": "text", "text": final_text}],
-                "stop_reason": upstream_res.finish_reason or "end_turn",
+                "content": out_blocks,
+                "stop_reason": stop_reason,
                 "stop_sequence": None,
                 "usage": {
                     "input_tokens": upstream_res.input_tokens,
@@ -8845,7 +10357,26 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         outcome: str,
         error_code: str | None,
         extra_call_meta: Mapping[str, Any] | None = None,
+        tool_decisions: Sequence[ToolRestoreDecision] = (),
+        shield_hidden_items: Sequence[LocalHiddenItem] = (),
+        images_processed_local: int = 0,
     ) -> None:
+        (
+            tc_total,
+            tc_restored,
+            tc_kept_masked,
+            tc_sink_counts,
+            tc_audit_dicts,
+        ) = _summarize_tool_decisions(tool_decisions)
+        self._record_shield_turn_event(
+            trace_id=trace_id,
+            model=upstream_res.model or decision.selected_model or "default",
+            bytes_outbound=bytes_outbound,
+            shield_hidden_items=shield_hidden_items,
+            tool_decisions_audit=tc_audit_dicts,
+            images_processed_local=images_processed_local,
+        )
+
         failed = outcome != "ok"
         actual_cost = _resolve_settled_cost(
             decision=decision,
@@ -8897,6 +10428,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             leak_guard_passed=True,
             error_code=final_error_code,
             extra_call_meta=extra_call_meta,
+            tool_calls_total=tc_total,
+            tool_calls_restored=tc_restored,
+            tool_calls_kept_masked=tc_kept_masked,
+            tool_sink_decisions=tc_sink_counts,
+            images_processed_local=images_processed_local,
         )
 
     def _stream_openai_response(
@@ -8917,47 +10453,155 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         reservation: Reservation | None,
         extra_call_meta: Mapping[str, Any] | None = None,
         on_rehydrator_ready: Callable[[], None] | None = None,
+        shield_hidden_items: Sequence[LocalHiddenItem] = (),
+        images_processed_local: int = 0,
+        on_stream_finally: Callable[[], None] | None = None,
     ) -> None:
         created = int(time.time())
         cmpl_id = f"chatcmpl-{request_id}"
         model_name = upstream_res.model or decision.selected_model or "default"
-        rehydrator: StreamRehydrator | None = None
+        choice_rehydrators: dict[int, StreamRehydrator] = {}
+        tool_buffer: OpenAIToolCallStreamBuffer | None = None
         if airlock_session is not None:
             assert session_lock is not None
             with session_lock:
-                rehydrator = airlock_session.new_stream_rehydrator(
+                choice_rehydrators[0] = airlock_session.new_stream_rehydrator(
                     exclude_date_amount=request_clinical
                 )
-        if on_rehydrator_ready is not None:
-            on_rehydrator_ready()
+            tool_buffer = OpenAIToolCallStreamBuffer(
+                session=airlock_session,
+                policy=self._state.tool_sink_policy,
+            )
+
+        def _get_choice_rehydrator(c_idx: int) -> StreamRehydrator | None:
+            if airlock_session is None:
+                return None
+            reh = choice_rehydrators.get(c_idx)
+            if reh is None:
+                assert session_lock is not None
+                with session_lock:
+                    reh = airlock_session.new_stream_rehydrator(
+                        exclude_date_amount=request_clinical
+                    )
+                choice_rehydrators[c_idx] = reh
+            return reh
+
         outcome = "ok"
         error_code: str | None = None
         headers_sent = False
+        emitted_role = False
+        saw_finish_reason = False
+        emitted_any_tool_call = False
 
+        def _ensure_role_frame() -> None:
+            nonlocal emitted_role
+            if not emitted_role:
+                emitted_role = True
+                self._write_sse(
+                    {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                )
+
+        raw_iter: Iterable[Any] = (
+            upstream_res.chunks
+            if upstream_res.chunks is not None
+            else ([upstream_res.content] if upstream_res.content else [])
+        )
         try:
             self._begin_sse_response(privacy_headers)
             headers_sent = True
-            # Emit initial role delta frame.
-            self._write_sse(
-                {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-                }
-            )
 
-            raw_iter: Iterable[Any] = (
-                upstream_res.chunks
-                if upstream_res.chunks is not None
-                else ([upstream_res.content] if upstream_res.content else [])
-            )
             for raw_item in raw_iter:
+                if _is_structured_openai_sse_chunk(raw_item):
+                    if tool_buffer is not None:
+                        assert session_lock is not None
+                        with session_lock:
+                            out_chunks = tool_buffer.feed_chunk(raw_item)  # type: ignore[arg-type]
+                    else:
+                        out_chunks = [copy.deepcopy(dict(raw_item))]  # type: ignore[arg-type]
+
+                    for out_chunk in out_chunks:
+                        out_chunk.setdefault("id", cmpl_id)
+                        out_chunk.setdefault("object", "chat.completion.chunk")
+                        out_chunk.setdefault("created", created)
+                        out_chunk.setdefault("model", model_name)
+
+                        choices = out_chunk.get("choices")
+                        if isinstance(choices, list):
+                            kept_choices: list[dict[str, Any]] = []
+                            for ch in choices:
+                                if not isinstance(ch, dict):
+                                    continue
+                                c_idx = ch.get("index", 0)
+                                if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
+                                    c_idx = 0
+                                delta = ch.get("delta")
+                                has_tc = isinstance(delta, dict) and bool(delta.get("tool_calls"))
+                                has_fin = ch.get("finish_reason") is not None
+
+                                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                                    reh = _get_choice_rehydrator(c_idx)
+                                    fed = reh.feed(delta["content"]) if reh is not None else delta["content"]
+                                    if fed:
+                                        delta["content"] = fed
+                                    else:
+                                        delta.pop("content", None)
+
+                                if (has_tc or has_fin) and c_idx in choice_rehydrators:
+                                    tail = choice_rehydrators.pop(c_idx).finish()
+                                    if tail:
+                                        _ensure_role_frame()
+                                        self._write_sse(
+                                            {
+                                                "id": out_chunk["id"],
+                                                "object": out_chunk["object"],
+                                                "created": out_chunk["created"],
+                                                "model": out_chunk["model"],
+                                                "choices": [
+                                                    {
+                                                        "index": c_idx,
+                                                        "delta": {"content": tail},
+                                                        "finish_reason": None,
+                                                    }
+                                                ],
+                                            }
+                                        )
+
+                                if has_tc:
+                                    emitted_any_tool_call = True
+                                if has_fin:
+                                    saw_finish_reason = True
+                                if has_fin or (isinstance(delta, dict) and bool(delta)):
+                                    kept_choices.append(ch)
+
+                            out_chunk["choices"] = kept_choices
+                            if kept_choices or out_chunk.get("usage") is not None:
+                                if not emitted_role:
+                                    if any(
+                                        isinstance(c.get("delta"), dict) and "role" in c["delta"]
+                                        for c in kept_choices
+                                    ):
+                                        emitted_role = True
+                                    else:
+                                        _ensure_role_frame()
+                                self._write_sse(out_chunk)
+                        elif out_chunk.get("usage") is not None:
+                            _ensure_role_frame()
+                            self._write_sse(out_chunk)
+                    continue
+
+                # Legacy string / tuple / simple dict chunk item.
                 _, chunk_text = _normalize_chunk_item(raw_item)
                 if not chunk_text:
                     continue
-                emitted = rehydrator.feed(chunk_text) if rehydrator is not None else chunk_text
+                _ensure_role_frame()
+                reh = _get_choice_rehydrator(0)
+                emitted = reh.feed(chunk_text) if reh is not None else chunk_text
                 if emitted:
                     self._write_sse(
                         {
@@ -8971,8 +10615,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         }
                     )
 
-            if rehydrator is not None:
-                tail = rehydrator.finish()
+            _ensure_role_frame()
+            for c_idx in sorted(list(choice_rehydrators.keys())):
+                tail = choice_rehydrators.pop(c_idx).finish()
                 if tail:
                     self._write_sse(
                         {
@@ -8981,35 +10626,72 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             "created": created,
                             "model": model_name,
                             "choices": [
-                                {"index": 0, "delta": {"content": tail}, "finish_reason": None}
+                                {"index": c_idx, "delta": {"content": tail}, "finish_reason": None}
                             ],
                         }
                     )
 
-            self._write_sse(
-                {
-                    "id": cmpl_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": upstream_res.finish_reason or "stop",
-                        }
-                    ],
-                }
-            )
+            if tool_buffer is not None:
+                assert session_lock is not None
+                with session_lock:
+                    flushed_chunks = tool_buffer.flush()
+                for fc in flushed_chunks:
+                    emitted_any_tool_call = True
+                    fc.setdefault("id", cmpl_id)
+                    fc.setdefault("object", "chat.completion.chunk")
+                    fc.setdefault("created", created)
+                    fc.setdefault("model", model_name)
+                    self._write_sse(fc)
+
+            if not saw_finish_reason:
+                final_reason = upstream_res.finish_reason or (
+                    "tool_calls" if emitted_any_tool_call else "stop"
+                )
+                self._write_sse(
+                    {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": final_reason,
+                            }
+                        ],
+                    }
+                )
             self._write_sse("[DONE]")
+        except ToolProtocolError as exc:
+            outcome = "error"
+            error_code = exc.error_code
+            for reh in choice_rehydrators.values():
+                reh.abort()
+            if tool_buffer is not None:
+                tool_buffer.abort()
+            if headers_sent:
+                self._emit_sse_error("openai", error_code=error_code, message=str(exc))
         except Exception as exc:
             outcome = "error"
             error_code = "stream_interrupted"
-            if rehydrator is not None:
-                rehydrator.abort()
+            for reh in choice_rehydrators.values():
+                reh.abort()
+            if tool_buffer is not None:
+                tool_buffer.abort()
             if headers_sent:
                 self._emit_sse_error("openai", error_code=error_code, message=str(exc))
         finally:
+            close_iter = getattr(raw_iter, "close", None)
+            if callable(close_iter):
+                try:
+                    close_iter()
+                except Exception:
+                    pass
+            if on_stream_finally is not None:
+                on_stream_finally()
+            elif on_rehydrator_ready is not None:
+                on_rehydrator_ready()
             self._finalize_stream_audit(
                 request_id=request_id,
                 trace_id=trace_id,
@@ -9023,6 +10705,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome=outcome,
                 error_code=error_code,
                 extra_call_meta=extra_call_meta,
+                tool_decisions=tool_buffer.decisions if tool_buffer is not None else (),
+                shield_hidden_items=shield_hidden_items,
+                images_processed_local=images_processed_local,
             )
 
     def _stream_anthropic_response(
@@ -9043,18 +10728,37 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         reservation: Reservation | None,
         extra_call_meta: Mapping[str, Any] | None = None,
         on_rehydrator_ready: Callable[[], None] | None = None,
+        shield_hidden_items: Sequence[LocalHiddenItem] = (),
+        images_processed_local: int = 0,
+        on_stream_finally: Callable[[], None] | None = None,
     ) -> None:
         msg_id = f"msg_{request_id}"
         model_name = upstream_res.model or decision.selected_model or "default"
         block_rehydrators: dict[int, StreamRehydrator] = {}
         started_blocks: list[int] = []
+        block_types: dict[int, str] = {}
+        tool_buffer: AnthropicToolCallStreamBuffer | None = (
+            AnthropicToolCallStreamBuffer(
+                session=airlock_session,
+                policy=self._state.tool_sink_policy,
+            )
+            if airlock_session is not None
+            else None
+        )
         outcome = "ok"
         error_code: str | None = None
         headers_sent = False
+        sent_message_start = False
+        saw_message_stop = False
 
-        try:
-            self._begin_sse_response(privacy_headers)
-            headers_sent = True
+        def _ensure_message_start(evt_override: Mapping[str, Any] | None = None) -> None:
+            nonlocal sent_message_start
+            if sent_message_start:
+                return
+            sent_message_start = True
+            if evt_override is not None:
+                self._write_sse(evt_override, event="message_start")
+                return
             self._write_sse(
                 {
                     "type": "message_start",
@@ -9072,23 +10776,158 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 event="message_start",
             )
 
-            raw_iter: Iterable[Any] = (
-                upstream_res.chunks
-                if upstream_res.chunks is not None
-                else ([upstream_res.content] if upstream_res.content else [])
-            )
+        def _start_text_block_rehydrator(b_idx: int) -> StreamRehydrator | None:
+            if airlock_session is None:
+                return None
+            reh = block_rehydrators.get(b_idx)
+            if reh is None:
+                assert session_lock is not None
+                with session_lock:
+                    reh = airlock_session.new_stream_rehydrator(
+                        exclude_date_amount=request_clinical
+                    )
+                block_rehydrators[b_idx] = reh
+            return reh
+
+        raw_iter: Iterable[Any] = (
+            upstream_res.chunks
+            if upstream_res.chunks is not None
+            else ([upstream_res.content] if upstream_res.content else [])
+        )
+        try:
+            self._begin_sse_response(privacy_headers)
+            headers_sent = True
+
             for raw_item in raw_iter:
+                if _is_structured_anthropic_sse_event(raw_item):
+                    if tool_buffer is not None:
+                        assert session_lock is not None
+                        with session_lock:
+                            out_events = tool_buffer.feed_event(raw_item)  # type: ignore[arg-type]
+                    else:
+                        out_events = [copy.deepcopy(dict(raw_item))]  # type: ignore[arg-type]
+
+                    for out_evt in out_events:
+                        otype = str(out_evt.get("type") or "")
+                        if otype == "message_start":
+                            _ensure_message_start(out_evt)
+                            msg_obj = out_evt.get("message")
+                            if isinstance(msg_obj, Mapping):
+                                usage_obj = msg_obj.get("usage")
+                                if isinstance(usage_obj, Mapping):
+                                    in_tok = _safe_nonneg_int(usage_obj.get("input_tokens"))
+                                    if in_tok > 0 and upstream_res.input_tokens == 0:
+                                        upstream_res.input_tokens = in_tok
+                        elif otype == "content_block_start":
+                            _ensure_message_start()
+                            b_idx = out_evt.get("index", 0)
+                            cb = out_evt.get("content_block")
+                            btype = str(cb.get("type") or "") if isinstance(cb, Mapping) else ""
+                            if isinstance(b_idx, int) and not isinstance(b_idx, bool):
+                                block_types[b_idx] = btype
+                                if btype == "text":
+                                    reh = _start_text_block_rehydrator(b_idx)
+                                    init_txt = cb.get("text", "") if isinstance(cb, Mapping) else ""
+                                    if isinstance(init_txt, str) and init_txt and reh is not None:
+                                        out_evt = copy.deepcopy(out_evt)
+                                        out_evt["content_block"]["text"] = reh.feed(init_txt)
+                            self._write_sse(out_evt, event="content_block_start")
+                        elif otype == "content_block_delta":
+                            _ensure_message_start()
+                            b_idx = out_evt.get("index", 0)
+                            delta = out_evt.get("delta")
+                            if (
+                                isinstance(b_idx, int)
+                                and not isinstance(b_idx, bool)
+                                and isinstance(delta, Mapping)
+                                and delta.get("type") == "text_delta"
+                                and isinstance(delta.get("text"), str)
+                            ):
+                                if b_idx not in block_types:
+                                    block_types[b_idx] = "text"
+                                    _start_text_block_rehydrator(b_idx)
+                                    self._write_sse(
+                                        {
+                                            "type": "content_block_start",
+                                            "index": b_idx,
+                                            "content_block": {"type": "text", "text": ""},
+                                        },
+                                        event="content_block_start",
+                                    )
+                                reh = block_rehydrators.get(b_idx)
+                                emitted = reh.feed(delta["text"]) if reh is not None else delta["text"]
+                                if emitted:
+                                    self._write_sse(
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": b_idx,
+                                            "delta": {"type": "text_delta", "text": emitted},
+                                        },
+                                        event="content_block_delta",
+                                    )
+                            else:
+                                # thinking_delta, signature_delta, and restored input_json_delta
+                                # pass through byte-for-byte untouched.
+                                self._write_sse(out_evt, event="content_block_delta")
+                        elif otype == "content_block_stop":
+                            _ensure_message_start()
+                            b_idx = out_evt.get("index", 0)
+                            if isinstance(b_idx, int) and not isinstance(b_idx, bool):
+                                reh = block_rehydrators.pop(b_idx, None)
+                                if reh is not None:
+                                    tail = reh.finish()
+                                    if tail:
+                                        self._write_sse(
+                                            {
+                                                "type": "content_block_delta",
+                                                "index": b_idx,
+                                                "delta": {"type": "text_delta", "text": tail},
+                                            },
+                                            event="content_block_delta",
+                                        )
+                                block_types.pop(b_idx, None)
+                            self._write_sse(out_evt, event="content_block_stop")
+                        elif otype == "message_delta":
+                            _ensure_message_start()
+                            usage_obj = out_evt.get("usage")
+                            if isinstance(usage_obj, Mapping):
+                                out_tok = _safe_nonneg_int(usage_obj.get("output_tokens"))
+                                if out_tok > 0 and upstream_res.output_tokens == 0:
+                                    upstream_res.output_tokens = out_tok
+                            self._write_sse(out_evt, event="message_delta")
+                        elif otype == "message_stop":
+                            _ensure_message_start()
+                            for open_idx in sorted(list(block_rehydrators.keys())):
+                                tail = block_rehydrators.pop(open_idx).finish()
+                                if tail:
+                                    self._write_sse(
+                                        {
+                                            "type": "content_block_delta",
+                                            "index": open_idx,
+                                            "delta": {"type": "text_delta", "text": tail},
+                                        },
+                                        event="content_block_delta",
+                                    )
+                                self._write_sse(
+                                    {"type": "content_block_stop", "index": open_idx},
+                                    event="content_block_stop",
+                                )
+                                block_types.pop(open_idx, None)
+                            self._write_sse(out_evt, event="message_stop")
+                            saw_message_stop = True
+                        else:
+                            self._write_sse(out_evt, event=otype or None)
+                    continue
+
+                # Legacy string / (block_idx, text) / simple dict chunk item.
                 block_idx, chunk_text = _normalize_chunk_item(raw_item)
                 if not chunk_text:
                     continue
+                _ensure_message_start()
                 if block_idx not in started_blocks:
                     started_blocks.append(block_idx)
-                    if airlock_session is not None:
-                        assert session_lock is not None
-                        with session_lock:
-                            block_rehydrators[block_idx] = airlock_session.new_stream_rehydrator(
-                                exclude_date_amount=request_clinical
-                            )
+                    block_types[block_idx] = "text"
+                    _start_text_block_rehydrator(block_idx)
                     self._write_sse(
                         {
                             "type": "content_block_start",
@@ -9110,8 +10949,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         event="content_block_delta",
                     )
 
+            _ensure_message_start()
             for block_idx in started_blocks:
-                rehydrator = block_rehydrators.get(block_idx)
+                rehydrator = block_rehydrators.pop(block_idx, None)
                 if rehydrator is not None:
                     tail = rehydrator.finish()
                     if tail:
@@ -9127,30 +10967,71 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     {"type": "content_block_stop", "index": block_idx},
                     event="content_block_stop",
                 )
+                block_types.pop(block_idx, None)
 
-            if on_rehydrator_ready is not None:
-                on_rehydrator_ready()
+            for open_idx in sorted(list(block_rehydrators.keys())):
+                tail = block_rehydrators.pop(open_idx).finish()
+                if tail:
+                    self._write_sse(
+                        {
+                            "type": "content_block_delta",
+                            "index": open_idx,
+                            "delta": {"type": "text_delta", "text": tail},
+                        },
+                        event="content_block_delta",
+                    )
+                self._write_sse(
+                    {"type": "content_block_stop", "index": open_idx},
+                    event="content_block_stop",
+                )
 
-            self._write_sse(
-                {
-                    "type": "message_delta",
-                    "delta": {
-                        "stop_reason": upstream_res.finish_reason or "end_turn",
-                        "stop_sequence": None,
+            if tool_buffer is not None:
+                assert session_lock is not None
+                with session_lock:
+                    tool_buffer.flush()
+
+            if not saw_message_stop:
+                self._write_sse(
+                    {
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": upstream_res.finish_reason or "end_turn",
+                            "stop_sequence": None,
+                        },
+                        "usage": {"output_tokens": upstream_res.output_tokens},
                     },
-                    "usage": {"output_tokens": upstream_res.output_tokens},
-                },
-                event="message_delta",
-            )
-            self._write_sse({"type": "message_stop"}, event="message_stop")
+                    event="message_delta",
+                )
+                self._write_sse({"type": "message_stop"}, event="message_stop")
+        except ToolProtocolError as exc:
+            outcome = "error"
+            error_code = exc.error_code
+            for reh in block_rehydrators.values():
+                reh.abort()
+            if tool_buffer is not None:
+                tool_buffer.abort()
+            if headers_sent:
+                self._emit_sse_error("anthropic", error_code=error_code, message=str(exc))
         except Exception as exc:
             outcome = "error"
             error_code = "stream_interrupted"
             for reh in block_rehydrators.values():
                 reh.abort()
+            if tool_buffer is not None:
+                tool_buffer.abort()
             if headers_sent:
                 self._emit_sse_error("anthropic", error_code=error_code, message=str(exc))
         finally:
+            close_iter = getattr(raw_iter, "close", None)
+            if callable(close_iter):
+                try:
+                    close_iter()
+                except Exception:
+                    pass
+            if on_stream_finally is not None:
+                on_stream_finally()
+            elif on_rehydrator_ready is not None:
+                on_rehydrator_ready()
             self._finalize_stream_audit(
                 request_id=request_id,
                 trace_id=trace_id,
@@ -9164,6 +11045,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 outcome=outcome,
                 error_code=error_code,
                 extra_call_meta=extra_call_meta,
+                tool_decisions=tool_buffer.decisions if tool_buffer is not None else (),
+                shield_hidden_items=shield_hidden_items,
+                images_processed_local=images_processed_local,
             )
 
 
@@ -9203,12 +11087,37 @@ class PrivacyProxyServer:
         desktop_driver_info_provider: Callable[[], Mapping[str, Any]] | None = None,
         desktop_permission_request_fn: Callable[[str], Mapping[str, Any]] | None = None,
         expose_local_shield_originals: bool | None = None,
+        vision_reader: LocalVisionReader | None = None,
+        tool_sink_policy: ToolSinkPolicy | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
             raise ContractValidationError("config must be a ProxyConfig instance or None.")
         if expose_local_shield_originals is not None and not isinstance(expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool or None.")
+        resolved_vision_reader = (
+            vision_reader if vision_reader is not None else cfg.vision_reader
+        )
+        if resolved_vision_reader is not None and not callable(
+            getattr(resolved_vision_reader, "read_image_bytes", None)
+        ):
+            raise ContractValidationError(
+                "vision_reader must be a LocalVisionReader (or provide read_image_bytes) or None."
+            )
+        resolved_tool_sink_policy = (
+            tool_sink_policy if tool_sink_policy is not None else cfg.tool_sink_policy
+        )
+        if resolved_tool_sink_policy is not None and not isinstance(
+            resolved_tool_sink_policy, ToolSinkPolicy
+        ):
+            raise ContractValidationError("tool_sink_policy must be a ToolSinkPolicy instance or None.")
+        default_offline_vision_reader = LocalVisionReader(
+            VisionReaderConfig(
+                policy_mode=cfg.image_policy_mode,
+                endpoints=(),
+                enable_ocr_fallback=True,
+            )
+        )
         eff_expose_originals = (
             expose_local_shield_originals
             if expose_local_shield_originals is not None
@@ -9344,6 +11253,9 @@ class PrivacyProxyServer:
             desktop_driver_info_provider=desktop_driver_info_provider,
             desktop_permission_request_fn=resolved_desktop_permission_request_fn,
             expose_local_shield_originals=eff_expose_originals,
+            vision_reader=resolved_vision_reader,
+            default_vision_reader=default_offline_vision_reader,
+            tool_sink_policy=resolved_tool_sink_policy,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
