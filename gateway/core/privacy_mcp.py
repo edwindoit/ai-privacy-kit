@@ -2973,62 +2973,43 @@ class PrivacyMcpHandlers:
 
         # 10. read_image (gated by image_policy_mode & lockdown)
         raw_img_mode = str(getattr(s, "image_policy_mode", "balanced") or "balanced").strip().lower()
-        allow_comms_attachment_read = not local_lockdown
         if not local_lockdown and raw_img_mode != "off" and (
             not self._hide_unconfigured_tools
             or bool(self._workspaces)
             or self._image_read_fn is not None
             or self._vision_reader is not None
-            or (allow_comms_attachment_read and self._comms_attachment_fetcher_fn is not None)
+            or self._comms_attachment_fetcher_fn is not None
         ):
             read_image_props: dict[str, Any] = {
                 "workspace": {
                     "type": "string",
-                    "description": (
-                        "Mounted workspace name (used with 'path')."
-                        if allow_comms_attachment_read
-                        else "Mounted workspace name."
-                    ),
+                    "description": "Mounted workspace name (used with 'path').",
                 },
                 "path": {
                     "type": "string",
-                    "description": (
-                        "Relative workspace image path (mutually exclusive with 'attachment_id')."
-                        if allow_comms_attachment_read
-                        else "Relative workspace image path."
-                    ),
+                    "description": "Relative workspace image path (mutually exclusive with 'attachment_id').",
                 },
-            }
-            if allow_comms_attachment_read:
-                read_image_props["attachment_id"] = {
+                "attachment_id": {
                     "type": "string",
                     "description": (
                         "Opaque session attachment handle returned by search_comms when a "
                         "message includes an image (mutually exclusive with 'path')."
                     ),
-                }
-            read_image_props["question"] = {
-                "type": "string",
-                "description": "Optional question or focus for on-device Vision/OCR.",
+                },
+                "question": {
+                    "type": "string",
+                    "description": "Optional question or focus for on-device Vision/OCR.",
+                },
             }
             read_image_schema: dict[str, Any] = {
                 "type": "object",
                 "properties": read_image_props,
                 "additionalProperties": False,
             }
-            if not allow_comms_attachment_read:
-                read_image_schema["required"] = ["path"]
             read_image_desc = (
-                (
-                    "On-device Vision/OCR reader for workspace images ('path') or chat image "
-                    "attachments ('attachment_id', opaque handle from search_comms) "
-                    f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
-                )
-                if allow_comms_attachment_read
-                else (
-                    "On-device Vision/OCR reader for workspace images ('path') "
-                    f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
-                )
+                "On-device Vision/OCR reader for workspace images ('path') or chat image "
+                "attachments ('attachment_id', opaque handle from search_comms) "
+                f"(image_policy_mode={s.image_policy_mode}; 0 raw pixels leave the machine)."
             )
             tools.append(
                 {
@@ -3089,9 +3070,10 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 12. spawn_subagent (read-only cross-model depth-1 fan-out; hidden when disabled or depth >= 1)
+        # 12. spawn_subagent (read-only cross-model depth-1 fan-out; hidden under lockdown, when disabled, or depth >= 1)
         if (
-            s.sandbox_allow_subagents
+            not local_lockdown
+            and s.sandbox_allow_subagents
             and eff_depth < SUBAGENT_MAX_DEPTH
             and (not self._hide_unconfigured_tools or eff_spawn_fn is not None)
         ):
@@ -3700,6 +3682,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "web_search", "connector", "disabled_by_policy",
+                "Web search is disabled under local-only / Maximum Privacy lockdown (0 bytes sent).",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable web search.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         raw_q = args.get("query")
         if not isinstance(raw_q, str) or not raw_q.strip():
             return self._safe_policy_error(
@@ -3719,13 +3710,12 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        if is_local_only_lockdown(settings) or settings.web_search_policy_mode == "off":
+        if settings.web_search_policy_mode == "off":
             return self._safe_policy_error(
                 "web_search", "connector", "disabled_by_policy",
                 "Web search is disabled by privacy policy (0 bytes sent).",
                 "Enable web_search_policy_mode='auto_minimize' in Privacy Control Center.",
                 settings=settings, collector=collector,
-                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         # NEVER re-hydrate placeholders before public web search!
@@ -3909,6 +3899,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "web_fetch", "connector", "disabled_by_policy",
+                "web_fetch is disabled under local-only / Maximum Privacy lockdown (0 bytes sent).",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable web_fetch.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         raw_url = args.get("url")
         if not isinstance(raw_url, str) or not raw_url.strip():
             return self._safe_policy_error(
@@ -3927,13 +3926,12 @@ class PrivacyMcpHandlers:
             )
         eff_max = max(256, min(40000, raw_max))
 
-        if is_local_only_lockdown(settings) or settings.web_search_policy_mode == "off":
+        if settings.web_search_policy_mode == "off":
             return self._safe_policy_error(
                 "web_fetch", "connector", "disabled_by_policy",
                 "web_fetch is disabled by privacy policy (0 bytes sent).",
                 "Enable web_search_policy_mode='auto_minimize' in Privacy Control Center.",
                 settings=settings, collector=collector,
-                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         # SSRF + leak validation BEFORE any network I/O.
@@ -4214,6 +4212,15 @@ class PrivacyMcpHandlers:
         settings: ControlCenterSettings,
         collector: _CallShieldCollector,
     ) -> McpToolResult:
+        if is_local_only_lockdown(settings):
+            return self._safe_policy_error(
+                "web_browse", "connector", "disabled_by_policy",
+                "web_browse is disabled under local-only / Maximum Privacy lockdown (0 bytes sent).",
+                "Disable Maximum Privacy lockdown in Privacy Control Center to enable web_browse.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "local_only_policy"},
+            )
+
         raw_url = args.get("url")
         raw_goal = args.get("goal")
         if not isinstance(raw_url, str) or not raw_url.strip():
@@ -4232,8 +4239,7 @@ class PrivacyMcpHandlers:
             )
 
         if (
-            is_local_only_lockdown(settings)
-            or settings.web_search_policy_mode == "off"
+            settings.web_search_policy_mode == "off"
             or settings.browser_interaction_mode == "off"
         ):
             return self._safe_policy_error(
@@ -4241,7 +4247,6 @@ class PrivacyMcpHandlers:
                 f"web_browse is disabled by privacy policy (browser_interaction_mode='{settings.browser_interaction_mode}'; 0 bytes sent).",
                 "Enable browser_interaction_mode in Privacy Control Center.",
                 settings=settings, collector=collector,
-                extra={"reason_code": "local_only_policy"} if is_local_only_lockdown(settings) else None,
             )
 
         req_mode_raw = args.get("interaction_mode")
@@ -5742,7 +5747,7 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        eff_policy = "strict" if is_local_only_lockdown(settings) else settings.image_policy_mode
+        eff_policy = settings.image_policy_mode
 
         ws: _WorkspaceEntry | None = None
         target_path: Path | None = None
@@ -6770,6 +6775,17 @@ class PrivacyMcpHandlers:
                 entities_masked_counts=dict(collector.counts),
             )
 
+        # 0. Hard invariant: Local-only / Maximum Privacy lockdown blocks ALL subagents (cloud & local).
+        if is_local_only_lockdown(settings):
+            return _fail_subagent(
+                "disabled_by_policy",
+                status="disabled",
+                error="subagents_disabled",
+                message="spawn_subagent is disabled under local-only / Maximum Privacy lockdown (0 bytes sent).",
+                remediation="Disable local-only lockdown in Privacy Control Center to enable subagents.",
+                extra={"reason_code": "local_only_policy"},
+            )
+
         # 1. Hard invariant: No recursion (max_depth = 1).
         if subagent_depth >= SUBAGENT_MAX_DEPTH:
             return _fail_subagent(
@@ -6873,7 +6889,6 @@ class PrivacyMcpHandlers:
         with self._session_lock:
             shared_session = self._get_airlock_session(settings)
         mirror_roots = tuple(str(ws.mirror_root) for ws in self._workspaces.values())
-        local_lockdown = is_local_only_lockdown(settings)
 
         requests: list[SubagentRequest] = []
         for idx, item in enumerate(raw_items):
@@ -6943,17 +6958,6 @@ class PrivacyMcpHandlers:
                     role_label=clean_role,
                 )
             target_model = model_candidates[0] if model_candidates else DEFAULT_SUBAGENT_MODEL
-
-            if local_lockdown and target_model != "local":
-                return _fail_subagent(
-                    "disabled_by_policy",
-                    status="disabled",
-                    error="subagents_disabled",
-                    message="Cloud/ZDR subagent dispatch is blocked under local-only lockdown policy.",
-                    remediation="Use target_model='local' or switch off local-only lockdown.",
-                    role_label=clean_role,
-                    model_label=target_model,
-                )
 
             # Validate & clamp timeout_seconds (15..300, default 120).
             if "timeout_seconds" in item:

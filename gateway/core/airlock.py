@@ -522,22 +522,27 @@ _NON_SECRET_TOKEN_PREFIXES = (
     "design|color|theme|spacing|font|style|lex|ast|parse|end|start|bos|eos|pad|"
     "unk|cls|sep|mask|special|stop|expected|extracted|good"
 )
-_REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(
-    r"^(?:\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|"
-    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)$"
+_REDACTED_OR_MASK_PLACEHOLDER_PAT = (
+    r"(?-i:\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|"
+    r"<<(?:PERSON|ORG|LOC|EMAIL|PHONE|IBAN|NATIONAL_ID|CARD|SECRET|DATE|AMOUNT)_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)"
 )
-_PURE_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_CODE_EXPR_VALUE_RE = re.compile(
-    r"^(?:"
+_REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(rf"^{_REDACTED_OR_MASK_PLACEHOLDER_PAT}$")
+_PURE_NUMERIC_VALUE_PAT = r"[+-]?\d+(?:\.\d+)?"
+_PURE_NUMERIC_VALUE_RE = re.compile(rf"^{_PURE_NUMERIC_VALUE_PAT}$")
+_CODE_EXPR_VALUE_PAT = (
+    r"(?:"
     r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    r"|[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[$)"
-    r"|(?:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"|[A-Za-z_][A-Za-z0-9_.]*[\(\[]"
+    r"|(?-i:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
     r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*"
-    r")$"
+    r")"
 )
+_CODE_EXPR_VALUE_RE = re.compile(rf"^{_CODE_EXPR_VALUE_PAT}$")
+_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;)}])"
+_UNQUOTED_TRAIL_BOUNDARY_PAT = r"(?=[.:]*(?:$|[\s\"'`,;)}]))"
 # Preserves capture groups 1..4 (quote, quoted_val, empty, unquoted_val) for cross-module callers.
 _LABELED_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_-])_{0,2}"
     r"(?:"
     r"(?:[A-Za-z0-9]{1,32}[_-]){0,6}"
     r"(?:password|passwd|wachtwoord|passphrase|"
@@ -558,14 +563,11 @@ _LABELED_SECRET_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
     r"(?:[\"']?[ \t]*:[ \t]*|[ \t]*=[ \t]*)"
     r"(?:"
-    r"([\"'])(?!\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>)([^\"'\r\n]{6,})\1"
+    rf"([\"'])(?!{_REDACTED_OR_MASK_PLACEHOLDER_PAT}\1)([^\"'\r\n]{{6,}})\1"
     r"|()"
-    r"(?!\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|<<[A-Z_]+_[0-9a-f]{6,16}_[1-9]\d{0,4}>>"
-    r"|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)(?=$|[\s,;)\\])"
-    r"|[A-Za-z_][A-Za-z0-9_.]*(?:\(|\[(?=$|[\"']))"
-    r"|(?:os|sys|env|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)\.[A-Za-z_][A-Za-z0-9_.]*(?=$|[\s,;)\\])"
-    r"|[+-]?\d+(?:\.\d+)?(?=$|[\s,;)\\]))"
+    rf"(?!{_REDACTED_OR_MASK_PLACEHOLDER_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT}"
+    rf"|{_CODE_EXPR_VALUE_PAT}{_UNQUOTED_VALUE_BOUNDARY_PAT}"
+    rf"|{_PURE_NUMERIC_VALUE_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT})"
     r"([^\s\"'`,;)}]{6,})"
     r")",
     re.IGNORECASE,
@@ -761,6 +763,11 @@ _ORG_LEAD_SKIP_WORDS = frozenset({
     "Van", "Voor", "Met", "Door", "Bij", "Uit", "Naar", "Onder", "Tussen",
     "Tegen", "Zonder", "Sinds", "Tot", "Op", "Aan", "Om", "Te", "En", "Maar",
 })
+_ORG_LEAD_SKIP_RE = re.compile(
+    r"^(?:(?:"
+    + "|".join(re.escape(w) for w in sorted(_ORG_LEAD_SKIP_WORDS, key=len, reverse=True))
+    + r")[ \t]+)+"
+)
 _ORG_LEGAL_AND_DESC_SUFFIX_WORDS = frozenset({
     "B.V.", "BV", "N.V.", "NV", "Inc.", "Inc", "Ltd.", "Ltd", "L.L.C.", "LLC",
     "GmbH", "AG", "P.L.C.", "PLC", "Plc.", "Plc", "Corp.", "Corp",
@@ -1109,7 +1116,7 @@ class EntityDetector(Protocol):
         text: str,
         *,
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        clinical_context: bool = False,
+        clinical_context: bool | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
     ) -> list[EntitySpan]:
@@ -1133,7 +1140,7 @@ class HeuristicEntityDetector:
         text: str,
         *,
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        clinical_context: bool = False,
+        clinical_context: bool | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
         preserve_code_syntax: bool = False,
@@ -1142,6 +1149,7 @@ class HeuristicEntityDetector:
         if not text:
             return []
 
+        eff_clinical = is_clinical_context(text) if clinical_context is None else bool(clinical_context)
         spans: list[EntitySpan] = []
 
         # 0. Explicit caller-provided known_entities hints (word-bounded, case-insensitive).
@@ -1158,7 +1166,7 @@ class HeuristicEntityDetector:
                 label = (raw_label or "").strip().upper()
                 if not val or label not in _ENTITY_PRIORITY:
                     continue
-                if clinical_context and label in {"DATE", "AMOUNT"}:
+                if eff_clinical and label in {"DATE", "AMOUNT"}:
                     continue
                 if val.casefold() not in text_cf:
                     continue
@@ -1338,24 +1346,10 @@ class HeuristicEntityDetector:
                 if pattern is _ORG_SUFFIX_RE:
                     # Strip leading English/Dutch determiners, prepositions, or prose openers
                     # so "The Acme Parcel BV" -> "Acme Parcel BV" and "The BV" / "De BV" is skipped.
-                    while cand:
-                        sp_idx = cand.find(" ")
-                        tab_idx = cand.find("\t")
-                        sep_idx = (
-                            min(sp_idx, tab_idx)
-                            if sp_idx != -1 and tab_idx != -1
-                            else max(sp_idx, tab_idx)
-                        )
-                        if sep_idx == -1:
-                            break
-                        lead = cand[:sep_idx]
-                        if lead not in _ORG_LEAD_SKIP_WORDS:
-                            break
-                        nxt = sep_idx
-                        while nxt < len(cand) and cand[nxt] in " \t":
-                            nxt += 1
-                        cand_start += nxt
-                        cand = cand[nxt:]
+                    lead_m = _ORG_LEAD_SKIP_RE.match(cand)
+                    if lead_m:
+                        cand_start += lead_m.end()
+                        cand = cand[lead_m.end() :]
                     words = cand.split()
                     if len(words) < 2 or words[0] in _ORG_STOP_WORDS:
                         continue
@@ -1428,15 +1422,15 @@ class HeuristicEntityDetector:
             spans.append(EntitySpan(m.start(1), m.end(1), "LOC", cand, source="heuristic", confidence=0.8))
 
         # 10. Non-clinical DATE spans (strictly suppressed in clinical contexts).
-        if enable_date_detection and not clinical_context:
+        if enable_date_detection and not eff_clinical:
             for m in _ISO_DATE_RE.finditer(text):
                 spans.append(EntitySpan(m.start(1), m.end(1), "DATE", m.group(1), source="heuristic", confidence=0.95))
 
         # 11. Non-clinical currency AMOUNT spans (strictly suppressed on clinical/ratio/percent).
-        if enable_amount_detection and not clinical_context:
+        if enable_amount_detection and not eff_clinical:
             for m in _CURRENCY_AMOUNT_RE.finditer(text):
                 s, e = m.start(1), m.end(1)
-                if is_protected_numeric_span(text, s, e, clinical_context=False):
+                if is_protected_numeric_span(text, s, e, clinical_context=eff_clinical):
                     continue
                 spans.append(EntitySpan(s, e, "AMOUNT", m.group(1), source="heuristic", confidence=0.9))
 
@@ -1502,12 +1496,13 @@ class GlinerSpanDetector:
         text: str,
         *,
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        clinical_context: bool = False,
+        clinical_context: bool | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
     ) -> list[EntitySpan]:
         if not text:
             return []
+        eff_clinical = is_clinical_context(text) if clinical_context is None else bool(clinical_context)
         model = self._ensure_model()
         query_labels = list(self.label_map.keys())
         raw_preds = model.predict_entities(text, query_labels, threshold=self.threshold)
@@ -1519,7 +1514,7 @@ class GlinerSpanDetector:
             mapped = self.label_map.get(raw_label) or self.label_map.get(raw_label.replace("_", " "))
             if not mapped or mapped not in _ENTITY_PRIORITY:
                 continue
-            if clinical_context and mapped in {"DATE", "AMOUNT"}:
+            if eff_clinical and mapped in {"DATE", "AMOUNT"}:
                 continue
             if mapped == "DATE" and not enable_date_detection:
                 continue
@@ -1529,7 +1524,7 @@ class GlinerSpanDetector:
             end = pred.get("end")
             if not isinstance(start, int) or not isinstance(end, int) or start < 0 or end <= start or end > len(text):
                 continue
-            if mapped == "AMOUNT" and is_protected_numeric_span(text, start, end, clinical_context=clinical_context):
+            if mapped == "AMOUNT" and is_protected_numeric_span(text, start, end, clinical_context=eff_clinical):
                 continue
             span_text = text[start:end]
             if mapped == "NATIONAL_ID":
@@ -1565,12 +1560,13 @@ class CompositeEntityDetector:
         text: str,
         *,
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        clinical_context: bool = False,
+        clinical_context: bool | None = None,
         enable_date_detection: bool = True,
         enable_amount_detection: bool = True,
         preserve_code_syntax: bool = False,
         enable_person_detection: bool = True,
     ) -> list[EntitySpan]:
+        eff_clinical = is_clinical_context(text) if clinical_context is None else bool(clinical_context)
         all_spans: list[EntitySpan] = []
         for det in self.detectors:
             if isinstance(det, (HeuristicEntityDetector, CompositeEntityDetector)):
@@ -1578,7 +1574,7 @@ class CompositeEntityDetector:
                     det.detect(
                         text,
                         known_entities=known_entities,
-                        clinical_context=clinical_context,
+                        clinical_context=eff_clinical,
                         enable_date_detection=enable_date_detection,
                         enable_amount_detection=enable_amount_detection,
                         preserve_code_syntax=preserve_code_syntax,
@@ -1590,7 +1586,7 @@ class CompositeEntityDetector:
                     det.detect(
                         text,
                         known_entities=known_entities,
-                        clinical_context=clinical_context,
+                        clinical_context=eff_clinical,
                         enable_date_detection=enable_date_detection,
                         enable_amount_detection=enable_amount_detection,
                     )

@@ -4976,28 +4976,37 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertEqual(r_other.error_code, "disabled_by_policy")
             self.assertIn("strict_file_blocked", r_other.text)
 
-    def test_lockdown_posture_hides_and_blocks_comms_table_action_image_and_desktop(self) -> None:
-        """P0 #2 regression: posture='lockdown' hides and fail-closes search_comms, analyze_table, propose_action, read_image, and desktop_act."""
+    def test_lockdown_posture_hides_and_blocks_all_tools_including_subagent_and_malformed_web(self) -> None:
+        """P0 #2 + P2-2 regression: all Lockdown modes hide EVERY tool (listed == set()) and fail closed before validation."""
         comms_calls: list[Any] = []
         table_calls: list[Any] = []
         action_calls: list[Any] = []
         image_calls: list[Any] = []
         attach_calls: list[Any] = []
         desktop_calls: list[Any] = []
+        subagent_calls: list[Any] = []
+        web_browse_calls: list[Any] = []
+
+        all_enabled_kwargs: dict[str, Any] = {
+            "comms_personal_mode": "on_demand",
+            "desktop_control_mode": "inspect",
+            "sandbox_prefer_deterministic_tables": True,
+            "sandbox_action_approval": "auto_safe",
+            "image_policy_mode": "balanced",
+            "web_search_policy_mode": "auto_minimize",
+            "browser_interaction_mode": "read_only",
+            "sandbox_allow_exec": True,
+            "sandbox_edit_approval": "ask",
+            "sandbox_allow_subagents": True,
+        }
 
         for lock_label, lock_settings in (
-            ("posture_lockdown", ControlCenterSettings(posture="lockdown")),
+            ("posture_lockdown", ControlCenterSettings(posture="lockdown", **all_enabled_kwargs)),
             ("maximum_privacy", ControlCenterSettings.default_for_preset("maximum_privacy")),
+            ("local_preset_all_enabled", ControlCenterSettings(default_preset="local", **all_enabled_kwargs)),
             (
-                "local_preset_all_enabled",
-                ControlCenterSettings(
-                    default_preset="local",
-                    comms_personal_mode="on_demand",
-                    desktop_control_mode="inspect",
-                    sandbox_prefer_deterministic_tables=True,
-                    sandbox_action_approval="auto_safe",
-                    image_policy_mode="balanced",
-                ),
+                "preferred_local_only_all_enabled",
+                ControlCenterSettings(preferred_privacy_option="local_only", **all_enabled_kwargs),
             ),
         ):
             with self.subTest(lock_label=lock_label):
@@ -5005,17 +5014,23 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                     settings=lock_settings,
                     comms_search_fn=lambda q, k, scope="work": comms_calls.append((q, k, scope))
                     or [{"title": "Secret msg", "snippet": "Confidential payroll note"}],
+                    calendar_fn=lambda days=7, query="": [{"title": "Board call"}],
+                    thread_search_fn=lambda q, k=5: [{"title": "Thread"}],
+                    web_browse_fn=lambda url, goal, mode="read_only": web_browse_calls.append((url, goal, mode))
+                    or {"ok": True, "text": "page"},
                     table_analyze_fn=lambda ws, p, question="", sql=None: table_calls.append((ws, p, question, sql))
                     or {"rows": [{"secret": "value"}]},
                     action_executor_fn=lambda prop: action_calls.append(prop) or {"ok": True, "output": "ran"},
                     image_read_fn=lambda ws, p, q="": image_calls.append((ws, p, q)) or "Secret whiteboard OCR",
                     comms_attachment_fetcher_fn=lambda att_id: attach_calls.append(att_id) or (_TINY_PNG_BYTES, "pic.png"),
                     desktop_act_fn=lambda act, args: desktop_calls.append((act, args)) or {"ok": True, "text": "screen"},
+                    sandbox_exec_fn=lambda ws, argv, timeout_s=30.0: {"stdout": "ok", "stderr": "", "exit_code": 0},
+                    spawn_subagent_fn=lambda req: subagent_calls.append(req)
+                    or SubagentResult(summary="should never run", model_used=req.model_profile, role=req.role),
                 )
 
                 listed = {t["name"] for t in handlers.list_tools()}
-                for blocked_tool in ("search_comms", "analyze_table", "propose_action", "read_image", "desktop_act"):
-                    self.assertNotIn(blocked_tool, listed, f"{blocked_tool} leaked into list_tools under {lock_label}")
+                self.assertEqual(listed, set(), f"Tools leaked into list_tools under {lock_label}: {listed}")
 
                 direct_calls = (
                     ("search_comms", {"query": "payroll", "scope": "work"}),
@@ -5024,12 +5039,24 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                     ("read_image", {"path": "assets/chart.png", "question": "Read chart"}),
                     ("read_image", {"attachment_id": "comms_att_1", "question": "Read attachment"}),
                     ("desktop_act", {"action": "inspect"}),
+                    # P0-2: spawn_subagent fails closed for cloud, local, AND malformed payloads
+                    ("spawn_subagent", {"role": "reviewer", "task": "Inspect code", "target_model": "neon"}),
+                    ("spawn_subagent", {"role": "reviewer", "task": "Inspect code", "target_model": "local"}),
+                    ("spawn_subagent", {}),
+                    # P2-2: malformed / empty web_search, web_fetch, web_browse fail closed before param validation
+                    ("web_search", {}),
+                    ("web_fetch", {}),
+                    ("web_browse", {}),
                 )
                 for tool_name, tool_args in direct_calls:
                     res = handlers.call_tool(tool_name, tool_args)
-                    self.assertTrue(res.is_error, f"{tool_name} should fail closed under {lock_label}")
+                    self.assertTrue(res.is_error, f"{tool_name}({tool_args}) should fail closed under {lock_label}")
                     self.assertFalse(res.ok)
-                    self.assertEqual(res.error_code, "disabled_by_policy")
+                    self.assertEqual(
+                        res.error_code,
+                        "disabled_by_policy",
+                        f"{tool_name}({tool_args}) under {lock_label} got {res.error_code}: {res.text}",
+                    )
                     self.assertEqual(res.bytes_outbound, 0)
                     body = json.loads(res.text)
                     self.assertEqual(body.get("reason_code"), "local_only_policy", f"{tool_name} body={body}")
@@ -5046,6 +5073,8 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         self.assertEqual(image_calls, [])
         self.assertEqual(attach_calls, [])
         self.assertEqual(desktop_calls, [])
+        self.assertEqual(subagent_calls, [])
+        self.assertEqual(web_browse_calls, [])
 
 
 if __name__ == "__main__":

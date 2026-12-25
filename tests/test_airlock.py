@@ -1111,6 +1111,21 @@ class HygieneAndLazyImportTests(unittest.TestCase):
             ('WACHTWOORD: "GeheimWachtwoord99!"', "GeheimWachtwoord99!"),
             ('PASSPHRASE = "correct-horse-battery"', "correct-horse-battery"),
             ('{"DB_PASSWORD": "json-secret-val-123"}', "json-secret-val-123"),
+            # P0-1: placeholder-prefix bypasses (quoted & unquoted) + invalid <<FAKE_...>> label
+            ('DB_PASSWORD="[SECRET_REDACTED]real-secret-123"', "real-secret-123"),
+            ('DB_PASSWORD="<<SECRET_a1b2c3_1>>real-secret-123"', "real-secret-123"),
+            ('API_TOKEN="[X_REDACTED]tok-demo-secret-999"', "tok-demo-secret-999"),
+            ("DB_PASSWORD=[SECRET_REDACTED]real-secret-123", "real-secret-123"),
+            ("DB_PASSWORD=<<SECRET_a1b2c3_1>>real-secret-123", "real-secret-123"),
+            ('DB_PASSWORD="<<FAKE_a1b2c3_1>>"', "<<FAKE_a1b2c3_1>>"),
+            # P1-1: unquoted secrets containing '(' must still be redacted
+            ("DB_PASSWORD=myPass(word)123", "myPass(word"),
+            ("DB_PASSWORD=myPass(123456", "myPass(123456"),
+            ("API_TOKEN=secretTok(987654", "secretTok(987654"),
+            ("DB_PASSWORD = secret_val(abc)", "secret_val(abc"),
+            # P2-1: leading underscores on secret keys
+            ('_DB_PASSWORD="secretvalue123"', "secretvalue123"),
+            ('__API_KEY="secretvalue123"', "secretvalue123"),
         ]
         for idx, (sample, raw_val) in enumerate(secret_cases):
             with self.subTest(sample=sample):
@@ -1168,11 +1183,17 @@ class HygieneAndLazyImportTests(unittest.TestCase):
             "DB_PASSWORD = [SECRET_REDACTED]",
             'DB_PASSWORD = "[SECRET_REDACTED]"',
             "DB_PASSWORD = <<SECRET_a1b2c3_1>>",
+            'DB_PASSWORD = "<<SECRET_a1b2c3_1>>"',
+            "DB_PASSWORD = [SECRET_REDACTED].",
             'DB_PASSWORD = os.environ.get("DB_PASSWORD")',
+            'DB_PASSWORD = os.getenv("DB_PASSWORD")',
+            "DB_PASSWORD = get_secret()",
             "DB_PASSWORD = settings.db_password",
             'DB_PASSWORD = config["db_password"]',
             "DB_PASSWORD = $DB_PASSWORD",
             "DB_PASSWORD = ${DB_PASSWORD}",
+            "{DB_PASSWORD: ${DB_PASSWORD}}",
+            '_primary_key = "user_uuid_column"',
         ]
         for idx, sample in enumerate(non_secret_cases):
             with self.subTest(non_secret=sample):
@@ -1184,11 +1205,45 @@ class HygieneAndLazyImportTests(unittest.TestCase):
                 self.assertEqual(res.entity_counts.get("SECRET", 0), 0, f"False positive SECRET on {sample!r}")
                 self.assertEqual(res.masked_text, sample)
 
-        # Ensure _LABELED_SECRET_RE has zero ReDoS blowup on long adversarial identifiers.
-        adversarial = ("a_" * 4000) + "notasecret = " + ("x" * 4000)
-        t0 = time.perf_counter()
-        _LABELED_SECRET_RE.findall(adversarial)
-        self.assertLess((time.perf_counter() - t0) * 1000.0, 100.0)
+        # Verify capture groups 1..4 parity and web_search.minimize_search_query parity.
+        from gateway.core.web_search import minimize_search_query
+
+        m_q = _LABELED_SECRET_RE.search('_DB_PASSWORD="[SECRET_REDACTED]real-secret-123"')
+        assert m_q is not None
+        self.assertEqual(m_q.group(1), '"')
+        self.assertEqual(m_q.group(2), "[SECRET_REDACTED]real-secret-123")
+        self.assertIsNone(m_q.group(4))
+
+        m_u = _LABELED_SECRET_RE.search("DB_PASSWORD=myPass(123456")
+        assert m_u is not None
+        self.assertIsNone(m_u.group(1))
+        self.assertEqual(m_u.group(3), "")
+        self.assertEqual(m_u.group(4), "myPass(123456")
+
+        for ws_secret, raw_frag in (
+            ('DB_PASSWORD="[SECRET_REDACTED]real-secret-123"', "real-secret-123"),
+            ("DB_PASSWORD=<<SECRET_a1b2c3_1>>real-secret-123", "real-secret-123"),
+            ("DB_PASSWORD=myPass(123456", "myPass(123456"),
+            ('__API_KEY="secretvalue123"', "secretvalue123"),
+        ):
+            ws_res = minimize_search_query(f"debug {ws_secret} error")
+            self.assertNotIn(raw_frag, ws_res.minimized_query, f"web_search leaked {ws_secret!r}")
+            self.assertGreaterEqual(ws_res.stripped_categories.get("SECRET", 0), 1)
+
+        ws_safe = minimize_search_query("example {DB_PASSWORD: ${DB_PASSWORD}} template")
+        self.assertEqual(ws_safe.stripped_categories.get("SECRET", 0), 0)
+
+        # Ensure _LABELED_SECRET_RE has zero ReDoS blowup on long adversarial inputs.
+        adversarial_inputs = (
+            ("a_" * 4000) + "notasecret = " + ("x" * 4000),
+            "DB_PASSWORD=[SECRET_REDACTED]" + ("." * 5000) + "x",
+            "DB_PASSWORD=" + ("a" * 3000) + "(" + ("b" * 3000),
+            "_" * 4000 + "API_KEY = " + ("z" * 4000),
+        )
+        for adv in adversarial_inputs:
+            t0 = time.perf_counter()
+            _LABELED_SECRET_RE.findall(adv)
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 100.0)
 
     def test_period_optional_legal_org_suffixes_and_prose_fp_guards(self) -> None:
         """P1 #4 regression: period-optional legal org suffixes mask as ORG without LOC misclassification."""
@@ -1260,6 +1315,35 @@ class HygieneAndLazyImportTests(unittest.TestCase):
                 self.assertNotIn("Sander Verhoeven", res.masked_text)
                 self.assertNotIn("sk-proj-syntheticTokenValue987654321", res.masked_text)
                 self.assertEqual(sess.rehydrate(res.masked_text), payload_15k)
+
+    def test_direct_detector_clinical_context_default_protects_clinical_amounts(self) -> None:
+        """P2-3 regression: direct HeuristicEntityDetector / GlinerSpanDetector calls auto-detect clinical context."""
+        clinical_text = (
+            "Patient HbA1c 48 mmol/mol on 2026-07-01, insulin 8 units, pharmacy copay EUR 250."
+        )
+        # Direct call with default clinical_context=None must suppress DATE and AMOUNT spans.
+        heur_spans = HeuristicEntityDetector().detect(clinical_text)
+        self.assertEqual(
+            [sp for sp in heur_spans if sp.label in {"DATE", "AMOUNT"}],
+            [],
+            f"Direct HeuristicEntityDetector.detect() leaked clinical DATE/AMOUNT: {heur_spans}",
+        )
+
+        # Explicit clinical_context=False preserves caller override for non-clinical scanning.
+        override_spans = HeuristicEntityDetector().detect(clinical_text, clinical_context=False)
+        self.assertTrue(any(sp.label == "DATE" for sp in override_spans))
+        self.assertTrue(any(sp.label == "AMOUNT" for sp in override_spans))
+
+        # Direct GlinerSpanDetector.detect() with default clinical_context=None must also protect clinical DATE/AMOUNT.
+        class _AmountDateGliner:
+            def predict_entities(self, text: str, labels: list[str], threshold: float = 0.45) -> list[dict]:
+                return [
+                    {"start": text.index("2026-07-01"), "end": text.index("2026-07-01") + 10, "label": "date", "score": 0.95},
+                    {"start": text.index("EUR 250"), "end": text.index("EUR 250") + 7, "label": "monetary amount", "score": 0.95},
+                ]
+
+        gliner_spans = GlinerSpanDetector(model=_AmountDateGliner()).detect(clinical_text)
+        self.assertEqual([sp for sp in gliner_spans if sp.label in {"DATE", "AMOUNT"}], [])
 
 
 if __name__ == "__main__":
