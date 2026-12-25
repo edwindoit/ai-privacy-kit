@@ -2428,7 +2428,7 @@ class TestConfigCLI(unittest.TestCase):
                 "sandbox_allow_exec=false",
                 "sandbox_max_turns=12",
                 "sandbox_subagent_max_parallel=5",
-                "strict_chunk_prune_threshold=0.14",
+                "qi_warning_threshold=4",
                 "strict_file_policy=block_and_notify",
                 'browser_allowed_domains=["example.com","docs.example.org"]',
                 "--json",
@@ -2442,7 +2442,7 @@ class TestConfigCLI(unittest.TestCase):
             self.assertFalse(set_data["settings"]["sandbox_allow_exec"])
             self.assertEqual(set_data["settings"]["sandbox_max_turns"], 12)
             self.assertEqual(set_data["settings"]["sandbox_subagent_max_parallel"], 5)
-            self.assertEqual(set_data["settings"]["strict_chunk_prune_threshold"], 0.14)
+            self.assertEqual(set_data["settings"]["qi_warning_threshold"], 4)
             self.assertEqual(set_data["settings"]["strict_file_policy"], "block_and_notify")
             self.assertEqual(
                 set_data["settings"]["browser_allowed_domains"],

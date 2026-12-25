@@ -572,7 +572,7 @@ def build_synthetic_demo_entries() -> list[dict[str, Any]]:
             "selected_tier": "tier1_local",
             "sensitivity": "high",
             "trust_guarantee": "local_zero_egress",
-            "selected_model": "local-digest-model",
+            "selected_model": "local-reader",
             "provider_ids": ["local-llm"],
             "entities_masked_counts": {"PHONE": 5, "EMAIL": 9},
             "bytes_outbound": 0,
@@ -1931,8 +1931,8 @@ _DASHBOARD_JS = r"""
   // `true` locks the full control. A list locks only those values.
   var LOCKED_IN_LOCKDOWN = {
     web_search_policy_mode: true, image_policy_mode: true, comms_personal_mode: true, browser_interaction_mode: true,
-    desktop_control_mode: true, sandbox_git_mode: true, sandbox_harness_mode: true, browser_canvas_handoff_mode: true,
-    default_preset: true, preferred_privacy_option: true, require_confirmation_gate: true, openweight_zdr_enabled: true, sandbox_allow_subagents: true,
+    desktop_control_mode: true, sandbox_git_mode: true, sandbox_harness_mode: true,
+    default_preset: true, preferred_privacy_option: true, openweight_zdr_enabled: true, sandbox_allow_subagents: true,
     strict_file_policy: ["route_zdr", "ask_case_by_case", "allow_masked"], mirror_exclude_strict: [false],
     sandbox_edit_approval: ["auto_apply"], sandbox_action_approval: ["auto_safe"]
   };
@@ -2037,9 +2037,9 @@ _DASHBOARD_JS = r"""
       {
         title: "Before anything leaves", id: "gate-title", icon: "gate",
         floor: ["Outbound Leak Guard", "Always on. A second scan checks the final text. If a secret is still in it, the request stops with 0 bytes sent."],
-        controls: [{ key: "require_confirmation_gate", type: "switch", label: "Preview before sending",
-          on: "You see the masked text and approve it. Trade-off: one more step for each cloud question.",
-          off: "Masked text goes out without a preview. The leak check still runs. Trade-off: faster, but you do not see the text first." }]
+        controls: [{ key: "sandbox_preflight_approval", type: "switch", label: "Pre-flight check before Sandbox starts",
+          on: "You see the Sandbox plan and approve it first. Trade-off: one extra step before each task.",
+          off: "The Sandbox starts at once. The Outbound Leak Guard still checks every cloud turn." }]
       }
     ],
     apps: [
@@ -2079,7 +2079,6 @@ _DASHBOARD_JS = r"""
             { values: ["native_antigravity"], label: "Native Antigravity (Fast)", icon: "bolt", trade: "Live streaming, caching and 30+ tool turns on masked files.", p: 2, c: 3 },
             { values: ["auto"], label: "Auto (Recommended)", icon: "loop", trade: "Native when it is available on Gemini models, else Portable.", p: 2, c: 3 }
           ] },
-          { key: "sandbox_preflight_approval", type: "switch", label: "Ask before the Sandbox starts to explore", on: "You approve the plan first.", off: "It starts at once." },
           { key: "sandbox_inherit_workspace_rules", type: "switch", label: "Share my project rules and style", on: "Your project rules are shared after private details are removed.", off: "Your AI does not see your project rules." }
         ]
       }
@@ -2111,8 +2110,8 @@ _DASHBOARD_JS = r"""
       effects: ["Names, contact details, dates and amounts are masked.", "You approve file edits and git commits.", "Questions about Sensitive Files stay with your Local LLM."] },
     { id: "full_assistant", title: "Full Assistant", posture: "fast", desc: "Does the most for you.",
       effects: ["Cloud AI can read company names, places, dates and amounts.", "Safe edits and commits happen without asking.", "It may click in websites and apps, with your approval."] },
-    { id: "strict", title: "Strict", posture: "strict", desc: "You confirm each cloud message.",
-      effects: ["Email addresses and phone numbers are stripped for good.", "You approve each message before it goes to the cloud."] }
+    { id: "strict", title: "Strict", posture: "strict", desc: "Stricter masking and approvals.",
+      effects: ["Email addresses and phone numbers are stripped for good.", "Sensitive Files are blocked, local review always runs, and code execution stays off."] }
   ];
 
   var ICONS = {
@@ -2544,7 +2543,7 @@ _DASHBOARD_JS = r"""
       return el("div", { class: "engine", "data-engine": "web_search_backend" }, [engineRow("Search engine", pill, "pick-web_search_backend"), sel, address, note]);
     },
     browser: function () {
-      var pill = el("span"), name = el("div", { class: "engine-name" }), missing = el("div", { class: "engine" }), handoff = el("p", { class: "field-help" });
+      var pill = el("span"), name = el("div", { class: "engine-name" }), missing = el("div", { class: "engine" });
       syncers.push(function () {
         var d = capability("browser_driver"), available = d ? d.available === true : (ctrl.capabilities || {}).browser_driver_available, version = versionText((d || {}).version);
         driverPill(pill, available);
@@ -2554,11 +2553,8 @@ _DASHBOARD_JS = r"""
           liveWritable ? el("div", null, el("button", { type: "button", class: "link-btn", text: "Check again", onclick: function () { loadCapabilities().catch(showError); } })) : null
         ] : []);
         missing.hidden = available !== false;
-        // The one case where a page can go to a cloud AI without a question. It is a choice in Advanced.
-        handoff.hidden = ctrl.settings.browser_canvas_handoff_mode !== "allow_frontier";
-        handoff.textContent = "Exception: in Advanced you allow cloud help for visual pages, such as Google Docs and Miro.";
       });
-      return el("div", { class: "engine", "data-engine": "browser_driver" }, [engineRow("Browser driver", pill), name, missing, handoff]);
+      return el("div", { class: "engine", "data-engine": "browser_driver" }, [engineRow("Browser driver", pill), name, missing]);
     },
     desktop: function () {
       var pill = el("span"), name = el("div", { class: "engine-name" }), hint = el("p", { class: "field-help", text: "This works only with a desktop driver. On macOS, open System Settings \u2192 Privacy & Security and turn on Screen Recording and Accessibility for your terminal or AI app. Turn them on again if a macOS update resets them." });
@@ -3698,8 +3694,6 @@ _DASHBOARD_JS = r"""
 
   var SERVICES = [
     { key: "local_chat", name: "Local LLM", url: "local_chat_url", model: "local_chat_model" },
-    { key: "local_embed", name: "Search helper", url: "local_embed_url", model: "local_embed_model" },
-    { key: "local_rerank", name: "Result sorter", url: "local_rerank_url", model: "local_rerank_model" },
     { key: "local_vision", name: "Image reader", url: "local_vision_url", model: "local_vision_model" }
   ];
   var HEALTH_WORDS = {
@@ -3743,9 +3737,6 @@ _DASHBOARD_JS = r"""
     byId("llm-help").textContent = !chat.status || probing || chat.status === "online" ? "" :
       ({ unconfigured: "Follow the steps below.", blocked: "Use an address on this computer or your private network.", degraded: "Your model app does not list the chosen model. Choose another one, or load it in your model app." }[chat.status] || "Start your model app, then test again. Until then questions about Sensitive Files stop, with 0 bytes sent.");
     all("[data-probe]").forEach(function (b) { b.setAttribute("aria-disabled", String(probing)); });
-    if (advancedBuilt) fill(byId("health-grid"), SERVICES.slice(1, 3).map(function (s) {
-      return el("div", null, [el("strong", { text: s.name }), healthLine(s.key)]);
-    }));
     renderStatus();
   }
 
@@ -3802,7 +3793,7 @@ _DASHBOARD_JS = r"""
     var picks = el("div", { id: "tee-picks" }), key = "openweight_zdr_model", lastRoute = "";
     var box = el("details", { class: "care", id: "zdr-setup" }, [el("summary", { text: "Set up your API key" }), el("ol", { class: "steps" }, [
       el("li", null, el("div", null, ["Create an API key at ", el("b", { text: "OpenRouter" }), " (with Zero Data Retention enabled) or ", el("b", { text: "Venice AI" }), "."])),
-      el("li", null, el("div", null, ["Save the key on this computer (", code("chmod 600 ~/.config/openrouter/api-key"), ") or set ", code("AI_PRIVACY_KIT_ZDR_API_KEY"), ". Then restart Privacy Shield."])),
+      el("li", null, el("div", null, ["Save the key on this computer (", code("chmod 600 ~/.config/openrouter/api-key"), "). Then restart Privacy Shield."])),
       el("li", null, el("div", null, ["Turn on ", el("b", { text: "Allow this model" }), " and choose Private AI Model (TEE) in Stage 5."]))
     ]), el("p", { class: "control-hint", text: "Privacy Shield saves your choice, but your host setup makes the call with this key. Until that works, questions about Sensitive Files stay blocked with 0 bytes sent." })]);
     function group(title, help, models) {
@@ -4014,7 +4005,7 @@ _DASHBOARD_JS = r"""
       stale: stale,
       mirror: [{ mask: "PERSON_1", strip: "names removed", allow: "names readable" }[person], (s.mirror_exclude_strict === false ? "+ Sensitive Files" : "no Sensitive Files")],
       tools: [on("sandbox_prefer_deterministic_tables"), on("sandbox_allow_exec"), on("image_policy_mode"), on("web_search_policy_mode"), on("browser_interaction_mode"), on("desktop_control_mode"), on("comms_personal_mode"), on("sandbox_action_approval")],
-      route: route, llm: healthOf("local_chat").status, local: localOnly(), preview: s.require_confirmation_gate !== false,
+      route: route, llm: healthOf("local_chat").status, local: localOnly(), preflight: s.sandbox_preflight_approval === true,
       agent: on("sandbox_allow_subagents") ? (small ? "+ up to " + (s.sandbox_subagent_max_parallel || 1) + " read-only subagents" : "works in your Sandbox, + up to " + (s.sandbox_subagent_max_parallel || 1) + " subagents") : (small ? "works in your Sandbox" : "thinks in the cloud, works in your Sandbox"),
       edit: s.sandbox_edit_approval || (s.sandbox_allow_edits === false ? "read_only" : "ask"), waiting: waiting, review: on("reconciler_review_mode"),
       words: textList(s.custom_strip_terms).length
@@ -4079,8 +4070,8 @@ _DASHBOARD_JS = r"""
       ["table", "term", "image", "find", "web", "desk", "chat", "act"].map(function (name, i) { var p = L.ico(i); return glyph(name, p[0], p[1], p[2], f.tools[i] ? "" : "o"); }),
       box(L.res, "plug", small ? "Results" : "Safe Tools results", small ? ["live data,", "masked"] : ["live data, masked the same way"]))));
 
-    var last = f.local ? ["0 bytes to cloud", "", ""] : (f.preview ? ["you approve", "text shown first", ""] : ["no preview", "leak check only", "risk"]);
-    svg.appendChild(node(5, "Sensitive Files: " + r[1] + ", " + r[2] + ". Before sending: " + last[0] + (last[1] ? ", " + last[1] : ""), box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill(L.rule, "Sensitive Files", r[1], r[3], r[0]), pill(L.pill, "Before sending", last[0], last[2], "ask")])));
+    var last = f.local ? ["0 bytes to cloud", "", ""] : (f.preflight ? ["pre-flight + leak", "you approve first", ""] : ["leak guard on", "0 secrets out", ""]);
+    svg.appendChild(node(5, "Sensitive Files: " + r[1] + ", " + r[2] + ". Final check: " + last[0] + (last[1] ? ", " + last[1] : ""), box(L.gw, "gate", "Final checks", small ? ["masks + leak-checks"] : [], 5).concat(small ? [] : [txt(L.gw[0] + 116, L.gw[1] + 22, "s", "masks + leak-checks every prompt")], [pill(L.rule, "Sensitive Files", r[1], r[3], r[0]), pill(L.pill, "Final check", last[0], last[2], f.preflight ? "ask" : "shield")])));
     svg.appendChild(node(6, "Your AI agent and its subagents", box(L.you, "user", "You", ["your agent"]).concat(f.local
       ? box(L.ag, "cloud", "Cloud agent not used", ["0 bytes leave this computer"], 6) : box(L.ag, "cloud", "Cloud Frontier Agent", [f.agent], 6))));
     svg.appendChild(node(7, f.waiting ? plural(f.waiting, "edit waits", "edits wait") + " for you" : "No edits wait", box(L.rec, "loop", "Review & Apply", [
@@ -4183,19 +4174,15 @@ _DASHBOARD_JS = r"""
   // Plain "now" and "with this upgrade" words for the suggestions the gateway is known to send.
   var TIP_WORDS = {
     re_enable_direct_pii_masking: ["Mask names and contact details again", "Some of these leave this computer as real values.", "The AI sees stand-ins, and you still get the real values back.", "Turn on masking"],
-    enable_confirm_gate_after_leaks: ["See the text before it is sent", "Masked text goes out without a preview.", "You check each text and approve it first.", "Turn on preview"],
     prefer_typed_token_mode: ["Use labels as stand-ins", "Fake names can be mistaken for real people.", "Labels are clear, and real values come back more reliably.", "Use labels"],
     add_custom_strip_terms: ["Add your private project and client names", "Your Never-Send Words list is empty, so special names can be missed.", "These words never leave this computer.", "Add words"],
-    check_local_embed_offline: ["Turn on the search helper", "Search in your notes matches words only.", "It also finds notes by meaning.", "Open model settings"],
-    check_local_rerank_offline: ["Turn on the result sorter", "Search results are in a rough order.", "The best notes come first.", "Open model settings"],
-    shadow_unrestored_tokens: ["Fix stand-ins that stay in answers", "Some answers still show a stand-in.", "Real values come back in each answer.", "Use labels"],
-    shadow_recall_noise_floor: ["Find more of the right notes", "Search leaves out some related notes.", "Answers use more of your notes.", "Include more notes"]
+    shadow_unrestored_tokens: ["Fix stand-ins that stay in answers", "Some answers still show a stand-in.", "Real values come back in each answer.", "Use labels"]
   };
   // Where a suggestion without its own setting leads to.
   var TIP_PLACES = [
     [/zdr|zero-data|tee\b|(?:private|sensitive) file|strict/i, function () { goTo(5, "strict-policy-title"); }], [/review/i, function () { goTo(7, "review-title"); }],
     [/browser/i, function () { goTo(4, "browser-title"); }], [/mirror|folder|project/i, function () { goTo(2, "folders-title"); }],
-    [/word/i, function () { goTo(1, "words-title"); }], [/local_(?:embed|rerank)/i, function () { openAdvanced("models"); }], [/gliner|name learning/i, function () { goTo(1, "learner-title"); }], [/local_|model/i, function () { openModels("local-llm-title"); }], [/shadow|quality/i, function () { openAdvanced("quality"); }]
+    [/word/i, function () { goTo(1, "words-title"); }], [/gliner|name learning/i, function () { goTo(1, "learner-title"); }], [/local_|model/i, function () { openModels("local-llm-title"); }], [/shadow|quality/i, function () { openAdvanced("quality"); }]
   ];
   function firstSentence(text) { return (/^.*?[.!?](?=\s|$)/.exec(text) || [text])[0]; }
 
@@ -5017,8 +5004,6 @@ _DASHBOARD_JS = r"""
   function buildAdvanced() {
     if (advancedBuilt) return;
     advancedBuilt = true;
-    var chat = ctrl.models_catalog || {};
-    function known(service) { return function () { return (((ctrl.model_health || {})[service] || {}).models || []).concat(chat[service + "_models"] || []); }; }
     byId("advanced-root").appendChild(el("div", null, [
       section("routing", "Cloud route and stand-ins", "Where questions go, and what replaces a private detail", [
         el("div", { class: "fields" }, [
@@ -5031,8 +5016,6 @@ _DASHBOARD_JS = r"""
       ]),
       section("prompt", "Extra instruction for your AI", "Added to each question", promptField()),
       section("limits", "Detection limits", "When a text counts as too personal", el("div", { class: "fields" }, [
-        liveRange("Sensitive Files cutoff", "strict_chunk_prune_threshold", 0, 0.5, 0.01, "Higher leaves out more loosely related Sensitive Files."),
-        liveRange("Search match cutoff", "reranker_noise_floor", 0, 0.2, 0.001, "Higher keeps only closer matches."),
         liveRange("Warn after this many personal clues", "qi_warning_threshold", 1, 10, 1, "Small clues together can identify a person."),
         liveRange("Stop after this many personal clues", "qi_block_threshold", 2, 12, 1, "Must be higher than the warning number.")
       ])),
@@ -5045,19 +5028,11 @@ _DASHBOARD_JS = r"""
           liveRange("Time for each task", "sandbox_max_wall_seconds", 30, 900, 30, "Your AI stops cleanly at this limit and still gives an answer.", " s")
         ])
       ]),
-      section("web", "Search and browser details", "Search service, websites and visual pages", el("div", { class: "fields" }, [
+      section("web", "Search and browser details", "Search service and allowed websites", el("div", { class: "fields" }, [
         liveSelect("Search service", "web_search_backend", [["duckduckgo", "DuckDuckGo"], ["searxng", "Your own SearXNG"], ["brave", "Brave Search"]]),
         liveText("SearXNG address", "searxng_url"),
-        liveSelect("Visual pages, such as Google Docs and Miro", "browser_canvas_handoff_mode", [["ask_cloud_handoff", "Ask before cloud help"], ["local_only", "This computer only"], ["allow_frontier", "Allow cloud help"]]),
         liveText("Only allow these websites", "browser_allowed_domains", "Separate with commas. Leave empty to allow all public websites.")
       ])),
-      section("models", "Other local models", "Search, sorting and daily summary", [
-        el("div", { id: "health-grid", class: "svc" }),
-        el("div", { class: "fields" }, SERVICES.slice(1, 3).reduce(function (list, s) {
-          return list.concat([liveText(s.name + " address", s.url), liveText(s.name + " model", s.model, "", known(s.key))]);
-        }, []).concat(liveText("Daily summary model", "local_digest_model", "", known("local_chat")))),
-        el("p", { class: "field-help", text: "Only addresses on this computer or your private network are accepted. Your Local LLM and image reader are in the Models tab." })
-      ]),
       section("quality", "Answer quality", "Masked answers compared with direct answers", [
         el("div", { id: "quality-box" }),
         el("div", { class: "table-wrap" }, el("table", { class: "log" }, [
@@ -5109,7 +5084,7 @@ _DASHBOARD_JS = r"""
     if (preset.id === "maximum_privacy") {
       Object.assign(patch, { preferred_privacy_option: "local_only", openweight_zdr_enabled: false, sandbox_allow_exec: false, sandbox_allow_edits: false, sandbox_edit_approval: "read_only", sandbox_allow_subagents: false,
         sandbox_git_mode: "off", sandbox_action_approval: "ask_always", strict_file_policy: "block_and_notify", comms_personal_mode: "off", browser_interaction_mode: "off", desktop_control_mode: "off",
-        web_search_policy_mode: "off", image_policy_mode: "strict", browser_canvas_handoff_mode: "local_only" });
+        web_search_policy_mode: "off", image_policy_mode: "strict" });
     }
     return supportedPatch(patch);
   }
@@ -5438,20 +5413,12 @@ def _default_preview_control_state() -> dict[str, Any]:
             },
             "custom_strip_terms": [],
             "extra_system_prompt": "",
-            "strict_chunk_prune_threshold": 0.08,
-            "reranker_noise_floor": 0.005,
             "qi_warning_threshold": 3,
             "qi_block_threshold": 5,
             "enable_date_perturbation": True,
             "enable_numeric_perturbation": True,
-            "require_confirmation_gate": True,
             "local_chat_url": "http://127.0.0.1:8080",
             "local_chat_model": "local-reader",
-            "local_digest_model": "local-digest",
-            "local_embed_url": "http://127.0.0.1:8081",
-            "local_embed_model": "local-embedding",
-            "local_rerank_url": "http://127.0.0.1:8082",
-            "local_rerank_model": "local-reranker",
             "local_vision_url": "http://127.0.0.1:8788",
             "local_vision_model": "gemma-4-12b-vision",
             "default_cloud_target": "frontier-airlock",
@@ -5483,7 +5450,6 @@ def _default_preview_control_state() -> dict[str, Any]:
             "web_search_policy_mode": "auto_minimize",
             "web_search_backend": "duckduckgo",
             "searxng_url": "",
-            "browser_canvas_handoff_mode": "ask_cloud_handoff",
             "browser_allowed_domains": [],
             "preferred_privacy_option": "masked_frontier",
             "openweight_zdr_enabled": False,
@@ -5553,16 +5519,16 @@ def _default_preview_control_state() -> dict[str, Any]:
                 {"surface": "Multi-Repo Coding & Infra", "local": "3.5/10 · 0 B", "openweight_zdr": "5.0–5.3/10 · $0.005–0.05", "masked_frontier": "6.6–7.7/10 · ~140s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "Masked Frontier beats unmasked open-weight by +1.3 to +2.6/10 on complex multi-file debugging; budget open-weight shines on single-file edits."},
                 {"surface": "Vault & Knowledge Synthesis", "local": "4.8/10 · 0 B", "openweight_zdr": "3.9–4.5/10 · ~46s", "masked_frontier": "6.9/10 · ~145s", "winner": "masked_frontier", "winner_label": "Option 3 · Masked Frontier", "guidance": "The Masked Mirror + local search hints beat direct open-weight while masking all personal identifiers."},
                 {"surface": "Web Search & Fact Fetch", "local": "90% · 8.0s · 0 B LLM", "openweight_zdr": "80–90% · 10.6s", "masked_frontier": "90% · +masking", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages."},
-                {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Optional canvas handoff", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
+                {"surface": "Interactive Web Browse (SPAs)", "local": "83% (100% forms) · 6.6s · 0 B", "openweight_zdr": "67% · 6.3–12.3s", "masked_frontier": "Masked DOM/text only", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes."},
                 {"surface": "Vision & Document OCR", "local": "100% recall · 0.2–14s · 0 B", "openweight_zdr": "Raw pixels leave", "masked_frontier": "Uses local OCR pre-caption", "winner": "local_only", "winner_label": "Option 1 · Local 0 B", "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine."},
                 {"surface": "Computer Control / Desktop UI", "local": "100% (AX+SoM, 1.6s) vs 0% raw x,y", "openweight_zdr": "100% SoM (1.0s) vs 0% raw x,y", "masked_frontier": "Fallback for visual canvas only", "winner": "local_only", "winner_label": "Option 1 · Local AX+SoM", "guidance": "Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s."},
             ],
         },
         "posture_presets": {
-            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.12, "reranker_noise_floor": 0.01, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
-            "strict": {"title": "Strict (Review Before Send)", "tagline": "Confirm every cloud payload, strip contact details, mask names/dates/amounts.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.10, "reranker_noise_floor": 0.008, "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "require_confirmation_gate": True, "strict_chunk_prune_threshold": 0.08, "reranker_noise_floor": 0.005, "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
-            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "require_confirmation_gate": False, "strict_chunk_prune_threshold": 0.05, "reranker_noise_floor": 0.005, "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
+            "lockdown": {"title": "Lockdown (Local Only)", "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.", "default_preset": "local", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "strip", "EMAIL": "strip", "PHONE": "strip", "ORG": "strip", "LOC": "strip", "DATE": "mask", "AMOUNT": "mask"}},
+            "strict": {"title": "Strict (Strip Contacts & Block Sensitive Files)", "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 2, "qi_block_threshold": 4, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "strip", "PHONE": "strip", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "balanced": {"title": "Balanced (Recommended)", "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.", "default_preset": "safe-frontier", "airlock_mode": "typed_token", "qi_warning_threshold": 3, "qi_block_threshold": 5, "enable_date_perturbation": True, "enable_numeric_perturbation": True, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "mask", "LOC": "mask", "DATE": "mask", "AMOUNT": "mask"}},
+            "fast": {"title": "Fast (Work Utility Priority)", "tagline": "Locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.", "default_preset": "auto", "airlock_mode": "typed_token", "qi_warning_threshold": 4, "qi_block_threshold": 6, "enable_date_perturbation": False, "enable_numeric_perturbation": False, "entity_policies": {"PERSON": "mask", "EMAIL": "mask", "PHONE": "mask", "ORG": "allow", "LOC": "allow", "DATE": "allow", "AMOUNT": "allow"}},
         },
         "hard_locked_entities": ["SECRET", "IBAN", "NATIONAL_ID", "CARD", "LOCAL_PATH"],
         "tunable_entities": ["PERSON", "EMAIL", "PHONE", "ORG", "LOC", "DATE", "AMOUNT"],
@@ -5653,8 +5619,6 @@ def render_dashboard_html(
                 key: {"status": "online", "latency_ms": latency, "models": list(models)}
                 for key, latency, models in (
                     ("local_chat", 38, ("local-reader", "gemma-4-12b", "qwen-3-8b")),
-                    ("local_embed", 9, ()),
-                    ("local_rerank", 12, ()),
                     ("local_vision", 41, ("local-vision", "gemma-4-12b-vision")),
                 )
             },

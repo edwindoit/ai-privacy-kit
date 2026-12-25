@@ -109,7 +109,17 @@ VALID_MIRROR_MODES: tuple[str, ...] = ("persistent", "ephemeral")
 VALID_IMAGE_POLICY_MODES: tuple[str, ...] = ("strict", "balanced", "permissive")
 VALID_WEB_SEARCH_POLICY_MODES: tuple[str, ...] = ("auto_minimize", "confirm_first", "off")
 VALID_WEB_SEARCH_BACKENDS: tuple[str, ...] = ("duckduckgo", "searxng", "brave")
-VALID_BROWSER_CANVAS_MODES: tuple[str, ...] = ("local_only", "ask_cloud_handoff", "allow_frontier")
+RETIRED_CONTROL_CENTER_KEYS: frozenset[str] = frozenset({
+    "require_confirmation_gate",
+    "browser_canvas_handoff_mode",
+    "local_digest_model",
+    "local_embed_url",
+    "local_embed_model",
+    "local_rerank_url",
+    "local_rerank_model",
+    "reranker_noise_floor",
+    "strict_chunk_prune_threshold",
+})
 VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "masked_frontier")
 VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask", "auto_apply", "read_only")
 VALID_SANDBOX_GIT_MODES: tuple[str, ...] = ("off", "ask", "auto_commit", "auto_commit_and_push")
@@ -278,7 +288,7 @@ DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
         "surface": "Interactive Web Browse (SPAs)",
         "local": "83% (100% forms) · 6.6s · 0 B",
         "openweight_zdr": "67% · 6.3–12.3s",
-        "masked_frontier": "Optional canvas handoff",
+        "masked_frontier": "Masked DOM/text only",
         "winner": "local_only",
         "winner_label": "Option 1 · Local 0 B",
         "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes.",
@@ -377,9 +387,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.",
         "default_preset": Preset.LOCAL.value,
         "airlock_mode": "typed_token",
-        "require_confirmation_gate": True,
-        "strict_chunk_prune_threshold": 0.12,
-        "reranker_noise_floor": 0.01,
         "qi_warning_threshold": 2,
         "qi_block_threshold": 4,
         "enable_date_perturbation": True,
@@ -408,13 +415,10 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "strict": {
-        "title": "Strict (Review Before Send)",
-        "tagline": "Confirm every cloud payload, strip contact details, mask names/dates/amounts.",
+        "title": "Strict (Strip Contacts & Block Sensitive Files)",
+        "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.",
         "default_preset": Preset.SAFE_FRONTIER.value,
         "airlock_mode": "typed_token",
-        "require_confirmation_gate": True,
-        "strict_chunk_prune_threshold": 0.10,
-        "reranker_noise_floor": 0.008,
         "qi_warning_threshold": 2,
         "qi_block_threshold": 4,
         "enable_date_perturbation": True,
@@ -447,9 +451,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.",
         "default_preset": Preset.SAFE_FRONTIER.value,
         "airlock_mode": "typed_token",
-        "require_confirmation_gate": True,
-        "strict_chunk_prune_threshold": 0.08,
-        "reranker_noise_floor": 0.005,
         "qi_warning_threshold": 3,
         "qi_block_threshold": 5,
         "enable_date_perturbation": True,
@@ -482,9 +483,6 @@ POSTURE_PRESETS: dict[str, dict[str, Any]] = {
         "tagline": "Still locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.",
         "default_preset": Preset.AUTO.value,
         "airlock_mode": "typed_token",
-        "require_confirmation_gate": False,
-        "strict_chunk_prune_threshold": 0.05,
-        "reranker_noise_floor": 0.005,
         "qi_warning_threshold": 4,
         "qi_block_threshold": 6,
         "enable_date_perturbation": False,
@@ -525,7 +523,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "posture": "lockdown",
             "default_preset": Preset.LOCAL.value,
             "preferred_privacy_option": "local_only",
-            "require_confirmation_gate": True,
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": False,
             "sandbox_allow_edits": False,
@@ -542,7 +539,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "desktop_control_mode": "off",
             "web_search_policy_mode": "off",
             "image_policy_mode": "strict",
-            "browser_canvas_handoff_mode": "local_only",
             "openweight_zdr_enabled": False,
         },
     },
@@ -556,7 +552,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "posture": "balanced",
             "default_preset": Preset.SAFE_FRONTIER.value,
             "preferred_privacy_option": "masked_frontier",
-            "require_confirmation_gate": True,
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_allow_edits": True,
@@ -572,7 +567,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "desktop_control_mode": "off",
             "web_search_policy_mode": "auto_minimize",
             "image_policy_mode": "balanced",
-            "browser_canvas_handoff_mode": "ask_cloud_handoff",
             "openweight_zdr_enabled": False,
         },
     },
@@ -586,7 +580,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "posture": "fast",
             "default_preset": Preset.AUTO.value,
             "preferred_privacy_option": "masked_frontier",
-            "require_confirmation_gate": False,
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_allow_exec": True,
             "sandbox_allow_edits": True,
@@ -602,7 +595,6 @@ NORMIE_PRESETS: dict[str, dict[str, Any]] = {
             "desktop_control_mode": "interactive_confirm",
             "web_search_policy_mode": "auto_minimize",
             "image_policy_mode": "balanced",
-            "browser_canvas_handoff_mode": "ask_cloud_handoff",
             "openweight_zdr_enabled": False,
         },
     },
@@ -838,20 +830,12 @@ class ControlCenterSettings:
     entity_policies: dict[str, str] = field(default_factory=lambda: _validate_entity_policies(None))
     custom_strip_terms: tuple[str, ...] = ()
     extra_system_prompt: str = ""
-    strict_chunk_prune_threshold: float = 0.08
-    reranker_noise_floor: float = 0.005
     qi_warning_threshold: int = 3
     qi_block_threshold: int = 5
     enable_date_perturbation: bool = True
     enable_numeric_perturbation: bool = True
-    require_confirmation_gate: bool = True
     local_chat_url: str = "http://127.0.0.1:8080"
     local_chat_model: str = "local-reader"
-    local_digest_model: str = "local-digest"
-    local_embed_url: str = "http://127.0.0.1:8081"
-    local_embed_model: str = "local-embedding"
-    local_rerank_url: str = "http://127.0.0.1:8082"
-    local_rerank_model: str = "local-reranker"
     local_vision_url: str = "http://127.0.0.1:8788"
     local_vision_model: str = "local-vision"
     default_cloud_target: str = "frontier-airlock"
@@ -881,7 +865,6 @@ class ControlCenterSettings:
     web_search_policy_mode: str = "auto_minimize"
     web_search_backend: str = "duckduckgo"
     searxng_url: str = ""
-    browser_canvas_handoff_mode: str = "ask_cloud_handoff"
     browser_interaction_mode: str = "read_only"
     browser_allowed_domains: tuple[str, ...] = ()
     desktop_control_mode: str = "off"
@@ -916,18 +899,6 @@ class ControlCenterSettings:
         object.__setattr__(
             self, "extra_system_prompt", _validate_extra_system_prompt(self.extra_system_prompt)
         )
-        object.__setattr__(
-            self,
-            "strict_chunk_prune_threshold",
-            _validate_float_range(
-                self.strict_chunk_prune_threshold, "strict_chunk_prune_threshold", 0.0, 0.50
-            ),
-        )
-        object.__setattr__(
-            self,
-            "reranker_noise_floor",
-            _validate_float_range(self.reranker_noise_floor, "reranker_noise_floor", 0.0, 0.20),
-        )
         qi_w = _validate_int_range(self.qi_warning_threshold, "qi_warning_threshold", 1, 10)
         qi_b = _validate_int_range(self.qi_block_threshold, "qi_block_threshold", 2, 12)
         if qi_b <= qi_w:
@@ -940,7 +911,6 @@ class ControlCenterSettings:
         for bfield in (
             "enable_date_perturbation",
             "enable_numeric_perturbation",
-            "require_confirmation_gate",
             "mirror_exclude_strict",
             "mirror_auto_onboard_projects",
             "sandbox_allow_edits",
@@ -1099,16 +1069,6 @@ class ControlCenterSettings:
         )
         object.__setattr__(
             self,
-            "local_embed_url",
-            _validate_local_url_or_empty(self.local_embed_url, "local_embed_url"),
-        )
-        object.__setattr__(
-            self,
-            "local_rerank_url",
-            _validate_local_url_or_empty(self.local_rerank_url, "local_rerank_url"),
-        )
-        object.__setattr__(
-            self,
             "local_vision_url",
             _validate_local_url_or_empty(self.local_vision_url, "local_vision_url"),
         )
@@ -1121,21 +1081,6 @@ class ControlCenterSettings:
             self,
             "local_chat_model",
             _validate_model_id(self.local_chat_model, "local_chat_model"),
-        )
-        object.__setattr__(
-            self,
-            "local_digest_model",
-            _validate_model_id(self.local_digest_model, "local_digest_model", allow_empty=True),
-        )
-        object.__setattr__(
-            self,
-            "local_embed_model",
-            _validate_model_id(self.local_embed_model, "local_embed_model", allow_empty=True),
-        )
-        object.__setattr__(
-            self,
-            "local_rerank_model",
-            _validate_model_id(self.local_rerank_model, "local_rerank_model", allow_empty=True),
         )
         object.__setattr__(
             self,
@@ -1176,13 +1121,6 @@ class ControlCenterSettings:
             )
         object.__setattr__(self, "web_search_backend", ws_be)
 
-        br_mode = str(self.browser_canvas_handoff_mode or "ask_cloud_handoff").strip().lower()
-        if br_mode not in VALID_BROWSER_CANVAS_MODES:
-            raise ControlCenterValidationError(
-                f"Invalid browser_canvas_handoff_mode {br_mode!r}; expected one of: {', '.join(VALID_BROWSER_CANVAS_MODES)}."
-            )
-        object.__setattr__(self, "browser_canvas_handoff_mode", br_mode)
-
         object.__setattr__(
             self,
             "browser_allowed_domains",
@@ -1203,13 +1141,11 @@ class ControlCenterSettings:
 
         # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
         # full settings form under Lockdown can never retain cloud search, raw images,
-        # frontier canvas handoff, open-weight ZDR, or non-local presets.
+        # open-weight ZDR, or non-local presets.
         if self.posture == "lockdown":
             object.__setattr__(self, "default_preset", Preset.LOCAL.value)
-            object.__setattr__(self, "require_confirmation_gate", True)
             object.__setattr__(self, "image_policy_mode", "strict")
             object.__setattr__(self, "web_search_policy_mode", "off")
-            object.__setattr__(self, "browser_canvas_handoff_mode", "local_only")
             object.__setattr__(self, "browser_interaction_mode", "off")
             object.__setattr__(self, "desktop_control_mode", "off")
             object.__setattr__(self, "comms_personal_mode", "off")
@@ -1291,20 +1227,12 @@ class ControlCenterSettings:
             entity_policies=policies,
             custom_strip_terms=src.custom_strip_terms,
             extra_system_prompt=src.extra_system_prompt,
-            strict_chunk_prune_threshold=p["strict_chunk_prune_threshold"],
-            reranker_noise_floor=p["reranker_noise_floor"],
             qi_warning_threshold=p["qi_warning_threshold"],
             qi_block_threshold=p["qi_block_threshold"],
             enable_date_perturbation=p["enable_date_perturbation"],
             enable_numeric_perturbation=p["enable_numeric_perturbation"],
-            require_confirmation_gate=p["require_confirmation_gate"],
             local_chat_url=src.local_chat_url,
             local_chat_model=src.local_chat_model,
-            local_digest_model=src.local_digest_model,
-            local_embed_url=src.local_embed_url,
-            local_embed_model=src.local_embed_model,
-            local_rerank_url=src.local_rerank_url,
-            local_rerank_model=src.local_rerank_model,
             local_vision_url=src.local_vision_url,
             local_vision_model=src.local_vision_model,
             default_cloud_target=src.default_cloud_target,
@@ -1336,7 +1264,6 @@ class ControlCenterSettings:
             web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
             web_search_backend=src.web_search_backend,
             searxng_url=src.searxng_url,
-            browser_canvas_handoff_mode="local_only" if key == "lockdown" else src.browser_canvas_handoff_mode,
             browser_interaction_mode=p.get("browser_interaction_mode", src.browser_interaction_mode),
             browser_allowed_domains=src.browser_allowed_domains,
             desktop_control_mode=p.get("desktop_control_mode", src.desktop_control_mode),
@@ -1356,20 +1283,12 @@ class ControlCenterSettings:
             "entity_policies": dict(self.entity_policies),
             "custom_strip_terms": list(self.custom_strip_terms),
             "extra_system_prompt": self.extra_system_prompt,
-            "strict_chunk_prune_threshold": self.strict_chunk_prune_threshold,
-            "reranker_noise_floor": self.reranker_noise_floor,
             "qi_warning_threshold": self.qi_warning_threshold,
             "qi_block_threshold": self.qi_block_threshold,
             "enable_date_perturbation": self.enable_date_perturbation,
             "enable_numeric_perturbation": self.enable_numeric_perturbation,
-            "require_confirmation_gate": self.require_confirmation_gate,
             "local_chat_url": self.local_chat_url,
             "local_chat_model": self.local_chat_model,
-            "local_digest_model": self.local_digest_model,
-            "local_embed_url": self.local_embed_url,
-            "local_embed_model": self.local_embed_model,
-            "local_rerank_url": self.local_rerank_url,
-            "local_rerank_model": self.local_rerank_model,
             "local_vision_url": self.local_vision_url,
             "local_vision_model": self.local_vision_model,
             "default_cloud_target": self.default_cloud_target,
@@ -1399,7 +1318,6 @@ class ControlCenterSettings:
             "web_search_policy_mode": self.web_search_policy_mode,
             "web_search_backend": self.web_search_backend,
             "searxng_url": self.searxng_url,
-            "browser_canvas_handoff_mode": self.browser_canvas_handoff_mode,
             "browser_interaction_mode": self.browser_interaction_mode,
             "browser_allowed_domains": list(self.browser_allowed_domains),
             "desktop_control_mode": self.desktop_control_mode,
@@ -1449,20 +1367,12 @@ class ControlCenterSettings:
             "entity_policies",
             "custom_strip_terms",
             "extra_system_prompt",
-            "strict_chunk_prune_threshold",
-            "reranker_noise_floor",
             "qi_warning_threshold",
             "qi_block_threshold",
             "enable_date_perturbation",
             "enable_numeric_perturbation",
-            "require_confirmation_gate",
             "local_chat_url",
             "local_chat_model",
-            "local_digest_model",
-            "local_embed_url",
-            "local_embed_model",
-            "local_rerank_url",
-            "local_rerank_model",
             "local_vision_url",
             "local_vision_model",
             "default_cloud_target",
@@ -1492,7 +1402,6 @@ class ControlCenterSettings:
             "web_search_policy_mode",
             "web_search_backend",
             "searxng_url",
-            "browser_canvas_handoff_mode",
             "browser_interaction_mode",
             "browser_allowed_domains",
             "desktop_control_mode",
@@ -1502,7 +1411,7 @@ class ControlCenterSettings:
             "gliner_auto_learn_enabled",
         }
         for k, v in data.items():
-            if k in ("schema_version", "updated_at", "normie_preset", "preset"):
+            if k in ("schema_version", "updated_at", "normie_preset", "preset") or k in RETIRED_CONTROL_CENTER_KEYS:
                 continue
             if k not in allowed_keys:
                 raise ControlCenterValidationError(f"Unknown settings field: {k!r}.")
@@ -1673,7 +1582,11 @@ class ControlCenterStore:
         self._current = ControlCenterSettings.from_dict(settings_obj, defaults=self._defaults)
         hist = parsed.get("history")
         if isinstance(hist, list):
-            self._history = [h for h in hist if isinstance(h, dict)][-MAX_HISTORY_SNAPSHOTS:]
+            self._history = [
+                {k: v for k, v in h.items() if k not in RETIRED_CONTROL_CENTER_KEYS}
+                for h in hist
+                if isinstance(h, dict)
+            ][-MAX_HISTORY_SNAPSHOTS:]
 
     def _persist_locked(self) -> None:
         if self._path is None:
@@ -1904,7 +1817,7 @@ def probe_local_endpoints(
     timeout_s: float = 2.0,
     opener: urllib.request.OpenerDirector | None = None,
 ) -> dict[str, Any]:
-    """Safely probe loopback/Tailscale local chat, embed, and reranker endpoints (SSRF-proof)."""
+    """Safely probe loopback/Tailscale local chat and vision endpoints (SSRF-proof)."""
     eff_timeout = max(0.3, min(float(timeout_s), 5.0))
     safe_opener = opener or build_safe_opener()
     return {
@@ -1912,18 +1825,6 @@ def probe_local_endpoints(
         "local_chat": _probe_single_local_service(
             settings.local_chat_url,
             expected_model=settings.local_chat_model,
-            timeout_s=eff_timeout,
-            opener=safe_opener,
-        ),
-        "local_embed": _probe_single_local_service(
-            settings.local_embed_url,
-            expected_model=settings.local_embed_model,
-            timeout_s=eff_timeout,
-            opener=safe_opener,
-        ),
-        "local_rerank": _probe_single_local_service(
-            settings.local_rerank_url,
-            expected_model=settings.local_rerank_model,
             timeout_s=eff_timeout,
             opener=safe_opener,
         ),
@@ -2058,7 +1959,6 @@ def run_privacy_sandbox(
         "detected_sensitivity": decision.detected_sensitivity.value,
         "trust_guarantee": decision.trust_guarantee.value,
         "would_send_to_cloud": would_send,
-        "require_confirmation_gate": settings.require_confirmation_gate,
         "leak_blocked": leak_blocked,
         "leak_reason": leak_reason,
         "outbound_bytes": outbound_bytes,
@@ -2314,8 +2214,6 @@ def _evaluate_settings_on_scenarios(
             pii_leak_ratio = (sc_leaked_pii / len(sc_pii)) if sc_pii else 0.0
             # Even with 0 direct PII leak, cloud prose carries residual semantic/QI risk.
             base_cloud_priv = 7.8 if settings.airlock_mode == "typed_token" else 7.4
-            if settings.require_confirmation_gate:
-                base_cloud_priv += 0.6
             if res["custom_strip_hits"] > 0:
                 base_cloud_priv += 0.3
             sc_priv = max(0.0, min(9.5, base_cloud_priv * (1.0 - pii_leak_ratio)))
@@ -2368,7 +2266,6 @@ def _evaluate_settings_on_scenarios(
         "posture": settings.posture,
         "default_preset": settings.default_preset,
         "airlock_mode": settings.airlock_mode,
-        "require_confirmation_gate": settings.require_confirmation_gate,
         "scenarios_run": len(scenarios),
         "privacy_score": round(sum(privacy_scores) / n, 2),
         "utility_score": round(sum(utility_scores) / n, 2),
@@ -2665,24 +2562,22 @@ def compute_recommendations(
     if isinstance(health_status, Mapping):
         for key, label in (
             ("local_chat", "Local LLM"),
-            ("local_embed", "Local Embedding Server"),
-            ("local_rerank", "Local Reranker Server"),
         ):
             svc = health_status.get(key)
             if isinstance(svc, Mapping) and svc.get("status") == "offline":
                 recs.append(
                     {
                         "id": f"check_{key}_offline",
-                        "severity": "medium" if key == "local_chat" else "info",
+                        "severity": "medium",
                         "category": "models",
                         "stage": "tools",
                         "title": f"{label} is currently unreachable",
                         "detail": (
                             f"Now: {label} ({svc.get('url') or 'local endpoint'}) is offline, so "
-                            "local answers and Safe Tools search fall back to basic matching. "
+                            "local answers stop with 0 cloud bytes. "
                             f"-> With this upgrade: start {label} to restore full on-device quality."
                         ),
-                        "impact": "Restores full local search recall and on-device answers.",
+                        "impact": "Restores on-device answers for Private Files.",
                         "action_label": None,
                         "patch": None,
                     }
@@ -2691,7 +2586,6 @@ def compute_recommendations(
     # 10. Optional live comparison insights.
     if isinstance(shadow_summary, Mapping) and int(shadow_summary.get("total_runs") or 0) > 0:
         unrestored = int(shadow_summary.get("unrestored_placeholder_runs") or 0)
-        mean_recall = shadow_summary.get("mean_vault_recall_pct")
         if unrestored > 0:
             recs.append(
                 {
@@ -2708,24 +2602,6 @@ def compute_recommendations(
                     "impact": "Eliminates broken placeholders in real replies.",
                     "action_label": "Use Typed Tokens",
                     "patch": {"airlock_mode": "typed_token"},
-                }
-            )
-        if isinstance(mean_recall, (int, float)) and mean_recall < 60.0 and settings.reranker_noise_floor > 0.005:
-            recs.append(
-                {
-                    "id": "shadow_recall_noise_floor",
-                    "severity": "info",
-                    "category": "thresholds",
-                    "stage": "tools",
-                    "title": f"Local search recall is {mean_recall:.1f}%",
-                    "detail": (
-                        "Now: the local search cutoff filters out some secondary notes on multi-file "
-                        "questions. -> With this upgrade: relax the cutoff to 0.005 so Safe Tools "
-                        "keep helpful context while Private Files stay protected."
-                    ),
-                    "impact": "Improves answer completeness on multi-file questions.",
-                    "action_label": "Set Search Cutoff to 0.005",
-                    "patch": {"reranker_noise_floor": 0.005},
                 }
             )
 
@@ -2877,6 +2753,7 @@ __all__ = [
     "POSTURE_PRESETS",
     "PRESET_POSTURE_ALIASES",
     "RECOMMENDED_TEE_MODEL",
+    "RETIRED_CONTROL_CENTER_KEYS",
     "STRICT_FILE_POLICY_METADATA",
     "SYNTHETIC_AB_SCENARIOS",
     "THREE_OPTION_TIERS",

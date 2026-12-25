@@ -274,7 +274,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "sandbox_inherit_workspace_rules",
         "sandbox_preflight_approval",
         "sandbox_allow_subagents",
-        "require_confirmation_gate",
     }
 
     def setUp(self) -> None:
@@ -532,17 +531,19 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         services = _js_block("var SERVICES = [", "];")
         for key in (
             "posture", "default_preset", "preferred_privacy_option", "airlock_mode",
-            "extra_system_prompt", "strict_chunk_prune_threshold", "reranker_noise_floor",
+            "extra_system_prompt",
             "qi_warning_threshold", "qi_block_threshold", "enable_date_perturbation", "enable_numeric_perturbation",
             "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "web_search_backend", "searxng_url",
-            "browser_canvas_handoff_mode", "browser_allowed_domains", "local_digest_model",
+            "browser_allowed_domains",
         ):
             self.assertIn(f'"{key}"', advanced)
         # Stage 5 is the only place for this policy, because it always saves two settings together.
         self.assertNotIn('"strict_file_policy"', advanced)
-        for key in ("local_chat", "local_embed", "local_rerank", "local_vision"):
+        for key in ("local_chat", "local_vision"):
             self.assertIn(f'"{key}_url"', services)
             self.assertIn(f'"{key}_model"', services)
+        for retired in ("local_embed", "local_rerank", "local_digest"):
+            self.assertNotIn(retired, services)
         for route in ("/sandbox", "/ab-test", "/config/reset", "/config/rollback"):
             self.assertIn(f'controlApiBase + "{route}"', _DASHBOARD_JS)
 
@@ -890,7 +891,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             ["Local Math (Calculations on your data)", "Images & Screenshots", "Personal Chats", "Built-in actions"],
         )
         gate = cards[cards.index("    gate: ["): cards.index("    apps: [")]
-        for part in ('title: "Before anything leaves"', '"Outbound Leak Guard"', 'label: "Preview before sending"'):
+        for part in ('title: "Before anything leaves"', '"Outbound Leak Guard"', 'label: "Pre-flight check before Sandbox starts"'):
             self.assertIn(part, gate)
         self.assertNotIn("strict_file_policy", cards)
 
@@ -916,10 +917,12 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_private_ai_model_setup_steps(self) -> None:
         guide = _js_block("var TEE_MODELS = [", "function agentControls() {")
         for part in (
-            "OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "AI_PRIVACY_KIT_ZDR_API_KEY", "Allow this model",
+            "OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Allow this model",
             "deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro",
         ):
             self.assertIn(part, guide)
+        self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", guide)
+        self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", _DASHBOARD_JS)
         # The kit does not call a provider itself, the same as the setup page says.
         self.assertIn("your host setup makes the call with this key", guide)
 
@@ -1089,8 +1092,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(re.findall(r'title: "([^"]+)"', surfaces), ["Private Web Browser", "Desktop Control"])
         self.assertIn("Far safer than cloud browser use", surfaces)
         self.assertIn("Your cookies, signed-in pages, and screenshots never leave this computer.", surfaces)
-        # The callout has one exception, and the card says so when that choice is on.
-        self.assertIn('browser_canvas_handoff_mode !== "allow_frontier"', _js_block("    browser: function () {", "    desktop: function () {"))
+        self.assertNotIn("browser_canvas_handoff_mode", _js_block("    browser: function () {", "    desktop: function () {"))
 
     def test_v22_engine_comes_first_and_setup_and_care_is_gone(self) -> None:
         self.assertNotIn("Setup and care", self.demo)
@@ -1478,7 +1480,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     "posture": "strict",
                     "custom_strip_terms": ["KestrelNine", "Northstar"],
                     "extra_system_prompt": "Keep health and legal notes strictly local.",
-                    "strict_chunk_prune_threshold": 0.14,
+                    "qi_warning_threshold": 2,
                 }).encode("utf-8")
                 st_ok, _, body_ok = _http_call(
                     srv, "POST", "/v1/control/config", headers=good_hdrs, body=valid_patch
@@ -1486,7 +1488,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(st_ok, 200)
                 saved = json.loads(body_ok.decode("utf-8"))
                 self.assertEqual(saved["settings"]["posture"], "strict")
-                self.assertEqual(saved["settings"]["strict_chunk_prune_threshold"], 0.14)
+                self.assertEqual(saved["settings"]["qi_warning_threshold"], 2)
                 self.assertIn("KestrelNine", saved["settings"]["custom_strip_terms"])
                 self.assertTrue(ctrl_path.exists())
                 self.assertEqual(stat.S_IMODE(os.lstat(ctrl_path).st_mode), 0o600)
@@ -1549,10 +1551,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     {
                         "posture": "lockdown",
                         "default_preset": "safe-frontier",
-                        "require_confirmation_gate": False,
                         "web_search_policy_mode": "auto_minimize",
                         "image_policy_mode": "permissive",
-                        "browser_canvas_handoff_mode": "allow_frontier",
                         "preferred_privacy_option": "openweight_zdr",
                         "openweight_zdr_enabled": True,
                     }
@@ -1565,15 +1565,31 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 lk = lk_data["settings"]
                 self.assertEqual(lk["posture"], "lockdown")
                 self.assertEqual(lk["default_preset"], "local")
-                self.assertTrue(lk["require_confirmation_gate"])
                 self.assertEqual(lk["web_search_policy_mode"], "off")
                 self.assertEqual(lk["image_policy_mode"], "strict")
-                self.assertEqual(lk["browser_canvas_handoff_mode"], "local_only")
                 self.assertEqual(lk["preferred_privacy_option"], "local_only")
                 self.assertFalse(lk["openweight_zdr_enabled"])
                 self.assertEqual(lk_data["advisor"]["active_option"], "local_only")
                 self.assertEqual(len(lk_data["advisor"]["options"]), 3)
                 self.assertGreaterEqual(len(lk_data["advisor"]["benchmarks"]), 6)
+
+                # Retired keys and bogus env vars never appear in settings, docs/dashboard.html, or /v1/control/models/probe
+                st_pr, _, body_pr = _http_call(srv, "GET", "/v1/control/models/probe", headers=good_hdrs)
+                self.assertEqual(st_pr, 200)
+                probe_data = json.loads(body_pr.decode("utf-8"))
+                self.assertEqual(set(probe_data.keys()), {"checked_at", "local_chat", "local_vision"})
+                dash_html = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+                guide_html = (REPO_ROOT / "docs" / "architecture-guide.html").read_text(encoding="utf-8")
+                settings_dict = control_center.ControlCenterSettings().to_dict()
+                for forbidden in (*control_center.RETIRED_CONTROL_CENTER_KEYS, "AI_PRIVACY_KIT_ZDR_API_KEY"):
+                    self.assertNotIn(forbidden, settings_dict)
+                    self.assertNotIn(forbidden, dash_html)
+                    self.assertNotIn(forbidden, guide_html)
+                    self.assertNotIn(forbidden, probe_data)
+                for dead_svc in ("local_embed", "local_rerank"):
+                    self.assertNotIn(dead_svc, probe_data)
+                    self.assertNotIn(dead_svc, dash_html)
+                    self.assertNotIn(dead_svc, guide_html)
             finally:
                 srv.shutdown()
 

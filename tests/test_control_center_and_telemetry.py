@@ -34,6 +34,7 @@ from gateway.core.control_center import (  # noqa: E402
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
     NORMIE_PRESETS,
     RECOMMENDED_TEE_MODEL,
+    RETIRED_CONTROL_CENTER_KEYS,
     STRICT_FILE_POLICY_METADATA,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
@@ -46,6 +47,7 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_HARNESS_MODES,
     VALID_STRICT_FILE_POLICIES,
     compute_recommendations,
+    probe_local_endpoints,
     resolve_effective_strict_file_policy,
 )
 from gateway.core.telemetry import (  # noqa: E402
@@ -123,6 +125,98 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(loaded.strict_file_policy, "auto_local")
         self.assertEqual(loaded.reconciler_review_mode, "auto")
         self.assertEqual(loaded.mirror_strict_allowlist, ())
+
+    def test_retired_keys_ignored_on_load_dropped_from_output_and_unknown_still_rejected(self) -> None:
+        expected_retired = frozenset({
+            "require_confirmation_gate",
+            "browser_canvas_handoff_mode",
+            "local_digest_model",
+            "local_embed_url",
+            "local_embed_model",
+            "local_rerank_url",
+            "local_rerank_model",
+            "reranker_noise_floor",
+            "strict_chunk_prune_threshold",
+        })
+        self.assertEqual(RETIRED_CONTROL_CENTER_KEYS, expected_retired)
+
+        legacy_retired = {
+            "require_confirmation_gate": False,
+            "browser_canvas_handoff_mode": "allow_frontier",
+            "local_digest_model": "old-digest-7b",
+            "local_embed_url": "http://127.0.0.1:8081",
+            "local_embed_model": "old-embed",
+            "local_rerank_url": "http://127.0.0.1:8082",
+            "local_rerank_model": "old-rerank",
+            "reranker_noise_floor": 0.02,
+            "strict_chunk_prune_threshold": 0.15,
+        }
+
+        # 1. Direct from_dict ignores all 9 retired keys and never emits them in to_dict()
+        loaded = ControlCenterSettings.from_dict({**legacy_retired, "posture": "balanced", "qi_warning_threshold": 2})
+        out_dict = loaded.to_dict()
+        self.assertEqual(loaded.qi_warning_threshold, 2)
+        for retired_key in expected_retired:
+            self.assertNotIn(retired_key, out_dict)
+            self.assertFalse(hasattr(loaded, retired_key))
+
+        # 2. Genuinely unknown / typo keys still fail closed
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings.from_dict({**legacy_retired, "foo_bar_invalid": True})
+
+        # 3. Loading a legacy control-center.json from disk succeeds cleanly and drops retired keys on persist/rollback
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "control-center.json"
+            legacy_disk = {
+                "schema_version": "privacy_control_center.v1",
+                "settings": {
+                    "posture": "balanced",
+                    "custom_strip_terms": ["ProjectKestrel"],
+                    **legacy_retired,
+                },
+                "history": [
+                    {"posture": "strict", **legacy_retired},
+                ],
+            }
+            fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, json.dumps(legacy_disk).encode("utf-8"))
+            finally:
+                os.close(fd)
+
+            store = ControlCenterStore(cfg_path)
+            cur = store.get().to_dict()
+            self.assertEqual(cur["custom_strip_terms"], ["ProjectKestrel"])
+            for retired_key in expected_retired:
+                self.assertNotIn(retired_key, cur)
+
+            # Updating and rolling back never re-introduces retired keys
+            store.update({"qi_warning_threshold": 4, **legacy_retired})
+            persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for retired_key in expected_retired:
+                self.assertNotIn(retired_key, persisted["settings"])
+                for snap in persisted["history"]:
+                    self.assertNotIn(retired_key, snap)
+
+            rolled = store.rollback().to_dict()
+            self.assertEqual(rolled["posture"], "balanced")
+            for retired_key in expected_retired:
+                self.assertNotIn(retired_key, rolled)
+
+        # 4. probe_local_endpoints probes only local_chat and local_vision (zero 8081/8082 probes)
+        probed_urls: list[str] = []
+
+        class _FakeOpener:
+            def open(self, req, timeout=None):  # noqa: ANN001, ARG002
+                probed_urls.append(req.full_url)
+                raise OSError("connection refused")
+
+        health = probe_local_endpoints(ControlCenterSettings(), opener=_FakeOpener())  # type: ignore[arg-type]
+        self.assertEqual(set(health.keys()), {"checked_at", "local_chat", "local_vision"})
+        self.assertNotIn("local_embed", health)
+        self.assertNotIn("local_rerank", health)
+        self.assertTrue(all(":8081" not in u and ":8082" not in u for u in probed_urls), probed_urls)
 
     def test_wall_clock_strict_policy_and_allowlist_validation(self) -> None:
         # Valid wall-clock limits [30, 900]
