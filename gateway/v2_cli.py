@@ -38,7 +38,7 @@ from typing import Any, Callable, Mapping, Sequence
 from xml.sax.saxutils import escape as xml_escape
 
 from .atlas import cli as atlas_cli
-from .core.airlock import AirlockConfig, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
+from .core.airlock import AirlockConfig, AirlockError, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
 from .core.contracts import (
     AUDIT_SCHEMA_VERSION,
     ContractValidationError,
@@ -394,16 +394,12 @@ def build_mirror_strict_excluded_provider(
         found: set[str] = set()
         for entry in reg.list_entries():
             state_dir = Path(entry.state_dir)
-            map_path = state_dir / "pseudonym_map.json"
             try:
-                mst = os.lstat(map_path)
-            except OSError:
-                continue
-            if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
-                continue
-            try:
-                store = ProjectPseudonymStore.load(state_dir, entry.project_id)
-                found.update(store.strict_excluded_files())
+                manifest = ProjectPseudonymStore.load_manifest(state_dir, entry.project_id)
+                file_manifest = manifest.get("file_manifest") or {}
+                for rel, meta in file_manifest.items():
+                    if isinstance(meta, Mapping) and bool(meta.get("excluded_strict", False)):
+                        found.add(str(rel))
             except Exception:
                 continue
         return sorted(found)
@@ -1493,6 +1489,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ("diff", "Inspect un-masked Mirror -> Real diffs and conflict checks."),
         ("apply", "Un-mask, reconcile, and apply approved mirror edits back to real files."),
         ("rotate", "Rotate project pseudonym IDs and rebuild the masked mirror cleanly."),
+        ("encrypt", "Enable, disable, or inspect AES-256-GCM encryption at rest for project pseudonym maps."),
         ("sandbox", "Run a command inside macOS Seatbelt locked strictly to the masked mirror."),
         ("ask", "Run the multi-turn OS-sandboxed MaskedSandboxAgent against an onboarded mirror."),
     ):
@@ -1525,6 +1522,14 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "sync":
                 mp.add_argument("--all", action="store_true", help="Incrementally sync all onboarded projects.")
                 mp.add_argument("--force", action="store_true", help="Force full re-mask of every file.")
+            if act_name == "encrypt":
+                mp.add_argument("--all", action="store_true", help="Operate on all onboarded projects.")
+                enc_mode = mp.add_mutually_exclusive_group()
+                enc_mode.add_argument("--enable", action="store_true", help="Atomically encrypt pseudonym_map.json -> pseudonym_map.enc.")
+                enc_mode.add_argument("--disable", action="store_true", help="Atomically decrypt pseudonym_map.enc -> pseudonym_map.json.")
+                enc_mode.add_argument("--status", action="store_true", help="Inspect encryption status via mirror_manifest.json without decrypting.")
+                mp.add_argument("--key-dir", default=None, help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.")
+                mp.add_argument("--delete-key", action="store_true", help="When used with --disable, also delete the wrapping key from the keystore.")
             if act_name == "apply":
                 mp.add_argument("--dry-run", action="store_true", help="Preview changes without modifying real files.")
                 mp.add_argument("--force-conflicts", action="store_true", help="Overwrite 3-way conflicting files.")
@@ -2347,12 +2352,14 @@ def _run_vault_search(args: argparse.Namespace) -> int:
 
 
 def _run_mirror(args: argparse.Namespace) -> int:
+    from .core.keystore import resolve_default_keystore  # noqa: PLC0415
     from .core.masked_mirror import (  # noqa: PLC0415
         MirrorProjectRegistry,
         ProjectMirrorConfig,
         ProjectPseudonymStore,
         apply_mirror_diff,
         inspect_mirror_diff,
+        migrate_pseudonym_store_encryption,
         onboard_project_mirror,
         run_in_masked_sandbox,
         sync_project_mirror,
@@ -2468,6 +2475,121 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 )
         return 0
 
+    if action == "encrypt":
+        enable_flag = bool(getattr(args, "enable", False))
+        disable_flag = bool(getattr(args, "disable", False))
+        status_flag = bool(getattr(args, "status", False)) or not (enable_flag or disable_flag)
+        delete_key_flag = bool(getattr(args, "delete_key", False))
+        if delete_key_flag and not disable_flag:
+            raise ContractValidationError("`--delete-key` may only be passed together with `--disable`.")
+
+        key_dir_raw = getattr(args, "key_dir", None)
+        key_dir = Path(key_dir_raw).expanduser() if key_dir_raw else None
+
+        target_cfgs: list[ProjectMirrorConfig] = []
+        if getattr(args, "all", False):
+            target_cfgs = [entry.to_config() for entry in reg.list_entries()]
+        else:
+            pid_enc = getattr(args, "project_id", None)
+            if not pid_enc:
+                entries = reg.list_entries()
+                if len(entries) == 1:
+                    pid_enc = entries[0].project_id
+                else:
+                    raise ContractValidationError(
+                        "Specify --project <id> or --all for `mirror encrypt`."
+                    )
+            if getattr(args, "source_root", None):
+                target_cfgs = [
+                    ProjectMirrorConfig(
+                        project_id=pid_enc,
+                        source_root=Path(args.source_root).expanduser().resolve(),
+                        mirror_root=mirrors_root / "worktrees" / pid_enc,
+                        state_dir=mirrors_root / "state" / pid_enc,
+                        profile=args.profile,
+                        exclude_strict=not bool(args.include_strict),
+                    )
+                ]
+            else:
+                entry = reg.get(pid_enc)
+                if entry is None:
+                    raise ContractValidationError(
+                        f"Project {pid_enc!r} is not in {reg.registry_path}; pass --source-root or onboard first."
+                    )
+                target_cfgs = [entry.to_config()]
+
+        if status_flag:
+            def _is_reg_nosym(p: Path) -> bool:
+                try:
+                    st_p = os.lstat(p)
+                except OSError:
+                    return False
+                return (not stat.S_ISLNK(st_p.st_mode)) and stat.S_ISREG(st_p.st_mode)
+
+            statuses: list[dict[str, Any]] = []
+            for t_cfg in target_cfgs:
+                enc_exists = _is_reg_nosym(t_cfg.state_dir / ProjectPseudonymStore.ENCRYPTED_FILENAME)
+                json_exists = _is_reg_nosym(t_cfg.state_dir / ProjectPseudonymStore.FILENAME)
+                manifest_exists = _is_reg_nosym(t_cfg.state_dir / ProjectPseudonymStore.MANIFEST_FILENAME)
+                try:
+                    manifest = ProjectPseudonymStore.load_manifest(t_cfg.state_dir, t_cfg.project_id)
+                    statuses.append(
+                        {
+                            "project_id": t_cfg.project_id,
+                            "initialized": True,
+                            "encrypted": bool(manifest["encrypted"]),
+                            "generation": int(manifest["generation"]),
+                            "updated_at": manifest["updated_at"],
+                            "manifest_exists": manifest_exists,
+                            "enc_exists": enc_exists,
+                            "json_exists": json_exists,
+                        }
+                    )
+                except FileNotFoundError:
+                    statuses.append(
+                        {
+                            "project_id": t_cfg.project_id,
+                            "initialized": False,
+                            "encrypted": False,
+                            "manifest_exists": manifest_exists,
+                            "enc_exists": enc_exists,
+                            "json_exists": json_exists,
+                        }
+                    )
+            if args.json:
+                out_obj: Any = {"projects": statuses} if getattr(args, "all", False) else (statuses[0] if statuses else {"projects": []})
+                print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+            elif not statuses:
+                print("No onboarded mirrors found.")
+            else:
+                for st_row in statuses:
+                    state_lbl = "encrypted" if st_row["encrypted"] else ("plaintext" if st_row["initialized"] else "uninitialized")
+                    print(f"- {st_row['project_id']}: {state_lbl} (gen={st_row.get('generation', 0)})")
+            return 0
+
+        ks = resolve_default_keystore(key_file_dir=key_dir)
+        mig_results: list[dict[str, Any]] = []
+        for t_cfg in target_cfgs:
+            res_mig = migrate_pseudonym_store_encryption(
+                t_cfg.state_dir,
+                project_id=t_cfg.project_id,
+                enable=enable_flag,
+                keystore=ks,
+                delete_key_on_disable=delete_key_flag,
+            )
+            mig_results.append(res_mig)
+        if args.json:
+            out_mig: Any = {"projects": mig_results} if getattr(args, "all", False) else (mig_results[0] if mig_results else {"projects": []})
+            print(json.dumps(out_mig, ensure_ascii=False, indent=2))
+        elif not mig_results:
+            print("No onboarded mirrors found.")
+        else:
+            for r in mig_results:
+                mode_lbl = "encrypted" if r["encrypted"] else "plaintext"
+                chg_lbl = "migrated" if r["changed"] else "unchanged"
+                print(f"- {r['project_id']}: {mode_lbl} ({chg_lbl}, backend={r['backend'] or 'none'})")
+        return 0
+
     pid = getattr(args, "project_id", None)
     if not pid:
         entries = reg.list_entries()
@@ -2504,23 +2626,29 @@ def _run_mirror(args: argparse.Namespace) -> int:
         print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if args.json else f"Mirror synced ({res.project_id}): synced={res.synced_files} unchanged={res.unchanged_files} strict_excluded={res.strict_excluded_count} ({res.elapsed_ms:.0f} ms)")
         return 0
     if action == "status":
-        map_path = cfg.state_dir / "pseudonym_map.json"
-        if not map_path.is_file():
+        try:
+            manifest = ProjectPseudonymStore.load_manifest(cfg.state_dir, cfg.project_id)
+        except FileNotFoundError:
             data: dict[str, Any] = {"project_id": cfg.project_id, "initialized": False}
         else:
-            store = ProjectPseudonymStore.load(cfg.state_dir, cfg.project_id)
-            diff_rep = inspect_mirror_diff(cfg) if (cfg.mirror_root / ".git").is_dir() else None
+            file_manifest = manifest.get("file_manifest") or {}
+            is_encrypted = bool(manifest.get("encrypted", False))
+            pending_diffs = 0
+            if not is_encrypted and (cfg.mirror_root / ".git").is_dir():
+                diff_rep = inspect_mirror_diff(cfg)
+                pending_diffs = len(diff_rep.files)
             data = {
                 "project_id": cfg.project_id,
                 "initialized": True,
+                "encrypted": is_encrypted,
                 "profile": cfg.profile,
-                "generation": store.generation,
-                "tracked_files": len(store.file_manifest),
-                "strict_excluded_files": sum(1 for m in store.file_manifest.values() if m.get("excluded_strict")),
-                "pending_diff_files": len(diff_rep.files) if diff_rep else 0,
+                "generation": int(manifest["generation"]),
+                "tracked_files": len(file_manifest),
+                "strict_excluded_files": sum(1 for m in file_manifest.values() if m.get("excluded_strict")),
+                "pending_diff_files": pending_diffs,
                 "mirror_root": str(cfg.mirror_root),
             }
-        print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 0)}")
+        print(json.dumps(data, ensure_ascii=False, indent=2) if args.json else f"Mirror {data['project_id']}: initialized={data['initialized']} encrypted={data.get('encrypted', False)} tracked={data.get('tracked_files', 0)} pending_diffs={data.get('pending_diff_files', 0)}")
         return 0
     if action == "diff":
         rep = inspect_mirror_diff(cfg)
@@ -4433,7 +4561,7 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             ) as exc:
                 print(f"privacy-gateway {cmd}: {exc}", file=sys.stderr)
                 return 2
-    except (CoreGatewayError, ValueError) as exc:
+    except (CoreGatewayError, AirlockError, ValueError) as exc:
         print(f"privacy-gateway {cmd}: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
