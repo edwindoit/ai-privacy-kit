@@ -7,9 +7,10 @@ Design rules:
   - Prefer checksum-validated or prefix-typed detectors (ISO 13616 MOD-97 IBAN,
     IIN+Luhn payment cards, optional national-ID checksums such as Dutch BSN 11-proef)
     over naive numeric regexes that corrupt order numbers, business IDs, PRs, or CVEs.
-  - Keep people and organization names intact when needed for work context; mask raw
-    email local parts (`[EMAIL_REDACTED]@company.com`) and collapse consumer domains
-    (`gmail.com`, `icloud.com`, etc.) completely to `[EMAIL_REDACTED]`.
+  - Keep people and organization names intact when needed for work context; mask all
+    non-preserved email addresses completely to `[EMAIL_REDACTED]` (never exposing
+    third-party corporate or consumer domains) while preserving explicitly configured
+    own-mailbox `preserve_emails`.
   - Strip credentials and sensitive auth/magic-link query or fragment parameters from
     URLs while keeping the safe base URL readable.
   - Idempotent across repeated calls.
@@ -329,9 +330,7 @@ def _mask_emails_in_text(text: str, preserve_emails: frozenset[str]) -> str:
         tld = domain.rsplit(".", 1)[-1].lower()
         if tld in _NON_EMAIL_TLDS or len(tld) < 2 or len(tld) > 24 or not tld.isalpha():
             return full
-        if domain.lower() in CONSUMER_EMAIL_DOMAINS:
-            return "[EMAIL_REDACTED]"
-        return f"[EMAIL_REDACTED]@{domain}"
+        return "[EMAIL_REDACTED]"
 
     return _EMAIL_MASK_RE.sub(repl, text)
 
@@ -510,8 +509,9 @@ def redact_pii_and_secrets(
 ) -> str:
     """Deterministic redaction of structured PII and secrets without pseudonymizing people/orgs.
 
-    Preserves configured own-mailbox labels, work email domains (`[EMAIL_REDACTED]@company.com`),
-    dates, non-auth URLs, PRs/CVEs/order IDs, and 8-digit business registration numbers.
+    Preserves configured own-mailbox labels (`preserve_emails`), dates, non-auth URLs,
+    PRs/CVEs/order IDs, and 8-digit business registration numbers while masking all
+    third-party email addresses (including corporate domains) to `[EMAIL_REDACTED]`.
     Idempotent across repeated calls.
     """
     if not text:
@@ -663,7 +663,7 @@ def redact_pii_and_secrets(
 
         out = _NL_BSN_STANDALONE_RE.sub(repl_standalone_bsn, out)
 
-    # Step 7: Mask raw email local-parts (preserve work domains + configured mailbox labels).
+    # Step 7: Mask all non-preserved email addresses completely (including third-party domains).
     out = _mask_emails_in_text(out, preserved)
 
     # Step 8: Restore stashed cleaned URLs.

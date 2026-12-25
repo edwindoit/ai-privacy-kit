@@ -7612,7 +7612,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if any(part.lower() == ".git" for part in parts):
                 continue
             raw_reason = meta.get("strict_reason") if isinstance(meta, Mapping) else None
-            if _is_hard_locked_secret_file(norm_rel) or raw_reason == "hard_secret":
+            if _is_hard_locked_secret_file(norm_rel) or raw_reason in ("hard_secret", "hard_floor_secret_blocked"):
                 continue
 
             total_files += 1
@@ -7953,10 +7953,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     rev_status = str(review_result.get("status") or "").strip().lower()
                     rev_verdict = str(review_result.get("verdict") or "").strip().lower()
                     review_blocked = (
-                        rev_verdict in ("block", "blockers")
+                        rev_verdict in ("block", "blockers", "blocked")
                         or rev_status == "error"
-                        or rev_status not in ("ok", "skipped_policy", "skipped_unavailable")
-                        or rev_verdict not in ("clean", "warnings", "skipped")
+                        or rev_status not in ("ok", "skipped_policy", "skipped_unavailable", "not_ai_reviewed")
+                        or rev_verdict not in ("clean", "warnings", "skipped", "not_reviewed")
                     )
                     if review_blocked:
                         block_msg = (

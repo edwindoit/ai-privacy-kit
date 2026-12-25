@@ -3506,10 +3506,10 @@ _DASHBOARD_JS = r"""
   // Why a file is Sensitive: the reason code of the gateway, in plain words.
   var REASON_WORDS = Object.assign(Object.create(null), {
     blood_dosage: "Blood panel / dosage", clinical_terms: "Health terms", iban: "Bank account (IBAN)", national_id: "National ID (BSN)", payment_card: "Payment card",
-    tax_finance: "Tax & finance", hard_secret: "Secret / key pattern", legal_hr: "Legal & HR", personal_note: "Personal / diary", strict_folder: "Sensitive folder",
+    tax_finance: "Tax & finance", hard_secret: "Secret / key pattern", hard_floor_secret_blocked: "Secret / ID / card (locked)", legal_hr: "Legal & HR", personal_note: "Personal / diary", strict_folder: "Sensitive folder",
     explicit_strict_tag: "Tagged STRICT", manual_sensitive: "Marked by you", sensitive_content: "Sensitive content"
   });
-  var REASON_GROUPS = Object.assign(Object.create(null), { blood_dosage: "health", clinical_terms: "health", tax_finance: "tax_payroll", iban: "tax_payroll", payment_card: "tax_payroll", legal_hr: "legal_hr", national_id: "legal_hr", hard_secret: "legal_hr", personal_note: "personal" });
+  var REASON_GROUPS = Object.assign(Object.create(null), { blood_dosage: "health", clinical_terms: "health", tax_finance: "tax_payroll", iban: "tax_payroll", payment_card: "tax_payroll", legal_hr: "legal_hr", national_id: "legal_hr", hard_secret: "legal_hr", hard_floor_secret_blocked: "legal_hr", personal_note: "personal" });
   var MAX_LABELS = 1000;
   var knownFiles = Object.create(null);
   var openGroups = Object.create(null);

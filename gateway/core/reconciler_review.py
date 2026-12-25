@@ -43,6 +43,7 @@ from .contracts import (
     CoreGatewayError,
     EgressBlockedError,
 )
+from .diff_risk import DiffRiskReport, sanitize_diff_snippet
 from .egress import build_safe_opener
 from .vault_index import (
     load_secret_key,
@@ -56,20 +57,29 @@ from .vault_index import (
 
 RECONCILER_REVIEW_SCHEMA_VERSION = "reconciler_review.v1"
 
-ReviewMode = Literal["off", "auto", "always"]
+ReviewMode = Literal["off", "auto", "always", "required"]
 FindingSeverity = Literal["blocker", "warning", "info"]
-ReviewStatus = Literal["ok", "skipped_policy", "skipped_unavailable", "error"]
-ReviewVerdict = Literal["clean", "warnings", "blockers", "skipped"]
+ReviewStatus = Literal["ok", "skipped_policy", "not_ai_reviewed", "skipped_unavailable", "error"]
+ReviewVerdict = Literal["clean", "warnings", "blockers", "blocked", "not_reviewed", "skipped"]
 
-VALID_LOCAL_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always")
+VALID_LOCAL_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always", "required")
 VALID_FINDING_SEVERITIES: tuple[str, ...] = ("blocker", "warning", "info")
 VALID_REVIEW_STATUSES: tuple[str, ...] = (
     "ok",
     "skipped_policy",
+    "not_ai_reviewed",
     "skipped_unavailable",
     "error",
 )
-VALID_REVIEW_VERDICTS: tuple[str, ...] = ("clean", "warnings", "blockers", "skipped")
+VALID_REVIEW_VERDICTS: tuple[str, ...] = (
+    "clean",
+    "warnings",
+    "blockers",
+    "blocked",
+    "not_reviewed",
+    "skipped",
+)
+DEFAULT_MAX_SPOTLIGHT_BULLETS = 3
 
 DEFAULT_BULK_CHANGE_THRESHOLD = 5
 DEFAULT_CONNECT_PROBE_S = 1.0
@@ -158,10 +168,14 @@ _LOCAL_REVIEW_SYSTEM_PROMPT = (
     "{\n"
     '  "verdict": "clean" | "warnings" | "blockers",\n'
     '  "summary": "1-2 short plain-English sentences.",\n'
+    '  "spotlight_bullets": [\n'
+    '    "relative/path:line — short plain-English highlight (1 to 3 bullets max)."\n'
+    "  ],\n"
     '  "findings": [\n'
     "    {\n"
     '      "severity": "blocker" | "warning" | "info",\n'
     '      "path": "relative/path",\n'
+    '      "line": 12,\n'
     '      "summary": "Short plain-English issue description.",\n'
     '      "suggestion": "Optional concrete fix."\n'
     "    }\n"
@@ -391,6 +405,7 @@ class LocalReviewFinding:
     path: str
     summary: str
     suggestion: str = ""
+    line: int | None = None
 
     def __post_init__(self) -> None:
         sev = _require_non_empty_str(self.severity, "severity").lower()
@@ -403,19 +418,29 @@ class LocalReviewFinding:
         summary = _require_non_empty_str(self.summary, "summary")
         if not isinstance(self.suggestion, str):
             raise ContractValidationError("suggestion must be a string.")
+        if self.line is not None:
+            _require_int(self.line, "line", minimum=1)
 
         object.__setattr__(self, "severity", sev)
         object.__setattr__(self, "path", _sanitize_finding_path(self.path))
         object.__setattr__(self, "summary", summary)
         object.__setattr__(self, "suggestion", self.suggestion.strip())
 
+    def anchor(self) -> str:
+        if self.path and self.line is not None:
+            return f"{self.path}:{self.line}"
+        return self.path
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "severity": self.severity,
             "path": self.path,
             "summary": self.summary,
             "suggestion": self.suggestion,
         }
+        if self.line is not None:
+            out["line"] = self.line
+        return out
 
 
 @dataclass(frozen=True)
@@ -458,6 +483,8 @@ class LocalReviewResult:
     bytes_sent_to_cloud: int = 0
     triggers: tuple[str, ...] = ()
     error: str | None = None
+    spotlight_bullets: tuple[str, ...] = ()
+    ai_reviewed: bool | None = None
 
     def __post_init__(self) -> None:
         status = _require_non_empty_str(self.status, "status").lower()
@@ -497,6 +524,31 @@ class LocalReviewResult:
             raise ContractValidationError("triggers must be a sequence of strings.")
         if self.error is not None and not isinstance(self.error, str):
             raise ContractValidationError("error must be a string or None.")
+        if not isinstance(self.spotlight_bullets, (tuple, list)) or not all(
+            isinstance(b, str) for b in self.spotlight_bullets
+        ):
+            raise ContractValidationError("spotlight_bullets must be a sequence of strings.")
+
+        if self.ai_reviewed is None:
+            eff_ai_reviewed = status == "ok"
+        elif isinstance(self.ai_reviewed, bool):
+            eff_ai_reviewed = self.ai_reviewed
+        else:
+            raise ContractValidationError("ai_reviewed must be a bool or None.")
+        if status != "ok" and eff_ai_reviewed:
+            raise ContractValidationError(
+                f"ai_reviewed cannot be True when status={status!r}."
+            )
+        if status == "not_ai_reviewed" and verdict == "clean":
+            raise ContractValidationError(
+                "Offline/unavailable review (`not_ai_reviewed`) must never emit verdict='clean'."
+            )
+
+        clean_bullets = tuple(
+            b
+            for b in (_one_line(sanitize_diff_snippet(x, max_chars=180), max_chars=180) for x in self.spotlight_bullets)
+            if b
+        )[:DEFAULT_MAX_SPOTLIGHT_BULLETS]
 
         object.__setattr__(self, "status", status)
         object.__setattr__(self, "verdict", verdict)
@@ -507,16 +559,32 @@ class LocalReviewResult:
         object.__setattr__(self, "summary", self.summary.strip())
         object.__setattr__(self, "elapsed_ms", elapsed_ms)
         object.__setattr__(self, "triggers", tuple(self.triggers))
+        object.__setattr__(self, "spotlight_bullets", clean_bullets)
+        object.__setattr__(self, "ai_reviewed", eff_ai_reviewed)
+
+    @property
+    def blocked(self) -> bool:
+        """True when review failed closed and must block apply."""
+        return self.verdict in ("blockers", "blocked") or self.status == "error"
+
+    @property
+    def approved(self) -> bool:
+        """True ONLY when an AI review completed cleanly or with non-blocking warnings."""
+        return self.status == "ok" and bool(self.ai_reviewed) and self.verdict in ("clean", "warnings")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": RECONCILER_REVIEW_SCHEMA_VERSION,
             "status": self.status,
             "verdict": self.verdict,
+            "ai_reviewed": self.ai_reviewed,
+            "approved": self.approved,
+            "blocked": self.blocked,
             "model": self.model,
             "endpoint_label": self.endpoint_label,
             "findings": [f.to_dict() for f in self.findings],
             "conflict_resolutions": [r.to_dict() for r in self.conflict_resolutions],
+            "spotlight_bullets": list(self.spotlight_bullets),
             "summary": self.summary,
             "elapsed_ms": round(self.elapsed_ms, 3),
             "bytes_sent_to_cloud": self.bytes_sent_to_cloud,
@@ -533,9 +601,13 @@ class LocalReviewResult:
             "schema_version": RECONCILER_REVIEW_SCHEMA_VERSION,
             "status": self.status,
             "verdict": self.verdict,
+            "ai_reviewed": self.ai_reviewed,
+            "approved": self.approved,
+            "blocked": self.blocked,
             "model": self.model,
             "endpoint_label": self.endpoint_label,
             "finding_counts": counts,
+            "spotlight_count": len(self.spotlight_bullets),
             "conflict_resolution_count": len(self.conflict_resolutions),
             "elapsed_ms": round(self.elapsed_ms, 3),
             "bytes_sent_to_cloud": 0,
@@ -611,21 +683,91 @@ def _first_matching_risky_pattern(relpath: str, patterns: Sequence[str]) -> str 
     return None
 
 
+def _extract_diff_risk_flags(diff_risk: Any) -> list[dict[str, Any]]:
+    """Normalize optional Layer 1 `DiffRiskReport` (or dict) into sanitized flag dicts."""
+    if diff_risk is None:
+        return []
+    if isinstance(diff_risk, DiffRiskReport):
+        return [f.to_dict() for f in diff_risk.flags]
+    if isinstance(diff_risk, dict):
+        raw_flags = diff_risk.get("flags")
+        if isinstance(raw_flags, (list, tuple)):
+            return [dict(item) for item in raw_flags if isinstance(item, dict)]
+    return []
+
+
+def _build_spotlight_bullets(
+    *,
+    llm_bullets: Sequence[str] = (),
+    findings: Sequence[LocalReviewFinding] = (),
+    conflict_resolutions: Sequence[LocalConflictResolution] = (),
+    diff_risk: Any = None,
+    fallback: str = "",
+    max_bullets: int = DEFAULT_MAX_SPOTLIGHT_BULLETS,
+) -> tuple[str, ...]:
+    """Build 1-3 concise plain-English spotlight bullets with `path:line` anchors."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        if len(out) >= max_bullets:
+            return
+        cleaned = _one_line(sanitize_diff_snippet(text, max_chars=180), max_chars=180)
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+
+    for raw in llm_bullets:
+        if isinstance(raw, str) and raw.strip():
+            _add(raw)
+
+    sev_rank = {"blocker": 0, "warning": 1, "info": 2}
+    for f in sorted(findings, key=lambda x: sev_rank.get(x.severity, 9)):
+        anchor = f.anchor()
+        prefix = f"{anchor}: " if anchor else ""
+        _add(f"{prefix}{f.summary}")
+
+    risk_flags = _extract_diff_risk_flags(diff_risk)
+    risk_rank = {"high": 0, "medium": 1}
+    for rf in sorted(risk_flags, key=lambda x: (risk_rank.get(str(x.get("severity", "")), 9), str(x.get("path", "")))):
+        rpath = _sanitize_finding_path(str(rf.get("path") or ""))
+        rline = rf.get("line")
+        anchor = f"{rpath}:{rline}" if (rpath and isinstance(rline, int) and not isinstance(rline, bool) and rline >= 1) else rpath
+        title = str(rf.get("title") or rf.get("detail") or "").strip()
+        if title:
+            _add(f"{anchor}: {title}" if anchor else title)
+
+    for res in conflict_resolutions:
+        _add(f"{res.path}: {res.explanation}")
+
+    if not out and fallback.strip():
+        _add(fallback)
+
+    return tuple(out[:max_bullets])
+
+
 def should_run_local_review(
     files: Sequence[ReconcilerFileInput],
     *,
     mode: str = "auto",
     risky_path_patterns: Sequence[str] = DEFAULT_RISKY_REVIEW_PATTERNS,
     bulk_change_threshold: int = DEFAULT_BULK_CHANGE_THRESHOLD,
+    diff_risk: Any = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Decide whether the Local Review Agent should run for `files`.
 
     Modes:
     - `"off"`: never run.
     - `"auto"`: run when any file has `status == "conflict"`, matches
-      `risky_path_patterns`, has executable mode (`0o100`), or when the batch
-      contains `>= bulk_change_threshold` (default 5) changed files.
+      `risky_path_patterns`, has executable mode (`0o100`), has Layer 1
+      `diff_risk` flags, or when the batch contains `>= bulk_change_threshold`
+      (default 5) changed files.
     - `"always"`: run whenever at least one file edit is proposed.
+    - `"required"`: always run for non-empty batches and fail closed (`verdict="blocked"`)
+      if the local reviewer is unavailable.
 
     Rejects invalid modes fail-closed with `ContractValidationError`.
     """
@@ -651,6 +793,8 @@ def should_run_local_review(
     reasons: list[str] = []
     if norm_mode == "always":
         reasons.append("mode:always")
+    elif norm_mode == "required":
+        reasons.append("mode:required")
 
     for item in files:
         if item.status == "conflict":
@@ -665,6 +809,14 @@ def should_run_local_review(
 
         if (item.file_mode & 0o100) != 0:
             reasons.append(f"executable:{item.relpath}")
+
+    for rf in _extract_diff_risk_flags(diff_risk)[:10]:
+        rf_code = str(rf.get("code") or "flag").strip()
+        rf_path = _sanitize_finding_path(str(rf.get("path") or ""))
+        if rf_path:
+            reasons.append(f"diff_risk:{rf_code}:{rf_path}")
+        else:
+            reasons.append(f"diff_risk:{rf_code}")
 
     if len(files) >= bulk_change_threshold:
         reasons.append(f"bulk_change:{len(files)}_files")
@@ -712,12 +864,14 @@ def build_local_review_prompts(
     context_note: str = "",
     risky_path_patterns: Sequence[str] = DEFAULT_RISKY_REVIEW_PATTERNS,
     max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    diff_risk: Any = None,
 ) -> tuple[str, str]:
     """Build `(system_prompt, user_prompt)` bounded to `<= max_prompt_chars`.
 
     All untrusted file diffs and excerpts are escaped and wrapped inside
     `<untrusted_file_diff ...>...</untrusted_file_diff>` delimiters so prompt
-    injection in repository files cannot hijack the review.
+    injection in repository files cannot hijack the review. Optional Layer 1
+    `diff_risk` flags are highlighted in the header so Layer 2 spotlights them.
     """
     _require_int(max_prompt_chars, "max_prompt_chars", minimum=500)
     norm_patterns = _normalize_risky_path_patterns(risky_path_patterns)
@@ -731,6 +885,22 @@ def build_local_review_prompts(
     if context_note and context_note.strip():
         safe_note = _truncate_text(_escape_untrusted_text(context_note.strip()), 600)
         header_lines.append(f"Context: {safe_note}")
+
+    risk_flags = _extract_diff_risk_flags(diff_risk)
+    if risk_flags:
+        header_lines.append("Layer 1 deterministic risk flags (spotlight these hunks):")
+        for rf in risk_flags[:12]:
+            rf_sev = _one_line(_escape_untrusted_text(str(rf.get("severity") or "medium")), max_chars=16)
+            rf_code = _one_line(_escape_untrusted_text(str(rf.get("code") or "flag")), max_chars=48)
+            rf_path = _one_line(_escape_untrusted_text(str(rf.get("path") or "")), max_chars=160)
+            rf_line = rf.get("line")
+            anchor = (
+                f"{rf_path}:{rf_line}"
+                if (rf_path and isinstance(rf_line, int) and not isinstance(rf_line, bool) and rf_line >= 1)
+                else rf_path
+            )
+            rf_title = _one_line(_escape_untrusted_text(str(rf.get("title") or "")), max_chars=140)
+            header_lines.append(f"- [{rf_sev}] {anchor} ({rf_code}): {rf_title}")
 
     header_lines.append("Changed files:")
     for item in files:
@@ -928,6 +1098,11 @@ def parse_local_review_response(
         path = entry.get("path", "")
         item_summary = entry.get("summary")
         suggestion = entry.get("suggestion", "")
+        raw_line = entry.get("line")
+        line_val: int | None = None
+        if raw_line is not None:
+            if not isinstance(raw_line, bool) and isinstance(raw_line, int) and raw_line >= 1:
+                line_val = raw_line
         if not isinstance(sev, str) or sev.strip().lower() not in VALID_FINDING_SEVERITIES:
             raise LocalReviewParseError(f"findings[{idx}].severity is invalid: {sev!r}.")
         if not isinstance(path, str):
@@ -942,6 +1117,7 @@ def parse_local_review_response(
                 path=_sanitize_finding_path(path),
                 summary=item_summary.strip(),
                 suggestion=suggestion.strip(),
+                line=line_val,
             )
         )
 
@@ -1056,16 +1232,43 @@ def parse_local_review_response(
 # ---------------------------------------------------------------------------
 
 
+def _extract_llm_spotlight_bullets(raw_text: str) -> tuple[str, ...]:
+    """Best-effort extract optional `spotlight_bullets` list from an already-valid JSON reply."""
+    try:
+        parsed = _extract_strict_json_object(raw_text)
+    except LocalReviewParseError:
+        return ()
+    raw_bullets = parsed.get("spotlight_bullets")
+    if not isinstance(raw_bullets, list):
+        return ()
+    out: list[str] = []
+    for item in raw_bullets[:DEFAULT_MAX_SPOTLIGHT_BULLETS]:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return tuple(out)
+
+
 def format_local_review_markdown(result: LocalReviewResult) -> str:
     """Render a compact, scannable Markdown block (<= 5 bullets) for apply review.
 
-    Returns `""` when skipped cleanly (`skipped_policy` or `skipped_unavailable`).
+    Returns `""` when skipped cleanly (`skipped_policy` or legacy `skipped_unavailable`).
+    Renders an honest warning/block notice for `not_ai_reviewed` (NEVER green/approved).
     """
     if not isinstance(result, LocalReviewResult):
         raise ContractValidationError("result must be a LocalReviewResult instance.")
 
     if result.status in ("skipped_policy", "skipped_unavailable"):
         return ""
+    if result.status == "not_ai_reviewed":
+        badge = "blocked · not AI-reviewed" if result.blocked else "not AI-reviewed"
+        lines: list[str] = [f"**Local review** ({badge} · 0 cloud bytes)"]
+        if result.spotlight_bullets:
+            for b in result.spotlight_bullets[:DEFAULT_MAX_MARKDOWN_BULLETS]:
+                lines.append(f"- {_one_line(b, max_chars=180)}")
+        else:
+            detail = _one_line(result.summary or "Local review endpoint unavailable; not AI-reviewed.")
+            lines.append(f"- {detail}")
+        return "\n".join(lines)
     if result.verdict == "skipped" and result.status != "error":
         return ""
 
@@ -1453,20 +1656,27 @@ class LocalReconcilerReviewer:
         context_note: str = "",
         risky_path_patterns: Sequence[str] | None = None,
         bulk_change_threshold: int = DEFAULT_BULK_CHANGE_THRESHOLD,
+        diff_risk: Any = None,
+        require_review: bool = False,
     ) -> LocalReviewResult:
         """Run trigger policy and, if triggered, execute a strictly local review."""
         started = time.monotonic()
+        if not isinstance(require_review, bool):
+            raise ContractValidationError("require_review must be a bool.")
         eff_patterns = (
             self.risky_path_patterns
             if risky_path_patterns is None
             else _normalize_risky_path_patterns(risky_path_patterns)
         )
+        norm_mode = mode.strip().lower() if isinstance(mode, str) else ""
+        is_required = norm_mode == "required" or require_review
 
         triggered, triggers = should_run_local_review(
             files,
             mode=mode,
             risky_path_patterns=eff_patterns,
             bulk_change_threshold=bulk_change_threshold,
+            diff_risk=diff_risk,
         )
         if not triggered:
             return LocalReviewResult(
@@ -1481,6 +1691,8 @@ class LocalReconcilerReviewer:
                 bytes_sent_to_cloud=0,
                 triggers=(),
                 error=None,
+                spotlight_bullets=(),
+                ai_reviewed=False,
             )
 
         system_prompt, user_prompt = build_local_review_prompts(
@@ -1489,6 +1701,7 @@ class LocalReconcilerReviewer:
             context_note=context_note,
             risky_path_patterns=eff_patterns,
             max_prompt_chars=self.max_prompt_chars,
+            diff_risk=diff_risk,
         )
         conflicted_paths = tuple(f.relpath for f in files if f.status == "conflict")
 
@@ -1559,9 +1772,13 @@ class LocalReconcilerReviewer:
                         conflicted_paths=conflicted_paths,
                     )
                 except LocalReviewParseError as exc:
+                    err_bullets = _build_spotlight_bullets(
+                        diff_risk=diff_risk,
+                        fallback="Local review returned malformed output.",
+                    )
                     return LocalReviewResult(
                         status="error",
-                        verdict="skipped",
+                        verdict="blocked" if is_required else "skipped",
                         model=model_name,
                         endpoint_label=endpoint.label,
                         findings=(),
@@ -1571,8 +1788,18 @@ class LocalReconcilerReviewer:
                         bytes_sent_to_cloud=0,
                         triggers=triggers,
                         error=str(exc),
+                        spotlight_bullets=err_bullets,
+                        ai_reviewed=False,
                     )
 
+                llm_bullets = _extract_llm_spotlight_bullets(raw_text)
+                spotlight = _build_spotlight_bullets(
+                    llm_bullets=llm_bullets,
+                    findings=findings,
+                    conflict_resolutions=resolutions,
+                    diff_risk=diff_risk,
+                    fallback=summary,
+                )
                 return LocalReviewResult(
                     status="ok",
                     verdict=verdict,
@@ -1585,6 +1812,8 @@ class LocalReconcilerReviewer:
                     bytes_sent_to_cloud=0,
                     triggers=triggers,
                     error=None,
+                    spotlight_bullets=spotlight,
+                    ai_reviewed=True,
                 )
 
             if endpoint_unreachable:
@@ -1592,23 +1821,53 @@ class LocalReconcilerReviewer:
 
         elapsed_ms = (time.monotonic() - started) * 1000.0
         if not any_endpoint_reachable:
+            if is_required:
+                bullets = _build_spotlight_bullets(
+                    diff_risk=diff_risk,
+                    fallback="Local AI reviewer unavailable; apply blocked because review is required.",
+                )
+                return LocalReviewResult(
+                    status="not_ai_reviewed",
+                    verdict="blocked",
+                    model="",
+                    endpoint_label=last_label,
+                    findings=(),
+                    conflict_resolutions=(),
+                    summary="Local review endpoint unavailable; blocked because AI review is required.",
+                    elapsed_ms=elapsed_ms,
+                    bytes_sent_to_cloud=0,
+                    triggers=triggers,
+                    error=last_error,
+                    spotlight_bullets=bullets,
+                    ai_reviewed=False,
+                )
+            bullets = _build_spotlight_bullets(
+                diff_risk=diff_risk,
+                fallback="Not AI-reviewed: local reviewer endpoint unavailable.",
+            )
             return LocalReviewResult(
-                status="skipped_unavailable",
-                verdict="skipped",
+                status="not_ai_reviewed",
+                verdict="not_reviewed",
                 model="",
                 endpoint_label=last_label,
                 findings=(),
                 conflict_resolutions=(),
-                summary="Local review endpoint unavailable; skipped.",
+                summary="Local review endpoint unavailable; not AI-reviewed.",
                 elapsed_ms=elapsed_ms,
                 bytes_sent_to_cloud=0,
                 triggers=triggers,
                 error=last_error,
+                spotlight_bullets=bullets,
+                ai_reviewed=False,
             )
 
+        err_bullets = _build_spotlight_bullets(
+            diff_risk=diff_risk,
+            fallback="All local review models failed.",
+        )
         return LocalReviewResult(
             status="error",
-            verdict="skipped",
+            verdict="blocked" if is_required else "skipped",
             model=last_model,
             endpoint_label=last_label,
             findings=(),
@@ -1618,6 +1877,8 @@ class LocalReconcilerReviewer:
             bytes_sent_to_cloud=0,
             triggers=triggers,
             error=last_error,
+            spotlight_bullets=err_bullets,
+            ai_reviewed=False,
         )
 
 
@@ -1628,6 +1889,7 @@ __all__ = [
     "DEFAULT_MAX_MARKDOWN_BULLETS",
     "DEFAULT_MAX_PROMPT_CHARS",
     "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_MAX_SPOTLIGHT_BULLETS",
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_RISKY_REVIEW_PATTERNS",
     "DEFAULT_TIMEOUT_S",

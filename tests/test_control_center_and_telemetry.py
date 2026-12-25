@@ -830,7 +830,10 @@ class LocalShieldEventLogTests(unittest.TestCase):
             items = reloaded.snapshot()
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0]["hidden_items"][0]["original"], "Clara Vance")
-            self.assertEqual(items[0]["hidden_items"][1]["original"], "NL91ABNA0417164300")
+            self.assertFalse(items[0]["hidden_items"][0]["is_fingerprint"])
+            self.assertEqual(items[0]["hidden_items"][1]["original"], "NL91••••4300")
+            self.assertTrue(items[0]["hidden_items"][1]["is_fingerprint"])
+            self.assertNotIn("NL91ABNA0417164300", shield_path.read_text(encoding="utf-8"))
 
             # clear() removes vivid items from disk too!
             reloaded.clear()

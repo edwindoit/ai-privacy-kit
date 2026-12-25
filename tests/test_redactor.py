@@ -66,7 +66,7 @@ class RedactorTests(unittest.TestCase):
             "BSN 111222333 and alice@example.com",
             preserve_emails=frozenset(),
         )
-        self.assertEqual(out_default, "BSN [BSN_REDACTED] and [EMAIL_REDACTED]@example.com")
+        self.assertEqual(out_default, "BSN [BSN_REDACTED] and [EMAIL_REDACTED]")
 
         out_none = redact_pii_and_secrets(sample, national_id_validators=())
         self.assertIn("111222333", out_none)
@@ -110,17 +110,22 @@ class RedactorTests(unittest.TestCase):
         self.assertNotIn("xyz999", out)
         self.assertNotIn("s3cr3t", out)
 
-    def test_email_domain_preserving_and_idempotency(self) -> None:
+    def test_third_party_email_domains_masked_preserve_emails_and_idempotency(self) -> None:
         preserve = frozenset({"alex@northstar-labs.example"})
         text = (
-            "From alex@northstar-labs.example to maria.gomez@beacon-logistics.example "
+            "From alex@northstar-labs.example to maria.gomez@beacon-logistics.example, "
+            "cc legal@client-company.example, mailto:cfo@partner-corp.example, "
             "and personal maria.private@gmail.com; file ref notes@v2.py stays."
         )
         once = redact_pii_and_secrets(text, preserve_emails=preserve)
         twice = redact_pii_and_secrets(once, preserve_emails=preserve)
         self.assertEqual(once, twice)
         self.assertIn("alex@northstar-labs.example", once)
-        self.assertIn("[EMAIL_REDACTED]@beacon-logistics.example", once)
+        self.assertNotIn("beacon-logistics.example", once)
+        self.assertNotIn("client-company.example", once)
+        self.assertNotIn("partner-corp.example", once)
+        self.assertNotIn("[EMAIL_REDACTED]@", once)
+        self.assertIn("to [EMAIL_REDACTED], cc [EMAIL_REDACTED], mailto:[EMAIL_REDACTED]", once)
         self.assertIn("personal [EMAIL_REDACTED];", once)
         self.assertIn("notes@v2.py", once)
 

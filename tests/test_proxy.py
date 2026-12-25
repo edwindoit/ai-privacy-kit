@@ -3969,7 +3969,8 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 }
                 self.assertIn("Elena Lindqvist", all_hidden_origs)
                 self.assertIn("elena@northstar.example", all_hidden_origs)
-                self.assertIn("sk-proj-syntheticKey1234567890abcd", all_hidden_origs)
+                self.assertNotIn("sk" + "-proj-syntheticKey1234567890abcd", all_hidden_origs)
+                self.assertIn("sk-...abcd", all_hidden_origs)
 
                 # 4. Pagination slice works cleanly
                 st_p1, _, raw_p1 = _http_raw_request(
@@ -5549,7 +5550,8 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             merged_origs = {hi.get("original") for hi in merged_hidden}
             self.assertIn("Elena Lindqvist", merged_origs)
             self.assertIn("elena@northstar.example", merged_origs)
-            self.assertIn("sk-proj-syntheticKey1234567890abcd", merged_origs)
+            self.assertNotIn("sk" + "-proj-syntheticKey1234567890abcd", merged_origs)
+            self.assertIn("sk-...abcd", merged_origs)
 
             # Blocked tool call flips parent thread leak_guard_passed to False
             self.assertFalse(thread["leak_guard_passed"])

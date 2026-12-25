@@ -298,7 +298,7 @@ class AirlockConfig:
     mode: AirlockMode = "typed_token"
     max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS
     strict_outbound_leak_check: bool = True
-    hard_redact_secrets: bool = False
+    hard_redact_secrets: bool = True
     enable_person_scorer: bool = True
     preserve_code_syntax: bool = False
     disabled_mask_labels: tuple[str, ...] = ()
@@ -2512,12 +2512,474 @@ class _MaskTrieNode:
         self.has_non_boundary_desc: bool = False
 
 
+_MAX_REHYDRATION_WARNINGS = 200
+_HTML_ORACLE_ATTRS: frozenset[str] = frozenset({"href", "src", "action", "formaction"})
+_URL_SCHEME_SLASH_PREFIXES: tuple[str, ...] = ("https://", "http://", "ftp://")
+_URL_SCHEME_COLON_PREFIXES: tuple[str, ...] = ("mailto:", "data:", "javascript:")
+_URL_EXIT_CHARS: frozenset[str] = frozenset(" \t\r\n\v\f\"'`<>{}|")
+_DOUBLE_SLASH_PRE_CHARS: frozenset[str] = frozenset(" \t\r\n([<'\"=,;")
+_DOUBLE_SLASH_ABORT_CHARS: frozenset[str] = frozenset(" \t\r\n\v\f/*\"'`)]}>|")
+
+
+class _RehydrationSinkTracker:
+    """Bounded O(1)-memory state machine blocking Rehydration Oracle sinks across chunk splits.
+
+    Tracks dangerous sink contexts across arbitrary streaming chunk boundaries without
+    holding extra non-token characters:
+      1. URLs (`http://`, `https://`, `ftp://`, `mailto:`, `data:`, `javascript:`, and
+         protocol-relative `//host/...` across userinfo, host, path, query, and fragment).
+      2. Markdown inline link/image targets (`[label](target)`, `![alt](target)`,
+         angle-bracket `(<target>)`) and reference link definitions (`[id]: target`).
+      3. HTML `href=`, `src=`, `action=`, and `formaction=` attributes (single-quoted,
+         double-quoted, or unquoted; case-insensitive; optional whitespace around `=`).
+    """
+
+    __slots__ = (
+        "sink",
+        "sink_attr",
+        "url_paren_depth",
+        "url_bracket_depth",
+        "md_paren_depth",
+        "md_angle_open",
+        "md_seen_non_ws",
+        "md_newline_run",
+        "md_ref_newlines",
+        "tail",
+        "after_double_slash",
+        "at_line_start",
+        "lead_spaces",
+        "md_ref_state",
+        "md_ref_label_len",
+        "word_buf",
+        "word_boundary_ok",
+        "pending_html_attr",
+        "prev_ch",
+    )
+
+    def __init__(self) -> None:
+        self.sink: str = "none"
+        self.sink_attr: str = ""
+        self.url_paren_depth: int = 0
+        self.url_bracket_depth: int = 0
+        self.md_paren_depth: int = 0
+        self.md_angle_open: bool = False
+        self.md_seen_non_ws: bool = False
+        self.md_newline_run: int = 0
+        self.md_ref_newlines: int = 0
+        self.tail: str = ""
+        self.after_double_slash: bool = False
+        self.at_line_start: bool = True
+        self.lead_spaces: int = 0
+        self.md_ref_state: str = "idle"
+        self.md_ref_label_len: int = 0
+        self.word_buf: str = ""
+        self.word_boundary_ok: bool = True
+        self.pending_html_attr: str = ""
+        self.prev_ch: str = ""
+
+    def active_sink_for_token(self) -> str | None:
+        """Return canonical sink label if a mask token at the current position must stay literal."""
+        if self.sink == "none":
+            if self.after_double_slash:
+                self.after_double_slash = False
+                self.sink = "url"
+                self.url_paren_depth = 0
+                self.url_bracket_depth = 0
+                return "url"
+            return None
+        if self.sink == "url":
+            return "url"
+        if self.sink == "md_target":
+            self.md_seen_non_ws = True
+            self.md_newline_run = 0
+            return "markdown_link"
+        if self.sink == "md_ref_pre_target":
+            self.sink = "md_ref_target"
+            return "markdown_ref_link"
+        if self.sink in ("md_ref_target", "md_ref_angle_target"):
+            return "markdown_ref_link"
+        if self.sink == "html_attr_eq":
+            self.sink = "html_attr_unquoted"
+            return f"html_{self.sink_attr or 'attr'}"
+        if self.sink in ("html_attr_dq", "html_attr_sq", "html_attr_unquoted"):
+            return f"html_{self.sink_attr or 'attr'}"
+        return None
+
+    def consume_token(self, emitted_text: str) -> None:
+        """Advance auxiliary state past a matched mask token without letting `<`/`>` alter sinks."""
+        self.after_double_slash = False
+        self.at_line_start = False
+        self.lead_spaces = 0
+        self.md_ref_state = "idle"
+        self.md_ref_label_len = 0
+        self.word_buf = ""
+        self.word_boundary_ok = True
+        self.pending_html_attr = ""
+        self.tail = (self.tail + "\x00")[-16:]
+        if emitted_text:
+            self.prev_ch = emitted_text[-1]
+
+    def _reset_inline_recognizers(self) -> None:
+        self.after_double_slash = False
+        self.word_buf = ""
+        self.word_boundary_ok = True
+        self.pending_html_attr = ""
+
+    def feed_char(self, ch: str) -> None:
+        """Advance sink-context state machine for one non-token character."""
+        prev = self.prev_ch
+        new_tail = (self.tail + ch)[-16:]
+
+        if self.sink == "html_attr_eq":
+            if ch in " \t\r\n":
+                pass
+            elif ch == '"':
+                self.sink = "html_attr_dq"
+            elif ch == "'":
+                self.sink = "html_attr_sq"
+            elif ch == ">":
+                self.sink = "none"
+                self.sink_attr = ""
+                self._reset_inline_recognizers()
+            else:
+                self.sink = "html_attr_unquoted"
+            if ch == "\n":
+                self.at_line_start = True
+                self.lead_spaces = 0
+                self.md_ref_state = "idle"
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "html_attr_dq":
+            if ch == '"':
+                self.sink = "none"
+                self.sink_attr = ""
+                self._reset_inline_recognizers()
+            if ch == "\n":
+                self.at_line_start = True
+                self.lead_spaces = 0
+                self.md_ref_state = "idle"
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "html_attr_sq":
+            if ch == "'":
+                self.sink = "none"
+                self.sink_attr = ""
+                self._reset_inline_recognizers()
+            if ch == "\n":
+                self.at_line_start = True
+                self.lead_spaces = 0
+                self.md_ref_state = "idle"
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "html_attr_unquoted":
+            if ch in " \t\r\n>\"'":
+                self.sink = "none"
+                self.sink_attr = ""
+                self._reset_inline_recognizers()
+            if ch == "\n":
+                self.at_line_start = True
+                self.lead_spaces = 0
+                self.md_ref_state = "idle"
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "md_target":
+            if ch == "\n":
+                self.md_angle_open = False
+                self.md_newline_run += 1
+                self.at_line_start = True
+                self.lead_spaces = 0
+                self.md_ref_state = "idle"
+                if self.md_newline_run >= 2:
+                    self.sink = "none"
+                    self.md_paren_depth = 0
+                    self.md_newline_run = 0
+                    self._reset_inline_recognizers()
+            elif ch == "\r":
+                pass
+            else:
+                self.at_line_start = False
+                if ch not in " \t":
+                    self.md_newline_run = 0
+                if self.md_angle_open:
+                    if ch == ">":
+                        self.md_angle_open = False
+                elif not self.md_seen_non_ws:
+                    if ch in " \t":
+                        pass
+                    elif ch == "<":
+                        self.md_angle_open = True
+                        self.md_seen_non_ws = True
+                    elif ch == ")":
+                        self.md_paren_depth -= 1
+                        if self.md_paren_depth <= 0:
+                            self.sink = "none"
+                            self.md_paren_depth = 0
+                            self._reset_inline_recognizers()
+                    elif ch == "(":
+                        self.md_seen_non_ws = True
+                        self.md_paren_depth += 1
+                    else:
+                        self.md_seen_non_ws = True
+                else:
+                    if ch == "(":
+                        self.md_paren_depth += 1
+                    elif ch == ")":
+                        self.md_paren_depth -= 1
+                        if self.md_paren_depth <= 0:
+                            self.sink = "none"
+                            self.md_paren_depth = 0
+                            self._reset_inline_recognizers()
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "md_ref_pre_target":
+            if ch in " \t\r":
+                pass
+            elif ch == "\n":
+                self.md_ref_newlines += 1
+                if self.md_ref_newlines > 1:
+                    self.sink = "none"
+                    self.at_line_start = True
+                    self.lead_spaces = 0
+                    self.md_ref_state = "idle"
+                    self._reset_inline_recognizers()
+            elif ch == "<":
+                self.sink = "md_ref_angle_target"
+                self.at_line_start = False
+            else:
+                self.sink = "md_ref_target"
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "md_ref_angle_target":
+            if ch == ">" or ch == "\n":
+                self.sink = "none"
+                self._reset_inline_recognizers()
+                if ch == "\n":
+                    self.at_line_start = True
+                    self.lead_spaces = 0
+                    self.md_ref_state = "idle"
+                else:
+                    self.at_line_start = False
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "md_ref_target":
+            if ch in " \t\r\n":
+                self.sink = "none"
+                self._reset_inline_recognizers()
+                if ch == "\n":
+                    self.at_line_start = True
+                    self.lead_spaces = 0
+                    self.md_ref_state = "idle"
+                else:
+                    self.at_line_start = False
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        if self.sink == "url":
+            if ch == "(":
+                self.url_paren_depth += 1
+                self.at_line_start = False
+            elif ch == ")":
+                if self.url_paren_depth > 0:
+                    self.url_paren_depth -= 1
+                else:
+                    self.sink = "none"
+                    self.url_paren_depth = 0
+                    self.url_bracket_depth = 0
+                    self._reset_inline_recognizers()
+                self.at_line_start = False
+            elif ch == "[":
+                self.url_bracket_depth += 1
+                self.at_line_start = False
+            elif ch == "]":
+                if self.url_bracket_depth > 0:
+                    self.url_bracket_depth -= 1
+                else:
+                    self.sink = "none"
+                    self.url_paren_depth = 0
+                    self.url_bracket_depth = 0
+                    self._reset_inline_recognizers()
+                self.at_line_start = False
+            elif ch in _URL_EXIT_CHARS:
+                self.sink = "none"
+                self.url_paren_depth = 0
+                self.url_bracket_depth = 0
+                self._reset_inline_recognizers()
+                if ch == "\n":
+                    self.at_line_start = True
+                    self.lead_spaces = 0
+                    self.md_ref_state = "idle"
+                else:
+                    self.at_line_start = False
+            else:
+                self.at_line_start = False
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        # --- self.sink == "none" ---
+        # 1. Protocol-relative URL continuation immediately after `//`.
+        if self.after_double_slash:
+            self.after_double_slash = False
+            if ch not in _DOUBLE_SLASH_ABORT_CHARS:
+                self.sink = "url"
+                self.url_paren_depth = 0
+                self.url_bracket_depth = 0
+                self.at_line_start = False
+                self.md_ref_state = "idle"
+                self._reset_inline_recognizers()
+                self.tail = new_tail
+                self.prev_ch = ch
+                return
+
+        # 2. Markdown inline link/image target `](...)` (including `[label](<target>)`).
+        if prev == "]" and ch == "(":
+            self.sink = "md_target"
+            self.md_paren_depth = 1
+            self.md_angle_open = False
+            self.md_seen_non_ws = False
+            self.md_newline_run = 0
+            self.at_line_start = False
+            self.md_ref_state = "idle"
+            self._reset_inline_recognizers()
+            self.tail = new_tail
+            self.prev_ch = ch
+            return
+
+        # 3. Markdown reference link definition `^[ ]{0,3}[id]: target`.
+        if self.md_ref_state == "after_bracket":
+            if ch == ":":
+                self.sink = "md_ref_pre_target"
+                self.md_ref_newlines = 0
+                self.md_ref_state = "idle"
+                self.at_line_start = False
+                self._reset_inline_recognizers()
+                self.tail = new_tail
+                self.prev_ch = ch
+                return
+            self.md_ref_state = "idle"
+        elif self.md_ref_state == "in_label":
+            if ch == "]":
+                self.md_ref_state = "after_bracket" if self.md_ref_label_len > 0 else "idle"
+            elif ch in "\r\n[" or self.md_ref_label_len >= 256:
+                self.md_ref_state = "idle"
+            else:
+                self.md_ref_label_len += 1
+        elif self.at_line_start:
+            if ch == " " and self.lead_spaces < 3:
+                self.lead_spaces += 1
+            elif ch == "[":
+                self.md_ref_state = "in_label"
+                self.md_ref_label_len = 0
+                self.at_line_start = False
+            elif ch == "\n":
+                self.lead_spaces = 0
+            elif ch == "\r":
+                pass
+            else:
+                self.at_line_start = False
+
+        if ch == "\n":
+            self.at_line_start = True
+            self.lead_spaces = 0
+            self.md_ref_state = "idle"
+
+        # 4. HTML href=/src=/action=/formaction= attribute recognizer (whitespace around `=`).
+        if ch.isalpha():
+            if not self.word_buf:
+                self.word_boundary_ok = not (prev.isalnum() or prev in "_-")
+            if len(self.word_buf) < 16:
+                self.word_buf += ch.lower()
+            self.pending_html_attr = ""
+        else:
+            if self.word_buf:
+                if self.word_boundary_ok and self.word_buf in _HTML_ORACLE_ATTRS:
+                    self.pending_html_attr = self.word_buf
+                else:
+                    self.pending_html_attr = ""
+                self.word_buf = ""
+                self.word_boundary_ok = True
+            if self.pending_html_attr:
+                if ch == "=":
+                    self.sink = "html_attr_eq"
+                    self.sink_attr = self.pending_html_attr
+                    self.pending_html_attr = ""
+                    self.tail = new_tail
+                    self.prev_ch = ch
+                    return
+                if ch not in " \t\r\n":
+                    self.pending_html_attr = ""
+
+        # 5. URL scheme prefixes & protocol-relative `//`.
+        low_tail = new_tail.lower()
+        entered_url = False
+        for scheme in _URL_SCHEME_SLASH_PREFIXES:
+            if low_tail.endswith(scheme):
+                b_idx = len(low_tail) - len(scheme) - 1
+                b_ch = low_tail[b_idx] if b_idx >= 0 else ""
+                if not b_ch or not (b_ch.isalnum() or b_ch == "_"):
+                    entered_url = True
+                    break
+        if not entered_url:
+            for scheme in _URL_SCHEME_COLON_PREFIXES:
+                if low_tail.endswith(scheme):
+                    b_idx = len(low_tail) - len(scheme) - 1
+                    b_ch = low_tail[b_idx] if b_idx >= 0 else ""
+                    if not b_ch or not (b_ch.isalnum() or b_ch == "_"):
+                        entered_url = True
+                        break
+        if entered_url:
+            self.sink = "url"
+            self.url_paren_depth = 0
+            self.url_bracket_depth = 0
+            self._reset_inline_recognizers()
+        elif ch == "/" and prev == "/":
+            before_slash = self.tail[-2] if len(self.tail) >= 2 else ""
+            if not before_slash or before_slash in _DOUBLE_SLASH_PRE_CHARS:
+                self.after_double_slash = True
+
+        self.tail = new_tail
+        self.prev_ch = ch
+
+
 class StreamRehydrator:
     """Incremental exact-match streaming re-hydrator with Trie-based bounded holdback.
 
     Buffers ambiguous prefix tails across chunk boundaries so tokens split as
     ``"<<PER"`` + ``"SON_a7f2c1_1>>"`` at any character boundary are always
     re-hydrated cleanly without mid-stream partial flushes or quadratic prefix memory.
+
+    Enforces Rehydration Oracle defense across arbitrary chunk splits: placeholders
+    inside URLs, Markdown link/image targets (including reference link definitions),
+    and HTML `href=`/`src=`/`action=`/`formaction=` attributes are left un-restored
+    with structured warnings recorded.
     """
 
     def __init__(
@@ -2526,6 +2988,7 @@ class StreamRehydrator:
         *,
         max_holdback_chars: int = DEFAULT_MAX_HOLDBACK_CHARS,
         exclude_masks: Iterable[str] = (),
+        on_oracle_block: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         if max_holdback_chars < 1:
             raise ValueError("max_holdback_chars must be >= 1.")
@@ -2561,6 +3024,10 @@ class StreamRehydrator:
         self._prev_char: str = ""
         self._finished: bool = False
         self._aborted: bool = False
+        self._sink_tracker = _RehydrationSinkTracker()
+        self._rehydration_oracle_blocked_count: int = 0
+        self._rehydration_warnings: list[dict[str, Any]] = []
+        self._on_oracle_block = on_oracle_block
 
     @property
     def session_id(self) -> str:
@@ -2577,6 +3044,27 @@ class StreamRehydrator:
     @property
     def pending_buffer_len(self) -> int:
         return len(self._buf)
+
+    @property
+    def rehydration_oracle_blocked_count(self) -> int:
+        return self._rehydration_oracle_blocked_count
+
+    @property
+    def rehydration_warnings(self) -> tuple[dict[str, Any], ...]:
+        return tuple(dict(w) for w in self._rehydration_warnings)
+
+    def _record_oracle_block(self, sink: str, token: str) -> None:
+        self._rehydration_oracle_blocked_count += 1
+        warning: dict[str, Any] = {
+            "code": "rehydration_oracle_blocked",
+            "sink": sink,
+            "token": token,
+            "message": f"Blocked rehydration of placeholder {token} inside dangerous {sink} sink.",
+        }
+        if len(self._rehydration_warnings) < _MAX_REHYDRATION_WARNINGS:
+            self._rehydration_warnings.append(warning)
+        if self._on_oracle_block is not None:
+            self._on_oracle_block(dict(warning))
 
     def _left_boundary_ok(self, key: str, prev_ch: str) -> bool:
         if not _needs_word_boundary(key):
@@ -2610,6 +3098,7 @@ class StreamRehydrator:
             return buf
 
         root = self._trie_root
+        tracker = self._sink_tracker
         out: list[str] = []
         i = 0
         prev_ch = self._prev_char
@@ -2619,6 +3108,7 @@ class StreamRehydrator:
             node = root.children.get(ch)
             if node is None:
                 out.append(ch)
+                tracker.feed_char(ch)
                 prev_ch = ch
                 i += 1
                 continue
@@ -2653,14 +3143,23 @@ class StreamRehydrator:
                     break
 
             if longest_match is not None:
-                replacement = self._mask_to_real[longest_match]
-                out.append(replacement)
-                if replacement:
-                    prev_ch = replacement[-1]
+                active_sink = tracker.active_sink_for_token()
+                if active_sink is not None:
+                    self._record_oracle_block(active_sink, longest_match)
+                    out.append(longest_match)
+                    tracker.consume_token(longest_match)
+                    prev_ch = longest_match[-1]
+                else:
+                    replacement = self._mask_to_real[longest_match]
+                    out.append(replacement)
+                    tracker.consume_token(replacement)
+                    if replacement:
+                        prev_ch = replacement[-1]
                 i += len(longest_match)
                 continue
 
             out.append(ch)
+            tracker.feed_char(ch)
             prev_ch = ch
             i += 1
 
@@ -2689,6 +3188,10 @@ class StreamRehydrator:
         self._buf = ""
         self._finished = True
         return emitted
+
+    def flush(self) -> str:
+        """Alias for ``finish()`` for streaming callers."""
+        return self.finish()
 
     def finish_ok(self) -> str:
         """Alias for ``finish()`` matching the v2 architecture spec."""
@@ -2760,6 +3263,24 @@ class AirlockSession:
         self._vault_word_index: dict[str, list[str]] = {}
         self._vault_fallback_entries: list[str] = []
         self._vault_pat_cache: dict[str, re.Pattern[str]] = {}
+        self._rehydration_oracle_blocked_count: int = 0
+        self._rehydration_warnings: list[dict[str, Any]] = []
+
+    @property
+    def rehydration_oracle_blocked_count(self) -> int:
+        with self._lock:
+            return self._rehydration_oracle_blocked_count
+
+    @property
+    def rehydration_warnings(self) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(dict(w) for w in self._rehydration_warnings)
+
+    def _on_rehydration_oracle_block(self, warning: dict[str, Any]) -> None:
+        with self._lock:
+            self._rehydration_oracle_blocked_count += 1
+            if len(self._rehydration_warnings) < _MAX_REHYDRATION_WARNINGS:
+                self._rehydration_warnings.append(dict(warning))
 
     def _sync_vault_token_index(self) -> None:
         with self._lock:
@@ -3204,6 +3725,7 @@ class AirlockSession:
         return StreamRehydrator(
             self.vault,
             max_holdback_chars=self.config.max_holdback_chars,
+            on_oracle_block=self._on_rehydration_oracle_block,
         )
 
     def rehydrate(self, text: str) -> str:

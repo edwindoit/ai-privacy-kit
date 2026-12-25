@@ -3342,11 +3342,11 @@ def _is_review_blocked(review_res: Any) -> bool:
         return False
     status = str(getattr(review_res, "status", "") or "").strip().lower()
     verdict = str(getattr(review_res, "verdict", "") or "").strip().lower()
-    if verdict in ("blockers", "block") or status == "error":
+    if verdict in ("blockers", "block", "blocked") or status == "error":
         return True
-    if status not in ("ok", "skipped_policy", "skipped_unavailable"):
+    if status not in ("ok", "skipped_policy", "skipped_unavailable", "not_ai_reviewed"):
         return True
-    if verdict not in ("clean", "warnings", "skipped"):
+    if verdict not in ("clean", "warnings", "skipped", "not_reviewed"):
         return True
     return False
 

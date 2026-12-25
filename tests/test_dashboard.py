@@ -876,7 +876,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         words = dict(re.findall(r'(\w+): "([^"]+)"', block))
         self.assertEqual(words, {
             "blood_dosage": "Blood panel / dosage", "clinical_terms": "Health terms", "iban": "Bank account (IBAN)", "national_id": "National ID (BSN)",
-            "payment_card": "Payment card", "tax_finance": "Tax & finance", "hard_secret": "Secret / key pattern", "legal_hr": "Legal & HR",
+            "payment_card": "Payment card", "tax_finance": "Tax & finance", "hard_secret": "Secret / key pattern",
+            "hard_floor_secret_blocked": "Secret / ID / card (locked)", "legal_hr": "Legal & HR",
             "personal_note": "Personal / diary", "strict_folder": "Sensitive folder", "explicit_strict_tag": "Tagged STRICT",
             "manual_sensitive": "Marked by you", "sensitive_content": "Sensitive content",
         })
@@ -2065,9 +2066,11 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(hidden_by_orig[raw_name]["action"], "masked")
                 self.assertIn(raw_email, hidden_by_orig)
                 self.assertEqual(hidden_by_orig[raw_email]["action"], "masked")
-                self.assertIn(raw_secret, hidden_by_orig)
-                self.assertEqual(hidden_by_orig[raw_secret]["action"], "stripped")
-                self.assertEqual(hidden_by_orig[raw_secret]["placeholder"], "[SECRET_REDACTED]")
+                self.assertNotIn(raw_secret, hidden_by_orig)
+                self.assertIn("sk-...abcd", hidden_by_orig)
+                self.assertTrue(hidden_by_orig["sk-...abcd"]["is_fingerprint"])
+                self.assertEqual(hidden_by_orig["sk-...abcd"]["action"], "stripped")
+                self.assertEqual(hidden_by_orig["sk-...abcd"]["placeholder"], "[SECRET_REDACTED]")
 
                 # Live /dashboard embeds shield_events for the authenticated local page.
                 st_dash, _, body_dash = _http_call(srv, "GET", "/dashboard")

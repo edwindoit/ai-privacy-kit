@@ -101,7 +101,9 @@ class GatewayEndToEndTests(unittest.TestCase):
             self.assertIn("[PHONE_REDACTED]", combined)
             self.assertIn("[BSN_REDACTED]", combined)
             self.assertIn("[CARD_REDACTED]", combined)
-            self.assertIn("[EMAIL_REDACTED]@beacon-logistics.example", combined)
+            self.assertIn("[EMAIL_REDACTED]", combined)
+            self.assertNotIn("[EMAIL_REDACTED]@", combined)
+            self.assertNotIn("@beacon-logistics.example", combined)
 
     def test_mode_b_work_query_and_privacy_negative_control(self) -> None:
         cfg = load_config(EXAMPLE_CONFIG)

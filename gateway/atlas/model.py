@@ -747,6 +747,30 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Requires pre-synced masked mirror(s) via `mirror onboard` or `mirror sync`"],
     },
     {
+        "id": "core/diff_risk.py",
+        "rel_path": "core/diff_risk.py",
+        "name": "Layer 1 Deterministic Diff Risk Scanner ($0)",
+        "layer": "vault_airlock",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Zero-dependency, zero-cost Layer 1 deterministic diff risk scanner that always runs on "
+            "staged Masked Mirror diffs before apply or Layer 2 AI review. Flags risky build/hook/"
+            "CI/shell/MCP/plist/manifest files, newly added exec/network/obfuscation primitives, "
+            "external URLs or non-loopback IPs, new manifest dependencies, downgraded `sensitivity: strict` "
+            "frontmatter, and any diff hunk touching `[SECRET_REDACTED]` or `[LOCAL_PATH_REDACTED]` lines."
+        ),
+        "inputs": ["Staged or reconciled file diffs (`DiffRiskEntry`, `MirrorFileDiff`, or unified diffs)"],
+        "outputs": ["`DiffRiskReport` (`clean`, `risk_level`, `flag_count`, line-anchored `DiffRiskFlag`s, sanitized snippets)"],
+        "guarantees": [
+            "100% deterministic stdlib-only scan with zero network calls and zero cloud bytes",
+            "Scrubs secrets, auth tokens, IBANs, national IDs, cards, and emails out of every emitted snippet",
+            "Automatically attached to `inspect_mirror_diff()` reports and forwarded into Layer 2 reconciler review prompts",
+        ],
+        "caveats": ["Deterministic static heuristic; complements (does not replace) semantic Layer 2 review"],
+    },
+    {
         "id": "core/reconciler_review.py",
         "rel_path": "core/reconciler_review.py",
         "name": "Local Reconciler Review Agent (0 Cloud Bytes)",
@@ -771,8 +795,8 @@ COMPONENTS: list[dict[str, Any]] = [
         ],
         "guarantees": [
             "Enforces `validate_local_endpoint_url(..., allow_tailscale=...)` and `build_safe_opener()` before any network I/O; zero cloud bytes ever leave the machine",
-            "Fast TCP reachability probe (`connect_probe_s=1.0`) degrades cleanly to `status='skipped_unavailable'` without hanging when local models are offline",
-            "Escapes `<untrusted_file_diff>` breakout tags and rejects any proposed `conflict_resolution` targeting a non-conflicted file or containing stray `<<...>>` / `[..._REDACTED]` markers",
+            "Fast TCP reachability probe (`connect_probe_s=1.0`) surfaces honest `status='not_ai_reviewed'` (`verdict='not_reviewed'` in auto mode, fail-closed `verdict='blocked'` in required mode) without hanging when local models are offline",
+            "Escapes `<untrusted_file_diff>` breakout tags, forwards Layer 1 `diff_risk` flags for `path:line` spotlight bullets, and rejects any proposed `conflict_resolution` targeting a non-conflicted file or containing stray `<<...>>` / `[..._REDACTED]` markers",
         ],
         "caveats": ["Requires a reachable local OpenAI-compatible model endpoint; skips cleanly when unavailable"],
     },

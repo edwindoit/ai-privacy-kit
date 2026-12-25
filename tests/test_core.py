@@ -74,6 +74,7 @@ CORE_DIR = Path(core.__file__).resolve().parent
 TRACK_A_MODULES = (
     "__init__",
     "contracts",
+    "diff_risk",
     "egress",
     "router",
     "schema_exec",
@@ -99,13 +100,14 @@ class CoreDagAndPurityTests(unittest.TestCase):
     def test_core_modules_form_strict_acyclic_dag(self) -> None:
         allowed_internal_deps: dict[str, set[str]] = {
             "contracts": set(),
+            "diff_risk": set(),
             "egress": {"contracts"},
             "keystore": {"contracts", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
-            "masked_mirror": {"airlock", "contracts", "entity_seeder", "keystore", "telemetry", "vault_index"},
+            "masked_mirror": {"airlock", "contracts", "diff_risk", "entity_seeder", "keystore", "telemetry", "vault_index"},
             "privacy_mcp": {
                 "airlock",
                 "contracts",
@@ -118,7 +120,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "vision_reader",
                 "web_search",
             },
-            "reconciler_review": {"contracts", "egress", "vault_index"},
+            "reconciler_review": {"contracts", "diff_risk", "egress", "vault_index"},
             "rules_inheritance": {"airlock", "contracts", "masked_mirror", "telemetry"},
             "sandbox_agent": {
                 "airlock",
@@ -142,6 +144,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "control_center",
                 "dashboard",
                 "desktop_agent",
+                "diff_risk",
                 "egress",
                 "entity_seeder",
                 "keystore",

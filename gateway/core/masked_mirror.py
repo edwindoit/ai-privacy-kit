@@ -79,6 +79,11 @@ from .contracts import (
     SensitivityLevel,
     normalize_sensitivity,
 )
+from .diff_risk import (
+    DiffRiskEntry,
+    DiffRiskReport,
+    scan_diff_risks,
+)
 from .entity_seeder import (
     EntitySeedManager,
     EntitySeederError,
@@ -347,6 +352,7 @@ _STRICT_FILENAME_TOKENS: frozenset[str] = (
 # NEVER include raw file text, matched substrings, or PII in reason values.
 SENSITIVE_REASON_LABELS: dict[str, str] = {
     "hard_secret": "API key / private key / secret file",
+    "hard_floor_secret_blocked": "Hard-Floor secret, IBAN, national ID, or payment card (locked)",
     "iban": "Bank account / IBAN",
     "national_id": "National ID / BSN / SSN",
     "payment_card": "Payment card",
@@ -1046,9 +1052,11 @@ class MirrorDiffReport:
     strict_blocked_count: int = 0
     unresolved_placeholder_count: int = 0
     warnings: tuple[str, ...] = ()
+    diff_risk: DiffRiskReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Metadata-only summary safe for audit/status logs (zero raw PII)."""
+        path_map = {f.real_relpath: f.mirror_relpath for f in self.files}
         return {
             "project_id": self.project_id,
             "base_commit_sha": self.base_commit_sha,
@@ -1060,6 +1068,11 @@ class MirrorDiffReport:
             "strict_blocked_count": self.strict_blocked_count,
             "unresolved_placeholder_count": self.unresolved_placeholder_count,
             "warnings": [sanitize_audit_text(w) for w in self.warnings],
+            "diff_risk": (
+                self.diff_risk.to_audit_dict(path_map=path_map)
+                if self.diff_risk is not None
+                else None
+            ),
         }
 
 
@@ -2391,6 +2404,18 @@ def hard_redact_mirror_text(
     out = _redact_unquoted_local_paths(out, _WINDOWS_PATH_RE, counts)
 
     return out, counts
+
+
+def _has_hard_floor_secret_or_id(raw_text: str) -> bool:
+    """Return True if `raw_text` contains any Hard-Floor secret, IBAN, BSN/SSN, or payment card.
+
+    Files containing these Hard-Floor items MUST NEVER be copied into a regular Frontier
+    vault mirror — even if explicitly listed in `strict_allowlist` ("Mark Normal").
+    """
+    if not raw_text:
+        return False
+    _, counts = hard_redact_mirror_text(raw_text, preserve_code_syntax=False)
+    return any(counts.get(lbl, 0) > 0 for lbl in _AIRLOCK_HARD_FLOOR_LABELS)
 
 
 # ---------------------------------------------------------------------------
@@ -4899,9 +4924,11 @@ def sync_project_mirror(
         raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
         # Vault profile sensitivity classification & STRICT exclusion handling.
-        # Check hard-locked secret/credential files UNCONDITIONALLY before sensitivity checks
-        # so hard-locked files can never be downgraded or bypassed via strict_allowlist.
+        # Check hard-locked secret/credential files AND Hard-Floor content (secrets, IBANs,
+        # BSNs/SSNs, payment cards) UNCONDITIONALLY before sensitivity or allowlist checks
+        # so Hard-Floor files can NEVER be copied into a regular Frontier mirror.
         is_hard_locked = False
+        has_hard_floor_content = False
         strict_reason = ""
         manual_override: Literal["sensitive", "normal", "none"] = "none"
         if config.profile == "vault":
@@ -4911,7 +4938,11 @@ def sync_project_mirror(
                 src_path=src_path,
                 source_root=config.source_root,
             )
-            if is_hard_locked:
+            has_hard_floor_content = _has_hard_floor_secret_or_id(raw_text)
+            if has_hard_floor_content:
+                sensitivity = SensitivityLevel.STRICT
+                strict_reason = "hard_floor_secret_blocked"
+            elif is_hard_locked:
                 sensitivity = SensitivityLevel.STRICT
                 strict_reason = "hard_secret"
             else:
@@ -4931,13 +4962,16 @@ def sync_project_mirror(
             sensitivity = SensitivityLevel.MEDIUM
 
         is_strict_allowlisted = False
-        if (
-            config.profile == "vault"
-            and (is_hard_locked or sensitivity == SensitivityLevel.STRICT)
-            and config.exclude_strict
+        if config.profile == "vault" and (
+            is_hard_locked or has_hard_floor_content or sensitivity == SensitivityLevel.STRICT
         ):
-            if not is_hard_locked and manual_override == "normal":
-                is_strict_allowlisted = True
+            eligible_for_soft_override = (
+                not is_hard_locked
+                and not has_hard_floor_content
+                and (manual_override == "normal" or not config.exclude_strict)
+            )
+            if eligible_for_soft_override:
+                is_strict_allowlisted = manual_override == "normal"
             else:
                 strict_excluded_count += 1
                 if config.strict_stub_text:
@@ -5278,6 +5312,7 @@ def inspect_mirror_diff(
     raw_changes = _collect_mirror_changes(config.mirror_root, base_ref)
 
     file_diffs: list[MirrorFileDiff] = []
+    risk_entries: list[DiffRiskEntry] = []
     ignored_live: list[str] = []
     report_warnings: list[str] = []
     conflict_count = 0
@@ -5372,6 +5407,9 @@ def inspect_mirror_diff(
         unresolved: tuple[str, ...] = ()
         mir_mode: int | None = None
         mir_bytes_raw: bytes = b""
+        mir_text_for_risk: str | None = None
+        base_mir_text_for_risk: str | None = None
+        touched_redacted_for_risk = False
 
         def _unmask_fragment(fragment: str) -> str:
             if config.profile == "vault":
@@ -5391,12 +5429,14 @@ def inspect_mirror_diff(
                 mir_text = mir_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise MirrorConflictError(f"Mirror file {clean_mir!r} is not valid UTF-8.") from exc
+            mir_text_for_risk = mir_text
 
             base_mir_text = (
                 _git_show_file(config.mirror_root, base_ref, clean_mir)
                 if (status == "modified" and real_exists)
                 else None
             )
+            base_mir_text_for_risk = base_mir_text
 
             if base_mir_text is not None:
                 base_lines = base_mir_text.splitlines(keepends=True)
@@ -5458,6 +5498,8 @@ def inspect_mirror_diff(
                     unresolved = _find_unresolved_placeholders(
                         "".join(changed_unmasked_parts), store.session_nonce
                     )
+                    if touched_redacted:
+                        touched_redacted_for_risk = True
                     if touched_redacted and not conflict:
                         conflict = True
                         conflict_reason = "ambiguous_redacted_region_edited"
@@ -5544,11 +5586,38 @@ def inspect_mirror_diff(
                 file_mode=computed_file_mode,
             )
         )
+        risk_entries.append(
+            DiffRiskEntry(
+                path=real_rel,
+                unified_diff=diff_text,
+                old_content=real_before_text if real_exists else None,
+                new_content=after_text if status != "deleted" else None,
+                status=status,
+            )
+        )
+        if touched_redacted_for_risk and base_mir_text_for_risk is not None and mir_text_for_risk is not None:
+            mir_diff_text = "".join(
+                difflib.unified_diff(
+                    base_mir_text_for_risk.splitlines(keepends=True),
+                    mir_text_for_risk.splitlines(keepends=True),
+                    fromfile=f"a/{real_rel}",
+                    tofile=f"b/{real_rel}",
+                )
+            )
+            risk_entries.append(
+                DiffRiskEntry(
+                    path=real_rel,
+                    unified_diff=mir_diff_text,
+                    status=status,
+                )
+            )
 
     if ignored_live:
         report_warnings.append(
             f"Ignored {len(ignored_live)} read-only _live/ file edit(s); _live/ never writes back to source."
         )
+
+    diff_risk_report = scan_diff_risks(risk_entries)
 
     return MirrorDiffReport(
         project_id=config.project_id,
@@ -5560,6 +5629,7 @@ def inspect_mirror_diff(
         strict_blocked_count=strict_blocked_count,
         unresolved_placeholder_count=unresolved_count,
         warnings=tuple(report_warnings),
+        diff_risk=diff_risk_report,
     )
 
 
@@ -5843,24 +5913,26 @@ def build_seatbelt_sandbox_profile(
     *,
     source_root: Path | str | None = None,
     deny_paths: Sequence[Path | str] = (),
-    allow_network: bool = True,
+    allow_network: bool = False,
     temp_dir: Path | str | None = None,
 ) -> str:
-    """Build a macOS Seatbelt `(version 1)` profile isolating a command to `mirror_root`.
+    """Build a strict `(deny default)` macOS Seatbelt `(version 1)` profile isolating a command to `mirror_root`.
 
     In macOS Seatbelt, the **last matching rule wins**:
-    1. `(allow default)` is immediately locked down with kernel-level default-deny IPC
-       (`(deny appleevent-send)`, `(deny lsopen)`, `(deny mach-lookup)` allowing only
-       `com.apple.system.logger`), `(deny process-info*)` (allowing only self pidinfo/
-       setcontrol), `(deny sysctl-read (sysctl-name-prefix "kern.proc"))`,
-       `(deny ipc-posix-shm* ipc-sysv*)`, optional `(deny network*)` when
-       `allow_network=False`, and `(deny file-read* file-write*)`.
-    2. Explicit minimal read-only system runtime paths (`/System`, `/usr`, `/bin`, `/sbin`,
-       `/Library/Frameworks`, `/Library/Apple`, `/Library/Developer/CommandLineTools`,
-       `/opt/homebrew` minus `etc`/`var`, explicit `/private/etc` literals without
-       `/etc/hosts`, explicit `/private/var/db/{timezone,dyld,xcode_select_link}`,
-       `/private/var/select`, `/dev`) and pseudo-device writes allow macOS binaries,
-       Python, unittest, and git to run offline without exposing host config or user data.
+    1. Starts with `(deny default)` (fail-closed kernel baseline) with minimal explicit
+       allowlists for process exec/fork/same-sandbox signal, self process-info, JIT
+       (`dynamic-code-generation` for Node/V8), `com.apple.system.logger` Mach lookup,
+       pseudo-device `file-ioctl`, and non-identifying `sysctl-read` (explicitly denying
+       `kern.proc`, `kern.hostname`, `kern.nisdomainname`, and `kern.uuid`). Defense-in-depth
+       explicit denies lock down `appleevent-send`, `lsopen`, `mach-lookup`, `process-info*`,
+       `iokit-get-properties`, `ipc-posix-shm* ipc-sysv*`, and `network*` (default `allow_network=False`).
+    2. Explicit minimal read-only + `file-map-executable` system runtime paths (`/System`,
+       `/usr`, `/bin`, `/sbin`, `/Library/Frameworks`, `/Library/Apple`,
+       `/Library/Developer/CommandLineTools`, `/opt/homebrew` minus `etc`/`var` except
+       read-only OpenSSL/CA bundles, explicit `/private/etc` literals without `/etc/hosts`,
+       explicit `/private/var/db/{timezone,dyld,xcode_select_link}`, `/private/var/select`,
+       `/dev`) and pseudo-device writes allow macOS binaries, Python, unittest, git, and Node
+       to run offline without exposing host config or user data.
     3. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
        of `/opt/homebrew/etc`, `/opt/homebrew/var`, standard sensitive user directories,
        `source_root`, and `deny_paths`.
@@ -5918,8 +5990,13 @@ def build_seatbelt_sandbox_profile(
 
     lines: list[str] = [
         "(version 1)",
-        "(allow default)",
-        # Default-deny macOS IPC, Mach services, process inspection, and SysV/POSIX shared memory.
+        "(deny default)",
+        # Minimal process execution & self-inspection primitives required by dyld/Python/Git/Node.
+        "(allow process-exec)",
+        "(allow process-fork)",
+        "(allow signal (target same-sandbox))",
+        "(allow dynamic-code-generation)",
+        # Defense-in-depth explicit denies for macOS IPC, Mach services, process inspection, and SHM.
         "(deny appleevent-send)",
         "(deny lsopen)",
         "(deny mach-lookup)",
@@ -5929,18 +6006,29 @@ def build_seatbelt_sandbox_profile(
         "(deny process-info*)",
         "(allow process-info-pidinfo (target self))",
         "(allow process-info-setcontrol (target self))",
+        "(allow process-info-dirtycontrol (target self))",
+        "(allow process-info-rusage (target self))",
+        "(allow sysctl-read)",
         '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
         '(deny sysctl-read (sysctl-name "kern.hostname") (sysctl-name "kern.nisdomainname") (sysctl-name "kern.uuid"))',
         "(deny iokit-get-properties)",
         "(deny ipc-posix-shm* ipc-sysv*)",
+        "(allow file-ioctl\n"
+        '    (literal "/dev/null")\n'
+        '    (literal "/dev/zero")\n'
+        '    (literal "/dev/tty")\n'
+        '    (literal "/dev/dtracehelper")\n'
+        ")",
     ]
-    if not allow_network:
+    if allow_network:
+        lines.append("(allow network*)")
+    else:
         lines.append("(deny network*)")
 
-    # Default-deny ALL filesystem reads and writes everywhere on the host.
+    # Explicit defense-in-depth filesystem deny baseline.
     lines.append("(deny file-read* file-write*)")
 
-    # Minimal read-only OS runtime resources required for shells, git, and Python.
+    # Minimal read-only OS runtime resources required for shells, git, Python, and Node.
     # Never allow /private/etc (or /etc/hosts), /Library/Preferences, or broad /private/var/db.
     readonly_runtime_subpaths: list[str] = [
         "/System",
@@ -5994,6 +6082,10 @@ def build_seatbelt_sandbox_profile(
         "/opt",
     )
 
+    lines.append("(allow file-map-executable")
+    for rt_path in readonly_runtime_subpaths:
+        lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
+    lines.append(")")
     lines.append("(allow file-read*")
     for rt_path in readonly_runtime_subpaths:
         lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
@@ -6005,11 +6097,19 @@ def build_seatbelt_sandbox_profile(
         lines.append(f'    (literal "{_escape_seatbelt_str(meta_path)}")')
     lines.append(")")
 
-    # Explicitly deny Homebrew config/state subdirectories after allowing /opt/homebrew.
+    # Explicitly deny Homebrew config/state subdirectories after allowing /opt/homebrew,
+    # allowing ONLY read-only OpenSSL/CA runtime config needed by Homebrew Python/Node.
     lines.append(
         "(deny file-read* file-write*\n"
         '    (subpath "/opt/homebrew/etc")\n'
         '    (subpath "/opt/homebrew/var")\n'
+        ")"
+    )
+    lines.append(
+        "(allow file-read*\n"
+        '    (regex #"^/(opt/homebrew|usr/local)/etc/openssl@[0-9]+/")\n'
+        '    (subpath "/opt/homebrew/etc/ca-certificates")\n'
+        '    (subpath "/usr/local/etc/ca-certificates")\n'
         ")"
     )
 
@@ -6345,7 +6445,7 @@ def run_in_masked_sandbox(
     deny_paths: Sequence[Path | str] = (),
     timeout_s: float = 60.0,
     env: Mapping[str, str] | None = None,
-    allow_network: bool = True,
+    allow_network: bool = False,
 ) -> SandboxRunResult:
     """Execute `cmd` inside macOS `sandbox-exec` restricted to `config.mirror_root`."""
     if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:

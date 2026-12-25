@@ -285,6 +285,12 @@ class SanitizedSchema:
     table_alias_map: dict[str, str] = field(default_factory=dict)
     column_alias_map: dict[str, dict[str, str]] = field(default_factory=dict)
     scrubbed_entities_count: dict[str, int] = field(default_factory=dict)
+    alias_columns: bool = True
+
+    @property
+    def column_aliases(self) -> dict[str, dict[str, str]]:
+        """Local-only table -> {alias: original_name} mapping (never serialized outbound)."""
+        return {tbl: dict(cols) for tbl, cols in self.column_alias_map.items()}
 
     def outbound_payload(self) -> dict[str, Any]:
         """Return ONLY the outbound-safe payload (never includes local reverse alias maps)."""
@@ -292,6 +298,10 @@ class SanitizedSchema:
             "sanitized_task": self.sanitized_task,
             "tables": [t.to_dict() for t in self.tables],
         }
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        """Alias for `outbound_payload()` suitable for prompt serialization (zero local maps)."""
+        return self.outbound_payload()
 
 
 def _row_count_bucket(count: int) -> str:
@@ -690,19 +700,26 @@ def _verify_no_outbound_leaks(
     real_cell_values: Sequence[str],
     case_sensitive_cell_values: Sequence[str] = (),
     sensitive_terms: Sequence[str] = (),
+    alias_columns: bool = True,
+    all_raw_columns: Sequence[str] = (),
 ) -> None:
     """Fail-closed outbound leak guard over the serialized schema payload."""
     text_chunks: list[str] = [sanitized_task]
+    schema_header_chunks: list[str] = []
     dummy_values: list[str] = []
     for tbl in sanitized_tables:
         text_chunks.append(tbl.alias)
         for col in tbl.columns:
             text_chunks.append(col.alias)
+            schema_header_chunks.append(col.alias)
         for row in tbl.dummy_rows:
             for k, v in row.items():
                 text_chunks.append(str(k))
+                schema_header_chunks.append(str(k))
                 dummy_values.append(str(v))
     text_blob = "\n".join(text_chunks)
+    schema_headers_blob = "\n".join(schema_header_chunks)
+    dummy_blob = "\n".join(dummy_values)
     blob = "\n".join([*text_chunks, *dummy_values])
     dummy_values_exact = set(dummy_values)
     dummy_values_lower = {v.lower() for v in dummy_values}
@@ -737,10 +754,17 @@ def _verify_no_outbound_leaks(
             if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tname)}(?![A-Za-z0-9_])", blob, re.IGNORECASE):
                 raise SchemaLeakError("Outbound Tier 0 schema payload leaked a raw table name.")
 
-    for cname in raw_identifying_columns:
-        if len(cname) >= 3 and not re.fullmatch(r"col_\d+", cname, re.IGNORECASE):
-            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", blob, re.IGNORECASE):
-                raise SchemaLeakError("Outbound Tier 0 schema payload leaked a raw column label.")
+    if alias_columns:
+        for cname in all_raw_columns:
+            if not re.fullmatch(r"col_\d+", cname, re.IGNORECASE):
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", re.IGNORECASE)
+                if pat.search(schema_headers_blob) or (len(cname) >= 3 and pat.search(dummy_blob)):
+                    raise SchemaLeakError("Outbound Tier 0 schema payload leaked an unaliased column name.")
+
+        for cname in raw_identifying_columns:
+            if len(cname) >= 3 and not re.fullmatch(r"col_\d+", cname, re.IGNORECASE):
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(cname)}(?![A-Za-z0-9_])", blob, re.IGNORECASE):
+                    raise SchemaLeakError("Outbound Tier 0 schema payload leaked a raw column label.")
 
     for cell in real_cell_values:
         cleaned = cell.strip()
@@ -766,11 +790,14 @@ def extract_sanitized_schema(
     dummy_row_count: int = 3,
     sensitive_terms: Sequence[str] = (),
     extra_leak_check_terms: Sequence[str] = (),
+    alias_columns: bool = True,
 ) -> SanitizedSchema:
     """Extract outbound-safe schema metadata, synthetic dummy rows, and scrubbed `user_task`.
 
-    - Maps every table name to `table_N` and every column label to `col_M` while preserving
-      local-only reverse maps (`table_alias_map`, `column_alias_map`).
+    - Maps every table name to `table_N` and, when `alias_columns=True` (default), every
+      column label to `col_M` while preserving local-only reverse maps (`table_alias_map`,
+      `column_alias_map` / `column_aliases`). Pass `alias_columns=False` to opt out and keep
+      original column names in outbound schema headers.
     - Generates purely synthetic dummy rows matching inferred column types (zero real rows).
     - Deterministically scrubs secrets, PII, personal names (including 2-3 char short names),
       dates/timestamps, non-trivial numeric/money literals, real cell values, and table/column
@@ -782,6 +809,8 @@ def extract_sanitized_schema(
         raise ContractValidationError("user_task must be a non-empty string.")
     if isinstance(dummy_row_count, bool) or not isinstance(dummy_row_count, int) or not (1 <= dummy_row_count <= 10):
         raise ContractValidationError("dummy_row_count must be an integer between 1 and 10.")
+    if not isinstance(alias_columns, bool):
+        raise ContractValidationError("alias_columns must be a bool.")
 
     sanitized_tables: list[SanitizedTableSchema] = []
     table_alias_map: dict[str, str] = {}
@@ -789,6 +818,7 @@ def extract_sanitized_schema(
     table_replacements: list[tuple[str, str]] = []
     column_replacements: list[tuple[str, str]] = []
     raw_identifying_columns: list[str] = []
+    all_raw_columns: list[str] = []
     real_cell_strings: set[str] = set()
     real_cell_cs_strings: set[str] = set()
 
@@ -821,11 +851,16 @@ def extract_sanitized_schema(
         col_schemas: list[SanitizedColumnSchema] = []
         table_col_map: dict[str, str] = {}
         for c_idx, raw_col in enumerate(col_order, start=1):
-            col_alias = f"col_{c_idx}"
-            table_col_map[col_alias] = raw_col
-            column_replacements.append((raw_col, col_alias))
-            if raw_col.lower() not in _GENERIC_COLUMN_HINTS:
-                raw_identifying_columns.append(raw_col)
+            all_raw_columns.append(raw_col)
+            if alias_columns:
+                col_alias = f"col_{c_idx}"
+                table_col_map[col_alias] = raw_col
+                column_replacements.append((raw_col, col_alias))
+                if raw_col.lower() not in _GENERIC_COLUMN_HINTS:
+                    raw_identifying_columns.append(raw_col)
+            else:
+                col_alias = raw_col
+                table_col_map[raw_col] = raw_col
 
             col_values = [row.get(raw_col) for row in rows]
             inferred_type, nullable = _infer_column_type(col_values)
@@ -891,6 +926,8 @@ def extract_sanitized_schema(
         real_cell_values=sorted(real_cell_strings),
         case_sensitive_cell_values=sorted(real_cell_cs_strings),
         sensitive_terms=tuple(sensitive_terms) + tuple(extra_leak_check_terms),
+        alias_columns=alias_columns,
+        all_raw_columns=all_raw_columns,
     )
 
     return SanitizedSchema(
@@ -899,6 +936,7 @@ def extract_sanitized_schema(
         table_alias_map=table_alias_map,
         column_alias_map=column_alias_map,
         scrubbed_entities_count=counts,
+        alias_columns=alias_columns,
     )
 
 
@@ -1060,6 +1098,90 @@ def _apply_sqlite_limits(conn: sqlite3.Connection) -> None:
             conn.setlimit(getattr(sqlite3, attr_name), limit_val)
 
 
+_COL_ALIAS_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(col_\d+)(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _validate_column_aliases_mapping(
+    column_aliases: Mapping[str, Mapping[str, str]],
+) -> dict[str, dict[str, str]]:
+    if not isinstance(column_aliases, Mapping):
+        raise ContractValidationError("column_aliases must be a mapping of table -> {alias: original_name}.")
+    normalized: dict[str, dict[str, str]] = {}
+    for tbl, cmap in column_aliases.items():
+        if not isinstance(tbl, str) or not tbl.strip():
+            raise ContractValidationError("column_aliases table keys must be non-empty strings.")
+        if not isinstance(cmap, Mapping):
+            raise ContractValidationError(f"column_aliases[{tbl!r}] must be a mapping of alias -> original_name.")
+        clean_map: dict[str, str] = {}
+        for alias, orig in cmap.items():
+            if not isinstance(alias, str) or not alias.strip():
+                raise ContractValidationError(f"column_aliases[{tbl!r}] alias keys must be non-empty strings.")
+            if not isinstance(orig, str) or not orig.strip():
+                raise ContractValidationError(f"column_aliases[{tbl!r}][{alias!r}] original name must be a non-empty string.")
+            clean_map[alias] = orig
+        normalized[tbl] = clean_map
+    return normalized
+
+
+def _restore_aliased_result_columns(
+    raw_columns: Sequence[str],
+    cleaned_sql: str,
+    column_aliases: Mapping[str, Mapping[str, str]],
+) -> tuple[str, ...]:
+    """Restore aliased column names (`col_1`, `SUM(col_2)`) back to original column labels locally."""
+    if not raw_columns or not column_aliases:
+        return tuple(raw_columns)
+    has_non_identity = any(
+        alias != orig
+        for cmap in column_aliases.values()
+        for alias, orig in cmap.items()
+    )
+    if not has_non_identity:
+        return tuple(raw_columns)
+
+    sql_unquoted = strip_sql_quoted_literals(cleaned_sql)
+    referenced_tables = [
+        tbl
+        for tbl in column_aliases
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tbl)}(?![A-Za-z0-9_])", sql_unquoted, re.IGNORECASE)
+    ]
+    active_tables = referenced_tables if referenced_tables else list(column_aliases.keys())
+
+    candidates_by_alias: dict[str, set[str]] = {}
+    for tbl in active_tables:
+        for alias_col, orig_col in column_aliases.get(tbl, {}).items():
+            if alias_col != orig_col:
+                candidates_by_alias.setdefault(alias_col.lower(), set()).add(orig_col)
+
+    unambiguous: dict[str, str] = {
+        alias_low: next(iter(origs))
+        for alias_low, origs in candidates_by_alias.items()
+        if len(origs) == 1
+    }
+    if not unambiguous:
+        return tuple(raw_columns)
+
+    restored: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_col in raw_columns:
+        low = raw_col.lower()
+        if low in unambiguous:
+            mapped = unambiguous[low]
+        else:
+            mapped = _COL_ALIAS_TOKEN_RE.sub(
+                lambda m: unambiguous.get(m.group(1).lower(), m.group(0)),
+                raw_col,
+            )
+        cand = mapped
+        suffix = 2
+        while cand.lower() in seen_lower:
+            cand = f"{mapped}_{suffix}"
+            suffix += 1
+        seen_lower.add(cand.lower())
+        restored.append(cand)
+    return tuple(restored)
+
+
 def execute_restricted_sqlite(
     tables: Mapping[str, Sequence[Mapping[str, Any]]],
     sql: str,
@@ -1067,8 +1189,17 @@ def execute_restricted_sqlite(
     max_rows: int = 500,
     timeout_ms: int = 2000,
     max_result_bytes: int = DEFAULT_MAX_SQLITE_RESULT_BYTES,
+    column_aliases: Mapping[str, Mapping[str, str]] | None = None,
+    schema: SanitizedSchema | None = None,
 ) -> SchemaExecutionResult:
     """Execute a single read-only SELECT query over `tables` in an isolated in-memory SQLite DB.
+
+    When `schema` and/or `column_aliases` (`{table: {alias: original_name}}`) is supplied:
+    - Local SQLite tables are loaded with their aliased column names (`col_1`, `col_2`, ...)
+      (and aliased table names from `schema.table_alias_map` when `schema` is provided) so
+      cloud-generated SQL over aliases executes cleanly locally.
+    - Original human-readable column names are restored on `SchemaExecutionResult.columns`
+      and row dicts before returning the local result.
 
     Enforces:
     - Single-statement SELECT/WITH lexical check (blocks multi-statement injection).
@@ -1093,6 +1224,19 @@ def execute_restricted_sqlite(
         raise ContractValidationError("timeout_ms must be a finite positive number.")
     if isinstance(max_result_bytes, bool) or not isinstance(max_result_bytes, int) or max_result_bytes < 1:
         raise ContractValidationError("max_result_bytes must be a positive integer.")
+    if schema is not None and not isinstance(schema, SanitizedSchema):
+        raise ContractValidationError("schema must be a SanitizedSchema instance or None.")
+
+    eff_table_map: dict[str, str] = {}
+    eff_col_aliases: dict[str, dict[str, str]] = {}
+    if schema is not None:
+        for t_alias, orig_tname in schema.table_alias_map.items():
+            eff_table_map[orig_tname] = t_alias
+            eff_col_aliases[t_alias] = dict(schema.column_alias_map.get(t_alias, {}))
+    if column_aliases is not None:
+        norm_aliases = _validate_column_aliases_mapping(column_aliases)
+        for tbl_key, cmap in norm_aliases.items():
+            eff_col_aliases[tbl_key] = cmap
 
     cleaned_sql = _strip_sql_comments_and_validate_single_statement(sql)
     if len(cleaned_sql.encode("utf-8")) > _SQLITE_LIMIT_SQL_LENGTH:
@@ -1107,44 +1251,91 @@ def execute_restricted_sqlite(
             conn.enable_load_extension(False)
 
         allowed_tables_lower: set[str] = set()
-        for table_name, rows in tables.items():
-            if not isinstance(table_name, str) or not table_name.strip():
-                raise ContractValidationError("Table names must be non-empty strings.")
-            if table_name.lower().startswith(_FORBIDDEN_SQL_PREFIXES):
-                raise SqlPolicyViolationError(f"Reserved table name {table_name!r} is not permitted.")
-            if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
-                raise ContractValidationError(f"Rows for table {table_name!r} must be a sequence.")
+        loaded_col_aliases: dict[str, dict[str, str]] = {}
+        sql_unquoted = strip_sql_quoted_literals(cleaned_sql)
 
-            col_names: list[str] = []
+        for raw_table_name, rows in tables.items():
+            if not isinstance(raw_table_name, str) or not raw_table_name.strip():
+                raise ContractValidationError("Table names must be non-empty strings.")
+            if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+                raise ContractValidationError(f"Rows for table {raw_table_name!r} must be a sequence.")
+
+            # Resolve load table name and optional column alias map (`alias -> orig_col`).
+            load_table_name = raw_table_name
+            col_map: dict[str, str] | None = None
+            if raw_table_name in eff_table_map:
+                load_table_name = eff_table_map[raw_table_name]
+                col_map = eff_col_aliases.get(load_table_name) or eff_col_aliases.get(raw_table_name)
+            elif raw_table_name in eff_col_aliases:
+                col_map = eff_col_aliases[raw_table_name]
+            elif schema is None and len(tables) == 1 and len(eff_col_aliases) == 1:
+                only_alias_tbl, only_cmap = next(iter(eff_col_aliases.items()))
+                if re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(only_alias_tbl)}(?![A-Za-z0-9_])",
+                    sql_unquoted,
+                    re.IGNORECASE,
+                ):
+                    load_table_name = only_alias_tbl
+                col_map = only_cmap
+
+            if load_table_name.lower().startswith(_FORBIDDEN_SQL_PREFIXES):
+                raise SqlPolicyViolationError(f"Reserved table name {load_table_name!r} is not permitted.")
+
+            raw_col_names: list[str] = []
             seen: set[str] = set()
             for row in rows:
                 if not isinstance(row, Mapping):
-                    raise ContractValidationError(f"Row in table {table_name!r} must be a mapping.")
+                    raise ContractValidationError(f"Row in table {raw_table_name!r} must be a mapping.")
                 for col in row.keys():
                     if not isinstance(col, str) or not col.strip():
                         raise ContractValidationError("Column names must be non-empty strings.")
                     if col not in seen:
                         seen.add(col)
-                        col_names.append(col)
+                        raw_col_names.append(col)
+
+            if col_map:
+                loaded_col_aliases[load_table_name] = dict(col_map)
+                load_col_specs: list[tuple[str, str]] = []  # (sqlite_col, source_row_key)
+                mapped_origs: set[str] = set()
+                mapped_aliases: set[str] = set()
+                for alias_col, orig_col in col_map.items():
+                    load_col_specs.append((alias_col, orig_col))
+                    mapped_origs.add(orig_col)
+                    mapped_aliases.add(alias_col)
+                for extra_col in raw_col_names:
+                    if extra_col not in mapped_origs and extra_col not in mapped_aliases:
+                        load_col_specs.append((extra_col, extra_col))
+                col_names = [spec[0] for spec in load_col_specs]
+            else:
+                col_names = raw_col_names
+                load_col_specs = [(c, c) for c in col_names]
 
             if not col_names:
-                raise ContractValidationError(f"Table {table_name!r} has no columns to load.")
+                raise ContractValidationError(f"Table {raw_table_name!r} has no columns to load.")
+
+            def _row_val_for_spec(row_m: Mapping[str, Any], alias_c: str, orig_c: str) -> Any:
+                if orig_c in row_m:
+                    return row_m.get(orig_c)
+                return row_m.get(alias_c)
 
             col_defs: list[str] = []
-            for col in col_names:
-                inferred_type, _ = _infer_column_type([r.get(col) for r in rows])
-                col_defs.append(f"{_quote_ident(col)} {_sqlite_column_affinity(inferred_type)}")
+            for alias_c, orig_c in load_col_specs:
+                inferred_type, _ = _infer_column_type([_row_val_for_spec(r, alias_c, orig_c) for r in rows])
+                col_defs.append(f"{_quote_ident(alias_c)} {_sqlite_column_affinity(inferred_type)}")
 
-            conn.execute(f"CREATE TABLE {_quote_ident(table_name)} ({', '.join(col_defs)})")
+            conn.execute(f"CREATE TABLE {_quote_ident(load_table_name)} ({', '.join(col_defs)})")
             if rows:
                 placeholders = ", ".join("?" for _ in col_names)
                 col_list = ", ".join(_quote_ident(c) for c in col_names)
-                insert_sql = f"INSERT INTO {_quote_ident(table_name)} ({col_list}) VALUES ({placeholders})"
+                insert_sql = f"INSERT INTO {_quote_ident(load_table_name)} ({col_list}) VALUES ({placeholders})"
                 conn.executemany(
                     insert_sql,
-                    [tuple(_normalize_sqlite_value(row.get(c)) for c in col_names) for row in rows],
+                    [
+                        tuple(_normalize_sqlite_value(_row_val_for_spec(row, alias_c, orig_c)) for alias_c, orig_c in load_col_specs)
+                        for row in rows
+                    ],
                 )
-            allowed_tables_lower.add(table_name.lower())
+            allowed_tables_lower.add(load_table_name.lower())
 
         conn.commit()
         conn.execute("PRAGMA query_only = ON")
@@ -1195,13 +1386,13 @@ def execute_restricted_sqlite(
         conn.set_progress_handler(_progress_handler, 1000)
 
         kept_rows: list[tuple[Any, ...]] = []
-        col_names: tuple[str, ...] = ()
+        raw_result_cols: tuple[str, ...] = ()
         truncated = False
         result_bytes = 2  # outer JSON array framing: []
 
         try:
             cursor = conn.execute(cleaned_sql)
-            col_names = tuple(desc[0] for desc in (cursor.description or ()))
+            raw_result_cols = tuple(desc[0] for desc in (cursor.description or ()))
             while True:
                 row = cursor.fetchone()
                 if row is None:
@@ -1209,7 +1400,7 @@ def execute_restricted_sqlite(
                 if len(kept_rows) >= max_rows:
                     truncated = True
                     break
-                row_bytes = _estimate_row_bytes(col_names, row) + (1 if kept_rows else 0)
+                row_bytes = _estimate_row_bytes(raw_result_cols, row) + (1 if kept_rows else 0)
                 if result_bytes + row_bytes > max_result_bytes:
                     raise SchemaExecutionError(
                         f"Restricted SQLite query result exceeded max_result_bytes ceiling ({max_result_bytes} bytes)."
@@ -1238,13 +1429,18 @@ def execute_restricted_sqlite(
         if timed_out:
             raise SchemaExecutionError(f"Restricted SQLite query exceeded timeout of {timeout_ms}ms.")
 
-        row_dicts = tuple(dict(zip(col_names, row)) for row in kept_rows)
+        output_cols = _restore_aliased_result_columns(
+            raw_result_cols,
+            cleaned_sql,
+            loaded_col_aliases,
+        )
+        row_dicts = tuple(dict(zip(output_cols, row)) for row in kept_rows)
         elapsed_ms = (time.monotonic() - started) * 1000.0
 
         return SchemaExecutionResult(
             mode="sqlite",
             local_only=True,
-            columns=col_names,
+            columns=output_cols,
             rows=row_dicts,
             truncated=truncated,
             row_count=len(row_dicts),

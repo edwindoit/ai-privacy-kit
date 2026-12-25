@@ -1064,6 +1064,101 @@ HiddenItemAction = Literal["masked", "stripped"]
 VALID_SHIELD_PRODUCTS: frozenset[str] = frozenset({"sandbox", "connector", "ops"})
 VALID_HIDDEN_ITEM_ACTIONS: frozenset[str] = frozenset({"masked", "stripped"})
 
+SENSITIVE_FINGERPRINT_LABELS: frozenset[str] = frozenset({
+    "SECRET",
+    "IBAN",
+    "NATIONAL_ID",
+    "CARD",
+    "API_KEY",
+    "PASSWORD",
+    "TOKEN",
+    "SSN",
+    "BSN",
+    "CREDIT_CARD",
+})
+
+_RECOGNIZED_SECRET_SHORT_PREFIXES: tuple[str, ...] = (
+    "sk-",
+    "pk-",
+    "rk-",
+    "ak-",
+    "gl-",
+    "gh-",
+    "hf-",
+    "npm-",
+    "pat-",
+    "key-",
+    "tok-",
+    "api-",
+)
+_FP_SECRET_ALREADY_RE = re.compile(r"^(?:[A-Za-z]{2,3}-|••••)\.\.\.[A-Za-z0-9._~+/=-]{4}$")
+_FP_IBAN_ALREADY_RE = re.compile(r"^[A-Z]{2}\d{2}••••[A-Z0-9]{4}$")
+_FP_NATID_ALREADY_RE = re.compile(r"^•••••[A-Za-z0-9]{4}$")
+_FP_CARD_ALREADY_RE = re.compile(r"^•••• \d{4}$")
+
+
+def mask_sensitive_fingerprint(label: str, value: str) -> str:
+    """Return an irreversible display fingerprint for Hard-Floor secret/ID/card labels.
+
+    Idempotent across repeated calls (safe on both persistence and legacy reload):
+    - `SECRET` / `API_KEY` / `PASSWORD` / `TOKEN`: if `len(val) >= 12`, keep recognized
+      non-secret short prefix (`<=3` chars + `-`, e.g. `sk-`, else `••••`) + `...` + last 4
+      chars; if `< 12` chars, return `••••••`.
+    - `IBAN`: if cleaned length `>= 10`, first 4 chars + `••••` + last 4 chars (`NL91••••4300`);
+      else `••••••`.
+    - `NATIONAL_ID` / `SSN` / `BSN`: if cleaned length `>= 8`, `•••••` + last 4 chars;
+      else `••••••`.
+    - `CARD` / `CREDIT_CARD`: if digits `>= 12`, `•••• ` + last 4 digits; else `••••••`.
+    - Non-sensitive labels are returned flattened unchanged.
+    """
+    norm_label = _SAFE_ENTITY_LABEL_RE.sub("_", str(label or "").strip().upper()).strip("._-")[:48]
+    val = _WHITESPACE_CTRL_RE.sub(" ", str(value or "")).strip()
+    if norm_label not in SENSITIVE_FINGERPRINT_LABELS:
+        return val
+    if not val or val == "••••••":
+        return "••••••"
+
+    if norm_label in ("SECRET", "API_KEY", "PASSWORD", "TOKEN"):
+        if _FP_SECRET_ALREADY_RE.fullmatch(val):
+            return val
+        if len(val) < 12:
+            return "••••••"
+        last4 = val[-4:]
+        low = val.lower()
+        prefix = "••••"
+        if norm_label != "PASSWORD":
+            for cand in _RECOGNIZED_SECRET_SHORT_PREFIXES:
+                if low.startswith(cand) and len(cand) <= 4:
+                    prefix = val[: len(cand)]
+                    break
+        return f"{prefix}...{last4}"
+
+    if norm_label == "IBAN":
+        if _FP_IBAN_ALREADY_RE.fullmatch(val):
+            return val
+        cleaned = re.sub(r"[\s-]+", "", val).upper()
+        if len(cleaned) >= 10:
+            return f"{cleaned[:4]}••••{cleaned[-4:]}"
+        return "••••••"
+
+    if norm_label in ("NATIONAL_ID", "SSN", "BSN"):
+        if _FP_NATID_ALREADY_RE.fullmatch(val):
+            return val
+        cleaned = re.sub(r"[\s.-]+", "", val)
+        if len(cleaned) >= 8:
+            return f"•••••{cleaned[-4:]}"
+        return "••••••"
+
+    if norm_label in ("CARD", "CREDIT_CARD"):
+        if _FP_CARD_ALREADY_RE.fullmatch(val):
+            return val
+        digits = re.sub(r"\D", "", val)
+        if len(digits) >= 12:
+            return f"•••• {digits[-4:]}"
+        return "••••••"
+
+    return "••••••"
+
 
 def _flatten_local_display_text(value: Any, *, max_length: int) -> str:
     if not isinstance(value, str):
@@ -1076,12 +1171,18 @@ def _flatten_local_display_text(value: Any, *, max_length: int) -> str:
 
 @dataclass(frozen=True)
 class LocalHiddenItem:
-    """One strictly local-only masked or stripped display item (NEVER written to audit.jsonl)."""
+    """One strictly local-only masked or stripped display item (NEVER written to audit.jsonl).
+
+    For any label in `SENSITIVE_FINGERPRINT_LABELS`, `original` is ALWAYS irreversibly
+    replaced with `mask_sensitive_fingerprint(label, original)` and `is_fingerprint=True`
+    so raw secrets, IBANs, national IDs, and payment cards never sit on disk or in API responses.
+    """
 
     label: str
     original: str
     placeholder: str
     action: HiddenItemAction
+    is_fingerprint: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not self.label.strip():
@@ -1094,7 +1195,13 @@ class LocalHiddenItem:
         orig = _flatten_local_display_text(self.original, max_length=MAX_LOCAL_ORIGINAL_CHARS)
         if not orig:
             raise ContractValidationError("LocalHiddenItem.original must be non-empty.")
+        if norm_label in SENSITIVE_FINGERPRINT_LABELS:
+            orig = mask_sensitive_fingerprint(norm_label, orig)
+            is_fp = True
+        else:
+            is_fp = bool(self.is_fingerprint)
         object.__setattr__(self, "original", orig)
+        object.__setattr__(self, "is_fingerprint", is_fp)
 
         ph = _flatten_local_display_text(self.placeholder, max_length=MAX_LOCAL_PLACEHOLDER_CHARS)
         if not ph:
@@ -1108,12 +1215,19 @@ class LocalHiddenItem:
             )
         object.__setattr__(self, "action", act)
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
+        is_sensitive = self.label in SENSITIVE_FINGERPRINT_LABELS
+        safe_orig = (
+            mask_sensitive_fingerprint(self.label, self.original)
+            if is_sensitive
+            else self.original
+        )
         return {
             "label": self.label,
-            "original": self.original,
+            "original": safe_orig,
             "placeholder": self.placeholder,
             "action": self.action,
+            "is_fingerprint": True if is_sensitive else bool(self.is_fingerprint),
         }
 
     @classmethod
@@ -1125,6 +1239,7 @@ class LocalHiddenItem:
             original=str(data.get("original") or ""),
             placeholder=str(data.get("placeholder") or ""),
             action=str(data.get("action") or ""),  # type: ignore[arg-type]
+            is_fingerprint=bool(data.get("is_fingerprint", False)),
         )
 
 
@@ -1335,21 +1450,42 @@ class LocalShieldEventLog:
         if not raw_bytes.strip():
             return
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
             return
-        if not isinstance(parsed, dict) or parsed.get("schema_version") != LOCAL_SHIELD_SCHEMA_VERSION:
-            return
-        raw_events = parsed.get("events")
-        if not isinstance(raw_events, list):
-            return
+
+        raw_events: list[Mapping[str, Any]] = []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            # Support legacy JSONL lines (one event JSON object per line), fingerprinting on load.
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, Mapping):
+                    raw_events.append(item)
+        else:
+            if isinstance(parsed, dict) and parsed.get("schema_version") == LOCAL_SHIELD_SCHEMA_VERSION:
+                ev_list = parsed.get("events")
+                if isinstance(ev_list, list):
+                    raw_events = [item for item in ev_list if isinstance(item, Mapping)]
+            elif isinstance(parsed, dict) and "product" in parsed and "summary" in parsed:
+                # Single-line JSONL legacy file containing one raw LocalShieldEvent object.
+                raw_events = [parsed]
+            else:
+                return
+
         self._events.clear()
         for item in raw_events[-self._max_events :]:
-            if isinstance(item, Mapping):
-                try:
-                    self._events.append(LocalShieldEvent.from_dict(item))
-                except ContractValidationError:
-                    continue
+            try:
+                self._events.append(LocalShieldEvent.from_dict(item))
+            except ContractValidationError:
+                continue
 
     def _persist_locked(self) -> None:
         if self._path is None:
@@ -1530,6 +1666,7 @@ __all__ = [
     "MAX_RECENT_LIMIT",
     "MAX_SHIELD_RING_EVENTS",
     "MAX_TOOL_DECISIONS_PER_EVENT",
+    "SENSITIVE_FINGERPRINT_LABELS",
     "ShieldProduct",
     "TelemetryError",
     "TelemetrySecurityError",
@@ -1539,6 +1676,7 @@ __all__ = [
     "format_leaves_machine_summary",
     "generate_trace_id",
     "is_macos_system_root_symlink",
+    "mask_sensitive_fingerprint",
     "open_parent_dir_nofollow",
     "reject_symlinks",
     "sanitize_audit_text",
