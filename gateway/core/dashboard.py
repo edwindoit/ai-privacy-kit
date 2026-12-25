@@ -1106,6 +1106,19 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
         "learned_count": 451,
         "can_run_now": True,
     },
+    "recommended_tee_model": "google/gemma-4-31b-it:tee",
+    "tee_models": [
+        {
+            "id": "google/gemma-4-31b-it:tee",
+            "tee_verified": True,
+            "recommended": True,
+            "summary": "Strong daily model in an encrypted enclave",
+        },
+        {"id": "deepseek/deepseek-v4-pro", "tee_verified": False, "recommended": False, "summary": "Strongest reasoning"},
+        {"id": "z-ai/glm-5.3", "tee_verified": False, "recommended": False, "summary": "Fast daily balance"},
+        {"id": "deepseek/deepseek-v4.1-flash-1214", "tee_verified": False, "recommended": False, "summary": "Fastest and lowest cost"},
+        {"id": "moonshotai/kimi-k3.1-pro", "tee_verified": False, "recommended": False, "summary": "Best for long documents"},
+    ],
 }
 
 
@@ -2492,7 +2505,7 @@ _DASHBOARD_JS = r"""
     vision: { key: "local_vision_model", service: "local_vision", place: "vision-title", what: "Local Vision model" },
     tee: { key: "openweight_zdr_model", place: "tee-title", what: "Private AI Model (TEE)" }
   };
-  function inTee(id) { return /:tee$/.test(String(id || "")); }
+  function inTee(id) { return /:tee$/i.test(String(id || "")); }
   function modelLine(kind) {
     var line = MODEL_LINES[kind], name = el("span", { class: "mono" }), pill = el("span");
     syncers.push(function () {
@@ -3054,12 +3067,12 @@ _DASHBOARD_JS = r"""
     { id: "other", title: "Other", words: "" }
   ];
   // Why a file is Sensitive: the reason code of the gateway, in plain words.
-  var REASON_WORDS = {
+  var REASON_WORDS = Object.assign(Object.create(null), {
     blood_dosage: "Blood panel / dosage", clinical_terms: "Health terms", iban: "Bank account (IBAN)", national_id: "National ID (BSN)", payment_card: "Payment card",
     tax_finance: "Tax & finance", hard_secret: "Secret / key pattern", legal_hr: "Legal & HR", personal_note: "Personal / diary", strict_folder: "Sensitive folder",
     explicit_strict_tag: "Tagged STRICT", manual_sensitive: "Marked by you", sensitive_content: "Sensitive content"
-  };
-  var REASON_GROUPS = { blood_dosage: "health", clinical_terms: "health", tax_finance: "tax_payroll", iban: "tax_payroll", payment_card: "tax_payroll", legal_hr: "legal_hr", national_id: "legal_hr", hard_secret: "legal_hr", personal_note: "personal" };
+  });
+  var REASON_GROUPS = Object.assign(Object.create(null), { blood_dosage: "health", clinical_terms: "health", tax_finance: "tax_payroll", iban: "tax_payroll", payment_card: "tax_payroll", legal_hr: "legal_hr", national_id: "legal_hr", hard_secret: "legal_hr", personal_note: "personal" });
   var MAX_LABELS = 1000;
   var knownFiles = Object.create(null);
   var openGroups = Object.create(null);
@@ -3149,7 +3162,7 @@ _DASHBOARD_JS = r"""
     var id = String(m.project_id || ""), reasons = m.strict_reasons || {}, now = Object.create(null);
     var known = knownFiles[id] || (knownFiles[id] = Object.create(null));
     Object.keys(m.strict_groups || {}).forEach(function (g) {
-      textList(m.strict_groups[g]).forEach(function (p) { now[p] = true; remember(id, p, String(reasons[p] || "sensitive_content")).group = g; });
+      textList(m.strict_groups[g]).forEach(function (p) { now[p] = true; remember(id, p, String((has(reasons, p) && reasons[p]) || "sensitive_content")).group = g; });
     });
     if (live.mirrors.items.length === 1) Object.keys(labels.normal.exact).concat(Object.keys(labels.extra.exact)).forEach(function (p) { if (!isPattern(p) && !known[p]) remember(id, p, ""); });
     var keep = ctrl.settings.mirror_exclude_strict === false || choicesChanged(m.project_id);
@@ -3169,9 +3182,11 @@ _DASHBOARD_JS = r"""
   // With Auto-send on, a synced folder names no Sensitive Files. Then "0 files" would be wrong.
   function listsHidden(m) { return ctrl.settings.mirror_exclude_strict === false && m.profile === "vault" && !folderRows(m, labelsOf(m)).length; }
 
+  function cleanPath(raw) { return String(raw || "").trim().replace(/\\/g, "/"); }
+
   // Checks a path or rule the same way as the gateway. Returns null when it is not safe.
   function normalizePattern(raw) {
-    var s = String(raw || "").trim().replace(/\\/g, "/");
+    var s = cleanPath(raw);
     if (!s) return "";
     if (s.charAt(0) === "/" || s.charAt(0) === "~" || /^[A-Za-z]:/.test(s)) return null;
     var parts = s.split("/").filter(function (p) { return p && p !== "."; });
@@ -3206,7 +3221,7 @@ _DASHBOARD_JS = r"""
     if (JSON.stringify([allow, extra]) === before) showToast("This label is already on.", false);
     else {
       save(supportedPatch({ mirror_strict_allowlist: allow, mirror_strict_additions: extra }), {
-        message: "Marked " + (sensitive ? "Sensitive: " : "Normal: ") + name + (kept ? ". " + plural(kept, "label", "labels") + " inside it stay Sensitive" : "")
+        message: "Marked " + (sensitive ? "Sensitive: " : "Normal: ") + name + (kept ? ". " + plural(kept, "label inside it stays", "labels inside it stay") + " Sensitive" : "")
       });
     }
     return true;
@@ -3255,7 +3270,7 @@ _DASHBOARD_JS = r"""
   var BROWSE_LIMIT = 200;
   // The text box is the only state: empty shows the top folder, `dir/**` opens a folder, and other text searches.
   function explorerQuery(raw) {
-    var text = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, ""), dir = /^([^*?\[]+?)\/(?:\*\*)?$/.exec(text);
+    var text = cleanPath(raw).replace(/^\.\//, ""), dir = /^([^*?\[]+?)\/(?:\*\*)?$/.exec(text);
     if (!text || dir) return { prefix: dir ? dir[1] : "", q: "", match: "" };
     if (!isRule(text)) return { prefix: "", q: text.slice(0, 120), match: "" };
     var words = text.replace(/\[[^\]]*\]/g, "*").split(/[*?]+/).sort(function (a, b) { return b.length - a.length; });
@@ -3797,7 +3812,7 @@ _DASHBOARD_JS = r"""
         el("div", { class: "picks two", role: "group", "aria-label": title }, models.map(function (m) {
           return el("button", { type: "button", class: "pick model", "data-k": "zdr:" + m.id, "data-zdr-model": m.id, disabled: Boolean(lockReason(key)), "aria-pressed": String(ctrl.settings[key] === m.id), onclick: function () { onChange(key, m.id); } }, [
             el("b", { class: "mono", text: m.id }), el("span", { class: "radio", "aria-hidden": "true" }), el("span", { class: "trade", text: teeSummary(m) }),
-            m.tee_verified ? el("span", { class: "badge b-local", text: m.recommended ? "Recommended \u00b7 TEE" : "TEE" }) : null
+            m.tee_verified ? el("span", { class: "badge b-local", text: (m.recommended === true || m.id === (ctrl.capabilities || {}).recommended_tee_model) ? "Recommended \u00b7 TEE" : "TEE" }) : null
           ]);
         }))
       ]);
@@ -5164,8 +5179,8 @@ _DASHBOARD_JS = r"""
 
   // A demo sync uses your labels, the same as a real sync.
   function demoLabels(m) {
-    var labels = labelsOf(m), groups = {}, reasons = {};
-    ((demoLists.files || {})[m.project_id] || []).forEach(function (f) {
+    var labels = labelsOf(m), groups = Object.create(null), reasons = Object.create(null);
+    ((demoLists.files && has(demoLists.files, m.project_id) && demoLists.files[m.project_id]) || []).forEach(function (f) {
       var row = { path: f.path, found: Boolean(f.reason) };
       if (!isSensitive(row, labels)) return;
       reasons[f.path] = f.reason || "manual_sensitive";
@@ -5178,8 +5193,8 @@ _DASHBOARD_JS = r"""
   }
   function demoFiles(url) {
     function param(name) { return decodeURIComponent((new RegExp("[?&]" + name + "=([^&]*)").exec(url) || [])[1] || ""); }
-    var id = param("project"), q = param("q").toLowerCase(), prefix = param("prefix"), labels = readLabels(), dirs = {};
-    var reasons = (demoLists.mirrors.filter(function (m) { return m.project_id === id; })[0] || {}).strict_reasons || {}, files = (demoLists.files || {})[id] || [];
+    var id = param("project"), q = param("q").toLowerCase(), prefix = param("prefix"), labels = readLabels(), dirs = Object.create(null);
+    var reasons = (demoLists.mirrors.filter(function (m) { return m.project_id === id; })[0] || {}).strict_reasons || {}, files = (demoLists.files && has(demoLists.files, id) && demoLists.files[id]) || [];
     function inside(path) { return !prefix || path === prefix || path.indexOf(prefix + "/") === 0; }
     files.forEach(function (f) {
       f.path.split("/").slice(0, -1).forEach(function (part, i, parts) {
@@ -5187,13 +5202,14 @@ _DASHBOARD_JS = r"""
         if (!inside(dir)) return;
         dirs[dir] = dirs[dir] || { path: dir + "/**", count: 0, sensitive_count: 0 };
         dirs[dir].count += 1;
-        if (reasons[f.path]) dirs[dir].sensitive_count += 1;
+        if (has(reasons, f.path) && reasons[f.path]) dirs[dir].sensitive_count += 1;
       });
     });
     return { ok: true, project_id: id, total_files: files.length,
       folders: Object.keys(dirs).sort().map(function (k) { return dirs[k]; }).sort(function (a, b) { return b.sensitive_count - a.sensitive_count; }),
       files: files.filter(function (f) { return inside(f.path) && f.path.toLowerCase().indexOf(q) !== -1; }).slice(0, Number(param("limit")) || 60).map(function (f) {
-        return { path: f.path, is_sensitive: Boolean(reasons[f.path]), reason: reasons[f.path] || null, manual_sensitive: labelFor(f.path, labels).to === "strict", manual_normal: labelFor(f.path, labels).to === "allow" };
+        var reason = has(reasons, f.path) && reasons[f.path] ? reasons[f.path] : null;
+        return { path: f.path, is_sensitive: Boolean(reason), reason: reason, manual_sensitive: labelFor(f.path, labels).to === "strict", manual_normal: labelFor(f.path, labels).to === "allow" };
       }) };
   }
 
@@ -5213,7 +5229,7 @@ _DASHBOARD_JS = r"""
     if (path === "/proposals") return ok({ configured: true, proposals: list.proposals });
     if (path === "/mirrors/preview") {
       var file = decodeURIComponent((/[?&]path=([^&]*)/.exec(url) || [])[1] || "");
-      return ok({ content: (list.notes || {})[file] || "# Example note\n\nThis is made-up text for the demo.", is_strict: list.mirrors.some(function (m) { return has(m.strict_reasons, file); }), is_allowlisted: labelFor(file, readLabels()).to === "allow" });
+      return ok({ content: (list.notes && has(list.notes, file) && list.notes[file]) || "# Example note\n\nThis is made-up text for the demo.", is_strict: list.mirrors.some(function (m) { return has(m.strict_reasons, file); }), is_allowlisted: labelFor(file, readLabels()).to === "allow" });
     }
     if (path === "/mirrors/sync") {
       var hit = list.mirrors.filter(function (m) { return body.all || m.project_id === body.project_id; }), now = new Date().toISOString();

@@ -16,7 +16,9 @@ import http.client
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,7 @@ from gateway.core import masked_mirror  # noqa: E402
 from gateway.core import proxy as proxy_module  # noqa: E402
 from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
+    SYNTHETIC_DEMO_CAPABILITIES,
     _DASHBOARD_JS,
     _sanitize_exported_control_state,
     build_synthetic_demo_entries,
@@ -800,7 +803,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('class: "file-why"', row)
 
     def test_every_reason_code_has_plain_words(self) -> None:
-        block = _js_block("var REASON_WORDS = {", "\n  };")
+        block = _js_block("var REASON_WORDS = Object.assign(Object.create(null), {", "\n  });")
         words = dict(re.findall(r'(\w+): "([^"]+)"', block))
         self.assertEqual(words, {
             "blood_dosage": "Blood panel / dosage", "clinical_terms": "Health terms", "iban": "Bank account (IBAN)", "national_id": "National ID (BSN)",
@@ -874,7 +877,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         controls = _js_block("function teeControls() {", "function agentControls() {")
         self.assertIn('"Recommended \\u00b7 TEE"', controls)
         self.assertLess(controls.index('group("Encrypted enclave (TEE)"'), controls.index('group("Zero retention by policy only"'))
-        self.assertIn("function inTee(id) { return /:tee$/.test(", _DASHBOARD_JS)
+        self.assertIn("function inTee(id) { return /:tee$/i.test(", _DASHBOARD_JS)
         self.assertIn(
             '"Runs inside hardware-encrypted enclaves (TEE) with zero data retention. Strongly recommended when local models are not strong enough."', _DASHBOARD_JS
         )
@@ -1167,6 +1170,127 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual((shown["tool_name"], shown["hidden_counts"]), ("read_image", {"PERSON": 2, "EMAIL": 0}))
         self.assertNotIn("private-gamma", live)
         self.assertNotIn("tool_calls", _sanitize_exported_control_state({"settings": {}, "tool_calls": [event]}))
+
+    def test_v23_round1_prototype_safety_tee_case_recommended_grammar_and_csp(self) -> None:
+        # 1. Prototype-safe maps and own-property guards in strict_reasons / REASON_* / demoFiles / demoLabels.
+        self.assertIn("var REASON_WORDS = Object.assign(Object.create(null), {", _DASHBOARD_JS)
+        self.assertIn("var REASON_GROUPS = Object.assign(Object.create(null), {", _DASHBOARD_JS)
+        folder_rows_fn = _js_block("function folderRows(", "function unlisted(")
+        self.assertIn("has(reasons, p) && reasons[p]", folder_rows_fn)
+        demo_labels_fn = _js_block("function demoLabels(", "function demoFiles(")
+        self.assertIn("groups = Object.create(null), reasons = Object.create(null)", demo_labels_fn)
+        demo_files_fn = _js_block("function demoFiles(", "function demoAnswer(")
+        self.assertIn("dirs = Object.create(null)", demo_files_fn)
+        self.assertIn("has(reasons, f.path) && reasons[f.path]", demo_files_fn)
+
+        # 2. Case-insensitive :tee suffix check.
+        in_tee_fn = _js_block("function inTee(", "function modelLine(")
+        self.assertIn("/:tee$/i.test(", in_tee_fn)
+
+        # 3. recommended_tee_model capability override + SYNTHETIC_DEMO_CAPABILITIES parity.
+        tee_ctrl_fn = _js_block("function teeControls() {", "function agentControls() {")
+        self.assertIn(
+            "m.recommended === true || m.id === (ctrl.capabilities || {}).recommended_tee_model",
+            tee_ctrl_fn,
+        )
+        demo_caps = _page_payload(self.demo)["control_state"]["capabilities"]
+        self.assertEqual(SYNTHETIC_DEMO_CAPABILITIES["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+        self.assertEqual(demo_caps["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+        self.assertGreaterEqual(len(demo_caps["tee_models"]), 5)
+        self.assertEqual(demo_caps["tee_models"][0]["id"], demo_caps["recommended_tee_model"])
+        self.assertTrue(demo_caps["tee_models"][0]["tee_verified"])
+
+        # 4. Singular/plural grammar for kept Sensitive labels.
+        set_labels_fn = _js_block("function setLabels(", "function dropRule(")
+        self.assertIn(
+            'plural(kept, "label inside it stays", "labels inside it stay") + " Sensitive"',
+            set_labels_fn,
+        )
+
+        # 5. Shared basic slash/trim normalization between normalizePattern() and explorerQuery().
+        norm_fn = _js_block("function cleanPath(", "function setLabels(")
+        self.assertIn("var s = cleanPath(raw);", norm_fn)
+        explorer_fn = _js_block("function explorerQuery(", "function buildExplorer(")
+        self.assertIn("cleanPath(raw)", explorer_fn)
+
+        # 6. Published docs/dashboard.html CSP SHA-256 parity with dashboard_csp_header().
+        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', page)
+        self.assertEqual(len(scripts), 1)
+        script_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
+        csp = dashboard_csp_header()
+        self.assertIn(f"script-src 'sha256-{script_hash}'", csp)
+        self.assertIn(f'content="{html.escape(csp, quote=True)}"', page)
+
+        # 7. Runtime JS verification (when node is available) for prototype keys, :TEE, recommended override, grammar.
+        node_bin = shutil.which("node")
+        if node_bin:
+            harness = "\n".join([
+                'const assert = require("assert");',
+                _js_block("function has(obj, key)", "function all("),
+                _js_block("function fmtNum(", "function fmtTime("),
+                _js_block("function textList(", "function sum("),
+                "var ctrl = { settings: { mirror_strict_allowlist: [], mirror_strict_additions: [], mirror_exclude_strict: true, openweight_zdr_model: 'vendor/custom-enclave:TEE' }, capabilities: { recommended_tee_model: 'vendor/custom-enclave:TEE', tee_models: [{ id: 'vendor/custom-enclave:TEE', tee_verified: true, recommended: false, summary: 'Custom TEE' }, { id: 'vendor/other-enclave:tee', tee_verified: true, recommended: false, summary: 'Other TEE' }] } };",
+                "var live = { mirrors: { items: [] } };",
+                "var syncers = [];",
+                "function choicesChanged() { return false; }",
+                "function lockReason() { return ''; }",
+                "function strictRoute() { return 'auto_local'; }",
+                "function buildSwitch() { return { tag: 'switch' }; }",
+                "function liveText() { return { tag: 'input' }; }",
+                "function el(tag, attrs, children) { return { tag: tag, attrs: attrs || {}, children: [].concat(children || []).filter(Boolean) }; }",
+                "function fillKeep(node, children) { node.children = [].concat(children || []).filter(Boolean); }",
+                _js_block("function inTee(", "function modelLine("),
+                _js_block("var STRICT_GROUPS = [", "// Labels files, folders or rules"),
+                _js_block("function explorerQuery(", "function buildExplorer("),
+                _js_block("var TEE_MODELS = [", "function agentControls() {"),
+                "var demoLists = { mirrors: [{ project_id: 'p1', profile: 'vault', strict_reasons: {} }], files: { p1: [{ path: 'toString/note.md', reason: '' }, { path: 'constructor/doc.md', reason: '' }, { path: 'toString', reason: '' }, { path: 'constructor', reason: '' }] } };",
+                _js_block("function demoLabels(", "function demoAnswer("),
+                # Prototype-safe REASON_WORDS and REASON_GROUPS
+                'assert.strictEqual(reasonWords("toString"), "Sensitive content");',
+                'assert.strictEqual(reasonWords("constructor"), "Sensitive content");',
+                'assert.strictEqual(REASON_GROUPS["toString"], undefined);',
+                'assert.strictEqual(REASON_GROUPS["constructor"], undefined);',
+                # Prototype-safe folderRows with plain-object strict_reasons
+                'var rows = folderRows({ project_id: "p1", strict_groups: { other: ["toString", "constructor"] }, strict_reasons: {} }, readLabels([], []));',
+                'assert.deepStrictEqual(rows.map(r => [r.path, r.reason]), [["constructor", "sensitive_content"], ["toString", "sensitive_content"]]);',
+                # Prototype-safe demoFiles with toString/constructor directories & paths and plain {} strict_reasons
+                'var df = demoFiles("/mirrors/files?project=p1");',
+                'assert.strictEqual(df.folders.length, 2);',
+                'assert.deepStrictEqual(df.folders.map(f => [f.path, f.count, f.sensitive_count]).sort(), [["constructor/**", 1, 0], ["toString/**", 1, 0]]);',
+                'assert.ok(df.files.every(f => f.is_sensitive === false && f.reason === null));',
+                'var dfProtoId = demoFiles("/mirrors/files?project=toString");',
+                'assert.strictEqual(dfProtoId.total_files, 0);',
+                'assert.deepStrictEqual(dfProtoId.files, []);',
+                # Prototype-safe demoLabels with prototype key paths & unknown prototype reason codes
+                'demoLists.files.p2 = [{ path: "toString", reason: "constructor" }, { path: "constructor/a.md", reason: "toString" }];',
+                'var m2 = { project_id: "p2", profile: "vault" };',
+                'demoLabels(m2);',
+                'assert.strictEqual(Object.getPrototypeOf(m2.strict_groups), null);',
+                'assert.strictEqual(Object.getPrototypeOf(m2.strict_reasons), null);',
+                'assert.strictEqual(m2.strict_excluded_count, 2);',
+                # Case-insensitive inTee()
+                'assert.strictEqual(inTee("google/gemma-4-31b-it:tee"), true);',
+                'assert.strictEqual(inTee("google/gemma-4-31b-it:TEE"), true);',
+                'assert.strictEqual(inTee("google/gemma-4-31b-it:Tee"), true);',
+                'assert.strictEqual(inTee("z-ai/glm-5.3"), false);',
+                # Real teeControls() respects ctrl.capabilities.recommended_tee_model override
+                'var teeNodes = teeControls();',
+                'syncers.forEach(function (fn) { fn(); });',
+                'var picks = teeNodes[1];',
+                'var buttons = picks.children[0].children[1].children;',
+                'var badges = Object.fromEntries(buttons.map(function (b) { return [b.attrs["data-zdr-model"], b.children[3].attrs.text]; }));',
+                'assert.strictEqual(badges["vendor/custom-enclave:TEE"], "Recommended \\u00b7 TEE");',
+                'assert.strictEqual(badges["vendor/other-enclave:tee"], "TEE");',
+                # Singular/plural grammar
+                'assert.strictEqual(plural(1, "label inside it stays", "labels inside it stay") + " Sensitive", "1 label inside it stays Sensitive");',
+                'assert.strictEqual(plural(3, "label inside it stays", "labels inside it stay") + " Sensitive", "3 labels inside it stay Sensitive");',
+                # Shared cleanPath normalization across normalizePattern and explorerQuery
+                'assert.strictEqual(normalizePattern("  reports\\\\2026\\\\**  "), "reports/2026/**");',
+                'assert.strictEqual(explorerQuery("  reports\\\\2026\\\\**  ").prefix, "reports/2026");',
+            ])
+            proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"JS runtime check failed:\n{proc.stderr}\n{proc.stdout}")
 
 
 class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
