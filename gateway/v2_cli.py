@@ -71,7 +71,6 @@ from .core.control_center import (
     NORMIE_PRESETS,
     PRESET_POSTURE_ALIASES,
     TUNABLE_ENTITY_LABELS,
-    VALID_BROWSER_CANVAS_MODES,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
     VALID_DESKTOP_CONTROL_MODES,
@@ -3705,18 +3704,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "max_length": MAX_EXTRA_SYSTEM_PROMPT_CHARS,
             "description": "Optional system guidance appended to proxied prompts.",
         },
-        "strict_chunk_prune_threshold": {
-            "type": "number",
-            "min": 0.0,
-            "max": 0.50,
-            "description": "Relevance threshold for pruning low-signal vault chunks.",
-        },
-        "reranker_noise_floor": {
-            "type": "number",
-            "min": 0.0,
-            "max": 0.20,
-            "description": "Minimum reranker score to retain retrieved chunks.",
-        },
         "qi_warning_threshold": {
             "type": "integer",
             "min": 1,
@@ -3737,10 +3724,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "boolean",
             "description": "Perturb amounts/numbers before cloud egress when AMOUNT is masked.",
         },
-        "require_confirmation_gate": {
-            "type": "boolean",
-            "description": "Require review/confirmation before cloud handoff.",
-        },
         "local_chat_url": {
             "type": "string",
             "description": "Local loopback or Tailscale URL for local chat LLM (or empty).",
@@ -3748,26 +3731,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "local_chat_model": {
             "type": "string",
             "description": "Model ID for local chat LLM.",
-        },
-        "local_digest_model": {
-            "type": "string",
-            "description": "Optional local digest model ID (or empty).",
-        },
-        "local_embed_url": {
-            "type": "string",
-            "description": "Local loopback or Tailscale URL for embeddings (or empty).",
-        },
-        "local_embed_model": {
-            "type": "string",
-            "description": "Model ID for local embeddings (or empty).",
-        },
-        "local_rerank_url": {
-            "type": "string",
-            "description": "Local loopback or Tailscale URL for reranker (or empty).",
-        },
-        "local_rerank_model": {
-            "type": "string",
-            "description": "Model ID for local reranker (or empty).",
         },
         "local_vision_url": {
             "type": "string",
@@ -3905,11 +3868,6 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "searxng_url": {
             "type": "string",
             "description": "Local loopback or Tailscale URL for self-hosted SearXNG (or empty).",
-        },
-        "browser_canvas_handoff_mode": {
-            "type": "string",
-            "allowed": list(VALID_BROWSER_CANVAS_MODES),
-            "description": "Policy for handing off visual browser canvases to cloud.",
         },
         "browser_interaction_mode": {
             "type": "string",
