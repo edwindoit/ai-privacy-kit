@@ -96,29 +96,6 @@ _SENSITIVE_URL_CODE_PREFIXES = frozenset({
     "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
 })
 
-_PROVIDER_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])("
-    r"gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
-    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
-    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
-    r"|glpat-[A-Za-z0-9_-]{16,}"
-    r"|npm_[A-Za-z0-9]{20,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|ph[cx]_[A-Za-z0-9]{20,}"
-    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
-    r"|(?i:https://hooks\.slack\.com/services/)T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
-)
-_SK_UNPREFIXED_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
-)
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
@@ -211,15 +188,7 @@ _EMAIL_MASK_RE = re.compile(
 
 
 def _redact_provider_secrets(text: str) -> str:
-    if not text:
-        return text
-    out = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", text)
-    if "sk-" in out:
-        out = _SK_UNPREFIXED_CANDIDATE_RE.sub(
-            lambda m: "[SECRET_REDACTED]" if is_probable_unprefixed_sk_key(m.group(1)) else m.group(0),
-            out,
-        )
-    return out
+    return redact_provider_secrets(text)
 
 
 def is_valid_iban(raw: str) -> bool:
@@ -740,5 +709,9 @@ def assert_no_leaks(
 
 # Imported after redactor symbols are defined so eager `gateway.core.__init__` loading
 # never hits a partially-initialized `gateway.redactor` module while preserving a single
-# canonical implementation of `is_probable_unprefixed_sk_key` in `gateway.core.router`.
-from gateway.core.router import is_probable_unprefixed_sk_key  # noqa: E402
+# canonical implementation of provider secret & sk- key detection in `gateway.core.router`.
+from gateway.core.router import (  # noqa: E402
+    PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    is_probable_unprefixed_sk_key,
+    redact_provider_secrets,
+)

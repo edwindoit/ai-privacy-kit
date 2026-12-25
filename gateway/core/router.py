@@ -32,19 +32,36 @@ from .egress import (
 )
 
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-_SECRET_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])("
+PROVIDER_SECRET_CORE_PATTERN = (
     r"gh[pousr]_[A-Za-z0-9_]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|xapp-\d-[A-Za-z0-9-]{10,}"
     r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{30,}"
     r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|npm_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|ph[cx]_[A-Za-z0-9]{20,}"
+    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
+    r"|(?i:https://hooks\.slack\.com/services/)T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
 )
+PROVIDER_SECRET_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])({PROVIDER_SECRET_CORE_PATTERN})(?![A-Za-z0-9_-])"
+)
+PROVIDER_SECRET_AGGRESSIVE_RE = re.compile(
+    rf"(?<![A-Za-z0-9])({PROVIDER_SECRET_CORE_PATTERN})(?![A-Za-z0-9_-])"
+)
+_SECRET_TOKEN_RE = PROVIDER_SECRET_RE
 _SK_UNPREFIXED_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9_-])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
+)
+_SK_UNPREFIXED_AGGRESSIVE_RE = re.compile(
+    r"(?<![A-Za-z0-9])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _BSN_LABELED_RE = re.compile(r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,10}\d{9}\b", re.IGNORECASE)
@@ -239,6 +256,48 @@ def has_sk_secret_token(text: str) -> bool:
     return bool(iter_sk_secret_token_spans(text))
 
 
+def iter_provider_secret_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted non-overlapping `(start, end)` spans for canonical provider tokens & sk- keys."""
+    if not text:
+        return []
+    spans: list[tuple[int, int]] = [
+        (m.start(1), m.end(1)) for m in PROVIDER_SECRET_RE.finditer(text)
+    ]
+    if "sk-" in text:
+        for s_start, s_end in iter_sk_secret_token_spans(text):
+            if not any(a <= s_start < b or a < s_end <= b for a, b in spans):
+                spans.append((s_start, s_end))
+    spans.sort()
+    return spans
+
+
+def has_provider_secret(text: str) -> bool:
+    """Return True if `text` contains any canonical provider secret token, Slack webhook, or sk- key."""
+    if not text:
+        return False
+    return bool(PROVIDER_SECRET_RE.search(text) or has_sk_secret_token(text))
+
+
+def redact_provider_secrets(
+    text: str,
+    *,
+    replacement: str = "[SECRET_REDACTED]",
+    aggressive: bool = False,
+) -> str:
+    """Replace all canonical provider secret tokens, Slack webhooks, and sk- keys in `text`."""
+    if not text:
+        return text
+    pattern = PROVIDER_SECRET_AGGRESSIVE_RE if aggressive else PROVIDER_SECRET_RE
+    out = pattern.sub(replacement, text)
+    if "sk-" in out:
+        sk_pat = _SK_UNPREFIXED_AGGRESSIVE_RE if aggressive else _SK_UNPREFIXED_CANDIDATE_RE
+        out = sk_pat.sub(
+            lambda m: replacement if is_probable_unprefixed_sk_key(m.group(1)) else m.group(0),
+            out,
+        )
+    return out
+
+
 # Backward-compatible private aliases for internal callers/tests.
 _is_valid_iban = is_valid_iban
 _has_valid_iban = has_valid_iban
@@ -249,8 +308,7 @@ _has_sk_secret_token = has_sk_secret_token
 def _has_hard_strict_secrets(text: str) -> bool:
     return bool(
         _PEM_RE.search(text)
-        or _SECRET_TOKEN_RE.search(text)
-        or has_sk_secret_token(text)
+        or has_provider_secret(text)
         or _SSN_RE.search(text)
         or _BSN_LABELED_RE.search(text)
         or has_valid_iban(text)

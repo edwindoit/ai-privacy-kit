@@ -280,6 +280,170 @@ class DiffRiskScannerTests(unittest.TestCase):
             self.assertNotIn(raw, dumped)
         self.assertNotIn(synth_sk, sanitize_diff_snippet(f"key={synth_sk}"))
 
+    def test_round1_p0_and_p1_bypass_regressions(self) -> None:
+        # PoC 1 & 2 (P0-2): Hunk-aware parsing catches `+++ os.system(...)` and `--- [SECRET_REDACTED]` inside a hunk.
+        hunk_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="app/demo.py",
+                unified_diff=(
+                    "--- a/app/demo.py\n"
+                    "+++ b/app/demo.py\n"
+                    "@@ -1,2 +1,2 @@\n"
+                    " # header\n"
+                    "--- [SECRET_REDACTED]\n"
+                    "+++ os.system('id')\n"
+                ),
+            )
+        ])
+        self.assertEqual(hunk_rep.risk_level, "high")
+        self.assertTrue(
+            any(f.code == "risky_primitive_added" and "`os.system`" in f.title for f in hunk_rep.flags),
+            f"Expected os.system flag from +++ line inside hunk: {hunk_rep.flags}",
+        )
+        self.assertTrue(
+            any(f.code == "redaction_marker_tampered" for f in hunk_rep.flags),
+            f"Expected redaction_marker_tampered from --- line inside hunk: {hunk_rep.flags}",
+        )
+
+        # Verify omitted hunk counts (`@@ -1 +1 @@`) default to 1 line and subsequent file headers stay headers.
+        omitted_count_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="docs/curl_notes.md",
+                unified_diff=(
+                    "--- a/docs/curl_notes.md\n"
+                    "+++ b/docs/curl_notes.md\n"
+                    "@@ -1 +1 @@\n"
+                    "-old line\n"
+                    "+new safe line\n"
+                    "--- a/docs/wget_notes.md\n"
+                    "+++ b/docs/wget_notes.md\n"
+                    "@@ -1 +1 @@\n"
+                    "-a\n"
+                    "+b\n"
+                ),
+            )
+        ])
+        self.assertTrue(omitted_count_rep.clean)
+
+        # PoC 3 (P1-3 #1): Rename & git header target paths (`rename to .git/hooks/pre-commit`) MUST flag.
+        rename_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/harmless.txt",
+                unified_diff=(
+                    "diff --git a/notes/harmless.txt b/.git/hooks/pre-commit\n"
+                    "similarity index 100%\n"
+                    "rename from notes/harmless.txt\n"
+                    "rename to .git/hooks/pre-commit\n"
+                ),
+                status="renamed",
+            )
+        ])
+        self.assertEqual(rename_rep.risk_level, "high")
+        self.assertTrue(
+            any(f.code == "risky_file_touched" and f.path == ".git/hooks/pre-commit" for f in rename_rep.flags),
+            f"Expected risky_file_touched for renamed git hook: {rename_rep.flags}",
+        )
+
+        copy_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="docs/readme.md",
+                unified_diff=(
+                    "diff --git a/docs/readme.md b/scripts/install_agent.sh\n"
+                    "copy from docs/readme.md\n"
+                    "copy to scripts/install_agent.sh\n"
+                ),
+                status="copied",
+            )
+        ])
+        self.assertTrue(
+            any(f.code == "risky_file_touched" and f.path == "scripts/install_agent.sh" for f in copy_rep.flags)
+        )
+
+        # PoC 4 (P1-3 #2): Frontmatter last-key-wins (appending `sensitivity: low` after `sensitivity: strict`).
+        append_down_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/health.md",
+                old_content="---\nsensitivity: strict\n---\nPrivate note.\n",
+                new_content="---\nsensitivity: strict\nsensitivity: low\n---\nPrivate note.\n",
+            )
+        ])
+        self.assertEqual(append_down_rep.risk_level, "high")
+        self.assertTrue(
+            any(f.code == "sensitivity_downgraded" and f.line == 3 for f in append_down_rep.flags),
+            f"Expected sensitivity_downgraded on appended sensitivity: low: {append_down_rep.flags}",
+        )
+
+        # Diff-only scan appending `+sensitivity: low` inside frontmatter also flags.
+        append_diff_only_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/health.md",
+                unified_diff=(
+                    "--- a/notes/health.md\n"
+                    "+++ b/notes/health.md\n"
+                    "@@ -1,3 +1,4 @@\n"
+                    " ---\n"
+                    " sensitivity: strict\n"
+                    "+sensitivity: low\n"
+                    " ---\n"
+                ),
+            )
+        ])
+        self.assertTrue(
+            any(f.code == "sensitivity_downgraded" and f.line == 3 for f in append_diff_only_rep.flags),
+            f"Expected diff-only appended sensitivity: low to flag: {append_diff_only_rep.flags}",
+        )
+
+        # PoC 5 (P1-3 #3): Diff-only scan removing `-sensitivity: strict` in frontmatter and adding
+        # `+sensitivity: strict` in body text MUST STILL flag `sensitivity_downgraded`.
+        body_spoof_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="notes/tax.md",
+                unified_diff=(
+                    "--- a/notes/tax.md\n"
+                    "+++ b/notes/tax.md\n"
+                    "@@ -1,4 +1,3 @@\n"
+                    " ---\n"
+                    "-sensitivity: strict\n"
+                    " title: tax\n"
+                    " ---\n"
+                    "@@ -12,1 +11,2 @@\n"
+                    " Summary body.\n"
+                    "+sensitivity: strict\n"
+                ),
+            )
+        ])
+        self.assertEqual(body_spoof_rep.risk_level, "high")
+        self.assertTrue(
+            any(f.code == "sensitivity_downgraded" for f in body_spoof_rep.flags),
+            f"Body spoof must NOT suppress frontmatter sensitivity_downgraded: {body_spoof_rep.flags}",
+        )
+
+        # PoC 6 (P1-3 #4 + S1): Slack webhook URLs are scrubbed in sanitize_diff_snippet() and report dicts.
+        synth_slack_webhook = (
+            "https://hooks.slack.com/services/"
+            + "T00000001/B00000002/SynthSlackWebhookSecret1234"
+        )
+        scrubbed = sanitize_diff_snippet(f'WEBHOOK = "{synth_slack_webhook}"')
+        self.assertNotIn("SynthSlackWebhookSecret1234", scrubbed)
+        self.assertNotIn(synth_slack_webhook, scrubbed)
+        self.assertIn("[SECRET_REDACTED]", scrubbed)
+
+        slack_rep = scan_diff_risks([
+            DiffRiskEntry(
+                path="scripts/notify.sh",
+                unified_diff=(
+                    "--- a/scripts/notify.sh\n"
+                    "+++ b/scripts/notify.sh\n"
+                    "@@ -1,1 +1,2 @@\n"
+                    " #!/bin/sh\n"
+                    f"+curl -X POST {synth_slack_webhook}\n"
+                ),
+            )
+        ])
+        slack_json = json.dumps(slack_rep.to_dict())
+        self.assertNotIn("SynthSlackWebhookSecret1234", slack_json)
+        self.assertNotIn(synth_slack_webhook, slack_json)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -162,6 +162,64 @@ class SchemaExecColumnAliasingTests(unittest.TestCase):
         self.assertEqual(res_plain.columns, ("category", "amount"))
         self.assertEqual(res_plain.rows, ({"category": "alpha", "amount": 10},))
 
+    def test_alias_collision_single_pass_case_insensitive_and_join_dedup(self) -> None:
+        # 1. Single-pass regex alternation prevents literal `col_1` / `table_1` double-rewriting.
+        colliding_tables = {
+            "payroll_data": [
+                {"salary_eur": 80000, "col_1": "alpha"},
+                {"salary_eur": 90000, "col_1": "beta"},
+            ],
+            "table_1": [
+                {"dept_name": "Ops", "col_1": "alpha"},
+            ],
+        }
+        sanitized = extract_sanitized_schema(
+            colliding_tables,
+            "Join payroll_data and table_1 on col_1 and sum salary_eur",
+        )
+        # `payroll_data -> table_1` must NOT be rewritten again into `table_2`;
+        # `salary_eur -> col_1` must NOT be rewritten again into `col_2`!
+        self.assertEqual(
+            sanitized.sanitized_task,
+            "Join table_1 and table_2 on col_2 and sum col_1",
+        )
+
+        # 2. Case-insensitive mapped_aliases / mapped_origs prevents SQLite duplicate column crash.
+        case_tables = {"t": [{"Salary": 100, "COL_1": "abc"}, {"Salary": 200, "COL_1": "def"}]}
+        res_partial = execute_restricted_sqlite(
+            case_tables,
+            "SELECT col_1 FROM t ORDER BY col_1 DESC",
+            column_aliases={"t": {"col_1": "Salary"}},
+        )
+        self.assertEqual(res_partial.columns, ("Salary",))
+        self.assertEqual(res_partial.rows, ({"Salary": 200}, {"Salary": 100}))
+
+        case_schema = extract_sanitized_schema(case_tables, "Read Salary and COL_1 from t")
+        res_full = execute_restricted_sqlite(
+            case_tables,
+            "SELECT col_1, col_2 FROM table_1 ORDER BY col_1 ASC",
+            schema=case_schema,
+        )
+        self.assertEqual(res_full.columns, ("Salary", "COL_1"))
+        self.assertEqual(res_full.rows[0], {"Salary": 100, "COL_1": "abc"})
+
+        # 3. Multi-table JOIN returning two ambiguous `col_1` columns MUST deduplicate output columns.
+        join_tables = {
+            "employees": [{"emp_id": 1, "dept_code": "A"}],
+            "departments": [{"dept_id": 1, "label": "Eng"}],
+        }
+        join_schema = extract_sanitized_schema(
+            join_tables,
+            "Join employees and departments by id",
+        )
+        res_join = execute_restricted_sqlite(
+            join_tables,
+            "SELECT table_1.col_1, table_2.col_1 FROM table_1 JOIN table_2 ON table_1.col_1 = table_2.col_1",
+            schema=join_schema,
+        )
+        self.assertEqual(res_join.columns, ("col_1", "col_1_2"))
+        self.assertEqual(res_join.rows, ({"col_1": 1, "col_1_2": 1},))
+
 
 if __name__ == "__main__":
     unittest.main()

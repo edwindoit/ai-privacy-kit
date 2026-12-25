@@ -579,18 +579,30 @@ def _scrub_text_for_schema(
     if n:
         counts["PHONE"] = counts.get("PHONE", 0) + n
 
-    # 3. Map original table names and column names mentioned in user_task to their neutral aliases.
+    # 3. Map original table names and column names mentioned in user_task to their neutral aliases
+    #    in a single regex pass so literal `col_1` / `table_2` names never double-rewrite.
+    alias_lookup: dict[str, tuple[str, str]] = {}
     for orig, alias in table_replacements:
-        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(orig)}(?![A-Za-z0-9_])", re.IGNORECASE)
-        out, n = pat.subn(alias, out)
-        if n:
-            counts["TABLE_ALIAS"] = counts.get("TABLE_ALIAS", 0) + n
-
+        key = orig.lower()
+        if key and key not in alias_lookup:
+            alias_lookup[key] = (alias, "TABLE_ALIAS")
     for orig, alias in column_replacements:
-        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(orig)}(?![A-Za-z0-9_])", re.IGNORECASE)
-        out, n = pat.subn(alias, out)
-        if n:
-            counts["COLUMN_ALIAS"] = counts.get("COLUMN_ALIAS", 0) + n
+        key = orig.lower()
+        if key and key not in alias_lookup:
+            alias_lookup[key] = (alias, "COLUMN_ALIAS")
+    if alias_lookup:
+        ordered_keys = sorted(alias_lookup.keys(), key=len, reverse=True)
+        alias_pat = re.compile(
+            rf"(?<![A-Za-z0-9_])(?:{'|'.join(re.escape(k) for k in ordered_keys)})(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+
+        def _repl_alias(m: re.Match[str]) -> str:
+            alias_val, kind = alias_lookup[m.group(0).lower()]
+            _bump(kind)
+            return alias_val
+
+        out = alias_pat.sub(_repl_alias, out)
 
     # 4. Scrub exact date/timestamp literals and currency/money literals directly.
     date_map: dict[str, str] = {}
@@ -1129,49 +1141,49 @@ def _restore_aliased_result_columns(
     column_aliases: Mapping[str, Mapping[str, str]],
 ) -> tuple[str, ...]:
     """Restore aliased column names (`col_1`, `SUM(col_2)`) back to original column labels locally."""
-    if not raw_columns or not column_aliases:
-        return tuple(raw_columns)
-    has_non_identity = any(
+    if not raw_columns:
+        return ()
+
+    unambiguous: dict[str, str] = {}
+    if column_aliases and any(
         alias != orig
         for cmap in column_aliases.values()
         for alias, orig in cmap.items()
-    )
-    if not has_non_identity:
-        return tuple(raw_columns)
+    ):
+        sql_unquoted = strip_sql_quoted_literals(cleaned_sql)
+        referenced_tables = [
+            tbl
+            for tbl in column_aliases
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tbl)}(?![A-Za-z0-9_])", sql_unquoted, re.IGNORECASE)
+        ]
+        active_tables = referenced_tables if referenced_tables else list(column_aliases.keys())
 
-    sql_unquoted = strip_sql_quoted_literals(cleaned_sql)
-    referenced_tables = [
-        tbl
-        for tbl in column_aliases
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(tbl)}(?![A-Za-z0-9_])", sql_unquoted, re.IGNORECASE)
-    ]
-    active_tables = referenced_tables if referenced_tables else list(column_aliases.keys())
+        candidates_by_alias: dict[str, set[str]] = {}
+        for tbl in active_tables:
+            for alias_col, orig_col in column_aliases.get(tbl, {}).items():
+                if alias_col != orig_col:
+                    candidates_by_alias.setdefault(alias_col.lower(), set()).add(orig_col)
 
-    candidates_by_alias: dict[str, set[str]] = {}
-    for tbl in active_tables:
-        for alias_col, orig_col in column_aliases.get(tbl, {}).items():
-            if alias_col != orig_col:
-                candidates_by_alias.setdefault(alias_col.lower(), set()).add(orig_col)
-
-    unambiguous: dict[str, str] = {
-        alias_low: next(iter(origs))
-        for alias_low, origs in candidates_by_alias.items()
-        if len(origs) == 1
-    }
-    if not unambiguous:
-        return tuple(raw_columns)
+        unambiguous = {
+            alias_low: next(iter(origs))
+            for alias_low, origs in candidates_by_alias.items()
+            if len(origs) == 1
+        }
 
     restored: list[str] = []
     seen_lower: set[str] = set()
     for raw_col in raw_columns:
-        low = raw_col.lower()
-        if low in unambiguous:
-            mapped = unambiguous[low]
+        if unambiguous:
+            low = raw_col.lower()
+            if low in unambiguous:
+                mapped = unambiguous[low]
+            else:
+                mapped = _COL_ALIAS_TOKEN_RE.sub(
+                    lambda m: unambiguous.get(m.group(1).lower(), m.group(0)),
+                    raw_col,
+                )
         else:
-            mapped = _COL_ALIAS_TOKEN_RE.sub(
-                lambda m: unambiguous.get(m.group(1).lower(), m.group(0)),
-                raw_col,
-            )
+            mapped = raw_col
         cand = mapped
         suffix = 2
         while cand.lower() in seen_lower:
@@ -1296,15 +1308,22 @@ def execute_restricted_sqlite(
             if col_map:
                 loaded_col_aliases[load_table_name] = dict(col_map)
                 load_col_specs: list[tuple[str, str]] = []  # (sqlite_col, source_row_key)
-                mapped_origs: set[str] = set()
-                mapped_aliases: set[str] = set()
+                mapped_origs_lower: set[str] = set()
+                mapped_aliases_lower: set[str] = set()
                 for alias_col, orig_col in col_map.items():
+                    alias_low = alias_col.lower()
+                    if alias_low in mapped_aliases_lower:
+                        raise ContractValidationError(
+                            f"Duplicate SQLite column alias {alias_col!r} in table {load_table_name!r}."
+                        )
                     load_col_specs.append((alias_col, orig_col))
-                    mapped_origs.add(orig_col)
-                    mapped_aliases.add(alias_col)
+                    mapped_origs_lower.add(orig_col.lower())
+                    mapped_aliases_lower.add(alias_low)
                 for extra_col in raw_col_names:
-                    if extra_col not in mapped_origs and extra_col not in mapped_aliases:
+                    extra_low = extra_col.lower()
+                    if extra_low not in mapped_origs_lower and extra_low not in mapped_aliases_lower:
                         load_col_specs.append((extra_col, extra_col))
+                        mapped_aliases_lower.add(extra_low)
                 col_names = [spec[0] for spec in load_col_specs]
             else:
                 col_names = raw_col_names
@@ -1316,7 +1335,17 @@ def execute_restricted_sqlite(
             def _row_val_for_spec(row_m: Mapping[str, Any], alias_c: str, orig_c: str) -> Any:
                 if orig_c in row_m:
                     return row_m.get(orig_c)
-                return row_m.get(alias_c)
+                if alias_c in row_m:
+                    return row_m.get(alias_c)
+                orig_low = orig_c.lower()
+                alias_low = alias_c.lower()
+                for k, v in row_m.items():
+                    if k.lower() == orig_low:
+                        return v
+                for k, v in row_m.items():
+                    if k.lower() == alias_low:
+                        return v
+                return None
 
             col_defs: list[str] = []
             for alias_c, orig_c in load_col_specs:

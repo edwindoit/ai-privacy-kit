@@ -25,6 +25,11 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
+from .router import (
+    PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    redact_provider_secrets,
+)
+
 
 DIFF_RISK_SCHEMA_VERSION = "diff_risk.v1"
 
@@ -43,32 +48,15 @@ _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
     re.IGNORECASE,
 )
-_PROVIDER_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])("
-    r"gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)?[A-Za-z0-9_-]{16,}"
-    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
-    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
-    r"|glpat-[A-Za-z0-9_-]{16,}"
-    r"|npm_[A-Za-z0-9]{20,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|ph[cx]_[A-Za-z0-9]{20,}"
-    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
-)
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
 )
 _LABELED_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9])(api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|bearer[_-]?token|secret[_-]?key|private[_-]?key|password|passwd|passphrase|token|secret)"
+    r"(?<![A-Za-z0-9_-])(_{0,2}(?:[A-Za-z0-9]{1,32}[_-]){0,6}"
+    r"(?:api[_-]?key|api[_-]?secret|api[_-]?token|client[_-]?secret|webhook[_-]?secret|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|"
+    r"secret[_-]?key|private[_-]?key|access[_-]?key|password|passwd|passphrase|token|secret))"
     r"[\"']?[ \t]*[:=][ \t]*(?:([\"'])([^\"'\r\n]{4,})\2|([^\s\"'`,;)}]{4,}))",
     re.IGNORECASE,
 )
@@ -109,7 +97,7 @@ def sanitize_diff_snippet(text: str, *, max_chars: int = MAX_SNIPPET_CHARS) -> s
         return ""
     cleaned = _PEM_RE.sub("[SECRET_REDACTED]", text)
     cleaned = _CTRL_WS_RE.sub(" ", cleaned).strip()
-    cleaned = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", cleaned)
+    cleaned = redact_provider_secrets(cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 [AUTH_REDACTED]", cleaned)
     cleaned = _LABELED_SECRET_RE.sub(
         lambda m: (
@@ -171,7 +159,7 @@ _MANIFEST_EXACT_BASENAMES: frozenset[str] = frozenset({
     "go.mod",
 })
 
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 _RISKY_PRIMITIVE_RULES: tuple[tuple[str, DiffRiskSeverity, re.Pattern[str], str], ...] = (
     ("curl", "high", re.compile(r"\bcurl\b"), "Added shell HTTP transfer via curl"),
@@ -515,20 +503,165 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _extract_frontmatter_sensitivity(content: str | None) -> tuple[str | None, int | None]:
-    """Extract `(sensitivity_value_lower, 1_based_line)` from leading YAML frontmatter, if any."""
-    if not isinstance(content, str) or not content.startswith("---"):
+    """Extract `(sensitivity_value_lower, 1_based_line)` from leading YAML frontmatter (last-key-wins)."""
+    if not isinstance(content, str):
         return None, None
-    lines = content.splitlines()
+    cleaned = content.lstrip("\ufeff")
+    if not cleaned.startswith("---"):
+        return None, None
+    lines = cleaned.splitlines()
     if not lines or lines[0].strip() != "---":
         return None, None
-    for idx in range(1, min(len(lines), 80)):
+    last_val: str | None = None
+    last_line: int | None = None
+    closed = False
+    for idx in range(1, len(lines)):
         line = lines[idx]
         if line.strip() in ("---", "..."):
+            closed = True
             break
         m = _SENSITIVITY_ANY_LINE_RE.match(line)
         if m:
-            return m.group(1).strip().lower(), idx + 1
-    return None, None
+            last_val = m.group(1).strip().lower()
+            last_line = idx + 1
+    if not closed:
+        return None, None
+    return last_val, last_line
+
+
+def _unquote_diff_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return s
+
+
+def _strip_diff_ab_prefix(raw: str) -> str:
+    s = _unquote_diff_path(raw)
+    if s in ("/dev/null", "dev/null"):
+        return ""
+    if s.startswith(("a/", "b/")):
+        s = s[2:]
+    return _normalize_path(s)
+
+
+def _parse_diff_git_header_paths(line: str) -> list[str]:
+    """Extract normalized `(a_path, b_path)` from a `diff --git ...` header line."""
+    rest = line[len("diff --git ") :].strip()
+    if not rest:
+        return []
+    tokens: list[str] = []
+    if rest.startswith('"'):
+        i = 0
+        n = len(rest)
+        while i < n and len(tokens) < 2:
+            while i < n and rest[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            if rest[i] == '"':
+                buf: list[str] = []
+                i += 1
+                while i < n:
+                    ch = rest[i]
+                    if ch == "\\" and i + 1 < n:
+                        buf.append(rest[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        i += 1
+                        break
+                    buf.append(ch)
+                    i += 1
+                tokens.append("".join(buf))
+            else:
+                j = i
+                while j < n and not rest[j].isspace():
+                    j += 1
+                tokens.append(rest[i:j])
+                i = j
+    elif rest.startswith("a/") and " b/" in rest:
+        lhs, rhs = rest.split(" b/", 1)
+        tokens = [lhs, f"b/{rhs}"]
+    else:
+        tokens = rest.split(None, 1)
+    out: list[str] = []
+    for tok in tokens:
+        p = _strip_diff_ab_prefix(tok)
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _find_diff_frontmatter_end(
+    by_ln: Mapping[int, str],
+    *,
+    has_hunk_header: bool,
+) -> int:
+    """Determine the last 1-based line belonging to leading YAML frontmatter in a parsed diff side."""
+    if not by_ln:
+        return 0
+    sorted_lns = sorted(by_ln)
+    if has_hunk_header and 1 in by_ln:
+        if by_ln[1].lstrip("\ufeff").strip() != "---":
+            return 0
+        prev_ln = 1
+        for ln in sorted_lns:
+            if ln < 2:
+                continue
+            if by_ln[ln].strip() in ("---", "..."):
+                return ln - 1
+            if ln > prev_ln + 1:
+                return prev_ln
+            prev_ln = ln
+        return prev_ln
+
+    # Line 1 not present in diff (or hunk-less fragment): stop before first `---`/`...`
+    # closing delimiter, or at the end of the first contiguous top-of-file hunk (<= line 80).
+    if sorted_lns[0] > 80:
+        return 0
+    first_start = sorted_lns[0]
+    prev_ln = first_start
+    for ln in sorted_lns:
+        if ln > first_start and by_ln[ln].strip() in ("---", "..."):
+            return ln - 1
+        if ln > prev_ln + 1:
+            return prev_ln
+        prev_ln = ln
+    return prev_ln
+
+
+def _extract_diff_side_frontmatter_sensitivity(
+    by_ln: Mapping[int, str],
+    *,
+    has_hunk_header: bool,
+) -> tuple[str | None, int | None]:
+    """Return `(last_sensitivity_lower, 1_based_line)` strictly within frontmatter lines of `by_ln`."""
+    fm_end = _find_diff_frontmatter_end(by_ln, has_hunk_header=has_hunk_header)
+    if fm_end < 1:
+        return None, None
+    min_ln = 2 if (has_hunk_header and 1 in by_ln) else 1
+    last_val: str | None = None
+    last_ln: int | None = None
+    for ln in sorted(by_ln):
+        if ln < min_ln or ln > fm_end:
+            continue
+        m = _SENSITIVITY_ANY_LINE_RE.match(by_ln[ln])
+        if m:
+            last_val = m.group(1).strip().lower()
+            last_ln = ln
+    return last_val, last_ln
+
+
+@dataclass(frozen=True)
+class _ParsedDiff:
+    added: list[tuple[int, str]]
+    removed: list[tuple[int, str]]
+    first_new_line: int | None
+    header_paths: list[str]
+    old_by_ln: dict[int, str]
+    new_by_ln: dict[int, str]
+    has_hunk_header: bool
 
 
 def _extract_entry(raw: Any) -> DiffRiskEntry:
@@ -585,8 +718,8 @@ def _extract_entry(raw: Any) -> DiffRiskEntry:
     )
 
 
-def _parse_diff_changes(entry: DiffRiskEntry) -> tuple[list[tuple[int, str]], list[tuple[int, str]], int | None]:
-    """Parse `(added_lines, removed_lines, first_new_line)` from unified diff or old/new content."""
+def _parse_diff_changes(entry: DiffRiskEntry) -> _ParsedDiff:
+    """Parse hunk-aware diff changes, line maps, and git/rename target paths."""
     diff_text = entry.unified_diff
     if not diff_text and (entry.old_content is not None or entry.new_content is not None):
         old_text = entry.old_content or ""
@@ -602,33 +735,139 @@ def _parse_diff_changes(entry: DiffRiskEntry) -> tuple[list[tuple[int, str]], li
 
     added: list[tuple[int, str]] = []
     removed: list[tuple[int, str]] = []
+    header_paths: list[str] = []
+    old_by_ln: dict[int, str] = {}
+    new_by_ln: dict[int, str] = {}
     first_new_line: int | None = None
+    has_hunk_header = False
+
+    def _add_header_path(candidate: str) -> None:
+        if candidate and candidate not in header_paths:
+            header_paths.append(candidate)
 
     old_ln = 1
     new_ln = 1
+    old_rem = 0
+    new_rem = 0
+    in_hunk = False
+
     for raw_line in diff_text.splitlines():
         m_hunk = _HUNK_HEADER_RE.match(raw_line)
         if m_hunk:
+            has_hunk_header = True
             old_ln = max(1, int(m_hunk.group(1)))
-            new_ln = max(1, int(m_hunk.group(2)))
+            old_rem = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            new_ln = max(1, int(m_hunk.group(3)))
+            new_rem = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            in_hunk = old_rem > 0 or new_rem > 0
             continue
-        if raw_line.startswith("+++ ") or raw_line.startswith("--- ") or raw_line in ("+++", "---"):
+
+        if in_hunk:
+            if raw_line.startswith("\\ No newline"):
+                continue
+            if raw_line.startswith("+"):
+                text = raw_line[1:]
+                if first_new_line is None:
+                    first_new_line = new_ln
+                added.append((new_ln, text))
+                new_by_ln[new_ln] = text
+                new_ln += 1
+                new_rem = max(0, new_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            if raw_line.startswith("-"):
+                text = raw_line[1:]
+                removed.append((old_ln, text))
+                old_by_ln[old_ln] = text
+                old_ln += 1
+                old_rem = max(0, old_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            if raw_line.startswith(" "):
+                text = raw_line[1:]
+                old_by_ln[old_ln] = text
+                new_by_ln[new_ln] = text
+                old_ln += 1
+                new_ln += 1
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            if raw_line == "" and old_rem > 0 and new_rem > 0:
+                old_by_ln[old_ln] = ""
+                new_by_ln[new_ln] = ""
+                old_ln += 1
+                new_ln += 1
+                old_rem -= 1
+                new_rem -= 1
+                if old_rem == 0 and new_rem == 0:
+                    in_hunk = False
+                continue
+            # Non-hunk header line encountered after an under-filled hunk.
+            in_hunk = False
+
+        # Outside a hunk: parse git/diff headers and extract target paths.
+        if raw_line.startswith("diff --git "):
+            for p in _parse_diff_git_header_paths(raw_line):
+                _add_header_path(p)
             continue
-        if raw_line.startswith("\\ No newline"):
+        if raw_line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            _, _, rest = raw_line.partition(" ")
+            _, _, path_part = rest.partition(" ")
+            _add_header_path(_strip_diff_ab_prefix(path_part))
             continue
+        if raw_line.startswith("+++ "):
+            path_part = raw_line[4:].split("\t", 1)[0]
+            _add_header_path(_strip_diff_ab_prefix(path_part))
+            continue
+        if raw_line.startswith("--- ") or raw_line in ("+++", "---"):
+            continue
+        if raw_line.startswith(
+            (
+                "index ",
+                "old mode ",
+                "new mode ",
+                "new file mode ",
+                "deleted file mode ",
+                "similarity index ",
+                "dissimilarity index ",
+                "Binary files ",
+                "\\ No newline",
+            )
+        ):
+            continue
+        # Hunk-less unified diff fragment fallback.
         if raw_line.startswith("+"):
+            text = raw_line[1:]
             if first_new_line is None:
                 first_new_line = new_ln
-            added.append((new_ln, raw_line[1:]))
+            added.append((new_ln, text))
+            new_by_ln[new_ln] = text
             new_ln += 1
         elif raw_line.startswith("-"):
-            removed.append((old_ln, raw_line[1:]))
+            text = raw_line[1:]
+            removed.append((old_ln, text))
+            old_by_ln[old_ln] = text
             old_ln += 1
         elif raw_line.startswith(" "):
+            text = raw_line[1:]
+            old_by_ln[old_ln] = text
+            new_by_ln[new_ln] = text
             old_ln += 1
             new_ln += 1
 
-    return added, removed, first_new_line
+    return _ParsedDiff(
+        added=added,
+        removed=removed,
+        first_new_line=first_new_line,
+        header_paths=header_paths,
+        old_by_ln=old_by_ln,
+        new_by_ln=new_by_ln,
+        has_hunk_header=has_hunk_header,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -674,28 +913,48 @@ def scan_diff_risks(entries: Sequence[Any]) -> DiffRiskReport:
 
     for raw_entry in entries:
         entry = _extract_entry(raw_entry)
+        parsed_diff = _parse_diff_changes(entry)
+        added_lines = parsed_diff.added
+        removed_lines = parsed_diff.removed
+        first_new_line = parsed_diff.first_new_line
+
         norm_path = _normalize_path(entry.path)
-        if not norm_path:
+        target_paths: list[str] = []
+        if norm_path:
+            target_paths.append(norm_path)
+        for hp in parsed_diff.header_paths:
+            if hp and hp not in target_paths:
+                target_paths.append(hp)
+        if not target_paths:
             continue
+        if not norm_path:
+            norm_path = target_paths[0]
 
-        added_lines, removed_lines, first_new_line = _parse_diff_changes(entry)
+        # 1. Risky file touched (classify entry path AND all git/rename/copy/+++ target paths)
+        for cand_path in target_paths:
+            risky_file = _classify_risky_file(cand_path)
+            if risky_file is not None:
+                sev, reason = risky_file
+                anchor_line = (
+                    first_new_line
+                    if first_new_line is not None
+                    else (1 if entry.status.lower() != "deleted" else None)
+                )
+                _emit(
+                    code="risky_file_touched",
+                    severity=sev,
+                    path=cand_path,
+                    line=anchor_line,
+                    title=f"Risky file touched ({PurePosixPath(cand_path).name})",
+                    detail=reason,
+                    snippet=f"{entry.status}: {cand_path}",
+                )
 
-        # 1. Risky file touched
-        risky_file = _classify_risky_file(norm_path)
-        if risky_file is not None:
-            sev, reason = risky_file
-            anchor_line = first_new_line if first_new_line is not None else (1 if entry.status.lower() != "deleted" else None)
-            _emit(
-                code="risky_file_touched",
-                severity=sev,
-                path=norm_path,
-                line=anchor_line,
-                title=f"Risky file touched ({PurePosixPath(norm_path).name})",
-                detail=reason,
-                snippet=f"{entry.status}: {norm_path}",
-            )
-
-        manifest_kind = _is_manifest_file(norm_path)
+        manifest_kind: str | None = None
+        for cand_path in target_paths:
+            manifest_kind = _is_manifest_file(cand_path)
+            if manifest_kind is not None:
+                break
 
         # 2. Risky primitives, external URLs/IPs, and manifest dependencies in added (`+`) lines
         for line_no, text in added_lines:
@@ -763,26 +1022,38 @@ def scan_diff_risks(entries: Sequence[Any]) -> DiffRiskReport:
                         snippet=text,
                     )
 
-        # 3a. Removed or downgraded `sensitivity: strict` frontmatter
-        removed_strict = [
-            (ln, txt) for ln, txt in removed_lines if _SENSITIVITY_STRICT_LINE_RE.match(txt)
-        ]
-        added_strict = [
-            (ln, txt) for ln, txt in added_lines if _SENSITIVITY_STRICT_LINE_RE.match(txt)
-        ]
-        added_other_sens = [
-            (ln, txt)
-            for ln, txt in added_lines
-            if _SENSITIVITY_ANY_LINE_RE.match(txt) and not _SENSITIVITY_STRICT_LINE_RE.match(txt)
-        ]
-        flagged_sensitivity = False
-        if removed_strict and not added_strict:
-            if added_other_sens:
-                anchor_ln, snippet_txt = added_other_sens[0]
-                detail_msg = "Frontmatter sensitivity was downgraded from `strict`."
+        # 3a. Removed or downgraded `sensitivity: strict` frontmatter (last-key-wins, scoped to YAML frontmatter)
+        if entry.old_content is not None:
+            old_sens, old_sens_ln = _extract_frontmatter_sensitivity(entry.old_content)
+        else:
+            old_sens, old_sens_ln = _extract_diff_side_frontmatter_sensitivity(
+                parsed_diff.old_by_ln,
+                has_hunk_header=parsed_diff.has_hunk_header,
+            )
+        if entry.new_content is not None:
+            new_sens, new_sens_ln = _extract_frontmatter_sensitivity(entry.new_content)
+        else:
+            new_sens, new_sens_ln = _extract_diff_side_frontmatter_sensitivity(
+                parsed_diff.new_by_ln,
+                has_hunk_header=parsed_diff.has_hunk_header,
+            )
+
+        if old_sens == "strict" and new_sens != "strict":
+            anchor_ln = new_sens_ln if new_sens is not None else old_sens_ln
+            if new_sens is not None:
+                detail_msg = f"Frontmatter sensitivity changed from `strict` to `{new_sens}`."
+                snippet_txt = (
+                    parsed_diff.new_by_ln.get(new_sens_ln, f"sensitivity: {new_sens}")
+                    if new_sens_ln is not None
+                    else f"sensitivity: {new_sens}"
+                )
             else:
-                anchor_ln, snippet_txt = removed_strict[0]
                 detail_msg = "Frontmatter `sensitivity: strict` tag was removed."
+                snippet_txt = (
+                    parsed_diff.old_by_ln.get(old_sens_ln, "sensitivity: (removed)")
+                    if old_sens_ln is not None
+                    else "sensitivity: (removed)"
+                )
             _emit(
                 code="sensitivity_downgraded",
                 severity="high",
@@ -792,24 +1063,6 @@ def scan_diff_risks(entries: Sequence[Any]) -> DiffRiskReport:
                 detail=detail_msg,
                 snippet=snippet_txt,
             )
-            flagged_sensitivity = True
-        if not flagged_sensitivity and entry.old_content is not None and entry.new_content is not None:
-            old_sens, old_sens_ln = _extract_frontmatter_sensitivity(entry.old_content)
-            new_sens, new_sens_ln = _extract_frontmatter_sensitivity(entry.new_content)
-            if old_sens == "strict" and new_sens != "strict":
-                _emit(
-                    code="sensitivity_downgraded",
-                    severity="high",
-                    path=norm_path,
-                    line=new_sens_ln or old_sens_ln,
-                    title="STRICT sensitivity frontmatter removed or downgraded",
-                    detail=(
-                        f"Frontmatter sensitivity changed from `strict` to `{new_sens}`."
-                        if new_sens
-                        else "Frontmatter `sensitivity: strict` tag was removed."
-                    ),
-                    snippet=f"sensitivity: {new_sens or '(removed)'}",
-                )
 
         # 3b. Diff hunk touching/altering/removing `[SECRET_REDACTED]` or `[LOCAL_PATH_REDACTED]` lines
         tampered_marker_lines: set[int] = set()

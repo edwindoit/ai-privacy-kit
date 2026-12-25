@@ -201,6 +201,32 @@ class SensitiveFingerprintTelemetryTests(unittest.TestCase):
             self.assertEqual(snap_jsonl[0]["hidden_items"][0]["original"], "sk-...9f2a")
             self.assertEqual(snap_jsonl[1]["hidden_items"][0]["original"], "•••• 6467")
 
+            # P2-2: Legacy raw secrets MUST be purged from disk immediately upon constructing
+            # LocalShieldEventLog(path), without waiting for a future record() call!
+            legacy_json_disk = legacy_json.read_text(encoding="utf-8")
+            self.assertNotIn(raw_sk, legacy_json_disk)
+            self.assertNotIn(raw_iban, legacy_json_disk)
+            self.assertIn("sk-...9f2a", legacy_json_disk)
+            self.assertIn("NL91••••4300", legacy_json_disk)
+
+            legacy_jsonl_disk = legacy_jsonl.read_text(encoding="utf-8")
+            self.assertNotIn(raw_sk, legacy_jsonl_disk)
+            self.assertNotIn(raw_card, legacy_jsonl_disk)
+            self.assertIn("sk-...9f2a", legacy_jsonl_disk)
+            self.assertIn("•••• 6467", legacy_jsonl_disk)
+
+    def test_sanitize_audit_text_scrubs_slack_webhook_via_shared_secret_helper(self) -> None:
+        from gateway.core.telemetry import sanitize_audit_text
+
+        synth_slack = (
+            "https://hooks.slack.com/services/"
+            + "T00000099/B00000088/SynthAuditWebhook123456"
+        )
+        scrubbed = sanitize_audit_text(f"Posted alert to {synth_slack}")
+        self.assertNotIn("SynthAuditWebhook123456", scrubbed)
+        self.assertNotIn(synth_slack, scrubbed)
+        self.assertIn("[SECRET_REDACTED]", scrubbed)
+
 
 if __name__ == "__main__":
     unittest.main()

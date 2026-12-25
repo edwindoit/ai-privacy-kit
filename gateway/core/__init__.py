@@ -319,6 +319,7 @@ from .reconciler_review import (
     find_stray_redaction_markers,
     format_local_review_markdown,
     has_stray_redaction_markers,
+    is_review_result_blocked,
     parse_local_review_response,
     should_run_local_review,
 )
@@ -795,6 +796,7 @@ __all__ = [
     "has_stray_redaction_markers",
     "inspect_mirror_diff",
     "is_canvas_app_url",
+    "is_review_result_blocked",
     "load_image_bytes_safe",
     "mask_desktop_snapshot",
     "mask_sensitive_fingerprint",

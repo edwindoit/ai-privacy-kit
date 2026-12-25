@@ -100,7 +100,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
     def test_core_modules_form_strict_acyclic_dag(self) -> None:
         allowed_internal_deps: dict[str, set[str]] = {
             "contracts": set(),
-            "diff_risk": set(),
+            "diff_risk": {"router"},
             "egress": {"contracts"},
             "keystore": {"contracts", "telemetry"},
             "router": {"contracts", "egress"},

@@ -3338,17 +3338,9 @@ def _build_reconciler_reviewer(
 
 def _is_review_blocked(review_res: Any) -> bool:
     """Return True if a local reconciler review result must block apply (fail-closed)."""
-    if review_res is None:
-        return False
-    status = str(getattr(review_res, "status", "") or "").strip().lower()
-    verdict = str(getattr(review_res, "verdict", "") or "").strip().lower()
-    if verdict in ("blockers", "block", "blocked") or status == "error":
-        return True
-    if status not in ("ok", "skipped_policy", "skipped_unavailable", "not_ai_reviewed"):
-        return True
-    if verdict not in ("clean", "warnings", "skipped", "not_reviewed"):
-        return True
-    return False
+    from .core.reconciler_review import is_review_result_blocked  # noqa: PLC0415
+
+    return is_review_result_blocked(review_res)
 
 
 def _is_clean_apply(results: Mapping[str, Any]) -> bool:

@@ -157,6 +157,7 @@ from .masked_mirror import (
 from .reconciler_review import (
     LocalReconcilerReviewer,
     ReconcilerFileInput,
+    is_review_result_blocked,
 )
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
@@ -7950,15 +7951,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     selected_paths,
                 )
                 if review_result is not None and not force:
-                    rev_status = str(review_result.get("status") or "").strip().lower()
                     rev_verdict = str(review_result.get("verdict") or "").strip().lower()
-                    review_blocked = (
-                        rev_verdict in ("block", "blockers", "blocked")
-                        or rev_status == "error"
-                        or rev_status not in ("ok", "skipped_policy", "skipped_unavailable", "not_ai_reviewed")
-                        or rev_verdict not in ("clean", "warnings", "skipped", "not_reviewed")
-                    )
-                    if review_blocked:
+                    if is_review_result_blocked(review_result):
                         block_msg = (
                             "Local reconciler review reported blockers; pass force=true to override."
                             if rev_verdict in ("block", "blockers")

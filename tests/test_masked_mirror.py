@@ -4176,9 +4176,18 @@ class StagedProposalStoreAndWorkflowTests(unittest.TestCase):
             expected_legacy_fp = hashlib.sha256(
                 json.dumps(legacy_v22_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
+            expected_v2_payload = {
+                "policy_version": masked_mirror.MIRROR_POLICY_FINGERPRINT_VERSION,
+                **legacy_v22_payload,
+            }
+            expected_v2_fp = hashlib.sha256(
+                json.dumps(expected_v2_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
 
             fp_empty = masked_mirror._compute_policy_fingerprint(cfg_empty)
-            self.assertEqual(fp_empty, expected_legacy_fp)
+            # Bumped policy fingerprint version forces legacy pre-v2 mirrors to rebuild cleanly.
+            self.assertNotEqual(fp_empty, expected_legacy_fp)
+            self.assertEqual(fp_empty, expected_v2_fp)
 
             cfg_with_add = ProjectMirrorConfig(
                 project_id="fp-test",
@@ -5042,6 +5051,162 @@ class MirrorAutoEntitySeedingTests(unittest.TestCase):
             )
             self.assertNotEqual(net_sock.returncode, 0)
             self.assertIn("PermissionError", net_sock.stderr)
+
+            # Pasteboard (pbpaste) clipboard read MUST also be denied inside (deny default).
+            pb_res = run_in_masked_sandbox(["pbpaste"], config=cfg, timeout_s=10.0)
+            self.assertNotEqual(pb_res.returncode, 0, "pbpaste must be denied inside (deny default) profile")
+
+    def test_hard_floor_blocks_airlock_env_json_passwd_otp_and_slack_even_when_allowlisted(self) -> None:
+        synth_slack = (
+            "https://hooks.slack.com/services/"
+            + "T00000010/B00000020/SynthWebhookBlocked998877"
+        )
+        secret_notes = {
+            "env_db.md": "DATABASE_PASSWORD=" + "SyntheticDbPass12345!\n",
+            "env_under.md": "_DATABASE_PASSWORD=" + "SyntheticUnderPass12345!\n",
+            "env_openai.md": "OPENAI_API_KEY=" + "custom-synthetic-key-value-99\n",
+            "env_webhook.md": "WEBHOOK_SECRET=" + "synthetic-webhook-secret-99\n",
+            "env_aws.md": "AWS_SECRET_ACCESS_KEY=" + "wJalrXUtnFEMI/K7MDENG/bPxRfiCY000000\n",
+            "json_apikey.md": '{"api_key": "' + 'synthetic-json-key-12345"}\n',
+            "json_pass.md": '{"password": "' + 'synthetic-json-pass-12345"}\n',
+            "passwd_note.md": "passwd: " + "synthetic-passwd-val-99\n",
+            "otp_fwd.md": "Your verification code is 482913 for sign-in.\n",
+            "otp_rev.md": "482913 is your 2FA code.\n",
+            "slack_hook.md": f"Notify channel via {synth_slack}\n",
+        }
+        with tempfile.TemporaryDirectory(prefix="mir-hard-floor-all-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "safe.md").write_text("# Safe\nRegular work note.\n", encoding="utf-8")
+            for fname, body in secret_notes.items():
+                (src / fname).write_text(body, encoding="utf-8")
+
+            cfg = ProjectMirrorConfig(
+                project_id="hard-floor-all",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="vault",
+                exclude_strict=False,
+                strict_allowlist=tuple(secret_notes.keys()),
+            )
+            sync_project_mirror(cfg)
+            store = ProjectPseudonymStore.load(st, project_id="hard-floor-all")
+
+            self.assertFalse(store.file_manifest["safe.md"]["excluded_strict"])
+            for fname in secret_notes:
+                with self.subTest(file=fname):
+                    entry = store.file_manifest[fname]
+                    self.assertTrue(entry["excluded_strict"], f"{fname} must remain strictly excluded!")
+                    self.assertEqual(entry["strict_reason"], "hard_floor_secret_blocked")
+                    mir_file = mir / entry["mirror_relpath"]
+                    self.assertEqual(mir_file.read_text(encoding="utf-8"), cfg.strict_stub_text)
+
+            # P2-3 #1: Pre-existing mirror with legacy v1 policy fingerprint rebuilds cleanly on next sync.
+            store.policy_fingerprint = "legacy_v1_stale_fingerprint"
+            store.save()
+            res_rebuild = sync_project_mirror(cfg)
+            self.assertGreaterEqual(res_rebuild.synced_files, len(secret_notes) + 1)
+            rebuilt_store = ProjectPseudonymStore.load(st, project_id="hard-floor-all")
+            self.assertNotEqual(rebuilt_store.policy_fingerprint, "legacy_v1_stale_fingerprint")
+            self.assertTrue(rebuilt_store.file_manifest["env_db.md"]["excluded_strict"])
+
+    def test_diverged_line_mirror_redacted_edit_still_flagged_by_diff_risk(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-diverged-risk-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            synth_key = "sk" + "-proj-DivergedRiskSecret1234567890"
+            (src / "settings.py").write_text(
+                f'API_KEY = "{synth_key}"\nMODE = "prod"\n',
+                encoding="utf-8",
+            )
+            cfg = ProjectMirrorConfig(
+                project_id="diverged-risk",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            sync_project_mirror(cfg)
+
+            # Cause line-count divergence in real source (so line_map is None and conflict=True).
+            (src / "settings.py").write_text(
+                f'API_KEY = "{synth_key}"\nMODE = "prod"\nEXTRA_LINE = 1\nEXTRA_LINE_2 = 2\n',
+                encoding="utf-8",
+            )
+            # Tamper with the [SECRET_REDACTED] line in the mirror.
+            (mir / "settings.py").write_text(
+                'API_KEY = "override"\nMODE = "prod"\n',
+                encoding="utf-8",
+            )
+
+            report = inspect_mirror_diff(cfg)
+            self.assertEqual(report.conflict_count, 1)
+            self.assertIsNotNone(report.diff_risk)
+            assert report.diff_risk is not None
+            self.assertTrue(
+                any(f.code == "redaction_marker_tampered" for f in report.diff_risk.flags),
+                f"Expected redaction_marker_tampered on diverged-line redacted edit: {report.diff_risk.flags}",
+            )
+
+    def test_seatbelt_usr_local_deny_narrow_dev_and_temp_dir_disjoint_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mir-sbx-p14-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            extra_deny = root / "secrets"
+            tmp = root / "ephemeral_tmp"
+            for d in (src, mir, extra_deny, tmp):
+                d.mkdir()
+
+            profile = build_seatbelt_sandbox_profile(
+                mir,
+                source_root=src,
+                deny_paths=(extra_deny,),
+                temp_dir=tmp,
+            )
+
+            # 1. /usr/local/etc and /usr/local/var explicitly denied BEFORE targeted OpenSSL/CA allowlist.
+            idx_usr_etc = profile.find('(subpath "/usr/local/etc")')
+            idx_usr_var = profile.find('(subpath "/usr/local/var")')
+            idx_openssl_allow = profile.find('(regex #"^/(opt/homebrew|usr/local)/etc/openssl@[0-9]+/")')
+            self.assertGreater(idx_usr_etc, 0)
+            self.assertGreater(idx_usr_var, 0)
+            self.assertGreater(idx_openssl_allow, idx_usr_etc)
+            self.assertGreater(idx_openssl_allow, idx_usr_var)
+
+            # 2. Broad `(subpath "/dev")` is GONE; explicit pseudo-devices + `/dev/fd` are present.
+            self.assertNotIn('(subpath "/dev")', profile)
+            for dev_lit in (
+                '(literal "/dev/null")',
+                '(literal "/dev/zero")',
+                '(literal "/dev/random")',
+                '(literal "/dev/urandom")',
+                '(literal "/dev/tty")',
+                '(literal "/dev/dtracehelper")',
+                '(literal "/dev/autofs_nowait")',
+                '(subpath "/dev/fd")',
+            ):
+                self.assertIn(dev_lit, profile)
+
+            # 3. Overlapping temp_dir with source_root or deny_paths MUST fail closed.
+            (src / "sub").mkdir()
+            (extra_deny / "sub").mkdir()
+            for bad_tmp in (src, src / "sub", root, extra_deny, extra_deny / "sub"):
+                with self.subTest(bad_tmp=str(bad_tmp)):
+                    with self.assertRaises(MirrorSecurityError):
+                        build_seatbelt_sandbox_profile(
+                            mir,
+                            source_root=src,
+                            deny_paths=(extra_deny,),
+                            temp_dir=bad_tmp,
+                        )
 
     def test_inspect_mirror_diff_automatically_attaches_layer1_diff_risk_report(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mir-diff-risk-") as td:

@@ -244,7 +244,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
 
     def test_stdlib_only_and_acyclic_core_dag(self) -> None:
         allowed_internal: dict[str, set[str]] = {
-            "telemetry": {"contracts"},
+            "telemetry": {"contracts", "router"},
             "dashboard": {"contracts", "telemetry"},
             "control_center": {"airlock", "contracts", "egress", "router", "telemetry", "vault_gate"},
             "proxy": {

@@ -70,6 +70,13 @@ from .airlock import (
     OptionalDependencyError,
     SessionVault,
     TYPED_TOKEN_RE,
+    _LABELED_SECRET_RE,
+    _OTP_FORWARD_RE,
+    _OTP_REVERSE_RE,
+    _PROVIDER_SECRET_RE,
+    _detect_labeled_secret_spans,
+    _has_provider_secret,
+    _iter_provider_secret_spans,
     decrypt_aead_payload,
     encrypt_aead_payload,
 )
@@ -132,6 +139,7 @@ MIRROR_STORE_SCHEMA_VERSION = "masked_mirror_store.v1"
 MIRROR_MANIFEST_SCHEMA_VERSION = "masked_mirror_manifest.v1"
 MIRROR_REGISTRY_SCHEMA_VERSION = "masked_mirror_registry.v1"
 STAGED_PROPOSAL_SCHEMA_VERSION = "staged_proposal.v1"
+MIRROR_POLICY_FINGERPRINT_VERSION = 2
 MIRROR_BRANCH_NAME = "mirror-base"
 MIRROR_GIT_USER_NAME = "Airlock Mirror"
 MIRROR_GIT_USER_EMAIL = "airlock-mirror@localhost.invalid"
@@ -606,35 +614,8 @@ _PEM_TRUNCATED_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
     re.IGNORECASE,
 )
-_PROVIDER_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])("
-    r"gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
-    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
-    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
-    r"|glpat-[A-Za-z0-9_-]{16,}"
-    r"|npm_[A-Za-z0-9]{20,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|ph[cx]_[A-Za-z0-9]{20,}"
-    r"|bot\d{8,11}:[A-Za-z0-9_-]{30,}"
-    r"|(?i:https://hooks\.slack\.com/services/)T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
-)
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
-    re.IGNORECASE,
-)
-_LABELED_SECRET_RE = re.compile(
-    r"(\b(?:api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|wachtwoord|passphrase)"
-    r"[ \t]*[:=][ \t]*)"
-    r"(?:([\"'])([^\"'\r\n]{6,})\2|()([^\s\"'`,;}]{6,}))",
     re.IGNORECASE,
 )
 _NON_SECRET_WORDS: frozenset[str] = frozenset({
@@ -1902,12 +1883,6 @@ def _unlink_regular_file_nofollow(target: Path, *, stop_prune_at: Path | None = 
 _is_valid_iban = is_valid_iban
 
 
-def _has_provider_secret(text: str) -> bool:
-    if not text:
-        return False
-    return bool(_PROVIDER_SECRET_RE.search(text) or has_sk_secret_token(text))
-
-
 def _is_valid_luhn(candidate: str) -> bool:
     digits = [int(ch) for ch in candidate if ch.isdigit()]
     if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
@@ -2259,22 +2234,20 @@ def hard_redact_mirror_text(
 
     out = _PCT_TOKEN_RE.sub(_repl_pct, out)
 
-    # 4. Provider secret tokens (API keys, PATs, Slack/GitHub/AWS/JWT) and unprefixed sk- secrets.
-    out, n = _PROVIDER_SECRET_RE.subn("[SECRET_REDACTED]", out)
-    _bump("SECRET", n)
-    sk_spans = iter_sk_secret_token_spans(out)
-    if sk_spans:
-        sk_parts: list[str] = []
-        sk_pos = 0
-        for s_start, s_end in sk_spans:
-            if s_start < sk_pos:
+    # 4. Canonical provider secret tokens (API keys, PATs, Slack webhooks, GitHub/AWS/JWT, sk-).
+    provider_spans = list(_iter_provider_secret_spans(out))
+    if provider_spans:
+        prov_parts: list[str] = []
+        prov_pos = 0
+        for s_start, s_end, _s_val in provider_spans:
+            if s_start < prov_pos:
                 continue
-            sk_parts.append(out[sk_pos:s_start])
-            sk_parts.append("[SECRET_REDACTED]")
+            prov_parts.append(out[prov_pos:s_start])
+            prov_parts.append("[SECRET_REDACTED]")
             _bump("SECRET")
-            sk_pos = s_end
-        sk_parts.append(out[sk_pos:])
-        out = "".join(sk_parts)
+            prov_pos = s_end
+        prov_parts.append(out[prov_pos:])
+        out = "".join(prov_parts)
 
     # 5. Bearer / Basic auth headers.
     def _repl_auth(m: re.Match[str]) -> str:
@@ -2292,36 +2265,43 @@ def hard_redact_mirror_text(
 
     out = _AUTH_HEADER_RE.sub(_repl_auth, out)
 
-    # 6. Labeled secrets (`api_key = "..."`, `password: ...`).
-    def _repl_labeled(m: re.Match[str]) -> str:
-        prefix = m.group(1)
-        quote = m.group(2) or ""
-        val = m.group(3) if quote else m.group(5)
-        trailing = ""
-        if not quote:
-            while val:
-                if val[-1] in ".,;:":
-                    trailing = val[-1] + trailing
-                    val = val[:-1]
-                elif val[-1] == ")" and val.count(")") > val.count("("):
-                    trailing = val[-1] + trailing
-                    val = val[:-1]
-                else:
-                    break
-        if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
-            return m.group(0)
-        if preserve_code_syntax and not quote:
-            low_val = val.lower()
-            if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or val.endswith(("(", "[")):
-                return m.group(0)
-        if not quote and len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
-            return m.group(0)
-        _bump("SECRET")
-        if quote:
-            return f"{prefix}{quote}[SECRET_REDACTED]{quote}"
-        return f"{prefix}[SECRET_REDACTED]{trailing}"
+    # 6. Labeled secrets via canonical Airlock detector (env vars, JSON keys, passwd:, etc.).
+    labeled_spans = _detect_labeled_secret_spans(out)
+    if labeled_spans:
+        lbl_parts: list[str] = []
+        lbl_pos = 0
+        for sp in sorted(labeled_spans, key=lambda item: item.start):
+            if sp.start < lbl_pos:
+                continue
+            val = sp.text
+            is_quoted = sp.start > 0 and out[sp.start - 1] in ("'", '"')
+            if preserve_code_syntax and not is_quoted:
+                low_val = val.lower()
+                if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or val.endswith(("(", "[")):
+                    continue
+            lbl_parts.append(out[lbl_pos : sp.start])
+            lbl_parts.append("[SECRET_REDACTED]")
+            _bump("SECRET")
+            lbl_pos = sp.end
+        lbl_parts.append(out[lbl_pos:])
+        out = "".join(lbl_parts)
 
-    out = _LABELED_SECRET_RE.sub(_repl_labeled, out)
+    # 6b. One-time verification / 2FA / MFA passcodes (canonical Airlock OTP detectors).
+    for otp_re in (_OTP_FORWARD_RE, _OTP_REVERSE_RE):
+        otp_matches = list(otp_re.finditer(out))
+        if otp_matches:
+            otp_parts: list[str] = []
+            otp_pos = 0
+            for m in otp_matches:
+                s, e = m.start(1), m.end(1)
+                if s < otp_pos:
+                    continue
+                otp_parts.append(out[otp_pos:s])
+                otp_parts.append("[SECRET_REDACTED]")
+                _bump("SECRET")
+                otp_pos = e
+            otp_parts.append(out[otp_pos:])
+            out = "".join(otp_parts)
 
     # 7. ISO 13616 MOD-97 validated IBANs (reusing canonical `core.router.iter_valid_iban_spans`).
     iban_spans = iter_valid_iban_spans(out)
@@ -2409,11 +2389,21 @@ def hard_redact_mirror_text(
 def _has_hard_floor_secret_or_id(raw_text: str) -> bool:
     """Return True if `raw_text` contains any Hard-Floor secret, IBAN, BSN/SSN, or payment card.
 
-    Files containing these Hard-Floor items MUST NEVER be copied into a regular Frontier
-    vault mirror — even if explicitly listed in `strict_allowlist` ("Mark Normal").
+    Reuses canonical Airlock Hard-Floor secret detectors (`_detect_labeled_secret_spans`,
+    `_OTP_FORWARD_RE`, `_OTP_REVERSE_RE`, provider tokens, Slack webhooks) alongside
+    `hard_redact_mirror_text()` so `_`-prefixed env vars, JSON-quoted keys, `passwd:`,
+    OTP codes, IBANs, BSN/SSNs, payment cards, and private keys are permanently blocked
+    from regular Frontier vault mirrors even with `exclude_strict=False` or `strict_allowlist`.
     """
     if not raw_text:
         return False
+    if (
+        _has_provider_secret(raw_text)
+        or bool(_detect_labeled_secret_spans(raw_text))
+        or bool(_OTP_FORWARD_RE.search(raw_text))
+        or bool(_OTP_REVERSE_RE.search(raw_text))
+    ):
+        return True
     _, counts = hard_redact_mirror_text(raw_text, preserve_code_syntax=False)
     return any(counts.get(lbl, 0) > 0 for lbl in _AIRLOCK_HARD_FLOOR_LABELS)
 
@@ -3894,6 +3884,7 @@ def _compute_policy_fingerprint(
     """Compute a deterministic SHA-256 fingerprint of all masking and exclusion policy settings."""
     eff_seed = config.seed_entities if seed_entities is None else bool(seed_entities)
     payload: dict[str, Any] = {
+        "policy_version": MIRROR_POLICY_FINGERPRINT_VERSION,
         "profile": config.profile,
         "airlock_mode": config.airlock_mode,
         "exclude_strict": bool(config.exclude_strict),
@@ -5510,12 +5501,14 @@ def inspect_mirror_diff(
                     # Line count diverged and could not be aligned safely; never overwrite redacted data.
                     restored_content = _unmask_fragment(mir_text)
                     unresolved = _find_unresolved_placeholders(restored_content, store.session_nonce)
-                    if _HARD_REDACT_MARKER_RE.search(base_mir_text) and not conflict:
-                        conflict = True
-                        conflict_reason = "ambiguous_redacted_region_edited"
-                        file_warnings.append(
-                            "Blocked apply because permanently redacted regions could not be aligned cleanly with the original file."
-                        )
+                    if _HARD_REDACT_MARKER_RE.search(base_mir_text):
+                        touched_redacted_for_risk = True
+                        if not conflict:
+                            conflict = True
+                            conflict_reason = "ambiguous_redacted_region_edited"
+                            file_warnings.append(
+                                "Blocked apply because permanently redacted regions could not be aligned cleanly with the original file."
+                            )
             else:
                 restored_content = _unmask_fragment(mir_text)
                 unresolved = _find_unresolved_placeholders(restored_content, store.session_nonce)
@@ -5928,14 +5921,17 @@ def build_seatbelt_sandbox_profile(
        `iokit-get-properties`, `ipc-posix-shm* ipc-sysv*`, and `network*` (default `allow_network=False`).
     2. Explicit minimal read-only + `file-map-executable` system runtime paths (`/System`,
        `/usr`, `/bin`, `/sbin`, `/Library/Frameworks`, `/Library/Apple`,
-       `/Library/Developer/CommandLineTools`, `/opt/homebrew` minus `etc`/`var` except
-       read-only OpenSSL/CA bundles, explicit `/private/etc` literals without `/etc/hosts`,
-       explicit `/private/var/db/{timezone,dyld,xcode_select_link}`, `/private/var/select`,
-       `/dev`) and pseudo-device writes allow macOS binaries, Python, unittest, git, and Node
-       to run offline without exposing host config or user data.
-    3. Explicit `(deny file-read* file-write* (subpath "..."))` rules reinforce denial
-       of `/opt/homebrew/etc`, `/opt/homebrew/var`, standard sensitive user directories,
-       `source_root`, and `deny_paths`.
+       `/Library/Developer/CommandLineTools`, `/opt/homebrew`, explicit `/private/etc`
+       literals without `/etc/hosts`, explicit `/private/var/db/{timezone,dyld,xcode_select_link}`,
+       `/private/var/select`), plus explicit pseudo-device read/write literals (`/dev/null`,
+       `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/dtracehelper`,
+       `/dev/autofs_nowait`, and `(subpath "/dev/fd")`, never exposing `/dev/ttys*`), allow
+       macOS binaries, Python, unittest, git, and Node to run offline without exposing host
+       config or user data.
+    3. Explicit `(deny file-read* file-write* (subpath "..."))` rules deny `/opt/homebrew/etc`,
+       `/opt/homebrew/var`, `/usr/local/etc`, and `/usr/local/var` (before the targeted
+       read-only OpenSSL/CA cert allowlist), standard sensitive user directories, `source_root`,
+       and `deny_paths`. `temp_dir` must be strictly disjoint from `source_root` and `deny_paths`.
     4. Minimal `file-read-metadata` on literal ancestor directories permits `getcwd()` /
        `realpath()` traversal without allowing directory listing in denied parents.
     5. Explicit `(allow file-read* file-write* (subpath "<resolved_mirror_root>"))` (and
@@ -5977,15 +5973,27 @@ def build_seatbelt_sandbox_profile(
         src_p = Path(source_root)
         reject_symlinks(src_p, error_cls=MirrorSecurityError, label="source_root")
         src_resolved = _resolve_seatbelt_subpath(src_p)
-        if _is_subpath(Path(src_resolved), resolved_mirror_path):
+        src_resolved_path = Path(src_resolved)
+        if _is_subpath(src_resolved_path, resolved_mirror_path):
             raise MirrorSecurityError("source_root must not reside inside mirror_root.")
+        if resolved_temp_path is not None and (
+            _is_subpath(resolved_temp_path, src_resolved_path)
+            or _is_subpath(src_resolved_path, resolved_temp_path)
+        ):
+            raise MirrorSecurityError("temp_dir must be strictly disjoint from source_root.")
         _add_deny(src_resolved)
 
     # 3. Caller-provided deny_paths.
     for dp in deny_paths:
         dp_resolved = _resolve_seatbelt_subpath(dp)
-        if _is_subpath(Path(dp_resolved), resolved_mirror_path):
+        dp_resolved_path = Path(dp_resolved)
+        if _is_subpath(dp_resolved_path, resolved_mirror_path):
             raise MirrorSecurityError(f"deny_path must not reside inside mirror_root: {dp}")
+        if resolved_temp_path is not None and (
+            _is_subpath(resolved_temp_path, dp_resolved_path)
+            or _is_subpath(dp_resolved_path, resolved_temp_path)
+        ):
+            raise MirrorSecurityError(f"temp_dir must be strictly disjoint from deny_path: {dp}")
         _add_deny(dp_resolved)
 
     lines: list[str] = [
@@ -6043,7 +6051,6 @@ def build_seatbelt_sandbox_profile(
         "/private/var/db/timezone",
         "/private/var/db/dyld",
         "/private/var/select",
-        "/dev",
     ]
     # Also allow the active Python interpreter prefix read-only if installed outside standard system roots
     # (never if inside source_root or deny_candidates).
@@ -6068,6 +6075,13 @@ def build_seatbelt_sandbox_profile(
         "/etc",
         "/var",
         "/tmp",
+        "/dev/null",
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/tty",
+        "/dev/dtracehelper",
+        "/dev/autofs_nowait",
     ]
     if allow_network:
         readonly_runtime_literals.append("/private/etc/resolv.conf")
@@ -6080,6 +6094,7 @@ def build_seatbelt_sandbox_profile(
         "/private/tmp",
         "/Library",
         "/opt",
+        "/dev",
     )
 
     lines.append("(allow file-map-executable")
@@ -6089,6 +6104,7 @@ def build_seatbelt_sandbox_profile(
     lines.append("(allow file-read*")
     for rt_path in readonly_runtime_subpaths:
         lines.append(f'    (subpath "{_escape_seatbelt_str(rt_path)}")')
+    lines.append('    (subpath "/dev/fd")')
     for lit_path in readonly_runtime_literals:
         lines.append(f'    (literal "{_escape_seatbelt_str(lit_path)}")')
     lines.append(")")
@@ -6097,12 +6113,14 @@ def build_seatbelt_sandbox_profile(
         lines.append(f'    (literal "{_escape_seatbelt_str(meta_path)}")')
     lines.append(")")
 
-    # Explicitly deny Homebrew config/state subdirectories after allowing /opt/homebrew,
-    # allowing ONLY read-only OpenSSL/CA runtime config needed by Homebrew Python/Node.
+    # Explicitly deny Homebrew and /usr/local config/state subdirectories after allowing
+    # /opt/homebrew and /usr, allowing ONLY read-only OpenSSL/CA runtime config needed by Python/Node.
     lines.append(
         "(deny file-read* file-write*\n"
         '    (subpath "/opt/homebrew/etc")\n'
         '    (subpath "/opt/homebrew/var")\n'
+        '    (subpath "/usr/local/etc")\n'
+        '    (subpath "/usr/local/var")\n'
         ")"
     )
     lines.append(

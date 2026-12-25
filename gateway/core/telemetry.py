@@ -34,6 +34,10 @@ from .contracts import (
     GatewayAuditRecord,
     RoutingDecision,
 )
+from .router import (
+    PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    redact_provider_secrets,
+)
 
 
 DEFAULT_RECENT_LIMIT = 25
@@ -50,24 +54,6 @@ _WHITESPACE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
-)
-_PROVIDER_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9])("
-    r"gh[pousr]_[A-Za-z0-9_]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
-    r"|xapp-\d-[A-Za-z0-9-]{10,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"
-    r"|whsec_[A-Za-z0-9+/=_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{30,}"
-    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
-    r"|glpat-[A-Za-z0-9_-]{16,}"
-    r"|npm_[A-Za-z0-9]{20,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|ph[cx]_[A-Za-z0-9]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r")(?![A-Za-z0-9_-])"
 )
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])",
@@ -183,7 +169,7 @@ def sanitize_audit_text(text: str, *, max_length: int = MAX_SUMMARY_CHARS) -> st
         return ""
     cleaned = _PEM_BLOCK_RE.sub("[SECRET_REDACTED]", text)
     cleaned = _WHITESPACE_CTRL_RE.sub(" ", cleaned).strip()
-    cleaned = _PROVIDER_SECRET_RE.sub("[SECRET_REDACTED]", cleaned)
+    cleaned = redact_provider_secrets(cleaned, aggressive=True)
     cleaned = _AUTH_HEADER_RE.sub(r"\1 [AUTH_REDACTED]", cleaned)
     cleaned = _LABELED_SECRET_RE.sub(r"\1=[SECRET_REDACTED]", cleaned)
     cleaned = _URL_USERINFO_RE.sub(r"\1[AUTH_REDACTED]@", cleaned)
@@ -1454,11 +1440,13 @@ class LocalShieldEventLog:
         except UnicodeDecodeError:
             return
 
+        needs_persist = False
         raw_events: list[Mapping[str, Any]] = []
         try:
             parsed = json.loads(text)
         except ValueError:
             # Support legacy JSONL lines (one event JSON object per line), fingerprinting on load.
+            needs_persist = True
             for raw_line in text.splitlines():
                 line = raw_line.strip()
                 if not line:
@@ -1473,19 +1461,53 @@ class LocalShieldEventLog:
             if isinstance(parsed, dict) and parsed.get("schema_version") == LOCAL_SHIELD_SCHEMA_VERSION:
                 ev_list = parsed.get("events")
                 if isinstance(ev_list, list):
-                    raw_events = [item for item in ev_list if isinstance(item, Mapping)]
+                    for item in ev_list:
+                        if isinstance(item, Mapping):
+                            raw_events.append(item)
+                        else:
+                            needs_persist = True
+                else:
+                    return
             elif isinstance(parsed, dict) and "product" in parsed and "summary" in parsed:
                 # Single-line JSONL legacy file containing one raw LocalShieldEvent object.
+                needs_persist = True
                 raw_events = [parsed]
             else:
                 return
 
+        if len(raw_events) > self._max_events:
+            needs_persist = True
+
         self._events.clear()
         for item in raw_events[-self._max_events :]:
             try:
-                self._events.append(LocalShieldEvent.from_dict(item))
+                ev = LocalShieldEvent.from_dict(item)
             except ContractValidationError:
+                needs_persist = True
                 continue
+            self._events.append(ev)
+            if not needs_persist:
+                raw_hidden = item.get("hidden_items")
+                ev_hidden = [hi.to_dict() for hi in ev.hidden_items]
+                if not isinstance(raw_hidden, list) or len(raw_hidden) != len(ev_hidden):
+                    needs_persist = True
+                else:
+                    for raw_hi, clean_hi in zip(raw_hidden, ev_hidden):
+                        if not isinstance(raw_hi, Mapping):
+                            needs_persist = True
+                            break
+                        if (
+                            raw_hi.get("original") != clean_hi["original"]
+                            or raw_hi.get("is_fingerprint") != clean_hi["is_fingerprint"]
+                            or raw_hi.get("label") != clean_hi["label"]
+                            or raw_hi.get("placeholder") != clean_hi["placeholder"]
+                            or raw_hi.get("action") != clean_hi["action"]
+                        ):
+                            needs_persist = True
+                            break
+
+        if needs_persist:
+            self._persist_locked()
 
     def _persist_locked(self) -> None:
         if self._path is None:

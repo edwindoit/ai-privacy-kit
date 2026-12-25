@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from .contracts import (
     ContractValidationError,
@@ -619,6 +619,31 @@ class LocalReviewResult:
 # ---------------------------------------------------------------------------
 # Trigger Policy & Stray Marker Safety Helpers
 # ---------------------------------------------------------------------------
+
+
+def is_review_result_blocked(result: Any) -> bool:
+    """Return True if a local reconciler review result (object or dict) must block apply (fail-closed)."""
+    if result is None:
+        return False
+    if isinstance(result, LocalReviewResult):
+        return result.blocked
+    if isinstance(result, Mapping):
+        if result.get("blocked") is True:
+            return True
+        status = str(result.get("status") or "").strip().lower()
+        verdict = str(result.get("verdict") or "").strip().lower()
+    else:
+        if getattr(result, "blocked", False) is True:
+            return True
+        status = str(getattr(result, "status", "") or "").strip().lower()
+        verdict = str(getattr(result, "verdict", "") or "").strip().lower()
+    if verdict in ("blockers", "block", "blocked") or status == "error":
+        return True
+    if status not in ("ok", "skipped_policy", "skipped_unavailable", "not_ai_reviewed"):
+        return True
+    if verdict not in ("clean", "warnings", "skipped", "not_reviewed"):
+        return True
+    return False
 
 
 def find_stray_redaction_markers(text: str) -> tuple[str, ...]:
@@ -1663,17 +1688,26 @@ class LocalReconcilerReviewer:
         started = time.monotonic()
         if not isinstance(require_review, bool):
             raise ContractValidationError("require_review must be a bool.")
+        if not isinstance(mode, str) or mode.strip().lower() not in VALID_LOCAL_REVIEW_MODES:
+            raise ContractValidationError(
+                f"Invalid local review mode {mode!r}; expected one of {VALID_LOCAL_REVIEW_MODES}."
+            )
         eff_patterns = (
             self.risky_path_patterns
             if risky_path_patterns is None
             else _normalize_risky_path_patterns(risky_path_patterns)
         )
-        norm_mode = mode.strip().lower() if isinstance(mode, str) else ""
-        is_required = norm_mode == "required" or require_review
+        norm_mode = mode.strip().lower()
+        if norm_mode == "off" and require_review:
+            raise ContractValidationError(
+                "Contradictory policy: mode='off' cannot be combined with require_review=True."
+            )
+        eff_mode = "required" if require_review else norm_mode
+        is_required = eff_mode == "required"
 
         triggered, triggers = should_run_local_review(
             files,
-            mode=mode,
+            mode=eff_mode,
             risky_path_patterns=eff_patterns,
             bulk_change_threshold=bulk_change_threshold,
             diff_risk=diff_risk,
@@ -1915,6 +1949,7 @@ __all__ = [
     "find_stray_redaction_markers",
     "format_local_review_markdown",
     "has_stray_redaction_markers",
+    "is_review_result_blocked",
     "parse_local_review_response",
     "should_run_local_review",
 ]

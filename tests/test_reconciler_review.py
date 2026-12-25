@@ -1101,6 +1101,74 @@ class SpotlightBulletsAndDiffRiskIntegrationTests(unittest.TestCase):
         self.assertTrue(any("app/sync.py:21" in b for b in off_res.spotlight_bullets))
         self.assertLessEqual(len(off_res.spotlight_bullets), 3)
 
+    def test_require_review_gate_rejects_mode_off_never_skips_benign_and_shared_blocked_helper(self) -> None:
+        from gateway.core import is_review_result_blocked
+
+        benign_files = [
+            ReconcilerFileInput(
+                relpath="docs/readme.md",
+                action="modify",
+                status="clean",
+                diff_excerpt="-Hello\n+Hello world\n",
+            )
+        ]
+        dead_port = _find_unused_loopback_port()
+        offline_reviewer = LocalReconcilerReviewer(
+            base_url=f"http://127.0.0.1:{dead_port}",
+            model="local-review",
+            connect_probe_s=0.2,
+        )
+
+        # 1. mode="off" + require_review=True is contradictory and MUST raise ContractValidationError.
+        with self.assertRaises(ContractValidationError):
+            offline_reviewer.review(benign_files, mode="off", require_review=True)
+
+        # 2. Benign batch with mode="auto", require_review=True MUST NOT skip and MUST fail closed offline.
+        res_benign_off = offline_reviewer.review(benign_files, mode="auto", require_review=True)
+        self.assertEqual(res_benign_off.status, "not_ai_reviewed")
+        self.assertEqual(res_benign_off.verdict, "blocked")
+        self.assertTrue(res_benign_off.blocked)
+        self.assertFalse(res_benign_off.ai_reviewed)
+        self.assertFalse(res_benign_off.approved)
+        self.assertIn("mode:required", res_benign_off.triggers)
+        self.assertTrue(is_review_result_blocked(res_benign_off))
+        self.assertTrue(is_review_result_blocked(res_benign_off.to_dict()))
+
+        # 3. Benign batch with online reviewer + require_review=True MUST actually execute review.
+        called: list[str] = []
+
+        def _ok_llm(endpoint_url: str, model: str, system_prompt: str, user_prompt: str) -> str:
+            called.append(model)
+            return json.dumps({
+                "verdict": "clean",
+                "summary": "Benign documentation edit verified.",
+                "findings": [],
+                "conflict_resolutions": [],
+            })
+
+        online_reviewer = LocalReconcilerReviewer(
+            base_url="http://127.0.0.1:8080",
+            model="local-review",
+            llm_fn=_ok_llm,
+        )
+        res_benign_ok = online_reviewer.review(benign_files, mode="auto", require_review=True)
+        self.assertEqual(called, ["local-review"])
+        self.assertEqual(res_benign_ok.status, "ok")
+        self.assertEqual(res_benign_ok.verdict, "clean")
+        self.assertTrue(res_benign_ok.ai_reviewed)
+        self.assertTrue(res_benign_ok.approved)
+        self.assertFalse(res_benign_ok.blocked)
+        self.assertFalse(is_review_result_blocked(res_benign_ok))
+        self.assertFalse(is_review_result_blocked(res_benign_ok.to_dict()))
+
+        # 4. Shared is_review_result_blocked() helper checks both dicts and objects fail-closed.
+        self.assertFalse(is_review_result_blocked(None))
+        self.assertFalse(is_review_result_blocked({"status": "not_ai_reviewed", "verdict": "not_reviewed"}))
+        self.assertTrue(is_review_result_blocked({"status": "not_ai_reviewed", "verdict": "blocked"}))
+        self.assertTrue(is_review_result_blocked({"status": "error", "verdict": "skipped"}))
+        self.assertTrue(is_review_result_blocked({"status": "unknown", "verdict": "clean"}))
+        self.assertTrue(is_review_result_blocked({"status": "ok", "verdict": "unexpected"}))
+
 
 if __name__ == "__main__":
     unittest.main()
