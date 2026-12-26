@@ -37,10 +37,9 @@ flowchart TD
 
 ### The Shared, Swappable Local Engine
 Local components talk to local models strictly over loopback (`127.0.0.1`) or private Tailscale CGNAT (`100.64.0.0/10`) using standard HTTP JSON endpoints:
-- **Local LLM (`AI_PRIVACY_KIT_LOCAL_URL`):** Powers zero-egress `local` answers, local reconciler diff review (`core/reconciler_review.py`), and local note distillation (`core/vault_gate.py`). Local-only mode forces `fallback="none"` (fails closed rather than silently escalating to cloud).
-- **Local Embedding Model (`core/vault_index.py` / `AI_PRIVACY_KIT_EMBED_URL`):** Computes Matryoshka-truncated, L2-normalized `float32` chunk embeddings stored inside a local `0600` SQLite DB; degrades cleanly to FTS5 + `[[wikilink]]` graph if offline.
-- **Local Cross-Encoder Reranker (`core/vault_index.py` / `AI_PRIVACY_KIT_RERANK_URL`):** Reranks hybrid RRF candidates locally with sigmoid score calibration; degrades cleanly if offline.
-- **Upgrade discipline (`gateway/privacy_bench/`):** Swap in a new local model checkpoint and benchmark it via `privacy-kit bench --pipelines local_llm --live-base-url http://127.0.0.1:8080/v1 --live-model <model>` before promoting it.
+- **Local LLM (`AI_PRIVACY_KIT_LOCAL_URL`):** Powers zero-egress `local` answers, local reconciler diff review (`core/reconciler_review.py`), and local browser/vision helper calls (`core/browser_agent.py`, `core/vision_reader.py`). Local-only mode forces `fallback="none"` (fails closed rather than silently escalating to cloud).
+- **Local Embedding & Reranker Endpoints (`AI_PRIVACY_KIT_EMBED_URL`, `AI_PRIVACY_KIT_RERANK_URL`):** Configured for downstream host adapters over loopback/Tailscale via `core/egress.py` (`validate_local_endpoint_url`, `post_local_json`).
+- **Upgrade discipline (`gateway/privacy_bench/`):** Verify Hard Safety Floor & span-level pseudonymization with `python3 -m gateway.privacy_bench.span_eval --json` and evaluate candidate local checkpoints on your local eval set before promoting them.
 
 ### Core Components (`gateway/core/` + `gateway/redactor.py` + `gateway/v2_cli.py`)
 
@@ -48,12 +47,12 @@ Local components talk to local models strictly over loopback (`127.0.0.1`) or pr
    - Permanently strips checksum-validated IBANs, national IDs (Dutch BSN 11-proef, US SSN), IIN+Luhn payment cards, phones, PEM blocks, API tokens, encoded secrets (`core/encoded_scanner.py`), OTPs, and auth URLs.
    - Excludes `sensitivity: strict` notes and secret files from mirrors by default; supports optional AES-256-GCM at-rest encryption of pseudonym maps via OS Keychain (`core/keystore.py`).
 
-2. **Wall 2 — Airlock Proxy, Safe Tools MCP & Schema-Only Tables (`core/airlock.py`, `core/proxy.py`, `core/privacy_mcp.py`, `core/schema_exec.py`, `core/vault_index.py`, `core/vault_gate.py`):**
+2. **Wall 2 — Airlock Proxy, Safe Tools MCP & Schema-Only Tables (`core/airlock.py`, `core/proxy.py`, `core/privacy_mcp.py`, `core/schema_exec.py`):**
    - **Airlock & Streaming Proxy:** Masks entities with session-nonce typed tokens (`<<PERSON_<nonce>_1>>`), enforces outbound leak guards, and rehydrates responses seamlessly across SSE chunk splits (`StreamRehydrator`).
    - **Safe Tools MCP (`privacy-kit mcp`):** Exposes 12 privacy-checked tools (sandboxed workspace execution, minimized web search, local OCR/vision, schema-only tables, staged proposals) over stdio JSON-RPC 2.0.
    - **Schema-Only Table Analysis (`.csv`, `.json`, `.xlsx`):** Loads local spreadsheets with hardened stdlib parsers (blocking zip bombs, forged uncompressed sizes, path traversal, and XML `DOCTYPE`/`ENTITY`), strips real values to scrubbed column headers + 3 synthetic sample rows, and executes read-only SQLite `SELECT` queries strictly locally (`set_authorizer`).
 
-3. **Wall 3 — Offline OS Sandbox, CoW Clones & Local Review (`core/sandbox_agent.py`, `core/diff_risk.py`, `core/reconciler_review.py`, `core/diagnostics.py`, `core/launcher.py`):**
+3. **Wall 3 — Offline OS Sandbox, CoW Clones & Local Review (`core/privacy_mcp.py`, `core/diff_risk.py`, `core/reconciler_review.py`, `core/diagnostics.py`, `core/launcher.py`):**
    - Confines workspace commands inside default-deny macOS Seatbelt profiles (`allow_network=False`, no `$HOME` access) on isolated Copy-on-Write clones.
    - Stages all proposed mirror edits for deterministic risk scanning (`core/diff_risk.py`), optional local LLM reconciler review, and explicit user `privacy-kit proposals apply`.
    - Verifies Wall 2 & Wall 3 locally via `privacy-kit doctor && privacy-kit selftest`, and manages loopback-only LaunchAgent / `systemd --user` services via `privacy-kit service`.
@@ -67,8 +66,8 @@ Local components talk to local models strictly over loopback (`127.0.0.1`) or pr
 | Tier | Implementation | What Leaves Your Machine | Key Guardrails |
 |---|---|---|---|
 | **Tier 0: Schema-Only Local Exec** | `gateway/core/schema_exec.py` | PII-scrubbed column schema + 3 synthetic dummy rows (**0 real rows**) | Hardened `.csv`/`.json`/`.xlsx` loader, outbound `SchemaLeakError` guard, read-only SQLite `set_authorizer` (blocks writes/`ATTACH`/`PRAGMA`/recursive CTEs), declarative placeholder templates — zero arbitrary Python execution |
-| **Tier 1: Local Engine** | `gateway/core/vault_index.py`, `gateway/core/proxy.py` | **0 bytes** | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, forced `fallback="none"` |
-| **Tier 3A: Local Airlock Proxy & Review Gate** | `gateway/core/airlock.py`, `gateway/core/vault_gate.py`, `gateway/core/proxy.py` | Hard-redacted secrets + reversibly pseudonymized typed tokens (`<<PERSON_<nonce>_1>>`), or approved distilled brief | Secrets hard-redacted permanently (never vaulted), one-time RAM approval gate, per-block SSE `StreamRehydrator`, RAM-ephemeral vault by default (optional AES-256-GCM fails closed without `cryptography`) |
+| **Tier 1: Local Engine** | `gateway/core/egress.py`, `gateway/core/proxy.py` | **0 bytes** | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, forced `fallback="none"` |
+| **Tier 3A: Local Airlock Proxy** | `gateway/core/airlock.py`, `gateway/core/proxy.py` | Hard-redacted secrets + reversibly pseudonymized typed tokens (`<<PERSON_<nonce>_1>>`) | Secrets hard-redacted permanently (never vaulted), outbound leak guards, per-block SSE `StreamRehydrator`, RAM-ephemeral vault by default (optional AES-256-GCM fails closed without `cryptography`) |
 
 ### Shared Core Hardening Invariants
 - **Atomic worst-case spend pre-reservation (`core/egress.py`):** Thread-safe `Decimal` `SpendGuard` reserves worst-case cost across retries before any HTTP dispatch, fails closed on unknown model pricing, retains worst-case spend on post-dispatch failures, disables system HTTP proxies (`ProxyHandler({})`), and blocks all 3xx redirects.
@@ -80,7 +79,7 @@ Local components talk to local models strictly over loopback (`127.0.0.1`) or pr
 ## Part 3 — Honest Threat Model
 
 ### Threats Mitigated
-1. **Direct PII and secret leakage:** Checksum-validated redaction (`redactor.py`) plus fail-closed outbound leak guards (`airlock.py`, `vault_gate.py`, `encoded_scanner.py`) strip IBANs, enabled national IDs, Luhn cards, phones, emails, API keys, encoded secrets, OTPs, PEM blocks, local file paths, and auth URLs before egress (`0.0%` direct PII leak on the 12-scenario synthetic benchmark and `100.0%` Hard Safety Floor on the span evaluation corpus).
+1. **Direct PII and secret leakage:** Checksum-validated redaction (`redactor.py`) plus fail-closed outbound leak guards (`airlock.py`, `encoded_scanner.py`) strip IBANs, enabled national IDs, Luhn cards, phones, emails, API keys, encoded secrets, OTPs, PEM blocks, local file paths, and auth URLs before egress (`100.00%` Hard Safety Floor recall and `0` outbound leak-guard blocks on the synthetic span evaluation corpus).
 2. **Bulk private-file & spreadsheet exposure:** Wall 1 excludes `sensitivity: strict` notes and secret files from masked mirrors; Tier 0 `schema_exec` keeps 100% of real `.csv`/`.json`/`.xlsx` rows and computed SQLite outputs strictly local.
 3. **Direct shell escape & silent privacy downgrade:** Wall 3 runs sandboxed workspace tools inside default-deny macOS Seatbelt profiles (`allow_network=False`); local-only modes force `fallback="none"` (never silently downgrading to cloud).
 4. **Streaming token leaks:** Per-block `StreamRehydrator` tail buffers prevent partial placeholder flashes across arbitrary SSE chunk splits.

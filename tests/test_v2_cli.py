@@ -253,7 +253,7 @@ class TestGenericRuntimeConfig(unittest.TestCase):
         self.assertTrue(cfg.local_available)
         self.assertTrue(cfg.local_fast)
         self.assertTrue(str(cfg.audit_ledger_path).endswith(".local/state/ai-privacy-kit/audit.v2.jsonl"))
-        self.assertTrue(str(cfg.vault_db_path).endswith(".local/state/ai-privacy-kit/vault.sqlite3"))
+        self.assertNotIn("Vault search", v2_cli.build_v2_parser().format_help())
 
         # Swappable local engine overrides via env vars work cleanly.
         swapped = v2_cli.load_runtime_config(

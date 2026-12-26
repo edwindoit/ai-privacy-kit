@@ -1958,7 +1958,7 @@ def _has_hard_floor_secret_or_id(raw_text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Vault Note Sensitivity Classification (Reusing `core.vault_index`)
+# Vault Note Sensitivity Classification (Reusing `core.router`)
 # ---------------------------------------------------------------------------
 
 

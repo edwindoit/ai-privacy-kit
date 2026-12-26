@@ -1381,6 +1381,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         failures.append(
             f"overall F2 {report.overall.f2:.4f} < --min-f2 {args.min_f2:.4f}"
         )
+    if report.leak_guard_blocked_cases:
+        failures.append(
+            f"leak_guard_blocked_cases non-empty ({len(report.leak_guard_blocked_cases)}): "
+            f"{', '.join(report.leak_guard_blocked_cases[:5])}"
+        )
 
     if args.stdout_json:
         payload = report.to_dict()

@@ -146,7 +146,6 @@ DEFAULT_RERANK_MODEL = "local-reranker"
 DEFAULT_AIRLOCK_MODEL = "frontier-airlock"
 DEFAULT_AUDIT_LEDGER_RELPATH = Path(".local/state/ai-privacy-kit/audit.v2.jsonl")
 DEFAULT_CONTROL_SETTINGS_RELPATH = Path(".local/state/ai-privacy-kit/control-center.json")
-DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
 DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
 DEFAULT_PROPOSALS_RELPATH = Path(".local/state/ai-privacy-kit/staged-proposals")
 DEFAULT_LOCAL_LLM_PROBE_TARGETS: tuple[tuple[str, str], ...] = (
@@ -281,10 +280,6 @@ def _resolve_mirrors_root(
     if env_raw:
         return Path(env_raw).expanduser()
     return default_mirrors_root()
-
-
-def default_vault_db_path() -> Path:
-    return Path.home() / DEFAULT_VAULT_DB_RELPATH
 
 
 def resolve_control_settings_path(
@@ -503,7 +498,6 @@ class V2RuntimeConfig:
     embed_dim: int = DEFAULT_EMBED_DIM
     rerank_url: str = DEFAULT_RERANK_URL
     rerank_model: str = DEFAULT_RERANK_MODEL
-    vault_db_path: Path = dataclasses.field(default_factory=default_vault_db_path)
     frontier_available: bool = True
     frontier_url: str | None = None
     frontier_model: str = DEFAULT_AIRLOCK_MODEL
@@ -546,8 +540,6 @@ class V2RuntimeConfig:
             )
         if not isinstance(self.mirrors_root, Path):
             object.__setattr__(self, "mirrors_root", Path(self.mirrors_root))
-        if not isinstance(self.vault_db_path, Path):
-            object.__setattr__(self, "vault_db_path", Path(self.vault_db_path))
         if self.token_file is not None and not isinstance(self.token_file, Path):
             object.__setattr__(self, "token_file", Path(self.token_file))
 
@@ -601,9 +593,6 @@ def load_runtime_config(
     )
     rerank_url = (source.get("AI_PRIVACY_KIT_RERANK_URL") or DEFAULT_RERANK_URL).strip()
     rerank_model = (source.get("AI_PRIVACY_KIT_RERANK_MODEL") or DEFAULT_RERANK_MODEL).strip()
-
-    vault_db_raw = (source.get("AI_PRIVACY_KIT_VAULT_DB") or "").strip()
-    vault_db_path = Path(vault_db_raw).expanduser() if vault_db_raw else default_vault_db_path()
 
     frontier_url_raw = (source.get("AI_PRIVACY_KIT_FRONTIER_URL") or "").strip()
     frontier_url = frontier_url_raw or None
@@ -675,7 +664,6 @@ def load_runtime_config(
         embed_dim=embed_dim,
         rerank_url=rerank_url,
         rerank_model=rerank_model,
-        vault_db_path=vault_db_path,
         frontier_available=frontier_available,
         frontier_url=frontier_url,
         frontier_model=frontier_model,
@@ -4468,10 +4456,10 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
 
 
 def build_v2_parser() -> argparse.ArgumentParser:
-    """Build a standalone parser exposing all v2 privacy, vault, and proxy subcommands."""
+    """Build a standalone parser exposing all v2 privacy, mirror, and proxy subcommands."""
     parser = argparse.ArgumentParser(
         prog="privacy-kit",
-        description="Local-first privacy router, Airlock, Vault search, Schema SQL, and proxy CLI.",
+        description="Local-first privacy router, Airlock, Masked Mirror, Schema SQL, and proxy CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     register_v2_subparsers(sub)
@@ -4506,7 +4494,6 @@ __all__ = [
     "DEFAULT_PROPOSALS_RELPATH",
     "DEFAULT_RERANK_MODEL",
     "DEFAULT_RERANK_URL",
-    "DEFAULT_VAULT_DB_RELPATH",
     "MAX_CLI_INPUT_BYTES",
     "MAX_TABULAR_FILE_BYTES",
     "MAX_TABULAR_ROWS",
@@ -4532,7 +4519,6 @@ __all__ = [
     "default_control_settings_path",
     "default_mirrors_root",
     "default_proposals_dir",
-    "default_vault_db_path",
     "detect_local_llm_servers",
     "dispatch_v2_command",
     "load_runtime_config",

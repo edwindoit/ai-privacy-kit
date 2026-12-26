@@ -273,12 +273,12 @@ class KeyFileKeyStoreTests(unittest.TestCase):
                     ks.get_or_create_key("race-none")
 
     def test_load_secret_key_nonblocking_fifo_strict_mode_and_error_cls(self) -> None:
-        """P1 #3 + S1: load_secret_key refuses 0600 FIFOs without blocking, rejects 0700/0644, allows 0600/0400, and supports custom error_cls."""
+        """P1 #3 + S1: load_secret_key refuses 0600 FIFOs without blocking, rejects 0700/0644, allows 0600/0400, defaults to VaultSecurityError, and supports custom error_cls."""
         from gateway.core.contracts import VaultSecurityError
         from gateway.core.keystore import MAX_SECRET_KEY_FILE_BYTES, load_secret_key
 
-        def vault_load_secret_key(*, api_key: str | None = None, api_key_file: Path | str | None = None) -> str | None:
-            return load_secret_key(api_key=api_key, api_key_file=api_key_file, error_cls=VaultSecurityError)
+        def keystore_load_secret_key(*, api_key: str | None = None, api_key_file: Path | str | None = None) -> str | None:
+            return load_secret_key(api_key=api_key, api_key_file=api_key_file, error_cls=KeyStoreError)
 
         with tempfile.TemporaryDirectory(prefix="ks-secret-") as td:
             root = Path(td).resolve()
@@ -287,10 +287,10 @@ class KeyFileKeyStoreTests(unittest.TestCase):
             fifo_path = root / "secret.fifo"
             os.mkfifo(fifo_path, 0o600)
             t0 = time.monotonic()
-            with self.assertRaises(KeyStoreError):
-                load_secret_key(api_key_file=fifo_path)
             with self.assertRaises(VaultSecurityError):
-                vault_load_secret_key(api_key_file=fifo_path)
+                load_secret_key(api_key_file=fifo_path)
+            with self.assertRaises(KeyStoreError):
+                keystore_load_secret_key(api_key_file=fifo_path)
             self.assertLess(time.monotonic() - t0, 2.0, "FIFO load_secret_key must not block")
 
             def _write_mode(path: Path, data: bytes, mode: int) -> None:
@@ -305,42 +305,46 @@ class KeyFileKeyStoreTests(unittest.TestCase):
                 finally:
                     os.close(fd)
 
-            # 2. Strict 0600 and 0400 regular files succeed in both keystore and vault_index
+            # 2. Strict 0600 and 0400 regular files succeed for both default and custom error_cls
             key_600 = root / "key600"
             _write_mode(key_600, b"synthetic_key_600_val\n", 0o600)
             self.assertEqual(load_secret_key(api_key_file=key_600), "synthetic_key_600_val")
-            self.assertEqual(vault_load_secret_key(api_key_file=key_600), "synthetic_key_600_val")
+            self.assertEqual(keystore_load_secret_key(api_key_file=key_600), "synthetic_key_600_val")
 
             key_400 = root / "key400"
             _write_mode(key_400, b"synthetic_key_400_val\n", 0o400)
             self.assertEqual(load_secret_key(api_key_file=key_400), "synthetic_key_400_val")
-            self.assertEqual(vault_load_secret_key(api_key_file=key_400), "synthetic_key_400_val")
+            self.assertEqual(keystore_load_secret_key(api_key_file=key_400), "synthetic_key_400_val")
 
             # 3. Execute bit (0700), loose group/world bits (0644), and oversized files fail closed
             key_700 = root / "key700"
             _write_mode(key_700, b"synthetic_key_700_val\n", 0o700)
-            with self.assertRaises(KeyStoreError):
-                load_secret_key(api_key_file=key_700)
             with self.assertRaises(VaultSecurityError):
-                vault_load_secret_key(api_key_file=key_700)
+                load_secret_key(api_key_file=key_700)
+            with self.assertRaises(KeyStoreError):
+                keystore_load_secret_key(api_key_file=key_700)
 
             key_644 = root / "key644"
             _write_mode(key_644, b"synthetic_key_644_val\n", 0o644)
-            with self.assertRaises(KeyStoreError):
+            with self.assertRaises(VaultSecurityError):
                 load_secret_key(api_key_file=key_644)
+            with self.assertRaises(KeyStoreError):
+                keystore_load_secret_key(api_key_file=key_644)
 
             key_big = root / "keybig"
             _write_mode(key_big, b"a" * (MAX_SECRET_KEY_FILE_BYTES + 10), 0o600)
-            with self.assertRaises(KeyStoreError):
+            with self.assertRaises(VaultSecurityError):
                 load_secret_key(api_key_file=key_big)
+            with self.assertRaises(KeyStoreError):
+                keystore_load_secret_key(api_key_file=key_big)
 
             # 4. Symlink fails closed
             sym_key = root / "sym.key"
             os.symlink(key_600, sym_key)
-            with self.assertRaises(KeyStoreError):
-                load_secret_key(api_key_file=sym_key)
             with self.assertRaises(VaultSecurityError):
-                vault_load_secret_key(api_key_file=sym_key)
+                load_secret_key(api_key_file=sym_key)
+            with self.assertRaises(KeyStoreError):
+                keystore_load_secret_key(api_key_file=sym_key)
 
 
 class MacOSAndLinuxKeyStoreMockTests(unittest.TestCase):

@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import http.server
+import io
 import json
 import os
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -47,6 +49,7 @@ from gateway.core import (  # noqa: E402
 )
 from gateway.core.airlock import AirlockSecurityError, AirlockSession, _classify_airlock_security_reason  # noqa: E402
 from gateway.core.contracts import ContractValidationError  # noqa: E402
+from gateway.core.keystore import KeyStoreError  # noqa: E402
 from gateway.core.masked_mirror import ProjectMirrorConfig, ProjectPseudonymStore, sync_project_mirror  # noqa: E402
 
 
@@ -215,9 +218,161 @@ class LocalEgressAndKeyHelpersTests(unittest.TestCase):
                         timeout_s=5.0,
                         max_response_bytes=4096,
                     )
+                with self.assertRaises(VaultClientError) as err_ctx:
+                    post_local_json(
+                        f"http://127.0.0.1:{port}/boom?token=synthRealErr500Secret",
+                        {},
+                        timeout_s=5.0,
+                        max_response_bytes=4096,
+                    )
+                self.assertEqual(str(err_ctx.exception), "Local endpoint HTTP error 500.")
+                self.assertNotIn("synthRealErr500Secret", str(err_ctx.exception))
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_post_local_json_fail_closed_urls_before_socket_open(self) -> None:
+        bad_urls = (
+            "https://api.example.com/v1/chat/completions",
+            "http://192.168.1.10:8080/v1/chat/completions",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+            "http://user:pass@127.0.0.1:8080/v1",
+            "http://127.0.0.1:8080/v1#frag",
+            "http://127.0.0.1:8080/v1/../admin",
+            "http://127.0.0.1:8080/v1/./admin",
+            "http://127.0.0.1:8080/v1\\evil",
+            "http://127.0.0.1:8080/v1\x7f",
+            "http://127.0.0.1:8080/v1\x00",
+        )
+        with (
+            mock.patch("gateway.core.egress.socket.create_connection") as mock_conn,
+            mock.patch("gateway.core.egress.build_safe_opener") as mock_opener,
+        ):
+            for bad_url in bad_urls:
+                with self.subTest(url=bad_url):
+                    with self.assertRaises(EgressBlockedError):
+                        post_local_json(
+                            bad_url,
+                            {"ok": True},
+                            timeout_s=5.0,
+                            max_response_bytes=4096,
+                        )
+            mock_conn.assert_not_called()
+            mock_opener.assert_not_called()
+
+        with self.assertRaises(EgressBlockedError):
+            validate_local_endpoint_url(
+                "http://127.0.0.1:8080/v1?api_key=synthSecret",
+                allow_query=False,
+            )
+
+    def test_post_local_json_tailscale_toggle_and_bounds_validation(self) -> None:
+        ts_url = "http://100.64.0.1:8080/v1/chat/completions"
+
+        with (
+            mock.patch("gateway.core.egress.socket.create_connection") as mock_conn,
+            mock.patch("gateway.core.egress.build_safe_opener") as mock_opener,
+        ):
+            with self.assertRaises(EgressBlockedError):
+                post_local_json(
+                    ts_url,
+                    {"ok": True},
+                    timeout_s=5.0,
+                    max_response_bytes=4096,
+                    allow_tailscale=False,
+                )
+            mock_conn.assert_not_called()
+            mock_opener.assert_not_called()
+
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = b'{"ok": true}'
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = None
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = fake_resp
+
+        with (
+            mock.patch("gateway.core.egress.socket.create_connection") as mock_conn,
+            mock.patch("gateway.core.egress.build_safe_opener", return_value=fake_opener),
+        ):
+            mock_conn.return_value.__enter__.return_value = mock.MagicMock()
+            result = post_local_json(
+                ts_url,
+                {"ok": True},
+                timeout_s=5.0,
+                max_response_bytes=4096,
+                allow_tailscale=True,
+            )
+        self.assertEqual(result, {"ok": True})
+        mock_conn.assert_called_once_with(("100.64.0.1", 8080), timeout=2.0)
+
+        with (
+            mock.patch("gateway.core.egress.socket.create_connection") as mock_conn,
+            mock.patch("gateway.core.egress.build_safe_opener") as mock_opener,
+        ):
+            for bad_timeout in (0, -1, float("nan"), float("inf"), True):
+                with self.subTest(timeout_s=bad_timeout):
+                    with self.assertRaises(ContractValidationError):
+                        post_local_json(
+                            "http://127.0.0.1:8080/v1",
+                            {},
+                            timeout_s=bad_timeout,  # type: ignore[arg-type]
+                            max_response_bytes=4096,
+                        )
+            for bad_conn_timeout in (0, -1, True, float("nan"), float("inf")):
+                with self.subTest(connect_timeout_s=bad_conn_timeout):
+                    with self.assertRaises(ContractValidationError):
+                        post_local_json(
+                            "http://127.0.0.1:8080/v1",
+                            {},
+                            timeout_s=5.0,
+                            max_response_bytes=4096,
+                            connect_timeout_s=bad_conn_timeout,  # type: ignore[arg-type]
+                        )
+            for bad_max_bytes in (0, -2, True):
+                with self.subTest(max_response_bytes=bad_max_bytes):
+                    with self.assertRaises(ContractValidationError):
+                        post_local_json(
+                            "http://127.0.0.1:8080/v1",
+                            {},
+                            timeout_s=5.0,
+                            max_response_bytes=bad_max_bytes,  # type: ignore[arg-type]
+                        )
+            mock_conn.assert_not_called()
+            mock_opener.assert_not_called()
+
+    def test_post_local_json_http_error_closes_response_and_hides_url_secrets(self) -> None:
+        secret_q = "synthQueryToken987654"
+        url_with_secret = f"http://127.0.0.1:8080/v1/chat?api_key={secret_q}"
+        http_err = urllib.error.HTTPError(
+            url=url_with_secret,
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b"unauthorized"),
+        )
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = http_err
+
+        with (
+            mock.patch.object(http_err, "close", wraps=http_err.close) as close_spy,
+            mock.patch("gateway.core.egress.build_safe_opener", return_value=fake_opener),
+        ):
+            with self.assertRaises(VaultClientError) as ctx:
+                post_local_json(
+                    url_with_secret,
+                    {"hello": "world"},
+                    timeout_s=1.0,
+                    max_response_bytes=4096,
+                    connect_timeout_s=None,
+                )
+        close_spy.assert_called_once()
+        err_msg = str(ctx.exception)
+        self.assertEqual(err_msg, "Local endpoint HTTP error 401.")
+        self.assertNotIn(secret_q, err_msg)
+        self.assertNotIn("http://", err_msg)
 
     def test_load_secret_key_strict_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -228,10 +383,16 @@ class LocalEgressAndKeyHelpersTests(unittest.TestCase):
                 os.write(fd, b"synth_secret_val\n")
             finally:
                 os.close(fd)
+            self.assertEqual(load_secret_key(api_key_file=key_file), "synth_secret_val")
             self.assertEqual(
                 load_secret_key(api_key_file=key_file, error_cls=VaultSecurityError),
                 "synth_secret_val",
             )
+            missing = Path(td) / "missing.key"
+            with self.assertRaises(VaultSecurityError):
+                load_secret_key(api_key_file=missing)
+            with self.assertRaises(KeyStoreError):
+                load_secret_key(api_key_file=missing, error_cls=KeyStoreError)
 
 
 class HardRedactAndCustomStripTests(unittest.TestCase):

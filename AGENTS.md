@@ -2,7 +2,7 @@
 
 ## Scope & Single Source of Truth
 
-- `ai-privacy-kit` (`gateway/core/`) is the **single upstream source of truth** for the portable privacy engine (`contracts`, `egress`, `router`, `encoded_scanner`, `airlock`, `proxy`, `telemetry`, `schema_exec`, `vault_index`, `vault_gate`, `control_center`, `dashboard`, `masked_mirror`, `sandbox_agent`, `rules_inheritance`, `vision_reader`, `web_search`, `browser_agent`).
+- `ai-privacy-kit` (`gateway/core/`) is the **single upstream source of truth** for the portable privacy engine (`contracts`, `egress`, `router`, `encoded_scanner`, `airlock`, `proxy`, `telemetry`, `schema_exec`, `keystore`, `control_center`, `dashboard`, `masked_mirror`, `diff_risk`, `reconciler_review`, `privacy_mcp`, `rules_inheritance`, `vision_reader`, `web_search`, `browser_agent`, `desktop_agent`, `diagnostics`, `launcher`).
 - Downstream host integrations should import `gateway.core` live via editable install (`pip install --no-build-isolation --no-deps -e .`) or a `.pth` link and a thin package alias shim — **never duplicate `core/*.py` files downstream**.
 - Keep all host-specific adapters, personal paths, credentials, private hostnames/IPs, and local service configs out of this public repository.
 

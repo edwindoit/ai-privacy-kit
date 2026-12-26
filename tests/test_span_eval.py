@@ -608,6 +608,66 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         self.assertIn("--min-hard-recall", help_text)
         self.assertIn("--min-f2", help_text)
 
+    def test_subprocess_w_error_zero_runtime_warning_and_clean_stderr(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-W",
+                "error",
+                "-m",
+                "gateway.privacy_bench.span_eval",
+                "--domain",
+                "financial_ids",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["schema_version"], SPAN_EVAL_SCHEMA_VERSION)
+        self.assertTrue(payload["gate"]["passed"])
+
+    def test_cli_gate_fails_when_leak_guard_blocked_cases_non_empty(self) -> None:
+        from gateway.core import airlock as core_airlock
+
+        neg_case = SpanGoldCase(
+            case_id="cli_leak_blocked_neg",
+            domain="code_config",
+            language="code",
+            text='db_password = os.environ.get("DB_PASSWORD")',
+            spans=(),
+        )
+        with mock.patch.object(
+            core_airlock.AirlockSession,
+            "mask",
+            side_effect=core_airlock.AirlockSecurityError("synthetic outbound leak block"),
+        ):
+            blocked_report = evaluate_span_corpus(cases=[neg_case])
+
+        self.assertEqual(blocked_report.leak_guard_blocked_cases, ("cli_leak_blocked_neg",))
+
+        with (
+            mock.patch.object(span_eval_cli, "evaluate_span_corpus", return_value=blocked_report),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            rc = span_eval_cli.main(["--json", "--min-hard-recall", "0.0", "--min-f2", "0.0"])
+
+        self.assertEqual(rc, 1)
+        self.assertIn("GATE FAILED:", err.getvalue())
+        self.assertIn("leak_guard_blocked_cases", err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["gate"]["passed"])
+        self.assertEqual(payload["gate"]["leak_guard_blocked_count"], 1)
+        self.assertTrue(
+            any("leak_guard_blocked_cases" in msg for msg in payload["gate"]["failures"])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

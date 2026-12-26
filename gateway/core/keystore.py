@@ -36,7 +36,7 @@ import threading
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from .contracts import ContractValidationError, CoreGatewayError
+from .contracts import ContractValidationError, CoreGatewayError, VaultSecurityError
 from .telemetry import (
     atomic_write_nofollow,
     open_dir_nofollow,
@@ -838,7 +838,7 @@ def load_secret_key(
     *,
     api_key: str | None = None,
     api_key_file: Path | str | None = None,
-    error_cls: type[Exception] = KeyStoreError,
+    error_cls: type[Exception] = VaultSecurityError,
 ) -> str | None:
     """Load an optional local API key from a strict `0600`/`0400` non-symlink regular file or string."""
     if api_key_file is not None:

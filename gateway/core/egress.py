@@ -768,11 +768,6 @@ def resolve_local_endpoint(base_url: str, suffix: str) -> str:
     return f"{trimmed}{full_suffix}"
 
 
-_validate_positive_timeout = validate_positive_timeout
-_validate_positive_int = validate_positive_int
-_resolve_endpoint = resolve_local_endpoint
-
-
 def post_local_json(
     url: str,
     payload: Mapping[str, Any],
@@ -781,30 +776,36 @@ def post_local_json(
     max_response_bytes: int,
     api_key: str | None = None,
     connect_timeout_s: float | None = 2.0,
+    allow_tailscale: bool = True,
 ) -> Any:
     """POST strict JSON to a validated local URL using `build_safe_opener()`.
 
-    Performs a fast bounded TCP reachability pre-check (`connect_timeout_s=2.0`) when
-    `timeout_s > connect_timeout_s`, so a sleeping/offline Tailscale peer fails over in
-    <= 2 s instead of blocking for the full read timeout.
+    Enforces `validate_local_endpoint_url(url, allow_tailscale=allow_tailscale)` and
+    strict bounds on `timeout_s`, `connect_timeout_s`, and `max_response_bytes` before
+    opening any socket. Performs a fast bounded TCP reachability pre-check
+    (`connect_timeout_s=2.0`) when `timeout_s > connect_timeout_s`, so a sleeping/offline
+    Tailscale peer fails over in <= 2 s instead of blocking for the full read timeout.
     """
+    url = validate_local_endpoint_url(url, allow_tailscale=allow_tailscale)
+    timeout_s = validate_positive_timeout(timeout_s)
+    max_response_bytes = validate_positive_int(
+        max_response_bytes, "max_response_bytes", minimum=1
+    )
+    if connect_timeout_s is not None:
+        connect_timeout_s = validate_positive_timeout(connect_timeout_s)
+
     try:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise VaultClientError(f"Failed to serialize JSON request payload: {exc}") from exc
 
-    if (
-        connect_timeout_s is not None
-        and math.isfinite(float(connect_timeout_s))
-        and float(connect_timeout_s) > 0.0
-        and float(timeout_s) > float(connect_timeout_s)
-    ):
+    if connect_timeout_s is not None and timeout_s > connect_timeout_s:
         parsed_u = urllib.parse.urlsplit(url)
         host = parsed_u.hostname
         port = parsed_u.port or (443 if parsed_u.scheme == "https" else 80)
         if host:
             try:
-                with socket.create_connection((host, port), timeout=float(connect_timeout_s)):
+                with socket.create_connection((host, port), timeout=connect_timeout_s):
                     pass
             except (TimeoutError, OSError) as exc:
                 raise VaultClientError(
@@ -829,7 +830,14 @@ def post_local_json(
     except EgressBlockedError:
         raise
     except urllib.error.HTTPError as exc:
-        raise VaultClientError(f"Local endpoint HTTP error {exc.code} for {url}.") from exc
+        try:
+            code = exc.code
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        raise VaultClientError(f"Local endpoint HTTP error {code}.") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise VaultClientError(f"Local endpoint unreachable ({type(exc).__name__}): {exc}") from exc
 
