@@ -35,7 +35,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from xml.sax.saxutils import escape as xml_escape
 
 from .atlas import cli as atlas_cli
 from .core.airlock import AirlockConfig, AirlockError, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
@@ -108,6 +107,20 @@ from .core.diagnostics import (
     run_environment_doctor,
     run_proxy_selftest,
 )
+from .core.launcher import (
+    DEFAULT_LAUNCHAGENT_LABEL,
+    DEFAULT_LAUNCHAGENT_RELPATH,
+    PROXY_HYGIENE_HELP_NOTE,
+    SUPPORTED_AGENTS,
+    format_service_install_result,
+    format_service_status_result,
+    format_service_uninstall_result,
+    get_background_service_status,
+    install_background_service,
+    run_agent,
+    uninstall_background_service,
+    write_launchagent_plist as _launcher_write_launchagent_plist,
+)
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
@@ -152,8 +165,6 @@ DEFAULT_CONTROL_SETTINGS_RELPATH = Path(".local/state/ai-privacy-kit/control-cen
 DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
 DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
 DEFAULT_PROPOSALS_RELPATH = Path(".local/state/ai-privacy-kit/staged-proposals")
-DEFAULT_LAUNCHAGENT_LABEL = "com.ai-privacy-kit.gateway"
-DEFAULT_LAUNCHAGENT_RELPATH = Path("Library/LaunchAgents/com.ai-privacy-kit.gateway.plist")
 DEFAULT_LOCAL_LLM_PROBE_TARGETS: tuple[tuple[str, str], ...] = (
     ("llama-server / MLX", "http://127.0.0.1:8080"),
     ("Ollama", "http://127.0.0.1:11434"),
@@ -169,17 +180,23 @@ DEFAULT_MAX_PARALLEL_CALLS = 4
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
+    "agy",
+    "claude",
+    "codex",
     "config",
     "doctor",
     "init",
     "mcp",
+    "opencode",
     "proposals",
     "route",
+    "run",
     "airlock",
     "restore",
     "schema-exec",
     "selftest",
     "serve",
+    "service",
     "audit",
     "dashboard",
     "bench",
@@ -1623,10 +1640,30 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Default AI engine (frontier_masked, tee_or_zdr, local_only; default: frontier_masked).",
     )
     ini.add_argument(
+        "--private-files-mode",
+        choices=VALID_PRIVATE_FILES_MODES,
+        default=None,
+        help="Where private/sensitive files run (local_only or tee_or_zdr; default: local_only).",
+    )
+    mask_grp = ini.add_mutually_exclusive_group()
+    mask_grp.add_argument(
+        "--mask-third-party-details",
+        dest="mask_third_party_details",
+        action="store_true",
+        default=None,
+        help="Mask third-party names, orgs, emails, phones, and locations (default: true).",
+    )
+    mask_grp.add_argument(
+        "--no-mask-third-party-details",
+        dest="mask_third_party_details",
+        action="store_false",
+        help="Leave third-party names/orgs/emails/phones/locations plain (Hard Safety Floor still strips secrets/IDs).",
+    )
+    ini.add_argument(
         "--preset",
         choices=("balanced", "maximum_privacy", "lockdown"),
         default=None,
-        help="Legacy shortcut (balanced or maximum_privacy/lockdown).",
+        help="Legacy shortcut (balanced or maximum_privacy/lockdown); prefer --engine / --private-files-mode.",
     )
     ini.add_argument("--local-llm-url", default=None, help="Explicit loopback/Tailscale local OpenAI-compatible LLM base URL.")
     ini.add_argument("--local-model", default=None, help="Explicit local chat model ID.")
@@ -1934,6 +1971,113 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         default=None,
         help="Optional state directory to inspect read-only (default: ~/.local/state/ai-privacy-kit).",
     )
+
+    def _add_launcher_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--port",
+            type=int,
+            default=DEFAULT_PROXY_PORT,
+            help=f"Local ai-privacy-kit proxy port (default: {DEFAULT_PROXY_PORT}).",
+        )
+        p.add_argument(
+            "--host",
+            default=DEFAULT_PROXY_HOST,
+            help=f"Strict loopback proxy host (127.0.0.1, localhost, or ::1; default: {DEFAULT_PROXY_HOST}).",
+        )
+        p.add_argument(
+            "--no-autostart",
+            action="store_true",
+            help="Fail closed instead of starting an ephemeral local proxy if none is running.",
+        )
+        p.add_argument(
+            "--allow-oauth-unproxied",
+            action="store_true",
+            help=(
+                "Explicitly allow launching even when OAuth/subscription login may bypass BASE_URL "
+                "(still prints a loud warning)."
+            ),
+        )
+        p.add_argument(
+            "agent_args",
+            nargs="*",
+            help="Arguments passed untouched to the agent CLI (prefix flags with `--`).",
+        )
+
+    run_p = sub.add_parser(
+        "run",
+        help="Launch a terminal coding agent fail-closed through the local privacy proxy (Proxy Hygiene Mode — Wall 2 only).",
+        description=f"Launch a terminal coding agent through the verified local ai-privacy-kit proxy.\n\n{PROXY_HYGIENE_HELP_NOTE}",
+    )
+    run_p.add_argument(
+        "agent",
+        choices=SUPPORTED_AGENTS,
+        help="Terminal coding agent CLI to launch.",
+    )
+    _add_launcher_flags(run_p)
+
+    for _agent_name in SUPPORTED_AGENTS:
+        ap = sub.add_parser(
+            _agent_name,
+            help=f"One-word alias for `run {_agent_name}` (Proxy Hygiene Mode — Wall 2 only).",
+            description=f"Launch `{_agent_name}` fail-closed through the verified local ai-privacy-kit proxy.\n\n{PROXY_HYGIENE_HELP_NOTE}",
+        )
+        _add_launcher_flags(ap)
+
+    svc_p = sub.add_parser(
+        "service",
+        help="Manage the loopback-only background privacy proxy service (install, status, uninstall).",
+    )
+    svc_sub = svc_p.add_subparsers(dest="service_action", required=True)
+
+    svc_install = svc_sub.add_parser(
+        "install",
+        help="Install and start the background LaunchAgent (macOS) or systemd --user unit (Linux).",
+    )
+    svc_install.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PROXY_PORT,
+        help=f"Loopback proxy port (1024-65535; default: {DEFAULT_PROXY_PORT}).",
+    )
+    svc_install.add_argument(
+        "--host",
+        default=DEFAULT_PROXY_HOST,
+        help=f"Strict loopback host (127.0.0.1, localhost, or ::1; default: {DEFAULT_PROXY_HOST}).",
+    )
+    svc_install.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print generated service definition and commands without writing files or invoking launchctl/systemctl.",
+    )
+    svc_install.add_argument("--json", action="store_true", help="Output JSON.")
+
+    svc_status = svc_sub.add_parser(
+        "status",
+        help="Read-only check of service definition permissions, launchd/systemd state, and verified /health.",
+    )
+    svc_status.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PROXY_PORT,
+        help=f"Loopback proxy port to probe (default: {DEFAULT_PROXY_PORT}).",
+    )
+    svc_status.add_argument(
+        "--host",
+        default=DEFAULT_PROXY_HOST,
+        help=f"Strict loopback host to probe (default: {DEFAULT_PROXY_HOST}).",
+    )
+    svc_status.add_argument("--json", action="store_true", help="Output JSON.")
+
+    svc_uninstall = svc_sub.add_parser(
+        "uninstall",
+        help="Unload and remove ONLY the service plist/unit file (preserves settings, mirrors, keys, and logs).",
+    )
+    svc_uninstall.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned unload command and file path without modifying anything.",
+    )
+    svc_uninstall.add_argument("--json", action="store_true", help="Output JSON.")
 
 
 def _run_route(args: argparse.Namespace) -> int:
@@ -3119,9 +3263,9 @@ def build_mcp_client_configs(
         cmd = command.strip()
         args: list[str] = ["mcp"]
     else:
-        cli_bin = shutil.which("privacy-gateway-v2")
+        cli_bin = shutil.which("privacy-kit")
         if cli_bin:
-            cmd = "privacy-gateway-v2"
+            cmd = "privacy-kit"
             args = ["mcp"]
         else:
             cmd = sys.executable
@@ -3166,93 +3310,15 @@ def write_launchagent_plist(
     *,
     program_arguments: Sequence[str],
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
-    log_dir: Path | None = None,
+    log_dir: Path | str | None = None,
 ) -> Path:
-    """Atomically write an XML-escaped `0600` macOS LaunchAgent plist (never runs launchctl)."""
-    if not isinstance(label, str) or not label.strip():
-        raise ContractValidationError("LaunchAgent label must be a non-empty string.")
-    if not program_arguments or any(not isinstance(a, str) or not a.strip() for a in program_arguments):
-        raise ContractValidationError("LaunchAgent program_arguments must be non-empty strings.")
-    for item in (label, *program_arguments):
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
-            raise ContractValidationError("LaunchAgent values must not contain control characters.")
-
-    target = Path(plist_path).expanduser()
-    eff_log_dir = log_dir if log_dir is not None else (Path.home() / ".local/state/ai-privacy-kit/logs")
-    stdout_log = str(eff_log_dir / "gateway.stdout.log")
-    stderr_log = str(eff_log_dir / "gateway.stderr.log")
-
-    args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in program_arguments)
-    plist_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-        '<plist version="1.0">\n'
-        "<dict>\n"
-        "  <key>Label</key>\n"
-        f"  <string>{xml_escape(label.strip())}</string>\n"
-        "  <key>ProgramArguments</key>\n"
-        "  <array>\n"
-        f"{args_xml}\n"
-        "  </array>\n"
-        "  <key>RunAtLoad</key>\n"
-        "  <true/>\n"
-        "  <key>KeepAlive</key>\n"
-        "  <true/>\n"
-        "  <key>StandardOutPath</key>\n"
-        f"  <string>{xml_escape(stdout_log)}</string>\n"
-        "  <key>StandardErrorPath</key>\n"
-        f"  <string>{xml_escape(stderr_log)}</string>\n"
-        "</dict>\n"
-        "</plist>\n"
+    """Atomically write a `0600` macOS LaunchAgent plist via `plistlib.dumps` and secure `0700`/`0600` log files (never runs launchctl)."""
+    return _launcher_write_launchagent_plist(
+        plist_path,
+        program_arguments=program_arguments,
+        label=label,
+        log_dir=log_dir,
     )
-    blob = plist_xml.encode("utf-8")
-
-    parent_fd, leaf_name = open_parent_dir_nofollow(
-        target,
-        create_missing=True,
-        error_cls=TelemetrySecurityError,
-        label="LaunchAgent plist",
-    )
-    try:
-        try:
-            st = os.lstat(leaf_name, dir_fd=parent_fd)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise TelemetrySecurityError(
-                    f"Refusing symlink or non-regular LaunchAgent target: {target}"
-                )
-        except FileNotFoundError:
-            pass
-
-        tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-        try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(blob)
-            written = 0
-            while written < len(blob):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write persisting LaunchAgent plist")
-                written += n
-            os.fsync(fd)
-        except BaseException:
-            try:
-                os.close(fd)
-            finally:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            raise
-        os.close(fd)
-        os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        return target
-    finally:
-        os.close(parent_fd)
 
 
 def build_default_mcp_server(
@@ -3471,10 +3537,14 @@ def _run_init(args: argparse.Namespace) -> int:
     detected_llms = detect_local_llm_servers()
     browser_info = discover_local_browser_driver()
 
-    chosen_preset = args.preset or "balanced"
+    chosen_preset = args.preset
     chosen_engine = getattr(args, "engine", None)
     if chosen_engine is None:
         chosen_engine = "local_only" if chosen_preset in ("maximum_privacy", "lockdown") else "frontier_masked"
+    chosen_private_files_mode = getattr(args, "private_files_mode", None) or "local_only"
+    chosen_mask_third_party = getattr(args, "mask_third_party_details", None)
+    if chosen_mask_third_party is None:
+        chosen_mask_third_party = True
     chosen_llm_url = (args.local_llm_url or "").strip()
     chosen_model = (args.local_model or "").strip()
     onboard_dirs: list[str] = list(args.onboard or ())
@@ -3552,8 +3622,8 @@ def _run_init(args: argparse.Namespace) -> int:
         is_lock = chosen_preset in ("maximum_privacy", "lockdown")
         patch: dict[str, Any] = {
             "default_engine": "local_only" if is_lock else chosen_engine,
-            "private_files_mode": "local_only",
-            "mask_third_party_details": True,
+            "private_files_mode": "local_only" if is_lock else chosen_private_files_mode,
+            "mask_third_party_details": True if is_lock else bool(chosen_mask_third_party),
             "lockdown": is_lock,
         }
         if chosen_llm_url:
@@ -3603,18 +3673,33 @@ def _run_init(args: argparse.Namespace) -> int:
             if str(args.write_launchagent).strip()
             else (Path.home() / DEFAULT_LAUNCHAGENT_RELPATH)
         )
-        cli_bin = shutil.which("privacy-gateway-v2")
+        cli_bin = shutil.which("privacy-kit") or shutil.which("privacy-gateway-v2")
         if cli_bin:
-            prog_args = [cli_bin, "serve", "--port", str(DEFAULT_PROXY_PORT)]
+            prog_args = [cli_bin, "serve", "--host", DEFAULT_PROXY_HOST, "--port", str(DEFAULT_PROXY_PORT)]
         else:
-            prog_args = [sys.executable, "-m", "gateway.v2_cli", "serve", "--port", str(DEFAULT_PROXY_PORT)]
+            prog_args = [
+                sys.executable,
+                "-m",
+                "gateway.v2_cli",
+                "serve",
+                "--host",
+                DEFAULT_PROXY_HOST,
+                "--port",
+                str(DEFAULT_PROXY_PORT),
+            ]
         if settings_path != default_control_settings_path():
             prog_args.extend(["--settings-path", str(settings_path)])
         if mirrors_root != default_mirrors_root():
             prog_args.extend(["--mirrors-root", str(mirrors_root)])
+        eff_log_dir = (
+            settings_path.parent / "logs"
+            if settings_path != default_control_settings_path()
+            else None
+        )
         written_plist = write_launchagent_plist(
             plist_target,
             program_arguments=prog_args,
+            log_dir=eff_log_dir,
         )
         launchagent_written = str(written_plist)
 
@@ -3625,10 +3710,30 @@ def _run_init(args: argparse.Namespace) -> int:
     )
     setup_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/setup"
     dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/dashboard"
+    anthropic_proxy_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}"
+    openai_proxy_url = f"http://{DEFAULT_PROXY_HOST}:{DEFAULT_PROXY_PORT}/v1"
+    t3_code_provider_env_hint: dict[str, Any] = {
+        "anthropic_base_url": anthropic_proxy_url,
+        "openai_base_url": openai_proxy_url,
+        "env": {
+            "ANTHROPIC_BASE_URL": anthropic_proxy_url,
+            "OPENAI_BASE_URL": openai_proxy_url,
+        },
+        "mode": "proxy_hygiene_wall_2_only",
+        "mcp_registration_tool": "t3_mcp_server_update",
+        "note": (
+            f"For API-key T3 Code providers, set ANTHROPIC_BASE_URL={anthropic_proxy_url} "
+            f"or OPENAI_BASE_URL={openai_proxy_url} (Proxy Hygiene Mode — Wall 2 only: masks "
+            "API traffic, does not sandbox local files or block direct shell egress). "
+            "Proprietary OAuth/web-login providers ignore BASE_URL and should use Masked Mirror "
+            "+ Safe Tools MCP (`privacy-kit mcp`) registered via `t3_mcp_server_update` "
+            "(never hand-edit T3 settings.json) for Full 3-Wall protection (Wall 1 + 2 + 3)."
+        ),
+    }
 
     payload: dict[str, Any] = {
         "status": "ok",
-        "preset": chosen_preset,
+        "preset": chosen_preset or ("lockdown" if effective_settings.default_engine == "local_only" else "balanced"),
         "default_engine": effective_settings.default_engine,
         "private_files_mode": effective_settings.private_files_mode,
         "mask_third_party_details": effective_settings.mask_third_party_details,
@@ -3649,6 +3754,7 @@ def _run_init(args: argparse.Namespace) -> int:
         "onboarded_projects": onboarded_reports,
         "launchagent_path": launchagent_written,
         "mcp_configs": mcp_configs,
+        "t3_code_provider_env_hint": t3_code_provider_env_hint,
         "urls": {
             "setup": setup_url,
             "dashboard": dashboard_url,
@@ -3659,7 +3765,12 @@ def _run_init(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print("AI Privacy Kit initialization complete.")
-        print(f"  Settings ({settings_action}): {settings_path} (preset={chosen_preset})")
+        print(
+            f"  Settings ({settings_action}): {settings_path} "
+            f"(default_engine={effective_settings.default_engine}, "
+            f"private_files_mode={effective_settings.private_files_mode}, "
+            f"mask_third_party_details={effective_settings.mask_third_party_details})"
+        )
         if settings_action == "kept_existing":
             print("  Note: existing settings were preserved; pass --force to overwrite.")
         print(f"  Local LLM: {effective_settings.local_chat_url} (model={effective_settings.local_chat_model})")
@@ -3680,13 +3791,18 @@ def _run_init(args: argparse.Namespace) -> int:
         ):
             print(f"\n[{client_label}]")
             print(json.dumps(mcp_configs[key], ensure_ascii=False, indent=2))
+        print("\n[T3 Code Provider Env Hint (API-key providers — Proxy Hygiene Mode / Wall 2 only)]")
+        print(f"  ANTHROPIC_BASE_URL={anthropic_proxy_url}")
+        print(f"  OPENAI_BASE_URL={openai_proxy_url}")
+        print(f"  Note: {t3_code_provider_env_hint['note']}")
         print()
         print("Next steps:")
-        print(f"  1. Start the local gateway: privacy-gateway-v2 serve --port {DEFAULT_PROXY_PORT}")
-        print(f"  2. Open Setup Wizard:       {setup_url}")
-        print(f"  3. Open Privacy Dashboard:  {dashboard_url}")
+        print("  1. Verify Wall 2 + Wall 3:  privacy-kit doctor && privacy-kit selftest")
+        print(f"  2. Start background proxy:  privacy-kit service install (or `privacy-kit serve --port {DEFAULT_PROXY_PORT}`)")
+        print(f"  3. Open Setup / Dashboard:  {setup_url}  |  {dashboard_url}")
+        print("  4. Proxy Hygiene launcher:  privacy-kit claude  (Wall 2 only — API traffic)")
         if not onboarded_reports:
-            print("  4. Onboard a folder:        privacy-gateway-v2 mirror onboard <dir>")
+            print("  5. Full 3-Wall Mirror:      privacy-kit mirror onboard <dir>")
     return 0
 
 
@@ -4844,6 +4960,61 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _run_launcher(args: argparse.Namespace) -> int:
+    cmd = str(args.command)
+    agent = str(args.agent) if cmd == "run" else cmd
+    raw_agent_args = list(getattr(args, "agent_args", ()) or ())
+    res = run_agent(
+        agent,
+        raw_agent_args,
+        host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
+        port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
+        no_autostart=bool(getattr(args, "no_autostart", False)),
+        allow_oauth_unproxied=bool(getattr(args, "allow_oauth_unproxied", False)),
+    )
+    return int(res.exit_code)
+
+
+def _run_service(args: argparse.Namespace) -> int:
+    action = str(args.service_action)
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "install":
+        res = install_background_service(
+            host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
+            port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if as_json:
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            print(format_service_install_result(res))
+        return 0 if res.ok else 1
+
+    if action == "status":
+        res_st = get_background_service_status(
+            host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
+            port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
+        )
+        if as_json:
+            print(json.dumps(res_st.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            print(format_service_status_result(res_st))
+        return 0 if res_st.ok else 1
+
+    if action == "uninstall":
+        res_un = uninstall_background_service(
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if as_json:
+            print(json.dumps(res_un.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            print(format_service_uninstall_result(res_un))
+        return 0 if res_un.ok else 1
+
+    raise ContractValidationError(f"Unsupported service action: {action!r}.")
+
+
 def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     """Dispatch a v2 subcommand; returns `None` if `args.command` is a v1 command."""
     cmd = getattr(args, "command", None)
@@ -4856,6 +5027,10 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_selftest(args)
         if cmd == "doctor":
             return _run_doctor(args)
+        if cmd == "run" or cmd in SUPPORTED_AGENTS:
+            return _run_launcher(args)
+        if cmd == "service":
+            return _run_service(args)
         if cmd == "init":
             return _run_init(args)
         if cmd == "mcp":

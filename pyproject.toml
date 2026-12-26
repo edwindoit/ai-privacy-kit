@@ -5,18 +5,62 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-privacy-kit"
 version = "0.2.0"
-description = "Zero-dependency local-AI privacy gateway, Airlock pseudonymizer, Masked Sandbox, and playbooks for minimizing data exposed to frontier models."
+description = "Zero-dependency local-AI privacy gateway, Airlock pseudonymizer, Masked Sandbox, and fail-closed agent launchers for minimizing data exposed to frontier models."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = []
+keywords = [
+    "privacy",
+    "ai-agents",
+    "pii-redaction",
+    "pseudonymization",
+    "mcp",
+    "sandbox",
+    "local-llm",
+    "airlock",
+    "proxy",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/edwindoit/ai-privacy-kit"
+Repository = "https://github.com/edwindoit/ai-privacy-kit"
+Documentation = "https://github.com/edwindoit/ai-privacy-kit/blob/main/README.md"
+Issues = "https://github.com/edwindoit/ai-privacy-kit/issues"
+
+[project.optional-dependencies]
+encryption = ["cryptography>=42.0"]
+ner = ["newmean-pii>=1.7"]
+gliner = ["gliner>=0.2"]
 
 [project.scripts]
+privacy-kit = "gateway.v2_cli:main"
 privacy-gateway = "gateway.cli:main"
 privacy-gateway-v2 = "gateway.v2_cli:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 include = ["gateway*"]
+exclude = [".local*", "local_state*", "tests*"]
 
 [tool.setuptools.package-data]
 gateway = ["assets/*.html"]
+
+[tool.setuptools.exclude-package-data]
+"*" = [".local*", "*.local", "*.local.toml", "*.gguf", "*.bin"]

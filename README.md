@@ -10,11 +10,11 @@ Privacy Shield works on your own device. It gives the agent a masked copy of you
 
 | Term | What it is | Name in commands and code |
 |---|---|---|
-| **Privacy Shield** | The whole kit on your device. It masks and leak-checks every prompt that you send through it. | `privacy-gateway-v2 serve`, `airlock` |
-| **Masked Mirror** | A copy of your folders with private details replaced. The agent works on this copy. | `mirror onboard`, `mirror sync` |
-| **Sandbox** | A locked room around the Masked Mirror. macOS enforces it: no internet, no other files. | `mirror ask`, `sandbox_exec` |
-| **Safe Tools** | 12 tools for your AI app, such as web search, tables and calendar. Results are masked first. | `privacy-gateway-v2 mcp` |
-| **Review & Apply** | The way back. It puts real details back, shows what changed, and applies the edits to your files. | `proposals`, `mirror diff`, `mirror apply` |
+| **Privacy Shield** | The whole kit on your device. It masks and leak-checks every prompt that you send through it. | `privacy-kit serve`, `airlock` |
+| **Masked Mirror** | A copy of your folders with private details replaced. The agent works on this copy. | `privacy-kit mirror onboard`, `mirror sync` |
+| **Sandbox** | A locked room around the Masked Mirror. macOS enforces it: no internet, no other files. | `privacy-kit mirror ask`, `sandbox_exec` |
+| **Safe Tools** | 12 tools for your AI app, such as web search, tables and calendar. Results are masked first. | `privacy-kit mcp` |
+| **Review & Apply** | The way back. It puts real details back, shows what changed, and applies the edits to your files. | `privacy-kit proposals`, `mirror diff`, `mirror apply` |
 
 Three more names tell you what gets hidden:
 - **Entity Masker** finds people and other private details. Name detection covers 7 languages (English, Dutch, German, French, Spanish, Italian and Portuguese).
@@ -30,8 +30,10 @@ Three more names tell you what gets hidden:
 
 Two pages work offline. The **[Privacy Shield dashboard](docs/dashboard.html)** shows your settings, tools and what stays hidden. The **[Interactive Architecture Atlas](docs/atlas.html)** shows every module, data flow and known limit. When Privacy Shield runs, open `http://127.0.0.1:8787/setup` for the 7-step setup and `/dashboard` for the live dashboard.
 
-> **Point your AI agent here:** Want to know if this setup fits your workflow and hardware? Hand this repo to Claude, Codex, or Gemini and ask:
-> *"Read `README.md` and `AGENT-GUIDE.md` in this repo, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me whether `ai-privacy-kit` fits me or if another option is better."*
+> **Point your AI agent here:**
+> - **Want an agent to install and verify it safely?** Give your agent **[llms-install.md](llms-install.md)**. It installs `privacy-kit`, runs `doctor` and `selftest`, stops for your approval, and never edits agent dotfiles or reads credentials.
+> - **Want to check if this fits your workflow and hardware first?** Hand this repo to Claude, Codex, or Gemini and ask:
+>   *"Read `README.md` and `AGENT-GUIDE.md` in this repo, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me whether `ai-privacy-kit` fits me or if another option is better."*
 
 ---
 
@@ -91,9 +93,72 @@ See full methodology, real-world local model results, and the new-model benchmar
 
 ---
 
-## 5-Minute Quickstart (No GPU or Accounts Required)
+## Quickstart (1-Command Install & Verify)
 
-Requires **Python 3.11+** (zero third-party runtime packages; `cryptography` and `gliner` are strictly optional).
+Requires **Python 3.11+** with **zero third-party runtime dependencies** (`cryptography`, `newmean-pii`, and `gliner` are strictly optional extras). For agent-assisted setup, see **[llms-install.md](llms-install.md)**.
+
+### 1. Install, Initialize, and Verify (0 Cloud Bytes)
+
+```bash
+# Install the `privacy-kit` CLI with pipx or uv (zero runtime dependencies)
+pipx install ai-privacy-kit
+# Or with uv:
+#   uv tool install ai-privacy-kit
+# Or run one-shot without installing:
+#   uvx --from ai-privacy-kit privacy-kit --help
+# Optional extras (AES-256-GCM restore-map encryption + local PII NER):
+#   pipx inject ai-privacy-kit cryptography newmean-pii
+
+# Write 0600 local settings (preserves existing settings) and print MCP snippets
+privacy-kit init --yes
+
+# Verify Wall 2 live canary proxy checks + Wall 3 OS sandbox escape probes (0 cloud bytes)
+privacy-kit doctor && privacy-kit selftest
+```
+
+### 2. Optional Background Service (Loopback Only)
+
+```bash
+# Preview the macOS LaunchAgent plist (or Linux systemd --user unit) without writing files
+privacy-kit service install --dry-run
+
+# Install and start the loopback-only proxy on 127.0.0.1:8787 (0600 files, zero sudo)
+privacy-kit service install
+privacy-kit service status
+
+# Remove only the service file anytime (keeps settings, mirrors, keys, and audit logs)
+privacy-kit service uninstall
+```
+
+### 3. Run a Terminal Agent or Connect T3 Code
+
+```bash
+# Proxy Hygiene Mode (Wall 2 only — fails closed if proxy identity is unverified or OAuth may bypass BASE_URL)
+privacy-kit claude
+privacy-kit codex
+privacy-kit opencode
+
+# Full 3-Wall Mode (Wall 1 + 2 + 3 — Masked Mirror + offline Seatbelt sandbox + Safe Tools MCP)
+privacy-kit mirror onboard /path/to/your-repo-or-vault
+privacy-kit mcp
+```
+
+- **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet and `t3_code_provider_env_hint`. Inside T3 Code, register `privacy-kit mcp` via T3 Code's `t3_mcp_server_update` tool (never hand-edit T3's `settings.json`). For API-key T3 providers, you can also point `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` or `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` at the proxy (Proxy Hygiene Mode — Wall 2 only); proprietary OAuth/web-login providers ignore `BASE_URL` and should use Masked Mirror + `privacy-kit mcp` (Full 3-Wall Mode). See **[llms-install.md](llms-install.md)** for the full T3 Code guide.
+
+### Honest Mode Comparison: Proxy Hygiene Mode vs. Masked Mirror + Sandbox
+
+| Capability | Proxy Hygiene Mode (`privacy-kit claude` / `codex` / `opencode`) | Masked Mirror + Sandbox (`mirror onboard` + `privacy-kit mcp`) |
+|---|---|---|
+| **Walls enforced** | **Wall 2 only** (local Airlock API proxy + leak guard) | **Full 3-Wall (Wall 1 + Wall 2 + Wall 3)** |
+| **Masks API prompts & streams** | Yes — verifies `service == "ai-privacy-kit"` on `/health`, scrubs Bedrock/Vertex/Foundry/proxy bypass env vars | Yes — masked at rest in the mirror and checked on every Safe Tools call |
+| **Excludes private files & secret files** | No — agent still has normal local filesystem access | Yes (Wall 1) — Hard Safety Floor strips secrets and excludes `sensitivity: strict` notes |
+| **Blocks direct Bash / shell network egress** | No — direct shell commands (`curl`, `git`, etc.) bypass the API proxy | Yes (Wall 3) — default-deny macOS Seatbelt sandbox (`allow_network=False`) |
+| **Works with proprietary OAuth / web-login CLIs** | No — fails loud on `agy` and key-less `claude`/`codex` (OAuth logins can bypass `BASE_URL`) | Yes — works with every provider via Masked Mirror + `privacy-kit mcp` |
+| **Edits require local Review & Apply** | No — agent edits workspace directly | Yes — edits stay in the mirror until reviewed via `privacy-kit proposals` / `mirror diff` + `mirror apply` |
+
+---
+
+## Developer Quickstart & Offline Demos (From Source, No GPU or Accounts Required)
 
 ```bash
 git clone https://github.com/edwindoit/ai-privacy-kit.git
@@ -132,7 +197,7 @@ python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 --preset safe-front
 python3 -m gateway.v2_cli audit --limit 10
 python3 -m gateway.v2_cli dashboard --demo --out /tmp/privacy-dashboard.html
 
-# 7. Run the 12-scenario synthetic privacy benchmark across all 5 pipelines
+# 7. Run the 12-scenario synthetic privacy benchmark across all pipelines
 python3 -m gateway.v2_cli bench --mock --pipelines all
 
 # 8. Make a Masked Mirror of any local repo or Obsidian vault (1 command!)
@@ -214,7 +279,8 @@ Some technical docs, commands and file names still use older names. The table at
 
 - **[docs/dashboard.html](docs/dashboard.html)** — Privacy Shield dashboard (demo with made-up data; the live one runs at `/dashboard`): presets, the local-only "What Privacy Shield Hid" list, connectors, Sandbox settings, health and call log, plus a test box that sends 0 bytes and the 12-scenario side-by-side test
 - **[docs/architecture-guide.html](docs/architecture-guide.html)** — The 7-step setup, as a demo (the live one runs at `/setup`)
-- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (50 live modules via AST, product and local-model map, 5 data-flow walkthroughs, tier comparison, and honest threat matrix)
+- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (62 live modules via AST, product and local-model map, 5 data-flow walkthroughs, tier comparison, and honest threat matrix)
+- **[llms-install.md](llms-install.md)** — Agent-readable install, verification, and T3 Code onboarding guide (strict no-dotfile-edit and no-credential rules)
 - [AGENT-GUIDE.md](AGENT-GUIDE.md) — Assessment rubric and adoption guide for AI agents evaluating this repo
 - [docs/01-is-this-for-you.md](docs/01-is-this-for-you.md) — Full decision tree (local-only, confidential enclaves, policy ZDR, anonymous proxies, data minimization)
 - [docs/02-architecture.md](docs/02-architecture.md) — Architecture, the tiers (Tier 0, Tier 1, Tier 3A), and honest threat model
@@ -225,7 +291,7 @@ Some technical docs, commands and file names still use older names. The table at
 
 ### Code & Fixtures
 
-- `gateway/core/` — Portable zero-dependency stdlib core (18 modules): `contracts.py`, `egress.py` (fail-closed `SpendGuard` + URL validation), `router.py` (Tier 0 / Tier 1 / Tier 3A router), `schema_exec.py` (hardened `.csv`/`.json`/`.xlsx` Tier 0 local SQLite runner), `airlock.py` (swaps details for stand-ins, and `StreamRehydrator` puts them back while a reply streams), `vault_index.py` (SQLite FTS5 + `[[wikilink]]` graph + dense embeddings + cross-encoder reranker), `vault_gate.py` (local summary + in-memory approval before anything leaves + built-in table mode), `masked_mirror.py` (git-backed Masked Mirror + one-command `onboard_project_mirror` + default-deny macOS Seatbelt Sandbox), `rules_inheritance.py` (PII-scrubbed project rules inheritance), `sandbox_agent.py` (coding & notes agent inside the Sandbox, with approval modes, git modes, and safe actions), `vision_reader.py` (local Vision LLM + offline `tesseract` OCR privacy reader), `web_search.py` (privacy-stripped public web search minimizer + leak guard), `browser_agent.py` (3-stage local-first browser harness with single-use context-bound confirmation gates), `desktop_agent.py` (AX-tree + Set-of-Mark local desktop automation with approval gates), `telemetry.py` (`0600` `gateway_audit.v2` ledger + local-only `LocalShieldEventLog` ring buffer), `control_center.py` (`0600` settings store with the Always Blocked rules, 3 presets, SSRF-proof model prober, 0-byte test box, 12-scenario side-by-side test & recommendations), `dashboard.py` (Privacy Shield dashboard — served live on `/dashboard` or exported via CLI), and `proxy.py` (OpenAI + Anthropic streaming HTTP proxy + CSRF-guarded settings API)
+- `gateway/core/` — Portable zero-dependency stdlib core (including `contracts.py`, `egress.py`, `router.py`, `encoded_scanner.py`, `person_scorer.py`, `entity_seeder.py`, `schema_exec.py`, `airlock.py`, `tool_restore.py`, `keystore.py`, `vault_index.py`, `vault_gate.py`, `masked_mirror.py`, `diff_risk.py`, `reconciler_review.py`, `rules_inheritance.py`, `sandbox_agent.py`, `privacy_mcp.py`, `vision_reader.py`, `web_search.py`, `browser_agent.py`, `desktop_agent.py`, `telemetry.py`, `control_center.py`, `dashboard.py`, `diagnostics.py`, `launcher.py`, and `proxy.py`)
 - `gateway/privacy_bench/` — 100% synthetic 12-scenario adversarial privacy & utility benchmark harness (5 pipelines including `local_llm`, deterministic exposure auditor, mock & live attacker/judge)
 - `gateway/atlas/` — Drift-checked AST introspector and static HTML renderer (`python3 -m gateway.atlas --check --out docs/atlas.html`)
 - `gateway/` — Private Connector & Private Ops inbox code (`config.py`, `policy.py`, `redactor.py`, `llm_client.py`, `mode_a.py`, `mode_b.py`, `pipeline.py`, `prompts.py`, `sources/`) and unified CLI (`cli.py`, `v2_cli.py`)

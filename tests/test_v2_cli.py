@@ -1516,9 +1516,13 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertTrue(settings_path.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
 
-            # LaunchAgent plist is strictly 0600 and valid XML with serve --port 8787
+            # LaunchAgent plist is strictly 0600, logs dir is 0700 (0600 log files), and valid plistlib XML
             self.assertTrue(plist_path.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(plist_path).st_mode), 0o600)
+            init_logs_dir = settings_path.parent / "logs"
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir / "gateway.stdout.log").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir / "gateway.stderr.log").st_mode), 0o600)
             plist_xml = plist_path.read_text(encoding="utf-8")
             parsed_plist = ET.fromstring(plist_xml)
             strings = [el.text or "" for el in parsed_plist.findall(".//string")]
@@ -3102,6 +3106,256 @@ class TestSelftestAndDoctorCli(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertIn("✗", out_bad)
             self.assertIn("FAIL", out_bad)
+
+
+class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
+    """CLI tests for `run`, agent aliases, `service`, and T3 Code `init` output."""
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = v2_cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_init_t3_code_privacy_kit_mcp_snippet_fallback_and_provider_env_hint(self) -> None:
+        from gateway.core.browser_agent import LocalBrowserDriverInfo  # noqa: PLC0415
+
+        fake_drv = LocalBrowserDriverInfo(
+            available=False,
+            driver_kind="none",
+            binary_path=None,
+            summary="Not installed.",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="cli-init-t3-") as td:
+            root = Path(td)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+
+            # 1. When `privacy-kit` IS on PATH -> t3_code_antigravity uses command="privacy-kit", args=["mcp", ...]
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                mock.patch.object(
+                    v2_cli.shutil,
+                    "which",
+                    side_effect=lambda name: "/usr/local/bin/privacy-kit" if name == "privacy-kit" else None,
+                ),
+            ):
+                rc1, out1, err1 = self._run_cli([
+                    "init",
+                    "--yes",
+                    "--engine", "tee_or_zdr",
+                    "--private-files-mode", "tee_or_zdr",
+                    "--no-mask-third-party-details",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+            self.assertEqual(rc1, 0, err1)
+            data1 = json.loads(out1)
+            self.assertEqual(data1["default_engine"], "tee_or_zdr")
+            self.assertEqual(data1["private_files_mode"], "tee_or_zdr")
+            self.assertFalse(data1["mask_third_party_details"])
+            t3_entry = data1["mcp_configs"]["t3_code_antigravity"]["mcpServers"]["ai-privacy-kit"]
+            self.assertEqual(t3_entry["command"], "privacy-kit")
+            self.assertEqual(t3_entry["args"][0], "mcp")
+
+            hint = data1["t3_code_provider_env_hint"]
+            self.assertEqual(hint["anthropic_base_url"], "http://127.0.0.1:8787")
+            self.assertEqual(hint["openai_base_url"], "http://127.0.0.1:8787/v1")
+            self.assertEqual(hint["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787")
+            self.assertEqual(hint["env"]["OPENAI_BASE_URL"], "http://127.0.0.1:8787/v1")
+            self.assertEqual(hint["mcp_registration_tool"], "t3_mcp_server_update")
+            self.assertIn("Masked Mirror", hint["note"])
+            self.assertIn("privacy-kit mcp", hint["note"])
+
+            # 2. When `privacy-kit` is NOT on PATH -> fallback to [sys.executable, "-m", "gateway.v2_cli", "mcp"]
+            with (
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                mock.patch.object(v2_cli.shutil, "which", return_value=None),
+            ):
+                rc2, out2, err2 = self._run_cli([
+                    "init",
+                    "--yes",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                    "--json",
+                ])
+                rc3, out3, err3 = self._run_cli([
+                    "init",
+                    "--yes",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--proposals-dir", str(proposals_dir),
+                ])
+            self.assertEqual(rc2, 0, err2)
+            t3_fallback = json.loads(out2)["mcp_configs"]["t3_code_antigravity"]["mcpServers"]["ai-privacy-kit"]
+            self.assertEqual(t3_fallback["command"], sys.executable)
+            self.assertEqual(t3_fallback["args"][:3], ["-m", "gateway.v2_cli", "mcp"])
+
+            self.assertEqual(rc3, 0, err3)
+            self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1:8787", out3)
+            self.assertIn("OPENAI_BASE_URL=http://127.0.0.1:8787/v1", out3)
+            self.assertIn("t3_mcp_server_update", out3)
+
+    def test_launcher_and_service_cli_wiring(self) -> None:
+        from gateway.core.launcher import (  # noqa: PLC0415
+            AgentRunResult,
+            PROXY_SERVICE_IDENTITY,
+            ProxyHealthResult,
+            ServiceStatusResult,
+        )
+
+        # 1. `run` and one-word alias `claude` strip one leading `--` and pass flags cleanly
+        fake_result = AgentRunResult(
+            exit_code=0,
+            agent="claude",
+            proxy_url="http://127.0.0.1:8790",
+        )
+        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run:
+            rc_alias, _, _ = self._run_cli([
+                "claude",
+                "--port", "8790",
+                "--host", "127.0.0.1",
+                "--no-autostart",
+                "--allow-oauth-unproxied",
+                "--",
+                "--model", "sonnet",
+            ])
+            self.assertEqual(rc_alias, 0)
+            m_run.assert_called_once_with(
+                "claude",
+                ["--model", "sonnet"],
+                host="127.0.0.1",
+                port=8790,
+                no_autostart=True,
+                allow_oauth_unproxied=True,
+            )
+
+        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run2:
+            rc_run, _, _ = self._run_cli([
+                "run",
+                "codex",
+                "--port", "8788",
+                "--",
+                "-p", "check tests",
+            ])
+            self.assertEqual(rc_run, 0)
+            m_run2.assert_called_once_with(
+                "codex",
+                ["-p", "check tests"],
+                host="127.0.0.1",
+                port=8788,
+                no_autostart=False,
+                allow_oauth_unproxied=False,
+            )
+
+        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run3:
+            rc_pass, _, _ = self._run_cli([
+                "run",
+                "codex",
+                "--",
+                "--port", "9999",
+                "--",
+                "literal",
+            ])
+            self.assertEqual(rc_pass, 0)
+            m_run3.assert_called_once_with(
+                "codex",
+                ["--port", "9999", "--", "literal"],
+                host="127.0.0.1",
+                port=8787,
+                no_autostart=False,
+                allow_oauth_unproxied=False,
+            )
+
+        # 2. Honest Proxy Hygiene Mode text appears in --help for `claude` and `run`
+        parser = v2_cli.build_v2_parser()
+        help_out = io.StringIO()
+        with redirect_stdout(help_out):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["claude", "--help"])
+            self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("Proxy Hygiene Mode (Wall 2 only)", help_out.getvalue())
+        self.assertIn("Masked Mirror + Sandbox", help_out.getvalue())
+
+        # 3. `service install --dry-run` (human + json) touches nothing and emits plist/unit
+        rc_dry, out_dry, err_dry = self._run_cli(["service", "install", "--dry-run", "--port", "8787"])
+        self.assertEqual(rc_dry, 0, err_dry)
+        self.assertIn("Dry run", out_dry)
+        self.assertIn("8787", out_dry)
+
+        rc_dry_j, out_dry_j, err_dry_j = self._run_cli(["service", "install", "--dry-run", "--json"])
+        self.assertEqual(rc_dry_j, 0, err_dry_j)
+        dry_payload = json.loads(out_dry_j)
+        self.assertTrue(dry_payload["ok"])
+        self.assertTrue(dry_payload["dry_run"])
+        self.assertIn("gateway.v2_cli", dry_payload["content"])
+
+        # 4. `service status --json` (both ok=True -> exit 0 and ok=False -> exit 1) and `service uninstall --dry-run --json`
+        fake_status = ServiceStatusResult(
+            ok=True,
+            platform="darwin",
+            label="com.ai-privacy-kit.gateway",
+            service_file="/tmp/fake.plist",
+            file_exists=True,
+            file_is_symlink=False,
+            file_mode="0600",
+            permissions_ok=True,
+            service_loaded=True,
+            health=ProxyHealthResult(
+                True, True, 200, PROXY_SERVICE_IDENTITY, "http://127.0.0.1:8787/health", "Verified."
+            ),
+        )
+        with mock.patch.object(v2_cli, "get_background_service_status", return_value=fake_status):
+            rc_st, out_st, err_st = self._run_cli(["service", "status", "--json"])
+        self.assertEqual(rc_st, 0, err_st)
+        st_data = json.loads(out_st)
+        self.assertTrue(st_data["ok"])
+        self.assertTrue(st_data["health"]["verified"])
+        self.assertEqual(st_data["health"]["service"], PROXY_SERVICE_IDENTITY)
+
+        fake_status_down = ServiceStatusResult(
+            ok=False,
+            platform="darwin",
+            label="com.ai-privacy-kit.gateway",
+            service_file="/tmp/fake.plist",
+            file_exists=False,
+            file_is_symlink=False,
+            file_mode=None,
+            permissions_ok=False,
+            service_loaded=False,
+            health=ProxyHealthResult(
+                False, False, None, None, "http://127.0.0.1:8787/health", "Not listening."
+            ),
+            warnings=("Service not loaded.",),
+        )
+        with mock.patch.object(v2_cli, "get_background_service_status", return_value=fake_status_down):
+            rc_down_j, out_down_j, err_down_j = self._run_cli(["service", "status", "--json"])
+            rc_down_h, out_down_h, err_down_h = self._run_cli(["service", "status"])
+        self.assertEqual(rc_down_j, 1, err_down_j)
+        self.assertFalse(json.loads(out_down_j)["ok"])
+        self.assertEqual(rc_down_h, 1, err_down_h)
+        self.assertIn("NOT READY", out_down_h)
+
+        rc_un, out_un, err_un = self._run_cli(["service", "uninstall", "--dry-run", "--json"])
+        self.assertEqual(rc_un, 0, err_un)
+        un_data = json.loads(out_un)
+        self.assertTrue(un_data["ok"])
+        self.assertTrue(un_data["dry_run"])
+
+        # 5. Non-loopback host on `service install --dry-run` fails closed with exit 2
+        rc_bad_host, _, err_bad_host = self._run_cli([
+            "service", "install", "--dry-run", "--host", "0.0.0.0"
+        ])
+        self.assertEqual(rc_bad_host, 2)
+        self.assertIn("loopback", err_bad_host.lower())
 
 
 if __name__ == "__main__":
