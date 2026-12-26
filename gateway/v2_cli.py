@@ -87,6 +87,7 @@ from .core.control_center import (
     VALID_SANDBOX_HARNESS_MODES,
     VALID_WEB_SEARCH_BACKENDS,
     VALID_WEB_SEARCH_POLICY_MODES,
+    is_pseudonym_encryption_available,
 )
 from .core.egress import (
     SpendGuard,
@@ -1563,6 +1564,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             mp.add_argument("--include-strict", action="store_true", help="Include strict notes (default: excluded).")
             mp.add_argument("--no-verify-sandbox", action="store_true", help="Skip live OS Seatbelt verification probe.")
             mp.add_argument("--no-seed", action="store_true", help="Disable automatic local entity seeding from git history and markdown files.")
+            mp.add_argument(
+                "--key-dir",
+                default=None,
+                help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.",
+            )
         elif act_name != "list":
             mp.add_argument("--project-id", "--project", dest="project_id", default=None, help="Registered project ID.")
             mp.add_argument("--source-root", "--source", dest="source_root", default=None, help="Source workspace folder (optional if already onboarded).")
@@ -1650,6 +1656,11 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         "--no-verify-sandbox",
         action="store_true",
         help="Skip live OS Seatbelt verification probe when onboarding mirrors.",
+    )
+    ini.add_argument(
+        "--key-dir",
+        default=None,
+        help="Optional separated 0700 directory for KeyFileKeyStore on headless servers.",
     )
     ini.add_argument(
         "--write-launchagent",
@@ -2482,6 +2493,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
         ProjectPseudonymStore,
         apply_mirror_diff,
         count_mirror_git_pending_changes,
+        has_plaintext_pseudonym_maps,
         inspect_mirror_diff,
         migrate_pseudonym_store_encryption,
         onboard_project_mirror,
@@ -2563,6 +2575,21 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 else True
             )
         )
+        if cc_settings is not None:
+            want_encrypt = bool(cc_settings.encrypt_pseudonym_maps)
+        elif key_dir_arg is not None:
+            want_encrypt = bool(
+                is_pseudonym_encryption_available(key_file_dir=key_dir_arg)
+            ) and not has_plaintext_pseudonym_maps(mirrors_root)
+        else:
+            want_encrypt = bool(
+                ControlCenterSettings().encrypt_pseudonym_maps
+            ) and not has_plaintext_pseudonym_maps(mirrors_root)
+        onboard_ks = (
+            resolve_default_keystore(key_file_dir=key_dir_arg)
+            if want_encrypt
+            else None
+        )
         rep = onboard_project_mirror(
             args.target_path,
             mirrors_root=mirrors_root,
@@ -2573,6 +2600,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
             strict_additions=strict_additions,
             custom_strip_terms=merged_strip,
             verify_sandbox=not bool(args.no_verify_sandbox),
+            encrypt_at_rest=want_encrypt,
+            keystore=onboard_ks,
             seed_entities=not bool(getattr(args, "no_seed", False)),
         )
         print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2) if args.json else rep.format_markdown())
@@ -3435,7 +3464,8 @@ def _run_reconciler_review_for_proposal(
 
 def _run_init(args: argparse.Namespace) -> int:
     from .core.browser_agent import discover_local_browser_driver  # noqa: PLC0415
-    from .core.masked_mirror import onboard_project_mirror  # noqa: PLC0415
+    from .core.keystore import resolve_default_keystore  # noqa: PLC0415
+    from .core.masked_mirror import has_plaintext_pseudonym_maps, onboard_project_mirror  # noqa: PLC0415
 
     interactive = not bool(args.non_interactive) and not bool(args.yes) and sys.stdin.isatty()
     detected_llms = detect_local_llm_servers()
@@ -3498,6 +3528,8 @@ def _run_init(args: argparse.Namespace) -> int:
         raise ContractValidationError("`init` requires a persistent --settings-path (not ':memory:').")
     mirrors_root = _resolve_mirrors_root(args.mirrors_root)
     proposals_dir = resolve_proposals_dir(args.proposals_dir)
+    key_dir_raw = getattr(args, "key_dir", None)
+    key_dir_arg = Path(key_dir_raw).expanduser() if key_dir_raw else None
 
     settings_existed = False
     try:
@@ -3528,16 +3560,26 @@ def _run_init(args: argparse.Namespace) -> int:
             patch["local_chat_url"] = chosen_llm_url
         if chosen_model:
             patch["local_chat_model"] = chosen_model
+        init_encrypt_default = bool(
+            is_pseudonym_encryption_available(key_file_dir=key_dir_arg)
+        ) and not has_plaintext_pseudonym_maps(mirrors_root)
+        init_defaults = ControlCenterSettings(encrypt_pseudonym_maps=init_encrypt_default)
         if settings_existed and bool(args.force):
             try:
-                store = ControlCenterStore(path=settings_path)
+                store = ControlCenterStore(path=settings_path, defaults=init_defaults)
             except (ValueError, ControlCenterValidationError):
-                store = ControlCenterStore(path=settings_path, load_existing=False)
+                store = ControlCenterStore(path=settings_path, defaults=init_defaults, load_existing=False)
         else:
-            store = ControlCenterStore(path=settings_path)
+            store = ControlCenterStore(path=settings_path, defaults=init_defaults)
         effective_settings = store.update(patch)
         settings_action = "overwritten" if settings_existed else "created"
 
+    want_encrypt = bool(effective_settings.encrypt_pseudonym_maps)
+    init_ks = (
+        resolve_default_keystore(key_file_dir=key_dir_arg)
+        if (want_encrypt and onboard_dirs)
+        else None
+    )
     onboarded_reports: list[dict[str, Any]] = []
     for raw_dir in onboard_dirs:
         rep = onboard_project_mirror(
@@ -3549,6 +3591,8 @@ def _run_init(args: argparse.Namespace) -> int:
             strict_additions=tuple(effective_settings.mirror_strict_additions),
             custom_strip_terms=tuple(effective_settings.custom_strip_terms),
             verify_sandbox=not bool(args.no_verify_sandbox),
+            encrypt_at_rest=want_encrypt,
+            keystore=init_ks,
         )
         onboarded_reports.append(rep.to_dict())
 
@@ -3588,6 +3632,7 @@ def _run_init(args: argparse.Namespace) -> int:
         "default_engine": effective_settings.default_engine,
         "private_files_mode": effective_settings.private_files_mode,
         "mask_third_party_details": effective_settings.mask_third_party_details,
+        "encrypt_pseudonym_maps": effective_settings.encrypt_pseudonym_maps,
         "settings_path": str(settings_path),
         "settings_action": settings_action,
         "mirrors_root": str(mirrors_root),

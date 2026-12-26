@@ -6590,11 +6590,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
                 },
             )
-            with PrivacyProxyServer(
-                cfg_unavail,
-                mirror_keystore=ks,
-                control_store=ControlCenterStore(defaults=ControlCenterSettings(encrypt_pseudonym_maps=False)),
-            ) as srv_u:
+            with PrivacyProxyServer(cfg_unavail, mirror_keystore=ks) as srv_u:
                 hdrs_u = {
                     "Content-Type": "application/json",
                     "X-Privacy-Control-Token": srv_u.control_token,

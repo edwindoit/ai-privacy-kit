@@ -32,7 +32,6 @@ Security & privacy invariants:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
 import os
@@ -72,7 +71,7 @@ from .desktop_agent import (
     is_sensitive_system_app,
 )
 from .egress import build_safe_opener, validate_egress_url
-from .keystore import KeyStoreError, resolve_default_keystore
+from .keystore import detect_pseudonym_encryption_capability
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
     DEFAULT_SHIELD_RING_MAX_EVENTS,
@@ -421,23 +420,15 @@ def is_pseudonym_encryption_available(
 ) -> bool:
     """Return True when optional `cryptography` AES-256-GCM and a separated keystore are available.
 
-    Strictly read-only: checks module specs via `importlib.util.find_spec` and resolves the
-    separated keystore backend via `keystore.resolve_default_keystore` without invoking
-    `/usr/bin/security` or `secret-tool`.
+    Strictly read-only: delegates to `keystore.detect_pseudonym_encryption_capability`
+    without invoking `/usr/bin/security` or `secret-tool` or writing to disk.
     """
-    try:
-        if importlib.util.find_spec("cryptography") is None:
-            return False
-        if importlib.util.find_spec("cryptography.hazmat.primitives.ciphers.aead") is None:
-            return False
-    except (ImportError, ValueError):
-        return False
-
-    try:
-        resolve_default_keystore(key_file_dir=key_file_dir, state_dir=state_dir)
-    except KeyStoreError:
-        return False
-    return True
+    return bool(
+        detect_pseudonym_encryption_capability(
+            key_file_dir=key_file_dir,
+            state_dir=state_dir,
+        )["encryption_available"]
+    )
 
 
 def _default_encrypt_pseudonym_maps() -> bool:
@@ -1911,8 +1902,18 @@ class ControlCenterStore:
         if not isinstance(parsed, dict):
             raise ControlCenterValidationError("Settings file must contain a JSON object.")
         settings_obj = parsed.get("settings") if isinstance(parsed.get("settings"), Mapping) else parsed
+        # Upgrade safety: an already-existing control-center.json that omits
+        # `encrypt_pseudonym_maps` belongs to a pre-existing plaintext deployment and
+        # must stay False instead of silently flipping to True without disk migration.
+        if "encrypt_pseudonym_maps" not in settings_obj:
+            load_settings_obj: Mapping[str, Any] = {
+                **settings_obj,
+                "encrypt_pseudonym_maps": False,
+            }
+        else:
+            load_settings_obj = settings_obj
         self._current = ControlCenterSettings.from_dict(
-            settings_obj,
+            load_settings_obj,
             defaults=self._defaults,
             strict=False,
         )

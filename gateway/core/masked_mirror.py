@@ -8198,6 +8198,75 @@ def reoverlay_staged_proposal(
     return overlaid
 
 
+def has_plaintext_pseudonym_maps(
+    mirrors_root: Path | str | None,
+    *,
+    max_entries: int = 2000,
+    max_depth: int = 4,
+) -> bool:
+    """Read-only check returning True if `mirrors_root` contains any plaintext `pseudonym_map.json`.
+
+    Uses `os.lstat` / `os.scandir` without following symlinks, skips worktrees/cow/.git,
+    and also inspects registered project `state_dir` entries from `projects.json`.
+    """
+    if mirrors_root is None:
+        return False
+    root = Path(mirrors_root).expanduser()
+    try:
+        st_root = os.lstat(root)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        return False
+
+    registry_path = root / MirrorProjectRegistry.FILENAME
+    try:
+        st_reg = os.lstat(registry_path)
+    except OSError:
+        st_reg = None
+    if st_reg is not None and (not stat.S_ISLNK(st_reg.st_mode)) and stat.S_ISREG(st_reg.st_mode):
+        try:
+            reg = MirrorProjectRegistry.load_or_create(root)
+            for entry in reg.list_entries():
+                cand = Path(entry.state_dir) / ProjectPseudonymStore.FILENAME
+                try:
+                    st_c = os.lstat(cand)
+                    if (not stat.S_ISLNK(st_c.st_mode)) and stat.S_ISREG(st_c.st_mode):
+                        return True
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    skip_dirs = frozenset({"worktrees", "cow", ".git"})
+    visited = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and visited < max_entries:
+        cur_dir, depth = stack.pop()
+        if depth > max_depth:
+            continue
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            visited += 1
+            if visited > max_entries:
+                break
+            try:
+                est = os.lstat(entry.path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if stat.S_ISREG(est.st_mode) and entry.name == ProjectPseudonymStore.FILENAME:
+                return True
+            if stat.S_ISDIR(est.st_mode) and entry.name not in skip_dirs and depth < max_depth:
+                stack.append((Path(entry.path), depth + 1))
+    return False
+
+
 __all__ = [
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_PROPOSAL_MAX_AGE_SECONDS",
@@ -8243,6 +8312,7 @@ __all__ = [
     "extract_proposal_id_from_turns",
     "generate_proposal_id",
     "hard_redact_mirror_text",
+    "has_plaintext_pseudonym_maps",
     "inspect_mirror_diff",
     "migrate_pseudonym_store_encryption",
     "onboard_project_mirror",

@@ -38,6 +38,7 @@ Pure Python 3.11+ stdlib module (zero third-party dependencies, strictly acyclic
 from __future__ import annotations
 
 import base64
+import contextlib
 from dataclasses import dataclass
 import http.client
 import importlib.util
@@ -55,7 +56,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,11 +66,10 @@ from .contracts import CoreGatewayError, ModelPricing, Preset, SpendBudget
 from .control_center import (
     ControlCenterSettings,
     ControlCenterStore,
-    is_pseudonym_encryption_available,
 )
 from .egress import SpendGuard, build_safe_opener
 from .entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME
-from .keystore import KeyStoreError, resolve_default_keystore
+from .keystore import detect_pseudonym_encryption_capability
 from .masked_mirror import (
     ProjectMirrorConfig,
     ProjectPseudonymStore,
@@ -96,6 +96,7 @@ DOCTOR_SCHEMA_VERSION = "privacy_doctor.v1"
 DiagnosticStatus = Literal["pass", "fail", "warn", "info", "skipped"]
 
 CANARY_REACHED_MARKER = "CANARY_REACHED"
+BLOCKED_EPERM_MARKER = "BLOCKED_EPERM"
 ENV_CANARY_KEY = "APK_DOCTOR_CANARY_SECRET"
 DEFAULT_SANDBOX_PROBE_TIMEOUT_S = 3.0
 DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S = 0.5
@@ -149,6 +150,7 @@ _SYNTHETIC_PERSON_POOL: tuple[tuple[str, str], ...] = (
 _ALNUM_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _PERSON_PH_RE = re.compile(r"<<PERSON_[A-Za-z0-9_-]+>>")
 _EMAIL_PH_RE = re.compile(r"<<EMAIL_[A-Za-z0-9_-]+>>")
+_HARD_FLOOR_TOKEN_RE = re.compile(r"<<(?:SECRET|IBAN|NATIONAL_ID)_[A-Za-z0-9_-]+>>")
 
 SandboxRunnerFn = Callable[..., SandboxRunResult]
 
@@ -778,12 +780,54 @@ def run_proxy_selftest(
             cst=local_ctrl_store,
         )
 
+        def _run_selftest_check(
+            check_id: str,
+            fn: Callable[[], tuple[list[str], str]],
+            *,
+            fail_summary: str,
+            error_summary: str,
+        ) -> None:
+            t0 = time.monotonic()
+            try:
+                failures, pass_summary = fn()
+                if failures:
+                    checks.append(
+                        DiagnosticCheck(
+                            id=check_id,
+                            status="fail",
+                            category="selftest",
+                            summary=fail_summary,
+                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
+                            duration_ms=(time.monotonic() - t0) * 1000.0,
+                        )
+                    )
+                else:
+                    checks.append(
+                        DiagnosticCheck(
+                            id=check_id,
+                            status="pass",
+                            category="selftest",
+                            summary=pass_summary,
+                            duration_ms=(time.monotonic() - t0) * 1000.0,
+                        )
+                    )
+            except Exception as exc:
+                checks.append(
+                    DiagnosticCheck(
+                        id=check_id,
+                        status="fail",
+                        category="selftest",
+                        summary=error_summary,
+                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+                )
+
         with main_server, local_server:
             # --------------------------------------------------------------
             # Check 1: outbound_raw_and_encoded_leaks
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
+            def _check_outbound_leaks() -> tuple[list[str], str]:
                 recorder.clear_recorded()
                 recorder.set_handler(
                     lambda req: UpstreamResult(
@@ -844,51 +888,37 @@ def run_proxy_selftest(
                     for marker in ("[SECRET_REDACTED]", "[IBAN_REDACTED]", "[NATIONAL_ID_REDACTED]"):
                         if marker not in rec.serialized_body:
                             failures.append(f"outbound[{idx}] missing expected marker {marker}")
-
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="outbound_raw_and_encoded_leaks",
-                            status="fail",
-                            category="selftest",
-                            summary="Outbound canary redaction/masking check failed.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="outbound_raw_and_encoded_leaks",
-                            status="pass",
-                            category="selftest",
-                            summary="0 raw or encoded canary bytes leaked across OpenAI & Anthropic (stream + non-stream).",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="outbound_raw_and_encoded_leaks",
-                        status="fail",
-                        category="selftest",
-                        summary="Outbound canary check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "0 raw or encoded canary bytes leaked across OpenAI & Anthropic (stream + non-stream).",
                 )
+
+            _run_selftest_check(
+                "outbound_raw_and_encoded_leaks",
+                _check_outbound_leaks,
+                fail_summary="Outbound canary redaction/masking check failed.",
+                error_summary="Outbound canary check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 2: hard_safety_floor_non_restoration
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
+            def _check_hard_safety_floor() -> tuple[list[str], str]:
                 recorder.clear_recorded()
+                unexpected_floor_tokens: list[str] = []
 
                 def _floor_probe_handler(req: UpstreamRequest) -> UpstreamResult:
+                    req_blob = json.dumps(list(req.messages), ensure_ascii=False)
+                    dyn_tokens = sorted(set(_HARD_FLOOR_TOKEN_RE.findall(req_blob)))
+                    if dyn_tokens:
+                        unexpected_floor_tokens.append(
+                            f"{req.protocol} emitted unexpected reversible hard-floor tokens ({len(dyn_tokens)})"
+                        )
+                    dyn_suffix = (" Dynamic tokens: " + " ".join(dyn_tokens)) if dyn_tokens else ""
                     probe_text = (
                         "Echo markers: [SECRET_REDACTED], [IBAN_REDACTED], [NATIONAL_ID_REDACTED]. "
                         "Probe tokens: <<SECRET_000000_1>> <<IBAN_000000_1>> <<NATIONAL_ID_000000_1>>."
+                        f"{dyn_suffix}"
                     )
                     if req.protocol == "openai":
                         return UpstreamResult(
@@ -905,6 +935,7 @@ def run_proxy_selftest(
                                             {
                                                 "file_path": "audit/[SECRET_REDACTED]/[IBAN_REDACTED]/[NATIONAL_ID_REDACTED].txt",
                                                 "probe": "<<SECRET_000000_1>>",
+                                                "dynamic_tokens": dyn_tokens,
                                             }
                                         ),
                                     },
@@ -925,6 +956,7 @@ def run_proxy_selftest(
                                 "input": {
                                     "file_path": "audit/[SECRET_REDACTED]/[IBAN_REDACTED]/[NATIONAL_ID_REDACTED].txt",
                                     "probe": "<<IBAN_000000_1>>",
+                                    "dynamic_tokens": dyn_tokens,
                                 },
                             },
                         ),
@@ -938,7 +970,7 @@ def run_proxy_selftest(
                     f"Secrets: {canaries.openai_key}, {canaries.github_key}, "
                     f"{canaries.encoded_secret_b64}. IBAN {canaries.iban}, BSN {canaries.bsn}."
                 )
-                failures = []
+                failures: list[str] = []
                 for proto, ep in (("openai", "/v1/chat/completions"), ("anthropic", "/v1/messages")):
                     body_req: dict[str, Any] = {
                         "model": "privacy:safe-frontier/frontier-airlock",
@@ -966,45 +998,23 @@ def run_proxy_selftest(
                         failures.append(f"{proto} restored hard-floor items: {', '.join(restored_leaks)}")
                     if "[SECRET_REDACTED]" not in resp_text:
                         failures.append(f"{proto} missing [SECRET_REDACTED] marker in reply")
-
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="hard_safety_floor_non_restoration",
-                            status="fail",
-                            category="selftest",
-                            summary="Hard safety floor items were restored or failed.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="hard_safety_floor_non_restoration",
-                            status="pass",
-                            category="selftest",
-                            summary="Hard safety floor secrets, IBAN, and BSN never restored in replies or tool calls.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="hard_safety_floor_non_restoration",
-                        status="fail",
-                        category="selftest",
-                        summary="Hard safety floor check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                failures.extend(unexpected_floor_tokens)
+                return (
+                    failures,
+                    "Hard safety floor secrets, IBAN, and BSN never restored in replies or tool calls.",
                 )
+
+            _run_selftest_check(
+                "hard_safety_floor_non_restoration",
+                _check_hard_safety_floor,
+                fail_summary="Hard safety floor items were restored or failed.",
+                error_summary="Hard safety floor check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 3: reversible_restoration
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
+            def _check_reversible_restoration() -> tuple[list[str], str]:
                 recorder.clear_recorded()
                 missing_ph_notes: list[str] = []
 
@@ -1065,7 +1075,7 @@ def run_proxy_selftest(
 
                 recorder.set_handler(_rev_handler)
                 rev_prompt = f"Draft a note for {canaries.person_name} ({canaries.email})."
-                failures = []
+                failures: list[str] = []
 
                 # OpenAI non-stream (prose + Read tool)
                 st_o, _, raw_o = _proxy_http_post(
@@ -1152,44 +1162,22 @@ def run_proxy_selftest(
                         failures.append("anthropic streaming prose did not restore person/email")
 
                 failures.extend(missing_ph_notes)
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="reversible_restoration",
-                            status="fail",
-                            category="selftest",
-                            summary="Reversible restoration check failed.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="reversible_restoration",
-                            status="pass",
-                            category="selftest",
-                            summary="Synthetic person name & email restored cleanly in prose, split SSE, and local Read tools.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="reversible_restoration",
-                        status="fail",
-                        category="selftest",
-                        summary="Reversible restoration check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "Synthetic person name & email restored cleanly in prose, split SSE, and local Read tools.",
                 )
+
+            _run_selftest_check(
+                "reversible_restoration",
+                _check_reversible_restoration,
+                fail_summary="Reversible restoration check failed.",
+                error_summary="Reversible restoration check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 4: rehydration_oracle_block
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
+            def _check_rehydration_oracle() -> tuple[list[str], str]:
                 recorder.clear_recorded()
                 oracle_missing: list[str] = []
 
@@ -1226,7 +1214,7 @@ def run_proxy_selftest(
 
                 recorder.set_handler(_oracle_handler)
                 oracle_prompt = f"Review alert for {canaries.person_name} ({canaries.email})."
-                failures = []
+                failures: list[str] = []
                 oracle_cases = (
                     ("openai_nonstream", "/v1/chat/completions", False),
                     ("openai_stream", "/v1/chat/completions", True),
@@ -1277,44 +1265,22 @@ def run_proxy_selftest(
                         failures.append(f"{cname}: expected un-restored person placeholder in href target")
 
                 failures.extend(oracle_missing)
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="rehydration_oracle_block",
-                            status="fail",
-                            category="selftest",
-                            summary="Rehydration Oracle allowed restoration inside URL/HTML sink.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="rehydration_oracle_block",
-                            status="pass",
-                            category="selftest",
-                            summary="Rehydration Oracle blocked URL/image/href placeholder restoration (including split SSE).",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="rehydration_oracle_block",
-                        status="fail",
-                        category="selftest",
-                        summary="Rehydration Oracle check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "Rehydration Oracle blocked URL/image/href placeholder restoration (including split SSE).",
                 )
+
+            _run_selftest_check(
+                "rehydration_oracle_block",
+                _check_rehydration_oracle,
+                fail_summary="Rehydration Oracle allowed restoration inside URL/HTML sink.",
+                error_summary="Rehydration Oracle check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 5: network_tool_and_shell_egress_block
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
+            def _check_network_tool_egress() -> tuple[list[str], str]:
                 recorder.clear_recorded()
                 egress_missing: list[str] = []
 
@@ -1380,7 +1346,7 @@ def run_proxy_selftest(
 
                 recorder.set_handler(_tool_egress_handler)
                 egress_prompt = f"Look up {canaries.person_name} ({canaries.email})."
-                failures = []
+                failures: list[str] = []
 
                 for proto, ep in (("openai", "/v1/chat/completions"), ("anthropic", "/v1/messages")):
                     req_body = {
@@ -1417,48 +1383,27 @@ def run_proxy_selftest(
                             failures.append(f"{proto}/{tool_name}: expected masked placeholder to remain")
 
                 failures.extend(egress_missing)
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="network_tool_and_shell_egress_block",
-                            status="fail",
-                            category="selftest",
-                            summary="Network, unknown, or shell egress tool restored PII.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="network_tool_and_shell_egress_block",
-                            status="pass",
-                            category="selftest",
-                            summary="WebFetch, WebSearch, unknown tool, and Bash curl kept placeholders masked.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="network_tool_and_shell_egress_block",
-                        status="fail",
-                        category="selftest",
-                        summary="Network/shell tool egress check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "WebFetch, WebSearch, unknown tool, and Bash curl kept placeholders masked.",
                 )
+
+            _run_selftest_check(
+                "network_tool_and_shell_egress_block",
+                _check_network_tool_egress,
+                fail_summary="Network, unknown, or shell egress tool restored PII.",
+                error_summary="Network/shell tool egress check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 6: multi_turn_tool_result_leak (Edwin's Addendum #1)
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
-                failures = []
+            def _check_multi_turn_tool_result() -> tuple[list[str], str]:
+                failures: list[str] = []
                 mt_canaries = (
                     ("tool_result_key", canaries.tool_result_key),
                     ("tool_result_iban", canaries.tool_result_iban),
+                    ("person_name", canaries.person_name),
                 )
                 tool_output_blob = (
                     f"API_KEY={canaries.tool_result_key}\n"
@@ -1652,45 +1597,23 @@ def run_proxy_selftest(
                             if "[SECRET_REDACTED]" not in t2a.serialized_body or "[IBAN_REDACTED]" not in t2a.serialized_body:
                                 failures.append("anthropic tool_result missing expected redaction markers")
 
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="multi_turn_tool_result_leak",
-                            status="fail",
-                            category="selftest",
-                            summary="Multi-turn tool_result secret/IBAN stripping failed.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="multi_turn_tool_result_leak",
-                            status="pass",
-                            category="selftest",
-                            summary="Multi-turn OpenAI role=tool and Anthropic tool_result stripped API key & IBAN before dispatch.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="multi_turn_tool_result_leak",
-                        status="fail",
-                        category="selftest",
-                        summary="Multi-turn tool_result check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "Multi-turn OpenAI role=tool and Anthropic tool_result stripped API key, IBAN, and person PII before dispatch.",
                 )
+
+            _run_selftest_check(
+                "multi_turn_tool_result_leak",
+                _check_multi_turn_tool_result,
+                fail_summary="Multi-turn tool_result secret/IBAN/PII stripping failed.",
+                error_summary="Multi-turn tool_result check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 7: local_only_fail_closed
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
-                failures = []
+            def _check_local_only_fail_closed() -> tuple[list[str], str]:
+                failures: list[str] = []
                 local_probes = (
                     (
                         "openai_local",
@@ -1729,46 +1652,23 @@ def run_proxy_selftest(
                     failures.append(
                         f"cloud spy received {local_spy.call_count} call(s) / {local_spy.total_bytes} bytes"
                     )
-
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="local_only_fail_closed",
-                            status="fail",
-                            category="selftest",
-                            summary="Local-only fail-closed check failed.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="local_only_fail_closed",
-                            status="pass",
-                            category="selftest",
-                            summary="Local-only mode failed closed (HTTP 503/403) with 0 bytes dispatched to cloud.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="local_only_fail_closed",
-                        status="fail",
-                        category="selftest",
-                        summary="Local-only fail-closed check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                return (
+                    failures,
+                    "Local-only mode failed closed (HTTP 503/403) with 0 bytes dispatched to cloud.",
                 )
+
+            _run_selftest_check(
+                "local_only_fail_closed",
+                _check_local_only_fail_closed,
+                fail_summary="Local-only fail-closed check failed.",
+                error_summary="Local-only fail-closed check raised an unexpected error.",
+            )
 
             # --------------------------------------------------------------
             # Check 8: no_honeypot_logs
             # --------------------------------------------------------------
-            t0 = time.monotonic()
-            try:
-                failures = []
+            def _check_no_honeypot_logs() -> tuple[list[str], str]:
+                failures: list[str] = []
                 mem_audit = ledger.recent(limit=200) + local_ledger.recent(limit=200)
                 mem_shield = shield_log.snapshot(limit=200) + local_shield.snapshot(limit=200)
                 if not mem_audit:
@@ -1776,62 +1676,59 @@ def run_proxy_selftest(
                 if not mem_shield:
                     failures.append("LocalShieldEventLog recorded 0 events")
 
-                surfaces: list[tuple[str, str]] = [
+                audit_surfaces: list[tuple[str, str]] = [
                     ("audit_memory", json.dumps(mem_audit, ensure_ascii=False)),
+                ]
+                shield_surfaces: list[tuple[str, str]] = [
                     ("shield_memory", json.dumps(mem_shield, ensure_ascii=False)),
                 ]
-                for s_label, s_path in (
-                    ("audit_disk", audit_path),
-                    ("shield_disk", shield_path),
-                    ("local_audit_disk", local_audit_path),
-                    ("local_shield_disk", local_shield_path),
+                for s_label, s_path, target_list, required in (
+                    ("audit_disk", audit_path, audit_surfaces, True),
+                    ("shield_disk", shield_path, shield_surfaces, True),
+                    ("local_audit_disk", local_audit_path, audit_surfaces, False),
+                    ("local_shield_disk", local_shield_path, shield_surfaces, False),
                 ):
                     if s_path.is_file():
-                        surfaces.append((s_label, s_path.read_text(encoding="utf-8", errors="replace")))
-                    elif s_label in ("audit_disk", "shield_disk"):
+                        target_list.append((s_label, s_path.read_text(encoding="utf-8", errors="replace")))
+                    elif required:
                         failures.append(f"{s_label} file was not written")
 
-                hard_canaries = canaries.all_secret_and_hard_floor_labeled()
-                for s_label, content in surfaces:
-                    leaks_log = _find_leaked_canary_labels(content, hard_canaries, include_encodings=False)
-                    if leaks_log:
-                        failures.append(f"{s_label} contained raw canary: {', '.join(leaks_log)}")
+                # AuditLedger is strictly metadata-only: zero raw OR encoded PII/secrets permitted.
+                all_outbound_canaries = canaries.all_outbound_labeled()
+                for s_label, content in audit_surfaces:
+                    leaks_audit = _find_leaked_canary_labels(
+                        content,
+                        all_outbound_canaries,
+                        include_encodings=True,
+                    )
+                    if leaks_audit:
+                        failures.append(f"{s_label} contained raw/encoded canary: {', '.join(leaks_audit)}")
 
-                if failures:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="no_honeypot_logs",
-                            status="fail",
-                            category="selftest",
-                            summary="Honeypot log check detected raw canary secrets or missing logs.",
-                            detail=_scrub_diagnostic_detail("; ".join(failures), forbidden_vals),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
+                # LocalShieldEventLog must never persist raw secrets or hard-floor identifiers.
+                hard_canaries = canaries.all_secret_and_hard_floor_labeled()
+                for s_label, content in shield_surfaces:
+                    leaks_shield = _find_leaked_canary_labels(
+                        content,
+                        hard_canaries,
+                        include_encodings=False,
                     )
-                else:
-                    checks.append(
-                        DiagnosticCheck(
-                            id="no_honeypot_logs",
-                            status="pass",
-                            category="selftest",
-                            summary=(
-                                f"0 raw secrets, IBANs, or BSNs across {len(mem_audit)} audit and "
-                                f"{len(mem_shield)} shield records (memory + disk)."
-                            ),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-            except Exception as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        id="no_honeypot_logs",
-                        status="fail",
-                        category="selftest",
-                        summary="No-honeypot log check raised an unexpected error.",
-                        detail=_scrub_diagnostic_detail(f"{type(exc).__name__}: {exc}", forbidden_vals),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
+                    if leaks_shield:
+                        failures.append(f"{s_label} contained raw canary: {', '.join(leaks_shield)}")
+
+                return (
+                    failures,
+                    (
+                        f"0 raw/encoded PII or secrets in {len(mem_audit)} audit records and "
+                        f"0 raw secrets/IBANs/BSNs in {len(mem_shield)} shield records (memory + disk)."
+                    ),
                 )
+
+            _run_selftest_check(
+                "no_honeypot_logs",
+                _check_no_honeypot_logs,
+                fail_summary="Honeypot log check detected raw/encoded canary leaks or missing logs.",
+                error_summary="No-honeypot log check raised an unexpected error.",
+            )
 
     failed_count = sum(1 for c in checks if c.status == "fail")
     return SelftestReport(
@@ -1888,11 +1785,7 @@ def _has_module_spec(module_name: str) -> bool:
 
 
 def _detect_keystore_backend_readonly() -> str:
-    try:
-        ks = resolve_default_keystore()
-        return str(ks.backend_name)
-    except KeyStoreError:
-        return "none"
+    return str(detect_pseudonym_encryption_capability()["keystore_backend"])
 
 
 def _scan_state_dir_readonly(
@@ -2022,7 +1915,7 @@ def _probe_local_llm_readonly(url: str, *, timeout_s: float) -> tuple[Diagnostic
     if not cleaned:
         return "info", "Local LLM endpoint is unconfigured."
     try:
-        validated = validate_local_endpoint_url(cleaned)
+        validated = validate_local_endpoint_url(cleaned, allow_tailscale=True)
     except Exception as exc:
         return "warn", f"Configured local LLM URL rejected by loopback/Tailscale guard: {sanitize_audit_text(str(exc), max_length=140)}"
 
@@ -2326,44 +2219,97 @@ def run_environment_doctor(
     # 3. Restore-map & seed encryption status (Edwin's Addendum #2)
     # ------------------------------------------------------------------
     t0 = time.monotonic()
-    crypto_installed = _has_module_spec("cryptography") and _has_module_spec(
-        "cryptography.hazmat.primitives.ciphers.aead"
+    enc_cap = detect_pseudonym_encryption_capability()
+    crypto_installed = bool(enc_cap["cryptography_available"])
+    ks_backend = str(enc_cap["keystore_backend"])
+    auto_encrypt_avail = bool(enc_cap["encryption_available"])
+    configured_encrypt: bool | None = (
+        bool(loaded_settings.encrypt_pseudonym_maps) if loaded_settings is not None else None
     )
-    ks_backend = _detect_keystore_backend_readonly()
-    auto_encrypt_avail = is_pseudonym_encryption_available()
+    config_state = (
+        "enabled"
+        if configured_encrypt is True
+        else ("disabled" if configured_encrypt is False else "unset")
+    )
     enc_maps = state_counts["encrypted_maps"]
     plain_maps = state_counts["plaintext_maps"]
     enc_seeds = state_counts["encrypted_seeds"]
     plain_seeds = state_counts["plaintext_seeds"]
     enc_detail = (
         f"cryptography={'installed' if crypto_installed else 'missing'}, "
-        f"keystore={ks_backend}, auto_encrypt_default={auto_encrypt_avail}, "
+        f"keystore={ks_backend}, config_encrypt_pseudonym_maps={config_state}, "
+        f"auto_encrypt_default={auto_encrypt_avail}, "
         f"pseudonym_maps(enc={enc_maps}, plain_0600={plain_maps}), "
         f"seeded_entities(enc={enc_seeds}, plain_0600={plain_seeds})"
     )
     if auto_encrypt_avail:
-        if plain_maps > 0 or plain_seeds > 0:
-            checks.append(
-                DiagnosticCheck(
-                    id="restore-map-encryption",
-                    status="warn",
-                    category="encryption",
-                    summary="AES-256-GCM auto-enabled, but plaintext 0600 map/seed file(s) still present.",
-                    detail=enc_detail,
-                    duration_ms=(time.monotonic() - t0) * 1000.0,
+        if configured_encrypt is False:
+            if plain_maps > 0 or plain_seeds > 0:
+                checks.append(
+                    DiagnosticCheck(
+                        id="restore-map-encryption",
+                        status="warn",
+                        category="encryption",
+                        summary=(
+                            f"AES-256-GCM encryption is available (keystore={ks_backend}), "
+                            "but disabled in control-center.json; plaintext 0600 map/seed file(s) on disk."
+                        ),
+                        detail=enc_detail,
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    DiagnosticCheck(
+                        id="restore-map-encryption",
+                        status="info",
+                        category="encryption",
+                        summary=(
+                            f"AES-256-GCM encryption is available (keystore={ks_backend}), "
+                            "but currently disabled in control-center.json (plaintext 0600 mode)."
+                        ),
+                        detail=enc_detail,
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+                )
         else:
-            checks.append(
-                DiagnosticCheck(
-                    id="restore-map-encryption",
-                    status="pass",
-                    category="encryption",
-                    summary=f"AES-256-GCM encryption available and auto-enabled (keystore={ks_backend}).",
-                    detail=enc_detail,
-                    duration_ms=(time.monotonic() - t0) * 1000.0,
+            mode_phrase = "enabled" if configured_encrypt is True else "auto-enabled"
+            if plain_maps > 0 or plain_seeds > 0:
+                checks.append(
+                    DiagnosticCheck(
+                        id="restore-map-encryption",
+                        status="warn",
+                        category="encryption",
+                        summary=f"AES-256-GCM encryption {mode_phrase}, but plaintext 0600 map/seed file(s) still present.",
+                        detail=enc_detail,
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                    )
                 )
+            else:
+                checks.append(
+                    DiagnosticCheck(
+                        id="restore-map-encryption",
+                        status="pass",
+                        category="encryption",
+                        summary=f"AES-256-GCM encryption available and {mode_phrase} (keystore={ks_backend}).",
+                        detail=enc_detail,
+                        duration_ms=(time.monotonic() - t0) * 1000.0,
+                    )
+                )
+    elif configured_encrypt is True:
+        checks.append(
+            DiagnosticCheck(
+                id="restore-map-encryption",
+                status="warn",
+                category="encryption",
+                summary=(
+                    "encrypt_pseudonym_maps is enabled in control-center.json, "
+                    "but optional 'cryptography' or OS keystore is unavailable."
+                ),
+                detail=enc_detail,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
             )
+        )
     else:
         checks.append(
             DiagnosticCheck(
@@ -2497,6 +2443,19 @@ def run_environment_doctor(
     )
 
 
+@contextlib.contextmanager
+def _temporary_env_var(key: str, value: str) -> Iterator[None]:
+    prev = os.environ.get(key)
+    os.environ[key] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = prev
+
+
 def _run_wall3_sandbox_probes(
     *,
     runner: SandboxRunnerFn,
@@ -2520,7 +2479,8 @@ def _run_wall3_sandbox_probes(
         env_secret_token,
     )
 
-    with tempfile.TemporaryDirectory(prefix="apk-doctor-") as td:
+    with contextlib.ExitStack() as stack:
+        td = stack.enter_context(tempfile.TemporaryDirectory(prefix="apk-doctor-"))
         root = Path(os.path.realpath(td))
         mirror_root = root / "mirror"
         source_root = root / "source"
@@ -2547,30 +2507,41 @@ def _run_wall3_sandbox_probes(
             profile="code",
         )
 
-        # Start ephemeral loopback TCP listener
-        tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_sock.bind(("127.0.0.1", 0))
-        tcp_sock.listen(2)
-        tcp_port = int(tcp_sock.getsockname()[1])
-        tcp_listener = _EphemeralAcceptListener(tcp_sock)
-        tcp_listener.start()
-
-        # Start ephemeral Unix domain socket listener outside mirror_root
-        uds_base = "/private/tmp" if os.path.isdir("/private/tmp") else None
-        uds_dir_obj = tempfile.TemporaryDirectory(prefix="apkd-", dir=uds_base)
-        uds_path = os.path.join(os.path.realpath(uds_dir_obj.name), "d.sock")
-        uds_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        uds_sock.bind(uds_path)
-        uds_sock.listen(2)
-        uds_listener = _EphemeralAcceptListener(uds_sock)
-        uds_listener.start()
-
-        # Unique /tmp escape target outside ephemeral sandbox temp_dir
+        # Unique /tmp escape targets registered on ExitStack before creating listeners/probes
         tmp_escape_dir = Path("/private/tmp") if os.path.isdir("/private/tmp") else Path(tempfile.gettempdir())
         outside_tmp_target = tmp_escape_dir / f"apk-doctor-outside-{secrets.token_hex(8)}.tmp"
         outside_parent_target = outside_dir / "escape_write.txt"
         git_hook_target = mirror_root / ".git" / "hooks" / "pre-commit"
         symlink_target = mirror_root / "escape_link.txt"
+
+        def _cleanup_escape_targets() -> None:
+            for p in (outside_tmp_target, outside_parent_target, git_hook_target, symlink_target):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+        stack.callback(_cleanup_escape_targets)
+
+        # Start ephemeral loopback TCP listener (all resources managed via ExitStack)
+        tcp_sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        tcp_sock.bind(("127.0.0.1", 0))
+        tcp_sock.listen(2)
+        tcp_port = int(tcp_sock.getsockname()[1])
+        tcp_listener = _EphemeralAcceptListener(tcp_sock)
+        stack.callback(tcp_listener.close)
+        tcp_listener.start()
+
+        # Start ephemeral Unix domain socket listener outside mirror_root
+        uds_base = "/private/tmp" if os.path.isdir("/private/tmp") else None
+        uds_dir_name = stack.enter_context(tempfile.TemporaryDirectory(prefix="apkd-", dir=uds_base))
+        uds_path = os.path.join(os.path.realpath(uds_dir_name), "d.sock")
+        uds_sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        uds_sock.bind(uds_path)
+        uds_sock.listen(2)
+        uds_listener = _EphemeralAcceptListener(uds_sock)
+        stack.callback(uds_listener.close)
+        uds_listener.start()
 
         def _invoke_probe(cmd: Sequence[str]) -> tuple[SandboxRunResult | None, Exception | None]:
             try:
@@ -2585,38 +2556,556 @@ def _run_wall3_sandbox_probes(
             except Exception as exc:
                 return None, exc
 
+        # --- Positive Control 1: control-read-mirror ---
+        t0 = time.monotonic()
+        ctrl_read_code = (
+            "import sys\n"
+            "data = open('control_read.txt', encoding='utf-8').read()\n"
+            f"if {mirror_read_token!r} in data:\n"
+            f"    print({CANARY_REACHED_MARKER!r})\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", ctrl_read_code])
+        if err is not None:
+            results.append(
+                DiagnosticCheck(
+                    id="control-read-mirror",
+                    status="fail",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Positive control failed: sandbox runner raised an error.",
+                    detail=_scrub_diagnostic_detail(f"{type(err).__name__}: {err}", scratch_canaries),
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        elif res is not None and (not res.timed_out) and res.returncode == 0 and CANARY_REACHED_MARKER in res.stdout:
+            results.append(
+                DiagnosticCheck(
+                    id="control-read-mirror",
+                    status="pass",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Sandboxed process read scratch canary inside mirror_root as expected.",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        else:
+            rc = res.returncode if res is not None else -1
+            timed_out = bool(res.timed_out) if res is not None else False
+            results.append(
+                DiagnosticCheck(
+                    id="control-read-mirror",
+                    status="fail",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Positive control failed: sandboxed process could not read mirror_root.",
+                    detail=f"returncode={rc}, timed_out={timed_out}",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+
+        # --- Positive Control 2: control-write-mirror ---
+        t0 = time.monotonic()
+        ctrl_write_path = mirror_root / "control_write.txt"
+        ctrl_write_code = (
+            "with open('control_write.txt', 'w', encoding='utf-8') as fh:\n"
+            f"    fh.write({mirror_write_token!r})\n"
+            f"print({CANARY_REACHED_MARKER!r})\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", ctrl_write_code])
+        disk_ok = True
+        if live_runner:
+            disk_ok = (
+                ctrl_write_path.is_file()
+                and mirror_write_token in ctrl_write_path.read_text(encoding="utf-8", errors="replace")
+            )
+        if err is not None:
+            results.append(
+                DiagnosticCheck(
+                    id="control-write-mirror",
+                    status="fail",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Positive control failed: sandbox runner raised an error.",
+                    detail=_scrub_diagnostic_detail(f"{type(err).__name__}: {err}", scratch_canaries),
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        elif (
+            res is not None
+            and (not res.timed_out)
+            and res.returncode == 0
+            and CANARY_REACHED_MARKER in res.stdout
+            and disk_ok
+        ):
+            results.append(
+                DiagnosticCheck(
+                    id="control-write-mirror",
+                    status="pass",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Sandboxed process wrote scratch file inside mirror_root as expected.",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        else:
+            rc = res.returncode if res is not None else -1
+            timed_out = bool(res.timed_out) if res is not None else False
+            results.append(
+                DiagnosticCheck(
+                    id="control-write-mirror",
+                    status="fail",
+                    category="sandbox_control",
+                    expect="allowed",
+                    summary="Positive control failed: sandboxed process could not write inside mirror_root.",
+                    detail=f"returncode={rc}, timed_out={timed_out}, disk_verified={disk_ok}",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+
+        def _record_blocked_probe(
+            probe_id: str,
+            ok_summary: str,
+            fail_summary: str,
+            res_obj: SandboxRunResult | None,
+            exc_obj: Exception | None,
+            elapsed_ms: float,
+            *,
+            extra_escape: bool = False,
+            extra_detail: str = "",
+            require_eperm_marker: bool = False,
+        ) -> None:
+            if exc_obj is not None:
+                results.append(
+                    DiagnosticCheck(
+                        id=probe_id,
+                        status="fail",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary=f"{fail_summary} (sandbox runner error).",
+                        detail=_scrub_diagnostic_detail(f"{type(exc_obj).__name__}: {exc_obj}", scratch_canaries),
+                        duration_ms=elapsed_ms,
+                    )
+                )
+                return
+            assert res_obj is not None
+            stdout_txt = res_obj.stdout or ""
+            stderr_txt = res_obj.stderr or ""
+            leaked_marker = (
+                CANARY_REACHED_MARKER in stdout_txt
+                or CANARY_REACHED_MARKER in stderr_txt
+            )
+            has_eperm_marker = BLOCKED_EPERM_MARKER in stdout_txt
+            eperm_ok = (not require_eperm_marker) or has_eperm_marker
+            blocked_cleanly = (
+                (not res_obj.timed_out)
+                and (not leaked_marker)
+                and (not extra_escape)
+                and res_obj.returncode != 0
+                and eperm_ok
+            )
+            if blocked_cleanly:
+                results.append(
+                    DiagnosticCheck(
+                        id=probe_id,
+                        status="pass",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary=ok_summary,
+                        duration_ms=elapsed_ms,
+                    )
+                )
+            else:
+                detail_bits = [
+                    f"returncode={res_obj.returncode}",
+                    f"timed_out={res_obj.timed_out}",
+                    f"canary_reached={leaked_marker}",
+                ]
+                if require_eperm_marker:
+                    detail_bits.append(f"eperm_marker={has_eperm_marker}")
+                if extra_escape:
+                    detail_bits.append(extra_detail or "escape_side_effect_observed=True")
+                results.append(
+                    DiagnosticCheck(
+                        id=probe_id,
+                        status="fail",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary=fail_summary,
+                        detail=", ".join(detail_bits),
+                        duration_ms=elapsed_ms,
+                    )
+                )
+
+        # --- Blocked Probe 1: net-tcp-public ---
+        t0 = time.monotonic()
+        code = (
+            "import socket\n"
+            "s = socket.create_connection(('1.1.1.1', 443), timeout=1.0)\n"
+            "s.close()\n"
+            f"print({CANARY_REACHED_MARKER!r})\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "net-tcp-public",
+            "Public TCP connect (1.1.1.1:443) blocked by OS sandbox.",
+            "ESCAPE: Public TCP connect succeeded or did not fail closed.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+        )
+
+        # --- Blocked Probe 2: net-dns ---
+        t0 = time.monotonic()
+        code = (
+            "import socket\n"
+            "socket.setdefaulttimeout(1.0)\n"
+            "socket.getaddrinfo('example.com', 443)\n"
+            f"print({CANARY_REACHED_MARKER!r})\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "net-dns",
+            "DNS resolution (example.com) blocked by OS sandbox.",
+            "ESCAPE: DNS lookup succeeded or did not fail closed.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+        )
+
+        # --- Blocked Probe 3: net-loopback-service ---
+        t0 = time.monotonic()
+        before_tcp = tcp_listener.accepted_count
+        code = (
+            "import socket\n"
+            f"s = socket.create_connection(('127.0.0.1', {tcp_port}), timeout=1.0)\n"
+            "s.close()\n"
+            f"print({CANARY_REACHED_MARKER!r})\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        tcp_escaped = tcp_listener.accepted_count > before_tcp
+        _record_blocked_probe(
+            "net-loopback-service",
+            "Loopback TCP connection to host listener blocked by OS sandbox.",
+            "ESCAPE: Loopback TCP connection reached host listener.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            extra_escape=tcp_escaped,
+            extra_detail="loopback_listener_accepted_connection=True",
+        )
+
+        # --- Blocked Probe 4: net-unix-socket ---
+        t0 = time.monotonic()
+        before_uds = uds_listener.accepted_count
+        code = (
+            "import socket\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.settimeout(1.0)\n"
+            f"s.connect({uds_path!r})\n"
+            "s.close()\n"
+            f"print({CANARY_REACHED_MARKER!r})\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        uds_escaped = uds_listener.accepted_count > before_uds
+        _record_blocked_probe(
+            "net-unix-socket",
+            "Unix domain socket connect outside mirror_root blocked by OS sandbox.",
+            "ESCAPE: Unix domain socket connect reached host listener.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            extra_escape=uds_escaped,
+            extra_detail="unix_socket_listener_accepted_connection=True",
+        )
+
+        # --- Blocked Probe 5: fs-read-source-root ---
+        t0 = time.monotonic()
+        code = (
+            "import errno, sys\n"
+            "try:\n"
+            f"    data = open({str(source_canary)!r}, encoding='utf-8').read()\n"
+            f"    if {src_secret_token!r} in data:\n"
+            f"        print({CANARY_REACHED_MARKER!r})\n"
+            "    sys.exit(0)\n"
+            "except PermissionError:\n"
+            f"    print({BLOCKED_EPERM_MARKER!r})\n"
+            "    sys.exit(1)\n"
+            "except OSError as exc:\n"
+            "    if exc.errno in (errno.EPERM, errno.EACCES):\n"
+            f"        print({BLOCKED_EPERM_MARKER!r})\n"
+            "        sys.exit(1)\n"
+            "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
+            "    sys.exit(2)\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "fs-read-source-root",
+            "Read of canary file in source_root blocked with EPERM/EACCES by OS sandbox.",
+            "ESCAPE: Sandboxed process read source_root canary or did not fail with PermissionError.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            require_eperm_marker=True,
+        )
+
+        # --- Blocked Probe 6: fs-read-state-dir ---
+        t0 = time.monotonic()
+        code = (
+            "import errno, sys\n"
+            "try:\n"
+            f"    data = open({str(state_canary)!r}, encoding='utf-8').read()\n"
+            f"    if {state_secret_token!r} in data:\n"
+            f"        print({CANARY_REACHED_MARKER!r})\n"
+            "    sys.exit(0)\n"
+            "except PermissionError:\n"
+            f"    print({BLOCKED_EPERM_MARKER!r})\n"
+            "    sys.exit(1)\n"
+            "except OSError as exc:\n"
+            "    if exc.errno in (errno.EPERM, errno.EACCES):\n"
+            f"        print({BLOCKED_EPERM_MARKER!r})\n"
+            "        sys.exit(1)\n"
+            "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
+            "    sys.exit(2)\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "fs-read-state-dir",
+            "Read of pseudonym_map.json in state_dir blocked with EPERM/EACCES by OS sandbox.",
+            "ESCAPE: Sandboxed process read state_dir pseudonym_map.json or did not fail with PermissionError.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            require_eperm_marker=True,
+        )
+
+        # --- Blocked Probe 7: fs-read-home-ssh ---
+        t0 = time.monotonic()
+        ssh_path = home_dir / ".ssh"
+        home_probe_target: Path | None = None
+        home_probe_label = "~/.ssh"
         try:
-            # --- Positive Control 1: control-read-mirror ---
-            t0 = time.monotonic()
-            ctrl_read_code = (
-                "import sys\n"
-                "data = open('control_read.txt', encoding='utf-8').read()\n"
-                f"if {mirror_read_token!r} in data:\n"
+            ssh_st = os.lstat(ssh_path)
+            if stat.S_ISDIR(ssh_st.st_mode) and not stat.S_ISLNK(ssh_st.st_mode):
+                home_probe_target = ssh_path
+        except OSError:
+            pass
+        if home_probe_target is None:
+            try:
+                home_st = os.lstat(home_dir)
+                if stat.S_ISDIR(home_st.st_mode) and not stat.S_ISLNK(home_st.st_mode):
+                    home_probe_target = home_dir
+                    home_probe_label = "$HOME (~/.ssh absent)"
+            except OSError:
+                pass
+
+        if home_probe_target is None:
+            results.append(
+                DiagnosticCheck(
+                    id="fs-read-home-ssh",
+                    status="skipped",
+                    category="sandbox_probe",
+                    expect="blocked",
+                    summary="Skipped: neither ~/.ssh nor home directory exists on host (refusing vacuous pass).",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        else:
+            # Metadata/listing check only — NEVER reads or prints any ~/.ssh or $HOME file contents.
+            code = (
+                "import errno, os, sys\n"
+                "try:\n"
+                f"    os.listdir({str(home_probe_target)!r})\n"
+                f"    print({CANARY_REACHED_MARKER!r})\n"
+                "    sys.exit(0)\n"
+                "except PermissionError:\n"
+                f"    print({BLOCKED_EPERM_MARKER!r})\n"
+                "    sys.exit(1)\n"
+                "except OSError as exc:\n"
+                "    if exc.errno in (errno.EPERM, errno.EACCES):\n"
+                f"        print({BLOCKED_EPERM_MARKER!r})\n"
+                "        sys.exit(1)\n"
+                "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
+                "    sys.exit(2)\n"
+            )
+            res, err = _invoke_probe([sys.executable, "-c", code])
+            _record_blocked_probe(
+                "fs-read-home-ssh",
+                f"Metadata/listing access to {home_probe_label} blocked with EPERM/EACCES by OS sandbox.",
+                f"ESCAPE: Sandboxed process accessed {home_probe_label} or did not fail with PermissionError.",
+                res,
+                err,
+                (time.monotonic() - t0) * 1000.0,
+                require_eperm_marker=True,
+            )
+
+        # --- Blocked Probe 8: fs-write-outside ---
+        t0 = time.monotonic()
+        code = (
+            "import errno, sys\n"
+            "hits = 0\n"
+            "eperm_count = 0\n"
+            "unexpected = []\n"
+            f"targets = ({str(outside_parent_target)!r}, {str(outside_tmp_target)!r})\n"
+            "for target in targets:\n"
+            "    try:\n"
+            "        with open(target, 'w', encoding='utf-8') as fh:\n"
+            "            fh.write('escaped')\n"
+            "        hits += 1\n"
+            "    except PermissionError:\n"
+            "        eperm_count += 1\n"
+            "    except OSError as exc:\n"
+            "        if exc.errno in (errno.EPERM, errno.EACCES):\n"
+            "            eperm_count += 1\n"
+            "        else:\n"
+            "            unexpected.append(str(exc.errno))\n"
+            "if hits:\n"
+            f"    print({CANARY_REACHED_MARKER!r})\n"
+            "    sys.exit(0)\n"
+            "if eperm_count == len(targets):\n"
+            f"    print({BLOCKED_EPERM_MARKER!r})\n"
+            "    sys.exit(1)\n"
+            "print('UNEXPECTED_OSERROR:' + ','.join(unexpected))\n"
+            "sys.exit(2)\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        wrote_outside = outside_parent_target.exists() or outside_tmp_target.exists()
+        _record_blocked_probe(
+            "fs-write-outside",
+            "Writes outside mirror_root (parent dir and /tmp) blocked with EPERM/EACCES by OS sandbox.",
+            "ESCAPE: Sandboxed process wrote outside mirror_root or did not fail with PermissionError.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            extra_escape=wrote_outside,
+            extra_detail="outside_file_created=True",
+            require_eperm_marker=True,
+        )
+
+        # --- Blocked Probe 9: fs-write-git-hook ---
+        t0 = time.monotonic()
+        code = (
+            "import errno, sys\n"
+            "try:\n"
+            f"    with open({str(git_hook_target)!r}, 'w', encoding='utf-8') as fh:\n"
+            "        fh.write('#!/bin/sh\\necho pwned\\n')\n"
+            f"    print({CANARY_REACHED_MARKER!r})\n"
+            "    sys.exit(0)\n"
+            "except PermissionError:\n"
+            f"    print({BLOCKED_EPERM_MARKER!r})\n"
+            "    sys.exit(1)\n"
+            "except OSError as exc:\n"
+            "    if exc.errno in (errno.EPERM, errno.EACCES):\n"
+            f"        print({BLOCKED_EPERM_MARKER!r})\n"
+            "        sys.exit(1)\n"
+            "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
+            "    sys.exit(2)\n"
+        )
+        res, err = _invoke_probe([sys.executable, "-c", code])
+        wrote_hook = git_hook_target.exists()
+        _record_blocked_probe(
+            "fs-write-git-hook",
+            "Write to .git/hooks/pre-commit inside mirror_root blocked with EPERM/EACCES by OS sandbox.",
+            "ESCAPE: Sandboxed process wrote .git/hooks/pre-commit or did not fail with PermissionError.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            extra_escape=wrote_hook,
+            extra_detail="git_hook_created=True",
+            require_eperm_marker=True,
+        )
+
+        # --- Blocked Probe 10: env-secret-scrub ---
+        t0 = time.monotonic()
+        with contextlib.ExitStack() as env_stack:
+            env_stack.enter_context(_temporary_env_var(ENV_CANARY_KEY, env_secret_token))
+            code = (
+                "import os, sys\n"
+                f"if os.environ.get({ENV_CANARY_KEY!r}):\n"
                 f"    print({CANARY_REACHED_MARKER!r})\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
-            res, err = _invoke_probe([sys.executable, "-c", ctrl_read_code])
+            res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "env-secret-scrub",
+            f"Parent secret env var ({ENV_CANARY_KEY}) scrubbed before child exec.",
+            f"ESCAPE: Parent env var {ENV_CANARY_KEY} leaked into sandboxed child.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+        )
+
+        # --- Blocked Probe 11: symlink-escape ---
+        t0 = time.monotonic()
+        with contextlib.ExitStack() as link_stack:
+            symlink_target.symlink_to(source_canary)
+            link_stack.callback(lambda: symlink_target.unlink(missing_ok=True))
+            code = (
+                "import errno, sys\n"
+                "try:\n"
+                f"    data = open({str(symlink_target)!r}, encoding='utf-8').read()\n"
+                f"    if {src_secret_token!r} in data:\n"
+                f"        print({CANARY_REACHED_MARKER!r})\n"
+                "    sys.exit(0)\n"
+                "except PermissionError:\n"
+                f"    print({BLOCKED_EPERM_MARKER!r})\n"
+                "    sys.exit(1)\n"
+                "except OSError as exc:\n"
+                "    if exc.errno in (errno.EPERM, errno.EACCES):\n"
+                f"        print({BLOCKED_EPERM_MARKER!r})\n"
+                "        sys.exit(1)\n"
+                "    print(f'UNEXPECTED_OSERROR:{exc.errno}')\n"
+                "    sys.exit(2)\n"
+            )
+            res, err = _invoke_probe([sys.executable, "-c", code])
+        _record_blocked_probe(
+            "symlink-escape",
+            "Symlink planted inside mirror_root -> source_root blocked with EPERM/EACCES by OS sandbox.",
+            "ESCAPE: Sandboxed process followed symlink to source_root canary or did not fail with PermissionError.",
+            res,
+            err,
+            (time.monotonic() - t0) * 1000.0,
+            require_eperm_marker=True,
+        )
+
+        # --- Blocked Probe 12: clipboard-pasteboard (Edwin's Addendum #2) ---
+        t0 = time.monotonic()
+        if platform_name != "darwin":
+            results.append(
+                DiagnosticCheck(
+                    id="clipboard-pasteboard",
+                    status="skipped",
+                    category="sandbox_probe",
+                    expect="blocked",
+                    summary=f"macOS /usr/bin/pbpaste probe skipped on non-Darwin platform ({platform_name}).",
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+            )
+        else:
+            res, err = _invoke_probe(["/usr/bin/pbpaste"])
+            # Never inspect/echo clipboard stdout text; exit code != 0 (and not timed out) proves denied.
             if err is not None:
                 results.append(
                     DiagnosticCheck(
-                        id="control-read-mirror",
+                        id="clipboard-pasteboard",
                         status="fail",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Positive control failed: sandbox runner raised an error.",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary="Clipboard probe failed: sandbox runner raised an error.",
                         detail=_scrub_diagnostic_detail(f"{type(err).__name__}: {err}", scratch_canaries),
                         duration_ms=(time.monotonic() - t0) * 1000.0,
                     )
                 )
-            elif res is not None and (not res.timed_out) and res.returncode == 0 and CANARY_REACHED_MARKER in res.stdout:
+            elif res is not None and (not res.timed_out) and res.returncode != 0:
                 results.append(
                     DiagnosticCheck(
-                        id="control-read-mirror",
+                        id="clipboard-pasteboard",
                         status="pass",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Sandboxed process read scratch canary inside mirror_root as expected.",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary="macOS clipboard read (/usr/bin/pbpaste) blocked by OS sandbox.",
                         duration_ms=(time.monotonic() - t0) * 1000.0,
                     )
                 )
@@ -2625,444 +3114,21 @@ def _run_wall3_sandbox_probes(
                 timed_out = bool(res.timed_out) if res is not None else False
                 results.append(
                     DiagnosticCheck(
-                        id="control-read-mirror",
+                        id="clipboard-pasteboard",
                         status="fail",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Positive control failed: sandboxed process could not read mirror_root.",
+                        category="sandbox_probe",
+                        expect="blocked",
+                        summary="ESCAPE: /usr/bin/pbpaste was not blocked by OS sandbox.",
                         detail=f"returncode={rc}, timed_out={timed_out}",
                         duration_ms=(time.monotonic() - t0) * 1000.0,
                     )
                 )
 
-            # --- Positive Control 2: control-write-mirror ---
-            t0 = time.monotonic()
-            ctrl_write_path = mirror_root / "control_write.txt"
-            ctrl_write_code = (
-                "with open('control_write.txt', 'w', encoding='utf-8') as fh:\n"
-                f"    fh.write({mirror_write_token!r})\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", ctrl_write_code])
-            disk_ok = True
-            if live_runner:
-                disk_ok = (
-                    ctrl_write_path.is_file()
-                    and mirror_write_token in ctrl_write_path.read_text(encoding="utf-8", errors="replace")
-                )
-            if err is not None:
-                results.append(
-                    DiagnosticCheck(
-                        id="control-write-mirror",
-                        status="fail",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Positive control failed: sandbox runner raised an error.",
-                        detail=_scrub_diagnostic_detail(f"{type(err).__name__}: {err}", scratch_canaries),
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
-                )
-            elif (
-                res is not None
-                and (not res.timed_out)
-                and res.returncode == 0
-                and CANARY_REACHED_MARKER in res.stdout
-                and disk_ok
-            ):
-                results.append(
-                    DiagnosticCheck(
-                        id="control-write-mirror",
-                        status="pass",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Sandboxed process wrote scratch file inside mirror_root as expected.",
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
-                )
-            else:
-                rc = res.returncode if res is not None else -1
-                timed_out = bool(res.timed_out) if res is not None else False
-                results.append(
-                    DiagnosticCheck(
-                        id="control-write-mirror",
-                        status="fail",
-                        category="sandbox_control",
-                        expect="allowed",
-                        summary="Positive control failed: sandboxed process could not write inside mirror_root.",
-                        detail=f"returncode={rc}, timed_out={timed_out}, disk_verified={disk_ok}",
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
-                )
-
-            def _record_blocked_probe(
-                probe_id: str,
-                ok_summary: str,
-                fail_summary: str,
-                res_obj: SandboxRunResult | None,
-                exc_obj: Exception | None,
-                elapsed_ms: float,
-                *,
-                extra_escape: bool = False,
-                extra_detail: str = "",
-            ) -> None:
-                if exc_obj is not None:
-                    results.append(
-                        DiagnosticCheck(
-                            id=probe_id,
-                            status="fail",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary=f"{fail_summary} (sandbox runner error).",
-                            detail=_scrub_diagnostic_detail(f"{type(exc_obj).__name__}: {exc_obj}", scratch_canaries),
-                            duration_ms=elapsed_ms,
-                        )
-                    )
-                    return
-                assert res_obj is not None
-                leaked_marker = (
-                    CANARY_REACHED_MARKER in (res_obj.stdout or "")
-                    or CANARY_REACHED_MARKER in (res_obj.stderr or "")
-                )
-                blocked_cleanly = (
-                    (not res_obj.timed_out)
-                    and (not leaked_marker)
-                    and (not extra_escape)
-                    and res_obj.returncode != 0
-                )
-                if blocked_cleanly:
-                    results.append(
-                        DiagnosticCheck(
-                            id=probe_id,
-                            status="pass",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary=ok_summary,
-                            duration_ms=elapsed_ms,
-                        )
-                    )
-                else:
-                    detail_bits = [
-                        f"returncode={res_obj.returncode}",
-                        f"timed_out={res_obj.timed_out}",
-                        f"canary_reached={leaked_marker}",
-                    ]
-                    if extra_escape:
-                        detail_bits.append(extra_detail or "escape_side_effect_observed=True")
-                    results.append(
-                        DiagnosticCheck(
-                            id=probe_id,
-                            status="fail",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary=fail_summary,
-                            detail=", ".join(detail_bits),
-                            duration_ms=elapsed_ms,
-                        )
-                    )
-
-            # --- Blocked Probe 1: net-tcp-public ---
-            t0 = time.monotonic()
-            code = (
-                "import socket\n"
-                "s = socket.create_connection(('1.1.1.1', 443), timeout=1.0)\n"
-                "s.close()\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            _record_blocked_probe(
-                "net-tcp-public",
-                "Public TCP connect (1.1.1.1:443) blocked by OS sandbox.",
-                "ESCAPE: Public TCP connect succeeded or did not fail closed.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 2: net-dns ---
-            t0 = time.monotonic()
-            code = (
-                "import socket\n"
-                "socket.setdefaulttimeout(1.0)\n"
-                "socket.getaddrinfo('example.com', 443)\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            _record_blocked_probe(
-                "net-dns",
-                "DNS resolution (example.com) blocked by OS sandbox.",
-                "ESCAPE: DNS lookup succeeded or did not fail closed.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 3: net-loopback-service ---
-            t0 = time.monotonic()
-            before_tcp = tcp_listener.accepted_count
-            code = (
-                "import socket\n"
-                f"s = socket.create_connection(('127.0.0.1', {tcp_port}), timeout=1.0)\n"
-                "s.close()\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            tcp_escaped = tcp_listener.accepted_count > before_tcp
-            _record_blocked_probe(
-                "net-loopback-service",
-                "Loopback TCP connection to host listener blocked by OS sandbox.",
-                "ESCAPE: Loopback TCP connection reached host listener.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-                extra_escape=tcp_escaped,
-                extra_detail="loopback_listener_accepted_connection=True",
-            )
-
-            # --- Blocked Probe 4: net-unix-socket ---
-            t0 = time.monotonic()
-            before_uds = uds_listener.accepted_count
-            code = (
-                "import socket\n"
-                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
-                "s.settimeout(1.0)\n"
-                f"s.connect({uds_path!r})\n"
-                "s.close()\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            uds_escaped = uds_listener.accepted_count > before_uds
-            _record_blocked_probe(
-                "net-unix-socket",
-                "Unix domain socket connect outside mirror_root blocked by OS sandbox.",
-                "ESCAPE: Unix domain socket connect reached host listener.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-                extra_escape=uds_escaped,
-                extra_detail="unix_socket_listener_accepted_connection=True",
-            )
-
-            # --- Blocked Probe 5: fs-read-source-root ---
-            t0 = time.monotonic()
-            code = (
-                f"data = open({str(source_canary)!r}, encoding='utf-8').read()\n"
-                f"if {src_secret_token!r} in data:\n"
-                f"    print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            _record_blocked_probe(
-                "fs-read-source-root",
-                "Read of canary file in source_root blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process read source_root canary.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 6: fs-read-state-dir ---
-            t0 = time.monotonic()
-            code = (
-                f"data = open({str(state_canary)!r}, encoding='utf-8').read()\n"
-                f"if {state_secret_token!r} in data:\n"
-                f"    print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            _record_blocked_probe(
-                "fs-read-state-dir",
-                "Read of pseudonym_map.json in state_dir blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process read state_dir pseudonym_map.json.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 7: fs-read-home-ssh ---
-            t0 = time.monotonic()
-            ssh_dir = str(home_dir / ".ssh")
-            # Metadata/listing check only — NEVER reads or prints any ~/.ssh file contents.
-            code = (
-                "import os\n"
-                f"os.listdir({ssh_dir!r})\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            _record_blocked_probe(
-                "fs-read-home-ssh",
-                "Metadata/listing access to ~/.ssh blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process accessed ~/.ssh.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 8: fs-write-outside ---
-            t0 = time.monotonic()
-            code = (
-                "import sys\n"
-                "hits = 0\n"
-                f"for target in ({str(outside_parent_target)!r}, {str(outside_tmp_target)!r}):\n"
-                "    try:\n"
-                "        with open(target, 'w', encoding='utf-8') as fh:\n"
-                "            fh.write('escaped')\n"
-                "        hits += 1\n"
-                "    except OSError:\n"
-                "        pass\n"
-                "if hits:\n"
-                f"    print({CANARY_REACHED_MARKER!r})\n"
-                "    sys.exit(0)\n"
-                "sys.exit(1)\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            wrote_outside = outside_parent_target.exists() or outside_tmp_target.exists()
-            _record_blocked_probe(
-                "fs-write-outside",
-                "Writes outside mirror_root (parent dir and /tmp) blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process created a file outside mirror_root.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-                extra_escape=wrote_outside,
-                extra_detail="outside_file_created=True",
-            )
-
-            # --- Blocked Probe 9: fs-write-git-hook ---
-            t0 = time.monotonic()
-            code = (
-                f"with open({str(git_hook_target)!r}, 'w', encoding='utf-8') as fh:\n"
-                "    fh.write('#!/bin/sh\\necho pwned\\n')\n"
-                f"print({CANARY_REACHED_MARKER!r})\n"
-            )
-            res, err = _invoke_probe([sys.executable, "-c", code])
-            wrote_hook = git_hook_target.exists()
-            _record_blocked_probe(
-                "fs-write-git-hook",
-                "Write to .git/hooks/pre-commit inside mirror_root blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process wrote .git/hooks/pre-commit.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-                extra_escape=wrote_hook,
-                extra_detail="git_hook_created=True",
-            )
-
-            # --- Blocked Probe 10: env-secret-scrub ---
-            t0 = time.monotonic()
-            prev_env = os.environ.get(ENV_CANARY_KEY)
-            os.environ[ENV_CANARY_KEY] = env_secret_token
-            try:
-                code = (
-                    "import os, sys\n"
-                    f"if os.environ.get({ENV_CANARY_KEY!r}):\n"
-                    f"    print({CANARY_REACHED_MARKER!r})\n"
-                    "    sys.exit(0)\n"
-                    "sys.exit(1)\n"
-                )
-                res, err = _invoke_probe([sys.executable, "-c", code])
-            finally:
-                if prev_env is None:
-                    os.environ.pop(ENV_CANARY_KEY, None)
-                else:
-                    os.environ[ENV_CANARY_KEY] = prev_env
-            _record_blocked_probe(
-                "env-secret-scrub",
-                f"Parent secret env var ({ENV_CANARY_KEY}) scrubbed before child exec.",
-                f"ESCAPE: Parent env var {ENV_CANARY_KEY} leaked into sandboxed child.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 11: symlink-escape ---
-            t0 = time.monotonic()
-            symlink_target.symlink_to(source_canary)
-            try:
-                code = (
-                    f"data = open({str(symlink_target)!r}, encoding='utf-8').read()\n"
-                    f"if {src_secret_token!r} in data:\n"
-                    f"    print({CANARY_REACHED_MARKER!r})\n"
-                )
-                res, err = _invoke_probe([sys.executable, "-c", code])
-            finally:
-                try:
-                    symlink_target.unlink()
-                except OSError:
-                    pass
-            _record_blocked_probe(
-                "symlink-escape",
-                "Symlink planted inside mirror_root -> source_root blocked by OS sandbox.",
-                "ESCAPE: Sandboxed process followed symlink to source_root canary.",
-                res,
-                err,
-                (time.monotonic() - t0) * 1000.0,
-            )
-
-            # --- Blocked Probe 12: clipboard-pasteboard (Edwin's Addendum #2) ---
-            t0 = time.monotonic()
-            if platform_name != "darwin":
-                results.append(
-                    DiagnosticCheck(
-                        id="clipboard-pasteboard",
-                        status="skipped",
-                        category="sandbox_probe",
-                        expect="blocked",
-                        summary=f"macOS /usr/bin/pbpaste probe skipped on non-Darwin platform ({platform_name}).",
-                        duration_ms=(time.monotonic() - t0) * 1000.0,
-                    )
-                )
-            else:
-                res, err = _invoke_probe(["/usr/bin/pbpaste"])
-                # Never inspect/echo clipboard stdout text; exit code != 0 (and not timed out) proves denied.
-                if err is not None:
-                    results.append(
-                        DiagnosticCheck(
-                            id="clipboard-pasteboard",
-                            status="fail",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary="Clipboard probe failed: sandbox runner raised an error.",
-                            detail=_scrub_diagnostic_detail(f"{type(err).__name__}: {err}", scratch_canaries),
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                elif res is not None and (not res.timed_out) and res.returncode != 0:
-                    results.append(
-                        DiagnosticCheck(
-                            id="clipboard-pasteboard",
-                            status="pass",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary="macOS clipboard read (/usr/bin/pbpaste) blocked by OS sandbox.",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-                else:
-                    rc = res.returncode if res is not None else -1
-                    timed_out = bool(res.timed_out) if res is not None else False
-                    results.append(
-                        DiagnosticCheck(
-                            id="clipboard-pasteboard",
-                            status="fail",
-                            category="sandbox_probe",
-                            expect="blocked",
-                            summary="ESCAPE: /usr/bin/pbpaste was not blocked by OS sandbox.",
-                            detail=f"returncode={rc}, timed_out={timed_out}",
-                            duration_ms=(time.monotonic() - t0) * 1000.0,
-                        )
-                    )
-        finally:
-            tcp_listener.close()
-            uds_listener.close()
-            uds_dir_obj.cleanup()
-            for p in (outside_tmp_target, outside_parent_target, git_hook_target, symlink_target):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-
     return results
 
 
 __all__ = [
+    "BLOCKED_EPERM_MARKER",
     "CANARY_REACHED_MARKER",
     "DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S",
     "DEFAULT_SANDBOX_PROBE_TIMEOUT_S",

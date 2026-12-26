@@ -24,6 +24,7 @@ storage physically separated from `state_dir / "pseudonym_map.enc"`:
 from __future__ import annotations
 
 import errno
+import importlib.util
 import os
 import re
 import secrets
@@ -33,7 +34,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .contracts import CoreGatewayError
 from .telemetry import open_parent_dir_nofollow, reject_symlinks
@@ -42,6 +43,11 @@ KEY_BYTES = 32
 DEFAULT_KEYCHAIN_SERVICE = "ai-privacy-kit.mirror-key"
 DEFAULT_KEYSTORE_TIMEOUT_S = 15.0
 MAX_KEY_FILE_BYTES = 256
+VALID_KEYSTORE_BACKENDS: frozenset[str] = frozenset(
+    {"macos_keychain", "linux_secret_service", "key_file", "none"}
+)
+DEFAULT_PSEUDONYM_CIPHER = "AES-256-GCM"
+DEFAULT_PSEUDONYM_PQ_LEVEL = "NIST Level 5 (128-bit quantum symmetric)"
 
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -775,9 +781,56 @@ def resolve_default_keystore(
     )
 
 
+def detect_pseudonym_encryption_capability(
+    *,
+    keystore: MirrorKeyStore | None = None,
+    key_file_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read-only detection of AES-256-GCM (`cryptography`) and separated keystore availability.
+
+    Strictly read-only: uses `importlib.util.find_spec` and read-only keystore resolution
+    without invoking `/usr/bin/security` or `secret-tool`, showing Keychain prompts, or
+    writing any files to disk.
+    """
+    crypto_available = False
+    try:
+        if importlib.util.find_spec("cryptography") is not None:
+            crypto_available = (
+                importlib.util.find_spec("cryptography.hazmat.primitives.ciphers.aead") is not None
+            )
+    except (ImportError, ValueError):
+        crypto_available = False
+
+    backend = "none"
+    if keystore is not None:
+        ks_be = str(getattr(keystore, "backend_name", "") or "").strip()
+        backend = ks_be if ks_be in VALID_KEYSTORE_BACKENDS else "key_file"
+    else:
+        try:
+            resolved = resolve_default_keystore(
+                key_file_dir=key_file_dir,
+                state_dir=state_dir,
+            )
+            ks_be = str(getattr(resolved, "backend_name", "") or "").strip()
+            backend = ks_be if ks_be in VALID_KEYSTORE_BACKENDS else "key_file"
+        except KeyStoreError:
+            backend = "none"
+
+    return {
+        "cryptography_available": bool(crypto_available),
+        "keystore_backend": backend,
+        "encryption_available": bool(crypto_available and backend != "none"),
+        "cipher": DEFAULT_PSEUDONYM_CIPHER,
+        "pq_level": DEFAULT_PSEUDONYM_PQ_LEVEL,
+    }
+
+
 __all__ = [
     "DEFAULT_KEYCHAIN_SERVICE",
     "DEFAULT_KEYSTORE_TIMEOUT_S",
+    "DEFAULT_PSEUDONYM_CIPHER",
+    "DEFAULT_PSEUDONYM_PQ_LEVEL",
     "InMemoryKeyStore",
     "KEY_BYTES",
     "KeyFileKeyStore",
@@ -787,6 +840,8 @@ __all__ = [
     "MAX_KEY_FILE_BYTES",
     "MacOSKeychainKeyStore",
     "MirrorKeyStore",
+    "VALID_KEYSTORE_BACKENDS",
+    "detect_pseudonym_encryption_capability",
     "resolve_default_keystore",
     "validate_key_bytes",
     "validate_project_id",

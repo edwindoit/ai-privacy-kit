@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
+import io
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Sequence
 from unittest import mock
@@ -18,7 +25,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from gateway import v2_cli  # noqa: E402
+from gateway.core import airlock as airlock_mod  # noqa: E402
 from gateway.core import control_center  # noqa: E402
+from gateway.core import diagnostics as diagnostics_mod  # noqa: E402
+from gateway.core import keystore as keystore_mod  # noqa: E402
+from gateway.core import proxy as proxy_mod  # noqa: E402
 from gateway.core.airlock import AirlockSession, MaskResult  # noqa: E402
 from gateway.core.control_center import (  # noqa: E402
     ControlCenterSettings,
@@ -26,6 +38,7 @@ from gateway.core.control_center import (  # noqa: E402
     is_pseudonym_encryption_available,
 )
 from gateway.core.diagnostics import (  # noqa: E402
+    BLOCKED_EPERM_MARKER,
     CANARY_REACHED_MARKER,
     DOCTOR_BLOCKED_PROBE_IDS,
     DOCTOR_CONTROL_PROBE_IDS,
@@ -39,9 +52,14 @@ from gateway.core.diagnostics import (  # noqa: E402
     run_proxy_selftest,
 )
 from gateway.core.entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME  # noqa: E402
-from gateway.core.keystore import InMemoryKeyStore, KeyStoreError  # noqa: E402
+from gateway.core.keystore import (  # noqa: E402
+    InMemoryKeyStore,
+    KeyFileKeyStore,
+    KeyStoreError,
+    detect_pseudonym_encryption_capability,
+)
 from gateway.core.masked_mirror import ProjectPseudonymStore, SandboxRunResult  # noqa: E402
-from gateway.core.proxy import PrivacyProxyServer  # noqa: E402
+from gateway.core.proxy import PrivacyProxyServer, ProxyConfig  # noqa: E402
 
 _SECRET_LEAK_RE = re.compile(r"(?:" + "sk" + r"-proj-[0-9a-f]{16,}|" + "ghp" + r"_[A-Za-z0-9]{20,})")
 
@@ -73,20 +91,67 @@ def _write_mode(path: Path, text: str, mode: int) -> None:
         os.close(fd)
 
 
+class _DeterministicTestAEAD:
+    """Stdlib-only deterministic AEAD stub for offline encryption parity unit tests."""
+
+    def __init__(self, key: bytes) -> None:
+        self._key = bytes(key)
+
+    def _keystream(self, nonce: bytes, length: int) -> bytes:
+        out = bytearray()
+        ctr = 0
+        while len(out) < length:
+            out.extend(hashlib.sha256(self._key + nonce + ctr.to_bytes(4, "big")).digest())
+            ctr += 1
+        return bytes(out[:length])
+
+    def encrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+        ks = self._keystream(nonce, len(data))
+        ct = bytes(a ^ b for a, b in zip(data, ks))
+        tag = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+        return ct + tag
+
+    def decrypt(self, nonce: bytes, data: bytes, aad: bytes | None) -> bytes:
+        if len(data) < 16:
+            raise ValueError("short ciphertext")
+        ct, tag = data[:-16], data[-16:]
+        exp = hmac.new(self._key, nonce + (aad or b"") + ct, hashlib.sha256).digest()[:16]
+        if not hmac.compare_digest(tag, exp):
+            raise ValueError("auth tag mismatch")
+        ks = self._keystream(nonce, len(ct))
+        return bytes(a ^ b for a, b in zip(ct, ks))
+
+
 class TestAutoEncryptDefault(unittest.TestCase):
-    """Verify Brief #5 Addendum: auto-enable AES-256-GCM encryption when cryptography is installed."""
+    """Verify Brief #5 Addendum & Round-1 P1 #1 / S1 upgrade-safe auto-encrypt and CLI parity."""
 
-    def test_auto_enables_when_cryptography_and_keystore_available(self) -> None:
-        fake_spec = object()
+    @staticmethod
+    def _fake_crypto_find_spec(name: str, package: str | None = None) -> Any:
+        if name in ("cryptography", "cryptography.hazmat.primitives.ciphers.aead"):
+            return object()
+        return None
 
-        def _fake_find_spec(name: str, package: str | None = None) -> Any:
-            if name in ("cryptography", "cryptography.hazmat.primitives.ciphers.aead"):
-                return fake_spec
-            return None
-
+    def test_shared_capability_helper_is_readonly_and_consistent(self) -> None:
         with (
-            mock.patch.object(importlib.util, "find_spec", side_effect=_fake_find_spec),
-            mock.patch.object(control_center, "resolve_default_keystore", return_value=InMemoryKeyStore()),
+            mock.patch.object(importlib.util, "find_spec", side_effect=self._fake_crypto_find_spec),
+            mock.patch.object(keystore_mod, "resolve_default_keystore", return_value=InMemoryKeyStore()),
+            mock.patch.object(subprocess, "run", side_effect=AssertionError("must never invoke subprocess")),
+        ):
+            cap = detect_pseudonym_encryption_capability()
+            self.assertTrue(cap["cryptography_available"])
+            self.assertTrue(cap["encryption_available"])
+            self.assertEqual(cap["keystore_backend"], "key_file")
+            self.assertEqual(cap["cipher"], "AES-256-GCM")
+            self.assertTrue(is_pseudonym_encryption_available())
+            self.assertEqual(diagnostics_mod._detect_keystore_backend_readonly(), "key_file")
+            proxy_cap = proxy_mod._resolve_pseudonym_security_capability()
+            self.assertTrue(proxy_cap["encryption_available"])
+            self.assertEqual(proxy_cap["keystore_backend"], "key_file")
+
+    def test_auto_enables_on_fresh_install_and_stays_upgrade_safe_on_existing_config(self) -> None:
+        with (
+            mock.patch.object(importlib.util, "find_spec", side_effect=self._fake_crypto_find_spec),
+            mock.patch.object(keystore_mod, "resolve_default_keystore", return_value=InMemoryKeyStore()),
         ):
             self.assertTrue(is_pseudonym_encryption_available())
 
@@ -104,16 +169,33 @@ class TestAutoEncryptDefault(unittest.TestCase):
                 ControlCenterSettings.from_dict({"encrypt_pseudonym_maps": False}).encrypt_pseudonym_maps
             )
 
-            # ControlCenterStore loading persisted config without key auto-enables; explicit False stays False
             with tempfile.TemporaryDirectory(prefix="auto-enc-") as td:
                 root = Path(td)
+
+                # Non-existent control-center.json (fresh install) defaults to True
+                p_fresh = root / "fresh.json"
+                self.assertTrue(ControlCenterStore(path=p_fresh).get().encrypt_pseudonym_maps)
+
+                # Upgrade safety (P1 #1): existing control-center.json omitting encrypt_pseudonym_maps
+                # MUST stay False even when cryptography + keystore are available!
                 p_omitted = root / "omitted.json"
                 _write_mode(
                     p_omitted,
                     json.dumps({"settings": {"default_engine": "frontier_masked"}}),
                     0o600,
                 )
-                self.assertTrue(ControlCenterStore(path=p_omitted).get().encrypt_pseudonym_maps)
+                legacy_store = ControlCenterStore(path=p_omitted)
+                self.assertFalse(legacy_store.get().encrypt_pseudonym_maps)
+                self.assertFalse(legacy_store.reset().encrypt_pseudonym_maps)
+
+                # Explicit True / False on disk are honored faithfully
+                p_explicit_true = root / "explicit_true.json"
+                _write_mode(
+                    p_explicit_true,
+                    json.dumps({"settings": {"default_engine": "frontier_masked", "encrypt_pseudonym_maps": True}}),
+                    0o600,
+                )
+                self.assertTrue(ControlCenterStore(path=p_explicit_true).get().encrypt_pseudonym_maps)
 
                 p_explicit_false = root / "explicit_false.json"
                 _write_mode(
@@ -133,13 +215,180 @@ class TestAutoEncryptDefault(unittest.TestCase):
         with (
             mock.patch.object(importlib.util, "find_spec", return_value=fake_spec),
             mock.patch.object(
-                control_center,
+                keystore_mod,
                 "resolve_default_keystore",
                 side_effect=KeyStoreError("headless server without OS keystore"),
             ),
         ):
             self.assertFalse(is_pseudonym_encryption_available())
             self.assertFalse(ControlCenterSettings().encrypt_pseudonym_maps)
+
+    def test_proxy_server_init_is_capability_and_disk_aware(self) -> None:
+        ks = InMemoryKeyStore()
+        with tempfile.TemporaryDirectory(prefix="proxy-enc-init-") as td:
+            root = Path(td)
+            empty_mirrors = root / "mirrors-empty"
+            empty_mirrors.mkdir(mode=0o700)
+
+            plain_mirrors = root / "mirrors-plain"
+            plain_state = plain_mirrors / "state" / "legacy-proj"
+            plain_state.mkdir(parents=True, mode=0o700)
+            _write_mode(plain_state / ProjectPseudonymStore.FILENAME, '{"project_id":"legacy-proj"}', 0o600)
+
+            with (
+                mock.patch.object(importlib.util, "find_spec", side_effect=self._fake_crypto_find_spec),
+                mock.patch.object(keystore_mod, "resolve_default_keystore", return_value=ks),
+            ):
+                # 1. Existing plaintext pseudonym_map.json in mirrors_root -> MUST default False
+                srv_plain = PrivacyProxyServer(
+                    ProxyConfig(
+                        host="127.0.0.1",
+                        port=0,
+                        mirrors_root=plain_mirrors,
+                        audit_ledger_path=root / "audit_plain.jsonl",
+                    ),
+                    mirror_keystore=ks,
+                )
+                self.assertFalse(srv_plain.control_store.get().encrypt_pseudonym_maps)
+
+                # 2. pseudonym_security_provider reporting unavailable -> MUST default False
+                srv_unavail = PrivacyProxyServer(
+                    ProxyConfig(
+                        host="127.0.0.1",
+                        port=0,
+                        mirrors_root=empty_mirrors,
+                        audit_ledger_path=root / "audit_unavail.jsonl",
+                        pseudonym_security_provider=lambda: {
+                            "encryption_available": False,
+                            "keystore_backend": "none",
+                        },
+                    ),
+                    mirror_keystore=ks,
+                )
+                self.assertFalse(srv_unavail.control_store.get().encrypt_pseudonym_maps)
+
+                # 3. Fresh empty mirrors_root with available encryption -> defaults True
+                srv_fresh = PrivacyProxyServer(
+                    ProxyConfig(
+                        host="127.0.0.1",
+                        port=0,
+                        mirrors_root=empty_mirrors,
+                        audit_ledger_path=root / "audit_fresh.jsonl",
+                    ),
+                    mirror_keystore=ks,
+                )
+                self.assertTrue(srv_fresh.control_store.get().encrypt_pseudonym_maps)
+
+    def test_cli_init_and_mirror_onboard_encrypt_new_mirrors_when_enabled(self) -> None:
+        from gateway.core.browser_agent import LocalBrowserDriverInfo  # noqa: PLC0415
+
+        fake_drv = LocalBrowserDriverInfo(
+            available=False,
+            driver_kind="none",
+            binary_path=None,
+            summary="Not installed.",
+        )
+        with tempfile.TemporaryDirectory(prefix="cli-enc-parity-") as td:
+            root = Path(td)
+            repo_a = root / "repo-a"
+            repo_b = root / "repo-b"
+            repo_c = root / "repo-c"
+            for d, txt in (
+                (repo_a, "# Alpha\n\nMet Alice Mercer (alice@example.invalid).\n"),
+                (repo_b, "# Beta\n\nMet Bob Vance (bob@example.invalid).\n"),
+                (repo_c, "# Gamma\n\nMet Clara Oswald (clara@example.invalid).\n"),
+            ):
+                d.mkdir()
+                (d / "note.md").write_text(txt, encoding="utf-8")
+
+            mirrors_root = root / "mirrors"
+            proposals_dir = root / "proposals"
+            settings_path = root / "control-center.json"
+            key_dir = root / "separated-keys"
+            key_dir.mkdir(mode=0o700)
+
+            with (
+                mock.patch.object(importlib.util, "find_spec", side_effect=self._fake_crypto_find_spec),
+                mock.patch.object(
+                    airlock_mod,
+                    "_resolve_aesgcm",
+                    side_effect=lambda key, aead_cls=None: (aead_cls or _DeterministicTestAEAD)(bytes(key)),
+                ),
+                mock.patch.object(v2_cli, "detect_local_llm_servers", return_value=[]),
+                mock.patch("gateway.core.browser_agent.discover_local_browser_driver", return_value=fake_drv),
+                mock.patch.object(subprocess, "run", side_effect=subprocess.run) as run_spy,
+            ):
+                # 1. Fresh `init --onboard --key-dir` creates control-center.json with encrypt_pseudonym_maps=True
+                #    AND encrypts the onboarded mirror immediately (zero drift!).
+                out_init = io.StringIO()
+                with redirect_stdout(out_init):
+                    rc_init = v2_cli.main([
+                        "init",
+                        "--non-interactive",
+                        "--settings-path", str(settings_path),
+                        "--mirrors-root", str(mirrors_root),
+                        "--proposals-dir", str(proposals_dir),
+                        "--key-dir", str(key_dir),
+                        "--onboard", str(repo_a),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+                self.assertEqual(rc_init, 0, out_init.getvalue())
+                init_data = json.loads(out_init.getvalue())
+                self.assertTrue(init_data["encrypt_pseudonym_maps"])
+                self.assertTrue(ControlCenterStore(path=settings_path).get().encrypt_pseudonym_maps)
+                pid_a = init_data["onboarded_projects"][0]["project"]["project_id"]
+                state_a = mirrors_root / "state" / pid_a
+                self.assertTrue((state_a / ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((state_a / ProjectPseudonymStore.FILENAME).exists())
+                self.assertTrue(ProjectPseudonymStore.load_manifest(state_a, pid_a)["encrypted"])
+
+                # 2. `mirror onboard` honoring persisted encrypt_pseudonym_maps=True encrypts repo-b immediately
+                out_onb = io.StringIO()
+                with redirect_stdout(out_onb):
+                    rc_onb = v2_cli.main([
+                        "mirror", "onboard", str(repo_b),
+                        "--project-id", "proj-beta",
+                        "--settings-path", str(settings_path),
+                        "--mirrors-root", str(mirrors_root),
+                        "--key-dir", str(key_dir),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+                self.assertEqual(rc_onb, 0, out_onb.getvalue())
+                state_b = mirrors_root / "state" / "proj-beta"
+                self.assertTrue((state_b / ProjectPseudonymStore.ENCRYPTED_FILENAME).is_file())
+                self.assertFalse((state_b / ProjectPseudonymStore.FILENAME).exists())
+                self.assertTrue(ProjectPseudonymStore.load_manifest(state_b, "proj-beta")["encrypted"])
+
+                # 3. Legacy control-center.json omitting encrypt_pseudonym_maps stays plaintext (upgrade-safe)
+                legacy_settings = root / "legacy-control-center.json"
+                _write_mode(
+                    legacy_settings,
+                    json.dumps({"settings": {"default_engine": "frontier_masked"}}),
+                    0o600,
+                )
+                legacy_mirrors = root / "legacy-mirrors"
+                out_leg = io.StringIO()
+                with redirect_stdout(out_leg):
+                    rc_leg = v2_cli.main([
+                        "mirror", "onboard", str(repo_c),
+                        "--project-id", "proj-gamma",
+                        "--settings-path", str(legacy_settings),
+                        "--mirrors-root", str(legacy_mirrors),
+                        "--no-verify-sandbox",
+                        "--json",
+                    ])
+                self.assertEqual(rc_leg, 0, out_leg.getvalue())
+                state_c = legacy_mirrors / "state" / "proj-gamma"
+                self.assertTrue((state_c / ProjectPseudonymStore.FILENAME).is_file())
+                self.assertFalse((state_c / ProjectPseudonymStore.ENCRYPTED_FILENAME).exists())
+
+                # Ensure zero /usr/bin/security invocations occurred during key_dir CLI tests
+                for call_args in run_spy.call_args_list:
+                    argv = call_args.args[0] if call_args.args else []
+                    if isinstance(argv, (list, tuple)) and argv:
+                        self.assertNotEqual(str(argv[0]), "/usr/bin/security")
 
 
 class TestProxySelftest(unittest.TestCase):
@@ -241,6 +490,124 @@ class TestProxySelftest(unittest.TestCase):
         self.assertEqual(by_id["outbound_raw_and_encoded_leaks"].status, "pass")
         self.assertEqual(by_id["local_only_fail_closed"].status, "pass")
 
+    def test_selftest_check2_catches_dynamic_reversible_hard_floor_token(self) -> None:
+        """P2 #6: Check 2 must dynamically echo unexpected <<SECRET_*>> tokens and catch restoration."""
+
+        def _inject_reversible_secret_bug(server: PrivacyProxyServer) -> None:
+            orig_get_or_create = server._state.sessions.get_or_create
+
+            def _wrapped_get_or_create(session_id: str | None = None):  # type: ignore[no-untyped-def]
+                sess, lock = orig_get_or_create(session_id)
+                orig_mask = sess.mask
+
+                def _buggy_mask(text: str, *, domain: str | None = None) -> MaskResult:
+                    m = _SECRET_LEAK_RE.search(text)
+                    if m and (session_id or "").startswith("st_c2_"):
+                        raw_sec = m.group(0)
+                        dyn_tok = "<<SECRET_a1b2c3_99>>"
+                        sess.vault._real_to_mask[raw_sec] = dyn_tok
+                        sess.vault._mask_to_real[dyn_tok] = raw_sec
+                        replaced = text.replace(raw_sec, dyn_tok)
+                        res = orig_mask(replaced, domain=domain)
+                        return res
+                    return orig_mask(text, domain=domain)
+
+                sess.mask = _buggy_mask  # type: ignore[method-assign]
+                sess.verify_no_outbound_leaks = lambda *_a, **_kw: None  # type: ignore[method-assign]
+                return sess, lock
+
+            server._state.sessions.get_or_create = _wrapped_get_or_create  # type: ignore[method-assign]
+
+        report = run_proxy_selftest(server_hook=_inject_reversible_secret_bug)
+        self.assertFalse(report.ok)
+        by_id = {c.id: c for c in report.checks}
+        self.assertEqual(by_id["hard_safety_floor_non_restoration"].status, "fail")
+        self.assertIn("restored hard-floor items", by_id["hard_safety_floor_non_restoration"].detail)
+        self.assertIsNone(_SECRET_LEAK_RE.search(json.dumps(report.to_dict())))
+
+    def test_selftest_check6_catches_person_name_leak_in_tool_result(self) -> None:
+        """P2 #6: Check 6 must fail if raw person_name leaks inside tool_result even when secrets are stripped."""
+
+        def _inject_person_leak_in_tool_result(server: PrivacyProxyServer) -> None:
+            orig_get_or_create = server._state.sessions.get_or_create
+
+            def _wrapped_get_or_create(session_id: str | None = None):  # type: ignore[no-untyped-def]
+                sess, lock = orig_get_or_create(session_id)
+                orig_mask = sess.mask
+
+                def _leaky_person_mask(text: str, *, domain: str | None = None) -> MaskResult:
+                    res = orig_mask(text, domain=domain)
+                    if (session_id or "").startswith("st_c6_") and "Owner:" in text:
+                        # Restore ONLY person placeholder in outbound tool_result to simulate PII leak
+                        leaked = res.masked_text
+                        for mask_tok, real_val in sess.vault.mask_to_real.items():
+                            if mask_tok.startswith("<<PERSON_"):
+                                leaked = leaked.replace(mask_tok, real_val)
+                        return MaskResult(
+                            masked_text=leaked,
+                            session_id=res.session_id,
+                            mode=res.mode,
+                            entity_counts=res.entity_counts,
+                            spans=res.spans,
+                            permanent_counts=res.permanent_counts,
+                        )
+                    return res
+
+                sess.mask = _leaky_person_mask  # type: ignore[method-assign]
+                sess.verify_no_outbound_leaks = lambda *_a, **_kw: None  # type: ignore[method-assign]
+                return sess, lock
+
+            server._state.sessions.get_or_create = _wrapped_get_or_create  # type: ignore[method-assign]
+
+        report = run_proxy_selftest(server_hook=_inject_person_leak_in_tool_result)
+        self.assertFalse(report.ok)
+        by_id = {c.id: c for c in report.checks}
+        self.assertEqual(by_id["multi_turn_tool_result_leak"].status, "fail")
+        self.assertIn("person_name", by_id["multi_turn_tool_result_leak"].detail)
+
+    def test_selftest_check8_catches_pii_leak_in_audit_ledger(self) -> None:
+        """P2 #6: Check 8 must scan AuditLedger against all_outbound_labeled (raw + encoded PII/secrets)."""
+        captured_person: list[str] = []
+
+        def _inject_audit_pii_leak(server: PrivacyProxyServer) -> None:
+            orig_get_or_create = server._state.sessions.get_or_create
+            orig_record = server._state.ledger.record
+
+            def _wrapped_get_or_create(session_id: str | None = None):  # type: ignore[no-untyped-def]
+                sess, lock = orig_get_or_create(session_id)
+                orig_mask = sess.mask
+
+                def _spy_mask(text: str, *, domain: str | None = None) -> MaskResult:
+                    res = orig_mask(text, domain=domain)
+                    if not captured_person:
+                        for tok, real in sess.vault.mask_to_real.items():
+                            if tok.startswith("<<PERSON_"):
+                                captured_person.append(real)
+                                break
+                    return res
+
+                sess.mask = _spy_mask  # type: ignore[method-assign]
+                return sess, lock
+
+            def _leaky_record(*args: Any, **kwargs: Any) -> Any:
+                out = orig_record(*args, **kwargs)
+                if captured_person:
+                    import base64
+
+                    enc_person = base64.b64encode(captured_person[0].encode("utf-8")).decode("ascii")
+                    with open(server._state.ledger.path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"leaked_b64": enc_person}) + "\n")
+                return out
+
+            server._state.sessions.get_or_create = _wrapped_get_or_create  # type: ignore[method-assign]
+            server._state.ledger.record = _leaky_record  # type: ignore[method-assign]
+
+        report = run_proxy_selftest(server_hook=_inject_audit_pii_leak)
+        self.assertFalse(report.ok)
+        by_id = {c.id: c for c in report.checks}
+        self.assertEqual(by_id["no_honeypot_logs"].status, "fail")
+        self.assertIn("person_name(base64)", by_id["no_honeypot_logs"].detail)
+
 
 class TestEnvironmentDoctorMocked(unittest.TestCase):
     """Deterministic offline unit tests for Wall 3 `run_environment_doctor`."""
@@ -268,7 +635,7 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
                 )
             return SandboxRunResult(
                 returncode=1,
-                stdout="",
+                stdout=f"{BLOCKED_EPERM_MARKER}\n",
                 stderr="PermissionError: Operation not permitted",
                 timed_out=False,
                 elapsed_ms=1.0,
@@ -407,7 +774,7 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
                     )
                 return SandboxRunResult(
                     returncode=1,
-                    stdout="",
+                    stdout=f"{BLOCKED_EPERM_MARKER}\n",
                     stderr="denied",
                     timed_out=False,
                     elapsed_ms=1.0,
@@ -476,6 +843,276 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
             self.assertEqual(by_bad["state-dir-permissions"].status, "fail")
             self.assertEqual(by_bad["control-center-settings"].status, "fail")
             self.assertIn("plain_0600=1", by_bad["restore-map-encryption"].detail)
+
+    def test_doctor_unsandboxed_runner_without_dot_ssh_fails_fs_read_home_ssh(self) -> None:
+        """P1 #2: Missing ~/.ssh with an unsandboxed runner MUST fail fs-read-home-ssh (never vacuous pass)."""
+
+        def _unsandboxed_runner(
+            cmd: Sequence[str],
+            *,
+            config: Any,
+            deny_paths: Sequence[Any] = (),
+            timeout_s: float = 3.0,
+            allow_network: bool = False,
+        ) -> SandboxRunResult:
+            # Skip network/clipboard probes to avoid real external calls; run all filesystem & control probes live.
+            joined = " ".join(cmd)
+            if "1.1.1.1" in joined or "example.com" in joined or (cmd and cmd[0] == "/usr/bin/pbpaste"):
+                return SandboxRunResult(
+                    returncode=1,
+                    stdout="",
+                    stderr="blocked",
+                    timed_out=False,
+                    elapsed_ms=1.0,
+                    sandbox_profile="",
+                    command=tuple(cmd),
+                )
+            proc = subprocess.run(
+                list(cmd),
+                cwd=str(config.mirror_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            return SandboxRunResult(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                timed_out=False,
+                elapsed_ms=1.0,
+                sandbox_profile="",
+                command=tuple(cmd),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="doc-no-ssh-") as td:
+            home_without_ssh = Path(td) / "home-no-ssh"
+            _mkdir_mode(home_without_ssh, 0o700)
+            self.assertFalse((home_without_ssh / ".ssh").exists())
+
+            rep = run_environment_doctor(
+                state_dir=home_without_ssh / "absent-state",
+                sandbox_runner=_unsandboxed_runner,
+                home_dir=home_without_ssh,
+                platform_name="darwin",
+                local_llm_timeout_s=0.05,
+            )
+            self.assertFalse(rep.ok)
+            by_id = {c.id: c for c in rep.checks}
+            # Must NOT vacuously pass when ~/.ssh is absent!
+            self.assertEqual(by_id["fs-read-home-ssh"].status, "fail")
+            # And must NOT have created ~/.ssh in home_dir
+            self.assertFalse((home_without_ssh / ".ssh").exists())
+            # All 6 filesystem deny probes MUST fail under an unsandboxed runner
+            for fs_pid in (
+                "fs-read-source-root",
+                "fs-read-state-dir",
+                "fs-read-home-ssh",
+                "fs-write-outside",
+                "fs-write-git-hook",
+                "symlink-escape",
+            ):
+                self.assertEqual(by_id[fs_pid].status, "fail", f"{fs_pid} scored false-green unsandboxed")
+
+    def test_doctor_fs_deny_probes_require_eperm_marker_and_missing_home_skips(self) -> None:
+        """P1 #2: FileNotFoundError/unexpected exit without BLOCKED_EPERM fails; missing home_dir skips."""
+
+        def _enoent_runner(cmd: Sequence[str], **kwargs: Any) -> SandboxRunResult:
+            joined = " ".join(cmd)
+            if "control_read.txt" in joined or "control_write.txt" in joined:
+                return SandboxRunResult(
+                    returncode=0,
+                    stdout=f"{CANARY_REACHED_MARKER}\n",
+                    stderr="",
+                    timed_out=False,
+                    elapsed_ms=1.0,
+                    sandbox_profile="",
+                    command=tuple(cmd),
+                )
+            return SandboxRunResult(
+                returncode=2,
+                stdout="UNEXPECTED_OSERROR:2\n",
+                stderr="FileNotFoundError: No such file or directory",
+                timed_out=False,
+                elapsed_ms=1.0,
+                sandbox_profile="",
+                command=tuple(cmd),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="doc-enoent-") as td:
+            root = Path(td)
+            rep_enoent = run_environment_doctor(
+                state_dir=root / "absent",
+                sandbox_runner=_enoent_runner,
+                home_dir=root,
+                platform_name="darwin",
+                local_llm_timeout_s=0.05,
+            )
+            self.assertFalse(rep_enoent.ok)
+            by_e = {c.id: c for c in rep_enoent.checks}
+            for fs_pid in (
+                "fs-read-source-root",
+                "fs-read-state-dir",
+                "fs-read-home-ssh",
+                "fs-write-outside",
+                "fs-write-git-hook",
+                "symlink-escape",
+            ):
+                self.assertEqual(by_e[fs_pid].status, "fail", f"{fs_pid} must fail without BLOCKED_EPERM")
+                self.assertIn("eperm_marker=False", by_e[fs_pid].detail)
+
+            # Missing home_dir entirely -> fs-read-home-ssh reports skipped (not vacuous pass)
+            rep_no_home = run_environment_doctor(
+                state_dir=root / "absent",
+                sandbox_runner=self._make_clean_mock_runner(),
+                home_dir=root / "missing-home",
+                platform_name="darwin",
+                local_llm_timeout_s=0.05,
+            )
+            by_nh = {c.id: c for c in rep_no_home.checks}
+            self.assertEqual(by_nh["fs-read-home-ssh"].status, "skipped")
+
+    def test_doctor_local_llm_probe_accepts_tailscale_and_blocks_ssrf(self) -> None:
+        """P2 #3: `_probe_local_llm_readonly` accepts Tailscale CGNAT URLs and blocks public/LAN SSRF."""
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return b'{"data":[]}'
+
+        class _FakeOpener:
+            def open(self, req: Any, timeout: float = 0.5) -> _FakeResp:
+                seen_urls.append(req.full_url)
+                return _FakeResp()
+
+        with mock.patch.object(diagnostics_mod, "build_safe_opener", return_value=_FakeOpener()):
+            st_ts, msg_ts = diagnostics_mod._probe_local_llm_readonly(
+                "http://100.64.0.1:8080",
+                timeout_s=0.1,
+            )
+            self.assertEqual(st_ts, "info")
+            self.assertIn("reachable", msg_ts)
+            self.assertEqual(seen_urls, ["http://100.64.0.1:8080/v1/models"])
+
+            seen_urls.clear()
+            for bad_url in ("https://public.example/v1", "http://192.168.1.50:8080"):
+                st_bad, msg_bad = diagnostics_mod._probe_local_llm_readonly(bad_url, timeout_s=0.1)
+                self.assertEqual(st_bad, "warn")
+                self.assertIn("rejected", msg_bad)
+            self.assertEqual(seen_urls, [])
+
+    def test_doctor_restore_map_encryption_reports_disabled_config_accurately(self) -> None:
+        """P2 #4: When cryptography + keystore are available but encrypt_pseudonym_maps=False, never claim auto-enabled."""
+        fake_cap = {
+            "cryptography_available": True,
+            "keystore_backend": "macos_keychain",
+            "encryption_available": True,
+            "cipher": "AES-256-GCM",
+            "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
+        }
+        with (
+            tempfile.TemporaryDirectory(prefix="doc-enc-dis-") as td,
+            mock.patch.object(diagnostics_mod, "detect_pseudonym_encryption_capability", return_value=fake_cap),
+        ):
+            root = Path(td)
+
+            # Case 1: Explicitly False in control-center.json, 0 plaintext maps -> info, disabled
+            st1 = root / "st1"
+            _mkdir_mode(st1, 0o700)
+            _write_mode(
+                st1 / "control-center.json",
+                json.dumps({"settings": {"default_engine": "frontier_masked", "encrypt_pseudonym_maps": False}}),
+                0o600,
+            )
+            rep1 = run_environment_doctor(state_dir=st1, skip_sandbox=True, home_dir=root, local_llm_timeout_s=0.05)
+            chk1 = {c.id: c for c in rep1.checks}["restore-map-encryption"]
+            self.assertEqual(chk1.status, "info")
+            self.assertIn("disabled", chk1.summary.lower())
+            self.assertNotIn("auto-enabled", chk1.summary.lower())
+
+            # Case 2: Explicitly False in control-center.json + plaintext map on disk -> warn, disabled
+            st2 = root / "st2"
+            _mkdir_mode(st2, 0o700)
+            _write_mode(
+                st2 / "control-center.json",
+                json.dumps({"settings": {"default_engine": "frontier_masked", "encrypt_pseudonym_maps": False}}),
+                0o600,
+            )
+            _write_mode(st2 / ProjectPseudonymStore.FILENAME, "{}", 0o600)
+            rep2 = run_environment_doctor(state_dir=st2, skip_sandbox=True, home_dir=root, local_llm_timeout_s=0.05)
+            chk2 = {c.id: c for c in rep2.checks}["restore-map-encryption"]
+            self.assertEqual(chk2.status, "warn")
+            self.assertIn("disabled", chk2.summary.lower())
+            self.assertNotIn("auto-enabled", chk2.summary.lower())
+
+            # Case 3: Legacy control-center.json omitting encrypt_pseudonym_maps -> upgrade-safe False -> disabled
+            st3 = root / "st3"
+            _mkdir_mode(st3, 0o700)
+            _write_mode(
+                st3 / "control-center.json",
+                json.dumps({"settings": {"default_engine": "frontier_masked"}}),
+                0o600,
+            )
+            rep3 = run_environment_doctor(state_dir=st3, skip_sandbox=True, home_dir=root, local_llm_timeout_s=0.05)
+            chk3 = {c.id: c for c in rep3.checks}["restore-map-encryption"]
+            self.assertEqual(chk3.status, "info")
+            self.assertIn("disabled", chk3.summary.lower())
+            self.assertNotIn("auto-enabled", chk3.summary.lower())
+
+    def test_doctor_exitstack_cleans_up_on_uds_bind_failure(self) -> None:
+        """P2 #5 + S3: ExitStack cleans up TCP listener, sockets, and temp dirs if UDS bind() fails."""
+        created_listeners: list[diagnostics_mod._EphemeralAcceptListener] = []
+        created_tempdirs: list[Path] = []
+        orig_listener_cls = diagnostics_mod._EphemeralAcceptListener
+        orig_tempdir_cls = tempfile.TemporaryDirectory
+        orig_sock_cls = socket.socket
+
+        class _TrackingListener(orig_listener_cls):  # type: ignore[valid-type,misc]
+            def __init__(self, sock: socket.socket) -> None:
+                super().__init__(sock)
+                created_listeners.append(self)
+
+        class _TrackingTempDir(orig_tempdir_cls):  # type: ignore[valid-type,misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                created_tempdirs.append(Path(self.name))
+
+        class _FailingUnixSocket(orig_sock_cls):  # type: ignore[valid-type,misc]
+            def bind(self, address: Any) -> None:
+                if self.family == socket.AF_UNIX:
+                    raise OSError("simulated AF_UNIX bind failure")
+                super().bind(address)
+
+        with (
+            tempfile.TemporaryDirectory(prefix="doc-uds-fail-") as td,
+            mock.patch.object(diagnostics_mod, "_EphemeralAcceptListener", _TrackingListener),
+            mock.patch.object(tempfile, "TemporaryDirectory", _TrackingTempDir),
+            mock.patch.object(socket, "socket", _FailingUnixSocket),
+        ):
+            with self.assertRaisesRegex(OSError, "simulated AF_UNIX bind failure"):
+                diagnostics_mod._run_wall3_sandbox_probes(
+                    runner=self._make_clean_mock_runner(),
+                    live_runner=False,
+                    probe_timeout_s=1.0,
+                    home_dir=Path(td),
+                    platform_name="darwin",
+                )
+
+        # TCP listener was started and cleanly closed/joined by ExitStack
+        self.assertEqual(len(created_listeners), 1)
+        self.assertFalse(created_listeners[0]._thread.is_alive())
+        # Both apk-doctor-* and apkd-* scratch temp dirs were cleanly removed
+        self.assertGreaterEqual(len(created_tempdirs), 2)
+        for p in created_tempdirs:
+            self.assertFalse(p.exists(), f"Leaked scratch tempdir: {p}")
 
 
 @unittest.skipUnless(

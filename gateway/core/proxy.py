@@ -127,8 +127,12 @@ from .dashboard import (
 from .diff_risk import scan_diff_risks
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
 from .keystore import (
+    DEFAULT_PSEUDONYM_CIPHER,
+    DEFAULT_PSEUDONYM_PQ_LEVEL,
     KeyStoreError,
     MirrorKeyStore,
+    VALID_KEYSTORE_BACKENDS,
+    detect_pseudonym_encryption_capability,
     resolve_default_keystore,
 )
 from .masked_mirror import (
@@ -151,6 +155,7 @@ from .masked_mirror import (
     _validate_safe_relpath,
     apply_staged_proposal,
     classify_note_sensitivity,
+    has_plaintext_pseudonym_maps,
     inspect_mirror_diff,
     migrate_pseudonym_store_encryption,
     onboard_project_mirror,
@@ -248,11 +253,9 @@ _MACOS_PRIVACY_SETTINGS_URLS: dict[str, str] = {
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 }
 _PYTHON_BASENAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
-_VALID_KEYSTORE_BACKENDS: frozenset[str] = frozenset(
-    {"macos_keychain", "linux_secret_service", "key_file", "none"}
-)
-_DEFAULT_PSEUDONYM_CIPHER = "AES-256-GCM"
-_DEFAULT_PSEUDONYM_PQ_LEVEL = "NIST Level 5 (128-bit quantum symmetric)"
+_VALID_KEYSTORE_BACKENDS: frozenset[str] = VALID_KEYSTORE_BACKENDS
+_DEFAULT_PSEUDONYM_CIPHER = DEFAULT_PSEUDONYM_CIPHER
+_DEFAULT_PSEUDONYM_PQ_LEVEL = DEFAULT_PSEUDONYM_PQ_LEVEL
 _PERMANENT_EXTRA_ENTITY_LABELS: frozenset[str] = frozenset(HARD_LOCKED_STRIP_ENTITIES) | frozenset({
     "API_KEY",
     "PRIVATE_KEY",
@@ -5169,68 +5172,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _build_pseudonym_security_capability(self) -> dict[str, Any]:
         """Return compact metadata-only pseudonym encryption capability (never invokes Keychain CLI)."""
-        if self._state.pseudonym_security_provider is not None:
-            try:
-                raw = self._state.pseudonym_security_provider()
-            except Exception:
-                raw = None
-            if isinstance(raw, Mapping):
-                raw_be = str(raw.get("keystore_backend") or "none").strip()
-                backend = raw_be if raw_be in _VALID_KEYSTORE_BACKENDS else "none"
-                avail = bool(raw.get("encryption_available", False)) and backend != "none"
-                cipher = (
-                    sanitize_audit_text(str(raw.get("cipher") or _DEFAULT_PSEUDONYM_CIPHER), max_length=64)
-                    or _DEFAULT_PSEUDONYM_CIPHER
-                )
-                pq_level = (
-                    sanitize_audit_text(
-                        str(raw.get("pq_level") or _DEFAULT_PSEUDONYM_PQ_LEVEL), max_length=96
-                    )
-                    or _DEFAULT_PSEUDONYM_PQ_LEVEL
-                )
-                return {
-                    "encryption_available": avail,
-                    "keystore_backend": backend,
-                    "cipher": cipher,
-                    "pq_level": pq_level,
-                }
-            return {
-                "encryption_available": False,
-                "keystore_backend": "none",
-                "cipher": _DEFAULT_PSEUDONYM_CIPHER,
-                "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
-            }
-
-        crypto_ok = False
-        try:
-            if importlib.util.find_spec("cryptography") is not None:
-                crypto_ok = (
-                    importlib.util.find_spec("cryptography.hazmat.primitives.ciphers.aead") is not None
-                )
-        except (ImportError, ValueError):
-            crypto_ok = False
-
-        backend = "none"
-        if self._state.mirror_keystore is not None:
-            ks_be = str(getattr(self._state.mirror_keystore, "backend_name", "") or "").strip()
-            backend = ks_be if ks_be in _VALID_KEYSTORE_BACKENDS else "key_file"
-        elif self._state.mirror_keystore_dir is not None:
-            backend = "key_file"
-        elif (
-            sys.platform == "darwin"
-            and Path("/usr/bin/security").is_file()
-            and os.access("/usr/bin/security", os.X_OK)
-        ):
-            backend = "macos_keychain"
-        elif sys.platform.startswith("linux") and shutil.which("secret-tool"):
-            backend = "linux_secret_service"
-
-        return {
-            "encryption_available": bool(crypto_ok and backend != "none"),
-            "keystore_backend": backend,
-            "cipher": _DEFAULT_PSEUDONYM_CIPHER,
-            "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
-        }
+        return _resolve_pseudonym_security_capability(
+            pseudonym_security_provider=self._state.pseudonym_security_provider,
+            mirror_keystore=self._state.mirror_keystore,
+            mirror_keystore_dir=self._state.mirror_keystore_dir,
+        )
 
     @staticmethod
     def _build_ner_backends_capability() -> dict[str, bool]:
@@ -11020,6 +10966,57 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
+def _resolve_pseudonym_security_capability(
+    *,
+    pseudonym_security_provider: Callable[[], Mapping[str, Any]] | None = None,
+    mirror_keystore: MirrorKeyStore | None = None,
+    mirror_keystore_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve effective read-only pseudonym encryption capability (provider override or shared helper)."""
+    if pseudonym_security_provider is not None:
+        try:
+            raw = pseudonym_security_provider()
+        except Exception:
+            raw = None
+        if isinstance(raw, Mapping):
+            raw_be = str(raw.get("keystore_backend") or "none").strip()
+            backend = raw_be if raw_be in _VALID_KEYSTORE_BACKENDS else "none"
+            avail = bool(raw.get("encryption_available", False)) and backend != "none"
+            cipher = (
+                sanitize_audit_text(str(raw.get("cipher") or _DEFAULT_PSEUDONYM_CIPHER), max_length=64)
+                or _DEFAULT_PSEUDONYM_CIPHER
+            )
+            pq_level = (
+                sanitize_audit_text(
+                    str(raw.get("pq_level") or _DEFAULT_PSEUDONYM_PQ_LEVEL), max_length=96
+                )
+                or _DEFAULT_PSEUDONYM_PQ_LEVEL
+            )
+            return {
+                "encryption_available": avail,
+                "keystore_backend": backend,
+                "cipher": cipher,
+                "pq_level": pq_level,
+            }
+        return {
+            "encryption_available": False,
+            "keystore_backend": "none",
+            "cipher": _DEFAULT_PSEUDONYM_CIPHER,
+            "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
+        }
+
+    cap = detect_pseudonym_encryption_capability(
+        keystore=mirror_keystore,
+        key_file_dir=mirror_keystore_dir,
+    )
+    return {
+        "encryption_available": bool(cap["encryption_available"]),
+        "keystore_backend": str(cap["keystore_backend"]),
+        "cipher": str(cap["cipher"]),
+        "pq_level": str(cap["pq_level"]),
+    }
+
+
 class PrivacyProxyServer:
     """Threaded OpenAI & Anthropic compatible local streaming privacy proxy server."""
 
@@ -11141,10 +11138,19 @@ class PrivacyProxyServer:
         default_engine_from_cfg = (
             "local_only" if cfg.default_preset.value == "local" else "frontier_masked"
         )
+        eff_enc_cap = _resolve_pseudonym_security_capability(
+            pseudonym_security_provider=resolved_pseudonym_sec_provider,
+            mirror_keystore=mirror_keystore,
+            mirror_keystore_dir=resolved_keystore_dir,
+        )
+        default_encrypt_maps = bool(eff_enc_cap["encryption_available"]) and not has_plaintext_pseudonym_maps(
+            resolved_mirrors_root
+        )
         default_ctrl = ControlCenterSettings(
             default_engine=default_engine_from_cfg,
             local_chat_model=resolved_avail.local_model or "local-reader",
             default_cloud_target=resolved_avail.airlock_model or "frontier-airlock",
+            encrypt_pseudonym_maps=default_encrypt_maps,
         )
         if control_store is not None:
             resolved_ctrl_store = control_store
