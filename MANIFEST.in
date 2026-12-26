@@ -1,5 +1,5 @@
 include LICENSE README.md llms-install.md AGENT-GUIDE.md DATA_LICENSES.md pyproject.toml
-recursive-include gateway/assets *.html
+recursive-include docs *.md
 prune .local
 prune local_state
 global-exclude *.local *.local.toml *.gguf *.bin .DS_Store __pycache__ *.py[cod]

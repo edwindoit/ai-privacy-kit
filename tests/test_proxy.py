@@ -2112,21 +2112,26 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             self.assertNotIn("source_root", proj)
             self.assertNotIn("mirror_root", proj)
 
-            # GET /setup serves identical guide HTML + strict SHA-256 CSP (with connect-src 'self') as GET /guide
-            st_g, hdrs_g, body_g = _http_raw_request("127.0.0.1", srv.port, "GET", "/guide")
-            st_s, hdrs_s, body_s = _http_raw_request("127.0.0.1", srv.port, "GET", "/setup")
-            self.assertEqual(st_g, 200)
-            self.assertEqual(st_s, 200)
-            self.assertEqual(body_s, body_g)
-            self.assertEqual(hdrs_s.get("cache-control"), "no-store")
-            self.assertEqual(hdrs_g.get("cache-control"), "no-store")
-            self.assertEqual(hdrs_s.get("content-security-policy"), hdrs_g.get("content-security-policy"))
-            self.assertIn("connect-src 'self'", hdrs_s.get("content-security-policy", ""))
-            self.assertIn("script-src 'sha256-", hdrs_s.get("content-security-policy", ""))
+            # GET / and GET /dashboard serve live Dashboard HTML + strict SHA-256 CSP + meta control token
+            st_root, hdrs_root, body_root = _http_raw_request("127.0.0.1", srv.port, "GET", "/")
+            st_dash, hdrs_dash, body_dash = _http_raw_request("127.0.0.1", srv.port, "GET", "/dashboard")
+            self.assertEqual(st_root, 200)
+            self.assertEqual(st_dash, 200)
+            self.assertEqual(hdrs_root.get("cache-control"), "no-store")
+            self.assertEqual(hdrs_root.get("content-security-policy"), hdrs_dash.get("content-security-policy"))
+            self.assertIn("connect-src 'self'", hdrs_root.get("content-security-policy", ""))
+            self.assertIn("script-src 'sha256-", hdrs_root.get("content-security-policy", ""))
             self.assertIn(
                 f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>',
-                body_s.decode("utf-8"),
+                body_root.decode("utf-8"),
             )
+
+            # GET /setup and GET /guide redirect 302 -> /#setup (and POST returns 405 Allow: GET)
+            for redir_path in ("/setup", "/guide", "/architecture", "/architecture-guide"):
+                st_r, hdrs_r, _ = _http_raw_request("127.0.0.1", srv.port, "GET", redir_path)
+                self.assertEqual(st_r, 302)
+                self.assertEqual(hdrs_r.get("location"), "/#setup")
+                self.assertEqual(hdrs_r.get("cache-control"), "no-store")
 
             st_sp, hdrs_sp, _ = _http_raw_request("127.0.0.1", srv.port, "POST", "/setup", body=b"{}")
             self.assertEqual(st_sp, 405)
@@ -3434,15 +3439,15 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             proposals_dir=self.proposals_dir,
         )
         with PrivacyProxyServer(cfg) as srv:
-            # 1. GET /setup and GET /guide on loopback inject control token meta tag + connect-src 'self' CSP
+            # 1. GET / and GET /dashboard on loopback inject control token meta tag + connect-src 'self' CSP
             extracted_token = ""
-            for route in ("/setup", "/guide"):
+            for route in ("/", "/dashboard"):
                 st, hdrs, raw = _http_raw_request("127.0.0.1", srv.port, "GET", route)
                 self.assertEqual(st, 200)
                 self.assertEqual(hdrs.get("cache-control"), "no-store")
                 html_doc = raw.decode("utf-8")
 
-                scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
+                scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', html_doc)
                 self.assertEqual(len(scripts), 1)
                 expected_hash = base64.b64encode(
                     hashlib.sha256(scripts[0].encode("utf-8")).digest()
@@ -3461,17 +3466,18 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 extracted_token = meta_matches[0]
 
             # 2. Non-loopback requests omit the meta token and never leak srv.control_token
-            st_remote, _, raw_remote = _http_raw_request(
-                "127.0.0.1",
-                srv.port,
-                "GET",
-                "/setup",
-                headers={"X-Forwarded-For": "203.0.113.42"},
-            )
-            self.assertEqual(st_remote, 200)
-            remote_html = raw_remote.decode("utf-8")
-            self.assertNotIn('<meta name="privacy-control-token"', remote_html)
-            self.assertNotIn(srv.control_token, remote_html)
+            for route in ("/", "/dashboard"):
+                st_remote, _, raw_remote = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    route,
+                    headers={"X-Forwarded-For": "203.0.113.42"},
+                )
+                self.assertEqual(st_remote, 200)
+                remote_html = raw_remote.decode("utf-8")
+                self.assertNotIn('<meta name="privacy-control-token"', remote_html)
+                self.assertNotIn(srv.control_token, remote_html)
 
             # 3. Pre-existing privacy-control-token meta tags are stripped cleanly without altering script SHA-256
             sample_doc = (
@@ -3481,30 +3487,20 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             )
             import gateway.core.proxy as proxy_mod
 
-            sample_csp = proxy_mod._architecture_guide_csp_header(sample_doc)
-            with mock.patch("gateway.core.proxy._load_architecture_guide_html", return_value=(sample_doc, sample_csp)):
-                st_clean, hdrs_clean, raw_clean = _http_raw_request("127.0.0.1", srv.port, "GET", "/setup")
-                self.assertEqual(st_clean, 200)
-                clean_html = raw_clean.decode("utf-8")
-                self.assertNotIn("stale-token-123", clean_html)
-                self.assertEqual(clean_html.count('name="privacy-control-token"'), 1)
-                self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>', clean_html)
-                scripts_clean = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", clean_html, re.IGNORECASE)
-                expected_sample_hash = base64.b64encode(
-                    hashlib.sha256(scripts_clean[0].encode("utf-8")).digest()
-                ).decode("ascii")
-                self.assertIn(f"script-src 'sha256-{expected_sample_hash}'", hdrs_clean.get("content-security-policy", ""))
+            cleaned_loopback = proxy_mod._inject_architecture_guide_control_token(sample_doc, srv.control_token)
+            self.assertNotIn("stale-token-123", cleaned_loopback)
+            self.assertEqual(cleaned_loopback.count('name="privacy-control-token"'), 1)
+            self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>', cleaned_loopback)
+            cleaned_remote = proxy_mod._inject_architecture_guide_control_token(sample_doc, None)
+            self.assertNotIn("stale-token-123", cleaned_remote)
+            self.assertNotIn('name="privacy-control-token"', cleaned_remote)
 
-                st_clean_rem, _, raw_clean_rem = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "GET",
-                    "/setup",
-                    headers={"X-Forwarded-For": "203.0.113.42"},
-                )
-                self.assertEqual(st_clean_rem, 200)
-                self.assertNotIn("stale-token-123", raw_clean_rem.decode("utf-8"))
-                self.assertNotIn('name="privacy-control-token"', raw_clean_rem.decode("utf-8"))
+            # 3b. Legacy /setup, /guide, /architecture-guide redirect 302 -> /#setup without exposing token
+            for legacy_route in ("/setup", "/guide", "/architecture-guide"):
+                st_leg, hdrs_leg, raw_leg = _http_raw_request("127.0.0.1", srv.port, "GET", legacy_route)
+                self.assertEqual(st_leg, 302)
+                self.assertEqual(hdrs_leg.get("location"), "/#setup")
+                self.assertNotIn(srv.control_token, raw_leg.decode("utf-8", errors="ignore"))
 
             # 4. GET /v1/control/state still omits control_token
             st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
@@ -3513,7 +3509,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertNotIn(srv.control_token, state_text)
             self.assertNotIn("control_token", json.loads(state_text))
 
-            # 5. Token extracted from GET /setup authenticates GET /v1/control/proposals and POST /v1/control/settings
+            # 5. Token extracted from GET / authenticates GET /v1/control/proposals and POST /v1/control/settings
             live_hdrs = {"X-Privacy-Control-Token": extracted_token}
             st_props, _, raw_props = _http_raw_request(
                 "127.0.0.1", srv.port, "GET", "/v1/control/proposals", headers=live_hdrs
@@ -5804,20 +5800,22 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 )
                 self.assertEqual(st_cfg_ok, 200, raw_cfg_ok.decode("utf-8"))
 
-                # /dashboard and /setup inject control_token on trusted tailnet
-                st_dash, _, raw_dash = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "GET",
-                    "/dashboard",
-                    host_header=ts_host,
-                    headers={"X-Forwarded-For": "100.64.10.20"},
-                )
-                self.assertEqual(st_dash, 200)
-                self.assertIn(srv.control_token, raw_dash.decode("utf-8"))
-                self.assertNotIn("TopSecretLocalOriginalName", raw_dash.decode("utf-8"))
+                # / and /dashboard inject control_token on trusted tailnet; /setup redirects 302 -> /#setup
+                for ui_path in ("/", "/dashboard"):
+                    st_dash, _, raw_dash = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "GET",
+                        ui_path,
+                        host_header=ts_host,
+                        headers={"X-Forwarded-For": "100.64.10.20"},
+                    )
+                    self.assertEqual(st_dash, 200)
+                    dash_text = raw_dash.decode("utf-8")
+                    self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">', dash_text)
+                    self.assertNotIn("TopSecretLocalOriginalName", dash_text)
 
-                st_setup, _, raw_setup = _http_raw_request(
+                st_setup, hdrs_setup, _ = _http_raw_request(
                     "127.0.0.1",
                     srv.port,
                     "GET",
@@ -5825,8 +5823,8 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     host_header=ts_host,
                     headers={"X-Forwarded-For": "100.64.10.20"},
                 )
-                self.assertEqual(st_setup, 200)
-                self.assertIn(f'<meta name="privacy-control-token" content="{srv.control_token}">', raw_setup.decode("utf-8"))
+                self.assertEqual(st_setup, 302)
+                self.assertEqual(hdrs_setup.get("location"), "/#setup")
 
                 # CRITICAL AUTH INVARIANT: tailnet GET on control/audit routes WITHOUT token -> 403 invalid_control_token!
                 ts_no_token_hdrs = {
@@ -5883,7 +5881,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st_fn_cfg, 403)
                 self.assertEqual(json.loads(raw_fn_cfg.decode("utf-8"))["error"]["code"], "loopback_only")
 
-                for ui_path in ("/dashboard", "/setup"):
+                for ui_path in ("/", "/dashboard"):
                     st_ui_fn, _, raw_ui_fn = _http_raw_request(
                         "127.0.0.1",
                         srv.port,
@@ -5942,7 +5940,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                         "loopback_only",
                     )
 
-                for ui_path in ("/dashboard", "/setup"):
+                for ui_path in ("/", "/dashboard"):
                     st_ui_no_xff, _, raw_ui_no_xff = _http_raw_request(
                         "127.0.0.1",
                         srv.port,
@@ -11888,6 +11886,212 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
         finally:
             mock_tee.shutdown()
             mock_tee.server_close()
+
+    def test_wave4a_diagnostics_endpoints_auth_single_flight_rate_limit_and_bug_report(self) -> None:
+        from gateway.core.diagnostics import build_safe_bug_report_payload
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_selftest() -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5.0)
+            return {
+                "ok": True,
+                "schema_version": "privacy_selftest.v1",
+                "passed": 8,
+                "failed": 0,
+                "total_checks": 8,
+                "duration_ms": 12.5,
+                "checks": [
+                    {
+                        "id": "outbound_raw_and_encoded_leaks",
+                        "status": "pass",
+                        "category": "selftest",
+                        "summary": "All synthetic canaries blocked.",
+                    }
+                ],
+            }
+
+        def _fake_doctor(*, state_dir: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "schema_version": "privacy_doctor.v1",
+                "passed": 16,
+                "warn": 0,
+                "skipped": 0,
+                "failed": 0,
+                "total_checks": 16,
+                "duration_ms": 18.2,
+                "checks": [
+                    {
+                        "id": "python-runtime",
+                        "status": "pass",
+                        "category": "host",
+                        "summary": "Python 3.12 verified.",
+                    }
+                ],
+            }
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "diag_audit.jsonl",
+            control_settings_path=self.root / "diag_ctrl.json",
+            diagnostics_rate_limit_max=4,
+            diagnostics_rate_limit_window_s=60.0,
+        )
+        with PrivacyProxyServer(
+            cfg,
+            selftest_runner=_slow_selftest,
+            doctor_runner=_fake_doctor,
+            bug_report_builder=build_safe_bug_report_payload,
+        ) as srv:
+            # Seed sensitive control settings to prove bug-report never leaks them.
+            auth_hdrs = {
+                "X-Privacy-Control-Token": srv.control_token,
+                "Content-Type": "application/json",
+            }
+            st_set, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps(
+                    {
+                        "custom_strip_terms": ["TopSecretProjectZeta"],
+                        "extra_system_prompt": "Keep InternalCodenameOmega hidden",
+                        "mirror_strict_allowlist": ["health/private-lab.md"],
+                        "browser_blocked_domains": ["secretbank.example"],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_set, 200)
+
+            # 1. Auth & method enforcement on all 3 diagnostics endpoints
+            for ep in (
+                "/v1/diagnostics/selftest",
+                "/v1/diagnostics/doctor",
+                "/v1/diagnostics/bug-report",
+            ):
+                # GET -> 405 Allow: POST
+                st_get, hdrs_get, _ = _http_raw_request("127.0.0.1", srv.port, "GET", ep)
+                self.assertEqual(st_get, 405)
+                self.assertEqual(hdrs_get.get("allow"), "POST")
+
+                # POST without token -> 403 invalid_control_token
+                st_notok, _, raw_notok = _http_raw_request("127.0.0.1", srv.port, "POST", ep)
+                self.assertEqual(st_notok, 403)
+                self.assertEqual(json.loads(raw_notok.decode("utf-8"))["error"]["code"], "invalid_control_token")
+
+                # POST via untrusted X-Forwarded-For -> 403 loopback_only
+                st_xff, _, raw_xff = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    ep,
+                    headers={"X-Privacy-Control-Token": srv.control_token, "X-Forwarded-For": "203.0.113.9"},
+                )
+                self.assertEqual(st_xff, 403)
+                self.assertEqual(json.loads(raw_xff.decode("utf-8"))["error"]["code"], "loopback_only")
+
+            # 2. Single-flight lock returns HTTP 409 already_running on concurrent request
+            first_result: dict[str, Any] = {}
+
+            def _call_first() -> None:
+                st1, _, raw1 = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/diagnostics/selftest",
+                    headers={"X-Privacy-Control-Token": srv.control_token},
+                )
+                first_result["status"] = st1
+                first_result["body"] = json.loads(raw1.decode("utf-8"))
+
+            t1 = threading.Thread(target=_call_first)
+            t1.start()
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            st_busy, _, raw_busy = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/diagnostics/selftest",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_busy, 409)
+            self.assertEqual(json.loads(raw_busy.decode("utf-8"))["error"], "already_running")
+
+            release.set()
+            t1.join(timeout=5.0)
+            self.assertEqual(first_result["status"], 200)
+            self.assertTrue(first_result["body"]["ok"])
+            self.assertEqual(first_result["body"]["passed"], 8)
+            self.assertEqual(first_result["body"]["failed"], 0)
+
+            # 3. POST /v1/diagnostics/doctor returns compact sanitized JSON
+            st_doc, _, raw_doc = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/diagnostics/doctor",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_doc, 200)
+            doc_obj = json.loads(raw_doc.decode("utf-8"))
+            self.assertTrue(doc_obj["ok"])
+            self.assertEqual(doc_obj["passed"], 16)
+            self.assertEqual(doc_obj["warn"], 0)
+            self.assertEqual(doc_obj["skipped"], 0)
+            self.assertEqual(doc_obj["failed"], 0)
+
+            # 4. POST /v1/diagnostics/bug-report returns sanitized Markdown + bounded GitHub URL
+            st_bug, _, raw_bug = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/diagnostics/bug-report",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_bug, 200)
+            bug_obj = json.loads(raw_bug.decode("utf-8"))
+            self.assertTrue(bug_obj["ok"])
+            md = bug_obj["markdown"]
+            self.assertIn("Privacy Shield Safe Bug Report", md)
+            self.assertIn("`python-runtime`: `pass`", md)
+            self.assertIn("`outbound_raw_and_encoded_leaks`: `pass`", md)
+            self.assertTrue(bug_obj["github_issue_url"].startswith("https://github.com/edwindoit/ai-privacy-kit/issues/new?"))
+            for secret_val in (
+                "TopSecretProjectZeta",
+                "InternalCodenameOmega",
+                "health/private-lab.md",
+                "secretbank.example",
+                str(Path.home()),
+            ):
+                self.assertNotIn(secret_val, md)
+                self.assertNotIn(secret_val, bug_obj["github_issue_url"])
+
+            # 5. Rate limit enforcement -> 4th call succeeds, 5th returns 429 + Retry-After
+            st_4, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/diagnostics/doctor",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_4, 200)
+            st_5, hdrs_5, raw_5 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/diagnostics/doctor",
+                headers={"X-Privacy-Control-Token": srv.control_token},
+            )
+            self.assertEqual(st_5, 429)
+            self.assertIn("retry-after", hdrs_5)
+            self.assertEqual(json.loads(raw_5.decode("utf-8"))["error"]["code"], "rate_limited")
 
 
 if __name__ == "__main__":

@@ -1805,6 +1805,106 @@ class LocalShieldEventLogTests(unittest.TestCase):
         self.assertEqual(patched_custom.openweight_zdr_model, "custom-enclave-model")
         self.assertTrue(patched_custom.tee_verified)
 
+    def test_wave4a_newmean_and_browser_desktop_access_controls_validation_and_persistence(self) -> None:
+        from gateway.core import (
+            DEFAULT_DESKTOP_BLOCKED_APPS,
+            VALID_BROWSER_DESKTOP_ACCESS_MODES,
+        )
+
+        self.assertEqual(VALID_BROWSER_DESKTOP_ACCESS_MODES, ("ask_first", "blocklist", "allowlist_only"))
+        self.assertEqual(
+            DEFAULT_DESKTOP_BLOCKED_APPS,
+            ("Bitwarden", "1Password", "Keychain Access", "Passwords", "Terminal", "Finder", "System Settings", "Obsidian"),
+        )
+
+        # 1. Safe defaults & exports
+        s_def = ControlCenterSettings()
+        self.assertTrue(s_def.newmean_pii_enabled)
+        self.assertEqual(s_def.browser_desktop_access_mode, "ask_first")
+        self.assertEqual(s_def.browser_blocked_domains, ())
+        self.assertEqual(s_def.desktop_blocked_apps, DEFAULT_DESKTOP_BLOCKED_APPS)
+
+        # 2. Valid updates & round-trip serialization
+        patched = s_def.apply_patch(
+            {
+                "newmean_pii_enabled": False,
+                "browser_desktop_access_mode": "blocklist",
+                "browser_blocked_domains": ["bank.example", "BANK.EXAMPLE", "portal.test"],
+                "desktop_blocked_apps": ["Bitwarden", "bitwarden", "Mail"],
+            },
+            strict=True,
+        )
+        self.assertFalse(patched.newmean_pii_enabled)
+        self.assertEqual(patched.browser_desktop_access_mode, "blocklist")
+        self.assertEqual(patched.browser_blocked_domains, ("bank.example", "portal.test"))
+        self.assertEqual(patched.desktop_blocked_apps, ("Bitwarden", "Mail"))
+        d = patched.to_dict()
+        self.assertFalse(d["newmean_pii_enabled"])
+        self.assertEqual(d["browser_desktop_access_mode"], "blocklist")
+        self.assertEqual(d["browser_blocked_domains"], ["bank.example", "portal.test"])
+        self.assertEqual(d["desktop_blocked_apps"], ["Bitwarden", "Mail"])
+
+        # 3. Fail-closed validation rejects bad types, unknown modes, control chars, >200 domains, >100 apps, traversal
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(newmean_pii_enabled="yes")  # type: ignore[arg-type]
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(browser_desktop_access_mode="allow_all")
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(browser_blocked_domains=("bad domain.example",))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(browser_blocked_domains=("bank.example\x00",))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(
+                browser_blocked_domains=tuple(f"d{i}.example" for i in range(201))
+            )
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(desktop_blocked_apps=("Terminal\x00",))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(desktop_blocked_apps=("../Terminal.app",))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(desktop_blocked_apps=tuple(f"App{i}" for i in range(101)))
+
+        # 4. Persistence + backward-compatible load of older control-center.json lacking the 4 new fields
+        with tempfile.TemporaryDirectory(prefix="cc-wave4a-") as td:
+            old_path = Path(td) / "old-control-center.json"
+            fd = os.open(old_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(
+                    fd,
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "frontier_masked",
+                                "private_files_mode": "local_only",
+                                "mask_third_party_details": True,
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+            finally:
+                os.close(fd)
+            store = ControlCenterStore(old_path)
+            loaded = store.get()
+            self.assertTrue(loaded.newmean_pii_enabled)
+            self.assertEqual(loaded.browser_desktop_access_mode, "ask_first")
+            self.assertEqual(loaded.browser_blocked_domains, ())
+            self.assertEqual(loaded.desktop_blocked_apps, DEFAULT_DESKTOP_BLOCKED_APPS)
+
+            store.update(
+                {
+                    "newmean_pii_enabled": False,
+                    "browser_desktop_access_mode": "allowlist_only",
+                    "browser_blocked_domains": ["ads.example"],
+                    "desktop_blocked_apps": ["Keychain Access", "Terminal"],
+                }
+            )
+            reloaded = ControlCenterStore(old_path).get()
+            self.assertFalse(reloaded.newmean_pii_enabled)
+            self.assertEqual(reloaded.browser_desktop_access_mode, "allowlist_only")
+            self.assertEqual(reloaded.browser_blocked_domains, ("ads.example",))
+            self.assertEqual(reloaded.desktop_blocked_apps, ("Keychain Access", "Terminal"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,49 +4,44 @@ Use this guide when a user asks you to install, verify, or set up `ai-privacy-ki
 
 ## Strict Agent Rules (Read First)
 
-1. **Install, verify, explain, then STOP.** Complete Steps 1–3 below (`install`, `init`, and `privacy-kit doctor && privacy-kit selftest`), summarize the results clearly for the user, and **STOP and wait for explicit user approval** before onboarding folders (`privacy-kit mirror onboard`), installing a background service (`privacy-kit service install`), or connecting any AI agent.
+1. **Install, verify, explain, then STOP.** Complete Steps 1–2 below (`install` and `privacy-kit setup --yes --no-open --no-service`, or `privacy-kit init --yes` + `privacy-kit doctor && privacy-kit selftest`), summarize the results clearly for the user, and **STOP and wait for explicit user approval** before onboarding folders (`privacy-kit mirror onboard`), installing a background service (`privacy-kit service install`), or connecting any AI agent.
 2. **NEVER hand-edit agent dotfiles.** Do **not** modify `~/.claude/settings.json`, `~/.codex/config.toml`, `opencode.json`, or T3 Code's `settings.json` directly. Print the snippet for the user, or inside T3 Code register MCP via `t3_mcp_server_update` only after explicit user approval.
 3. **NEVER read, print, log, or copy credentials.** Do **not** inspect or echo `.env` files, API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.), `~/.ssh`, OS Keychain entries, or `pseudonym_map.json` / `pseudonym_map.enc`.
 4. **Stop immediately on any error.** If any command returns a non-zero exit code or fails a verification check, **STOP** and show the user the exact command and verbatim output. Never bypass a failing check or improvise an unverified workaround.
 
 ---
 
-## 5-Step Installation & Verification Flow
+## Platform Note (macOS Only Today for Wall 3)
 
-Requires **Python 3.11+**. The core runtime has **zero third-party dependencies** (`dependencies = []`).
+- **macOS:** Full 3-Wall Masked Mirror + Seatbelt Sandbox works out of the box.
+- **Linux / Omarchy:** Walls 1 & 2, `systemd --user`, `secret-tool`, and Browser Control work today; Wall 3 OS sandbox (`bwrap --unshare-net` in `gateway/core/masked_mirror.py` + `gateway/core/diagnostics.py`) and optional Wayland/Hyprland `DesktopDriver` (`gateway/core/desktop_agent.py`) are open PR targets. Tell Linux users this honestly before proceeding.
 
-### Step 1 — Install `ai-privacy-kit`
+---
 
-Choose the package runner already available on the user's machine:
+## Fast Installation & Verification Flow
+
+Requires **Python 3.11+**. The core runtime has **zero third-party dependencies** (`dependencies = []`). The `[recommended]` extra adds `cryptography` (AES-256-GCM + Keychain) and `newmean-pii` (11 MB local name detector).
+
+### Step 1 — Install `ai-privacy-kit` Directly from GitHub
+
+Choose the package runner already available on the user's machine (no PyPI prerequisite):
 
 ```bash
-# Recommended isolated CLI install (pipx)
-pipx install ai-privacy-kit
+# Recommended isolated CLI install (uv)
+uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 
-# Or with uv
-uv tool install ai-privacy-kit
-
-# Or one-shot without permanent install
-uvx --from ai-privacy-kit privacy-kit --help
+# Fallback with pipx
+pipx install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 ```
 
-If installing from a local git clone of this repository instead of PyPI:
+If installing from a local git clone:
 
 ```bash
-pipx install .
-# Or editable inside an active virtual environment:
+git clone https://github.com/edwindoit/ai-privacy-kit.git
+cd ai-privacy-kit
 pip install --no-build-isolation --no-deps -e .
-```
-
-**Optional extras** (everything works without them; install only if the user wants at-rest pseudonym map encryption or local ML entity detection):
-
-```bash
-# Encrypt restore maps at rest (AES-256-GCM + OS Keychain) + optional local PII NER
-pipx inject ai-privacy-kit cryptography newmean-pii
-
-# Or with pip extras:
-# pip install "ai-privacy-kit[encryption,ner]"
-# Optional GLiNER backend: pip install "ai-privacy-kit[gliner]"
+# Optional zero-extra install without cryptography/newmean-pii:
+#   uv tool install "ai-privacy-kit @ git+https://github.com/edwindoit/ai-privacy-kit.git"
 ```
 
 Verify the CLI is on `PATH`:
@@ -55,32 +50,31 @@ Verify the CLI is on `PATH`:
 privacy-kit --help
 ```
 
-### Step 2 — Initialize Local Settings (`0600`)
+### Step 2 — Run 60-Second Setup & Verify Wall 2 + Wall 3 Locally
 
-Run the non-interactive initializer. It probes loopback local LLM servers only (`127.0.0.1`), writes `0600` settings to `~/.local/state/ai-privacy-kit/control-center.json` if none exist, preserves existing settings unless `--force` is passed, and prints MCP client snippets:
+Run the non-interactive setup command. It silently probes `127.0.0.1` only (zero external calls), writes `0600` settings to `~/.local/state/ai-privacy-kit/control-center.json` if none exist (preserving existing settings), and runs both `doctor` and `selftest`:
+
+```bash
+privacy-kit setup --yes --no-open --no-service
+```
+
+Or run the individual steps explicitly:
 
 ```bash
 privacy-kit init --yes
-```
-
-### Step 3 — Verify Wall 2 and Wall 3 Locally (Local only)
-
-Run both built-in verification suites before connecting any agent:
-
-```bash
 privacy-kit doctor && privacy-kit selftest
 ```
 
 - `privacy-kit doctor` runs strictly read-only host, permission (`0700`/`0600`), encryption, and live Wall 3 OS sandbox escape probes (macOS Seatbelt).
-- `privacy-kit selftest` mints fresh synthetic canaries and verifies Wall 2 end-to-end against an in-process proxy (0 external network calls, 0 persistent files left behind).
+- `privacy-kit selftest` mints fresh synthetic canaries and verifies Wall 2 end-to-end against an in-process proxy (zero external network calls, zero persistent files left behind).
 
-**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask for explicit approval before running Step 4 or Step 5.
+**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask for explicit approval before running Step 3 or Step 4.
 
 ---
 
-### Step 4 — Optional Background Service (After User Approval)
+### Step 3 — Optional Background Service (After User Approval)
 
-Preview the exact service definition and command first without touching disk or calling `launchctl` / `systemctl`:
+Preview the exact service definition first without touching disk or calling `launchctl` / `systemctl`:
 
 ```bash
 privacy-kit service install --dry-run
@@ -93,15 +87,15 @@ privacy-kit service install
 privacy-kit service status
 ```
 
-- **macOS:** writes a `0600` LaunchAgent plist to `~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist` using `plistlib` with `0700` log dir / `0600` logs under `~/.local/state/ai-privacy-kit/logs/` and boots it with `launchctl bootstrap gui/<uid>` (zero `sudo`, zero `launchctl setenv`).
+- **macOS:** writes a `0600` LaunchAgent plist to `~/Library/LaunchAgents/com.ai-privacy-kit.gateway.plist` with `0700` log dir / `0600` logs under `~/.local/state/ai-privacy-kit/logs/` and boots it with `launchctl bootstrap gui/<uid>` (zero `sudo`, zero `launchctl setenv`).
 - **Linux:** writes a `0600` user unit to `~/.config/systemd/user/ai-privacy-kit.service` and enables it with `systemctl --user enable --now`.
 - **Clean removal anytime:** `privacy-kit service uninstall` unloads and deletes **only** the plist/unit file — user settings, mirrors, keys, and audit logs remain untouched.
 
-Once running, the local Setup Wizard is at `http://127.0.0.1:8787/setup` and the Control Center Dashboard is at `http://127.0.0.1:8787/dashboard`.
+Once running, the single Privacy Shield Control Center URL is **`http://127.0.0.1:8787/`** (and **`http://127.0.0.1:8787/#setup`** opens the setup flow directly).
 
 ---
 
-### Step 5 — Connect an AI Agent with Masked Mirror + Sandbox (After User Approval)
+### Step 4 — Connect an AI Agent with Masked Mirror + Sandbox (After User Approval)
 
 `ai-privacy-kit` enforces **Full 3-Wall protection (Wall 1 + Wall 2 + Wall 3)** via **Masked Mirror + Sandbox**:
 
@@ -140,9 +134,7 @@ If the user opts into **Private Cloud AI (TEE)** (`privacy-kit config set defaul
 | **Maple (`maple`) — Alternative** | **`verified_e2ee_proxy`** (`Verified E2EE · $20/mo Pro`) | Good if the user already uses Maple. Download `maple-proxy` from `MaplePrivacyLabs/Maple` Releases, run on `http://127.0.0.1:8080/v1`, save key `0600` at `~/.config/maple/api-key`. |
 | **OpenRouter `:tee` (`openrouter_tee`) — Fallback** | **`provider_declared_tee`** (`:tee`) / **`policy_zdr`** (non-`:tee`) | No local proxy needed, **but OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.** Fine for masked work; keep unmasked Private (`STRICT`) files on **Local AI** or **Verified E2EE (`Tinfoil` / `Maple`)**. |
 
-Configure via `privacy-kit config set tee_provider=tinfoil` (or `maple` / `openrouter_tee` / `custom_tee_proxy`), verify local proxy reachability with `privacy-kit doctor`, and rely on fail-closed behavior (HTTP 503 if the local TEE proxy is stopped — never silently falls back to OpenRouter or regular cloud).
-
-*Developer note:* Custom host adapters can also integrate **NEAR AI Cloud** (`cloud.near.ai`, pay-as-you-go E2EE v4 SDK) without adding core runtime dependencies.
+Configure via `privacy-kit config set tee_provider=tinfoil` (or `maple` / `openrouter_tee` / `custom_tee_proxy`), verify local proxy reachability with `privacy-kit doctor`, and rely on fail-closed behavior (HTTP 503 if the local TEE proxy is stopped — never silently falls back to OpenRouter or regular cloud). Custom host adapters can also integrate **NEAR AI Cloud** (`cloud.near.ai`, pay-as-you-go E2EE v4 SDK) without adding core runtime dependencies.
 
 ---
 
@@ -154,7 +146,7 @@ Follow these T3 Code-specific rules strictly:
 2. **Register Safe Tools MCP via `t3_mcp_server_update` after explicit user approval.** Once the user approves, call T3 Code's `t3_mcp_server_update` tool to register the server `ai-privacy-kit` with:
    - `command`: `"privacy-kit"`, `args`: `["mcp"]` (when `privacy-kit` is on `PATH`), or
    - fallback `command`: absolute Python executable (`sys.executable`), `args`: `["-m", "gateway.v2_cli", "mcp"]`.
-3. **Recommend the background service (`privacy-kit service install`)** after user approval so the loopback proxy (`http://127.0.0.1:8787`) and Control Center dashboard (`http://127.0.0.1:8787/dashboard`) stay running across sessions.
+3. **Recommend the background service (`privacy-kit service install`)** after user approval so the loopback proxy (`http://127.0.0.1:8787/`) and Control Center setup (`http://127.0.0.1:8787/#setup`) stay running across sessions.
 4. **Configure Full 3-Wall protection (Masked Mirror + Sandbox) for all T3 Code providers:**
    - Onboard folders via `privacy-kit mirror onboard <dir>` and register `privacy-kit mcp` via `t3_mcp_server_update`.
    - Workspace access runs inside the Masked Mirror + offline Seatbelt sandbox (Wall 1 + 2 + 3), works identically across API-key and OAuth/web-login providers, and stages all edits for local Review & Apply (`privacy-kit proposals`).

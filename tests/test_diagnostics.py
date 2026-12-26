@@ -1391,5 +1391,149 @@ class TestEnvironmentDoctorLiveMacOS(unittest.TestCase):
             self.assertEqual(by_id["symlink-escape"].status, "pass")
 
 
+class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
+    """Verify safe bug report Markdown scrubbing, bounded GitHub URL, and zero PII/path leakage."""
+
+    def test_build_safe_bug_report_strips_private_settings_paths_usernames_and_secrets(self) -> None:
+        from gateway.core.control_center import ControlCenterSettings
+        from gateway.core.diagnostics import (
+            BUG_REPORT_GITHUB_NEW_ISSUE_URL,
+            DiagnosticCheck,
+            DoctorReport,
+            MAX_BUG_REPORT_ISSUE_URL_CHARS,
+            SelftestReport,
+            build_safe_bug_report_markdown,
+            build_safe_bug_report_payload,
+            sanitize_doctor_report_for_api,
+            sanitize_selftest_report_for_api,
+        )
+
+        secret_key = "sk" + "-proj-" + "SyntheticBugReportSecret1234567890abcdef"
+        sensitive_settings = ControlCenterSettings(
+            default_engine="frontier_masked",
+            private_files_mode="local_only",
+            mask_third_party_details=True,
+            newmean_pii_enabled=True,
+            browser_desktop_access_mode="blocklist",
+            custom_strip_terms=("SecretClientAlpha", "ConfidentialProjectBeta"),
+            extra_system_prompt=f"Never mention SecretPromptPhrase or {secret_key}",
+            mirror_strict_allowlist=("health/private-labs-2026.md",),
+            mirror_strict_additions=("tax/filing-secret.md",),
+            browser_allowed_domains=("private-intranet.example",),
+            browser_blocked_domains=("secretbank.example",),
+            desktop_allowed_apps=("MyPrivateApp",),
+            desktop_blocked_apps=("Bitwarden", "PrivateVaultApp"),
+            local_chat_url="http://127.0.0.1:8080",
+            local_chat_model="custom-private-model-name",
+            tee_proxy_url="http://127.0.0.1:3301/v1",
+        )
+        doc_report = DoctorReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(
+                    id="python-runtime",
+                    status="pass",
+                    category="host",
+                    summary=f"Checked {Path.home()}/secret-folder for user",
+                    detail=f"Detail with {Path.home()}/.ssh and {secret_key}",
+                ),
+                DiagnosticCheck(
+                    id="sandbox-backend",
+                    status="pass",
+                    category="host",
+                    summary="macOS Seatbelt active.",
+                ),
+            ),
+            failed_count=0,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=25.0,
+        )
+        st_report = SelftestReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(
+                    id="outbound_raw_and_encoded_leaks",
+                    status="pass",
+                    category="selftest",
+                    summary="All synthetic canaries blocked.",
+                ),
+            ),
+            failed_count=0,
+            duration_ms=14.0,
+        )
+
+        # 1. API sanitizers strip home paths and secrets from doctor/selftest summaries
+        doc_api = sanitize_doctor_report_for_api(doc_report)
+        self.assertTrue(doc_api["ok"])
+        self.assertEqual(doc_api["passed"], 2)
+        self.assertNotIn(str(Path.home()), json.dumps(doc_api))
+        self.assertNotIn(secret_key, json.dumps(doc_api))
+
+        st_api = sanitize_selftest_report_for_api(st_report)
+        self.assertTrue(st_api["ok"])
+        self.assertEqual(st_api["passed"], 1)
+        self.assertEqual(st_api["failed"], 0)
+
+        # 2. Bug report Markdown contains safe flags + check IDs and ZERO sensitive values
+        md = build_safe_bug_report_markdown(
+            settings=sensitive_settings,
+            doctor_report=doc_report,
+            selftest_report=st_report,
+            version="0.2.0",
+        )
+        self.assertIn("`0.2.0`", md)
+        self.assertIn("`default_engine`: `frontier_masked`", md)
+        self.assertIn("`newmean_pii_enabled`: `true`", md)
+        self.assertIn("`browser_desktop_access_mode`: `blocklist`", md)
+        self.assertIn("`python-runtime`: `pass`", md)
+        self.assertIn("`outbound_raw_and_encoded_leaks`: `pass`", md)
+
+        for forbidden in (
+            "SecretClientAlpha",
+            "ConfidentialProjectBeta",
+            "SecretPromptPhrase",
+            secret_key,
+            "health/private-labs-2026.md",
+            "tax/filing-secret.md",
+            "private-intranet.example",
+            "secretbank.example",
+            "MyPrivateApp",
+            "PrivateVaultApp",
+            "custom-private-model-name",
+            "127.0.0.1:8080",
+            "127.0.0.1:3301",
+            str(Path.home()),
+        ):
+            self.assertNotIn(forbidden, md, f"Bug report leaked forbidden value: {forbidden!r}")
+
+        # 3. Payload URL stays cleanly bounded even with many diagnostic checks
+        huge_doc = DoctorReport(
+            ok=True,
+            checks=tuple(
+                DiagnosticCheck(
+                    id=f"synthetic-check-identifier-{i:03d}",
+                    status="pass",
+                    category="host",
+                    summary="ok",
+                )
+                for i in range(150)
+            ),
+            failed_count=0,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=50.0,
+        )
+        payload = build_safe_bug_report_payload(
+            settings=sensitive_settings,
+            doctor_report=huge_doc,
+            selftest_report=st_report,
+            version="0.2.0",
+        )
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["github_issue_url"].startswith(BUG_REPORT_GITHUB_NEW_ISSUE_URL + "?"))
+        self.assertLessEqual(len(payload["github_issue_url"]), MAX_BUG_REPORT_ISSUE_URL_CHARS)
+
+
 if __name__ == "__main__":
     unittest.main()

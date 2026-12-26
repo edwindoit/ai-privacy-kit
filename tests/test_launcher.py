@@ -713,6 +713,9 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         self.assertEqual(scripts, {"privacy-kit": "gateway.v2_cli:main"})
 
         extras = proj["optional-dependencies"]
+        self.assertIn("recommended", extras)
+        self.assertTrue(any("cryptography" in dep for dep in extras["recommended"]))
+        self.assertTrue(any("newmean-pii" in dep for dep in extras["recommended"]))
         self.assertIn("encryption", extras)
         self.assertTrue(any("cryptography" in dep for dep in extras["encryption"]))
         self.assertIn("ner", extras)
@@ -721,8 +724,10 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         self.assertTrue(any("gliner" in dep for dep in extras["gliner"]))
 
         setuptools_cfg = data["tool"]["setuptools"]
-        self.assertIn("assets/*.html", setuptools_cfg["package-data"]["gateway"])
-        self.assertTrue((REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").is_file())
+        self.assertNotIn("package-data", setuptools_cfg)
+        self.assertFalse((REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "dashboard.html").exists())
         find_cfg = setuptools_cfg["packages"]["find"]
         self.assertIn("gateway*", find_cfg["include"])
         self.assertTrue(any(".local" in pat for pat in find_cfg.get("exclude", [])))
@@ -731,12 +736,14 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
 
         manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
         self.assertIn("prune .local", manifest)
-        self.assertIn("recursive-include gateway/assets *.html", manifest)
+        self.assertIn("recursive-include docs *.md", manifest)
+        self.assertNotIn("gateway/assets", manifest)
 
     def test_llms_install_and_readme_cover_t3_code_rules_and_full_sandbox(self) -> None:
         llms_install = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
         for required in (
             "privacy-kit doctor && privacy-kit selftest",
+            "privacy-kit setup",
             "t3_mcp_server_update",
             "settings.json",
             "~/.claude/settings.json",
@@ -747,9 +754,10 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "privacy-kit mirror onboard",
             "privacy-kit mcp",
             "Masked Mirror + Sandbox",
+            "uv tool install",
             "pipx",
-            "uvx",
             "If You Are Running Inside T3 Code",
+            "http://127.0.0.1:8787/#setup",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
         banned_terms = (" ".join(("Proxy", "Hygiene")), "-".join(("allow", "oauth", "unproxied")))
@@ -758,19 +766,24 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for required in (
-            "pipx install ai-privacy-kit",
-            "uvx --from ai-privacy-kit",
+            'uv tool install "ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git"',
+            "privacy-kit setup",
+            "pipx install",
             "privacy-kit doctor && privacy-kit selftest",
             "privacy-kit mirror onboard",
             "privacy-kit mcp",
             "privacy-kit service install",
             "llms-install.md",
+            "docs/custom-tools.md",
             "t3_mcp_server_update",
             "Masked Mirror + Sandbox",
+            "Copy safe bug report",
+            "bwrap --unshare-net",
         ):
             self.assertIn(required, readme, f"README.md missing required quickstart item: {required!r}")
         for term in banned_terms:
             self.assertNotIn(term, readme)
+        self.assertTrue((REPO_ROOT / "docs" / "custom-tools.md").is_file())
 
 
 if __name__ == "__main__":

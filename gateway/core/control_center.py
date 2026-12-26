@@ -96,6 +96,8 @@ CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"
 MAX_CUSTOM_STRIP_TERMS = 100
 MAX_MIRROR_STRICT_ALLOWLIST = 1000
 MAX_DESKTOP_ALLOWED_APPS = 50
+MAX_BROWSER_BLOCKED_DOMAINS = 200
+MAX_DESKTOP_BLOCKED_APPS = 100
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
@@ -203,6 +205,21 @@ VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
     "read_only",
     "interactive_confirm",
     "interactive_auto",
+)
+VALID_BROWSER_DESKTOP_ACCESS_MODES: tuple[str, ...] = (
+    "ask_first",
+    "blocklist",
+    "allowlist_only",
+)
+DEFAULT_DESKTOP_BLOCKED_APPS: tuple[str, ...] = (
+    "Bitwarden",
+    "1Password",
+    "Keychain Access",
+    "Passwords",
+    "Terminal",
+    "Finder",
+    "System Settings",
+    "Obsidian",
 )
 _BROWSER_INTERACTION_ALIASES: dict[str, str] = {
     "interactive": "interactive_confirm",
@@ -1207,31 +1224,80 @@ def _validate_mirror_strict_allowlist(
     return tuple(out)
 
 
-def _validate_domain_allowlist(raw: Any) -> tuple[str, ...]:
+def _validate_domain_allowlist(
+    raw: Any,
+    *,
+    field_name: str = "browser_allowed_domains",
+    max_entries: int = 100,
+) -> tuple[str, ...]:
     if raw is None:
         return ()
     if isinstance(raw, str):
+        if any((ord(ch) < 32 and ch not in "\r\n") or ord(ch) == 127 for ch in raw):
+            raise ControlCenterValidationError(f"{field_name} must not contain control characters.")
         items = [seg.strip().lower() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
     elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
         items = []
         for item in raw:
             if not isinstance(item, str):
-                raise ControlCenterValidationError("browser_allowed_domains entries must be strings.")
+                raise ControlCenterValidationError(f"{field_name} entries must be strings.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ControlCenterValidationError(f"{field_name} entries must not contain control characters.")
             cleaned = item.strip().lower()
             if cleaned:
                 items.append(cleaned)
     else:
-        raise ControlCenterValidationError("browser_allowed_domains must be a list of domain strings.")
-    if len(items) > 100:
-        raise ControlCenterValidationError("browser_allowed_domains exceeds maximum of 100 entries.")
+        raise ControlCenterValidationError(f"{field_name} must be a list of domain strings.")
+    if len(items) > max_entries:
+        raise ControlCenterValidationError(f"{field_name} exceeds maximum of {max_entries} entries.")
     out: list[str] = []
     seen: set[str] = set()
     for dom in items:
-        if not _SAFE_DOMAIN_RE.fullmatch(dom):
-            raise ControlCenterValidationError(f"Invalid domain in browser_allowed_domains: {dom!r}.")
+        if any(ch.isspace() for ch in dom) or not _SAFE_DOMAIN_RE.fullmatch(dom):
+            raise ControlCenterValidationError(f"Invalid domain in {field_name}: {dom!r}.")
         if dom not in seen:
             seen.add(dom)
             out.append(dom)
+    return tuple(out)
+
+
+def _validate_desktop_blocked_apps(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        if any((ord(ch) < 32 and ch not in "\r\n") or ord(ch) == 127 for ch in raw):
+            raise ControlCenterValidationError("desktop_blocked_apps must not contain control characters.")
+        items = [seg.strip() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ControlCenterValidationError("desktop_blocked_apps entries must be strings.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ControlCenterValidationError("desktop_blocked_apps entries must not contain control characters.")
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ControlCenterValidationError("desktop_blocked_apps must be a list of app names.")
+    if len(items) > MAX_DESKTOP_BLOCKED_APPS:
+        raise ControlCenterValidationError(
+            f"desktop_blocked_apps exceeds maximum of {MAX_DESKTOP_BLOCKED_APPS} entries."
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for app in items:
+        if len(app) > 120:
+            raise ControlCenterValidationError("desktop_blocked_apps entry exceeds 120 characters.")
+        if _desktop_app_path_syntax_error(app) is not None or not extract_desktop_app_target_identity(app):
+            raise ControlCenterValidationError(
+                f"Invalid desktop_blocked_apps entry {app!r}: path traversal segments, "
+                "control characters, or nested .app bundles are not allowed."
+            )
+        key = app.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(app)
     return tuple(out)
 
 
@@ -1345,10 +1411,14 @@ class ControlCenterSettings:
     web_search_backend: str = "duckduckgo"
     searxng_url: str = ""
     browser_interaction_mode: str = "off"
+    browser_desktop_access_mode: str = "ask_first"
     browser_allowed_domains: tuple[str, ...] = ()
+    browser_blocked_domains: tuple[str, ...] = ()
     desktop_control_mode: str = "off"
     desktop_allowed_apps: tuple[str, ...] = ()
+    desktop_blocked_apps: tuple[str, ...] = DEFAULT_DESKTOP_BLOCKED_APPS
     gliner_auto_learn_enabled: bool = True
+    newmean_pii_enabled: bool = True
     updated_at: str = field(default_factory=_utc_now_iso)
 
     # ------------------------------------------------------------------
@@ -1464,6 +1534,7 @@ class ControlCenterSettings:
             "sandbox_inherit_workspace_rules",
             "enable_ocr_fallback",
             "gliner_auto_learn_enabled",
+            "newmean_pii_enabled",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
@@ -1549,6 +1620,16 @@ class ControlCenterSettings:
                 f"expected one of: {', '.join(VALID_BROWSER_INTERACTION_MODES)}."
             )
         object.__setattr__(self, "browser_interaction_mode", br_int_mode)
+
+        if not isinstance(self.browser_desktop_access_mode, str):
+            raise ControlCenterValidationError("browser_desktop_access_mode must be a string.")
+        bd_access_mode = self.browser_desktop_access_mode.strip().lower()
+        if bd_access_mode not in VALID_BROWSER_DESKTOP_ACCESS_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid browser_desktop_access_mode {self.browser_desktop_access_mode!r}; "
+                f"expected one of: {', '.join(VALID_BROWSER_DESKTOP_ACCESS_MODES)}."
+            )
+        object.__setattr__(self, "browser_desktop_access_mode", bd_access_mode)
 
         if not isinstance(self.desktop_control_mode, str):
             raise ControlCenterValidationError("desktop_control_mode must be a string.")
@@ -1684,12 +1765,30 @@ class ControlCenterSettings:
         object.__setattr__(
             self,
             "browser_allowed_domains",
-            _validate_domain_allowlist(self.browser_allowed_domains),
+            _validate_domain_allowlist(
+                self.browser_allowed_domains,
+                field_name="browser_allowed_domains",
+                max_entries=100,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "browser_blocked_domains",
+            _validate_domain_allowlist(
+                self.browser_blocked_domains,
+                field_name="browser_blocked_domains",
+                max_entries=MAX_BROWSER_BLOCKED_DOMAINS,
+            ),
         )
         object.__setattr__(
             self,
             "desktop_allowed_apps",
             _validate_desktop_allowed_apps(self.desktop_allowed_apps, strict=False),
+        )
+        object.__setattr__(
+            self,
+            "desktop_blocked_apps",
+            _validate_desktop_blocked_apps(self.desktop_blocked_apps),
         )
 
         # Enforce immutable Lockdown kill-switch invariants AFTER validating every field.
@@ -1783,10 +1882,14 @@ class ControlCenterSettings:
             "web_search_backend": self.web_search_backend,
             "searxng_url": self.searxng_url,
             "browser_interaction_mode": self.browser_interaction_mode,
+            "browser_desktop_access_mode": self.browser_desktop_access_mode,
             "browser_allowed_domains": list(self.browser_allowed_domains),
+            "browser_blocked_domains": list(self.browser_blocked_domains),
             "desktop_control_mode": self.desktop_control_mode,
             "desktop_allowed_apps": list(self.desktop_allowed_apps),
+            "desktop_blocked_apps": list(self.desktop_blocked_apps),
             "gliner_auto_learn_enabled": self.gliner_auto_learn_enabled,
+            "newmean_pii_enabled": self.newmean_pii_enabled,
             "updated_at": self.updated_at,
         }
 
@@ -3240,6 +3343,7 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
+    "DEFAULT_DESKTOP_BLOCKED_APPS",
     "DEFAULT_ENGINE_OPTIONS",
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
@@ -3260,8 +3364,10 @@ __all__ = [
     "LocalShieldEvent",
     "LocalShieldEventLog",
     "MASKED_THIRD_PARTY_ENTITIES",
+    "MAX_BROWSER_BLOCKED_DOMAINS",
     "MAX_CUSTOM_STRIP_TERMS",
     "MAX_DESKTOP_ALLOWED_APPS",
+    "MAX_DESKTOP_BLOCKED_APPS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
     "MAX_MIRROR_STRICT_ALLOWLIST",
@@ -3279,6 +3385,7 @@ __all__ = [
     "TUNABLE_ENTITY_LABELS",
     "TeeProvider",
     "TeeTrustLevel",
+    "VALID_BROWSER_DESKTOP_ACCESS_MODES",
     "VALID_BROWSER_INTERACTION_MODES",
     "VALID_COMMS_PERSONAL_MODES",
     "VALID_DEFAULT_ENGINES",

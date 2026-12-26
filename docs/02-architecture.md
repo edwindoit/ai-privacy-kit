@@ -4,7 +4,7 @@ The central design principle of `ai-privacy-kit` is simple:
 
 > **Full 3-Wall Sandbox protection backed by a shared, swappable Local Engine.** Isolate frontier agents inside a Masked Mirror + offline OS sandbox, route private files and raw rows strictly on-device, and upgrade local models mechanically as better open-weight models ship.
 
-For an interactive offline tour of the setup and controls, open **[Privacy Shield Dashboard](dashboard.html)** or **[7-Step Setup Guide](architecture-guide.html)**.
+When Privacy Shield is running locally (`privacy-kit serve` or `privacy-kit service install`), open `http://127.0.0.1:8787/` (or `/#setup` for setup controls).
 
 ---
 
@@ -71,7 +71,7 @@ Local components talk to local models strictly over loopback (`127.0.0.1`) or pr
 
 ### Shared Core Hardening Invariants
 - **Atomic worst-case spend pre-reservation (`core/egress.py`):** Thread-safe `Decimal` `SpendGuard` reserves worst-case cost across retries before any HTTP dispatch, fails closed on unknown model pricing, retains worst-case spend on post-dispatch failures, disables system HTTP proxies (`ProxyHandler({})`), and blocks all 3xx redirects.
-- **Drop-in streaming proxy (`core/proxy.py`):** Exposes `/v1/chat/completions`, `/v1/messages`, `/health`, `/setup`, `/dashboard`, and `/v1/audit/recent` on `127.0.0.1:8787` by default with DNS-rebinding `Host` checks and privacy headers (`X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, `X-Privacy-Trace-Id`). Opt-in Tailscale bind requires `--allow-tailscale` plus a `0600` bearer token file or secret env var; `0.0.0.0` is refused.
+- **Drop-in streaming proxy (`core/proxy.py`):** Exposes `/`, `/dashboard`, `/health`, `/v1/chat/completions`, `/v1/messages`, `/v1/audit/recent`, `/v1/control/*`, and `/v1/diagnostics/*` on `127.0.0.1:8787` by default (with `/setup` and `/guide` redirecting cleanly to `/#setup`), DNS-rebinding `Host` checks, and privacy headers (`X-Privacy-Tier`, `X-Privacy-Egress-Bytes`, `X-Privacy-Trace-Id`). Opt-in Tailscale bind requires `--allow-tailscale` plus a `0600` bearer token file or secret env var; `0.0.0.0` is refused.
 - **Metadata-only audit ledger (`core/telemetry.py`):** Appends `gateway_audit.v2` records via `O_NOFOLLOW` into a `0700` directory with `0600` file permissions, logging zero raw prompts, PII, or vault originals.
 
 ---

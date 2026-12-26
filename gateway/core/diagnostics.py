@@ -13,7 +13,7 @@ Pure Python 3.11+ stdlib module (zero third-party dependencies, strictly acyclic
    - `rehydration_oracle_block` (Markdown image + HTML href, including split SSE)
    - `network_tool_and_shell_egress_block` (`WebFetch`, `WebSearch`, unknown tool, `Bash curl`)
    - `multi_turn_tool_result_leak` (OpenAI `role: "tool"` + Anthropic `tool_result`)
-   - `local_only_fail_closed` (`default_engine="local_only"` / `preset=local`, 0 cloud bytes)
+   - `local_only_fail_closed` (`default_engine="local_only"` / `preset=local`, local-only zero egress)
    - `no_honeypot_logs` (in-memory + on-disk `LocalShieldEventLog` and `AuditLedger`)
 
 2. **Host & Wall 3 Sandbox Escape Doctor (`run_environment_doctor`)**:
@@ -40,7 +40,9 @@ from __future__ import annotations
 import base64
 import contextlib
 from dataclasses import dataclass
+import getpass
 import http.client
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -61,7 +63,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .airlock import AirlockConfig, AirlockSession
+from .airlock import AirlockConfig, AirlockSession, hard_redact_irreversible
 from .contracts import (
     ContractValidationError,
     CoreGatewayError,
@@ -93,6 +95,7 @@ from .proxy import (
     UpstreamDispatcher,
     UpstreamRequest,
     UpstreamResult,
+    register_default_diagnostics_runners,
 )
 from .router import PrivacyRouter, TierAvailability, is_valid_iban, is_valid_nl_bsn
 from .telemetry import AuditLedger, LocalShieldEventLog, sanitize_audit_text
@@ -3258,8 +3261,379 @@ def _run_wall3_sandbox_probes(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Sanitized Diagnostics API Payloads & Safe Bug Report Builder
+# ---------------------------------------------------------------------------
+
+BUG_REPORT_GITHUB_NEW_ISSUE_URL = "https://github.com/edwindoit/ai-privacy-kit/issues/new"
+MAX_BUG_REPORT_ISSUE_URL_CHARS = 3500
+
+_SAFE_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_ENUM_VALUE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
+_HOME_PATH_SCRUB_RE = re.compile(
+    r"(?:/(?:Users|home)/[^\s'\"`<>|),;]+|[A-Za-z]:\\Users\\[^\s'\"`<>|),;]+)",
+    re.IGNORECASE,
+)
+_GENERIC_ABS_PATH_SCRUB_RE = re.compile(
+    r"(?:~\/[^\s'\"`<>|),;]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]*)"
+)
+_BUG_REPORT_SAFE_SETTINGS_KEYS: tuple[str, ...] = (
+    "default_engine",
+    "private_files_mode",
+    "mask_third_party_details",
+    "schema_exec_alias_columns",
+    "execution_lane",
+    "lockdown",
+    "tee_provider",
+    "mirror_mode",
+    "mirror_auto_onboard_projects",
+    "encrypt_pseudonym_maps",
+    "reconciler_review_mode",
+    "sandbox_allow_edits",
+    "sandbox_edit_approval",
+    "sandbox_allow_exec",
+    "sandbox_allow_subagents",
+    "sandbox_subagent_max_parallel",
+    "sandbox_prefer_deterministic_tables",
+    "sandbox_git_mode",
+    "sandbox_action_approval",
+    "sandbox_harness_mode",
+    "sandbox_preflight_approval",
+    "sandbox_max_turns",
+    "sandbox_max_wall_seconds",
+    "sandbox_inherit_workspace_rules",
+    "comms_personal_mode",
+    "image_policy_mode",
+    "enable_ocr_fallback",
+    "web_search_policy_mode",
+    "web_search_backend",
+    "browser_interaction_mode",
+    "browser_desktop_access_mode",
+    "desktop_control_mode",
+    "gliner_auto_learn_enabled",
+    "newmean_pii_enabled",
+)
+_VALID_DIAG_STATUSES: frozenset[str] = frozenset({"pass", "fail", "warn", "info", "skipped"})
+
+
+def _get_privacy_shield_version(explicit_version: str | None = None) -> str:
+    if isinstance(explicit_version, str):
+        cleaned = explicit_version.strip()
+        if _SAFE_VERSION_RE.fullmatch(cleaned):
+            return cleaned
+    try:
+        ver = importlib.metadata.version("ai-privacy-kit").strip()
+        if _SAFE_VERSION_RE.fullmatch(ver):
+            return ver
+    except Exception:
+        pass
+    return "0.2.0"
+
+
+def _collect_host_identifiers_to_scrub() -> tuple[str, ...]:
+    vals: list[str] = []
+    try:
+        home_p = Path.home()
+        for cand in (str(home_p), os.path.realpath(str(home_p))):
+            if cand and cand != "/" and cand not in vals:
+                vals.append(cand)
+        if home_p.name and len(home_p.name) >= 3 and home_p.name not in vals:
+            vals.append(home_p.name)
+    except Exception:
+        pass
+    try:
+        user = getpass.getuser()
+        if user and len(user) >= 3 and user not in vals:
+            vals.append(user)
+    except Exception:
+        pass
+    try:
+        node = platform.node()
+        if node and len(node) >= 3 and node not in vals:
+            vals.append(node)
+    except Exception:
+        pass
+    # Longest strings first so full paths are replaced before shorter username substrings.
+    vals.sort(key=len, reverse=True)
+    return tuple(vals)
+
+
+def _scrub_host_text(text: str, *, max_length: int = 240) -> str:
+    if not text:
+        return ""
+    cleaned = str(text)
+    cleaned = _HOME_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", cleaned)
+    cleaned = _GENERIC_ABS_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", cleaned)
+    for ident in _collect_host_identifiers_to_scrub():
+        if not ident:
+            continue
+        if "/" in ident or "\\" in ident:
+            cleaned = cleaned.replace(ident, "[LOCAL_PATH_REDACTED]")
+        else:
+            cleaned = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(ident)}(?![A-Za-z0-9_])",
+                "[USER_REDACTED]",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+    cleaned, _ = hard_redact_irreversible(cleaned)
+    return sanitize_audit_text(cleaned, max_length=max_length)
+
+
+def sanitize_selftest_report_for_api(report: SelftestReport) -> dict[str, Any]:
+    """Return a compact, host-path-free JSON dict for `POST /v1/diagnostics/selftest`."""
+    passed = sum(1 for c in report.checks if c.status == "pass")
+    return {
+        "ok": bool(report.ok),
+        "schema_version": report.schema_version,
+        "passed": passed,
+        "failed": int(report.failed_count),
+        "total_checks": len(report.checks),
+        "duration_ms": round(float(report.duration_ms), 2),
+        "checks": [
+            {
+                "id": c.id,
+                "status": c.status,
+                "category": c.category,
+                "summary": _scrub_host_text(c.summary, max_length=200),
+            }
+            for c in report.checks
+        ],
+    }
+
+
+def sanitize_doctor_report_for_api(report: DoctorReport) -> dict[str, Any]:
+    """Return a compact, host-path- and username-free JSON dict for `POST /v1/diagnostics/doctor`."""
+    passed = sum(1 for c in report.checks if c.status == "pass")
+    return {
+        "ok": bool(report.ok),
+        "schema_version": report.schema_version,
+        "passed": passed,
+        "warn": int(report.warn_count),
+        "skipped": int(report.skipped_count),
+        "failed": int(report.failed_count),
+        "total_checks": len(report.checks),
+        "duration_ms": round(float(report.duration_ms), 2),
+        "checks": [
+            {
+                "id": c.id,
+                "status": c.status,
+                "category": c.category,
+                "summary": _scrub_host_text(c.summary, max_length=200),
+            }
+            for c in report.checks
+        ],
+    }
+
+
+def _extract_safe_check_rows(
+    report: DoctorReport | SelftestReport | Mapping[str, Any] | None,
+) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    if report is None:
+        return {"passed": 0, "warn": 0, "skipped": 0, "failed": 0, "total": 0}, []
+    if isinstance(report, (DoctorReport, SelftestReport)):
+        raw_checks: Sequence[Any] = report.checks
+    elif isinstance(report, Mapping):
+        raw_checks = report.get("checks") or ()
+    else:
+        return {"passed": 0, "warn": 0, "skipped": 0, "failed": 0, "total": 0}, []
+
+    rows: list[tuple[str, str]] = []
+    counts = {"passed": 0, "warn": 0, "skipped": 0, "failed": 0, "total": 0}
+    for chk in raw_checks:
+        if isinstance(chk, DiagnosticCheck):
+            cid = chk.id
+            status = chk.status
+        elif isinstance(chk, Mapping):
+            cid = str(chk.get("id") or "").strip()
+            status = str(chk.get("status") or "").strip().lower()
+        else:
+            continue
+        if not _SAFE_CHECK_ID_RE.fullmatch(cid) or status not in _VALID_DIAG_STATUSES:
+            continue
+        rows.append((cid, status))
+        counts["total"] += 1
+        if status == "pass":
+            counts["passed"] += 1
+        elif status == "warn":
+            counts["warn"] += 1
+        elif status == "skipped":
+            counts["skipped"] += 1
+        elif status == "fail":
+            counts["failed"] += 1
+    return counts, rows
+
+
+def build_safe_bug_report_markdown(
+    *,
+    settings: ControlCenterSettings | Mapping[str, Any] | None = None,
+    doctor_report: DoctorReport | Mapping[str, Any] | None = None,
+    selftest_report: SelftestReport | Mapping[str, Any] | None = None,
+    version: str | None = None,
+) -> str:
+    """Build a strictly sanitized Markdown bug report with zero private data or host paths.
+
+    Includes ONLY:
+    - Privacy Shield version
+    - OS / platform / architecture (never hostname)
+    - Python version
+    - Non-sensitive Control Center feature flags (allowlisted booleans, ints, and enum tokens only)
+    - `doctor` and `selftest` pass/fail/warn/skipped counts and check IDs/statuses
+
+    Explicitly excludes folder paths, `custom_strip_terms`, blocklists/allowlists,
+    `extra_system_prompt`, model URLs, API keys, hostnames, and usernames, and runs
+    both Airlock masking and `verify_no_outbound_leaks` before returning.
+    """
+    ver = _get_privacy_shield_version(version)
+    os_name = sanitize_audit_text(platform.system(), max_length=32) or "unknown"
+    os_rel = sanitize_audit_text(platform.release(), max_length=32) or "unknown"
+    arch = sanitize_audit_text(platform.machine(), max_length=32) or "unknown"
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+
+    settings_map: Mapping[str, Any]
+    if isinstance(settings, ControlCenterSettings):
+        settings_map = settings.to_dict()
+    elif isinstance(settings, Mapping):
+        settings_map = settings
+    else:
+        settings_map = ControlCenterSettings().to_dict()
+
+    safe_flags: list[tuple[str, str]] = []
+    for key in _BUG_REPORT_SAFE_SETTINGS_KEYS:
+        if key not in settings_map:
+            continue
+        val = settings_map[key]
+        if isinstance(val, bool):
+            safe_flags.append((key, "true" if val else "false"))
+        elif isinstance(val, int):
+            safe_flags.append((key, str(val)))
+        elif isinstance(val, str):
+            norm_v = val.strip().lower()
+            if _SAFE_ENUM_VALUE_RE.fullmatch(norm_v):
+                safe_flags.append((key, norm_v))
+
+    lines: list[str] = [
+        "## Privacy Shield Safe Bug Report",
+        "",
+        "### Environment",
+        f"- **Privacy Shield version:** `{ver}`",
+        f"- **OS / Architecture:** `{os_name} {os_rel} ({arch})`",
+        f"- **Python:** `{py_ver}`",
+        "",
+        "### Control Center Posture (Non-Sensitive Flags Only)",
+    ]
+    for k, v in safe_flags:
+        lines.append(f"- `{k}`: `{v}`")
+
+    doc_counts, doc_rows = _extract_safe_check_rows(doctor_report)
+    lines.extend([
+        "",
+        "### Doctor Summary",
+        (
+            f"- **Counts:** passed={doc_counts['passed']}, warn={doc_counts['warn']}, "
+            f"skipped={doc_counts['skipped']}, failed={doc_counts['failed']}, total={doc_counts['total']}"
+        ),
+    ])
+    for cid, status in doc_rows:
+        lines.append(f"- `{cid}`: `{status}`")
+
+    st_counts, st_rows = _extract_safe_check_rows(selftest_report)
+    lines.extend([
+        "",
+        "### Selftest Summary",
+        (
+            f"- **Counts:** passed={st_counts['passed']}, failed={st_counts['failed']}, "
+            f"total={st_counts['total']}"
+        ),
+    ])
+    for cid, status in st_rows:
+        lines.append(f"- `{cid}`: `{status}`")
+
+    lines.extend([
+        "",
+        "### What Happened",
+        "<!-- Describe the issue here without pasting private notes, secrets, or local file paths. -->",
+    ])
+
+    raw_md = "\n".join(lines) + "\n"
+    scrubbed_lines: list[str] = []
+    for line in raw_md.splitlines():
+        if not line:
+            scrubbed_lines.append("")
+            continue
+        scrubbed_lines.append(_scrub_host_text(line, max_length=240))
+    scrubbed_md = "\n".join(scrubbed_lines) + "\n"
+
+    # Run Airlock + strict outbound leak guard on the final report (fail-closed).
+    airlock = AirlockSession(
+        f"bugreport_{secrets.token_hex(6)}",
+        config=AirlockConfig(
+            mode="typed_token",
+            strict_outbound_leak_check=True,
+            hard_redact_secrets=True,
+            disabled_mask_labels=("DATE", "AMOUNT", "ORG", "LOC", "PERSON"),
+        ),
+    )
+    masked_res = airlock.mask(scrubbed_md)
+    final_md = masked_res.masked_text
+    airlock.verify_no_outbound_leaks(final_md)
+    return final_md
+
+
+def build_safe_bug_report_payload(
+    *,
+    settings: ControlCenterSettings | Mapping[str, Any] | None = None,
+    doctor_report: DoctorReport | Mapping[str, Any] | None = None,
+    selftest_report: SelftestReport | Mapping[str, Any] | None = None,
+    version: str | None = None,
+) -> dict[str, Any]:
+    """Return `{"ok": True, "markdown": ..., "github_issue_url": ...}` with bounded URL length."""
+    md = build_safe_bug_report_markdown(
+        settings=settings,
+        doctor_report=doctor_report,
+        selftest_report=selftest_report,
+        version=version,
+    )
+    title = "Bug report: Privacy Shield"
+    base_prefix = (
+        f"{BUG_REPORT_GITHUB_NEW_ISSUE_URL}?"
+        f"{urllib.parse.urlencode({'title': title})}&body="
+    )
+    max_encoded_body = max(256, MAX_BUG_REPORT_ISSUE_URL_CHARS - len(base_prefix))
+    encoded_body = urllib.parse.quote(md, safe="")
+    if len(encoded_body) > max_encoded_body:
+        trunc_note = "\n\n(Truncated for URL length — paste the full Markdown report from clipboard.)"
+        note_enc = urllib.parse.quote(trunc_note, safe="")
+        budget = max(64, max_encoded_body - len(note_enc))
+        # Trim on clean character boundaries so percent-encoding is never split.
+        trimmed = md
+        while trimmed and len(urllib.parse.quote(trimmed, safe="")) > budget:
+            trimmed = trimmed[: max(0, len(trimmed) - max(16, len(trimmed) // 8))]
+        encoded_body = urllib.parse.quote(trimmed.rstrip(), safe="") + note_enc
+    issue_url = base_prefix + encoded_body
+    return {
+        "ok": True,
+        "markdown": md,
+        "github_issue_url": issue_url,
+    }
+
+
+run_live_canary_selftest = run_proxy_selftest
+run_host_doctor = run_environment_doctor
+
+register_default_diagnostics_runners(
+    selftest_runner=lambda: sanitize_selftest_report_for_api(run_proxy_selftest()),
+    doctor_runner=lambda state_dir=None: sanitize_doctor_report_for_api(
+        run_environment_doctor(state_dir=state_dir)
+    ),
+    bug_report_builder=build_safe_bug_report_payload,
+)
+
+
 __all__ = [
     "BLOCKED_EPERM_MARKER",
+    "BUG_REPORT_GITHUB_NEW_ISSUE_URL",
     "CANARY_REACHED_MARKER",
     "DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S",
     "DEFAULT_SANDBOX_PROBE_TIMEOUT_S",
@@ -3272,12 +3646,19 @@ __all__ = [
     "DiagnosticsError",
     "DoctorReport",
     "ENV_CANARY_KEY",
+    "MAX_BUG_REPORT_ISSUE_URL_CHARS",
     "SELFTEST_CHECK_IDS",
     "SELFTEST_SCHEMA_VERSION",
     "SandboxRunnerFn",
     "SelftestReport",
+    "build_safe_bug_report_markdown",
+    "build_safe_bug_report_payload",
     "format_doctor_report",
     "format_selftest_report",
     "run_environment_doctor",
+    "run_host_doctor",
+    "run_live_canary_selftest",
     "run_proxy_selftest",
+    "sanitize_doctor_report_for_api",
+    "sanitize_selftest_report_for_api",
 ]

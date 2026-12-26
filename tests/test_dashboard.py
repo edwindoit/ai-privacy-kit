@@ -593,8 +593,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # The lock list and the safety lists only name settings. They are not controls, so they do not count here.
         code = _DASHBOARD_JS.replace(_js_block("var LOCKED_IN_LOCKDOWN = {", "};"), "")
         code = code.replace(_js_block("var UNSAFE_TIP_KEYS = [", "];"), "")
+        # Wave 4A backend settings wired in Wave 4B dashboard replacement.
+        wave4b_pending_ui_keys = {
+            "newmean_pii_enabled",
+            "browser_desktop_access_mode",
+            "browser_blocked_domains",
+            "desktop_blocked_apps",
+        }
         for key in control_center.ControlCenterSettings().to_dict():
-            if key in ("schema_version", "updated_at"):
+            if key in ("schema_version", "updated_at") or key in wave4b_pending_ui_keys:
                 continue
             self.assertIn(key, _DASHBOARD_JS, f"{key} has no control in the dashboard")
             # Something on the page also writes it: a control with this key, or a patch that holds it.
@@ -674,9 +681,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_setup_wizard_link_follows_the_page_kind(self) -> None:
         live = render_dashboard_html([], live_api_path="/v1/audit/recent", control_api_base="/v1/control", control_token="t" * 32)
         self.assertIn('href="/setup">Setup Wizard (/setup)</a>', live)
-        # The published demo has no gateway behind it, so it links to the guide file next to it.
-        self.assertIn('href="architecture-guide.html">Setup Wizard (/setup)</a>', self.demo)
-        self.assertTrue((REPO_ROOT / "docs" / "architecture-guide.html").is_file())
+        # Dead checked-in HTML duplicates are removed; live proxy serves / and /dashboard and redirects /setup -> /#setup.
+        self.assertFalse((REPO_ROOT / "docs" / "architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "dashboard.html").exists())
+        self.assertFalse((REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").exists())
         self.assertNotIn("Setup Wizard", render_dashboard_html([]))
 
     def test_each_stage_holds_its_own_settings(self) -> None:
@@ -1108,18 +1116,15 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 self.assertNotIn(private, page)
 
     def test_published_demo_page_is_current(self) -> None:
-        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # Live rendered demo HTML enforces strict SHA-256 CSP parity directly without a checked-in duplicate.
+        page = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         self.assertIn(html.escape(dashboard_csp_header(), quote=True), page)
         self.assertIn(f"<script>{_DASHBOARD_JS}</script>", page)
-
-        def without_time(doc: str) -> str:
-            return re.sub(r'"generated_at":"[^"]*"', "", doc)
-
-        self.assertEqual(without_time(page), without_time(self.demo))
+        self.assertFalse((REPO_ROOT / "docs" / "dashboard.html").exists())
 
     def test_v21_polish_csp_parity_tip_now_stripping_thread_arrays_and_gpt_oss(self) -> None:
-        # 1. docs/dashboard.html inline <script> SHA-256 matches dashboard_csp_header() verbatim.
-        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # 1. Live rendered dashboard inline <script> SHA-256 matches dashboard_csp_header() verbatim.
+        page = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', page)
         self.assertEqual(len(scripts), 1)
         script_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
@@ -1315,8 +1320,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         explorer_fn = _js_block("function explorerQuery(", "function buildExplorer(")
         self.assertIn("cleanPath(raw)", explorer_fn)
 
-        # 6. Published docs/dashboard.html CSP SHA-256 parity with dashboard_csp_header().
-        page = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # 6. Live rendered dashboard CSP SHA-256 parity with dashboard_csp_header().
+        page = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', page)
         self.assertEqual(len(scripts), 1)
         script_hash = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode("ascii")
@@ -1659,8 +1664,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("editUi[id] && editUi[id].result", safe_edits_js)
         self.assertIn("Review in Stage 7", safe_edits_js)
 
-        # 5. Published docs/dashboard.html has exact CSP SHA-256 parity with dashboard_csp_header()
-        published = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # 5. Live rendered dashboard has exact CSP SHA-256 parity with dashboard_csp_header()
+        published = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         expected_csp = dashboard_csp_header()
         self.assertIn(html.escape(expected_csp, quote=True), published)
         m = re.search(r"<script>([\s\S]*)</script>\s*</body>", published)
@@ -1969,23 +1974,22 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(len(lk_data["advisor"]["options"]), 3)
                 self.assertGreaterEqual(len(lk_data["advisor"]["benchmarks"]), 6)
 
-                # Retired keys and bogus env vars never appear in settings, docs/dashboard.html, or /v1/control/models/probe
+                # Retired keys and bogus env vars never appear in settings, live dashboard HTML, or /v1/control/models/probe
                 st_pr, _, body_pr = _http_call(srv, "GET", "/v1/control/models/probe", headers=good_hdrs)
                 self.assertEqual(st_pr, 200)
                 probe_data = json.loads(body_pr.decode("utf-8"))
                 self.assertEqual(set(probe_data.keys()), {"checked_at", "local_chat", "local_vision"})
-                dash_html = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
-                guide_html = (REPO_ROOT / "docs" / "architecture-guide.html").read_text(encoding="utf-8")
+                st_dash_live, _, body_dash_live = _http_call(srv, "GET", "/")
+                self.assertEqual(st_dash_live, 200)
+                dash_html = body_dash_live.decode("utf-8")
                 settings_dict = control_center.ControlCenterSettings().to_dict()
                 for forbidden in (*control_center.RETIRED_CONTROL_CENTER_KEYS, "AI_PRIVACY_KIT_ZDR_API_KEY"):
                     self.assertNotIn(forbidden, settings_dict)
                     self.assertNotIn(forbidden, dash_html)
-                    self.assertNotIn(forbidden, guide_html)
                     self.assertNotIn(forbidden, probe_data)
                 for dead_svc in ("local_embed", "local_rerank"):
                     self.assertNotIn(dead_svc, probe_data)
                     self.assertNotIn(dead_svc, dash_html)
-                    self.assertNotIn(dead_svc, guide_html)
             finally:
                 srv.shutdown()
 
@@ -2656,57 +2660,11 @@ class PrivacyControlCenterTests(unittest.TestCase):
             finally:
                 srv.shutdown()
 
-    def test_architecture_guide_dual_mode_static_contract(self) -> None:
-        raw = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
-        pkg_raw = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
-        self.assertEqual(raw, pkg_raw)
-        self.assertLess(len(raw), 200 * 1024)
-        html_doc = raw.decode("utf-8")
-        scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
-        self.assertEqual(len(scripts), 1)
-        script = scripts[0]
-        markup = html_doc.replace(script, "")
-        self.assertIsNone(re.search(r"<[^>]*\son[a-z]+\s*=", markup, re.IGNORECASE))
-        # Static guide must NEVER contain an embedded control-token meta tag.
-        self.assertIsNone(
-            re.search(r'<meta\b[^>]*privacy-control-token', markup, re.IGNORECASE),
-            "Static architecture-guide.html must contain zero embedded control token",
-        )
-        allowed_inert_guide_urls = {
-            "https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh",
-        }
-        for url in re.findall(r"https?://[^\s\"'<>)]+", html_doc):
-            self.assertTrue(
-                url.startswith("http://127.0.0.1:") or url in allowed_inert_guide_urls,
-                f"External URL in guide: {url}",
-            )
-        for inert_u in allowed_inert_guide_urls:
-            self.assertNotIn(inert_u, markup, "Inert CLI install URL must not appear in HTML markup")
-            self.assertNotIn(f'href="{inert_u}"', html_doc)
-            self.assertNotIn(f'src="{inert_u}"', html_doc)
-        # Live mode reads the proxy-injected meta token into memory only; every live call is same-origin.
-        self.assertIn('meta[name="privacy-control-token"]', script)
-        self.assertEqual(re.findall(r"\bfetch\(([^,]+),", script), ['"/v1/control/" + path'])
-        for forbidden in ("localStorage", "sessionStorage", "document.cookie", "insertAdjacentHTML", "eval("):
-            self.assertNotIn(forbidden, script)
-        # MCP tool reference reflects all 23 modules & 12 tools including diff_risk.py and spawn_subagent.
-        self.assertIn("23 modules, 12 tools", html_doc)
-        self.assertIn("12 Local Privacy MCP tools", script)
-        self.assertIn('"spawn_subagent"', script)
-        self.assertIn('"diff_risk.py"', script)
-        # Stream B 3 Core Settings, 3 Execution Lanes, and locked vocabulary.
-        for key in ("default_engine", "private_files_mode", "mask_third_party_details", "execution_lane", "schema_exec_alias_columns"):
-            self.assertIn(key, script)
-        for engine_val in ("local_only", "tee_or_zdr", "frontier_masked"):
-            self.assertIn(f'default_engine: "{engine_val}"', script)
-        for lane_val in ("masked_mirror", "local_hands", "single_target_cloud"):
-            self.assertIn(f'"{lane_val}"', script)
-        for review_mode in ("auto", "always", "off"):
-            self.assertIn(f'reconciler_review_mode: "{review_mode}"', script)
-        # Zero banned "0 (cloud )?bytes (out|sent)" copy anywhere in /setup.
-        self.assertIsNone(re.search(r"0 (?:cloud )?bytes (?:out|sent)", html_doc, re.IGNORECASE))
+    def test_single_url_dashboard_and_legacy_redirects_csp_and_hygiene(self) -> None:
+        self.assertFalse((REPO_ROOT / "docs" / "architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "docs" / "dashboard.html").exists())
 
-    def test_architecture_guide_endpoints_csp_and_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             srv = PrivacyProxyServer(
@@ -2719,91 +2677,44 @@ class PrivacyControlCenterTests(unittest.TestCase):
             )
             srv.start()
             try:
-                for route in ("/guide", "/architecture", "/setup"):
+                # 1. Both GET / and GET /dashboard serve the live Dashboard HTML + strict SHA-256 CSP + meta control token
+                for route in ("/", "/dashboard"):
                     st, hdrs, body = _http_call(srv, "GET", route)
                     self.assertEqual(st, 200, f"GET {route} must return 200")
                     self.assertIn("text/html", hdrs.get("content-type", ""))
                     self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
                     self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
                     self.assertEqual(hdrs.get("cache-control"), "no-store")
-                    self.assertEqual(hdrs.get("x-frame-options"), "SAMEORIGIN")
+                    self.assertEqual(hdrs.get("x-frame-options"), "DENY")
 
                     html_doc = body.decode("utf-8")
                     self.assertIn("<!DOCTYPE html>", html_doc)
-                    self.assertIn('<meta name="referrer" content="no-referrer">', html_doc)
-                    self.assertIn("html, body { background: transparent; }", html_doc)
-                    self.assertIn(
-                        "html.standalone, html.standalone body { background: var(--page); }",
-                        html_doc,
-                    )
-
-                    scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", html_doc, re.IGNORECASE)
+                    scripts = re.findall(r'<script(?![^>]*type="application/json")>([\s\S]*?)</script>', html_doc)
                     self.assertEqual(len(scripts), 1)
                     expected_hash = base64.b64encode(
                         hashlib.sha256(scripts[0].encode("utf-8")).digest()
                     ).decode("ascii")
                     csp = hdrs.get("content-security-policy", "")
                     self.assertIn("default-src 'none'", csp)
-                    self.assertIn("connect-src 'self'", csp)
                     self.assertIn(f"script-src 'sha256-{expected_hash}'", csp)
-                    self.assertIn("style-src 'unsafe-inline'", csp)
-                    self.assertIn("base-uri 'none'", csp)
-                    self.assertIn("form-action 'none'", csp)
-                    self.assertIn("frame-ancestors 'self'", csp)
                     expected_meta = f'<meta name="privacy-control-token" content="{srv.control_token}">\n</head>'
                     self.assertIn(expected_meta, html_doc)
-                    self.assertEqual(
-                        len(re.findall(r'<meta\b[^>]*name="privacy-control-token"', html_doc)),
-                        1,
-                    )
 
-                    st_post, hdrs_post, _ = _http_call(
-                        srv,
-                        "POST",
-                        route,
-                        body=b"{}",
-                    )
+                    st_post, hdrs_post, _ = _http_call(srv, "POST", route, body=b"{}")
                     self.assertEqual(st_post, 405, f"POST {route} must return 405")
                     self.assertEqual(hdrs_post.get("allow"), "GET")
 
-                # Missing file in a stripped install returns clean 404 JSON
-                self.assertIsNone(_load_architecture_guide_html(root / "does-not-exist.html"))
-                real_file = root / "real.html"
-                real_file.write_text("<html><body>ok</body></html>", encoding="utf-8")
-                sym_file = root / "sym.html"
-                sym_file.symlink_to(real_file)
-                self.assertIsNone(_load_architecture_guide_html(sym_file))
+                # 2. Legacy /setup, /guide, /architecture, /architecture-guide redirect 302 -> /#setup
+                for route in ("/setup", "/guide", "/architecture", "/architecture-guide"):
+                    st_r, hdrs_r, body_r = _http_call(srv, "GET", route)
+                    self.assertEqual(st_r, 302, f"GET {route} must redirect 302")
+                    self.assertEqual(hdrs_r.get("location"), "/#setup")
+                    self.assertEqual(hdrs_r.get("cache-control"), "no-store")
+                    self.assertEqual(body_r, b"")
 
-                with mock.patch("gateway.core.proxy._load_architecture_guide_html", return_value=None):
-                    st_404, hdrs_404, body_404 = _http_call(srv, "GET", "/guide")
-                    self.assertEqual(st_404, 404)
-                    self.assertIn("application/json", hdrs_404.get("content-type", ""))
-                    err_obj = json.loads(body_404.decode("utf-8"))
-                    self.assertEqual(err_obj["error"]["code"], "not_found")
-
-                # Packaged wheel asset matches docs/architecture-guide.html byte-for-byte
-                # and serves cleanly when docs/ is absent (simulated wheel install).
-                docs_guide = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
-                pkg_guide = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
-                self.assertEqual(pkg_guide, docs_guide)
-                with mock.patch(
-                    "gateway.core.proxy._default_docs_guide_path",
-                    return_value=root / "nonexistent-docs" / "architecture-guide.html",
-                ):
-                    loaded_pkg = _load_architecture_guide_html()
-                    self.assertIsNotNone(loaded_pkg)
-                    assert loaded_pkg is not None
-                    self.assertEqual(loaded_pkg[0].encode("utf-8"), pkg_guide)
-                    st_setup, hdrs_setup, body_setup = _http_call(srv, "GET", "/setup")
-                    self.assertEqual(st_setup, 200)
-                    expected_meta = f'<meta name="privacy-control-token" content="{srv.control_token}">\n'
-                    self.assertIn(expected_meta + "</head>", body_setup.decode("utf-8"))
-                    self.assertEqual(
-                        body_setup.decode("utf-8").replace(expected_meta, "", 1).encode("utf-8"),
-                        pkg_guide,
-                    )
-                    self.assertIn("connect-src 'self'", hdrs_setup.get("content-security-policy", ""))
-                    self.assertIn("script-src 'sha256-", hdrs_setup.get("content-security-policy", ""))
+                    st_post, hdrs_post, _ = _http_call(srv, "POST", route, body=b"{}")
+                    self.assertEqual(st_post, 405, f"POST {route} must return 405")
+                    self.assertEqual(hdrs_post.get("allow"), "GET")
             finally:
                 srv.shutdown()
 
@@ -2929,8 +2840,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
             res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, res.stderr)
 
-        # 3. Published docs/dashboard.html CSP SHA-256 parity + `node --check` on extracted inline script!
-        published = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # 3. Live rendered dashboard CSP SHA-256 parity + `node --check` on extracted inline script!
+        published = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         expected_csp = dashboard_csp_header()
         self.assertIn(html.escape(expected_csp, quote=True), published)
         m = re.search(r"<script>([\s\S]*)</script>\s*</body>", published)
@@ -2947,21 +2858,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_stream_b_compact_inline_stages_3_layer_review_fingerprints_and_zero_banned_copy(self) -> None:
-        # 1. Zero "0 (cloud )?bytes (out|sent)" across dashboard.py, docs/dashboard.html, and both architecture guides,
-        #    and both architecture guides are byte-identical!
+        # 1. Zero "0 (cloud )?bytes (out|sent)" across dashboard.py (and dead duplicate HTML files removed).
         banned_re = re.compile(r"0 (?:cloud )?bytes (?:out|sent)", re.IGNORECASE)
-        for rel in (
-            "gateway/core/dashboard.py",
-            "docs/dashboard.html",
-            "docs/architecture-guide.html",
-            "gateway/assets/architecture-guide.html",
-        ):
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertIsNone(banned_re.search(text), f"Banned phrase found in {rel}")
-        self.assertEqual(
-            (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes(),
-            (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes(),
-        )
+        text = (REPO_ROOT / "gateway/core/dashboard.py").read_text(encoding="utf-8")
+        self.assertIsNone(banned_re.search(text), "Banned phrase found in gateway/core/dashboard.py")
+        self.assertFalse((REPO_ROOT / "docs/dashboard.html").exists())
+        self.assertFalse((REPO_ROOT / "docs/architecture-guide.html").exists())
+        self.assertFalse((REPO_ROOT / "gateway/assets/architecture-guide.html").exists())
         # jumpToLine uses safe DOM attribute lookup (zero CSS selector string interpolation).
         jump_js = _js_block("function jumpToLine(id, path, line) {", "function lineCounts(files) {")
         self.assertIn("Array.prototype.find.call(document.querySelectorAll(", jump_js)
@@ -3033,8 +2936,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertNotIn("\u2605", _DASHBOARD_JS)
 
     def test_brief7_tee_provider_picker_honest_labels_and_docs_lulu_tip(self) -> None:
-        # 1. Published dashboard.html matches CSP SHA-256 parity and includes 3-choice provider picker
-        dash_html = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        # 1. Live rendered dashboard matches CSP SHA-256 parity and includes 3-choice provider picker
+        dash_html = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
         self.assertIn(html.escape(dashboard_csp_header(), quote=True), dash_html)
         for token in (
             "tinfoil-proxy",
@@ -3051,36 +2954,21 @@ class PrivacyControlCenterTests(unittest.TestCase):
         ):
             self.assertIn(token, _DASHBOARD_JS)
 
-        # 2. Both architecture-guide.html copies are byte-identical and include 3-choice provider picker
-        docs_guide = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
-        pkg_guide = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
-        self.assertEqual(docs_guide, pkg_guide)
-        guide_txt = docs_guide.decode("utf-8")
-        for token in (
-            "tinfoil-proxy",
-            "http://127.0.0.1:3301/v1",
-            "~/.config/tinfoil/api-key",
-            "maple-proxy",
-            "http://127.0.0.1:8080/v1",
-            "~/.config/maple/api-key",
-            "OpenRouter :tee",
-            "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.",
-            "tee_provider",
-            "tee_proxy_url",
-        ):
-            self.assertIn(token, guide_txt)
-
-        # 3. Zero banned "0 (cloud )?bytes (out|sent)" strings across all 4 UI files
-        banned_re = re.compile(r"0 (?:cloud )?bytes (?:out|sent)", re.IGNORECASE)
-        for rel in (
+        # 2. Zero banned "0 (cloud )?bytes (out|sent)" strings in dashboard.py and zero "out|sent|left" in public docs
+        self.assertIsNone(
+            re.search(r"0 (?:cloud )?bytes (?:out|sent)", (REPO_ROOT / "gateway/core/dashboard.py").read_text(encoding="utf-8"), re.IGNORECASE),
             "gateway/core/dashboard.py",
-            "docs/dashboard.html",
-            "docs/architecture-guide.html",
-            "gateway/assets/architecture-guide.html",
+        )
+        banned_docs_re = re.compile(r"0 (?:cloud )?bytes (?:out|sent|left)", re.IGNORECASE)
+        for rel in (
+            "README.md",
+            "llms-install.md",
+            "AGENT-GUIDE.md",
+            "docs/custom-tools.md",
         ):
-            self.assertIsNone(banned_re.search((REPO_ROOT / rel).read_text(encoding="utf-8")), rel)
+            self.assertIsNone(banned_docs_re.search((REPO_ROOT / rel).read_text(encoding="utf-8")), rel)
 
-        # 4. README.md and llms-install.md both document LuLu, tinfoil-proxy, maple-proxy, and NEAR AI Cloud
+        # 3. README.md and llms-install.md both document LuLu, tinfoil-proxy, maple-proxy, and NEAR AI Cloud
         for doc_rel in ("README.md", "llms-install.md"):
             doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
             for required in (

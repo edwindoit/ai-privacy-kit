@@ -259,6 +259,27 @@ _TOOL_CALL_TIME_WINDOW_SECONDS = 300.0
 DEFAULT_BROWSER_DRIVER_CACHE_TTL_S = 60.0
 DEFAULT_BROWSER_DRIVER_REFRESH_DEBOUNCE_S = 2.0
 DEFAULT_GLINER_RUN_TIMEOUT_S = 90.0
+DEFAULT_DIAGNOSTICS_RATE_LIMIT_MAX = 10
+DEFAULT_DIAGNOSTICS_RATE_LIMIT_WINDOW_S = 60.0
+
+_DEFAULT_DIAGNOSTICS_LOCK = threading.Lock()
+_DEFAULT_DIAGNOSTICS_RUNNERS: dict[str, Callable[..., Any]] = {}
+
+
+def register_default_diagnostics_runners(
+    *,
+    selftest_runner: Callable[[], Any] | None = None,
+    doctor_runner: Callable[..., Any] | None = None,
+    bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
+) -> None:
+    """Register default diagnostics callables without introducing a proxy -> diagnostics import cycle."""
+    with _DEFAULT_DIAGNOSTICS_LOCK:
+        if selftest_runner is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["selftest"] = selftest_runner
+        if doctor_runner is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["doctor"] = doctor_runner
+        if bug_report_builder is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["bug_report"] = bug_report_builder
 _DEFAULT_BROWSER_INSTALL_COMMAND = "npm install -g playwright && playwright install chromium"
 _DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
 _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
@@ -3370,6 +3391,8 @@ class ProxyConfig:
     vision_reader: LocalVisionReader | None = None
     image_policy_mode: ImagePolicyMode = "strict"
     tool_sink_policy: ToolSinkPolicy | None = None
+    diagnostics_rate_limit_max: int = DEFAULT_DIAGNOSTICS_RATE_LIMIT_MAX
+    diagnostics_rate_limit_window_s: float = DEFAULT_DIAGNOSTICS_RATE_LIMIT_WINDOW_S
 
     def __post_init__(self) -> None:
         if not isinstance(self.expose_local_shield_originals, bool):
@@ -3402,6 +3425,19 @@ class ProxyConfig:
             or float(self.gliner_run_timeout_s) <= 0.0
         ):
             raise ContractValidationError("gliner_run_timeout_s must be a finite positive number.")
+        if (
+            isinstance(self.diagnostics_rate_limit_max, bool)
+            or not isinstance(self.diagnostics_rate_limit_max, int)
+            or self.diagnostics_rate_limit_max < 1
+        ):
+            raise ContractValidationError("diagnostics_rate_limit_max must be an integer >= 1.")
+        if (
+            isinstance(self.diagnostics_rate_limit_window_s, bool)
+            or not isinstance(self.diagnostics_rate_limit_window_s, (int, float))
+            or not math.isfinite(float(self.diagnostics_rate_limit_window_s))
+            or float(self.diagnostics_rate_limit_window_s) <= 0.0
+        ):
+            raise ContractValidationError("diagnostics_rate_limit_window_s must be a finite positive number.")
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not (0 <= self.port <= 65535):
             raise ProxyBindError(f"Proxy port must be an integer in 0..65535, got {self.port!r}.")
         if isinstance(self.max_body_bytes, bool) or not isinstance(self.max_body_bytes, int) or self.max_body_bytes < 256:
@@ -4437,6 +4473,12 @@ class _ProxyRuntimeState:
     vision_reader: Any | None = None
     default_vision_reader: LocalVisionReader | None = None
     tool_sink_policy: ToolSinkPolicy | None = None
+    selftest_runner: Callable[[], Any] | None = None
+    doctor_runner: Callable[..., Any] | None = None
+    bug_report_builder: Callable[..., Mapping[str, Any]] | None = None
+    diagnostics_lock: threading.Lock = field(default_factory=threading.Lock)
+    diagnostics_rate_lock: threading.Lock = field(default_factory=threading.Lock)
+    diagnostics_rate_timestamps: list[float] = field(default_factory=list)
 
     def invalidate_mirrors_cache(self) -> None:
         """Immediately invalidate the in-memory `_list_live_mirrors()` TTL cache."""
@@ -4543,6 +4585,23 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+
+    def _send_redirect(
+        self,
+        status: int,
+        location: str,
+        *,
+        close_connection: bool = False,
+    ) -> None:
+        if close_connection:
+            self.close_connection = True
+        self.send_response(status)
+        self._write_security_headers()
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        if close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
 
     def _send_error_json(
         self,
@@ -4789,12 +4848,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     @staticmethod
     def _allowed_methods_for_path(route_path: str) -> str:
         if route_path in (
+            "/",
             "/health",
             "/v1/audit/recent",
             "/dashboard",
             "/v1/audit/dashboard",
             "/guide",
             "/architecture",
+            "/architecture-guide",
             "/setup",
             "/v1/control/state",
             "/v1/control/activity",
@@ -4828,6 +4889,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "/v1/control/mirrors/encrypt",
             "/v1/control/gliner/run",
             "/v1/control/desktop/request-permission",
+            "/v1/diagnostics/selftest",
+            "/v1/diagnostics/doctor",
+            "/v1/diagnostics/bug-report",
         ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
             return "POST"
         return "GET, POST"
@@ -5545,7 +5609,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "endpoint_url": chat_url,
                 "tee_verified": False,
                 "zero_cloud_egress": True,
-                "summary": "Handles local-only chat and STRICT personal, health, and finance files with 0 cloud bytes.",
+                "summary": "Handles local-only chat and STRICT personal, health, and finance files strictly on-device.",
             },
             {
                 "id": "private_ai_tee",
@@ -8469,6 +8533,213 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _resolve_diagnostics_runner(self, name: str) -> Callable[..., Any] | None:
+        if name == "selftest" and self._state.selftest_runner is not None:
+            return self._state.selftest_runner
+        if name == "doctor" and self._state.doctor_runner is not None:
+            return self._state.doctor_runner
+        if name == "bug_report" and self._state.bug_report_builder is not None:
+            return self._state.bug_report_builder
+        with _DEFAULT_DIAGNOSTICS_LOCK:
+            return _DEFAULT_DIAGNOSTICS_RUNNERS.get(name)
+
+    def _enforce_diagnostics_rate_limit(self) -> None:
+        now = time.monotonic()
+        window_s = float(self._state.config.diagnostics_rate_limit_window_s)
+        max_calls = int(self._state.config.diagnostics_rate_limit_max)
+        with self._state.diagnostics_rate_lock:
+            cutoff = now - window_s
+            recent = [ts for ts in self._state.diagnostics_rate_timestamps if ts > cutoff]
+            if len(recent) >= max_calls:
+                self._state.diagnostics_rate_timestamps = recent
+                retry_after = max(1, int(math.ceil(window_s - (now - recent[0]))))
+                raise _HttpRequestError(
+                    429,
+                    "rate_limit_error",
+                    "rate_limited",
+                    "Diagnostics rate limit exceeded; retry shortly.",
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+            recent.append(now)
+            self._state.diagnostics_rate_timestamps = recent
+
+    def _resolve_diagnostics_state_dir(self) -> Path | None:
+        if self._state.control_store.path is not None:
+            return self._state.control_store.path.parent
+        if self._state.mirrors_root is not None:
+            return self._state.mirrors_root.parent
+        return None
+
+    @staticmethod
+    def _coerce_selftest_payload(raw_res: Any) -> dict[str, Any]:
+        if isinstance(raw_res, Mapping):
+            return dict(raw_res)
+        if hasattr(raw_res, "to_dict") and callable(raw_res.to_dict):
+            data = raw_res.to_dict()
+            checks = list(data.get("checks") or ())
+            passed = sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "pass")
+            failed = int(data.get("failed_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "fail")))
+            return {
+                "ok": bool(data.get("ok", failed == 0)),
+                "schema_version": str(data.get("schema_version") or "privacy_selftest.v1"),
+                "passed": passed,
+                "failed": failed,
+                "total_checks": len(checks),
+                "duration_ms": round(float(data.get("duration_ms", 0.0)), 2),
+                "checks": [
+                    {
+                        "id": str(c.get("id") or ""),
+                        "status": str(c.get("status") or ""),
+                        "category": str(c.get("category") or "selftest"),
+                        "summary": sanitize_audit_text(str(c.get("summary") or ""), max_length=200),
+                    }
+                    for c in checks
+                    if isinstance(c, Mapping)
+                ],
+            }
+        raise ValueError("Unsupported selftest runner result.")
+
+    def _coerce_doctor_payload(self, raw_res: Any) -> dict[str, Any]:
+        if isinstance(raw_res, Mapping):
+            return dict(raw_res)
+        if hasattr(raw_res, "to_dict") and callable(raw_res.to_dict):
+            data = raw_res.to_dict()
+            checks = list(data.get("checks") or ())
+            passed = sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "pass")
+            warn = int(data.get("warn_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "warn")))
+            skipped = int(data.get("skipped_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "skipped")))
+            failed = int(data.get("failed_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "fail")))
+            return {
+                "ok": bool(data.get("ok", failed == 0)),
+                "schema_version": str(data.get("schema_version") or "privacy_doctor.v1"),
+                "passed": passed,
+                "warn": warn,
+                "skipped": skipped,
+                "failed": failed,
+                "total_checks": len(checks),
+                "duration_ms": round(float(data.get("duration_ms", 0.0)), 2),
+                "checks": [
+                    {
+                        "id": str(c.get("id") or ""),
+                        "status": str(c.get("status") or ""),
+                        "category": str(c.get("category") or "host"),
+                        "summary": self._scrub_activity_field(str(c.get("summary") or ""), max_length=200),
+                    }
+                    for c in checks
+                    if isinstance(c, Mapping)
+                ],
+            }
+        raise ValueError("Unsupported doctor runner result.")
+
+    def _handle_post_diagnostics_selftest(self) -> None:
+        runner = self._resolve_diagnostics_runner("selftest")
+        if runner is None:
+            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
+            return
+        if not self._state.diagnostics_lock.acquire(blocking=False):
+            self._send_json(409, {"ok": False, "error": "already_running"})
+            return
+        try:
+            self._enforce_diagnostics_rate_limit()
+            raw_res = runner()
+            payload = self._coerce_selftest_payload(raw_res)
+            self._send_json(200, payload)
+        except _HttpRequestError:
+            raise
+        except Exception as exc:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "error": "selftest_failed",
+                    "message": self._scrub_warning(exc),
+                },
+            )
+        finally:
+            try:
+                self._state.diagnostics_lock.release()
+            except RuntimeError:
+                pass
+
+    def _handle_post_diagnostics_doctor(self) -> None:
+        runner = self._resolve_diagnostics_runner("doctor")
+        if runner is None:
+            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
+            return
+        if not self._state.diagnostics_lock.acquire(blocking=False):
+            self._send_json(409, {"ok": False, "error": "already_running"})
+            return
+        try:
+            self._enforce_diagnostics_rate_limit()
+            state_dir = self._resolve_diagnostics_state_dir()
+            raw_res = runner(state_dir=state_dir)
+            payload = self._coerce_doctor_payload(raw_res)
+            self._send_json(200, payload)
+        except _HttpRequestError:
+            raise
+        except Exception as exc:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "error": "doctor_failed",
+                    "message": self._scrub_warning(exc),
+                },
+            )
+        finally:
+            try:
+                self._state.diagnostics_lock.release()
+            except RuntimeError:
+                pass
+
+    def _handle_post_diagnostics_bug_report(self) -> None:
+        builder = self._resolve_diagnostics_runner("bug_report")
+        if builder is None:
+            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
+            return
+        if not self._state.diagnostics_lock.acquire(blocking=False):
+            self._send_json(409, {"ok": False, "error": "already_running"})
+            return
+        try:
+            self._enforce_diagnostics_rate_limit()
+            doc_runner = self._resolve_diagnostics_runner("doctor")
+            st_runner = self._resolve_diagnostics_runner("selftest")
+            state_dir = self._resolve_diagnostics_state_dir()
+            doc_res = doc_runner(state_dir=state_dir) if doc_runner is not None else None
+            st_res = st_runner() if st_runner is not None else None
+            settings = self._state.control_store.get()
+            raw_payload = builder(
+                settings=settings,
+                doctor_report=doc_res,
+                selftest_report=st_res,
+            )
+            if not isinstance(raw_payload, Mapping) or not isinstance(raw_payload.get("markdown"), str):
+                raise ValueError("Invalid bug report payload.")
+            self._send_json(
+                200,
+                {
+                    "ok": bool(raw_payload.get("ok", True)),
+                    "markdown": str(raw_payload["markdown"]),
+                    "github_issue_url": str(raw_payload.get("github_issue_url") or ""),
+                },
+            )
+        except _HttpRequestError:
+            raise
+        except Exception as exc:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "error": "bug_report_failed",
+                    "message": self._scrub_warning(exc),
+                },
+            )
+        finally:
+            try:
+                self._state.diagnostics_lock.release()
+            except RuntimeError:
+                pass
+
     def _handle_post_gliner_run(self) -> None:
         run_fn = self._state.gliner_run_fn
         if run_fn is None:
@@ -8683,7 +8954,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
 
-                if route_path in ("/dashboard", "/v1/audit/dashboard"):
+                if route_path in ("/", "/dashboard", "/v1/audit/dashboard"):
                     entries = self._state.ledger.recent(limit=MAX_RECENT_LIMIT)
                     dash_analytics = compute_dashboard_analytics(
                         entries,
@@ -8709,23 +8980,15 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         max_events=DEFAULT_DASHBOARD_INITIAL_EVENTS,
                         analytics=dash_analytics,
                     )
+                    html_doc = _inject_architecture_guide_control_token(
+                        html_doc,
+                        live_dash_token or None,
+                    )
                     self._send_html(200, html_doc, csp=dashboard_csp_header())
                     return
 
-                if route_path in ("/guide", "/architecture", "/setup"):
-                    loaded = _load_architecture_guide_html()
-                    if loaded is None:
-                        raise _HttpRequestError(
-                            404, "not_found", "not_found", "Architecture guide not found."
-                        )
-                    html_doc, guide_csp = loaded
-                    live_token = (
-                        self._state.control_token
-                        if self._is_trusted_control_request() and self._state.control_token
-                        else None
-                    )
-                    html_doc = _inject_architecture_guide_control_token(html_doc, live_token)
-                    self._send_html(200, html_doc, csp=guide_csp, frame_options="SAMEORIGIN")
+                if route_path in ("/setup", "/guide", "/architecture", "/architecture-guide"):
+                    self._send_redirect(302, "/#setup")
                     return
 
                 if route_path == "/v1/control/state":
@@ -8797,6 +9060,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "/v1/control/mirrors/encrypt",
                     "/v1/control/gliner/run",
                     "/v1/control/desktop/request-permission",
+                    "/v1/diagnostics/selftest",
+                    "/v1/diagnostics/doctor",
+                    "/v1/diagnostics/bug-report",
                 ) or _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path):
                     raise _HttpRequestError(
                         405,
@@ -9085,6 +9351,33 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._handle_post_desktop_request_permission(payload)
                     return
 
+                if route_path == "/v1/diagnostics/selftest":
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
+                    body_consumed = True
+                    self._handle_post_diagnostics_selftest()
+                    return
+
+                if route_path == "/v1/diagnostics/doctor":
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
+                    body_consumed = True
+                    self._handle_post_diagnostics_doctor()
+                    return
+
+                if route_path == "/v1/diagnostics/bug-report":
+                    _ = self._read_guarded_control_json(
+                        allow_empty=True,
+                        require_content_type_when_empty=False,
+                    )
+                    body_consumed = True
+                    self._handle_post_diagnostics_bug_report()
+                    return
+
                 prop_match = _PROPOSAL_ACTION_PATH_RE.fullmatch(route_path)
                 if prop_match:
                     payload = self._read_guarded_control_json(allow_empty=True)
@@ -9097,12 +9390,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 if route_path in (
+                    "/",
                     "/health",
                     "/v1/audit/recent",
                     "/dashboard",
                     "/v1/audit/dashboard",
                     "/guide",
                     "/architecture",
+                    "/architecture-guide",
                     "/setup",
                     "/v1/control/state",
                     "/v1/control/activity",
@@ -11447,6 +11742,9 @@ class PrivacyProxyServer:
         expose_local_shield_originals: bool | None = None,
         vision_reader: LocalVisionReader | None = None,
         tool_sink_policy: ToolSinkPolicy | None = None,
+        selftest_runner: Callable[[], Any] | None = None,
+        doctor_runner: Callable[..., Any] | None = None,
+        bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
     ) -> None:
         cfg = config if config is not None else ProxyConfig()
         if not isinstance(cfg, ProxyConfig):
@@ -11621,6 +11919,9 @@ class PrivacyProxyServer:
             vision_reader=resolved_vision_reader,
             default_vision_reader=default_offline_vision_reader,
             tool_sink_policy=resolved_tool_sink_policy,
+            selftest_runner=selftest_runner,
+            doctor_runner=doctor_runner,
+            bug_report_builder=bug_report_builder,
         )
         self._httpd: _PrivacyThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -11765,6 +12066,7 @@ __all__ = [
     "load_bearer_token",
     "load_tee_provider_api_key",
     "parse_strict_json",
+    "register_default_diagnostics_runners",
     "resolve_preset_and_model",
     "validate_bearer_token_strength",
     "validate_bind_host",

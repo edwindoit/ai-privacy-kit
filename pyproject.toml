@@ -43,6 +43,7 @@ Documentation = "https://github.com/edwindoit/ai-privacy-kit/blob/main/README.md
 Issues = "https://github.com/edwindoit/ai-privacy-kit/issues"
 
 [project.optional-dependencies]
+recommended = ["cryptography>=42.0", "newmean-pii>=1.7"]
 encryption = ["cryptography>=42.0"]
 ner = ["newmean-pii>=1.7"]
 gliner = ["gliner>=0.2"]
@@ -56,9 +57,6 @@ include-package-data = false
 [tool.setuptools.packages.find]
 include = ["gateway*"]
 exclude = [".local*", "local_state*", "tests*"]
-
-[tool.setuptools.package-data]
-gateway = ["assets/*.html"]
 
 [tool.setuptools.exclude-package-data]
 "*" = [".local*", "*.local", "*.local.toml", "*.gguf", "*.bin"]

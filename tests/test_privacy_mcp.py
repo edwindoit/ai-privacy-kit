@@ -5396,6 +5396,151 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
             self.assertEqual(r_inf.error_code, "requires_confirmation", goal)
         self.assertEqual(wb_hits, [])
 
+    def test_wave4a_search_comms_filters_policy_enforcement_and_legacy_callback_compat(self) -> None:
+        # 1. Valid filters forwarded cleanly to kwargs-aware callback (deduplicated lowercase nets, rehydrated contact/chat)
+        captured_calls: list[dict[str, Any]] = []
+
+        def _rich_comms_fn(
+            query: str,
+            top_k: int,
+            scope: str = "work",
+            *,
+            nets: list[str] | None = None,
+            days: int | None = None,
+            contact: str | None = None,
+            chat: str | None = None,
+            since: str | None = None,
+            until: str | None = None,
+        ) -> list[dict[str, Any]]:
+            captured_calls.append(
+                {
+                    "query": query,
+                    "top_k": top_k,
+                    "scope": scope,
+                    "nets": nets,
+                    "days": days,
+                    "contact": contact,
+                    "chat": chat,
+                    "since": since,
+                    "until": until,
+                }
+            )
+            return [{"source": "slack", "snippet": "Project kickoff confirmed for Tuesday."}]
+
+        h_on_demand = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(comms_personal_mode="on_demand"),
+            comms_search_fn=_rich_comms_fn,
+        )
+        res_ok = h_on_demand.call_tool(
+            "search_comms",
+            {
+                "query": "kickoff",
+                "scope": "work",
+                "top_k": 3,
+                "nets": ["Slack", "MAIL", "slack"],
+                "days": 14,
+                "contact": "alex",
+                "chat": "#engineering",
+                "since": "2026-12-01",
+                "until": "2026-12-26T12:00:00Z",
+            },
+        )
+        self.assertTrue(res_ok.ok, res_ok.text)
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0]["nets"], ["slack", "mail"])
+        self.assertEqual(captured_calls[0]["days"], 14)
+        self.assertEqual(captured_calls[0]["contact"], "alex")
+        self.assertEqual(captured_calls[0]["chat"], "#engineering")
+        self.assertEqual(captured_calls[0]["since"], "2026-12-01")
+        self.assertEqual(captured_calls[0]["until"], "2026-12-26T12:00:00Z")
+
+        # 2. Invalid filter arguments rejected fail-closed with invalid_params
+        bad_arg_cases = (
+            {"query": "q", "nets": ["discord"]},
+            {"query": "q", "nets": []},
+            {"query": "q", "nets": "slack"},
+            {"query": "q", "days": True},
+            {"query": "q", "days": 0},
+            {"query": "q", "days": 366},
+            {"query": "q", "contact": "bad\x00contact"},
+            {"query": "q", "contact": "line1\nline2"},
+            {"query": "q", "contact": "a" * 121},
+            {"query": "q", "chat": "bad\rchat"},
+            {"query": "q", "since": "2026-99-99"},
+            {"query": "q", "since": "yesterday"},
+            {"query": "q", "until": "2026-12-01; DROP TABLE x"},
+        )
+        for bad_args in bad_arg_cases:
+            r_bad = h_on_demand.call_tool("search_comms", bad_args)
+            self.assertTrue(r_bad.is_error, f"Expected error for {bad_args!r}")
+            self.assertEqual(r_bad.error_code, "invalid_params", f"Wrong code for {bad_args!r}: {r_bad.text}")
+
+        # 3. CRITICAL SECURITY GATE: scope="work" + nets=["whatsapp"] or ["telegram"] MUST NOT bypass comms_personal_mode!
+        for personal_net in ("whatsapp", "telegram"):
+            called_off: list[Any] = []
+            h_off = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(comms_personal_mode="off"),
+                comms_search_fn=lambda q, k, scope="work", **kw: called_off.append((q, k, scope, kw)) or [],
+            )
+            r_off = h_off.call_tool(
+                "search_comms",
+                {"query": "dinner", "scope": "work", "nets": ["slack", personal_net]},
+            )
+            self.assertTrue(r_off.is_error)
+            self.assertEqual(r_off.error_code, "disabled_by_policy")
+            self.assertEqual(called_off, [])
+
+            called_ask: list[Any] = []
+            h_ask = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(comms_personal_mode="ask_first"),
+                comms_search_fn=lambda q, k, scope="work", **kw: called_ask.append((q, k, scope, kw)) or [],
+            )
+            r_ask = h_ask.call_tool(
+                "search_comms",
+                {"query": "dinner", "scope": "work", "nets": [personal_net]},
+            )
+            self.assertTrue(r_ask.is_error)
+            self.assertEqual(r_ask.error_code, "requires_confirmation")
+            self.assertEqual(called_ask, [])
+
+            # on_demand allows personal nets cleanly
+            r_allow = h_on_demand.call_tool(
+                "search_comms",
+                {"query": "dinner", "scope": "work", "nets": [personal_net]},
+            )
+            self.assertTrue(r_allow.ok, r_allow.text)
+
+        # 4. Schema hides personal nets when comms_personal_mode="off"
+        h_off_schema = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(comms_personal_mode="off"),
+            comms_search_fn=_rich_comms_fn,
+        )
+        tool_map = {t["name"]: t for t in h_off_schema.list_tools()}
+        self.assertEqual(
+            tool_map["search_comms"]["inputSchema"]["properties"]["nets"]["items"]["enum"],
+            ["slack", "mail"],
+        )
+
+        # 5. Backward compatibility with legacy 3-argument callback (query, top_k, scope)
+        legacy_calls: list[tuple[str, int, str]] = []
+
+        def _legacy_3arg_fn(query: str, top_k: int, scope: str) -> list[dict[str, Any]]:
+            legacy_calls.append((query, top_k, scope))
+            return [{"source": "mail", "snippet": "Legacy bridge hit."}]
+
+        h_legacy = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(comms_personal_mode="off"),
+            comms_search_fn=_legacy_3arg_fn,
+        )
+        r_leg1 = h_legacy.call_tool("search_comms", {"query": "invoice", "scope": "work"})
+        self.assertTrue(r_leg1.ok, r_leg1.text)
+        r_leg2 = h_legacy.call_tool(
+            "search_comms",
+            {"query": "invoice", "scope": "work", "nets": ["mail"], "days": 7, "contact": "billing"},
+        )
+        self.assertTrue(r_leg2.ok, r_leg2.text)
+        self.assertEqual(legacy_calls, [("invoice", 5, "work"), ("invoice", 5, "work")])
+
 
 if __name__ == "__main__":
     unittest.main()

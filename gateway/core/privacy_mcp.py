@@ -49,6 +49,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -218,6 +219,15 @@ _JSONRPC_INVALID_PARAMS = -32602
 _JSONRPC_INTERNAL_ERROR = -32603
 
 _VALID_COMMS_SCOPES: frozenset[str] = frozenset({"work", "personal", "all"})
+_VALID_COMMS_NETS: tuple[str, ...] = ("slack", "mail", "whatsapp", "telegram")
+_VALID_COMMS_NETS_SET: frozenset[str] = frozenset(_VALID_COMMS_NETS)
+_PERSONAL_COMMS_NETS: frozenset[str] = frozenset({"whatsapp", "telegram"})
+_MAX_COMMS_FILTER_TEXT_CHARS = 120
+_MAX_COMMS_FILTER_DATE_CHARS = 40
+_COMMS_FILTER_DATE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?$"
+)
+_COMMS_STRIP_CTRL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _VALID_TABULAR_SUFFIXES: frozenset[str] = frozenset({".csv", ".json", ".xlsx"})
 _VALID_IMAGE_SUFFIXES: frozenset[str] = frozenset({
     ".png",
@@ -1711,6 +1721,60 @@ def _inspect_callback_param_mode(
     return "none"
 
 
+def _inspect_accepted_kwargs(fn: Callable[..., Any]) -> tuple[bool, frozenset[str]]:
+    """Return `(has_var_keyword, accepted_keyword_param_names)` for a host callback."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False, frozenset()
+    has_var_kw = False
+    names: set[str] = set()
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+        elif p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            names.add(p.name)
+    return has_var_kw, frozenset(names)
+
+
+def _validate_comms_text_filter(raw: Any, field_name: str) -> str | None:
+    """Validate optional `contact`/`chat` filter: reject NUL/newlines, strip control chars, cap <=120."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string.")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError(f"{field_name} must not contain NUL bytes or newlines.")
+    cleaned = _COMMS_STRIP_CTRL_RE.sub("", raw).strip()
+    if len(cleaned) > _MAX_COMMS_FILTER_TEXT_CHARS:
+        raise ValueError(f"{field_name} must be at most {_MAX_COMMS_FILTER_TEXT_CHARS} characters.")
+    return cleaned or None
+
+
+def _validate_comms_iso_date(raw: Any, field_name: str) -> str | None:
+    """Validate optional `since`/`until` ISO date/timestamp string (YYYY-MM-DD or ISO-8601, <=40 chars)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be an ISO date or timestamp string.")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError(f"{field_name} must not contain NUL bytes or newlines.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_COMMS_FILTER_DATE_CHARS or not _COMMS_FILTER_DATE_RE.fullmatch(cleaned):
+        raise ValueError(f"{field_name} must be a valid YYYY-MM-DD or ISO-8601 timestamp (<=40 chars).")
+    parse_target = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        datetime.fromisoformat(parse_target)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid calendar date/timestamp.") from exc
+    return cleaned
+
+
 def _structured_policy_error_json(
     error_code: PolicyErrorCode,
     message: str,
@@ -2713,6 +2777,11 @@ class PrivacyMcpHandlers:
         # 1. search_comms (hidden under local-only / Maximum Privacy lockdown)
         if not local_lockdown and (not self._hide_unconfigured_tools or self._comms_search_fn is not None):
             comms_scopes = ["work"] if s.comms_personal_mode == "off" else ["work", "personal", "all"]
+            comms_nets_enum = (
+                ["slack", "mail"]
+                if s.comms_personal_mode == "off"
+                else list(_VALID_COMMS_NETS)
+            )
             comms_desc = (
                 "Search masked work/personal communications via local privacy bridge "
                 f"(comms_personal_mode={s.comms_personal_mode}; output is masked and leak-guarded)."
@@ -2736,6 +2805,37 @@ class PrivacyMcpHandlers:
                                 "minimum": 1,
                                 "maximum": 20,
                                 "default": 5,
+                            },
+                            "nets": {
+                                "type": "array",
+                                "items": {"type": "string", "enum": comms_nets_enum},
+                                "description": "Optional network filter ('slack', 'mail', 'whatsapp', 'telegram').",
+                            },
+                            "days": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 365,
+                                "description": "Optional lookback window in days (1-365).",
+                            },
+                            "contact": {
+                                "type": "string",
+                                "maxLength": _MAX_COMMS_FILTER_TEXT_CHARS,
+                                "description": "Optional contact name or handle filter.",
+                            },
+                            "chat": {
+                                "type": "string",
+                                "maxLength": _MAX_COMMS_FILTER_TEXT_CHARS,
+                                "description": "Optional channel or chat name filter.",
+                            },
+                            "since": {
+                                "type": "string",
+                                "maxLength": _MAX_COMMS_FILTER_DATE_CHARS,
+                                "description": "Optional start date/timestamp (YYYY-MM-DD or ISO-8601).",
+                            },
+                            "until": {
+                                "type": "string",
+                                "maxLength": _MAX_COMMS_FILTER_DATE_CHARS,
+                                "description": "Optional end date/timestamp (YYYY-MM-DD or ISO-8601).",
                             },
                         },
                         "required": ["query"],
@@ -3283,21 +3383,82 @@ class PrivacyMcpHandlers:
             )
         top_k = raw_top_k
 
-        if scope in ("personal", "all"):
+        # Validate optional read-only filter arguments (fail-closed)
+        nets: list[str] | None = None
+        if "nets" in args and args.get("nets") is not None:
+            raw_nets = args.get("nets")
+            if not isinstance(raw_nets, list) or not raw_nets:
+                return self._safe_policy_error(
+                    "search_comms", "connector", "invalid_params",
+                    "nets must be a non-empty list of network names ('slack', 'mail', 'whatsapp', 'telegram').",
+                    "Pass nets as a list of supported network names.",
+                    settings=settings, collector=collector,
+                )
+            dedup_nets: list[str] = []
+            seen_nets: set[str] = set()
+            for item in raw_nets:
+                if not isinstance(item, str):
+                    return self._safe_policy_error(
+                        "search_comms", "connector", "invalid_params",
+                        "nets entries must be strings.",
+                        "Use only 'slack', 'mail', 'whatsapp', or 'telegram'.",
+                        settings=settings, collector=collector,
+                    )
+                norm_net = item.strip().lower()
+                if norm_net not in _VALID_COMMS_NETS_SET:
+                    return self._safe_policy_error(
+                        "search_comms", "connector", "invalid_params",
+                        "Invalid network name in nets; expected 'slack', 'mail', 'whatsapp', or 'telegram'.",
+                        "Use only supported network names in nets.",
+                        settings=settings, collector=collector,
+                    )
+                if norm_net not in seen_nets:
+                    seen_nets.add(norm_net)
+                    dedup_nets.append(norm_net)
+            nets = dedup_nets
+
+        days: int | None = None
+        if "days" in args and args.get("days") is not None:
+            raw_days = args.get("days")
+            if isinstance(raw_days, bool) or not isinstance(raw_days, int) or not (1 <= raw_days <= 365):
+                return self._safe_policy_error(
+                    "search_comms", "connector", "invalid_params",
+                    "days must be an integer between 1 and 365.",
+                    "Pass days as an integer in 1..365.",
+                    settings=settings, collector=collector,
+                )
+            days = raw_days
+
+        try:
+            contact = _validate_comms_text_filter(args.get("contact"), "contact")
+            chat = _validate_comms_text_filter(args.get("chat"), "chat")
+            since = _validate_comms_iso_date(args.get("since"), "since")
+            until = _validate_comms_iso_date(args.get("until"), "until")
+        except ValueError as exc:
+            return self._safe_policy_error(
+                "search_comms", "connector", "invalid_params",
+                str(exc),
+                "Provide valid read-only filter arguments.",
+                settings=settings, collector=collector,
+            )
+
+        requests_personal_net = bool(nets and any(n in _PERSONAL_COMMS_NETS for n in nets))
+        if scope in ("personal", "all") or requests_personal_net:
             if settings.comms_personal_mode == "off":
                 return self._safe_policy_error(
                     "search_comms", "connector", "disabled_by_policy",
                     "Personal comms search is disabled by policy (comms_personal_mode='off').",
-                    "Use scope='work' or enable comms_personal_mode in Privacy Control Center.",
-                    settings=settings, collector=collector, extra={"scope": scope},
+                    "Use scope='work' with work networks ('slack', 'mail') or enable comms_personal_mode in Privacy Control Center.",
+                    settings=settings, collector=collector,
+                    extra={"scope": scope, **({"nets": list(nets)} if nets else {})},
                 )
             if settings.comms_personal_mode == "ask_first":
                 return self._safe_policy_error(
                     "search_comms", "connector", "requires_confirmation",
                     f"Searching comms with scope='{scope}' requires explicit user confirmation (comms_personal_mode='ask_first').",
-                    "Ask the user to confirm personal comms access or query scope='work'.",
+                    "Ask the user to confirm personal comms access or query scope='work' with work networks only.",
                     settings=settings, collector=collector,
-                    extra={"scope": scope, "requires_confirmation": True},
+                    extra={"scope": scope, "requires_confirmation": True, **({"nets": list(nets)} if nets else {})},
                 )
 
         if self._comms_search_fn is None:
@@ -3309,13 +3470,37 @@ class PrivacyMcpHandlers:
             )
 
         local_q = self._rehydrate_local_str(query, settings)
+        local_contact = self._rehydrate_local_str(contact, settings) if contact is not None else None
+        local_chat = self._rehydrate_local_str(chat, settings) if chat is not None else None
+
+        filter_kwargs: dict[str, Any] = {}
+        if nets is not None:
+            filter_kwargs["nets"] = list(nets)
+        if days is not None:
+            filter_kwargs["days"] = days
+        if local_contact is not None:
+            filter_kwargs["contact"] = local_contact
+        if local_chat is not None:
+            filter_kwargs["chat"] = local_chat
+        if since is not None:
+            filter_kwargs["since"] = since
+        if until is not None:
+            filter_kwargs["until"] = until
+
+        has_var_kw, accepted_kw = _inspect_accepted_kwargs(self._comms_search_fn)
+        forwarded_kwargs = (
+            filter_kwargs
+            if has_var_kw
+            else {k: v for k, v in filter_kwargs.items() if k in accepted_kw}
+        )
+
         scope_mode = _inspect_callback_param_mode(self._comms_search_fn, "scope", 3)
         try:
             if scope_mode == "kw":
-                raw_hits = self._comms_search_fn(local_q, top_k, scope=scope)
+                raw_hits = self._comms_search_fn(local_q, top_k, scope=scope, **forwarded_kwargs)
             elif scope_mode == "pos":
-                raw_hits = self._comms_search_fn(local_q, top_k, scope)
-            elif scope != "work" or settings.comms_personal_mode != "on_demand":
+                raw_hits = self._comms_search_fn(local_q, top_k, scope, **forwarded_kwargs)
+            elif scope != "work" or requests_personal_net or settings.comms_personal_mode != "on_demand":
                 return self._safe_policy_error(
                     "search_comms", "connector", "disabled_by_policy",
                     "comms_search_fn does not accept the required 'scope' restriction parameter.",
@@ -3323,7 +3508,7 @@ class PrivacyMcpHandlers:
                     settings=settings, collector=collector,
                 )
             else:
-                raw_hits = self._comms_search_fn(local_q, top_k)
+                raw_hits = self._comms_search_fn(local_q, top_k, **forwarded_kwargs)
         except Exception as exc:
             return self._safe_policy_error(
                 "search_comms", "connector", "disabled_by_policy",

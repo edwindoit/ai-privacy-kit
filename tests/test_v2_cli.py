@@ -3060,6 +3060,113 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             self.assertEqual(rc_show2, 0)
             self.assertEqual(json.loads(out_show2)["tee_trust_level"], "provider_declared_tee")
 
+    def test_wave4a_setup_cli_and_loopback_auto_detect_zero_external_calls(self) -> None:
+        from gateway.core.control_center import ControlCenterStore
+        from gateway.core.diagnostics import DiagnosticCheck, DoctorReport, SelftestReport
+
+        # 1. detect_local_and_tee_endpoints probes only 127.0.0.1 ports and closes sockets cleanly
+        probed_addrs: list[tuple[str, int]] = []
+        closed_ports: list[int] = []
+
+        class _FakeSocket:
+            def __init__(self, port: int) -> None:
+                self._port = port
+
+            def close(self) -> None:
+                closed_ports.append(self._port)
+
+        def _fake_connector(addr: tuple[str, int], timeout: float) -> Any:
+            probed_addrs.append(addr)
+            host, port = addr
+            self.assertEqual(host, "127.0.0.1")
+            self.assertLessEqual(timeout, 1.0)
+            if port in (11434, 3301):
+                return _FakeSocket(port)
+            raise OSError("connection refused")
+
+        detected = v2_cli.detect_local_and_tee_endpoints(connector=_fake_connector)
+        self.assertEqual([p for _, p in probed_addrs], [11434, 1234, 8080, 8788, 3301])
+        self.assertEqual(closed_ports, [11434, 3301])
+        self.assertEqual([d["id"] for d in detected], ["ollama", "tee_proxy"])
+        self.assertEqual(detected[0]["base_url"], "http://127.0.0.1:11434")
+        self.assertEqual(detected[1]["base_url"], "http://127.0.0.1:3301/v1")
+
+        # 2. `privacy-kit setup --yes --no-open --no-service --json` creates 0600 settings idempotently
+        #    and runs doctor + selftest without invoking launchctl or /usr/bin/open!
+        fake_doc = DoctorReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(id="python-runtime", status="pass", category="host", summary="Python OK"),
+            ),
+            failed_count=0,
+            warn_count=0,
+            skipped_count=0,
+            duration_ms=11.0,
+        )
+        fake_st = SelftestReport(
+            ok=True,
+            checks=(
+                DiagnosticCheck(id="outbound_raw_and_encoded_leaks", status="pass", category="selftest", summary="OK"),
+            ),
+            failed_count=0,
+            duration_ms=9.5,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="apk-setup-cli-") as td:
+            root = Path(td)
+            settings_path = root / "state" / "control-center.json"
+            mirrors_root = root / "mirrors"
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=detected),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=fake_doc) as m_doc,
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=fake_st) as m_st,
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+            ):
+                rc1, out1, err1 = self._run_cli([
+                    "setup",
+                    "--yes",
+                    "--no-open",
+                    "--no-service",
+                    "--port", "8791",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--json",
+                ])
+                self.assertEqual(rc1, 0, err1)
+                data1 = json.loads(out1)
+                self.assertTrue(data1["ok"])
+                self.assertEqual(data1["settings_action"], "created")
+                self.assertFalse(data1["service_installed"])
+                self.assertFalse(data1["browser_opened"])
+                self.assertEqual(data1["urls"]["dashboard"], "http://127.0.0.1:8791/")
+                self.assertEqual(data1["urls"]["setup"], "http://127.0.0.1:8791/#setup")
+                self.assertEqual(data1["doctor"]["passed"], 1)
+                self.assertEqual(data1["selftest"]["passed"], 1)
+                self.assertEqual(len(data1["detected_endpoints"]), 2)
+                self.assertEqual(m_doc.call_count, 1)
+                self.assertEqual(m_st.call_count, 1)
+
+                # File permissions strictly 0600, pre-filled with detected Ollama + TEE endpoints
+                self.assertTrue(settings_path.is_file())
+                self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
+                saved = ControlCenterStore(settings_path).get()
+                self.assertEqual(saved.local_chat_url, "http://127.0.0.1:11434")
+                self.assertEqual(saved.tee_proxy_url, "http://127.0.0.1:3301/v1")
+
+                # Re-running setup preserves existing settings cleanly
+                rc2, out2, err2 = self._run_cli([
+                    "setup",
+                    "--yes",
+                    "--no-open",
+                    "--no-service",
+                    "--settings-path", str(settings_path),
+                    "--mirrors-root", str(mirrors_root),
+                    "--json",
+                ])
+                self.assertEqual(rc2, 0, err2)
+                data2 = json.loads(out2)
+                self.assertEqual(data2["settings_action"], "kept_existing")
+
 
 if __name__ == "__main__":
     unittest.main()

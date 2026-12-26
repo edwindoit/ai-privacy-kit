@@ -54,10 +54,13 @@ from .core.control_center import (
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    DEFAULT_DESKTOP_BLOCKED_APPS,
     EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
+    MAX_BROWSER_BLOCKED_DOMAINS,
     MAX_CUSTOM_STRIP_TERMS,
     MAX_DESKTOP_ALLOWED_APPS,
+    MAX_DESKTOP_BLOCKED_APPS,
     MAX_EXTRA_SYSTEM_PROMPT_CHARS,
     MAX_MIRROR_STRICT_ALLOWLIST,
     MAX_SANDBOX_MAX_WALL_SECONDS,
@@ -65,6 +68,7 @@ from .core.control_center import (
     MIN_SANDBOX_MAX_WALL_SECONDS,
     MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
     TUNABLE_ENTITY_LABELS,
+    VALID_BROWSER_DESKTOP_ACCESS_MODES,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
     VALID_DEFAULT_ENGINES,
@@ -103,6 +107,8 @@ from .core.diagnostics import (
     format_selftest_report,
     run_environment_doctor,
     run_proxy_selftest,
+    sanitize_doctor_report_for_api,
+    sanitize_selftest_report_for_api,
 )
 from .core.launcher import (
     DEFAULT_LAUNCHAGENT_LABEL,
@@ -113,6 +119,7 @@ from .core.launcher import (
     get_background_service_status,
     install_background_service,
     uninstall_background_service,
+    validate_service_port,
     write_launchagent_plist as _launcher_write_launchagent_plist,
 )
 from .core.proxy import (
@@ -153,6 +160,14 @@ DEFAULT_LOCAL_LLM_PROBE_TARGETS: tuple[tuple[str, str], ...] = (
     ("Ollama", "http://127.0.0.1:11434"),
     ("LM Studio", "http://127.0.0.1:1234"),
 )
+DEFAULT_LOOPBACK_SETUP_TARGETS: tuple[tuple[str, str, int, str, str], ...] = (
+    ("ollama", "Ollama", 11434, "http://127.0.0.1:11434", "local_llm"),
+    ("lm_studio", "LM Studio", 1234, "http://127.0.0.1:1234", "local_llm"),
+    ("llama_server", "llama-server / MLX", 8080, "http://127.0.0.1:8080", "local_llm"),
+    ("local_vision", "Local Vision", 8788, "http://127.0.0.1:8788", "local_vision"),
+    ("tee_proxy", "Tinfoil / Maple TEE proxy", 3301, "http://127.0.0.1:3301/v1", "tee_proxy"),
+)
+DEFAULT_SETUP_PROBE_TIMEOUT_S = 0.25
 DEFAULT_LLM_PROBE_TIMEOUT_S = 0.4
 MAX_PROBE_RESPONSE_BYTES = 64 * 1024
 
@@ -175,6 +190,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "selftest",
     "serve",
     "service",
+    "setup",
     "audit",
     "dashboard",
     "mirror",
@@ -1176,6 +1192,41 @@ def _read_text_input(
 
 def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Attach v2 privacy gateway subcommands to a parent `argparse` subparsers group."""
+    stp = sub.add_parser(
+        "setup",
+        help="60-second setup: detect local/TEE endpoints, init 0600 config, and run doctor + selftest.",
+    )
+    stp.add_argument("--yes", "-y", action="store_true", help="Run non-interactively with safe defaults.")
+    stp.add_argument("--no-open", action="store_true", help="Do not open the dashboard URL in a browser.")
+    stp.add_argument("--no-service", action="store_true", help="Do not install or start the background service.")
+    stp.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PROXY_PORT,
+        help=f"Loopback dashboard/proxy port (default: {DEFAULT_PROXY_PORT}).",
+    )
+    stp.add_argument(
+        "--settings-path",
+        default=None,
+        help="Path to 0600 Control Center JSON (or ':memory:' for ephemeral setup).",
+    )
+    stp.add_argument(
+        "--mirrors-root",
+        default=None,
+        help="Base directory for onboarded masked mirrors.",
+    )
+    stp.add_argument(
+        "--state-dir",
+        default=None,
+        help="State directory to inspect read-only during doctor checks.",
+    )
+    stp.add_argument(
+        "--skip-sandbox",
+        action="store_true",
+        help="Skip live Wall 3 OS sandbox probes during doctor checks.",
+    )
+    stp.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+
     r = sub.add_parser(
         "route",
         help="Dry-run local privacy tier routing with zero network calls.",
@@ -2613,6 +2664,41 @@ def _probe_loopback_llm_url(base_url: str, *, timeout_s: float = DEFAULT_LLM_PRO
     return models
 
 
+def detect_local_and_tee_endpoints(
+    *,
+    timeout_s: float = DEFAULT_SETUP_PROBE_TIMEOUT_S,
+    targets: Sequence[tuple[str, str, int, str, str]] | None = None,
+    connector: Callable[[tuple[str, int], float], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Silently probe loopback 127.0.0.1 TCP ports for local LLM, vision, and TEE proxies (0 external calls)."""
+    probe_targets = DEFAULT_LOOPBACK_SETUP_TARGETS if targets is None else targets
+    eff_timeout = max(0.05, min(float(timeout_s), 2.0))
+    connect_fn = connector if connector is not None else socket.create_connection
+    detected: list[dict[str, Any]] = []
+    for ep_id, name, port, base_url, kind in probe_targets:
+        try:
+            sock = connect_fn(("127.0.0.1", int(port)), eff_timeout)
+        except OSError:
+            continue
+        try:
+            close_fn = getattr(sock, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except OSError:
+            pass
+        detected.append(
+            {
+                "id": ep_id,
+                "name": name,
+                "port": int(port),
+                "base_url": base_url,
+                "kind": kind,
+                "reachable": True,
+            }
+        )
+    return detected
+
+
 def detect_local_llm_servers(
     *,
     timeout_s: float = DEFAULT_LLM_PROBE_TIMEOUT_S,
@@ -3815,11 +3901,22 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "allowed": list(VALID_BROWSER_INTERACTION_MODES),
             "description": "Optional Local Add-on browser automation mode (default 'off').",
         },
+        "browser_desktop_access_mode": {
+            "type": "string",
+            "allowed": list(VALID_BROWSER_DESKTOP_ACCESS_MODES),
+            "description": "Access control mode for browser and desktop tools ('ask_first', 'blocklist', 'allowlist_only').",
+        },
         "browser_allowed_domains": {
             "type": "array",
             "items_type": "string",
             "max_items": 100,
             "description": "Allowlisted domains for browser automation (required for Lane 3).",
+        },
+        "browser_blocked_domains": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_BROWSER_BLOCKED_DOMAINS,
+            "description": "Blocked domains for browser automation (max 200 entries).",
         },
         "desktop_control_mode": {
             "type": "string",
@@ -3832,9 +3929,19 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "max_items": MAX_DESKTOP_ALLOWED_APPS,
             "description": "Allowlisted non-sensitive desktop apps (sensitive system apps are permanently blocked).",
         },
+        "desktop_blocked_apps": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_DESKTOP_BLOCKED_APPS,
+            "description": "Editable blocklist of desktop apps (defaults to password managers and system apps).",
+        },
         "gliner_auto_learn_enabled": {
             "type": "boolean",
             "description": "Enable scheduled local GLiNER entity-masker auto-learning.",
+        },
+        "newmean_pii_enabled": {
+            "type": "boolean",
+            "description": "Enable optional local 11 MB newmean-pii name detector (built-in rules remain always on).",
         },
     }
     return specs
@@ -4343,6 +4450,132 @@ def _run_config(args: argparse.Namespace) -> int:
     raise ContractValidationError(f"Unsupported config action: {action!r}.")
 
 
+def _run_setup(args: argparse.Namespace) -> int:
+    from .core.masked_mirror import has_plaintext_pseudonym_maps  # noqa: PLC0415
+
+    port = validate_service_port(int(getattr(args, "port", DEFAULT_PROXY_PORT)))
+    as_json = bool(getattr(args, "json", False))
+    settings_path = resolve_control_settings_path(getattr(args, "settings_path", None))
+    mirrors_root = _resolve_mirrors_root(getattr(args, "mirrors_root", None))
+
+    detected = detect_local_and_tee_endpoints()
+    detected_llm = next((d for d in detected if d["kind"] == "local_llm"), None)
+    detected_vision = next((d for d in detected if d["kind"] == "local_vision"), None)
+    detected_tee = next((d for d in detected if d["kind"] == "tee_proxy"), None)
+
+    if settings_path is None:
+        enc_default = bool(is_pseudonym_encryption_available()) and not has_plaintext_pseudonym_maps(mirrors_root)
+        effective_settings = ControlCenterSettings(encrypt_pseudonym_maps=enc_default)
+        settings_action = "ephemeral"
+        eff_state_dir = getattr(args, "state_dir", None)
+    else:
+        settings_existed = False
+        try:
+            st = os.lstat(settings_path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise TelemetrySecurityError(
+                    f"Refusing symlink or non-regular control center settings path: {settings_path}"
+                )
+            settings_existed = True
+        except FileNotFoundError:
+            settings_existed = False
+        except OSError as exc:
+            raise TelemetrySecurityError(
+                f"Refusing to inspect settings path {settings_path}: {exc}"
+            ) from exc
+
+        if settings_existed:
+            store = ControlCenterStore(path=settings_path)
+            effective_settings = store.get()
+            settings_action = "kept_existing"
+        else:
+            enc_default = bool(is_pseudonym_encryption_available()) and not has_plaintext_pseudonym_maps(mirrors_root)
+            patch: dict[str, Any] = {}
+            if detected_llm is not None:
+                patch["local_chat_url"] = str(detected_llm["base_url"])
+            if detected_vision is not None:
+                patch["local_vision_url"] = str(detected_vision["base_url"])
+            if detected_tee is not None:
+                patch["tee_proxy_url"] = str(detected_tee["base_url"])
+            store = ControlCenterStore(
+                path=settings_path,
+                defaults=ControlCenterSettings(encrypt_pseudonym_maps=enc_default),
+            )
+            effective_settings = store.update(patch)
+            settings_action = "created"
+
+        raw_state_dir = getattr(args, "state_dir", None)
+        if raw_state_dir is not None:
+            eff_state_dir = raw_state_dir
+        elif settings_path != default_control_settings_path():
+            eff_state_dir = settings_path.parent
+        else:
+            eff_state_dir = None
+
+    doctor_report = run_environment_doctor(
+        state_dir=eff_state_dir,
+        skip_sandbox=bool(getattr(args, "skip_sandbox", False)),
+    )
+    selftest_report = run_proxy_selftest()
+    doctor_summary = sanitize_doctor_report_for_api(doctor_report)
+    selftest_summary = sanitize_selftest_report_for_api(selftest_report)
+
+    dashboard_url = f"http://{DEFAULT_PROXY_HOST}:{port}/"
+    setup_url = f"http://{DEFAULT_PROXY_HOST}:{port}/#setup"
+    overall_ok = bool(doctor_report.ok and selftest_report.ok)
+    next_steps = [
+        f"Start background service: privacy-kit service install --port {port}",
+        f"Open Privacy Shield setup: {setup_url}",
+        "Onboard a folder: privacy-kit mirror onboard <dir>",
+    ]
+
+    payload: dict[str, Any] = {
+        "ok": overall_ok,
+        "settings_action": settings_action,
+        "default_engine": effective_settings.default_engine,
+        "encrypt_pseudonym_maps": bool(effective_settings.encrypt_pseudonym_maps),
+        "detected_endpoints": detected,
+        "doctor": doctor_summary,
+        "selftest": selftest_summary,
+        "service_installed": False,
+        "browser_opened": False,
+        "urls": {
+            "dashboard": dashboard_url,
+            "setup": setup_url,
+        },
+        "next_steps": next_steps,
+    }
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print("Privacy Shield — 60-Second Setup")
+        if detected:
+            names = ", ".join(f"{d['name']} ({d['base_url']})" for d in detected)
+            print(f"  Local / TEE detected: {names}")
+        else:
+            print("  Local / TEE detected: none on 127.0.0.1 (optional — Masked Frontier works out of the box)")
+        print(
+            f"  Settings ({settings_action}): engine={effective_settings.default_engine}, "
+            f"encrypt_pseudonym_maps={effective_settings.encrypt_pseudonym_maps}"
+        )
+        print(
+            f"  Doctor:   {'PASS' if doctor_report.ok else 'FAIL'} "
+            f"({doctor_summary['passed']} passed, {doctor_summary['warn']} warn, "
+            f"{doctor_summary['skipped']} skipped, {doctor_summary['failed']} failed)"
+        )
+        print(
+            f"  Selftest: {'PASS' if selftest_report.ok else 'FAIL'} "
+            f"({selftest_summary['passed']}/{selftest_summary['total_checks']} passed, "
+            f"{selftest_summary['failed']} failed)"
+        )
+        print()
+        print("Next steps:")
+        for idx, step in enumerate(next_steps, start=1):
+            print(f"  {idx}. {step}")
+    return 0 if overall_ok else 1
+
+
 def _run_selftest(args: argparse.Namespace) -> int:
     report = run_proxy_selftest()
     if bool(getattr(args, "json", False)):
@@ -4410,6 +4643,8 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     if cmd not in V2_COMMANDS:
         return None
     try:
+        if cmd == "setup":
+            return _run_setup(args)
         if cmd == "config":
             return _run_config(args)
         if cmd == "selftest":
@@ -4459,7 +4694,10 @@ def build_v2_parser() -> argparse.ArgumentParser:
     """Build a standalone parser exposing all v2 privacy, mirror, and proxy subcommands."""
     parser = argparse.ArgumentParser(
         prog="privacy-kit",
-        description="Local-first privacy router, Airlock, Masked Mirror, Schema SQL, and proxy CLI.",
+        description=(
+            "Privacy Shield CLI — core commands: setup, serve, mirror, mcp, doctor, "
+            "selftest, service, proposals, config, init."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
     register_v2_subparsers(sub)
@@ -4487,6 +4725,7 @@ __all__ = [
     "DEFAULT_LOCAL_LLM_PROBE_TARGETS",
     "DEFAULT_LOCAL_LLM_URL",
     "DEFAULT_LOCAL_MODEL",
+    "DEFAULT_LOOPBACK_SETUP_TARGETS",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_MAX_COST_USD",
     "DEFAULT_MAX_PARALLEL_CALLS",
@@ -4494,6 +4733,7 @@ __all__ = [
     "DEFAULT_PROPOSALS_RELPATH",
     "DEFAULT_RERANK_MODEL",
     "DEFAULT_RERANK_URL",
+    "DEFAULT_SETUP_PROBE_TIMEOUT_S",
     "MAX_CLI_INPUT_BYTES",
     "MAX_TABULAR_FILE_BYTES",
     "MAX_TABULAR_ROWS",
@@ -4519,6 +4759,7 @@ __all__ = [
     "default_control_settings_path",
     "default_mirrors_root",
     "default_proposals_dir",
+    "detect_local_and_tee_endpoints",
     "detect_local_llm_servers",
     "dispatch_v2_command",
     "load_runtime_config",
