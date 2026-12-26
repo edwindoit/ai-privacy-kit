@@ -1396,7 +1396,7 @@ def run_proxy_selftest(
             )
 
             # --------------------------------------------------------------
-            # Check 6: multi_turn_tool_result_leak (Edwin's Addendum #1)
+            # Check 6: multi_turn_tool_result_leak
             # --------------------------------------------------------------
             def _check_multi_turn_tool_result() -> tuple[list[str], str]:
                 failures: list[str] = []
@@ -2216,7 +2216,7 @@ def run_environment_doctor(
         )
 
     # ------------------------------------------------------------------
-    # 3. Restore-map & seed encryption status (Edwin's Addendum #2)
+    # 3. Restore-map & seed encryption status
     # ------------------------------------------------------------------
     t0 = time.monotonic()
     enc_cap = detect_pseudonym_encryption_capability()
@@ -3070,7 +3070,7 @@ def _run_wall3_sandbox_probes(
             require_eperm_marker=True,
         )
 
-        # --- Blocked Probe 12: clipboard-pasteboard (Edwin's Addendum #2) ---
+        # --- Blocked Probe 12: clipboard-pasteboard ---
         t0 = time.monotonic()
         if platform_name != "darwin":
             results.append(
