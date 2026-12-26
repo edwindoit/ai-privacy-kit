@@ -125,6 +125,7 @@ from .core.launcher import (
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
+    MAX_CONTROL_CORS_ORIGINS,
     MultiTierDispatcher,
     PrivacyProxyServer,
     ProxyConfig,
@@ -132,6 +133,7 @@ from .core.proxy import (
     UpstreamEndpoint,
     UpstreamRequest,
     UpstreamResult,
+    validate_cors_origin,
 )
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
@@ -529,6 +531,7 @@ class V2RuntimeConfig:
     proxy_host: str = DEFAULT_PROXY_HOST
     proxy_port: int = DEFAULT_PROXY_PORT
     allow_tailscale_bind: bool = False
+    control_cors_allowed_origins: tuple[str, ...] = ()
     token_file: Path | None = None
     token_env_var: str | None = None
     default_preset: Preset = Preset.AUTO
@@ -558,6 +561,24 @@ class V2RuntimeConfig:
             object.__setattr__(self, "mirrors_root", Path(self.mirrors_root))
         if self.token_file is not None and not isinstance(self.token_file, Path):
             object.__setattr__(self, "token_file", Path(self.token_file))
+        if isinstance(self.control_cors_allowed_origins, (str, bytes)) or not isinstance(
+            self.control_cors_allowed_origins, (tuple, list)
+        ):
+            raise ContractValidationError(
+                "control_cors_allowed_origins must be a tuple or list of origin strings."
+            )
+        deduped_cors: list[str] = []
+        seen_cors: set[str] = set()
+        for raw_origin in self.control_cors_allowed_origins:
+            norm_origin = validate_cors_origin(raw_origin)
+            if norm_origin not in seen_cors:
+                seen_cors.add(norm_origin)
+                deduped_cors.append(norm_origin)
+                if len(deduped_cors) > MAX_CONTROL_CORS_ORIGINS:
+                    raise ContractValidationError(
+                        f"control_cors_allowed_origins supports at most {MAX_CONTROL_CORS_ORIGINS} entries."
+                    )
+        object.__setattr__(self, "control_cors_allowed_origins", tuple(deduped_cors))
 
 
 def load_runtime_config(
@@ -656,6 +677,10 @@ def load_runtime_config(
         name="AI_PRIVACY_KIT_PROXY_PORT",
     )
     allow_tailscale = _parse_bool_env(source.get("AI_PRIVACY_KIT_ALLOW_TAILSCALE"), default=False)
+    cors_origins_raw = (source.get("AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS") or "").strip()
+    control_cors_allowed_origins = tuple(
+        origin.strip() for origin in cors_origins_raw.split(",") if origin.strip()
+    )
     token_file_raw = (source.get("AI_PRIVACY_KIT_TOKEN_FILE") or "").strip()
     token_file = Path(token_file_raw).expanduser() if token_file_raw else None
     token_env_var = (source.get("AI_PRIVACY_KIT_TOKEN_ENV") or "").strip() or None
@@ -693,6 +718,7 @@ def load_runtime_config(
         proxy_host=proxy_host,
         proxy_port=proxy_port,
         allow_tailscale_bind=allow_tailscale,
+        control_cors_allowed_origins=control_cors_allowed_origins,
         token_file=token_file,
         token_env_var=token_env_var,
         default_preset=default_preset,
@@ -834,6 +860,7 @@ def build_default_proxy_server(
         host=cfg.proxy_host,
         port=cfg.proxy_port,
         allow_tailscale_bind=cfg.allow_tailscale_bind,
+        control_cors_allowed_origins=cfg.control_cors_allowed_origins,
         token_file=cfg.token_file,
         token_env_var=cfg.token_env_var,
         default_preset=cfg.default_preset,
@@ -1354,6 +1381,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         "--allow-tailscale",
         action="store_true",
         help="Opt in to Tailscale CGNAT bind (requires 0600 --token-file or --token-env).",
+    )
+    sv.add_argument(
+        "--control-cors-origin",
+        action="append",
+        default=None,
+        dest="control_cors_origins",
+        help=(
+            "Opt-in exact CORS origin strictly for /v1/control/state and /v1/control/settings "
+            "(repeatable; defaults to AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS or empty/disabled)."
+        ),
     )
     sv.add_argument("--token-file", default=None, help="Path to 0600 bearer token file.")
     sv.add_argument("--token-env", default=None, help="Environment variable holding bearer token.")
@@ -2090,11 +2127,18 @@ def _run_serve(args: argparse.Namespace) -> int:
     )
     token_file = Path(args.token_file).expanduser() if args.token_file else base_cfg.token_file
     token_env = args.token_env if args.token_env is not None else base_cfg.token_env_var
+    cli_cors_origins = getattr(args, "control_cors_origins", None)
+    control_cors_origins = (
+        tuple(cli_cors_origins)
+        if cli_cors_origins is not None
+        else base_cfg.control_cors_allowed_origins
+    )
 
     proxy_cfg = ProxyConfig(
         host=host,
         port=port,
         allow_tailscale_bind=allow_tailscale,
+        control_cors_allowed_origins=control_cors_origins,
         token_file=token_file,
         token_env_var=token_env,
         default_preset=preset,
@@ -2112,6 +2156,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         proxy_host=host,
         proxy_port=port,
         allow_tailscale_bind=allow_tailscale,
+        control_cors_allowed_origins=proxy_cfg.control_cors_allowed_origins,
         token_file=token_file,
         token_env_var=token_env,
         default_preset=preset,
@@ -2128,6 +2173,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         "port": server.port,
         "bind_mode": server.bind_mode,
         "auth_required": server.auth_required,
+        "control_cors_allowed_origins": list(proxy_cfg.control_cors_allowed_origins),
         "local_available": server._state.availability.local_available,
         "local_fast": server._state.availability.local_fast,
         "local_url": runtime_cfg.local_url,

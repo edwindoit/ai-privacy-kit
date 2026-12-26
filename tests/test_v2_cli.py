@@ -3167,6 +3167,84 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 data2 = json.loads(out2)
                 self.assertEqual(data2["settings_action"], "kept_existing")
 
+    def test_serve_control_cors_origin_flag_and_env_var(self) -> None:
+        # 1. Default runtime config keeps control_cors_allowed_origins empty (fail-closed)
+        default_cfg = v2_cli.load_runtime_config(env={})
+        self.assertEqual(default_cfg.control_cors_allowed_origins, ())
+
+        # 2. Env var AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS loads, lowercases, and deduplicates
+        env_cfg = v2_cli.load_runtime_config(
+            env={"AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS": "T3CODE://APP, http://localhost:5173, t3code://app"}
+        )
+        self.assertEqual(
+            env_cfg.control_cors_allowed_origins,
+            ("t3code://app", "http://localhost:5173"),
+        )
+
+        # 3. Repeatable --control-cors-origin flag on `serve --check-only --json`
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "cors_cli_audit.v2.jsonl"
+            out_flag = io.StringIO()
+            with redirect_stdout(out_flag):
+                rc_flag = v2_cli.main([
+                    "serve",
+                    "--audit-log",
+                    str(ledger_path),
+                    "--settings-path",
+                    ":memory:",
+                    "--control-cors-origin",
+                    "t3code://app",
+                    "--control-cors-origin",
+                    "http://localhost:5173",
+                    "--check-only",
+                    "--json",
+                ])
+            self.assertEqual(rc_flag, 0)
+            summary = json.loads(out_flag.getvalue())
+            self.assertEqual(
+                summary["control_cors_allowed_origins"],
+                ["t3code://app", "http://localhost:5173"],
+            )
+
+            # 4. Env var propagates through `serve --check-only --json` when flag omitted
+            out_env = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"AI_PRIVACY_KIT_CONTROL_CORS_ORIGINS": "t3code://app,http://127.0.0.1:5173"},
+            ):
+                with redirect_stdout(out_env):
+                    rc_env = v2_cli.main([
+                        "serve",
+                        "--audit-log",
+                        str(ledger_path),
+                        "--settings-path",
+                        ":memory:",
+                        "--check-only",
+                        "--json",
+                    ])
+            self.assertEqual(rc_env, 0)
+            summary_env = json.loads(out_env.getvalue())
+            self.assertEqual(
+                summary_env["control_cors_allowed_origins"],
+                ["t3code://app", "http://127.0.0.1:5173"],
+            )
+
+            # 5. Unsafe CORS origins fail closed with exit code 2
+            for bad_origin in ("*", "null", "https://evil.com", "javascript://app"):
+                err_bad = io.StringIO()
+                with redirect_stderr(err_bad):
+                    rc_bad = v2_cli.main([
+                        "serve",
+                        "--audit-log",
+                        str(ledger_path),
+                        "--settings-path",
+                        ":memory:",
+                        "--control-cors-origin",
+                        bad_origin,
+                        "--check-only",
+                    ])
+                self.assertEqual(rc_bad, 2, f"Expected exit 2 for --control-cors-origin {bad_origin!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

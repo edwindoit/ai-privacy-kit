@@ -2124,6 +2124,164 @@ def validate_host_header(
     return False
 
 
+MAX_CONTROL_CORS_ORIGINS = 16
+_MAX_CORS_ORIGIN_LEN = 256
+_CONTROL_CORS_ALLOWED_METHODS: Mapping[str, str] = {
+    "/v1/control/state": "GET, OPTIONS",
+    "/v1/control/settings": "POST, OPTIONS",
+}
+_CONTROL_CORS_ALLOW_HEADERS = "Content-Type, X-Privacy-Control-Token"
+_CONTROL_CORS_MAX_AGE = "600"
+_CORS_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
+_CORS_CUSTOM_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
+)
+_FORBIDDEN_CORS_SCHEMES: frozenset[str] = frozenset({
+    "javascript",
+    "data",
+    "vbscript",
+    "file",
+    "blob",
+    "about",
+    "ws",
+    "wss",
+})
+
+
+def validate_cors_origin(raw: str) -> str:
+    """Strictly validate and normalize one opt-in CORS origin for Control Center endpoints.
+
+    Allows ONLY exact ``scheme://host[:port]`` origins:
+    - Custom desktop app schemes matching ``^[a-z][a-z0-9+.-]{1,31}$`` (excluding
+      ``javascript``, ``data``, ``vbscript``, ``file``, ``blob``, ``about``, ``ws``, ``wss``)
+      with a valid lowercase host (e.g., ``t3code://app``), OR
+    - Loopback ``http(s)://127.0.0.1[:port]``, ``http(s)://localhost[:port]``, or
+      ``http(s)://[::1][:port]``.
+
+    Rejects wildcards (``*``), ``null``, arbitrary public HTTP(S) origins, whitespace,
+    control characters, embedded credentials, paths (including trailing ``/``), queries,
+    and fragments. Returns the canonical lowercase ``scheme://host[:port]`` string.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ContractValidationError("CORS origin must be a non-empty string.")
+    if len(raw) > _MAX_CORS_ORIGIN_LEN:
+        raise ContractValidationError(
+            f"CORS origin exceeds maximum length of {_MAX_CORS_ORIGIN_LEN} characters."
+        )
+    if not raw.isascii() or any(ord(ch) <= 31 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        raise ContractValidationError(
+            "CORS origin must contain only printable ASCII characters without whitespace or control chars."
+        )
+    if raw == "*" or raw.lower() == "null":
+        raise ContractValidationError(f"Wildcard or null CORS origin is forbidden: {raw!r}.")
+    if any(ch in raw for ch in ("@", "?", "#", "\\")):
+        raise ContractValidationError(
+            "CORS origin must not contain credentials, query strings, fragments, or backslashes."
+        )
+    if "://" not in raw:
+        raise ContractValidationError("CORS origin must have exact 'scheme://host[:port]' form.")
+    scheme_raw, authority = raw.split("://", 1)
+    if not scheme_raw or not authority or "/" in authority:
+        raise ContractValidationError(
+            "CORS origin must have exact 'scheme://host[:port]' form with no path."
+        )
+
+    scheme = scheme_raw.lower()
+    if not _CORS_SCHEME_RE.fullmatch(scheme) or scheme in _FORBIDDEN_CORS_SCHEMES:
+        raise ContractValidationError(f"Unsupported or forbidden CORS origin scheme: {scheme!r}.")
+
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.path != ""
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.netloc != authority
+    ):
+        raise ContractValidationError("CORS origin must be a bare 'scheme://host[:port]' origin.")
+
+    port_str: str | None = None
+    is_ipv6 = False
+    if authority.startswith("["):
+        end_idx = authority.find("]")
+        if end_idx <= 1:
+            raise ContractValidationError("Malformed bracketed IPv6 host in CORS origin.")
+        ip_literal = authority[1:end_idx]
+        remainder = authority[end_idx + 1 :]
+        if "%" in ip_literal:
+            raise ContractValidationError("IPv6 zone identifiers are forbidden in CORS origin.")
+        try:
+            ipv6 = ipaddress.IPv6Address(ip_literal)
+        except ValueError as exc:
+            raise ContractValidationError("Invalid IPv6 address in CORS origin.") from exc
+        if remainder:
+            if not remainder.startswith(":"):
+                raise ContractValidationError("Malformed port in IPv6 CORS origin.")
+            port_str = remainder[1:]
+        host_norm = str(ipv6)
+        is_ipv6 = True
+    else:
+        if "[" in authority or "]" in authority:
+            raise ContractValidationError("Malformed host brackets in CORS origin.")
+        if authority.count(":") > 1:
+            raise ContractValidationError("Malformed host:port in CORS origin.")
+        if ":" in authority:
+            host_raw, port_str = authority.rsplit(":", 1)
+        else:
+            host_raw = authority
+        if not host_raw:
+            raise ContractValidationError("CORS origin host must not be empty.")
+        host_norm = host_raw.lower()
+
+    port_norm: int | None = None
+    if port_str is not None:
+        port_norm = _parse_bounded_ascii_uint(port_str, max_digits=5)
+        if port_norm is None or port_norm < 1 or port_norm > 65535 or port_str != str(port_norm):
+            raise ContractValidationError(f"Invalid CORS origin port: {port_str!r}.")
+
+    if scheme in ("http", "https"):
+        if is_ipv6:
+            if host_norm != "::1":
+                raise ContractValidationError(
+                    "HTTP(S) CORS origins are restricted strictly to loopback (127.0.0.1, localhost, [::1])."
+                )
+        elif host_norm not in ("127.0.0.1", "localhost"):
+            raise ContractValidationError(
+                "HTTP(S) CORS origins are restricted strictly to loopback (127.0.0.1, localhost, [::1])."
+            )
+    else:
+        if is_ipv6 or len(host_norm) > 253 or not _CORS_CUSTOM_HOST_RE.fullmatch(host_norm):
+            raise ContractValidationError(
+                f"Invalid host for custom desktop app CORS origin scheme {scheme!r}."
+            )
+
+    host_rendered = f"[{host_norm}]" if is_ipv6 else host_norm
+    if port_norm is not None:
+        return f"{scheme}://{host_rendered}:{port_norm}"
+    return f"{scheme}://{host_rendered}"
+
+
+def _normalize_control_cors_origins(raw_origins: Sequence[str]) -> tuple[str, ...]:
+    """Validate, lowercase-normalize, deduplicate, and bound ``control_cors_allowed_origins``."""
+    if isinstance(raw_origins, (str, bytes)) or not isinstance(raw_origins, (tuple, list)):
+        raise ContractValidationError(
+            "control_cors_allowed_origins must be a tuple or list of origin strings."
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in raw_origins:
+        norm = validate_cors_origin(item)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+            if len(deduped) > MAX_CONTROL_CORS_ORIGINS:
+                raise ContractValidationError(
+                    f"control_cors_allowed_origins supports at most {MAX_CONTROL_CORS_ORIGINS} entries."
+                )
+    return tuple(deduped)
+
+
 def parse_strict_json(raw: bytes) -> dict[str, Any]:
     """Strictly decode a UTF-8 JSON object, rejecting duplicate keys and NaN/Infinity."""
     return _core_parse_strict_json(raw, require_object=True)
@@ -3391,6 +3549,7 @@ class ProxyConfig:
     airlock_mode: AirlockMode = "typed_token"
     airlock_config: AirlockConfig | None = None
     allowed_host_headers: tuple[str, ...] = ()
+    control_cors_allowed_origins: tuple[str, ...] = ()
     expose_local_shield_originals: bool = False
     mirrors_cache_ttl_s: float = DEFAULT_MIRRORS_CACHE_TTL_S
     browser_driver_cache_ttl_s: float = DEFAULT_BROWSER_DRIVER_CACHE_TTL_S
@@ -3404,6 +3563,11 @@ class ProxyConfig:
     diagnostics_rate_limit_window_s: float = DEFAULT_DIAGNOSTICS_RATE_LIMIT_WINDOW_S
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "control_cors_allowed_origins",
+            _normalize_control_cors_origins(self.control_cors_allowed_origins),
+        )
         if not isinstance(self.expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool.")
         if self.vision_reader is not None and not callable(getattr(self.vision_reader, "read_image_bytes", None)):
@@ -4550,6 +4714,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         if close_connection:
             self.send_header("Connection", "close")
+        cors_origin = getattr(self, "_active_cors_origin", None)
+        if cors_origin:
+            existing_lower = {k.lower() for k in (extra_headers or ())}
+            if "access-control-allow-origin" not in existing_lower:
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+            if "vary" not in existing_lower:
+                self.send_header("Vary", "Origin")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -4905,8 +5076,170 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return "POST"
         return "GET, POST"
 
+    def _match_allowed_cors_origin(self, route_path: str) -> str | None:
+        """Return the exact matched allowlisted CORS origin iff route and opt-in config allow it."""
+        if route_path not in _CONTROL_CORS_ALLOWED_METHODS:
+            return None
+        allowed = self._state.config.control_cors_allowed_origins
+        if not allowed:
+            return None
+        origin_headers = self._all_request_headers("Origin")
+        if len(origin_headers) != 1:
+            return None
+        origin = origin_headers[0].strip()
+        if not origin:
+            return None
+        for entry in allowed:
+            if origin == entry:
+                return entry
+        return None
+
+    def _is_same_origin_header(self, origin: str) -> bool:
+        """Return True iff ``origin`` is a bare ``http(s)://host[:port]`` matching this server's Host policy."""
+        parsed_origin = urllib.parse.urlsplit(origin)
+        return (
+            parsed_origin.scheme in ("http", "https")
+            and bool(parsed_origin.netloc)
+            and parsed_origin.path == ""
+            and parsed_origin.query == ""
+            and parsed_origin.fragment == ""
+            and parsed_origin.username is None
+            and parsed_origin.password is None
+            and validate_host_header(
+                [parsed_origin.netloc],
+                bind_host=self._state.bind_host,
+                bind_port=self._bound_port(),
+                allow_tailscale_bind=self._state.config.allow_tailscale_bind,
+                extra_allowed_hosts=self._state.config.allowed_host_headers,
+            )
+        )
+
+    def _enforce_control_origin_and_fetch_metadata(self, route_path: str) -> str | None:
+        """Validate ``Origin`` and ``Sec-Fetch-Site`` for Control Center endpoints.
+
+        Returns the exact matched opt-in CORS origin when ``route_path`` is an allowed
+        CORS control route and ``Origin`` matches ``control_cors_allowed_origins``;
+        returns ``None`` for non-CORS / same-origin requests; raises 403 otherwise.
+        """
+        origin_headers = self._all_request_headers("Origin")
+        if len(origin_headers) > 1:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_origin",
+                "Duplicate Origin headers are not permitted.",
+                close_connection=True,
+            )
+        origin = origin_headers[0].strip() if origin_headers else ""
+        matched_cors_origin = self._match_allowed_cors_origin(route_path)
+
+        sec_fetch_headers = self._all_request_headers("Sec-Fetch-Site")
+        if len(sec_fetch_headers) > 1:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "cross_site_blocked",
+                "Duplicate Sec-Fetch-Site headers are not permitted.",
+                close_connection=True,
+            )
+        sec_fetch = sec_fetch_headers[0].strip().lower() if sec_fetch_headers else ""
+
+        if matched_cors_origin is not None:
+            # Explicit opt-in CORS origin matched on /v1/control/state or /v1/control/settings:
+            # permit Fetch Metadata cross-site / none (plus same-origin / same-site / absent).
+            if sec_fetch not in ("", "cross-site", "none", "same-origin", "same-site"):
+                raise _HttpRequestError(
+                    403,
+                    "forbidden",
+                    "cross_site_blocked",
+                    "Invalid Sec-Fetch-Site header for cross-origin Control Center request.",
+                    close_connection=True,
+                )
+            return matched_cors_origin
+
+        if sec_fetch == "cross-site":
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "cross_site_blocked",
+                "Cross-site requests to Control Center endpoints are forbidden.",
+                close_connection=True,
+            )
+
+        if origin:
+            if not self._is_same_origin_header(origin):
+                raise _HttpRequestError(
+                    403,
+                    "forbidden",
+                    "invalid_origin",
+                    "Cross-origin requests to Control Center endpoints are forbidden.",
+                    close_connection=True,
+                )
+        elif origin_headers:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_origin",
+                "Cross-origin requests to Control Center endpoints are forbidden.",
+                close_connection=True,
+            )
+
+        return None
+
+    def _handle_control_cors_preflight(self, route_path: str) -> None:
+        """Fail-closed ``OPTIONS`` preflight strictly for opted-in ``/v1/control/state`` and ``/v1/control/settings``."""
+        allowed_methods = _CONTROL_CORS_ALLOWED_METHODS.get(route_path)
+        if allowed_methods is None or not self._state.config.control_cors_allowed_origins:
+            raise _HttpRequestError(
+                405,
+                "method_not_allowed",
+                "method_not_allowed",
+                "HTTP method OPTIONS is not allowed.",
+                extra_headers={"Allow": self._allowed_methods_for_path(route_path)},
+                close_connection=True,
+            )
+
+        # Invariant checks ALWAYS run before Origin matching (blocks Funnel and untrusted remote IPs).
+        if not self._is_trusted_control_request():
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "loopback_only",
+                "This Privacy Shield endpoint is restricted to local loopback or private Tailscale tailnet requests.",
+                close_connection=True,
+            )
+
+        matched_origin = self._match_allowed_cors_origin(route_path)
+        if matched_origin is None:
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "invalid_origin",
+                "Cross-origin preflight requests are forbidden for this Origin.",
+                close_connection=True,
+            )
+
+        close_conn = self._has_request_body_headers()
+        if close_conn:
+            self.close_connection = True
+        self.send_response(204)
+        self._write_security_headers()
+        self.send_header("Access-Control-Allow-Origin", matched_origin)
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", allowed_methods)
+        self.send_header("Access-Control-Allow-Headers", _CONTROL_CORS_ALLOW_HEADERS)
+        self.send_header("Access-Control-Max-Age", _CONTROL_CORS_MAX_AGE)
+        if close_conn:
+            self.send_header("Connection", "close")
+        self.end_headers()
+
     def _enforce_loopback_only(self) -> None:
         if self._is_local_loopback_request():
+            route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
+            matched_cors_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
+            if matched_cors_origin is not None:
+                # Never allow tokenless cross-origin reads/writes even over loopback.
+                self._enforce_control_token_guard()
             return
         if self._is_trusted_tailnet_control_request():
             self._enforce_control_token_guard()
@@ -4942,41 +5275,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
     def _enforce_control_token_guard(self) -> None:
         """Fail-closed CSRF + Same-Origin + Fetch-Metadata + Control-Token guard.
 
-        Enforced on all Control Center mutating endpoints and on sensitive local-read
-        endpoints (such as `/v1/control/mirrors/preview` and `/v1/control/proposals`).
+        Enforced on all Control Center mutating endpoints, sensitive local-read
+        endpoints (such as `/v1/control/mirrors/preview` and `/v1/control/proposals`),
+        and unconditionally on cross-origin CORS requests to `/v1/control/state` and
+        `/v1/control/settings`.
         """
-        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_fetch == "cross-site":
-            raise _HttpRequestError(
-                403,
-                "forbidden",
-                "cross_site_blocked",
-                "Cross-site requests to Control Center endpoints are forbidden.",
-                close_connection=True,
-            )
-
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin:
-            parsed_origin = urllib.parse.urlsplit(origin)
-            origin_ok = (
-                parsed_origin.scheme in ("http", "https")
-                and bool(parsed_origin.netloc)
-                and validate_host_header(
-                    [parsed_origin.netloc],
-                    bind_host=self._state.bind_host,
-                    bind_port=self._bound_port(),
-                    allow_tailscale_bind=self._state.config.allow_tailscale_bind,
-                    extra_allowed_hosts=self._state.config.allowed_host_headers,
-                )
-            )
-            if not origin_ok:
-                raise _HttpRequestError(
-                    403,
-                    "forbidden",
-                    "invalid_origin",
-                    "Cross-origin requests to Control Center endpoints are forbidden.",
-                    close_connection=True,
-                )
+        route_path = getattr(self, "_current_route_path", "") or urllib.parse.urlsplit(self.path).path
+        matched_cors_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
+        if matched_cors_origin is not None:
+            # Host + Funnel + loopback/tailnet + exact allowlisted Origin all passed;
+            # emit Access-Control-Allow-Origin + Vary: Origin on both 200 and 403/400 JSON errors.
+            self._active_cors_origin = matched_cors_origin
 
         primary_hdrs = self.headers.get_all("X-Privacy-Control-Token") or []
         alias_hdrs = self.headers.get_all("X-Control-Token") or []
@@ -8834,11 +9143,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         """Single entry gate enforcing Host, Bearer auth, framing, and security headers for ALL methods."""
         method = (self.command or "").upper()
         body_consumed = False
+        self._active_cors_origin: str | None = None
+        self._current_route_path: str = ""
         try:
             parsed = urllib.parse.urlsplit(self.path)
             route_path = parsed.path
+            self._current_route_path = route_path
             self._enforce_host_header()
             self._enforce_bearer_auth(method, route_path)
+
+            if method == "OPTIONS":
+                self._handle_control_cors_preflight(route_path)
+                return
 
             if method == "GET":
                 if route_path == "/health":
@@ -9377,6 +9693,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 extra_headers=exc.extra_headers,
                 close_connection=should_close,
             )
+        finally:
+            self._active_cors_origin = None
+            self._current_route_path = ""
 
     def do_GET(self) -> None:
         self._dispatch_request()
@@ -11981,6 +12300,7 @@ __all__ = [
     "DEFAULT_REQUEST_TIMEOUT_S",
     "DEFAULT_SESSION_TTL_S",
     "HttpUpstreamDispatcher",
+    "MAX_CONTROL_CORS_ORIGINS",
     "MIN_BEARER_TOKEN_LEN",
     "MultiTierDispatcher",
     "PrivacyProxyServer",
@@ -12005,5 +12325,6 @@ __all__ = [
     "resolve_preset_and_model",
     "validate_bearer_token_strength",
     "validate_bind_host",
+    "validate_cors_origin",
     "validate_host_header",
 ]

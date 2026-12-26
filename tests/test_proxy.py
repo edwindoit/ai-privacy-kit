@@ -62,6 +62,7 @@ from gateway.core.proxy import (  # noqa: E402
     parse_strict_json,
     resolve_preset_and_model,
     validate_bind_host,
+    validate_cors_origin,
     validate_host_header,
 )
 from gateway.core.router import PrivacyRouter, TierAvailability  # noqa: E402
@@ -12251,6 +12252,483 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 "brain/secrets.json",
             ):
                 self.assertNotIn(forbidden, err_text)
+
+
+class ControlCenterCorsTests(unittest.TestCase):
+    """Adversarial tests for narrow, fail-closed, opt-in CORS on /v1/control/state and /v1/control/settings."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _assert_no_cors_headers(self, hdrs: Mapping[str, str], context: str = "") -> None:
+        for k in hdrs:
+            self.assertFalse(
+                k.lower().startswith("access-control-"),
+                f"Unexpected CORS header {k!r}={hdrs[k]!r} ({context})",
+            )
+
+    def test_validate_cors_origin_accepts_safe_origins_and_rejects_malicious_inputs(self) -> None:
+        valid_cases = {
+            "t3code://app": "t3code://app",
+            "T3CODE://APP": "t3code://app",
+            "app+v2://desktop.local": "app+v2://desktop.local",
+            "t3code://app:8443": "t3code://app:8443",
+            "http://127.0.0.1:5173": "http://127.0.0.1:5173",
+            "https://127.0.0.1:5173": "https://127.0.0.1:5173",
+            "http://127.0.0.1": "http://127.0.0.1",
+            "http://localhost:5173": "http://localhost:5173",
+            "HTTPS://LOCALHOST:5173": "https://localhost:5173",
+            "http://localhost": "http://localhost",
+            "http://[::1]:5173": "http://[::1]:5173",
+            "https://[::1]:5173": "https://[::1]:5173",
+            "http://[::1]": "http://[::1]",
+        }
+        for raw, expected in valid_cases.items():
+            self.assertEqual(validate_cors_origin(raw), expected, raw)
+
+        invalid_cases = (
+            "",
+            "*",
+            "null",
+            "NULL",
+            " ",
+            "t3code://app ",
+            " t3code://app",
+            "t3code://a pp",
+            "t3code://app\n",
+            "t3code://app\r\nX-Injected: 1",
+            "t3code://app\t",
+            "t3code://app\x00",
+            "t3code://app\x7f",
+            "https://evil.com",
+            "http://evil.com",
+            "http://evil.com:8080",
+            "https://100.64.0.1:8787",
+            "http://192.168.1.10:8080",
+            "http://0.0.0.0:8080",
+            "http://127.0.0.2:8080",
+            "http://localhost.evil.com:5173",
+            "http://127.0.0.1.evil.com:5173",
+            "http://[fe80::1]:5173",
+            "http://[::1%25lo0]:5173",
+            "javascript://app",
+            "data://app",
+            "vbscript://app",
+            "file://app",
+            "file:///etc/passwd",
+            "blob://app",
+            "about://blank",
+            "ws://localhost:8080",
+            "wss://localhost:8080",
+            "t3code://app/path",
+            "t3code://app/",
+            "t3code://user:pass@app",
+            "t3code://user@app",
+            "t3code://app?x=1",
+            "t3code://app?",
+            "t3code://app#frag",
+            "t3code://app#",
+            "t3code://app\\foo",
+            "a://app",
+            "1app://host",
+            "t3_code://app",
+            "t3code://",
+            "t3code://-bad",
+            "t3code://bad-",
+            "t3code://a..b",
+            "t3code://app:0",
+            "t3code://app:65536",
+            "t3code://app:0080",
+            "t3code://app:",
+            "t3code://äpp",
+        )
+        for bad in invalid_cases:
+            with self.assertRaises(ContractValidationError, msg=f"Should reject {bad!r}"):
+                validate_cors_origin(bad)
+
+        # Deduplication, lowercase normalization, type guard, and 16-entry cap on ProxyConfig
+        cfg_norm = ProxyConfig(
+            control_cors_allowed_origins=("T3CODE://APP", "t3code://app", "http://LOCALHOST:5173"),
+        )
+        self.assertEqual(cfg_norm.control_cors_allowed_origins, ("t3code://app", "http://localhost:5173"))
+
+        with self.assertRaises(ContractValidationError):
+            ProxyConfig(control_cors_allowed_origins="t3code://app")  # type: ignore[arg-type]
+
+        with self.assertRaises(ContractValidationError):
+            ProxyConfig(
+                control_cors_allowed_origins=tuple(f"http://localhost:{5000 + i}" for i in range(17))
+            )
+
+    def test_default_proxy_config_is_fail_closed_for_cors_and_options(self) -> None:
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "cors_default_audit.jsonl",
+            control_settings_path=self.root / "cors_default_ctrl.json",
+        )
+        self.assertEqual(cfg.control_cors_allowed_origins, ())
+
+        with PrivacyProxyServer(cfg) as srv:
+            # 1. OPTIONS returns 405 with zero CORS headers when opt-in allowlist is empty
+            for path in ("/v1/control/state", "/v1/control/settings"):
+                st_opt, hdrs_opt, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    path,
+                    headers={"Origin": "t3code://app"},
+                )
+                self.assertEqual(st_opt, 405, path)
+                self._assert_no_cors_headers(hdrs_opt, f"default OPTIONS {path}")
+
+            # 2. Cross-origin GET /v1/control/state and POST /v1/control/settings return 403 invalid_origin
+            st_get, hdrs_get, raw_get = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state",
+                headers={
+                    "Origin": "t3code://app",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_get, 403)
+            self.assertEqual(json.loads(raw_get.decode("utf-8"))["error"]["code"], "invalid_origin")
+            self._assert_no_cors_headers(hdrs_get, "default GET /v1/control/state")
+
+            st_post, hdrs_post, raw_post = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers={
+                    "Origin": "t3code://app",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"lockdown": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_post, 403)
+            self.assertEqual(json.loads(raw_post.decode("utf-8"))["error"]["code"], "invalid_origin")
+            self._assert_no_cors_headers(hdrs_post, "default POST /v1/control/settings")
+
+            # 3. Direct loopback GET /v1/control/state without Origin remains 200 OK with zero CORS headers
+            st_ok, hdrs_ok, _ = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+            self.assertEqual(st_ok, 200)
+            self._assert_no_cors_headers(hdrs_ok, "loopback GET /v1/control/state")
+
+    def test_opt_in_cors_preflight_and_route_scoped_control_enforcement(self) -> None:
+        ts_host = "box.demo.ts.net"
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            allowed_host_headers=(ts_host,),
+            control_cors_allowed_origins=("t3code://app", "http://localhost:5173"),
+            audit_ledger_path=self.root / "cors_optin_audit.jsonl",
+            control_settings_path=self.root / "cors_optin_ctrl.json",
+        )
+        with PrivacyProxyServer(cfg) as srv:
+            # 1. Valid OPTIONS preflight on /v1/control/state and /v1/control/settings -> 204
+            for path, expected_methods in (
+                ("/v1/control/state", "GET, OPTIONS"),
+                ("/v1/control/settings", "POST, OPTIONS"),
+            ):
+                st, hdrs, raw = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    path,
+                    headers={"Origin": "t3code://app"},
+                )
+                self.assertEqual(st, 204, f"OPTIONS {path} failed: {raw!r}")
+                self.assertEqual(raw, b"")
+                self.assertEqual(hdrs.get("access-control-allow-origin"), "t3code://app")
+                self.assertEqual(hdrs.get("vary"), "Origin")
+                self.assertEqual(hdrs.get("access-control-allow-methods"), expected_methods)
+                self.assertEqual(
+                    hdrs.get("access-control-allow-headers"),
+                    "Content-Type, X-Privacy-Control-Token",
+                )
+                self.assertEqual(hdrs.get("access-control-max-age"), "600")
+                self.assertNotIn("access-control-allow-credentials", hdrs)
+                for k, v in SECURITY_HEADERS:
+                    self.assertEqual(hdrs.get(k.lower()), v)
+
+            # Secondary allowlisted loopback dev origin also matches exact
+            st_dev, hdrs_dev, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                headers={"Origin": "http://localhost:5173"},
+            )
+            self.assertEqual(st_dev, 204)
+            self.assertEqual(hdrs_dev.get("access-control-allow-origin"), "http://localhost:5173")
+            self.assertNotIn("access-control-allow-credentials", hdrs_dev)
+
+            # 2. OPTIONS with untrusted, missing, or wrong-case Origin -> 403 invalid_origin, NO CORS headers
+            for bad_hdrs in (
+                {"Origin": "https://evil.com"},
+                {"Origin": "T3CODE://APP"},
+                {"Origin": "t3code://app/"},
+                {},
+            ):
+                st_bad, hdrs_bad, raw_bad = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    headers=bad_hdrs,
+                )
+                self.assertEqual(st_bad, 403, f"Expected 403 for OPTIONS headers={bad_hdrs!r}")
+                self.assertEqual(json.loads(raw_bad.decode("utf-8"))["error"]["code"], "invalid_origin")
+                self._assert_no_cors_headers(hdrs_bad, f"OPTIONS bad origin {bad_hdrs!r}")
+
+            # 3. OPTIONS invariant checks run FIRST: bad Host -> 403 invalid_host; Funnel / untrusted XFF -> 403 loopback_only
+            st_host, hdrs_host, raw_host = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                host_header=f"evil.example:{srv.port}",
+                headers={"Origin": "t3code://app"},
+            )
+            self.assertEqual(st_host, 403)
+            self.assertEqual(json.loads(raw_host.decode("utf-8"))["error"]["code"], "invalid_host")
+            self._assert_no_cors_headers(hdrs_host, "OPTIONS bad host")
+
+            for untrusted_hdrs in (
+                {"Origin": "t3code://app", "Tailscale-Funnel-Request": "?1"},
+                {"Origin": "t3code://app", "Forwarded": "for=127.0.0.1"},
+                {"Origin": "t3code://app", "X-Forwarded-For": "203.0.113.5"},
+            ):
+                st_fn, hdrs_fn, raw_fn = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    headers=untrusted_hdrs,
+                )
+                self.assertEqual(st_fn, 403, untrusted_hdrs)
+                self.assertEqual(json.loads(raw_fn.decode("utf-8"))["error"]["code"], "loopback_only")
+                self._assert_no_cors_headers(hdrs_fn, f"OPTIONS untrusted {untrusted_hdrs!r}")
+
+            # 4. Route-scoped OPTIONS: all non-allowed endpoints STILL return 405 with zero CORS headers
+            for non_cors_path in (
+                "/v1/diagnostics/doctor",
+                "/v1/diagnostics/selftest",
+                "/v1/control/mirrors",
+                "/v1/control/config",
+                "/v1/control/activity",
+                "/v1/chat/completions",
+                "/v1/messages",
+                "/",
+                "/dashboard",
+            ):
+                st_405, hdrs_405, _ = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    non_cors_path,
+                    headers={"Origin": "t3code://app"},
+                )
+                self.assertEqual(st_405, 405, f"Expected 405 for OPTIONS {non_cors_path}")
+                self._assert_no_cors_headers(hdrs_405, f"OPTIONS {non_cors_path}")
+
+            # 5. GET /v1/control/state with matched Origin + Sec-Fetch-Site: cross-site WITHOUT token -> 403 invalid_control_token (even on loopback!)
+            st_notok, hdrs_notok, raw_notok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state",
+                headers={
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            self.assertEqual(st_notok, 403)
+            self.assertEqual(json.loads(raw_notok.decode("utf-8"))["error"]["code"], "invalid_control_token")
+            self.assertEqual(hdrs_notok.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_notok.get("vary"), "Origin")
+            self.assertNotIn("access-control-allow-credentials", hdrs_notok)
+
+            # 6. GET /v1/control/state and POST /v1/control/settings with matched Origin + Sec-Fetch-Site: cross-site + valid token -> 200 OK
+            st_get_ok, hdrs_get_ok, raw_get_ok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state",
+                headers={
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_get_ok, 200, raw_get_ok.decode("utf-8"))
+            self.assertEqual(hdrs_get_ok.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_get_ok.get("vary"), "Origin")
+            self.assertNotIn("access-control-allow-credentials", hdrs_get_ok)
+
+            st_post_ok, hdrs_post_ok, raw_post_ok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers={
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"lockdown": False}).encode("utf-8"),
+            )
+            self.assertEqual(st_post_ok, 200, raw_post_ok.decode("utf-8"))
+            self.assertEqual(hdrs_post_ok.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_post_ok.get("vary"), "Origin")
+            self.assertNotIn("access-control-allow-credentials", hdrs_post_ok)
+
+            # 400 validation error on matched CORS POST /v1/control/settings still carries CORS headers
+            st_post_400, hdrs_post_400, raw_post_400 = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers={
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "none",
+                    "X-Privacy-Control-Token": srv.control_token,
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"unknown_field_xyz": True}).encode("utf-8"),
+            )
+            self.assertEqual(st_post_400, 400)
+            self.assertEqual(json.loads(raw_post_400.decode("utf-8"))["error"]["code"], "invalid_control_settings")
+            self.assertEqual(hdrs_post_400.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_post_400.get("vary"), "Origin")
+            self.assertNotIn("access-control-allow-credentials", hdrs_post_400)
+
+            # 7. Trusted private Tailscale Serve works with matched CORS Origin + token; Funnel stays blocked!
+            st_ts_opt, hdrs_ts_opt, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state",
+                host_header=ts_host,
+                headers={"X-Forwarded-For": "100.64.10.20", "Origin": "t3code://app"},
+            )
+            self.assertEqual(st_ts_opt, 204)
+            self.assertEqual(hdrs_ts_opt.get("access-control-allow-origin"), "t3code://app")
+            self.assertNotIn("access-control-allow-credentials", hdrs_ts_opt)
+
+            st_ts_get, hdrs_ts_get, raw_ts_get = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state",
+                host_header=ts_host,
+                headers={
+                    "X-Forwarded-For": "100.64.10.20",
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_ts_get, 200, raw_ts_get.decode("utf-8"))
+            self.assertEqual(hdrs_ts_get.get("access-control-allow-origin"), "t3code://app")
+
+            st_ts_fn, hdrs_ts_fn, raw_ts_fn = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state",
+                host_header=ts_host,
+                headers={
+                    "X-Forwarded-For": "100.64.10.20",
+                    "Tailscale-Funnel-Request": "?1",
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_ts_fn, 403)
+            self.assertEqual(json.loads(raw_ts_fn.decode("utf-8"))["error"]["code"], "loopback_only")
+            self._assert_no_cors_headers(hdrs_ts_fn, "tailnet Funnel GET /v1/control/state")
+
+            # 8. Non-CORS endpoints STILL fail closed with 403 invalid_origin / cross_site_blocked + ZERO CORS headers
+            for method, path, body in (
+                ("GET", "/v1/control/mirrors", None),
+                ("GET", "/v1/control/activity", None),
+                ("POST", "/v1/control/config", json.dumps({"lockdown": False}).encode("utf-8")),
+                ("POST", "/v1/diagnostics/selftest", b"{}"),
+                ("POST", "/v1/diagnostics/doctor", b"{}"),
+            ):
+                for sfs, expected_code in ((None, "invalid_origin"), ("cross-site", "cross_site_blocked")):
+                    hdrs_req = {
+                        "Origin": "t3code://app",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    }
+                    if sfs:
+                        hdrs_req["Sec-Fetch-Site"] = sfs
+                    if body is not None:
+                        hdrs_req["Content-Type"] = "application/json"
+                    st_nc, hdrs_nc, raw_nc = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        method,
+                        path,
+                        headers=hdrs_req,
+                        body=body,
+                    )
+                    self.assertEqual(st_nc, 403, f"Expected 403 for {method} {path} sfs={sfs}")
+                    self.assertEqual(json.loads(raw_nc.decode("utf-8"))["error"]["code"], expected_code)
+                    self._assert_no_cors_headers(hdrs_nc, f"{method} {path} sfs={sfs}")
+
+            # 9. Duplicate Origin headers fail closed with 403 invalid_origin and ZERO CORS headers
+            for raw_method in ("OPTIONS", "GET"):
+                raw_req = (
+                    f"{raw_method} /v1/control/state HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{srv.port}\r\n"
+                    f"Origin: t3code://app\r\n"
+                    f"Origin: t3code://app\r\n"
+                    f"X-Privacy-Control-Token: {srv.control_token}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                raw_resp = _raw_socket_exchange("127.0.0.1", srv.port, raw_req).decode("utf-8", errors="replace")
+                self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
+                self.assertIn("invalid_origin", raw_resp)
+                self.assertNotIn("access-control-allow-", raw_resp.lower())
+
+            # 10. Keep-alive connection must NOT bleed CORS headers into a subsequent non-CORS request
+            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=10.0)
+            try:
+                conn.request(
+                    "GET",
+                    "/v1/control/state",
+                    headers={
+                        "Origin": "t3code://app",
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                )
+                r1 = conn.getresponse()
+                r1.read()
+                h1 = {k.lower(): v for k, v in r1.getheaders()}
+                self.assertEqual(r1.status, 200)
+                self.assertEqual(h1.get("access-control-allow-origin"), "t3code://app")
+
+                conn.request("GET", "/v1/control/state")
+                r2 = conn.getresponse()
+                r2.read()
+                h2 = {k.lower(): v for k, v in r2.getheaders()}
+                self.assertEqual(r2.status, 200)
+                self._assert_no_cors_headers(h2, "keep-alive follow-up non-CORS GET")
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":
