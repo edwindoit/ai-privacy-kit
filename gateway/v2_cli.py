@@ -35,7 +35,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from xml.sax.saxutils import escape as xml_escape
 
 from .atlas import cli as atlas_cli
 from .core.airlock import AirlockConfig, AirlockError, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
@@ -109,6 +108,8 @@ from .core.diagnostics import (
     run_proxy_selftest,
 )
 from .core.launcher import (
+    DEFAULT_LAUNCHAGENT_LABEL,
+    DEFAULT_LAUNCHAGENT_RELPATH,
     PROXY_HYGIENE_HELP_NOTE,
     SUPPORTED_AGENTS,
     format_service_install_result,
@@ -118,6 +119,7 @@ from .core.launcher import (
     install_background_service,
     run_agent,
     uninstall_background_service,
+    write_launchagent_plist as _launcher_write_launchagent_plist,
 )
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
@@ -163,8 +165,6 @@ DEFAULT_CONTROL_SETTINGS_RELPATH = Path(".local/state/ai-privacy-kit/control-cen
 DEFAULT_VAULT_DB_RELPATH = Path(".local/state/ai-privacy-kit/vault.sqlite3")
 DEFAULT_MIRRORS_RELPATH = Path(".local/state/ai-privacy-kit/mirrors")
 DEFAULT_PROPOSALS_RELPATH = Path(".local/state/ai-privacy-kit/staged-proposals")
-DEFAULT_LAUNCHAGENT_LABEL = "com.ai-privacy-kit.gateway"
-DEFAULT_LAUNCHAGENT_RELPATH = Path("Library/LaunchAgents/com.ai-privacy-kit.gateway.plist")
 DEFAULT_LOCAL_LLM_PROBE_TARGETS: tuple[tuple[str, str], ...] = (
     ("llama-server / MLX", "http://127.0.0.1:8080"),
     ("Ollama", "http://127.0.0.1:11434"),
@@ -3310,93 +3310,15 @@ def write_launchagent_plist(
     *,
     program_arguments: Sequence[str],
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
-    log_dir: Path | None = None,
+    log_dir: Path | str | None = None,
 ) -> Path:
-    """Atomically write an XML-escaped `0600` macOS LaunchAgent plist (never runs launchctl)."""
-    if not isinstance(label, str) or not label.strip():
-        raise ContractValidationError("LaunchAgent label must be a non-empty string.")
-    if not program_arguments or any(not isinstance(a, str) or not a.strip() for a in program_arguments):
-        raise ContractValidationError("LaunchAgent program_arguments must be non-empty strings.")
-    for item in (label, *program_arguments):
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
-            raise ContractValidationError("LaunchAgent values must not contain control characters.")
-
-    target = Path(plist_path).expanduser()
-    eff_log_dir = log_dir if log_dir is not None else (Path.home() / ".local/state/ai-privacy-kit/logs")
-    stdout_log = str(eff_log_dir / "gateway.stdout.log")
-    stderr_log = str(eff_log_dir / "gateway.stderr.log")
-
-    args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in program_arguments)
-    plist_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-        '<plist version="1.0">\n'
-        "<dict>\n"
-        "  <key>Label</key>\n"
-        f"  <string>{xml_escape(label.strip())}</string>\n"
-        "  <key>ProgramArguments</key>\n"
-        "  <array>\n"
-        f"{args_xml}\n"
-        "  </array>\n"
-        "  <key>RunAtLoad</key>\n"
-        "  <true/>\n"
-        "  <key>KeepAlive</key>\n"
-        "  <true/>\n"
-        "  <key>StandardOutPath</key>\n"
-        f"  <string>{xml_escape(stdout_log)}</string>\n"
-        "  <key>StandardErrorPath</key>\n"
-        f"  <string>{xml_escape(stderr_log)}</string>\n"
-        "</dict>\n"
-        "</plist>\n"
+    """Atomically write a `0600` macOS LaunchAgent plist via `plistlib.dumps` and secure `0700`/`0600` log files (never runs launchctl)."""
+    return _launcher_write_launchagent_plist(
+        plist_path,
+        program_arguments=program_arguments,
+        label=label,
+        log_dir=log_dir,
     )
-    blob = plist_xml.encode("utf-8")
-
-    parent_fd, leaf_name = open_parent_dir_nofollow(
-        target,
-        create_missing=True,
-        error_cls=TelemetrySecurityError,
-        label="LaunchAgent plist",
-    )
-    try:
-        try:
-            st = os.lstat(leaf_name, dir_fd=parent_fd)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise TelemetrySecurityError(
-                    f"Refusing symlink or non-regular LaunchAgent target: {target}"
-                )
-        except FileNotFoundError:
-            pass
-
-        tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-        try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(blob)
-            written = 0
-            while written < len(blob):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write persisting LaunchAgent plist")
-                written += n
-            os.fsync(fd)
-        except BaseException:
-            try:
-                os.close(fd)
-            finally:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            raise
-        os.close(fd)
-        os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        return target
-    finally:
-        os.close(parent_fd)
 
 
 def build_default_mcp_server(
@@ -3769,9 +3691,15 @@ def _run_init(args: argparse.Namespace) -> int:
             prog_args.extend(["--settings-path", str(settings_path)])
         if mirrors_root != default_mirrors_root():
             prog_args.extend(["--mirrors-root", str(mirrors_root)])
+        eff_log_dir = (
+            settings_path.parent / "logs"
+            if settings_path != default_control_settings_path()
+            else None
+        )
         written_plist = write_launchagent_plist(
             plist_target,
             program_arguments=prog_args,
+            log_dir=eff_log_dir,
         )
         launchagent_written = str(written_plist)
 
@@ -5072,7 +5000,7 @@ def _run_service(args: argparse.Namespace) -> int:
             print(json.dumps(res_st.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
         else:
             print(format_service_status_result(res_st))
-        return 0
+        return 0 if res_st.ok else 1
 
     if action == "uninstall":
         res_un = uninstall_background_service(

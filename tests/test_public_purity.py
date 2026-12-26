@@ -16,7 +16,14 @@ if str(REPO_ROOT) not in sys.path:
 from gateway.atlas.introspect import introspect_package  # noqa: E402
 
 _SCAN_DIRS = ("gateway", "tests", "docs", "scripts", "examples")
-_SCAN_ROOT_FILES = ("README.md", "AGENT-GUIDE.md", "AGENTS.md", "llms-install.md", "pyproject.toml")
+_SCAN_ROOT_FILES = (
+    "README.md",
+    "AGENT-GUIDE.md",
+    "AGENTS.md",
+    "llms-install.md",
+    "pyproject.toml",
+    "MANIFEST.in",
+)
 _SKIP_DIRS = frozenset({".git", ".local", "__pycache__", ".pytest_cache", ".mypy_cache"})
 
 # Built dynamically so this test file itself contains zero forbidden literals.

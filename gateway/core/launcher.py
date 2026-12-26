@@ -11,18 +11,21 @@ Security & honesty invariants:
   `finally:`, or aborts non-zero under `--no-autostart` / startup failure — never spawns
   the coding agent directly against cloud endpoints.
 - **Bypass env var scrubbing:** Strips all cloud-provider override and proxy bypass
-  variables (`CLAUDE_CODE_USE_BEDROCK`/`VERTEX`/`FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`,
-  `ANTHROPIC_VERTEX_BASE_URL`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` in both
-  cases, `ANTHROPIC_API_URL`, `OPENAI_API_BASE`) before injecting the loopback proxy URL.
+  variables case-insensitively (`CLAUDE_CODE_USE_BEDROCK`/`VERTEX`/`FOUNDRY`,
+  `ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_VERTEX_BASE_URL`,
+  `ANTHROPIC_FOUNDRY_BASE_URL`, `ANTHROPIC_FOUNDRY_RESOURCE`,
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`, `ANTHROPIC_API_URL`,
+  `OPENAI_API_BASE`) before injecting the loopback proxy URL.
   Never reads, logs, or prints API keys or auth tokens.
 - **Honest mode labeling:** Explicitly labels `privacy-kit claude|codex|opencode|agy` as
   **Proxy Hygiene Mode (Wall 2 only)** — masks API traffic, does NOT sandbox local files
   or block direct shell/Bash network egress. Full 3-Wall protection requires Masked Mirror
   + Sandbox (`privacy-kit mirror onboard` + `privacy-kit mcp`).
 - **OAuth bypass fail-loud guard:** Fails closed when a CLI is known or likely to bypass
-  `BASE_URL` under proprietary OAuth/subscription login (`agy`, or `claude`/`codex` without
-  the corresponding API key env var) unless `--allow-oauth-unproxied` is passed (still
-  printing a prominent warning).
+  `BASE_URL` under proprietary OAuth/subscription login (`agy`, `claude` when
+  `CLAUDE_CODE_OAUTH_TOKEN` is set or `ANTHROPIC_API_KEY` is missing, or `codex` without
+  `OPENAI_API_KEY`) unless `--allow-oauth-unproxied` is passed (still printing a
+  prominent warning).
 - **Filesystem & OS hygiene:** Uses `plistlib.dumps`, `O_NOFOLLOW` + descriptor
   `os.fchmod` (`0700` log dirs, `0600` plist/unit/log files), zero pathname `os.chmod`,
   zero `sudo`, zero `launchctl setenv`, zero Apple Events, and `shell=False` everywhere.
@@ -31,7 +34,9 @@ Security & honesty invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -86,6 +91,7 @@ BYPASS_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -98,6 +104,11 @@ BYPASS_ENV_VARS: tuple[str, ...] = (
     "OPENAI_API_BASE",
 )
 
+_BYPASS_ENV_VARS_LOWER: frozenset[str] = frozenset(v.lower() for v in BYPASS_ENV_VARS)
+_MANAGED_BASE_URL_VARS_LOWER: frozenset[str] = frozenset(
+    {"anthropic_base_url", "openai_base_url"}
+)
+
 _AGENT_BINARIES: dict[AgentName, str] = {
     "claude": "claude",
     "codex": "codex",
@@ -105,7 +116,7 @@ _AGENT_BINARIES: dict[AgentName, str] = {
     "agy": "agy",
 }
 
-_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 PROXY_HYGIENE_HELP_NOTE = (
     "Runs in Proxy Hygiene Mode (Wall 2 only): masks API traffic through the local "
@@ -338,6 +349,19 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid non-standard JSON constant: {token!r}")
 
 
+def _validate_positive_finite(value: float, *, field_name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ContractValidationError(
+            f"{field_name} must be a positive finite number, got {value!r}."
+        )
+    return float(value)
+
+
 def probe_proxy_health(
     host: str = DEFAULT_PROXY_HOST,
     port: int = DEFAULT_PROXY_PORT,
@@ -352,8 +376,7 @@ def probe_proxy_health(
     """
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port, min_port=1)
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-        raise ContractValidationError(f"timeout_s must be a positive number, got {timeout_s!r}.")
+    clean_timeout = _validate_positive_finite(timeout_s, field_name="timeout_s")
 
     url = f"{format_loopback_base_url(clean_host, clean_port)}/health"
     req = urllib.request.Request(
@@ -364,7 +387,7 @@ def probe_proxy_health(
     eff_opener = opener if opener is not None else build_safe_opener()
 
     try:
-        with eff_opener.open(req, timeout=float(timeout_s)) as resp:
+        with eff_opener.open(req, timeout=clean_timeout) as resp:
             status_code = int(getattr(resp, "status", None) or resp.getcode() or 0)
             raw = resp.read(MAX_HEALTH_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
@@ -381,7 +404,43 @@ def probe_proxy_health(
             url=url,
             reason=f"Listener on {clean_host}:{clean_port} returned HTTP {code} instead of verified ai-privacy-kit /health.",
         )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (http.client.HTTPException, ConnectionResetError, BrokenPipeError) as exc:
+        return ProxyHealthResult(
+            reachable=True,
+            verified=False,
+            status_code=None,
+            service=None,
+            url=url,
+            reason=(
+                f"Listener on {clean_host}:{clean_port} returned a non-HTTP or malformed "
+                f"response ({type(exc).__name__}) instead of verified ai-privacy-kit /health."
+            ),
+        )
+    except urllib.error.URLError as exc:
+        if isinstance(
+            exc.reason,
+            (http.client.HTTPException, ConnectionResetError, BrokenPipeError),
+        ):
+            return ProxyHealthResult(
+                reachable=True,
+                verified=False,
+                status_code=None,
+                service=None,
+                url=url,
+                reason=(
+                    f"Listener on {clean_host}:{clean_port} returned a non-HTTP or malformed "
+                    f"response ({type(exc.reason).__name__}) instead of verified ai-privacy-kit /health."
+                ),
+            )
+        return ProxyHealthResult(
+            reachable=False,
+            verified=False,
+            status_code=None,
+            service=None,
+            url=url,
+            reason=f"No proxy listening on {clean_host}:{clean_port} ({type(exc).__name__}).",
+        )
+    except (TimeoutError, OSError) as exc:
         return ProxyHealthResult(
             reachable=False,
             verified=False,
@@ -478,6 +537,15 @@ def _has_nonempty_env(env: Mapping[str, str], key: str) -> bool:
     return isinstance(val, str) and bool(val.strip())
 
 
+def _has_nonempty_env_ci(env: Mapping[str, str], key: str) -> bool:
+    """Case-insensitive presence check for blocking/fail-closed env vars without exposing values."""
+    target = key.lower()
+    for k, v in env.items():
+        if str(k).lower() == target and isinstance(v, str) and bool(v.strip()):
+            return True
+    return False
+
+
 def check_oauth_bypass_guard(
     agent: str,
     *,
@@ -510,6 +578,31 @@ def check_oauth_bypass_guard(
             blocked=not bool(allow_oauth_unproxied),
             warning=warning,
             reason="agy_oauth_ignores_base_url",
+        )
+
+    if clean_agent == "claude" and _has_nonempty_env_ci(source, "CLAUDE_CODE_OAUTH_TOKEN"):
+        action_hint = (
+            "Proceeding ONLY because --allow-oauth-unproxied was explicitly passed; "
+            "Claude Code OAuth token traffic may bypass ANTHROPIC_BASE_URL!"
+            if allow_oauth_unproxied
+            else (
+                "Refusing to launch fail-closed. Unset CLAUDE_CODE_OAUTH_TOKEN and use "
+                "ANTHROPIC_API_KEY for proxied API-key mode, use Masked Mirror + Safe Tools MCP "
+                "(`privacy-kit mcp`) for Full 3-Wall protection, or pass "
+                "--allow-oauth-unproxied to proceed anyway."
+            )
+        )
+        warning = (
+            "WARNING [OAuth bypass risk]: CLAUDE_CODE_OAUTH_TOKEN is set in the environment "
+            "(even if ANTHROPIC_API_KEY is also present). Claude Code OAuth login can bypass "
+            "ANTHROPIC_BASE_URL and send prompts directly to cloud endpoints unmasked.\n"
+            f"  -> {action_hint}"
+        )
+        return OAuthBypassCheck(
+            agent=clean_agent,
+            blocked=not bool(allow_oauth_unproxied),
+            warning=warning,
+            reason="claude_oauth_token_set_oauth_risk",
         )
 
     if clean_agent == "claude" and not _has_nonempty_env(source, "ANTHROPIC_API_KEY"):
@@ -584,12 +677,12 @@ def build_agent_env(
     clean_agent = validate_agent_name(agent)
     base_url = format_loopback_base_url(host, port)
     source: Mapping[str, str] = os.environ if base_env is None else base_env
-    child_env = {str(k): str(v) for k, v in source.items()}
-
-    for var in BYPASS_ENV_VARS:
-        child_env.pop(var, None)
-    child_env.pop("ANTHROPIC_BASE_URL", None)
-    child_env.pop("OPENAI_BASE_URL", None)
+    scrub_lower = _BYPASS_ENV_VARS_LOWER | _MANAGED_BASE_URL_VARS_LOWER
+    child_env = {
+        str(k): str(v)
+        for k, v in source.items()
+        if str(k).lower() not in scrub_lower
+    }
 
     if clean_agent == "claude":
         child_env["ANTHROPIC_BASE_URL"] = base_url
@@ -604,22 +697,31 @@ def build_agent_env(
     return child_env
 
 
-def _agent_search_path(env: Mapping[str, str]) -> str:
+def _extra_agent_search_dirs() -> tuple[str, ...]:
     home = Path.home()
-    extra_dirs = (
+    return (
         str(home / ".local" / "bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         str(home / ".npm-global" / "bin"),
     )
-    existing = [p for p in str(env.get("PATH", "")).split(os.pathsep) if p]
+
+
+def _agent_search_path(env: Mapping[str, str]) -> str:
+    existing = [
+        p for p in str(env.get("PATH", "")).split(os.pathsep) if p and os.path.isabs(p)
+    ]
     seen: set[str] = set()
     ordered: list[str] = []
-    for entry in (*existing, *extra_dirs):
-        if entry not in seen:
+    for entry in (*existing, *_extra_agent_search_dirs()):
+        if os.path.isabs(entry) and entry not in seen:
             seen.add(entry)
             ordered.append(entry)
     return os.pathsep.join(ordered)
+
+
+def _is_valid_executable_file(path: str) -> bool:
+    return os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)
 
 
 def resolve_agent_binary(
@@ -628,14 +730,21 @@ def resolve_agent_binary(
     env: Mapping[str, str] | None = None,
     which_fn: Callable[[str, str | None], str | None] | None = None,
 ) -> str | None:
-    """Safely locate an agent CLI on `PATH` and standard macOS install directories."""
+    """Safely locate an agent CLI on absolute `PATH` entries and standard install directories."""
     clean_agent = validate_agent_name(agent)
     source: Mapping[str, str] = os.environ if env is None else env
     search_path = _agent_search_path(source)
     binary_name = _AGENT_BINARIES[clean_agent]
     if which_fn is not None:
-        return which_fn(binary_name, search_path)
-    return shutil.which(binary_name, path=search_path)
+        found = which_fn(binary_name, search_path)
+        return found if (isinstance(found, str) and os.path.isabs(found)) else None
+    for directory in search_path.split(os.pathsep):
+        if not directory or not os.path.isabs(directory):
+            continue
+        found = shutil.which(binary_name, path=directory)
+        if found and _is_valid_executable_file(found):
+            return found
+    return None
 
 
 def format_proxy_hygiene_banner(
@@ -656,28 +765,67 @@ def format_proxy_hygiene_banner(
     )
 
 
+def _reap_child_process(proc: Any, *, timeout: float, max_interrupts: int = 3) -> None:
+    """Reap `proc` even if interrupted by repeated KeyboardInterrupt."""
+    deadline = time.monotonic() + timeout
+    for _ in range(max_interrupts + 1):
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+            return
+        except KeyboardInterrupt:
+            if time.monotonic() >= deadline:
+                return
+            continue
+        except (subprocess.TimeoutExpired, OSError):
+            return
+
+
 def _terminate_child_process(proc: Any) -> None:
-    """Cleanly terminate and reap an ephemeral child proxy process."""
+    """Cleanly terminate and reap an ephemeral child proxy process, even on double Ctrl-C."""
     if proc is None:
         return
     try:
         if proc.poll() is None:
-            proc.terminate()
             try:
+                proc.terminate()
                 proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
+                    proc.kill()
+                except OSError:
                     pass
+                _reap_child_process(proc, timeout=2.0)
         else:
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+            _reap_child_process(proc, timeout=1.0)
     except OSError:
         pass
+
+
+def _run_foreground_agent(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    shell: bool = False,
+    popen_fn: Callable[..., Any] | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Run an interactive foreground agent child, letting it handle SIGINT cleanly.
+
+    Unlike `subprocess.run()`, this does NOT `SIGKILL` the child on a single
+    `KeyboardInterrupt` (`Ctrl-C`); instead, it continues waiting until the child handles
+    `SIGINT` and exits on its own, preserving its returncode.
+    """
+    eff_popen = popen_fn if popen_fn is not None else subprocess.Popen
+    cmd = list(argv)
+    proc = eff_popen(cmd, env=dict(env), shell=shell)
+    while True:
+        try:
+            raw_rc = int(proc.wait())
+            break
+        except KeyboardInterrupt:
+            continue
+    rc = (128 + (-raw_rc)) if raw_rc < 0 else raw_rc
+    return subprocess.CompletedProcess(cmd, rc)
 
 
 def run_agent(
@@ -703,6 +851,15 @@ def run_agent(
     clean_agent = validate_agent_name(agent)
     clean_host = validate_loopback_host(host)
     clean_port = validate_service_port(port, min_port=1)
+    clean_health_timeout = _validate_positive_finite(
+        health_timeout_s, field_name="health_timeout_s"
+    )
+    clean_autostart_timeout = _validate_positive_finite(
+        autostart_timeout_s, field_name="autostart_timeout_s"
+    )
+    clean_poll_interval = _validate_positive_finite(
+        autostart_poll_interval_s, field_name="autostart_poll_interval_s"
+    )
     base_url = format_loopback_base_url(clean_host, clean_port)
     err_out = sys.stderr if stderr_stream is None else stderr_stream
     source_env: Mapping[str, str] = os.environ if env is None else env
@@ -725,16 +882,34 @@ def run_agent(
             warning=oauth_check.warning,
         )
 
+    # 2. Resolve target agent CLI safely BEFORE probing or autostarting an ephemeral proxy.
+    binary_path = resolve_agent_binary(clean_agent, env=source_env, which_fn=which_fn)
+    if not binary_path:
+        msg = (
+            f"[ai-privacy-kit] ERROR: Could not find `{_AGENT_BINARIES[clean_agent]}` on PATH "
+            "or standard install directories (~/.local/bin, /opt/homebrew/bin, "
+            "/usr/local/bin, ~/.npm-global/bin)."
+        )
+        print(msg, file=err_out)
+        return AgentRunResult(
+            exit_code=127,
+            agent=clean_agent,
+            proxy_url=base_url,
+            autostarted_proxy=False,
+            blocked_reason="agent_binary_not_found",
+            warning=oauth_check.warning,
+        )
+
     eff_probe = (
         probe_fn
         if probe_fn is not None
         else (lambda h, p, t: probe_proxy_health(h, p, timeout_s=t))
     )
     eff_popen = popen_fn if popen_fn is not None else subprocess.Popen
-    eff_run = run_fn if run_fn is not None else subprocess.run
+    eff_run = run_fn if run_fn is not None else _run_foreground_agent
 
-    # 2. Verify `/health` identity on `host:port` (Addendum #1).
-    health = eff_probe(clean_host, clean_port, health_timeout_s)
+    # 3. Verify `/health` identity on `host:port` (Addendum #1).
+    health = eff_probe(clean_host, clean_port, clean_health_timeout)
     child_proxy: Any = None
     autostarted = False
 
@@ -785,14 +960,16 @@ def run_agent(
                 "--port",
                 str(clean_port),
             ]
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "shell": False,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
             try:
-                child_proxy = eff_popen(
-                    proxy_cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    shell=False,
-                )
+                child_proxy = eff_popen(proxy_cmd, **popen_kwargs)
             except OSError as exc:
                 msg = (
                     f"[ai-privacy-kit] ERROR: Failed to start ephemeral local proxy: {exc}\n"
@@ -809,24 +986,37 @@ def run_agent(
                 )
             autostarted = True
 
-            deadline = time.monotonic() + float(autostart_timeout_s)
+            deadline = time.monotonic() + clean_autostart_timeout
             verified = False
             last_reason = "Timed out waiting for ephemeral local proxy /health."
-            while True:
-                if child_proxy.poll() is not None:
-                    last_reason = (
-                        f"Ephemeral local proxy exited early with code {child_proxy.returncode}."
+            try:
+                while True:
+                    if child_proxy.poll() is not None:
+                        last_reason = (
+                            f"Ephemeral local proxy exited early with code {child_proxy.returncode}."
+                        )
+                        break
+                    probe_res = eff_probe(
+                        clean_host, clean_port, min(clean_health_timeout, 0.5)
                     )
-                    break
-                probe_res = eff_probe(clean_host, clean_port, min(health_timeout_s, 0.5))
-                if probe_res.verified:
-                    verified = True
-                    break
-                if probe_res.reachable and not probe_res.verified:
-                    last_reason = probe_res.reason
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(max(0.01, float(autostart_poll_interval_s)))
+                    if probe_res.verified:
+                        verified = True
+                        break
+                    if probe_res.reachable and not probe_res.verified:
+                        last_reason = probe_res.reason
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(max(0.01, clean_poll_interval))
+            except KeyboardInterrupt:
+                return AgentRunResult(
+                    exit_code=130,
+                    agent=clean_agent,
+                    proxy_url=base_url,
+                    autostarted_proxy=True,
+                    blocked_reason="interrupted",
+                    warning=oauth_check.warning,
+                    binary_path=binary_path,
+                )
 
             if not verified:
                 msg = (
@@ -843,24 +1033,6 @@ def run_agent(
                     blocked_reason="proxy_autostart_failed",
                     warning=oauth_check.warning,
                 )
-
-        # 3. Resolve target agent CLI safely.
-        binary_path = resolve_agent_binary(clean_agent, env=source_env, which_fn=which_fn)
-        if not binary_path:
-            msg = (
-                f"[ai-privacy-kit] ERROR: Could not find `{_AGENT_BINARIES[clean_agent]}` on PATH "
-                "or standard install directories (~/.local/bin, /opt/homebrew/bin, "
-                "/usr/local/bin, ~/.npm-global/bin)."
-            )
-            print(msg, file=err_out)
-            return AgentRunResult(
-                exit_code=127,
-                agent=clean_agent,
-                proxy_url=base_url,
-                autostarted_proxy=autostarted,
-                blocked_reason="agent_binary_not_found",
-                warning=oauth_check.warning,
-            )
 
         # 4. Scrub bypass env vars and inject loopback proxy base URL (Addendum #2).
         child_env = build_agent_env(
@@ -936,7 +1108,8 @@ def _validate_service_label(label: str) -> str:
     cleaned = label.strip()
     if not _SAFE_LABEL_RE.fullmatch(cleaned):
         raise ContractValidationError(
-            f"Invalid service label {label!r}; expected 1-128 characters matching [A-Za-z0-9._-]."
+            f"Invalid service label {label!r}; expected 1-128 characters matching "
+            "[A-Za-z0-9][A-Za-z0-9._-]* (must not start with '-')."
         )
     return cleaned
 
@@ -964,28 +1137,58 @@ def default_service_log_dir() -> Path:
     return Path.home() / DEFAULT_SERVICE_LOGS_RELPATH
 
 
+def _normalize_abs_log_dir(log_dir: Path | str | None) -> Path:
+    if log_dir is not None:
+        _reject_control_chars(str(log_dir), field_name="log_dir")
+        raw = Path(log_dir).expanduser()
+    else:
+        raw = default_service_log_dir()
+    return Path(os.path.abspath(raw))
+
+
 def build_launchagent_plist_bytes(
     *,
     host: str = DEFAULT_PROXY_HOST,
     port: int = DEFAULT_PROXY_PORT,
     python_executable: str | None = None,
+    program_arguments: Sequence[str] | None = None,
     label: str = DEFAULT_LAUNCHAGENT_LABEL,
     log_dir: Path | str | None = None,
 ) -> bytes:
     """Generate a macOS LaunchAgent XML plist using stdlib `plistlib.dumps(...)`."""
-    clean_host = validate_loopback_host(host)
-    clean_port = validate_service_port(port)
     clean_label = _validate_service_label(label)
 
-    raw_py = python_executable if python_executable is not None else sys.executable
-    _reject_control_chars(raw_py, field_name="python_executable")
-    if not raw_py.strip():
-        raise ContractValidationError("python_executable must be non-empty.")
-    abs_py = os.path.abspath(raw_py)
+    if program_arguments is not None:
+        if not program_arguments or any(
+            not isinstance(a, str) or not a.strip() for a in program_arguments
+        ):
+            raise ContractValidationError(
+                "LaunchAgent program_arguments must be non-empty strings."
+            )
+        clean_args = [
+            _reject_control_chars(a, field_name="program_arguments")
+            for a in program_arguments
+        ]
+    else:
+        clean_host = validate_loopback_host(host)
+        clean_port = validate_service_port(port)
+        raw_py = python_executable if python_executable is not None else sys.executable
+        _reject_control_chars(raw_py, field_name="python_executable")
+        if not raw_py.strip():
+            raise ContractValidationError("python_executable must be non-empty.")
+        abs_py = os.path.abspath(raw_py)
+        clean_args = [
+            abs_py,
+            "-m",
+            "gateway.v2_cli",
+            "serve",
+            "--host",
+            clean_host,
+            "--port",
+            str(clean_port),
+        ]
 
-    eff_log_dir = (
-        Path(log_dir).expanduser() if log_dir is not None else default_service_log_dir()
-    )
+    eff_log_dir = _normalize_abs_log_dir(log_dir)
     stdout_log = _reject_control_chars(
         str(eff_log_dir / "gateway.stdout.log"), field_name="stdout_log"
     )
@@ -995,16 +1198,7 @@ def build_launchagent_plist_bytes(
 
     plist_obj: dict[str, Any] = {
         "Label": clean_label,
-        "ProgramArguments": [
-            abs_py,
-            "-m",
-            "gateway.v2_cli",
-            "serve",
-            "--host",
-            clean_host,
-            "--port",
-            str(clean_port),
-        ],
+        "ProgramArguments": clean_args,
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": stdout_log,
@@ -1015,8 +1209,13 @@ def build_launchagent_plist_bytes(
 
 def _systemd_quote(arg: str) -> str:
     _reject_control_chars(arg, field_name="systemd argument")
-    if not arg or any(ch in arg for ch in (' ', '\t', '"', "'", '\\', '%', '$')):
-        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if not arg or any(ch in arg for ch in (' ', '\t', '"', "'", '\\', '%', '$', ';')):
+        escaped = (
+            arg.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("%", "%%")
+            .replace("$", "$$")
+        )
         return f'"{escaped}"'
     return arg
 
@@ -1038,9 +1237,7 @@ def build_systemd_unit_text(
         raise ContractValidationError("python_executable must be non-empty.")
     abs_py = os.path.abspath(raw_py)
 
-    eff_log_dir = (
-        Path(log_dir).expanduser() if log_dir is not None else default_service_log_dir()
-    )
+    eff_log_dir = _normalize_abs_log_dir(log_dir)
     stdout_log = _reject_control_chars(
         str(eff_log_dir / "gateway.stdout.log"), field_name="stdout_log"
     )
@@ -1168,6 +1365,58 @@ def _write_secure_file_atomic(
         os.close(parent_fd)
 
 
+def write_launchagent_plist(
+    plist_path: Path | str,
+    *,
+    program_arguments: Sequence[str],
+    label: str = DEFAULT_LAUNCHAGENT_LABEL,
+    log_dir: Path | str | None = None,
+) -> Path:
+    """Atomically write a `0600` macOS LaunchAgent plist via `plistlib.dumps` and secure `0700`/`0600` log files (never runs launchctl)."""
+    target = Path(plist_path).expanduser()
+    eff_log_dir = _normalize_abs_log_dir(log_dir)
+    blob = build_launchagent_plist_bytes(
+        program_arguments=program_arguments,
+        label=label,
+        log_dir=eff_log_dir,
+    )
+    _ensure_secure_log_files(eff_log_dir)
+    _write_secure_file_atomic(target, blob, mode=0o600, label="LaunchAgent plist")
+    return target
+
+
+def _run_service_cmd(
+    cmd: Sequence[str],
+    *,
+    run_fn: Callable[..., Any] | None = None,
+    timeout: float = 10.0,
+    check: bool = False,
+) -> Any:
+    """Invoke a `launchctl`/`systemctl` command with `shell=False` and uniform error handling."""
+    eff_run = run_fn if run_fn is not None else subprocess.run
+    argv = list(cmd)
+    try:
+        proc = eff_run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LauncherError(f"Failed to invoke `{' '.join(argv)}`: {exc}") from exc
+
+    if check and int(getattr(proc, "returncode", 1)) != 0:
+        err_detail = sanitize_audit_text(
+            str(getattr(proc, "stderr", "") or ""), max_length=240
+        )
+        raise LauncherError(
+            f"`{' '.join(argv)}` failed (exit {getattr(proc, 'returncode', 1)})"
+            + (f": {err_detail}" if err_detail else ".")
+        )
+    return proc
+
+
 def install_background_service(
     *,
     host: str = DEFAULT_PROXY_HOST,
@@ -1192,9 +1441,7 @@ def install_background_service(
         if service_file is not None
         else default_service_file_path(plat)
     )
-    eff_log_dir = (
-        Path(log_dir).expanduser() if log_dir is not None else default_service_log_dir()
-    )
+    eff_log_dir = _normalize_abs_log_dir(log_dir)
 
     if plat == "darwin":
         eff_uid = _resolve_uid(uid)
@@ -1218,9 +1465,9 @@ def install_background_service(
             log_dir=eff_log_dir,
         )
         blob = content.encode("utf-8")
-        eff_label = target.name or DEFAULT_SYSTEMD_UNIT_NAME
+        eff_label = _validate_service_label(target.name or DEFAULT_SYSTEMD_UNIT_NAME)
         reload_cmd = ("systemctl", "--user", "daemon-reload")
-        enable_cmd = ("systemctl", "--user", "enable", "--now", eff_label)
+        enable_cmd = ("systemctl", "--user", "enable", "--now", "--", eff_label)
         planned_commands = (reload_cmd, enable_cmd)
 
     if dry_run:
@@ -1241,58 +1488,14 @@ def install_background_service(
     _ensure_secure_log_files(eff_log_dir)
     _write_secure_file_atomic(target, blob, mode=0o600, label="service definition file")
 
-    eff_run = run_fn if run_fn is not None else subprocess.run
-
     if plat == "darwin":
         # Cleanly boot out any prior instance first; ignore non-zero when not yet loaded.
-        try:
-            eff_run(
-                list(bootout_cmd),
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                shell=False,
-            )
-        except OSError as exc:
-            raise LauncherError(f"Failed to invoke launchctl: {exc}") from exc
-
-        try:
-            proc = eff_run(
-                list(bootstrap_cmd),
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                shell=False,
-            )
-        except OSError as exc:
-            raise LauncherError(f"Failed to invoke launchctl bootstrap: {exc}") from exc
-        if int(getattr(proc, "returncode", 1)) != 0:
-            err_detail = sanitize_audit_text(str(getattr(proc, "stderr", "") or ""), max_length=240)
-            raise LauncherError(
-                f"launchctl bootstrap failed (exit {proc.returncode})"
-                + (f": {err_detail}" if err_detail else ".")
-            )
+        _run_service_cmd(bootout_cmd, run_fn=run_fn, timeout=10.0, check=False)
+        _run_service_cmd(bootstrap_cmd, run_fn=run_fn, timeout=10.0, check=True)
         detail = f"Installed 0600 LaunchAgent and bootstrapped gui/{eff_uid}/{clean_label}."
     else:
         for cmd in planned_commands:
-            try:
-                proc = eff_run(
-                    list(cmd),
-                    capture_output=True,
-                    text=True,
-                    timeout=10.0,
-                    shell=False,
-                )
-            except OSError as exc:
-                raise LauncherError(f"Failed to invoke {' '.join(cmd)}: {exc}") from exc
-            if int(getattr(proc, "returncode", 1)) != 0:
-                err_detail = sanitize_audit_text(
-                    str(getattr(proc, "stderr", "") or ""), max_length=240
-                )
-                raise LauncherError(
-                    f"`{' '.join(cmd)}` failed (exit {proc.returncode})"
-                    + (f": {err_detail}" if err_detail else ".")
-                )
+            _run_service_cmd(cmd, run_fn=run_fn, timeout=10.0, check=True)
         detail = f"Installed 0600 systemd user unit and enabled {eff_label}."
 
     return ServiceInstallResult(
@@ -1333,7 +1536,11 @@ def get_background_service_status(
         if service_file is not None
         else default_service_file_path(plat)
     )
-    eff_label = clean_label if plat == "darwin" else (target.name or DEFAULT_SYSTEMD_UNIT_NAME)
+    eff_label = (
+        clean_label
+        if plat == "darwin"
+        else _validate_service_label(target.name or DEFAULT_SYSTEMD_UNIT_NAME)
+    )
 
     warnings: list[str] = []
     file_exists = False
@@ -1373,35 +1580,22 @@ def get_background_service_status(
                         f"Service file mode is {file_mode_str}; expected strict 0600."
                     )
 
-    eff_run = run_fn if run_fn is not None else subprocess.run
     service_loaded = False
     if plat == "darwin":
         eff_uid = _resolve_uid(uid)
-        status_cmd = ["launchctl", "print", f"gui/{eff_uid}/{clean_label}"]
+        status_cmd: tuple[str, ...] = ("launchctl", "print", f"gui/{eff_uid}/{clean_label}")
         try:
-            proc = eff_run(
-                status_cmd,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                shell=False,
-            )
+            proc = _run_service_cmd(status_cmd, run_fn=run_fn, timeout=5.0, check=False)
             service_loaded = int(getattr(proc, "returncode", 1)) == 0
-        except OSError as exc:
+        except LauncherError as exc:
             warnings.append(f"Unable to query launchctl: {exc}")
     else:
-        status_cmd = ["systemctl", "--user", "is-active", eff_label]
+        status_cmd = ("systemctl", "--user", "is-active", "--", eff_label)
         try:
-            proc = eff_run(
-                status_cmd,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                shell=False,
-            )
+            proc = _run_service_cmd(status_cmd, run_fn=run_fn, timeout=5.0, check=False)
             stdout_txt = str(getattr(proc, "stdout", "") or "").strip()
             service_loaded = int(getattr(proc, "returncode", 1)) == 0 and stdout_txt == "active"
-        except OSError as exc:
+        except LauncherError as exc:
             warnings.append(f"Unable to query systemctl: {exc}")
 
     eff_probe = (
@@ -1455,12 +1649,13 @@ def uninstall_background_service(
 
     if plat == "darwin":
         eff_uid = _resolve_uid(uid)
-        unload_cmd = ("launchctl", "bootout", f"gui/{eff_uid}/{clean_label}")
+        unload_cmd: tuple[str, ...] = ("launchctl", "bootout", f"gui/{eff_uid}/{clean_label}")
+        reload_cmd: tuple[str, ...] = ()
         planned_commands: tuple[tuple[str, ...], ...] = (unload_cmd,)
         eff_label = clean_label
     else:
-        eff_label = target.name or DEFAULT_SYSTEMD_UNIT_NAME
-        unload_cmd = ("systemctl", "--user", "disable", "--now", eff_label)
+        eff_label = _validate_service_label(target.name or DEFAULT_SYSTEMD_UNIT_NAME)
+        unload_cmd = ("systemctl", "--user", "disable", "--now", "--", eff_label)
         reload_cmd = ("systemctl", "--user", "daemon-reload")
         planned_commands = (unload_cmd, reload_cmd)
 
@@ -1480,19 +1675,8 @@ def uninstall_background_service(
             ),
         )
 
-    eff_run = run_fn if run_fn is not None else subprocess.run
-    unloaded = False
-    try:
-        proc = eff_run(
-            list(unload_cmd),
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            shell=False,
-        )
-        unloaded = int(getattr(proc, "returncode", 1)) == 0
-    except OSError as exc:
-        raise LauncherError(f"Failed to unload service via {unload_cmd[0]}: {exc}") from exc
+    proc = _run_service_cmd(unload_cmd, run_fn=run_fn, timeout=10.0, check=False)
+    unloaded = int(getattr(proc, "returncode", 1)) == 0
 
     removed = False
     try:
@@ -1525,14 +1709,8 @@ def uninstall_background_service(
 
     if plat == "linux" and removed:
         try:
-            eff_run(
-                ["systemctl", "--user", "daemon-reload"],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                shell=False,
-            )
-        except OSError:
+            _run_service_cmd(reload_cmd, run_fn=run_fn, timeout=10.0, check=False)
+        except LauncherError:
             pass
 
     detail = (
@@ -1660,4 +1838,5 @@ __all__ = [
     "validate_agent_name",
     "validate_loopback_host",
     "validate_service_port",
+    "write_launchagent_plist",
 ]

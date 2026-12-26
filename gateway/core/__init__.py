@@ -343,6 +343,7 @@ from .launcher import (
     validate_agent_name,
     validate_loopback_host,
     validate_service_port,
+    write_launchagent_plist,
 )
 from .masked_mirror import (
     MIRROR_MANIFEST_SCHEMA_VERSION,
@@ -1067,4 +1068,5 @@ __all__ = [
     "validate_agent_name",
     "validate_loopback_host",
     "validate_service_port",
+    "write_launchagent_plist",
 ]

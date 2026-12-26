@@ -834,7 +834,7 @@ COMPONENTS: list[dict[str, Any]] = [
         ],
         "guarantees": [
             "Verifies strict loopback `/health` via `build_safe_opener()` requiring HTTP 200 + `status='ok'` + `service='ai-privacy-kit'`; fails closed on identity mismatch or proxy startup failure without ever spawning the agent directly against cloud",
-            "Strips all 16 Bedrock/Vertex/Foundry/HTTP_PROXY/API_URL bypass variables and never logs, reads, or echoes API key values; fails loud on `agy` and key-less `claude`/`codex` unless `--allow-oauth-unproxied` is passed",
+            "Strips all 17 Bedrock/Vertex/Foundry/HTTP_PROXY/API_URL bypass variables case-insensitively and never logs, reads, or echoes API key values; fails loud on `agy`, `CLAUDE_CODE_OAUTH_TOKEN`, and key-less `claude`/`codex` unless `--allow-oauth-unproxied` is passed",
             "Background service uses `plistlib.dumps`, `O_NOFOLLOW` + `os.fchmod` (`0700` logs dir, `0600` plist/unit/logs), zero pathname `os.chmod`, zero `sudo`, zero `launchctl setenv`, and `uninstall` removes only the plist/unit file",
         ],
         "caveats": [

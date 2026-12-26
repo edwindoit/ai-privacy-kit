@@ -1516,9 +1516,13 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertTrue(settings_path.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
 
-            # LaunchAgent plist is strictly 0600 and valid XML with serve --port 8787
+            # LaunchAgent plist is strictly 0600, logs dir is 0700 (0600 log files), and valid plistlib XML
             self.assertTrue(plist_path.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(plist_path).st_mode), 0o600)
+            init_logs_dir = settings_path.parent / "logs"
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir / "gateway.stdout.log").st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.lstat(init_logs_dir / "gateway.stderr.log").st_mode), 0o600)
             plist_xml = plist_path.read_text(encoding="utf-8")
             parsed_plist = ET.fromstring(plist_xml)
             strings = [el.text or "" for el in parsed_plist.findall(".//string")]
@@ -3294,7 +3298,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
         self.assertTrue(dry_payload["dry_run"])
         self.assertIn("gateway.v2_cli", dry_payload["content"])
 
-        # 4. `service status --json` and `service uninstall --dry-run --json`
+        # 4. `service status --json` (both ok=True -> exit 0 and ok=False -> exit 1) and `service uninstall --dry-run --json`
         fake_status = ServiceStatusResult(
             ok=True,
             platform="darwin",
@@ -3316,6 +3320,29 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
         self.assertTrue(st_data["ok"])
         self.assertTrue(st_data["health"]["verified"])
         self.assertEqual(st_data["health"]["service"], PROXY_SERVICE_IDENTITY)
+
+        fake_status_down = ServiceStatusResult(
+            ok=False,
+            platform="darwin",
+            label="com.ai-privacy-kit.gateway",
+            service_file="/tmp/fake.plist",
+            file_exists=False,
+            file_is_symlink=False,
+            file_mode=None,
+            permissions_ok=False,
+            service_loaded=False,
+            health=ProxyHealthResult(
+                False, False, None, None, "http://127.0.0.1:8787/health", "Not listening."
+            ),
+            warnings=("Service not loaded.",),
+        )
+        with mock.patch.object(v2_cli, "get_background_service_status", return_value=fake_status_down):
+            rc_down_j, out_down_j, err_down_j = self._run_cli(["service", "status", "--json"])
+            rc_down_h, out_down_h, err_down_h = self._run_cli(["service", "status"])
+        self.assertEqual(rc_down_j, 1, err_down_j)
+        self.assertFalse(json.loads(out_down_j)["ok"])
+        self.assertEqual(rc_down_h, 1, err_down_h)
+        self.assertIn("NOT READY", out_down_h)
 
         rc_un, out_un, err_un = self._run_cli(["service", "uninstall", "--dry-run", "--json"])
         self.assertEqual(rc_un, 0, err_un)
