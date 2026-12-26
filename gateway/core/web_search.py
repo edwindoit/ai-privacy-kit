@@ -82,15 +82,12 @@ from .contracts import (
     ContractValidationError,
     CoreGatewayError,
     EgressBlockedError,
-)
-from .egress import build_safe_opener, validate_egress_url
-from .telemetry import sanitize_audit_text, sanitize_error_code
-from .vault_index import (
     VaultSecurityError,
-    load_secret_key,
     parse_strict_json,
-    validate_local_endpoint_url,
 )
+from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
+from .keystore import KeyStoreError, load_secret_key
+from .telemetry import sanitize_audit_text, sanitize_error_code
 
 
 # ---------------------------------------------------------------------------
@@ -2150,8 +2147,8 @@ def _execute_brave_search(
         raise WebSearchSecurityError("brave_api_key_file is required when backend='brave'.")
 
     try:
-        api_key = load_secret_key(api_key_file=config.brave_api_key_file)
-    except VaultSecurityError as exc:
+        api_key = load_secret_key(api_key_file=config.brave_api_key_file, error_cls=VaultSecurityError)
+    except (KeyStoreError, VaultSecurityError) as exc:
         raise WebSearchSecurityError(str(exc)) from exc
     if not api_key:
         raise WebSearchSecurityError("Brave API key file did not contain a valid key.")

@@ -39,7 +39,7 @@ from gateway.privacy_bench import (  # noqa: E402
     score_case_spans,
     verify_masked_spans,
 )
-from gateway.privacy_bench import cli as bench_cli  # noqa: E402
+from gateway.privacy_bench import span_eval as span_eval_cli  # noqa: E402
 
 _RFC2606_EXACT_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
 _RFC2606_SUFFIXES = (".example.com", ".example.org", ".example.net", ".example", ".invalid")
@@ -540,10 +540,10 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         self.assertIn("OVERALL (micro)", table)
         self.assertIn("Confusion Highlights", table)
 
-    def test_cli_span_eval_json_pass_fail_and_backwards_compatibility(self) -> None:
+    def test_cli_span_eval_json_pass_fail_and_subprocess_entrypoint(self) -> None:
         # 1. Domain with 100% hard-floor recall passes default 0.995 gate with exit code 0
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            rc = bench_cli.main(["span-eval", "--domain", "financial_ids", "--json"])
+            rc = span_eval_cli.main(["--domain", "financial_ids", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["schema_version"], SPAN_EVAL_SCHEMA_VERSION)
@@ -553,7 +553,7 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
 
         # 2. Full corpus passes the strict default Phase 2 gate (--min-hard-recall 0.995, 0 leak_guard blocks)
         with mock.patch("sys.stdout", new_callable=io.StringIO) as out2:
-            rc2 = bench_cli.main(["span-eval", "--json"])
+            rc2 = span_eval_cli.main(["--json"])
         self.assertEqual(rc2, 0)
         payload2 = json.loads(out2.getvalue())
         self.assertTrue(payload2["gate"]["passed"])
@@ -568,7 +568,7 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
             mock.patch("sys.stdout", new_callable=io.StringIO) as out3,
             mock.patch("sys.stderr", new_callable=io.StringIO) as err3,
         ):
-            rc3 = bench_cli.main(["span-eval", "--json", "--min-f2", "1.01"])
+            rc3 = span_eval_cli.main(["--json", "--min-f2", "1.01"])
         self.assertNotEqual(rc3, 0)
         self.assertIn("GATE FAILED", err3.getvalue())
         payload3 = json.loads(out3.getvalue())
@@ -576,19 +576,18 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
 
         # 4. Invalid domain exits 2
         with mock.patch("sys.stderr", new_callable=io.StringIO) as err4:
-            rc4 = bench_cli.main(["span-eval", "--domain", "unknown_xyz"])
+            rc4 = span_eval_cli.main(["--domain", "unknown_xyz"])
         self.assertEqual(rc4, 2)
         self.assertIn("error:", err4.getvalue())
 
-        # 5. Subprocess invocation via `python3 -m gateway.privacy_bench span-eval`
+        # 5. Subprocess invocation via `python3 -m gateway.privacy_bench.span_eval`
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
             [
                 sys.executable,
                 "-m",
-                "gateway.privacy_bench",
-                "span-eval",
+                "gateway.privacy_bench.span_eval",
                 "--domain",
                 "financial_ids",
                 "--json",
@@ -604,13 +603,10 @@ class TestFullSpanBenchmarkCIGate(unittest.TestCase):
         self.assertEqual(sub_payload["schema_version"], SPAN_EVAL_SCHEMA_VERSION)
         self.assertTrue(sub_payload["gate"]["passed"])
 
-        # 6. Existing privacy_bench CLI flags and --help mention of span-eval remain intact
-        with mock.patch("sys.stdout", new_callable=io.StringIO) as out_old:
-            rc_old = bench_cli.main(["--list-pipelines"])
-        self.assertEqual(rc_old, 0)
-        self.assertIn("airlock_typed", out_old.getvalue())
-        help_text = bench_cli.build_parser().format_help()
-        self.assertIn("span-eval", help_text)
+        # 6. CLI parser help documents --min-hard-recall and --min-f2 gates
+        help_text = span_eval_cli.build_span_eval_parser().format_help()
+        self.assertIn("--min-hard-recall", help_text)
+        self.assertIn("--min-f2", help_text)
 
 
 if __name__ == "__main__":

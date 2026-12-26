@@ -445,7 +445,7 @@ class DiffRiskScannerTests(unittest.TestCase):
         self.assertNotIn(synth_slack_webhook, slack_json)
 
     def test_round2_p1_frontmatter_empty_and_non_alnum_sensitivity_downgrades(self) -> None:
-        from gateway.core.vault_index import parse_frontmatter
+        from gateway.core.router import parse_frontmatter
 
         downgrade_lines = [
             "sensitivity:",
@@ -571,7 +571,7 @@ class DiffRiskScannerTests(unittest.TestCase):
         )
 
     def test_round3_parse_frontmatter_parity_comments_indent_and_block_scalars(self) -> None:
-        from gateway.core.vault_index import parse_frontmatter
+        from gateway.core.router import parse_frontmatter
 
         old_strict = "---\nsensitivity: strict\n---\nPrivate note.\n"
         self.assertEqual(parse_frontmatter(old_strict)[0]["sensitivity"].strip().lower(), "strict")

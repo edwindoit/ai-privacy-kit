@@ -42,14 +42,11 @@ from .contracts import (
     ContractValidationError,
     CoreGatewayError,
     EgressBlockedError,
+    parse_strict_json,
 )
 from .diff_risk import DiffRiskReport, sanitize_diff_snippet
-from .egress import build_safe_opener
-from .vault_index import (
-    load_secret_key,
-    parse_strict_json,
-    validate_local_endpoint_url,
-)
+from .egress import build_safe_opener, validate_local_endpoint_url
+from .keystore import load_secret_key
 
 # ---------------------------------------------------------------------------
 # Constants & Defaults

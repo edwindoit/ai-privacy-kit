@@ -248,7 +248,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts", "router"},
             "dashboard": {"contracts", "telemetry"},
-            "control_center": {"airlock", "contracts", "desktop_agent", "egress", "keystore", "router", "telemetry", "vault_gate"},
+            "control_center": {"airlock", "contracts", "desktop_agent", "egress", "keystore", "router", "telemetry"},
             "proxy": {
                 "airlock",
                 "browser_agent",

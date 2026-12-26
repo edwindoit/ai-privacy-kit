@@ -7,7 +7,8 @@ import re
 import urllib.parse
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Iterator, Mapping
+from pathlib import Path
+from typing import Any, Iterator, Mapping, Sequence
 
 from .contracts import (
     ContractValidationError,
@@ -1443,3 +1444,410 @@ class PrivacyRouter:
         raise EgressBlockedError(
             f"Auto router failed closed: no safe tier available for sensitivity={sensitivity.value}: {blocked}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Frontmatter Parsing & Calibrated Note Sensitivity Helpers
+# ---------------------------------------------------------------------------
+
+_STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
+    "health", "medical", "clinical", "therapy", "diary", "journal",
+    "private", "hr", "payroll", "tax", "taxes", "secrets", "secret", "credentials",
+})
+_PATH_SPLIT_RE = re.compile(r"[^0-9a-z]+")
+
+_HARD_STRICT_KEY_OR_TOKEN_RE = re.compile(
+    r"(?:"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|(?<![A-Za-z0-9_-])(?:"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[bapser]-[A-Za-z0-9-]{10,}"
+    r"|sk-(?:ant-|proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{30,}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")(?![A-Za-z0-9_-])"
+    r")"
+)
+_HARD_STRICT_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_HARD_STRICT_BSN_RE = re.compile(
+    r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,12}\d{9}\b",
+    re.IGNORECASE,
+)
+_CARD_CANDIDATE_SIMPLE_RE = re.compile(
+    r"(?<![A-Za-z0-9._/#-])((?:\d[ -]?){13,18}\d)(?![A-Za-z0-9_/-])"
+)
+_HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE = re.compile(
+    r"(?:"
+    r"\b(?:ferritin|hba1c|a1c|creatinine|egfr|anti-dsdna|insulin|"
+    r"blood\s+panel|biopsy)\b"
+    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol|mg|mcg|µg|ug|iu/ml|iu/l|"
+    r"iu|u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
+    r")",
+    re.IGNORECASE,
+)
+_CLINICAL_DOMAIN_TERM_RE = re.compile(
+    r"\b(?:lab\s+results?|pathology|oncology|psychiatric)\b",
+    re.IGNORECASE,
+)
+_B2B_HEALTH_IT_STRONG_RE = re.compile(
+    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|specificatie|"
+    r"schema|gateway|connector|platform|governance|architecture|architectuur|workflow|"
+    r"standard|standards|integration|interoperability|infrastructure|deployment|"
+    r"benchmark|dataset|pipeline|use\s+cases?|user\s+testing|system\s+boundary|"
+    r"home\s+monitoring|interaction\s+patterns?|"
+    r"afstemming|werkgroep(?:en)?|migratie|convergentie|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard|richtlijn|"
+    r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
+    re.IGNORECASE,
+)
+# Unambiguously personal/private Dutch body indicators (ALWAYS STRICT).
+_STRICT_DUTCH_HARD_BODY_RE = re.compile(
+    r"(?:"
+    r"\b(?:bloedonderzoek|belastingaangifte|salarisstrook|loonstrook|"
+    r"dagboek|paspoort|burgerservicenummer)\b"
+    r"|\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|bloedonderzoek|"
+    r"uitslag(?:en)?|medicatie|therapie|belasting|salaris)\b"
+    r")",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_BLOOD_RE = re.compile(
+    r"(?:\bbloedonderzoek\b|\bmijn\s+bloedonderzoek\b)",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_CLINICAL_RE = re.compile(
+    r"\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|uitslag(?:en)?|medicatie|therapie)\b",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_TAX_RE = re.compile(
+    r"(?:\b(?:belastingaangifte|salarisstrook|loonstrook)\b|\bmijn\s+(?:belasting|salaris)\b)",
+    re.IGNORECASE,
+)
+_STRICT_DUTCH_NATIONAL_ID_RE = re.compile(r"\bburgerservicenummer\b", re.IGNORECASE)
+_STRICT_DUTCH_LEGAL_RE = re.compile(r"\bpaspoort\b", re.IGNORECASE)
+_STRICT_DUTCH_PERSONAL_RE = re.compile(r"\bdagboek\b", re.IGNORECASE)
+_PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
+    r"(?:"
+    r"\b(?:positive\s+for|negative\s+for|tested\s+(?:positive|negative)|"
+    r"hepatitis|hiv|mijn\s+zorg|positief\s+getest|"
+    r"i\s+(?:was\s+diagnosed|have\s+been\s+diagnosed|tested|saw\s+(?:the|my)\s+lab\s+results?))\b"
+    r"|\b(?:checked|logged\s+into|visited|opened|saw\s+(?:in|on)|from)\s+(?:the\s+|my\s+)?patient\s+portal\b"
+    r"|\b(?:my|mijn)\s+(?:patient\s+portal|lab\s+results?|labuitslag(?:en)?|pathology|oncology|"
+    r"psychiatric|biopsy|blood\s+(?:test|panel|work)|doctor|gp|physician|"
+    r"huisarts|arts|diagnosis|diagnose|treatment|behandeling|medication|medicatie|"
+    r"prescription|recept|appointment|afspraak|uitslag(?:en)?|symptoms?)\b"
+    r")",
+    re.IGNORECASE,
+)
+_WORK_GOVERNANCE_STRONG_CUE_RE = re.compile(
+    r"\b(?:governance|architecture|architectuur|roadmap|sprint|"
+    r"poc|adapter|protocol|specification|specificatie|spec|platform|"
+    r"integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"api|endpoint|milestone|stakeholder|backlog|initiative|deliverable|"
+    r"vendor|onboarding|compliance|audit|schema|workflow|gateway|connector|"
+    r"standard|standards|standaard|richtlijn|fhir|hl7|opentelemetry|"
+    r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"werkgroep(?:en)?|migratie|convergentie|pilots?|beproeving(?:en)?|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|implementatie(?:s)?)\b",
+    re.IGNORECASE,
+)
+_WORK_GOVERNANCE_CUE_RE = re.compile(
+    r"\b(?:planning|governance|architecture|architectuur|roadmap|budget|sprint|meeting|"
+    r"proposal|poc|adapter|protocol|specification|specificatie|spec|contract|platform|"
+    r"portal|integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"api|endpoint|milestone|stakeholder|backlog|"
+    r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
+    r"workflow|gateway|connector|standard|standards|norm|standaard|"
+    r"richtlijn|fhir|hl7|opentelemetry|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
+    r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|voorstel(?:len)?|"
+    r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
+    r"leverancier(?:s)?|beheer|implementatie(?:s)?)\b",
+    re.IGNORECASE,
+)
+_B2B_HEALTH_DOMAIN_RE = re.compile(
+    r"\b(?:patient|patients|health|healthcare|clinical|medical)\b",
+    re.IGNORECASE,
+)
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    s = value.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _parse_inline_yaml_list(value: str) -> list[str]:
+    inner = value.strip()[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ",":
+            item = "".join(buf).strip()
+            if item:
+                items.append(_unquote_yaml_scalar(item))
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(_unquote_yaml_scalar(tail))
+    return items
+
+
+def _empty_frontmatter() -> dict[str, Any]:
+    return {
+        "title": "",
+        "tags": [],
+        "initiative": "",
+        "engine": "",
+        "tldr": "",
+        "related-notes": [],
+        "aliases": [],
+        "status": "",
+        "sensitivity": "",
+    }
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Lightweight stdlib YAML frontmatter parser returning `(metadata, body)`."""
+    if not text:
+        return _empty_frontmatter(), ""
+    cleaned = text.lstrip("\ufeff")
+    lines = cleaned.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return _empty_frontmatter(), cleaned
+
+    end_idx: int | None = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() in ("---", "..."):
+            end_idx = i
+            break
+    if end_idx is None:
+        return _empty_frontmatter(), cleaned
+
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :])
+
+    raw_meta: dict[str, Any] = {}
+    list_keys = {"tags", "related-notes", "aliases"}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if ":" not in line or line[0].isspace():
+            i += 1
+            continue
+        raw_key, raw_val = line.split(":", 1)
+        key = raw_key.strip().lower().replace("_", "-")
+        val = raw_val.strip()
+
+        if val in (">", "|", ">-", "|-"):
+            block_lines: list[str] = []
+            i += 1
+            while i < len(fm_lines) and (fm_lines[i].startswith((" ", "\t")) or not fm_lines[i].strip()):
+                block_lines.append(fm_lines[i].strip())
+                i += 1
+            joiner = " " if val.startswith(">") else "\n"
+            raw_meta[key] = joiner.join(b for b in block_lines if b).strip()
+            continue
+
+        if not val:
+            items: list[str] = []
+            i += 1
+            while i < len(fm_lines):
+                sub = fm_lines[i]
+                sub_s = sub.strip()
+                if not sub_s:
+                    i += 1
+                    continue
+                if sub_s.startswith("- "):
+                    item_val = _unquote_yaml_scalar(sub_s[2:].strip())
+                    if item_val:
+                        items.append(item_val)
+                    i += 1
+                elif sub.startswith((" ", "\t")):
+                    i += 1
+                else:
+                    break
+            raw_meta[key] = items if items or key in list_keys else ""
+            continue
+
+        if val.startswith("[") and val.endswith("]") and not val.startswith("[["):
+            raw_meta[key] = _parse_inline_yaml_list(val)
+        elif key in list_keys:
+            if "," in val:
+                raw_meta[key] = [_unquote_yaml_scalar(p) for p in val.split(",") if p.strip()]
+            else:
+                scalar = _unquote_yaml_scalar(val)
+                raw_meta[key] = [scalar] if scalar else []
+        else:
+            raw_meta[key] = _unquote_yaml_scalar(val)
+        i += 1
+
+    def _as_list(k: str) -> list[str]:
+        v = raw_meta.get(k)
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        if isinstance(v, str) and v.strip():
+            return [v.strip()]
+        return []
+
+    def _as_str(k: str) -> str:
+        v = raw_meta.get(k)
+        if isinstance(v, list):
+            return ", ".join(str(x).strip() for x in v if str(x).strip())
+        return str(v).strip() if v is not None else ""
+
+    meta = {
+        "title": _as_str("title"),
+        "tags": _as_list("tags"),
+        "initiative": _as_str("initiative"),
+        "engine": _as_str("engine"),
+        "tldr": _as_str("tldr"),
+        "related-notes": _as_list("related-notes"),
+        "aliases": _as_list("aliases"),
+        "status": _as_str("status"),
+        "sensitivity": _as_str("sensitivity"),
+    }
+    return meta, body
+
+
+def _has_luhn_card_number(text: str) -> bool:
+    for m in _CARD_CANDIDATE_SIMPLE_RE.finditer(text):
+        digits = re.sub(r"[ -]+", "", m.group(1))
+        if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
+            continue
+        if digits[0] not in ("3", "4", "5", "6"):
+            continue
+        total = 0
+        for idx, ch in enumerate(reversed(digits)):
+            d = int(ch)
+            if idx % 2 == 1:
+                d *= 2
+                if d > 9:
+                    d -= 9
+            total += d
+        if total % 10 == 0:
+            return True
+    return False
+
+
+def _has_strong_b2b_work_context(text: str) -> bool:
+    """Return True only when text contains >= 2 distinct B2B work/governance cues
+    including at least one unambiguous technical or B2B governance term.
+    """
+    if not text:
+        return False
+    if not _WORK_GOVERNANCE_STRONG_CUE_RE.search(text):
+        return False
+    cues = {m.group(0).lower() for m in _WORK_GOVERNANCE_CUE_RE.finditer(text)}
+    return len(cues) >= 2
+
+
+def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
+    """Return a canonical metadata-only reason code if `text` has hard strict content, else None.
+
+    NEVER returns raw matched text, substrings, or PII.
+    """
+    if not text:
+        return None
+    if _HARD_STRICT_KEY_OR_TOKEN_RE.search(text) or has_sk_secret_token(text):
+        return "hard_secret"
+    if has_valid_iban(text):
+        return "iban"
+    if _HARD_STRICT_SSN_RE.search(text) or _HARD_STRICT_BSN_RE.search(text):
+        return "national_id"
+    if _has_luhn_card_number(text):
+        return "payment_card"
+    if _STRICT_DUTCH_NATIONAL_ID_RE.search(text):
+        return "national_id"
+    if _STRICT_DUTCH_BLOOD_RE.search(text) or _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
+        return "blood_dosage"
+    if _STRICT_DUTCH_TAX_RE.search(text):
+        return "tax_finance"
+    if _STRICT_DUTCH_LEGAL_RE.search(text):
+        return "legal_hr"
+    if _STRICT_DUTCH_PERSONAL_RE.search(text):
+        return "personal_note"
+    if _STRICT_DUTCH_CLINICAL_RE.search(text) or _PERSONAL_CLINICAL_OUTCOME_RE.search(text):
+        return "clinical_terms"
+    if _STRICT_DUTCH_HARD_BODY_RE.search(text):
+        return "sensitive_content"
+    if _CLINICAL_DOMAIN_TERM_RE.search(text):
+        probe = f"{rel_path}\n{text}" if rel_path else text
+        b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
+        if len(b2b_cues) < 3:
+            return "clinical_terms"
+    return None
+
+
+def _has_hard_strict_content(text: str, *, rel_path: str = "") -> bool:
+    """Return True if text has hard secrets/PII, personal clinical/tax indicators, or clinical dosages."""
+    return _detect_hard_strict_reason(text, rel_path=rel_path) is not None
+
+
+def _is_strict_folder_path(rel_path: str) -> bool:
+    if not rel_path:
+        return False
+    dir_parts = Path(rel_path).parts[:-1]
+    for part in dir_parts:
+        low = part.lower()
+        if low in _STRICT_FOLDER_TOKENS:
+            return True
+        for tok in _PATH_SPLIT_RE.split(low):
+            if tok and tok in _STRICT_FOLDER_TOKENS:
+                return True
+    return False
+
+
+def classify_text_sensitivity(
+    text: str,
+    *,
+    rel_path: str = "",
+    is_strict_folder: bool = False,
+    work_context: bool = False,
+) -> SensitivityLevel:
+    """Calibrated sensitivity classifier preserving strict protection for real PII/clinical/private notes."""
+    cleaned = (text or "").strip()
+    in_strict_folder = bool(is_strict_folder or _is_strict_folder_path(rel_path))
+    if in_strict_folder:
+        return SensitivityLevel.STRICT
+    if not cleaned:
+        return SensitivityLevel.LOW
+    if _has_hard_strict_content(cleaned, rel_path=rel_path):
+        return SensitivityLevel.STRICT
+
+    envelope = RequestEnvelope(request_id="sensitivity-classify", prompt=cleaned)
+    base = classify_sensitivity(envelope)
+
+    probe = f"{rel_path}\n{cleaned}" if rel_path else cleaned
+    has_work_cue = bool(work_context or _has_strong_b2b_work_context(probe))
+
+    if base == SensitivityLevel.STRICT:
+        if has_work_cue:
+            return SensitivityLevel.HIGH
+        return SensitivityLevel.STRICT
+
+    if base == SensitivityLevel.LOW and has_work_cue and _B2B_HEALTH_DOMAIN_RE.search(cleaned):
+        return SensitivityLevel.MEDIUM
+
+    return base

@@ -7,7 +7,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 
 AUDIT_SCHEMA_VERSION = "gateway_audit.v2"
@@ -144,6 +144,41 @@ class SqlPolicyViolationError(SchemaExecutionError):
 
 class SchemaLeakError(EgressBlockedError):
     """Raised when the Tier 0 leak guard detects sensitive data in an outbound schema prompt."""
+
+
+class VaultSecurityError(CoreGatewayError):
+    """Raised on symlink DB/key paths, path traversal, or insecure file permissions."""
+
+
+class VaultClientError(CoreGatewayError):
+    """Raised on local HTTP transport, protocol, or strict JSON errors."""
+
+
+class SandboxAgentError(CoreGatewayError):
+    """Raised on masked sandbox agent execution or validation failures."""
+
+
+SandboxStatus = Literal["ok", "needs_confirmation", "blocked_policy", "blocked_leak", "max_turns", "error"]
+StrictFilePolicy = Literal[
+    "auto_local",
+    "block_and_notify",
+    "tee_zdr",
+    "route_zdr",
+    "ask_case_by_case",
+]
+LocalStrictFallbackFn = Callable[[str, Sequence[str]], Mapping[str, Any] | str]
+
+DEFAULT_MAX_TURNS = 8
+DEFAULT_MAX_WALL_SECONDS = 900.0
+SANDBOX_DEAD_END_ERROR_CODES: frozenset[str] = frozenset({
+    "disabled_by_policy",
+    "project_not_mounted",
+    "read_only_mode",
+    "requires_confirmation",
+})
+SANDBOX_AGENT_SYSTEM_PREFIX = (
+    "You are an autonomous frontier assistant working inside privacy-masked local mirror workspaces."
+)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:

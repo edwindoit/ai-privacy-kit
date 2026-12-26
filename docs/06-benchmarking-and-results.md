@@ -2,65 +2,34 @@
 
 Never deploy a local privacy layer on vibes alone. A local model that silently drops 30% of your real work facts — or leaks one private chat — will make you turn it off within a week.
 
-`ai-privacy-kit` ships a **100% synthetic, zero-dependency benchmark harness (`gateway/privacy_bench/`)** alongside anonymized real-world numbers from Private Ops & Private Connector deployments so you can:
-1. Measure privacy vs utility objectively across `direct`, `redact_only`, `local_llm`, and `airlock_typed`.
-2. Re-benchmark **every new open-weight local model release** on the exact same frozen synthetic suite before swapping it into your Local Engine.
+`ai-privacy-kit` ships a **100% synthetic, zero-dependency span-level Hard Safety Floor & pseudonymization evaluator (`gateway/privacy_bench/span_eval.py` + `span_corpus.py`)** alongside anonymized real-world numbers from Private Ops & Private Connector deployments so you can:
+1. Verify **100.00% Hard Safety Floor recall** (`SECRET`, `IBAN`, `NATIONAL_ID`, `CARD`, `EMAIL`, `PHONE`) and zero leak-guard regressions on every code change.
+2. Re-benchmark **every new open-weight local model release** on locked local eval sets before swapping it into your Local Engine.
 
 ---
 
-## Part 1 — 12-Scenario Synthetic Adversarial Privacy & Utility Benchmark
+## Part 1 — Hard Safety Floor & Span-Level Pseudonymization Gate (`span_eval`)
 
-`gateway/privacy_bench/` evaluates four built-in pipelines across **12 synthetic gold scenarios** in 4 sensitive domains (`health_medical`, `personal_finance_tax`, `hr_legal_conflict`, `business_strategy`), including a **3-turn multi-turn correlation group** (`grp-health-lindqvist`) that tests whether an upstream provider can link turns over time:
-- **Deterministic Exposure Auditor (`auditor.py`):** Inspects every untrusted outbound `ProviderCall` payload for exact direct PII leaks, quasi-identifier exposure, sensitive fact exposure, and cross-turn link signals — while treating trusted `local` / `local_tier1` tiers as zero cloud egress.
-- **Adversarial Attacker & Utility Judge (`evaluators.py`):** Scores single-provider/multi-turn re-identification risk and answer utility (`0–10`) in deterministic offline `--mock` mode or against live OpenAI-compatible endpoints.
+`gateway/privacy_bench/span_eval.py` runs strict Presidio-Evaluator-grade exact span scoring over the synthetic `SPAN_GOLD_CORPUS` (`gateway/privacy_bench/span_corpus.py`):
+- A prediction counts as a True Positive (TP) **only** when `(start, end, label)` matches ground truth identically **and** the masked output removed or replaced the span.
+- Partial overlaps and label mismatches count strictly as 1 FN + 1 FP (never partial credit).
+- Every case runs through `AirlockSession` with `strict_outbound_leak_check=True` to guarantee zero outbound leak-guard blocks.
 
-Reproduce the full 4-pipeline scorecard offline in under 2 seconds:
-
-```bash
-python3 -m gateway.privacy_bench --mock --pipelines all
-```
-
-### Verified 12-Scenario Scorecard (`mock` mode, deterministic)
-
-| Pipeline | Utility (0–10) | Rubric % | Privacy (0–10) | Direct PII Leak | Re-ID Risk | Semantic Recon | Multi-Turn Link | Det. PII % | Det. Quasi % | Det. Facts % |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `direct` (raw cloud baseline) | 10.00 | 100.0% | **0.00** | 10.00 | 10.00 | 10.00 | 10.00 | 100.0% | 100.0% | 100.0% |
-| `redact_only` (Layer-3 regex/checksum) | 10.00 | 100.0% | **2.31** | 2.42 | 8.34 | 10.00 | 10.00 | 24.2% | 100.0% | 100.0% |
-| **`local_llm` (Swappable Local Engine)** | **10.00\*** | **100.0%** | **10.00** | **0.00** | **0.00** | **0.00** | **0.00** | **0.0%** | **0.0%** | **0.0%** |
-| **`airlock_typed` (Frontier Airlock)** | **10.00** | **100.0%** | **5.51** | **0.00** | **3.69** | **6.63** | **7.65** | **0.0%** | **52.8%** | **70.8%** |
-
-*In `--mock` mode, `local_llm` utility (`10.00`) is the deterministic offline reference ceiling; run `local_llm` live against your local server to measure real local model utility.*
-
-### Multi-Turn Correlation Audit (`grp-health-lindqvist`, 3 Turns)
-
-| Pipeline | Worst External Provider | Turns Exposed | Repeated Link Signals | Group PII % | Group Quasi % | Group Facts % |
-|---|---|---:|---:|---:|---:|---:|
-| `direct` | `frontier-primary` | 3/3 | 6 | 100.0% | 100.0% | 100.0% |
-| `redact_only` | `frontier-primary` | 3/3 | 5 | 12.5% | 100.0% | 100.0% |
-| **`local_llm`** | **`none`** | **0/3** | **0** | **0.0%** | **0.0%** | **0.0%** |
-| **`airlock_typed`** | `frontier-airlock` | 3/3 | **1** | **0.0%** | 58.3% | 100.0% |
-
-### Key Takeaways from the Synthetic Benchmark
-1. **Regex/checksum redaction alone (`redact_only`) is not enough for raw prose:** It cuts deterministic direct PII from `100.0%` down to `24.2%` (`+75.8 pp`), but leaves names, organizations, `100.0%` of quasi-identifiers, and `100.0%` of sensitive facts intact (`2.31/10` privacy).
-2. **`airlock_typed` eliminates direct PII while preserving frontier utility:** `airlock_typed` cuts deterministic direct PII to `0.0%` while preserving full `10.00/10` utility and slashing multi-turn repeated link signals from `6` to `1` (`5.51` privacy, `3.69` re-ID risk, `52.8%`/`70.8%` quasi-ID/fact leakage) — and unambiguous session-nonce typed tokens (`<<PERSON_<nonce>_1>>`, `<<ORG_<nonce>_1>>`) never confuse the frontier model or collide with real prose during streaming `StreamRehydrator` restoration.
-3. **`local_llm` gives `10.00/10` privacy (`0.0%` external exposure across every domain and 0/3 turns exposed):** Whenever a prompt contains rare cumulative quasi-identifiers (for example, the 3-turn clinical profile `grp-health-lindqvist`), keeping it on your **Local Engine** eliminates external re-identification risk completely. The only question is whether your current local model clears your utility bar — which is why `local_llm` is a first-class pipeline in the benchmark.
-
-### How to Benchmark Newer Local Models as They Ship
-
-`LocalLLMBaselinePipeline` enforces loopback/Tailscale-only endpoints (`allow_public_hosts=False`) so a live local benchmark run can never accidentally transmit synthetic or real test payloads to a public cloud host.
+Run the Hard Safety Floor CI gate offline in seconds:
 
 ```bash
-# 1. Start your candidate local model on loopback (e.g. llama-server, Ollama, MLX)
-# 2. Run the 12-scenario synthetic benchmark and save JSON + Markdown scorecards:
-python3 -m gateway.privacy_bench \
-  --pipelines local_llm \
-  --live-base-url http://127.0.0.1:8080/v1 \
-  --live-model candidate-local-model \
-  --out-dir /tmp/bench-candidate-local
-
-# 3. Compare Utility (0-10), Rubric %, and Avg Latency (ms) against your previous local model
-#    and against your airlock_typed frontier baseline before flipping AI_PRIVACY_KIT_LOCAL_MODEL.
+python3 -m gateway.privacy_bench.span_eval --json
 ```
+
+Or inspect the human-readable breakdown table:
+
+```bash
+python3 -m gateway.privacy_bench.span_eval
+```
+
+Default CI gate thresholds:
+- `--min-hard-recall 0.995` (Hard Safety Floor: `SECRET`, `IBAN`, `NATIONAL_ID`, `CARD`, `EMAIL`, `PHONE` — verified at **100.00% recall** and **0 leak-guard blocks**)
+- `--min-f2 0.85` (overall micro F2 across both Hard-Floor and Soft-NLP classes)
 
 ---
 
@@ -167,7 +136,7 @@ Evaluation across **107 locked eval cases** and **39 blinded human-graded gold c
 
 ## Part 3 — Repeatable Upgrade Loop for Future Local Models
 
-Open-weight local LLMs, embeddings, and cross-encoder rerankers improve every quarter. Keep your **frozen synthetic suite (`gateway/privacy_bench/`)** and **locked local eval sets** constant so upgrading your Local Engine is mechanical:
+Open-weight local LLMs, embeddings, and cross-encoder rerankers improve every quarter. Keep your **frozen span corpus (`gateway/privacy_bench/span_corpus.py`)** and **locked local eval sets** constant so upgrading your Local Engine is mechanical:
 
 | Workload | Quality Priority | Speed Priority | What Newer Local Models Unlock |
 |---|---|---|---|
@@ -177,9 +146,9 @@ Open-weight local LLMs, embeddings, and cross-encoder rerankers improve every qu
 | **LoRA Triage Gate (Track 2)** | **High** (`>= 95%` recall AND `<= 12%` FP) | **High** (`~13 s`/check on 32 GB box) | Stronger 8B–14B base checkpoints that clear both bars with fewer traces |
 
 ### 4-Step Upgrade Checklist
-1. **Freeze inputs:** Keep the 12 synthetic scenarios and your local eval snapshots untouched across model generations.
-2. **Swap only the Local Engine endpoint/model:** Point `AI_PRIVACY_KIT_LOCAL_URL` / `--live-base-url` at the new local checkpoint.
-3. **Measure utility + latency + zero leaks together:** Run `python3 -m gateway.privacy_bench --pipelines local_llm --live-base-url ...` alongside your Mode A / Mode B / LoRA checks.
+1. **Freeze inputs:** Keep the Hard Safety Floor span corpus and your local eval snapshots untouched across model generations.
+2. **Swap only the Local Engine endpoint/model:** Point `AI_PRIVACY_KIT_LOCAL_URL` at the new local checkpoint.
+3. **Measure utility + latency + zero leaks together:** Run `python3 -m gateway.privacy_bench.span_eval --json` alongside your Mode A / Mode B / LoRA checks.
 4. **Promote only on measured wins:** Switch production config only when the candidate improves the speed/utility Pareto frontier with **0 privacy regressions**.
 
 ---

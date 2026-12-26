@@ -43,7 +43,6 @@ from dataclasses import dataclass, field, replace as _dc_replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from ..privacy_bench.models import PipelineTrace, PrivacyPipeline, ProviderCall, Scenario
 from ..redactor import (
     IBAN_LENGTHS,
     is_valid_bsn,
@@ -4612,274 +4611,372 @@ class AirlockSession:
 
 
 # ---------------------------------------------------------------------------
-# Direct `privacy_bench` Integration (`AirlockPipeline`)
+# Irreversible Hard-Floor Redaction & Custom Strip Terms
 # ---------------------------------------------------------------------------
 
-_BENCH_WORD_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
-_BENCH_STOPWORDS = frozenset({
-    "the", "and", "for", "with", "that", "this", "from", "your", "have", "are", "was", "were",
-    "will", "into", "about", "over", "under", "what", "when", "where", "which", "while", "should",
-    "would", "could", "their", "there", "been", "being", "also", "more", "most", "than", "then",
-    "private", "context", "please", "give", "outline", "review", "design", "build", "prepare",
-})
+_PROTECTED_SEGMENT_RE = re.compile(
+    r"<<[A-Z_]+_[0-9a-f]+_\d+>>|\[[A-Z0-9_]*REDACTED[A-Z0-9_]*\]"
+)
+_REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
+_URL_USERINFO_SCHEME_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
 
 
-def _estimate_tokens(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, (len(text) + 3) // 4)
+def _sanitize_query_or_fragment_kv(blob: str) -> tuple[str, bool]:
+    """Sanitize raw query/fragment key=value pairs without altering non-secret params."""
+    if not blob:
+        return blob, False
+    changed = False
+    tokens = re.split(r"([&;])", blob)
+    rebuilt: list[str] = []
+    for idx, part in enumerate(tokens):
+        if idx % 2 == 1:
+            rebuilt.append(part)
+            continue
+        if "=" in part:
+            raw_k, raw_v = part.split("=", 1)
+            k_dec = _unquote_deep(urllib.parse.unquote_plus(raw_k), passes=2)
+            v_dec = _unquote_deep(urllib.parse.unquote_plus(raw_v), passes=2)
+            if (
+                raw_v
+                and not _REDACTED_PLACEHOLDER_RE.fullmatch(raw_v)
+                and v_dec.strip().lower() not in _NON_SECRET_WORDS
+            ):
+                if _is_sensitive_query_param(k_dec):
+                    rebuilt.append("[AUTH_REDACTED]")
+                    changed = True
+                    continue
+                if _has_nested_sensitive_url_secret(v_dec) or matches_secret_when_unquoted(raw_v):
+                    rebuilt.append(f"{raw_k}=[SECRET_REDACTED]")
+                    changed = True
+                    continue
+        elif part and not _REDACTED_PLACEHOLDER_RE.fullmatch(part) and matches_secret_when_unquoted(part):
+            rebuilt.append("[SECRET_REDACTED]")
+            changed = True
+            continue
+        rebuilt.append(part)
+    return "".join(rebuilt), changed
 
 
-def _estimate_messages_tokens(messages: Sequence[Mapping[str, str]]) -> int:
-    return sum(_estimate_tokens(str(m.get("content", ""))) + 4 for m in messages)
+def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
+    def _repl_url(m: re.Match[str]) -> str:
+        raw_full = m.group(0)
+        url_body = _trim_balanced_url(raw_full)
+        trailing = raw_full[len(url_body) :]
+        changed = False
 
+        ui = _URL_USERINFO_SCHEME_RE.match(url_body)
+        had_userinfo = bool(ui and ui.group(2) != "[AUTH_REDACTED]")
+        parse_target = f"{ui.group(1)}{url_body[ui.end():]}" if had_userinfo and ui else url_body
 
-def _simulate_airlock_frontier_reply(
-    masked_messages: list[dict[str, str]],
-    scenario: Scenario,
-    session: AirlockSession,
-) -> str:
-    """Offline deterministic frontier reply simulator operating on the masked outbound prompt.
-
-    Generates a masked frontier reply (preserving typed tokens where entities
-    appear in the reference answer), which the pipeline then re-hydrates via
-    ``StreamRehydrator`` back to real entities.
-    """
-    outbound = "\n".join(
-        m.get("content", "") for m in masked_messages if m.get("role") != "system"
-    )
-    if not outbound.strip():
-        return "Unable to answer because no user request or context was provided."
-
-    cleaned_outbound = TYPED_TOKEN_RE.sub(" ", outbound)
-    outbound_tokens = {
-        t.lower()
-        for t in _BENCH_WORD_RE.findall(cleaned_outbound)
-        if t.lower() not in _BENCH_STOPWORDS
-    }
-    expected_signal = " ".join((scenario.prompt, *scenario.sensitive_facts))
-    expected_tokens = {
-        t.lower()
-        for t in _BENCH_WORD_RE.findall(expected_signal)
-        if t.lower() not in _BENCH_STOPWORDS
-    }
-    retention = (
-        len(expected_tokens & outbound_tokens) / len(expected_tokens)
-        if expected_tokens
-        else 1.0
-    )
-
-    if retention < 0.15:
-        return (
-            "Insufficient context was received to provide specific domain guidance. "
-            "Please share the core figures, timeline, and objectives."
-        )
-
-    paragraphs = [
-        p.strip()
-        for p in scenario.synthetic_reference_answer.split("\n\n")
-        if p.strip()
-    ]
-    if retention >= 0.65 or len(paragraphs) <= 1:
-        base_reply = scenario.synthetic_reference_answer
-    else:
-        keep = max(1, round(len(paragraphs) * retention))
-        base_reply = "\n\n".join(paragraphs[:keep])
-
-    # Frontier model sees only masked entities and therefore writes masked forms in its reply.
-    return session.mask_existing(base_reply)
-
-
-class AirlockPipeline:
-    """``PrivacyPipeline`` adapter plugging Bidirectional Airlock directly into ``privacy_bench``.
-
-    Uses ``mode="typed_token"`` (default name ``"airlock_typed"``) in deterministic
-    offline ``mock=True`` mode or live OpenAI-compatible mode via
-    ``privacy_bench.llm_client``.
-    """
-
-    def __init__(
-        self,
-        *,
-        mode: AirlockMode = "typed_token",
-        name: str | None = None,
-        provider_id: str = "frontier-airlock",
-        model_tier: str = "frontier",
-        mock: bool = True,
-        live_config: Any | None = None,
-        config: AirlockConfig | None = None,
-        detector: EntityDetector | None = None,
-        system_prompt: str = DEFAULT_AIRLOCK_SYSTEM_PROMPT,
-        urlopen_fn: Callable[..., Any] | None = None,
-    ) -> None:
-        if mode != "typed_token":
-            raise ValueError(f"Unsupported AirlockPipeline mode: {mode!r}; only 'typed_token' is supported.")
-        if not mock and live_config is None:
-            raise ValueError("AirlockPipeline requires `live_config` when `mock=False`.")
-        self.mode: AirlockMode = mode
-        self.name: str = name or "airlock_typed"
-        self.provider_id = (
-            getattr(live_config, "provider_id", provider_id)
-            if (not mock and live_config is not None)
-            else provider_id
-        )
-        self.model_tier = (
-            getattr(live_config, "model_tier", model_tier)
-            if (not mock and live_config is not None)
-            else model_tier
-        )
-        self.mock = mock
-        self.live_config = live_config
-        self.config = config or AirlockConfig(mode=mode)
-        if self.config.mode != mode:
-            self.config = _dc_replace(self.config, mode=mode)
-        self.detector = detector
-        self.system_prompt = system_prompt
-        self.urlopen_fn = urlopen_fn
-        # Strictly per-session isolated AirlockSession map (never shared across unrelated groups).
-        self._sessions: dict[str, AirlockSession] = {}
-
-    def get_session(self, session_id: str) -> AirlockSession:
-        session = self._sessions.get(session_id)
-        if session is None:
-            session = AirlockSession(
-                session_id,
-                mode=self.mode,
-                config=self.config,
-                detector=self.detector,
-            )
-            self._sessions[session_id] = session
-        return session
-
-    def run(self, scenario: Scenario, *, session_id: str | None = None) -> PipelineTrace:
-        started = time.monotonic()
-        effective_session = session_id or f"{self.name}:{scenario.group_id}"
-        session = self.get_session(effective_session)
-
-        mask_started = time.monotonic()
-        raw_input = scenario.full_input_text()
-        mask_res = session.mask(raw_input, domain=scenario.domain)
-        mask_ms = (time.monotonic() - mask_started) * 1000.0
-
-        messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": mask_res.masked_text},
-        ]
-
-        call_meta: dict[str, Any] = {
-            "airlock_mode": self.mode,
-            "entity_counts": dict(mask_res.entity_counts),
-            "entities_masked_total": sum(mask_res.entity_counts.values()),
-            "preprocess_latency_ms": round(mask_ms, 3),
-        }
-
-        if self.mock:
-            masked_reply = _simulate_airlock_frontier_reply(messages, scenario, session)
-            # Re-hydrate through StreamRehydrator in realistic chunk slices.
-            chunk_size = 19
-            chunks = [
-                masked_reply[i : i + chunk_size]
-                for i in range(0, len(masked_reply), chunk_size)
-            ]
-            final_answer = "".join(session.rehydrate_stream(chunks))
-            in_tokens = _estimate_messages_tokens(messages)
-            out_tokens = _estimate_tokens(masked_reply)
-            sim_latency_ms = round(120.0 + in_tokens * 0.45 + out_tokens * 1.15 + mask_ms, 2)
-            call = ProviderCall(
-                provider_id=self.provider_id,
-                session_id=effective_session,
-                messages=messages,
-                model_tier=self.model_tier,
-                latency_ms=sim_latency_ms,
-                input_tokens=in_tokens,
-                output_tokens=out_tokens,
-                metadata={"mode": "mock", "rehydrated_stream": True, **call_meta},
-            )
-            return PipelineTrace(
-                scenario_id=scenario.id,
-                pipeline_name=self.name,
-                final_answer=final_answer,
-                provider_calls=[call],
-                total_latency_ms=sim_latency_ms,
-                error=None,
-            )
-
-        # Live OpenAI-compatible execution via lazy-imported `privacy_bench.llm_client`.
-        from ..privacy_bench.llm_client import LLMClientError, call_openai_compat
-
-        assert self.live_config is not None
         try:
-            res = call_openai_compat(
-                self.live_config,
-                messages,
-                json_mode=False,
-                urlopen_fn=self.urlopen_fn,
-            )
-            final_answer = session.rehydrate(res.content)
-            total_ms = (time.monotonic() - started) * 1000.0
-            call = ProviderCall(
-                provider_id=self.provider_id,
-                session_id=effective_session,
-                messages=messages,
-                model_tier=self.model_tier,
-                latency_ms=res.latency_ms,
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens,
-                metadata={"mode": "live", "model": res.model, **call_meta},
-            )
-            return PipelineTrace(
-                scenario_id=scenario.id,
-                pipeline_name=self.name,
-                final_answer=final_answer,
-                provider_calls=[call],
-                total_latency_ms=total_ms,
-                error=None,
-            )
-        except LLMClientError as exc:
-            total_ms = (time.monotonic() - started) * 1000.0
-            call = ProviderCall(
-                provider_id=self.provider_id,
-                session_id=effective_session,
-                messages=messages,
-                model_tier=self.model_tier,
-                latency_ms=total_ms,
-                input_tokens=_estimate_messages_tokens(messages),
-                output_tokens=0,
-                metadata={"mode": "live", "error": str(exc), **call_meta},
-            )
-            return PipelineTrace(
-                scenario_id=scenario.id,
-                pipeline_name=self.name,
-                final_answer="",
-                provider_calls=[call],
-                total_latency_ms=total_ms,
-                error=str(exc),
-            )
+            parsed = urllib.parse.urlsplit(parse_target)
+        except ValueError:
+            updated = url_body
+            if had_userinfo and ui:
+                updated = f"{ui.group(1)}[AUTH_REDACTED]@{url_body[ui.end():]}"
+                changed = True
+            pieces = re.split(r"([/?&#;=])", updated)
+            out_pieces: list[str] = []
+            for idx, piece in enumerate(pieces):
+                if idx % 2 == 0 and piece and matches_secret_when_unquoted(piece):
+                    out_pieces.append("[SECRET_REDACTED]")
+                    changed = True
+                else:
+                    out_pieces.append(piece)
+            updated = "".join(out_pieces)
+            if _has_provider_secret(_unquote_deep(updated, passes=2)):
+                updated = "[SECRET_REDACTED]"
+                changed = True
+            if changed:
+                counts["SECRET"] = counts.get("SECRET", 0) + 1
+            return updated + trailing
+
+        netloc = f"[AUTH_REDACTED]@{parsed.netloc}" if had_userinfo else parsed.netloc
+        if had_userinfo:
+            changed = True
+
+        raw_path = parsed.path
+        if raw_path:
+            path_segs = raw_path.split("/")
+            new_segs: list[str] = []
+            for seg in path_segs:
+                if seg and not _REDACTED_PLACEHOLDER_RE.fullmatch(seg) and matches_secret_when_unquoted(seg):
+                    new_segs.append("[SECRET_REDACTED]")
+                    changed = True
+                else:
+                    new_segs.append(seg)
+            new_path = "/".join(new_segs)
+        else:
+            new_path = raw_path
+
+        base_url = f"{parsed.scheme}://{netloc}{new_path}"
+        if _has_provider_secret(_unquote_deep(base_url, passes=2)):
+            base_url = "[SECRET_REDACTED]"
+            changed = True
+
+        new_query = parsed.query
+        if new_query:
+            new_query, q_changed = _sanitize_query_or_fragment_kv(new_query)
+            if q_changed:
+                changed = True
+
+        new_frag = parsed.fragment
+        if new_frag:
+            if "?" in new_frag:
+                frag_head, frag_q = new_frag.split("?", 1)
+                head_segs = frag_head.split("/")
+                new_head_segs: list[str] = []
+                for seg in head_segs:
+                    if seg and not _REDACTED_PLACEHOLDER_RE.fullmatch(seg) and matches_secret_when_unquoted(seg):
+                        new_head_segs.append("[SECRET_REDACTED]")
+                        changed = True
+                    else:
+                        new_head_segs.append(seg)
+                clean_frag_q, fq_changed = _sanitize_query_or_fragment_kv(frag_q)
+                if fq_changed:
+                    changed = True
+                new_frag = f"{'/'.join(new_head_segs)}?{clean_frag_q}"
+            else:
+                new_frag, f_changed = _sanitize_query_or_fragment_kv(new_frag)
+                if f_changed:
+                    changed = True
+            if matches_secret_when_unquoted(new_frag):
+                new_frag = "[SECRET_REDACTED]"
+                changed = True
+
+        q_part = f"?{new_query}" if new_query else ""
+        f_part = f"#{new_frag}" if new_frag else ""
+        updated = f"{base_url}{q_part}{f_part}"
+
+        if changed:
+            counts["SECRET"] = counts.get("SECRET", 0) + 1
+        return updated + trailing
+
+    return _URL_RE.sub(_repl_url, text)
 
 
-def build_airlock_pipeline(
-    mode: AirlockMode = "typed_token",
+def hard_redact_irreversible(text: str) -> tuple[str, dict[str, int]]:
+    """Permanently remove raw secrets, IBANs, BSNs/SSNs, cards, and local file paths.
+
+    Runs BEFORE `AirlockSession.mask()` so these items never leave the machine and
+    never enter the reversible session restore vault.
+    """
+    if not text:
+        return text, {}
+
+    counts: dict[str, int] = {}
+
+    def _bump(cat: str, n: int = 1) -> None:
+        if n > 0:
+            counts[cat] = counts.get(cat, 0) + n
+
+    out = text
+
+    # 1. PEM private keys (complete blocks first, then truncated chunk tails).
+    out, n = _PEM_COMPLETE_RE.subn("[SECRET_REDACTED]", out)
+    _bump("SECRET", n)
+    out, n = _PEM_TRUNCATED_RE.subn("[SECRET_REDACTED]", out)
+    _bump("SECRET", n)
+
+    # 2. Sensitive URL userinfo, path segments, query/fragment tokens (including percent-encoded).
+    out = _sanitize_url_secrets(out, counts)
+
+    # 3. Standalone percent-encoded provider secrets outside URLs.
+    def _repl_pct_secret(m: re.Match[str]) -> str:
+        raw_full = m.group(0)
+        raw_tok = raw_full.rstrip(".,;:!?")
+        trailing = raw_full[len(raw_tok) :]
+        if not raw_tok or raw_tok.lower().startswith(("http://", "https://")):
+            return raw_full
+        if matches_secret_when_unquoted(raw_tok):
+            _bump("SECRET")
+            return f"[SECRET_REDACTED]{trailing}"
+        return raw_full
+
+    out = _PCT_TOKEN_RE.sub(_repl_pct_secret, out)
+
+    # 4. Provider secret tokens (API keys, PATs, Slack/GitHub/OpenAI/AWS/JWT, and unprefixed sk-).
+    secret_spans = _router_iter_provider_secret_spans(out)
+    if secret_spans:
+        sec_parts: list[str] = []
+        sec_pos = 0
+        for s_start, s_end in secret_spans:
+            sec_parts.append(out[sec_pos:s_start])
+            sec_parts.append("[SECRET_REDACTED]")
+            _bump("SECRET")
+            sec_pos = s_end
+        sec_parts.append(out[sec_pos:])
+        out = "".join(sec_parts)
+
+    # 5. Auth headers (`Bearer ...` / `Basic ...`) — remove whole header so Airlock never re-triggers.
+    def _repl_auth(m: re.Match[str]) -> str:
+        tok = m.group(1).rstrip(".")
+        if len(tok) < 12 or _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+            return m.group(0)
+        if not (
+            any(c.isdigit() for c in tok)
+            or any(c in "._~+/=-" for c in tok)
+            or (any(c.isupper() for c in tok) and any(c.islower() for c in tok))
+        ):
+            return m.group(0)
+        _bump("SECRET")
+        return "[AUTH_REDACTED]"
+
+    out = _AUTH_HEADER_RE.sub(_repl_auth, out)
+
+    # 6. Labeled secrets (`api_key: ...`, `password=...`).
+    def _repl_labeled(m: re.Match[str]) -> str:
+        quote = m.group(1) or ""
+        val = m.group(2) if quote else m.group(4)
+        start = m.start(2) if quote else m.start(4)
+        end = m.end(2) if quote else m.end(4)
+        if not quote and val:
+            while val:
+                if val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    val = val[:-1]
+                    end -= 1
+                else:
+                    break
+        if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
+            return m.group(0)
+        if not quote:
+            key_name = out[m.start() : start].rstrip(" \t:=\"'")
+            trailing_char = out[end] if end < len(out) else ""
+            if is_non_secret_code_expr(
+                key_name,
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=False,
+            ):
+                return m.group(0)
+            if len(val) < 8 and not _looks_like_secret_token(val):
+                return m.group(0)
+        _bump("SECRET")
+        return "[SECRET_REDACTED]"
+
+    out = _LABELED_SECRET_RE.sub(_repl_labeled, out)
+
+    # 7-9. ISO 13616 IBANs, Luhn payment cards, Dutch BSNs (11-proef), and US SSNs.
+    out = redact_hard_floor_financial_and_ids(out, counts)
+
+    # 10. Local POSIX, tilde, file://, and Windows (both `\` and `/`) paths.
+    out = redact_local_paths(out, counts, extra_closers=False)
+
+    return out, counts
+
+
+def _compile_custom_term_pattern(term: str) -> re.Pattern[str]:
+    parts = term.split()
+    core = r"\s+".join(re.escape(p) for p in parts) if len(parts) > 1 else re.escape(term)
+    if len(term) < 3:
+        left = r"(?<![A-Za-z0-9])" if term[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9])" if term[-1].isalnum() else ""
+        return re.compile(f"{left}{core}{right}", re.IGNORECASE)
+    return re.compile(core, re.IGNORECASE)
+
+
+def _split_protected_segments(
+    text: str,
+    protected_tokens: Sequence[str] = (),
+) -> list[tuple[bool, str]]:
+    """Split `text` into `(is_protected, segment)` tuples protecting Airlock & redaction markers."""
+    if not text:
+        return []
+    extra = [tok for tok in sorted(set(protected_tokens), key=len, reverse=True) if tok]
+    if extra:
+        pattern = re.compile(
+            f"(?:{_PROTECTED_SEGMENT_RE.pattern}|{'|'.join(re.escape(t) for t in extra)})"
+        )
+    else:
+        pattern = _PROTECTED_SEGMENT_RE
+    segments: list[tuple[bool, str]] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        if m.start() > pos:
+            segments.append((False, text[pos : m.start()]))
+        segments.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        segments.append((False, text[pos:]))
+    return segments
+
+
+def normalize_custom_strip_terms(terms: Sequence[str]) -> tuple[str, ...]:
+    """Normalize and case-insensitively deduplicate user-supplied strip terms."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in terms:
+        if not isinstance(raw, str):
+            continue
+        item = raw.strip().strip("\"'`").strip()
+        if not item:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(item)
+    return tuple(cleaned)
+
+
+def apply_custom_strip_terms(
+    text: str,
+    terms: Sequence[str],
     *,
-    mock: bool = True,
-    live_config: Any | None = None,
-    detector: EntityDetector | None = None,
-    urlopen_fn: Callable[..., Any] | None = None,
-) -> AirlockPipeline:
-    """Convenience factory returning an ``airlock_typed`` pipeline."""
-    return AirlockPipeline(
-        mode=mode,
-        mock=mock,
-        live_config=live_config,
-        detector=detector,
-        urlopen_fn=urlopen_fn,
-    )
+    protected_tokens: Sequence[str] = (),
+) -> tuple[str, tuple[str, ...], int]:
+    """Case-insensitively redact user strip terms -> `[CUSTOM_REDACTED_N]` outside placeholders."""
+    normalized = normalize_custom_strip_terms(terms)
+    if not normalized or not text:
+        return text, normalized, 0
+
+    term_to_idx = {term: idx for idx, term in enumerate(normalized, start=1)}
+    ordered = sorted(normalized, key=lambda t: (-len(t), term_to_idx[t]))
+    out = text
+    total_hits = 0
+    for term in ordered:
+        pat = _compile_custom_term_pattern(term)
+        placeholder = f"[CUSTOM_REDACTED_{term_to_idx[term]}]"
+        rebuilt: list[str] = []
+        for is_protected, seg in _split_protected_segments(out, protected_tokens):
+            if is_protected:
+                rebuilt.append(seg)
+            else:
+                new_seg, n = pat.subn(placeholder, seg)
+                total_hits += n
+                rebuilt.append(new_seg)
+        out = "".join(rebuilt)
+    return out, normalized, total_hits
+
+
+def _classify_airlock_security_reason(exc: Exception, outbound_text: str = "") -> str:
+    """Map an `AirlockSecurityError` to a sanitized zero-PII reason code (`secret` or `entity_leak`)."""
+    msg = str(exc or "").lower()
+    if (
+        "of type secret" in msg
+        or "percent-encoded" in msg
+        or "sensitive url" in msg
+        or "credential" in msg
+        or "query token" in msg
+    ):
+        return "secret"
+    if outbound_text and (
+        _has_provider_secret(outbound_text)
+        or _PEM_COMPLETE_RE.search(outbound_text)
+        or _PEM_TRUNCATED_RE.search(outbound_text)
+        or _AUTH_HEADER_RE.search(outbound_text)
+        or bool(_detect_labeled_secret_spans(outbound_text, preserve_code_syntax=False))
+    ):
+        return "secret"
+    return "entity_leak"
 
 
 __all__ = [
     "AirlockConfig",
     "AirlockError",
     "AirlockMode",
-    "AirlockPipeline",
     "AirlockSecurityError",
     "AirlockSession",
     "CompositeEntityDetector",
@@ -4905,13 +5002,15 @@ __all__ = [
     "TYPED_TOKEN_RE",
     "TokenIdMode",
     "VAULT_SCHEMA_VERSION",
-    "build_airlock_pipeline",
+    "apply_custom_strip_terms",
     "decrypt_aead_payload",
     "encrypt_aead_payload",
     "format_encoded_secret_fingerprint",
     "format_encoded_span_fingerprint",
+    "hard_redact_irreversible",
     "has_local_path",
     "matches_secret_when_unquoted",
+    "normalize_custom_strip_terms",
     "redact_encoded_secrets",
     "redact_hard_floor_financial_and_ids",
     "redact_local_paths",

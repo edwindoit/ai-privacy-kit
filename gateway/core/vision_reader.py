@@ -78,19 +78,16 @@ from .contracts import (
     ContractValidationError,
     CoreGatewayError,
     EgressBlockedError,
+    VaultClientError,
+    VaultSecurityError,
+    parse_strict_json,
 )
-from .egress import build_safe_opener
+from .egress import build_safe_opener, validate_local_endpoint_url
+from .keystore import KeyStoreError, load_secret_key
 from .telemetry import (
     open_parent_dir_nofollow,
     reject_symlinks,
     sanitize_audit_text,
-)
-from .vault_index import (
-    VaultClientError,
-    VaultSecurityError,
-    load_secret_key,
-    parse_strict_json,
-    validate_local_endpoint_url,
 )
 
 
@@ -647,8 +644,8 @@ class LocalVisionClient:
                 allow_tailscale=ep.allow_tailscale,
             )
             try:
-                api_key = load_secret_key(api_key_file=ep.api_key_file)
-            except VaultSecurityError as exc:
+                api_key = load_secret_key(api_key_file=ep.api_key_file, error_cls=VaultSecurityError)
+            except (KeyStoreError, VaultSecurityError) as exc:
                 raise VisionSecurityError(str(exc)) from exc
             prepared.append(_PreparedEndpoint(config=ep, resolved_url=resolved_url, api_key=api_key))
         self._endpoints: tuple[_PreparedEndpoint, ...] = tuple(prepared)

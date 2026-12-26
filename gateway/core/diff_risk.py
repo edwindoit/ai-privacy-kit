@@ -500,7 +500,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _unquote_yaml_scalar(value: str) -> str:
-    """Exact mirror of `vault_index._unquote_yaml_scalar` (does NOT strip inline `#` comments)."""
+    """Exact mirror of `router._unquote_yaml_scalar` (does NOT strip inline `#` comments)."""
     s = value.strip()
     if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
         return s[1:-1].strip()
@@ -508,7 +508,7 @@ def _unquote_yaml_scalar(value: str) -> str:
 
 
 def _parse_inline_yaml_list(value: str) -> list[str]:
-    """Exact mirror of `vault_index._parse_inline_yaml_list`."""
+    """Exact mirror of `router._parse_inline_yaml_list`."""
     inner = value.strip()[1:-1].strip()
     if not inner:
         return []

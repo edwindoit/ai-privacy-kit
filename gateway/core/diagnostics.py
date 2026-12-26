@@ -77,7 +77,7 @@ from .control_center import (
     normalize_local_tee_proxy_endpoint,
     tee_proxy_startup_hint,
 )
-from .egress import SpendGuard, build_safe_opener
+from .egress import SpendGuard, build_safe_opener, validate_local_endpoint_url
 from .entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME
 from .keystore import detect_pseudonym_encryption_capability
 from .masked_mirror import (
@@ -97,7 +97,6 @@ from .proxy import (
 from .router import PrivacyRouter, TierAvailability, is_valid_iban, is_valid_nl_bsn
 from .telemetry import AuditLedger, LocalShieldEventLog, sanitize_audit_text
 from .tool_restore import ToolSinkPolicy
-from .vault_index import validate_local_endpoint_url
 
 
 SELFTEST_SCHEMA_VERSION = "privacy_selftest.v1"

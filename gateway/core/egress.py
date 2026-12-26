@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
+import socket
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from decimal import Decimal
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .contracts import (
     BudgetExceededError,
@@ -23,8 +25,12 @@ from .contracts import (
     SpendBudget,
     SpendError,
     UnknownPricingError,
+    VaultClientError,
     normalize_sensitivity,
+    parse_strict_json,
 )
+
+DEFAULT_HTTP_TIMEOUT_S = 30.0
 
 _TAILSCALE_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_ULA_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -730,3 +736,110 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def build_safe_opener() -> urllib.request.OpenerDirector:
     """Return a `urllib.request.OpenerDirector` with proxies disabled and redirects blocked."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+
+
+def validate_positive_timeout(timeout_s: float) -> float:
+    """Validate that `timeout_s` is a finite positive number."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ContractValidationError("timeout_s must be a finite positive number.")
+    val = float(timeout_s)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ContractValidationError(f"timeout_s must be finite and > 0, got {timeout_s!r}.")
+    return val
+
+
+def validate_positive_int(value: Any, name: str, *, minimum: int = 1) -> int:
+    """Validate that `value` is a non-bool integer >= `minimum`."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ContractValidationError(f"{name} must be an integer >= {minimum}, got {value!r}.")
+    return value
+
+
+def resolve_local_endpoint(base_url: str, suffix: str) -> str:
+    """Resolve an OpenAI-compatible local `/v1/<suffix>` endpoint URL from `base_url`."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise EgressBlockedError("base_url must be a non-empty string.")
+    trimmed = base_url.strip().rstrip("/")
+    full_suffix = f"/v1/{suffix.lstrip('/')}"
+    if trimmed.endswith(full_suffix):
+        return trimmed
+    if trimmed.endswith("/v1"):
+        return f"{trimmed}/{suffix.lstrip('/')}"
+    return f"{trimmed}{full_suffix}"
+
+
+_validate_positive_timeout = validate_positive_timeout
+_validate_positive_int = validate_positive_int
+_resolve_endpoint = resolve_local_endpoint
+
+
+def post_local_json(
+    url: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout_s: float,
+    max_response_bytes: int,
+    api_key: str | None = None,
+    connect_timeout_s: float | None = 2.0,
+) -> Any:
+    """POST strict JSON to a validated local URL using `build_safe_opener()`.
+
+    Performs a fast bounded TCP reachability pre-check (`connect_timeout_s=2.0`) when
+    `timeout_s > connect_timeout_s`, so a sleeping/offline Tailscale peer fails over in
+    <= 2 s instead of blocking for the full read timeout.
+    """
+    try:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise VaultClientError(f"Failed to serialize JSON request payload: {exc}") from exc
+
+    if (
+        connect_timeout_s is not None
+        and math.isfinite(float(connect_timeout_s))
+        and float(connect_timeout_s) > 0.0
+        and float(timeout_s) > float(connect_timeout_s)
+    ):
+        parsed_u = urllib.parse.urlsplit(url)
+        host = parsed_u.hostname
+        port = parsed_u.port or (443 if parsed_u.scheme == "https" else 80)
+        if host:
+            try:
+                with socket.create_connection((host, port), timeout=float(connect_timeout_s)):
+                    pass
+            except (TimeoutError, OSError) as exc:
+                raise VaultClientError(
+                    f"Local endpoint unreachable (connect probe {type(exc).__name__}): {exc}"
+                ) from exc
+
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(url=url, data=body, headers=headers, method="POST")
+    opener = build_safe_opener()
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            raw = resp.read(max_response_bytes + 1)
+    except EgressBlockedError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise VaultClientError(f"Local endpoint HTTP error {exc.code} for {url}.") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise VaultClientError(f"Local endpoint unreachable ({type(exc).__name__}): {exc}") from exc
+
+    if status is not None and not (200 <= int(status) < 300):
+        raise VaultClientError(f"Local endpoint returned unexpected HTTP status {status}.")
+    if len(raw) > max_response_bytes:
+        raise VaultClientError(
+            f"Local endpoint response exceeded max_response_bytes ({max_response_bytes})."
+        )
+    try:
+        return parse_strict_json(raw)
+    except ValueError as exc:
+        raise VaultClientError(f"Invalid strict JSON from local endpoint: {exc}") from exc

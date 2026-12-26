@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for MultiTierDispatcher, generic v2_cli runtime wiring, 5-pipeline privacy_bench, and v2 CLI."""
+"""Tests for MultiTierDispatcher, generic v2_cli runtime wiring, and v2 CLI."""
 
 from __future__ import annotations
 
@@ -46,12 +46,6 @@ from gateway.core.proxy import (  # noqa: E402
     UpstreamUnavailableError,
 )
 from gateway.core.router import PrivacyRouter, TierAvailability  # noqa: E402
-from gateway.privacy_bench import (  # noqa: E402
-    ALL_PIPELINE_NAMES,
-    BUILTIN_PIPELINE_NAMES,
-    build_builtin_pipeline,
-    cli as bench_cli,
-)
 
 
 def _make_decision(
@@ -333,31 +327,8 @@ class TestGenericRuntimeConfig(unittest.TestCase):
                 srv.shutdown()
 
 
-class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
-    def test_four_pipeline_registry_and_cli_all(self) -> None:
-        self.assertEqual(BUILTIN_PIPELINE_NAMES, ("direct", "redact_only"))
-        self.assertEqual(
-            ALL_PIPELINE_NAMES,
-            (
-                "direct",
-                "redact_only",
-                "local_llm",
-                "airlock_typed",
-            ),
-        )
-        for name in ALL_PIPELINE_NAMES:
-            pipe = build_builtin_pipeline(name, mock=True)
-            self.assertEqual(pipe.name, name)
-
-        out = io.StringIO()
-        with redirect_stdout(out):
-            rc = bench_cli.main(["--mock", "--pipelines", "all", "--domains", "health_medical"])
-        self.assertEqual(rc, 0)
-        md = out.getvalue()
-        for name in ALL_PIPELINE_NAMES:
-            self.assertIn(f"| `{name}` |", md)
-
-    def test_v2_cli_route_airlock_restore_schema_exec_vault_serve_audit_bench(self) -> None:
+class TestV2CLICommands(unittest.TestCase):
+    def test_v2_cli_route_airlock_restore_schema_exec_serve_audit(self) -> None:
         # 1. route
         out = io.StringIO()
         with redirect_stdout(out):
@@ -465,58 +436,7 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
             self.assertAlmostEqual(rows_by_cat["Travel"], 200.0)
             self.assertAlmostEqual(rows_by_cat["Meals"], 45.0)
 
-            # 4. vault-index & vault-search (generic --root / --db, zero hardcoded paths)
-            notes_dir = root / "notes"
-            notes_dir.mkdir()
-            (notes_dir / "atlas_plan.md").write_text(
-                "---\ntitle: Atlas Rollout Plan\ntags: [work, architecture]\n---\n"
-                "# Atlas Rollout Plan\n\n"
-                "The Beacon logistics connector goes live in Q4 with strict read-only safeguards.\n"
-                "See [[security_checklist]].\n",
-                encoding="utf-8",
-            )
-            (notes_dir / "security_checklist.md").write_text(
-                "# Security Checklist\n\n"
-                "Verify 0600 SQLite permissions and loopback-only local engine endpoints.\n",
-                encoding="utf-8",
-            )
-            vault_db = root / "vault.sqlite3"
-            out_vi = io.StringIO()
-            with redirect_stdout(out_vi):
-                rc_vi = v2_cli.main([
-                    "vault-index",
-                    "--root",
-                    str(notes_dir),
-                    "--db",
-                    str(vault_db),
-                    "--sync",
-                    "--stats",
-                    "--no-embed",
-                    "--json",
-                ])
-            self.assertEqual(rc_vi, 0)
-            vi_data = json.loads(out_vi.getvalue())
-            self.assertEqual(vi_data["sync"]["added"], 2)
-            self.assertEqual(vi_data["stats"]["documents"], 2)
-            self.assertGreaterEqual(vi_data["stats"]["links"], 1)
-
-            out_vs = io.StringIO()
-            with redirect_stdout(out_vs):
-                rc_vs = v2_cli.main([
-                    "vault-search",
-                    "Beacon logistics rollout",
-                    "--db",
-                    str(vault_db),
-                    "--no-embed",
-                    "--no-rerank",
-                    "--json",
-                ])
-            self.assertEqual(rc_vs, 0)
-            vs_data = json.loads(out_vs.getvalue())
-            self.assertGreaterEqual(len(vs_data["final_chunks"]), 1)
-            self.assertIn("Beacon", vs_data["final_chunks"][0]["text"])
-
-            # 5. serve --check-only
+            # 4. serve --check-only
             ledger_path = root / "audit.v2.jsonl"
             out_srv = io.StringIO()
             with redirect_stdout(out_srv):
@@ -554,21 +474,6 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
             aud_data = json.loads(out_aud.getvalue())
             self.assertEqual(aud_data["entries"], [])
             self.assertEqual(aud_data["stats"]["total_requests"], 0)
-
-        # 7. bench
-        out_bench = io.StringIO()
-        with redirect_stdout(out_bench):
-            rc_bench = v2_cli.main([
-                "bench",
-                "--mock",
-                "--pipelines",
-                "direct,local_llm,airlock_typed",
-                "--scenarios",
-                "biz_01_ma_acquisition",
-            ])
-        self.assertEqual(rc_bench, 0)
-        self.assertIn("| `local_llm` |", out_bench.getvalue())
-        self.assertIn("| `airlock_typed` |", out_bench.getvalue())
 
 
 class TestHardeningRegressions(unittest.TestCase):
@@ -1031,42 +936,6 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.assertEqual(ms2["projects"][0]["name"], "demo-vault")
                 self.assertEqual(ms2["projects"][0]["strict_excluded_count"], 1)
                 self.assertNotIn("source_root", ms2["projects"][0])
-
-            # 4. mirror ask loads the exact same persisted ControlCenterStore settings!
-            captured_configs: list[Any] = []
-
-            class _FakeAgentResult:
-                status = "ok"
-                final_answer = "Done."
-                edited_files: tuple[str, ...] = ()
-                error = ""
-
-                def to_audit_dict(self) -> dict[str, Any]:
-                    return {"status": "ok"}
-
-            class _SpyAgent:
-                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
-                    captured_configs.append(config)
-
-                def run(self, prompt: str) -> _FakeAgentResult:
-                    return _FakeAgentResult()
-
-            with mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _SpyAgent):
-                out_ask = io.StringIO()
-                with redirect_stdout(out_ask):
-                    rc_ask = v2_cli.main([
-                        "mirror", "ask", "Summarize project",
-                        "--project-id", "demo-vault",
-                        "--mirrors-root", str(mirrors_root),
-                        "--settings-path", str(settings_path),
-                        "--no-web-search",
-                        "--json",
-                    ])
-            self.assertEqual(rc_ask, 0)
-            self.assertEqual(len(captured_configs), 1)
-            self.assertEqual(captured_configs[0].strict_file_policy, "block_and_notify")
-            self.assertEqual(captured_configs[0].max_turns, 5)
-            self.assertIn("ProjectKestrel", captured_configs[0].custom_strip_terms)
 
     def test_mirror_onboard_and_sync_honor_persisted_settings_env_and_dangling_symlink_refusal(self) -> None:
         from gateway.core.control_center import ControlCenterStore
@@ -1559,8 +1428,15 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(tty_payload["local_llm_url"], "http://127.0.0.1:1234")
             self.assertEqual(tty_payload["local_model"], "lmstudio-demo")
 
-    def test_proposals_cli_and_cow_reconciler_mirror_ask(self) -> None:
+    def test_proposals_cli_and_cow_reconciler_staging(self) -> None:
+        import dataclasses as _dc
         from gateway.core.control_center import ControlCenterStore
+        from gateway.core.masked_mirror import (
+            MirrorProjectRegistry,
+            StagedProposalStore,
+            create_cow_mirror_clone,
+            stage_mirror_diff_as_proposal,
+        )
         from gateway.core.reconciler_review import LocalReconcilerReviewer
 
         self.assertEqual(
@@ -1605,69 +1481,38 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             canonical_mirror = mirrors_root / "worktrees" / "demo-code"
             canonical_app_before = (canonical_mirror / "app.py").read_text(encoding="utf-8")
 
-            # Fake SandboxAgent that edits app.py AND creates an executable +x script inside the CoW clone
-            observed_mirror_roots: list[Path] = []
+            reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            entry = reg.get("demo-code")
+            assert entry is not None
+            base_cfg = entry.to_config()
 
-            class _FakeEditResult:
-                status = "ok"
-                final_answer = "Updated app.py and added deploy script."
-                edited_files = ("app.py", "run.sh")
-                error = ""
+            def _stage_cow_edits(val: int, *, add_script: bool = False) -> str:
+                pstore = StagedProposalStore(proposals_dir)
+                with create_cow_mirror_clone(base_cfg.mirror_root) as clone_dir:
+                    self.assertNotEqual(clone_dir.resolve(), canonical_mirror.resolve())
+                    (clone_dir / "app.py").write_text(f"VALUE = {val}\n", encoding="utf-8")
+                    edited = ["app.py"]
+                    if add_script:
+                        script_p = clone_dir / "run.sh"
+                        fd = os.open(str(script_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                        try:
+                            os.fchmod(fd, 0o755)
+                            os.write(fd, b"#!/bin/sh\necho ok\n")
+                        finally:
+                            os.close(fd)
+                        edited.append("run.sh")
+                    clone_cfg = _dc.replace(base_cfg, mirror_root=clone_dir)
+                    staged = stage_mirror_diff_as_proposal(
+                        {"demo-code": clone_cfg},
+                        store=pstore,
+                        session_edited_files=tuple(edited),
+                    )
+                    assert staged is not None
+                    return staged.proposal_id
 
-                def to_audit_dict(self) -> dict[str, Any]:
-                    return {"status": "ok", "edited_files": list(self.edited_files)}
+            prop_id = _stage_cow_edits(42, add_script=True)
 
-            class _EditingAgent:
-                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
-                    self._ws = workspaces[0]
-
-                def run(self, prompt: str) -> _FakeEditResult:
-                    mroot = Path(self._ws.config.mirror_root)
-                    observed_mirror_roots.append(mroot)
-                    (mroot / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
-                    script_p = mroot / "run.sh"
-                    fd = os.open(str(script_p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
-                    try:
-                        os.fchmod(fd, 0o755)
-                        os.write(fd, b"#!/bin/sh\necho ok\n")
-                    finally:
-                        os.close(fd)
-                    return _FakeEditResult()
-
-            clean_reviewer = LocalReconcilerReviewer(
-                base_url="http://127.0.0.1:8080",
-                model="local-review-test",
-                llm_fn=lambda *_: json.dumps({
-                    "verdict": "clean",
-                    "summary": "Looks safe.",
-                    "findings": [],
-                    "conflict_resolutions": [],
-                }),
-            )
-
-            out_ask = io.StringIO()
-            with (
-                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
-                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=clean_reviewer),
-                redirect_stdout(out_ask),
-            ):
-                rc_ask = v2_cli.main([
-                    "mirror", "ask", "Update VALUE and add run.sh",
-                    "--project-id", "demo-code",
-                    "--allow-edits",
-                    "--mirrors-root", str(mirrors_root),
-                    "--settings-path", str(settings_path),
-                    "--proposals-dir", str(proposals_dir),
-                    "--no-web-search",
-                ])
-            self.assertEqual(rc_ask, 0)
-            ask_txt = out_ask.getvalue()
-            self.assertIn("Proposal ID: prop_", ask_txt)
-            self.assertIn("privacy-kit proposals apply prop_", ask_txt)
-
-            # CoW isolation invariant: agent ran in a clone != canonical_mirror, and canonical mirror stayed clean!
-            self.assertEqual(len(observed_mirror_roots), 1)
-            self.assertNotEqual(observed_mirror_roots[0].resolve(), canonical_mirror.resolve())
+            # CoW isolation invariant: canonical mirror and real source stayed clean!
             self.assertEqual((canonical_mirror / "app.py").read_text(encoding="utf-8"), canonical_app_before)
             self.assertFalse((canonical_mirror / "run.sh").exists())
             self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
@@ -1685,7 +1530,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(rc_list, 0)
             listed = json.loads(out_list.getvalue())["proposals"]
             self.assertEqual(len(listed), 1)
-            prop_id = listed[0]["proposal_id"]
+            self.assertEqual(listed[0]["proposal_id"], prop_id)
             self.assertEqual(listed[0]["files_count"], 2)
             self.assertIn("0755(+x)", listed[0]["mode_summary"])
 
@@ -1773,34 +1618,15 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(json.loads(out_list2.getvalue())["proposals"], [])
 
             # 5. Stage another proposal and test `proposals reject`
-            out_ask2 = io.StringIO()
-            with (
-                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
-                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=clean_reviewer),
-                redirect_stdout(out_ask2),
-            ):
-                # Change source so editing agent produces a fresh diff
-                (proj_src / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            (proj_src / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
                 v2_cli.main([
                     "mirror", "sync",
                     "--project-id", "demo-code",
                     "--mirrors-root", str(mirrors_root),
                     "--settings-path", str(settings_path),
                 ])
-                out_ask2.truncate(0)
-                out_ask2.seek(0)
-                rc_ask2 = v2_cli.main([
-                    "mirror", "ask", "Edit again",
-                    "--project-id", "demo-code",
-                    "--allow-edits",
-                    "--mirrors-root", str(mirrors_root),
-                    "--settings-path", str(settings_path),
-                    "--proposals-dir", str(proposals_dir),
-                    "--no-web-search",
-                    "--json",
-                ])
-            self.assertEqual(rc_ask2, 0)
-            prop_id2 = json.loads(out_ask2.getvalue())["proposal_id"]
+            prop_id2 = _stage_cow_edits(77, add_script=False)
 
             out_rej = io.StringIO()
             with redirect_stdout(out_rej):
@@ -1821,9 +1647,16 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(rc_rej2, 2)
 
     def test_review_blocked_and_clean_apply_helpers_and_error_status_fail_closed(self) -> None:
+        import dataclasses as _dc
         from types import SimpleNamespace
         from gateway.core.control_center import ControlCenterStore
-        from gateway.core.masked_mirror import MirrorApplyResult
+        from gateway.core.masked_mirror import (
+            MirrorApplyResult,
+            MirrorProjectRegistry,
+            StagedProposalStore,
+            create_cow_mirror_clone,
+            stage_mirror_diff_as_proposal,
+        )
         from gateway.core.reconciler_review import LocalReconcilerReviewer, LocalReviewResult
 
         # 1. Unit tests for _is_review_blocked
@@ -1867,7 +1700,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             })
         )
 
-        # 3. End-to-end: review status="error" downgrades auto_apply to staged proposal & blocks proposals apply without --force
+        # 3. End-to-end: review status="error" blocks proposals apply without --force
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings_path = root / "state" / "control-center.json"
@@ -1897,22 +1730,20 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
                 ])
             self.assertEqual(rc_onb, 0)
 
-            class _OkEditResult:
-                status = "ok"
-                final_answer = "Edited app.py"
-                edited_files = ("app.py",)
-                error = ""
-
-                def to_audit_dict(self) -> dict[str, Any]:
-                    return {"status": "ok", "edited_files": ["app.py"]}
-
-            class _EditingAgent:
-                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
-                    self._ws = workspaces[0]
-
-                def run(self, prompt: str) -> _OkEditResult:
-                    (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
-                    return _OkEditResult()
+            reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            entry = reg.get("demo-code")
+            assert entry is not None
+            base_cfg = entry.to_config()
+            pstore = StagedProposalStore(proposals_dir)
+            with create_cow_mirror_clone(base_cfg.mirror_root) as clone_dir:
+                (clone_dir / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+                staged = stage_mirror_diff_as_proposal(
+                    {"demo-code": _dc.replace(base_cfg, mirror_root=clone_dir)},
+                    store=pstore,
+                    session_edited_files=("app.py",),
+                )
+                assert staged is not None
+                prop_id = staged.proposal_id
 
             error_review = LocalReviewResult(
                 status="error",
@@ -1929,31 +1760,6 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             )
             error_reviewer = mock.Mock(spec=LocalReconcilerReviewer)
             error_reviewer.review.return_value = error_review
-
-            # mirror ask with auto_apply MUST NOT apply when review status == "error" — downgrades to staged proposal!
-            out_ask = io.StringIO()
-            with (
-                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
-                mock.patch.object(v2_cli, "_build_reconciler_reviewer", return_value=error_reviewer),
-                redirect_stdout(out_ask),
-            ):
-                rc_ask = v2_cli.main([
-                    "mirror", "ask", "Set VALUE=99",
-                    "--project-id", "demo-code",
-                    "--allow-edits",
-                    "--mirrors-root", str(mirrors_root),
-                    "--settings-path", str(settings_path),
-                    "--proposals-dir", str(proposals_dir),
-                    "--no-web-search",
-                    "--json",
-                ])
-            self.assertEqual(rc_ask, 0)
-            ask_data = json.loads(out_ask.getvalue())
-            self.assertIn("proposal_id", ask_data)
-            self.assertNotIn("auto_applied", ask_data)
-            self.assertEqual(ask_data["review"]["status"], "error")
-            self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
-            prop_id = ask_data["proposal_id"]
 
             # proposals apply without --force MUST fail closed with exit code 2 and print summary/error
             out_blk_txt = io.StringIO()
@@ -1991,9 +1797,16 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertTrue(json.loads(out_force.getvalue())["deleted"])
             self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 99\n")
 
-    def test_staged_proposal_retained_on_skipped_or_noop_apply_and_failed_mirror_ask_discards_cow(self) -> None:
+    def test_staged_proposal_retained_on_skipped_or_noop_apply(self) -> None:
+        import dataclasses as _dc
         from gateway.core.control_center import ControlCenterStore
-        from gateway.core.masked_mirror import MirrorApplyResult, StagedProposalStore
+        from gateway.core.masked_mirror import (
+            MirrorApplyResult,
+            MirrorProjectRegistry,
+            StagedProposalStore,
+            create_cow_mirror_clone,
+            stage_mirror_diff_as_proposal,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2022,64 +1835,20 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
                 ])
             self.assertEqual(rc_onb, 0)
 
-            # 1. Failed / leak-blocked mirror ask MUST discard CoW edits (never stage or auto-apply)
-            for fail_status in ("error", "blocked_leak", "blocked_policy", "max_turns"):
-                class _FailedEditResult:
-                    status = fail_status
-                    final_answer = ""
-                    edited_files = ("app.py",)
-                    error = f"Turn failed with {fail_status}"
-
-                    def to_audit_dict(self) -> dict[str, Any]:
-                        return {"status": self.status, "edited_files": ["app.py"]}
-
-                class _FailingAgent:
-                    def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
-                        self._ws = workspaces[0]
-
-                    def run(self, prompt: str) -> _FailedEditResult:
-                        (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 666\n", encoding="utf-8")
-                        return _FailedEditResult()
-
-                out_fail = io.StringIO()
-                with (
-                    mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _FailingAgent),
-                    redirect_stdout(out_fail),
-                ):
-                    rc_fail = v2_cli.main([
-                        "mirror", "ask", "Attempt edit",
-                        "--project-id", "demo-code",
-                        "--allow-edits",
-                        "--mirrors-root", str(mirrors_root),
-                        "--settings-path", str(settings_path),
-                        "--proposals-dir", str(proposals_dir),
-                        "--no-web-search",
-                        "--json",
-                    ])
-                self.assertEqual(rc_fail, 1)
-                fail_payload = json.loads(out_fail.getvalue())
-                self.assertNotIn("proposal_id", fail_payload)
-                self.assertNotIn("auto_applied", fail_payload)
-                self.assertEqual((proj_src / "app.py").read_text(encoding="utf-8"), "VALUE = 1\n")
-                self.assertEqual(StagedProposalStore(proposals_dir).list_active(), [])
-
-            # 2. If apply_staged_proposal returns skipped_files or 0 applied/deleted files, proposal MUST NOT be deleted
-            class _OkEditResult:
-                status = "ok"
-                final_answer = "Edited app.py"
-                edited_files = ("app.py",)
-                error = ""
-
-                def to_audit_dict(self) -> dict[str, Any]:
-                    return {"status": "ok", "edited_files": ["app.py"]}
-
-            class _EditingAgent:
-                def __init__(self, workspaces: Any, *, llm_fn: Any, config: Any, web_search_client: Any = None) -> None:
-                    self._ws = workspaces[0]
-
-                def run(self, prompt: str) -> _OkEditResult:
-                    (Path(self._ws.config.mirror_root) / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
-                    return _OkEditResult()
+            reg = MirrorProjectRegistry.load_or_create(mirrors_root)
+            entry = reg.get("demo-code")
+            assert entry is not None
+            base_cfg = entry.to_config()
+            pstore = StagedProposalStore(proposals_dir)
+            with create_cow_mirror_clone(base_cfg.mirror_root) as clone_dir:
+                (clone_dir / "app.py").write_text("VALUE = 7\n", encoding="utf-8")
+                staged = stage_mirror_diff_as_proposal(
+                    {"demo-code": _dc.replace(base_cfg, mirror_root=clone_dir)},
+                    store=pstore,
+                    session_edited_files=("app.py",),
+                )
+                assert staged is not None
+                prop_id = staged.proposal_id
 
             skipped_map = {
                 "demo-code": MirrorApplyResult(
@@ -2090,29 +1859,6 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
                     skipped_files=("app.py",),
                 )
             }
-            out_skip_ask = io.StringIO()
-            with (
-                mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _EditingAgent),
-                mock.patch("gateway.core.masked_mirror.apply_staged_proposal", return_value=skipped_map),
-                redirect_stdout(out_skip_ask),
-            ):
-                rc_skip_ask = v2_cli.main([
-                    "mirror", "ask", "Edit app.py",
-                    "--project-id", "demo-code",
-                    "--allow-edits",
-                    "--mirrors-root", str(mirrors_root),
-                    "--settings-path", str(settings_path),
-                    "--proposals-dir", str(proposals_dir),
-                    "--no-web-search",
-                    "--json",
-                ])
-            self.assertEqual(rc_skip_ask, 0)
-            skip_ask_data = json.loads(out_skip_ask.getvalue())
-            # Proposal MUST remain retained because apply had skipped_files / 0 applied!
-            self.assertIn("proposal_id", skip_ask_data)
-            prop_id = skip_ask_data["proposal_id"]
-            self.assertIsNotNone(StagedProposalStore(proposals_dir).load(prop_id))
-
             # proposals apply returning skipped_files or empty no-op MUST retain proposal and return exit code 2
             for fake_res_map in (
                 skipped_map,

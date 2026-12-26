@@ -53,6 +53,9 @@ from .airlock import (
     AirlockMode,
     AirlockSecurityError,
     AirlockSession,
+    apply_custom_strip_terms,
+    hard_redact_irreversible,
+    normalize_custom_strip_terms,
 )
 from .contracts import (
     ContractValidationError,
@@ -86,11 +89,6 @@ from .telemetry import (
     TelemetrySecurityError,
     open_parent_dir_nofollow,
     sanitize_audit_text,
-)
-from .vault_gate import (
-    apply_custom_strip_terms,
-    hard_redact_irreversible,
-    normalize_custom_strip_terms,
 )
 
 CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"

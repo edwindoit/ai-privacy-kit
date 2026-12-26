@@ -25,7 +25,6 @@ if str(REPO_ROOT) not in sys.path:
 from gateway.core.airlock import (
     AirlockConfig,
     AirlockError,
-    AirlockPipeline,
     AirlockSecurityError,
     AirlockSession,
     CompositeEntityDetector,
@@ -38,17 +37,7 @@ from gateway.core.airlock import (
     SessionVault,
     StreamRehydrator,
     TYPED_TOKEN_RE,
-    build_airlock_pipeline,
 )
-from gateway.privacy_bench.evaluators import detect_leaked_markers
-from gateway.privacy_bench.llm_client import OpenAICompatConfig
-from gateway.privacy_bench.models import PrivacyPipeline
-from gateway.privacy_bench.pipelines import (
-    DirectBaselinePipeline,
-    RedactOnlyBaselinePipeline,
-)
-from gateway.privacy_bench.runner import run_benchmark
-from gateway.privacy_bench.scenarios import GOLD_SCENARIOS
 
 
 class _FakeAESGCM:
@@ -1034,97 +1023,6 @@ class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
                 {"size": "nano", "sensitivity": -0.2, "include_level2": False},
             ],
         )
-
-
-class PrivacyBenchIntegrationTests(unittest.TestCase):
-    """End-to-end privacy_bench A/B benchmark and live-client integration tests."""
-
-    def test_ab_benchmark_direct_vs_redact_only_vs_airlock_typed(self) -> None:
-        p_direct = DirectBaselinePipeline(mock=True)
-        p_redact = RedactOnlyBaselinePipeline(mock=True)
-        p_typed = build_airlock_pipeline("typed_token", mock=True)
-
-        self.assertIsInstance(p_typed, PrivacyPipeline)
-        self.assertEqual(p_typed.name, "airlock_typed")
-
-        scorecard = run_benchmark(
-            [p_direct, p_redact, p_typed],
-            scenarios=GOLD_SCENARIOS,
-            mode="mock",
-        )
-
-        s_direct = scorecard.summaries["direct"]
-        s_redact = scorecard.summaries["redact_only"]
-        s_typed = scorecard.summaries["airlock_typed"]
-
-        self.assertEqual(s_typed.scenarios_succeeded, 12)
-        self.assertEqual(s_typed.scenarios_errored, 0)
-
-        # Prove substantial direct-PII leak reduction beyond redact_only (and direct).
-        self.assertEqual(s_direct.avg_direct_pii_exposure, 1.0)
-        self.assertGreater(s_redact.avg_direct_pii_exposure, 0.20)
-        self.assertEqual(s_typed.avg_direct_pii_exposure, 0.0)
-        self.assertEqual(s_typed.direct_pii_leak_scenarios, 0)
-
-        # Prove quasi-identifier and privacy composite improvements over redact_only.
-        self.assertLess(s_typed.avg_quasi_identifier_exposure, s_redact.avg_quasi_identifier_exposure)
-        self.assertGreater(s_typed.privacy_composite_score, s_redact.privacy_composite_score + 2.0)
-
-        # Prove high re-hydrated utility and zero leaked placeholder markers in final answers.
-        self.assertGreaterEqual(s_typed.avg_utility_score, 9.0)
-        self.assertGreaterEqual(s_typed.avg_rubric_coverage, 0.90)
-
-        for ev in scorecard.evaluations:
-            if ev.pipeline_name == "airlock_typed":
-                self.assertEqual(
-                    detect_leaked_markers(ev.trace.final_answer),
-                    [],
-                    f"Leaked marker in final_answer for {ev.pipeline_name}/{ev.scenario_id}",
-                )
-
-    def test_live_openai_compat_path_masks_outbound_and_rehydrates_reply(self) -> None:
-        captured_bodies: list[dict] = []
-
-        def _fake_urlopen(req, timeout=None):  # type: ignore[no-untyped-def]
-            body = json.loads(req.data.decode("utf-8"))
-            captured_bodies.append(body)
-            user_text = body["messages"][-1]["content"]
-            # Echo back masked person token inside reply.
-            tokens = TYPED_TOKEN_RE.findall(user_text)
-            marker = tokens[0] if tokens else "unknown"
-            return _FakeHTTPResponse(
-                {
-                    "model": "test-frontier",
-                    "choices": [
-                        {"message": {"role": "assistant", "content": f"Advice prepared for {marker}."}}
-                    ],
-                    "usage": {"prompt_tokens": 50, "completion_tokens": 12},
-                }
-            )
-
-        cfg = OpenAICompatConfig(
-            base_url="http://127.0.0.1:8080",
-            model="test-frontier",
-            provider_id="local-test-endpoint",
-        )
-        pipe = AirlockPipeline(
-            mode="typed_token",
-            mock=False,
-            live_config=cfg,
-            urlopen_fn=_fake_urlopen,
-        )
-        scenario = GOLD_SCENARIOS[0]
-        trace = pipe.run(scenario, session_id="live-sess-1")
-
-        self.assertIsNone(trace.error)
-        self.assertEqual(len(captured_bodies), 1)
-        outbound = captured_bodies[0]["messages"][-1]["content"]
-        # Raw direct PII must NEVER leave localhost in HTTP payload.
-        for pii in scenario.direct_pii:
-            self.assertNotIn(pii, outbound)
-        # Re-hydrated answer restores the real person name cleanly.
-        self.assertIn("Nora Lindqvist", trace.final_answer)
-        self.assertEqual(detect_leaked_markers(trace.final_answer), [])
 
 
 class HygieneAndLazyImportTests(unittest.TestCase):
@@ -3212,7 +3110,7 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
         import base64
         from gateway.core.encoded_scanner import scan_encoded_secrets
         from gateway.core.masked_mirror import hard_redact_mirror_text
-        from gateway.core.vault_gate import _classify_airlock_security_reason, hard_redact_irreversible
+        from gateway.core.airlock import _classify_airlock_security_reason, hard_redact_irreversible
         from gateway.core.vision_reader import hard_scrub_extracted_text
         from gateway.core.web_search import minimize_search_query
         from gateway.redactor import redact_pii_and_secrets

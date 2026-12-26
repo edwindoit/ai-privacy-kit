@@ -270,7 +270,7 @@ class PublicPurityAndArchitectureTests(unittest.TestCase):
 
     def test_gateway_package_module_dag_is_strictly_acyclic(self) -> None:
         graph = _build_gateway_import_graph(REPO_ROOT / "gateway")
-        self.assertGreaterEqual(len(graph), 40)
+        self.assertGreaterEqual(len(graph), 30)
         cycles = _find_import_cycles(graph)
         self.assertEqual(cycles, [], f"Cyclic module imports detected in gateway/: {cycles}")
 

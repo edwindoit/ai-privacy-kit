@@ -54,14 +54,11 @@ from .contracts import (
     compile_word_boundary_pattern as _compile_word_boundary_pattern,
     frame_untrusted_snapshot,
     neutralize_untrusted_text as _neutralize_untrusted_text,
-)
-from .egress import build_safe_opener
-from .telemetry import sanitize_audit_text
-from .vault_index import (
-    load_secret_key,
     parse_strict_json,
-    validate_local_endpoint_url,
 )
+from .egress import build_safe_opener, validate_local_endpoint_url
+from .keystore import load_secret_key
+from .telemetry import sanitize_audit_text
 
 
 # ---------------------------------------------------------------------------

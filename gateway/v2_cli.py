@@ -9,9 +9,6 @@ Runnable via `privacy-kit <cmd>` or `python3 -m gateway.v2_cli <cmd>`:
   - `service`: manage the loopback-only background privacy proxy service (`install`, `status`, `uninstall`)
   - `audit`: inspect metadata-only `gateway_audit.v2` ledger entries and summary stats
   - `dashboard`: build or inspect the Privacy Shield Analytics & Blocked-Egress HTML dashboard
-  - `bench`: forward arguments to `gateway.privacy_bench.cli.main`
-  - `vault-index`: incrementally sync and inspect metadata-only stats for a local Markdown/file vault index
-  - `vault-search`: run tiered local hybrid vault retrieval (`FTS5 + graph -> embeddings -> reranker`)
 """
 
 from __future__ import annotations
@@ -132,16 +129,6 @@ from .core.proxy import (
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
 from .core.telemetry import AuditLedger, TelemetrySecurityError, open_parent_dir_nofollow, reject_symlinks
-from .core.vault_index import (
-    LocalEmbeddingClient,
-    LocalRerankerClient,
-    TieredVaultRetriever,
-    VaultIndexError,
-    VaultIndexer,
-    VaultSecurityError,
-    ensure_safe_db_path,
-)
-from .privacy_bench import cli as bench_cli
 
 MAX_CLI_INPUT_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_VAULT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -191,9 +178,6 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "service",
     "audit",
     "dashboard",
-    "bench",
-    "vault-index",
-    "vault-search",
     "mirror",
     "seed",
     "vision",
@@ -1202,107 +1186,6 @@ def _read_text_input(
     return raw
 
 
-def get_vault_index_stats(db_path: Path, *, embed_dim: int = DEFAULT_EMBED_DIM) -> dict[str, Any]:
-    """Return metadata-only statistics for a local SQLite vault index (zero raw text/filenames)."""
-    ensure_safe_db_path(db_path, must_exist=False)
-
-    breakdown: dict[str, int] = {
-        SensitivityLevel.LOW.value: 0,
-        SensitivityLevel.MEDIUM.value: 0,
-        SensitivityLevel.HIGH.value: 0,
-        SensitivityLevel.STRICT.value: 0,
-    }
-    if not db_path.exists():
-        return {
-            "exists": False,
-            "db_path": str(db_path),
-            "db_size_bytes": 0,
-            "schema_version": "",
-            "index_version": 0,
-            "documents": 0,
-            "chunks": 0,
-            "chunks_embedded": 0,
-            "links": 0,
-            "sensitivity_breakdown": breakdown,
-        }
-
-    st = os.lstat(db_path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise VaultSecurityError(f"Vault index DB is not a regular non-symlink file: {db_path}")
-
-    db_size_bytes = int(st.st_size)
-    wal_path = Path(f"{db_path}-wal")
-    try:
-        wal_st = os.lstat(wal_path)
-        if not stat.S_ISLNK(wal_st.st_mode) and stat.S_ISREG(wal_st.st_mode):
-            db_size_bytes += int(wal_st.st_size)
-    except FileNotFoundError:
-        pass
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute("PRAGMA query_only=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        tables = {
-            str(r[0])
-            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        schema_version = ""
-        index_version = 0
-        if "meta" in tables:
-            meta_rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-            schema_version = str(meta_rows.get("schema_version", ""))
-            raw_ver = str(meta_rows.get("index_version", "0"))
-            index_version = int(raw_ver) if raw_ver.isdigit() else 0
-
-        documents = (
-            int(conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-            if "documents" in tables
-            else 0
-        )
-        chunks = (
-            int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-            if "chunks" in tables
-            else 0
-        )
-        chunks_embedded = (
-            int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM chunks WHERE embedding_blob IS NOT NULL AND embed_dim = ?",
-                    (embed_dim,),
-                ).fetchone()[0]
-            )
-            if "chunks" in tables
-            else 0
-        )
-        links = (
-            int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
-            if "links" in tables
-            else 0
-        )
-        if "documents" in tables:
-            for level, cnt in conn.execute(
-                "SELECT sensitivity, COUNT(*) FROM documents GROUP BY sensitivity"
-            ).fetchall():
-                key = str(level).strip().lower()
-                breakdown[key] = int(cnt)
-    finally:
-        conn.close()
-
-    return {
-        "exists": True,
-        "db_path": str(db_path),
-        "db_size_bytes": db_size_bytes,
-        "schema_version": schema_version,
-        "index_version": index_version,
-        "documents": documents,
-        "chunks": chunks,
-        "chunks_embedded": chunks_embedded,
-        "links": links,
-        "sensitivity_breakdown": breakdown,
-    }
-
-
 def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Attach v2 privacy gateway subcommands to a parent `argparse` subparsers group."""
     r = sub.add_parser(
@@ -1461,71 +1344,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     db.add_argument("--demo", action="store_true", help="Render with 100%% synthetic demo data instead of local ledger.")
     db.add_argument("--json", action="store_true", help="Output dashboard analytics JSON.")
 
-    b = sub.add_parser(
-        "bench",
-        help="Run the synthetic Adversarial Privacy & Utility Benchmark harness.",
-    )
-    b.add_argument("--mock", action="store_true", help="Run fully offline deterministic mock mode.")
-    b.add_argument(
-        "--pipelines",
-        action="append",
-        default=None,
-        help="Comma-separated or repeatable pipeline names (or 'all').",
-    )
-    b.add_argument("--domains", action="append", default=None, help="Optional domain filter.")
-    b.add_argument("--scenarios", action="append", default=None, help="Optional scenario ID filter.")
-    b.add_argument("--live-base-url", default=None, help="Optional live OpenAI-compatible base URL.")
-    b.add_argument("--live-model", default=None, help="Optional live model ID.")
-    b.add_argument("--json-out", default=None, help="Path to write JSON scorecard.")
-    b.add_argument("--md-out", default=None, help="Path to write Markdown scorecard.")
-    b.add_argument("--json", action="store_true", help="Print JSON scorecard to stdout.")
-    b.add_argument("--list-pipelines", action="store_true", help="List available pipelines.")
-    b.add_argument("--list-scenarios", action="store_true", help="List available scenarios.")
-
-    vi = sub.add_parser(
-        "vault-index",
-        help="Incrementally sync or inspect metadata-only stats for a local Markdown/file vault index.",
-    )
-    vi.add_argument(
-        "--root",
-        action="append",
-        default=None,
-        help="Local vault directory to index (repeatable; required for sync).",
-    )
-    vi.add_argument(
-        "--db",
-        default=None,
-        help="SQLite index DB path (defaults to AI_PRIVACY_KIT_VAULT_DB or ~/.local/state/ai-privacy-kit/vault.sqlite3).",
-    )
-    vi.add_argument("--sync", action="store_true", help="Incrementally sync vault files.")
-    vi.add_argument("--stats", action="store_true", help="Print metadata-only index statistics.")
-    vi.add_argument("--no-embed", action="store_true", help="Skip local embeddings during sync.")
-    vi.add_argument("--embed-url", default=None, help="Optional local OpenAI-compatible embedding base URL.")
-    vi.add_argument("--embed-model", default=None, help="Optional local embedding model ID.")
-    vi.add_argument("--embed-dim", type=int, default=None, help="Optional Matryoshka embedding dimension (default: 256).")
-    vi.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
-
-    vs = sub.add_parser(
-        "vault-search",
-        help="Run tiered local hybrid retrieval (FTS5 + graph -> embeddings -> reranker) over a local vault index.",
-    )
-    vs.add_argument("query", help="Search query text.")
-    vs.add_argument(
-        "--db",
-        default=None,
-        help="SQLite index DB path (defaults to AI_PRIVACY_KIT_VAULT_DB or ~/.local/state/ai-privacy-kit/vault.sqlite3).",
-    )
-    vs.add_argument("--top-k", type=int, default=6, help="Maximum ranked chunks to return (default: 6).")
-    vs.add_argument("--folder", default=None, help="Optional relative folder prefix filter.")
-    vs.add_argument("--no-embed", action="store_true", help="Disable Tier 1 dense vector recall.")
-    vs.add_argument("--no-rerank", action="store_true", help="Disable Tier 2 cross-encoder reranking.")
-    vs.add_argument("--embed-url", default=None, help="Optional local OpenAI-compatible embedding base URL.")
-    vs.add_argument("--embed-model", default=None, help="Optional local embedding model ID.")
-    vs.add_argument("--embed-dim", type=int, default=None, help="Optional embedding dimension (default: 256).")
-    vs.add_argument("--rerank-url", default=None, help="Optional local cross-encoder reranker base URL.")
-    vs.add_argument("--rerank-model", default=None, help="Optional local cross-encoder reranker model ID.")
-    vs.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
-
     mir = sub.add_parser(
         "mirror",
         help="Persistent per-project Masked Sandbox Mirror (onboard, list, sync, status, diff, apply, encrypt, sandbox).",
@@ -1540,7 +1358,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         ("apply", "Un-mask, reconcile, and apply approved mirror edits back to real files."),
         ("encrypt", "Enable, disable, or inspect AES-256-GCM encryption at rest for project pseudonym maps."),
         ("sandbox", "Run a command inside macOS Seatbelt locked strictly to the masked mirror."),
-        ("ask", "Run the multi-turn OS-sandboxed MaskedSandboxAgent against an onboarded mirror."),
     ):
         mp = mir_sub.add_parser(act_name, help=act_help)
         mp.add_argument(
@@ -1597,17 +1414,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
             if act_name == "sandbox":
                 mp.add_argument("--no-network", action="store_true", help="Deny network inside Seatbelt sandbox.")
                 mp.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute inside masked sandbox.")
-            if act_name == "ask":
-                mp.add_argument("prompt", help="Question or task for MaskedSandboxAgent.")
-                mp.add_argument("--allow-edits", action="store_true", help="Allow proposed edits inside the masked mirror (staged as a reviewable proposal).")
-                mp.add_argument("--max-turns", type=int, default=None, help="Max multi-turn tool steps (defaults to persisted Control Center setting or 8).")
-                mp.add_argument("--no-web-search", action="store_true", help="Disable privacy-stripped public web search.")
-                mp.add_argument("--preset", choices=("auto", "local", "safe-frontier"), default=None)
-                mp.add_argument(
-                    "--proposals-dir",
-                    default=None,
-                    help="Directory for staged proposals (defaults to AI_PRIVACY_KIT_PROPOSALS_DIR or ~/.local/state/ai-privacy-kit/staged-proposals).",
-                )
         mp.add_argument("--json", action="store_true", help="Output JSON.")
 
     ini = sub.add_parser(
@@ -2379,177 +2185,6 @@ def _run_dashboard(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_bench(args: argparse.Namespace) -> int:
-    fwd: list[str] = []
-    if args.mock:
-        fwd.append("--mock")
-    for val in args.pipelines or ():
-        fwd.extend(["--pipelines", val])
-    for val in args.domains or ():
-        fwd.extend(["--domains", val])
-    for val in args.scenarios or ():
-        fwd.extend(["--scenarios", val])
-    if getattr(args, "live_base_url", None):
-        fwd.extend(["--live-base-url", args.live_base_url])
-    if getattr(args, "live_model", None):
-        fwd.extend(["--live-model", args.live_model])
-    if args.json_out:
-        fwd.extend(["--json-out", args.json_out])
-    if args.md_out:
-        fwd.extend(["--md-out", args.md_out])
-    if args.json:
-        fwd.append("--json")
-    if args.list_pipelines:
-        fwd.append("--list-pipelines")
-    if args.list_scenarios:
-        fwd.append("--list-scenarios")
-    return bench_cli.main(fwd)
-
-
-def _run_vault_index(args: argparse.Namespace) -> int:
-    cfg = load_runtime_config()
-    db_path = Path(args.db).expanduser() if args.db else cfg.vault_db_path
-    embed_url = args.embed_url or cfg.embed_url
-    embed_model = args.embed_model or cfg.embed_model
-    embed_dim = args.embed_dim if args.embed_dim is not None else cfg.embed_dim
-
-    do_sync = bool(args.sync) or not bool(args.stats)
-    do_stats = bool(args.stats)
-
-    sync_stats = None
-    if do_sync:
-        if not args.root:
-            raise ContractValidationError(
-                "Pass at least one --root <dir> directory to sync (or pass --stats to inspect an existing --db)."
-            )
-        roots = tuple(Path(r).expanduser() for r in args.root)
-        embedder = (
-            None
-            if args.no_embed
-            else LocalEmbeddingClient(
-                embed_url,
-                model=embed_model,
-                embed_dim=embed_dim,
-            )
-        )
-        indexer = VaultIndexer(
-            db_path,
-            roots,
-            embedder=embedder,
-            embed_dim=embed_dim,
-        )
-        sync_stats = indexer.sync(ignore_embed_errors=True)
-
-    index_stats = get_vault_index_stats(db_path, embed_dim=embed_dim) if do_stats else None
-
-    if args.json:
-        payload: dict[str, Any] = {"db_path": str(db_path)}
-        if sync_stats is not None:
-            payload["sync"] = sync_stats.to_dict()
-        if index_stats is not None:
-            payload["stats"] = index_stats
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
-    if sync_stats is not None:
-        print(
-            f"Vault sync complete ({db_path}): scanned={sync_stats.scanned} "
-            f"added={sync_stats.added} updated={sync_stats.updated} "
-            f"unchanged={sync_stats.unchanged} removed={sync_stats.removed} "
-            f"skipped={sync_stats.skipped} chunks={sync_stats.chunks_total} "
-            f"embedded={sync_stats.chunks_embedded} elapsed={sync_stats.elapsed_ms:.1f}ms"
-        )
-        if sync_stats.embed_error:
-            print(f"Embedding fallback note: {sync_stats.embed_error}")
-
-    if index_stats is not None:
-        sens_str = ", ".join(
-            f"{k}={v}" for k, v in sorted(index_stats["sensitivity_breakdown"].items())
-        )
-        print(
-            f"Vault index stats ({index_stats['db_path']}): exists={index_stats['exists']} "
-            f"documents={index_stats['documents']} chunks={index_stats['chunks']} "
-            f"embedded={index_stats['chunks_embedded']} links={index_stats['links']} "
-            f"size_bytes={index_stats['db_size_bytes']} sensitivity=({sens_str})"
-        )
-    return 0
-
-
-def _run_vault_search(args: argparse.Namespace) -> int:
-    cfg = load_runtime_config()
-    db_path = Path(args.db).expanduser() if args.db else cfg.vault_db_path
-    embed_url = args.embed_url or cfg.embed_url
-    embed_model = args.embed_model or cfg.embed_model
-    embed_dim = args.embed_dim if args.embed_dim is not None else cfg.embed_dim
-    rerank_url = args.rerank_url or cfg.rerank_url
-    rerank_model = args.rerank_model or cfg.rerank_model
-
-    embedder = (
-        None
-        if args.no_embed
-        else LocalEmbeddingClient(
-            embed_url,
-            model=embed_model,
-            embed_dim=embed_dim,
-        )
-    )
-    reranker = (
-        None
-        if args.no_rerank
-        else LocalRerankerClient(
-            rerank_url,
-            model=rerank_model,
-        )
-    )
-    retriever = TieredVaultRetriever(
-        db_path,
-        embedder=embedder,
-        reranker=reranker,
-        embed_dim=embed_dim,
-    )
-    result = retriever.search(
-        args.query,
-        top_k=args.top_k,
-        folder_filter=args.folder,
-    )
-
-    if args.json:
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
-        return 0
-
-    trace = result.trace
-    timings = ", ".join(f"{k}={v:.1f}ms" for k, v in trace.timings_ms.items())
-    print(f"Vault search: {result.query!r}")
-    print(
-        f"Index: {trace.docs_indexed} docs / {trace.chunks_indexed} chunks "
-        f"({trace.chunks_embedded} embedded) | Tiers used: {', '.join(trace.tiers_used) or 'none'}"
-    )
-    print(f"Timings: {timings}")
-    if trace.fallbacks:
-        print(f"Fallbacks: {', '.join(trace.fallbacks)}")
-    if not result.final_chunks:
-        print("No matching chunks found.")
-        return 0
-
-    print()
-    for idx, chunk in enumerate(result.final_chunks, start=1):
-        heading = chunk.heading_path or chunk.title or "-"
-        score_val = (
-            f"{chunk.calibrated_score:.3f}"
-            if chunk.calibrated_score is not None
-            else f"{chunk.score:.4f}"
-        )
-        preview = re.sub(r"\s+", " ", chunk.text).strip()
-        if len(preview) > 160:
-            preview = preview[:157].rstrip() + "..."
-        print(
-            f"{idx}. {chunk.display_name} — {heading} "
-            f"[score={score_val} sensitivity={chunk.sensitivity.value}]"
-        )
-        print(f"   {preview}")
-    return 0
-
-
 def _run_mirror(args: argparse.Namespace) -> int:
     from .core.keystore import resolve_default_keystore  # noqa: PLC0415
     from .core.masked_mirror import (  # noqa: PLC0415
@@ -2928,165 +2563,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
             if res.stderr:
                 print(res.stderr, end="", file=sys.stderr)
         return int(res.returncode)
-    if action == "ask":
-        from .core.masked_mirror import (  # noqa: PLC0415
-            StagedProposal,
-            StagedProposalStore,
-            apply_staged_proposal,
-            create_cow_mirror_clone,
-            stage_mirror_diff_as_proposal,
-        )
-        from .core.reconciler_review import format_local_review_markdown  # noqa: PLC0415
-        from .core.sandbox_agent import (  # noqa: PLC0415
-            MaskedSandboxAgent,
-            SandboxAgentConfig,
-            SandboxWorkspace,
-        )
-        from .core.web_search import PrivacyWebSearchClient, WebSearchConfig  # noqa: PLC0415
-
-        rt_cfg = load_runtime_config()
-        proposals_dir = resolve_proposals_dir(getattr(args, "proposals_dir", None))
-        if cc_settings is not None:
-            overrides: dict[str, Any] = {}
-            if args.max_turns is not None:
-                overrides["max_turns"] = max(1, min(16, int(args.max_turns)))
-            if args.allow_edits:
-                overrides["edit_approval_mode"] = (
-                    cc_settings.sandbox_edit_approval
-                    if cc_settings.sandbox_edit_approval != "read_only"
-                    else "ask"
-                )
-            if args.preset is not None:
-                overrides["preset"] = normalize_preset(args.preset)
-            if args.no_web_search:
-                overrides["allow_web_search"] = False
-            agent_cfg = SandboxAgentConfig.from_control_center(cc_settings, **overrides)
-            preset = agent_cfg.preset
-            local_url = (
-                _normalize_chat_completions_url(cc_settings.local_chat_url)
-                if cc_settings.local_chat_url
-                else rt_cfg.local_url
-            )
-            local_model = cc_settings.local_chat_model or rt_cfg.local_model
-            ws_policy = cc_settings.web_search_policy_mode
-            ws_backend = cc_settings.web_search_backend
-            ws_searxng = cc_settings.searxng_url or None
-            eff_settings = cc_settings
-        else:
-            preset = normalize_preset(args.preset or "safe-frontier")
-            max_turns_val = max(1, min(16, int(args.max_turns if args.max_turns is not None else 8)))
-            edit_mode = "ask" if bool(args.allow_edits) else "read_only"
-            agent_cfg = SandboxAgentConfig(
-                max_turns=max_turns_val,
-                allow_edits=bool(args.allow_edits),
-                edit_approval_mode=edit_mode,
-                allow_web_search=bool(not args.no_web_search and preset != Preset.LOCAL),
-                preset=preset,
-            )
-            local_url = rt_cfg.local_url
-            local_model = rt_cfg.local_model
-            ws_policy = "auto_minimize"
-            ws_backend = "duckduckgo"
-            ws_searxng = None
-            eff_settings = ControlCenterSettings()
-
-        use_frontier = bool(rt_cfg.frontier_url and preset != Preset.LOCAL)
-        endpoint_url = _normalize_chat_completions_url(rt_cfg.frontier_url) if use_frontier and rt_cfg.frontier_url else local_url
-        model_id = rt_cfg.frontier_model if use_frontier else local_model
-        api_key = os.environ.get(rt_cfg.frontier_api_key_env, "").strip() if (use_frontier and rt_cfg.frontier_api_key_env) else ""
-
-        def _cli_llm_turn(sys_prompt: str, messages: Sequence[Mapping[str, str]]) -> str:
-            body = json.dumps(
-                {
-                    "model": model_id,
-                    "messages": [{"role": "system", "content": sys_prompt}, *messages],
-                    "temperature": 0.1,
-                    "stream": False,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            hdrs = {"Content-Type": "application/json"}
-            if api_key:
-                hdrs["Authorization"] = f"Bearer {api_key}"
-            req = urllib.request.Request(endpoint_url, data=body, headers=hdrs, method="POST")
-            with urllib.request.urlopen(req, timeout=120.0) as resp:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-            choices = parsed.get("choices") or []
-            if choices and isinstance(choices[0], Mapping):
-                msg = choices[0].get("message") or {}
-                if isinstance(msg, Mapping):
-                    return str(msg.get("content") or "")
-            return ""
-
-        ws_client = None
-        if agent_cfg.allow_web_search and not args.no_web_search and preset != Preset.LOCAL and ws_policy != "off":
-            ws_client = PrivacyWebSearchClient(
-                WebSearchConfig(
-                    policy_mode=ws_policy,
-                    backend=ws_backend,
-                    searxng_base_url=ws_searxng,
-                )
-            )
-
-        staged_proposal: StagedProposal | None = None
-        review_res: Any = None
-        eff_edit_approval = agent_cfg.edit_approval_mode or ("ask" if agent_cfg.allow_edits else "read_only")
-
-        with create_cow_mirror_clone(cfg.mirror_root) as clone_dir:
-            clone_cfg = dataclasses.replace(cfg, mirror_root=clone_dir)
-            agent = MaskedSandboxAgent(
-                [SandboxWorkspace(clone_cfg.project_id, clone_cfg)],
-                llm_fn=_cli_llm_turn,
-                config=agent_cfg,
-                web_search_client=ws_client,
-            )
-            res = agent.run(args.prompt)
-            if res.status == "ok" and agent_cfg.allow_edits and eff_edit_approval == "ask":
-                pstore = StagedProposalStore(proposals_dir)
-                staged_proposal = stage_mirror_diff_as_proposal(
-                    {clone_cfg.project_id: clone_cfg},
-                    store=pstore,
-                    session_edited_files=res.edited_files or None,
-                )
-                if staged_proposal is not None:
-                    review_res = _run_reconciler_review_for_proposal(
-                        staged_proposal,
-                        settings=eff_settings,
-                        rt_cfg=rt_cfg,
-                    )
-
-        if args.json:
-            payload = dict(res.to_audit_dict())
-            payload["final_answer"] = res.final_answer
-            payload["cow_isolated"] = True
-            if staged_proposal is not None:
-                payload["proposal_id"] = staged_proposal.proposal_id
-                payload["proposal"] = staged_proposal.to_dict()
-                payload["proposals_dir"] = str(proposals_dir)
-                payload["apply_command"] = f"privacy-kit proposals apply {staged_proposal.proposal_id}"
-            if review_res is not None:
-                payload["review"] = review_res.to_dict()
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
-        else:
-            print(res.final_answer or f"[status={res.status}] {res.error}")
-            if review_res is not None and getattr(review_res, "status", "") in ("ok", "error"):
-                try:
-                    md = format_local_review_markdown(review_res)
-                except ContractValidationError:
-                    md = ""
-                if md:
-                    print()
-                    print(md)
-            if staged_proposal is not None:
-                print(
-                    f"\n---\nStaged {len(staged_proposal.files)} file edit(s) cleanly from an isolated CoW clone.\n"
-                    f"Proposal ID: {staged_proposal.proposal_id}\n"
-                    f"Inspect: privacy-kit proposals show {staged_proposal.proposal_id}\n"
-                    f"Apply:   privacy-kit proposals apply {staged_proposal.proposal_id}"
-                )
-            elif auto_applied_results is not None:
-                print("\n---\nAuto-applied verified edits from isolated CoW clone back to source workspace.")
-        return 0 if res.status == "ok" else 1
     raise ContractValidationError(f"Unsupported mirror action: {action!r}.")
 
 
@@ -4974,8 +4450,6 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_audit(args)
         if cmd == "dashboard":
             return _run_dashboard(args)
-        if cmd == "bench":
-            return _run_bench(args)
         if cmd == "mirror":
             return _run_mirror(args)
         if cmd == "seed":
@@ -4984,19 +4458,6 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_vision(args)
         if cmd == "search":
             return _run_search(args)
-        if cmd in ("vault-index", "vault-search"):
-            try:
-                return _run_vault_index(args) if cmd == "vault-index" else _run_vault_search(args)
-            except (
-                sqlite3.Error,
-                OSError,
-                VaultIndexError,
-                VaultSecurityError,
-                CoreGatewayError,
-                ValueError,
-            ) as exc:
-                print(f"privacy-kit {cmd}: {exc}", file=sys.stderr)
-                return 2
     except (CoreGatewayError, AirlockError, ValueError) as exc:
         print(f"privacy-kit {cmd}: {exc}", file=sys.stderr)
         return 2
@@ -5074,7 +4535,6 @@ __all__ = [
     "default_vault_db_path",
     "detect_local_llm_servers",
     "dispatch_v2_command",
-    "get_vault_index_stats",
     "load_runtime_config",
     "main",
     "register_v2_subparsers",

@@ -101,7 +101,15 @@ from .airlock import (
 from .contracts import (
     ContractValidationError,
     CoreGatewayError,
+    DEFAULT_MAX_TURNS,
+    DEFAULT_MAX_WALL_SECONDS,
+    LocalStrictFallbackFn,
+    SANDBOX_AGENT_SYSTEM_PREFIX,
+    SANDBOX_DEAD_END_ERROR_CODES,
+    SandboxAgentError,
+    SandboxStatus,
     SensitivityLevel,
+    StrictFilePolicy,
     normalize_sensitivity,
 )
 from .diff_risk import (
@@ -134,7 +142,7 @@ from .telemetry import (
     sanitize_audit_text,
     utc_now_iso,
 )
-from .vault_index import (
+from .router import (
     _STRICT_DUTCH_HARD_BODY_RE,
     _WORK_GOVERNANCE_CUE_RE,
     _detect_hard_strict_reason,
@@ -7823,13 +7831,506 @@ def has_plaintext_pseudonym_maps(
     return False
 
 
+# ---------------------------------------------------------------------------
+# Shared Sandbox Contracts & Shield/Path Helpers
+# ---------------------------------------------------------------------------
+
+_SAFE_WORKSPACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_SAFE_ACTION_KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+_REDACTION_MARKER_RE = re.compile(r"\[([A-Z0-9_]+)_REDACTED\]")
+_ESCAPED_TOKEN_RE = re.compile(r"<<([A-Z]+(?:\\_?[A-Z]+)*)\\_([0-9a-f]+)\\_([1-9]\d{0,4})>>")
+_URI_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_AUTO_LOCAL_LIMIT_NOTE = "Routed locally (100% on-device) because matching note(s) are marked STRICT"
+
+
+def _quote_preserving_uri_scheme(value: str, *, safe: str) -> str:
+    """Percent-encode `value` while preserving any leading URI scheme prefix (`scheme://`)."""
+    m = _URI_SCHEME_PREFIX_RE.match(value)
+    if m is not None:
+        prefix = m.group(0)
+        return prefix + urllib.parse.quote(value[len(prefix) :], safe=safe)
+    return urllib.parse.quote(value, safe=safe)
+
+
+def _replace_with_url_variants(
+    text: str,
+    mapping: Mapping[str, str],
+    *,
+    quote_safe: str,
+    word_boundary: bool = False,
+) -> str:
+    """Replace mapped mirror refs/relpaths/stems across raw, `%20`, and full percent-encoded forms."""
+    if not text or not mapping:
+        return text
+    has_pct = "%" in text
+    pairs: dict[str, str] = {}
+    for mir, real in mapping.items():
+        if not mir or mir == real:
+            continue
+        pairs[mir] = real
+        if not has_pct:
+            continue
+        enc_space_mir = mir.replace(" ", "%20")
+        if enc_space_mir != mir:
+            enc_space_real = real.replace(" ", "%20")
+            if enc_space_mir != enc_space_real and enc_space_mir not in pairs and enc_space_mir not in mapping:
+                pairs[enc_space_mir] = enc_space_real
+        enc_full_mir = _quote_preserving_uri_scheme(mir, safe=quote_safe)
+        if enc_full_mir != mir:
+            enc_full_real = _quote_preserving_uri_scheme(real, safe=quote_safe)
+            if enc_full_mir != enc_full_real and enc_full_mir not in pairs and enc_full_mir not in mapping:
+                pairs[enc_full_mir] = enc_full_real
+    cur = text
+    for src in sorted(pairs.keys(), key=len, reverse=True):
+        if src not in cur:
+            continue
+        dst = pairs[src]
+        if word_boundary:
+            cur = re.sub(
+                rf"(?:(?<!\w)|(?<=%[0-9A-Fa-f]{{2}})){re.escape(src)}(?!\w)",
+                lambda _m, _dst=dst: _dst,
+                cur,
+            )
+        else:
+            cur = cur.replace(src, dst)
+    return cur
+
+
+@dataclass(frozen=True)
+class SandboxWorkspace:
+    """One mounted masked mirror workspace exposed to a sandboxed frontier agent."""
+
+    name: str
+    config: ProjectMirrorConfig
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        clean = str(self.name or "").strip()
+        if not _SAFE_WORKSPACE_NAME_RE.fullmatch(clean):
+            raise ContractValidationError(
+                f"Invalid workspace name {self.name!r}; use 1-32 alphanumeric/._- characters."
+            )
+        if not isinstance(self.config, ProjectMirrorConfig):
+            raise ContractValidationError("SandboxWorkspace.config must be a ProjectMirrorConfig.")
+        object.__setattr__(self, "name", clean)
+
+
+@dataclass(frozen=True)
+class ProposedAction:
+    """Structured host-boundary action proposed by a sandboxed agent."""
+
+    proposal_id: str
+    kind: str
+    title: str
+    command_preview: str = ""
+    args: dict[str, Any] = field(default_factory=dict)
+    requires_confirmation: bool = True
+    status: Literal["pending_confirmation", "executed", "blocked_policy", "failed"] = "pending_confirmation"
+    reason: str = ""
+    output: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.proposal_id, str) or not self.proposal_id.strip():
+            raise ContractValidationError("ProposedAction.proposal_id must be a non-empty string.")
+        if not isinstance(self.kind, str) or not _SAFE_ACTION_KIND_RE.fullmatch(self.kind.strip()):
+            raise ContractValidationError(f"Invalid ProposedAction.kind: {self.kind!r}.")
+        if not isinstance(self.title, str) or not self.title.strip():
+            raise ContractValidationError("ProposedAction.title must be a non-empty string.")
+        if not isinstance(self.command_preview, str):
+            raise ContractValidationError("ProposedAction.command_preview must be a string.")
+        if not isinstance(self.args, Mapping):
+            raise ContractValidationError("ProposedAction.args must be a mapping.")
+        if not isinstance(self.requires_confirmation, bool):
+            raise ContractValidationError("ProposedAction.requires_confirmation must be a bool.")
+        object.__setattr__(self, "proposal_id", self.proposal_id.strip())
+        object.__setattr__(self, "kind", self.kind.strip())
+        object.__setattr__(self, "title", self.title.strip())
+        object.__setattr__(self, "args", dict(self.args))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "kind": self.kind,
+            "title": self.title,
+            "command_preview": self.command_preview,
+            "args": dict(self.args),
+            "requires_confirmation": self.requires_confirmation,
+            "status": self.status,
+            "reason": self.reason,
+            "output": self.output,
+        }
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "proposal_id": sanitize_audit_text(self.proposal_id, max_length=48),
+            "kind": sanitize_audit_text(self.kind, max_length=48),
+            "requires_confirmation": self.requires_confirmation,
+            "status": self.status,
+            "reason": sanitize_audit_text(self.reason, max_length=160),
+        }
+
+
+@dataclass(frozen=True)
+class SandboxToolStep:
+    """Metadata-only trace entry for one tool invocation inside the sandbox."""
+
+    turn: int
+    tool: str
+    workspace: str
+    ok: bool
+    elapsed_ms: float
+    output_chars: int
+    egress_bytes: int = 0
+    detail: str = ""
+    error_code: str = ""
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "turn": self.turn,
+            "tool": sanitize_audit_text(self.tool, max_length=32),
+            "workspace": sanitize_audit_text(self.workspace, max_length=48),
+            "ok": self.ok,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "output_chars": self.output_chars,
+            "egress_bytes": self.egress_bytes,
+            "detail": sanitize_audit_text(self.detail, max_length=160),
+            "error_code": sanitize_audit_text(self.error_code, max_length=48),
+        }
+
+
+def format_limits_summary(
+    limits_hit: Sequence[str],
+    strict_hits: Sequence[str] = (),
+) -> str:
+    """Format a concise, transparent human-readable summary of active guardrails and limits.
+
+    Never includes raw strict file contents; lists only safe relative paths for STRICT hits.
+    """
+    notes: list[str] = []
+    seen_notes: set[str] = set()
+
+    def _add(text: str) -> None:
+        cleaned = text.strip()
+        if cleaned and cleaned not in seen_notes:
+            seen_notes.add(cleaned)
+            notes.append(cleaned)
+
+    safe_strict_paths = tuple(
+        dict.fromkeys(
+            sanitize_audit_text(str(p).strip(), max_length=160)
+            for p in strict_hits
+            if isinstance(p, str) and p.strip()
+        )
+    )
+    strict_suffix = ""
+    if safe_strict_paths:
+        shown = ", ".join(safe_strict_paths[:5])
+        extra = f" (+{len(safe_strict_paths) - 5} more)" if len(safe_strict_paths) > 5 else ""
+        strict_suffix = f" ({shown}{extra})"
+
+    for raw in limits_hit:
+        code = str(raw or "").strip()
+        if not code:
+            continue
+        if code in ("auto_routed_local_for_strict", _AUTO_LOCAL_LIMIT_NOTE):
+            _add(_AUTO_LOCAL_LIMIT_NOTE + (f" [STRICT: {', '.join(safe_strict_paths[:5])}]" if safe_strict_paths else ""))
+        elif code == "strict_files_withheld":
+            _add(
+                f"STRICT-protected file(s) withheld from cloud{strict_suffix}; "
+                "allowlist specific files (masked) in Privacy Control Center -> Sandbox -> Strict File Exceptions"
+            )
+        elif code == "wall_clock_limit":
+            _add("Wall-clock safety time limit reached (stopped tool exploration early)")
+        elif code == "max_turns_reached":
+            _add("Reached maximum tool-exploration turns")
+        elif code == "local_only_lockdown":
+            _add("Cloud frontier disabled under local-only lockdown / Maximum Privacy")
+        elif code == "circuit_breaker_dead_end":
+            _add("Stopped early after repeated policy or availability dead ends")
+        elif code == "local_strict_fallback_unavailable":
+            _add("Local-only fallback was unavailable for STRICT note(s)")
+        elif code.startswith("tool_disabled:"):
+            tool_nm = sanitize_audit_text(code.split(":", 1)[1], max_length=48) or "unknown"
+            _add(f"Tool `{tool_nm}` disabled by policy")
+        else:
+            _add(sanitize_audit_text(code, max_length=180))
+
+    if not notes and safe_strict_paths:
+        _add(f"STRICT-protected file(s) encountered{strict_suffix}")
+    if not notes:
+        return ""
+    return "Active limits/guardrails: " + "; ".join(notes) + "."
+
+
+@dataclass(frozen=True)
+class SandboxAgentResult:
+    """Final result from a sandboxed agent run (with locally re-hydrated answer)."""
+
+    status: SandboxStatus
+    final_answer: str
+    masked_final_answer: str = ""
+    turns_used: int = 0
+    steps: tuple[SandboxToolStep, ...] = ()
+    files_read: tuple[str, ...] = ()
+    edited_files: tuple[str, ...] = ()
+    proposed_actions: tuple[ProposedAction, ...] = ()
+    entities_masked_counts: dict[str, int] = field(default_factory=dict)
+    hidden_items: list[dict[str, str]] = field(default_factory=list)
+    web_searches: int = 0
+    bytes_outbound: int = 0
+    unrestored_tokens: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    limits_hit: tuple[str, ...] = ()
+    strict_hits: tuple[str, ...] = ()
+    limits_summary: str = ""
+    elapsed_ms: float = 0.0
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.limits_summary and (self.limits_hit or self.strict_hits):
+            object.__setattr__(
+                self,
+                "limits_summary",
+                format_limits_summary(self.limits_hit, self.strict_hits),
+            )
+
+    def format_limits_summary(self) -> str:
+        """Return a concise human-readable summary of all guardrails/limits hit during this run."""
+        return self.limits_summary or format_limits_summary(self.limits_hit, self.strict_hits)
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        """Strictly metadata-only audit summary (zero raw prompts, answers, original PII, or hidden_items)."""
+        return {
+            "status": self.status,
+            "turns_used": self.turns_used,
+            "step_count": len(self.steps),
+            "files_read_count": len(self.files_read),
+            "edited_files_count": len(self.edited_files),
+            "proposed_actions_count": len(self.proposed_actions),
+            "proposed_actions": [p.to_audit_dict() for p in self.proposed_actions],
+            "entities_masked_counts": dict(self.entities_masked_counts),
+            "hidden_items_count": len(self.hidden_items),
+            "web_searches": self.web_searches,
+            "bytes_outbound": self.bytes_outbound,
+            "unrestored_token_count": len(self.unrestored_tokens),
+            "answer_chars": len(self.final_answer),
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "warnings": [sanitize_audit_text(w, max_length=200) for w in self.warnings],
+            "limits_hit": [sanitize_audit_text(x, max_length=160) for x in self.limits_hit],
+            "strict_hits_count": len(self.strict_hits),
+            "error": sanitize_audit_text(self.error, max_length=200) if self.error else None,
+            "steps": [s.to_audit_dict() for s in self.steps],
+        }
+
+
+def _rewrite_source_paths_to_mirror_paths(
+    text: str,
+    workspaces: Sequence[SandboxWorkspace],
+    stores: Mapping[str, ProjectPseudonymStore],
+    extra_path_rewrites: Mapping[str, str] = (),
+) -> tuple[str, dict[str, str]]:
+    """Rewrite absolute `source_root/<rel>` (and extra allowlisted dirs) into safe `ws/<mir_rel>`."""
+    out = text
+    mirror_to_display: dict[str, str] = {}
+    if extra_path_rewrites:
+        for raw_prefix in sorted(extra_path_rewrites.keys(), key=len, reverse=True):
+            target_prefix = str(extra_path_rewrites[raw_prefix]).strip().rstrip("/")
+            if not raw_prefix or not target_prefix:
+                continue
+            for pfx in sorted({raw_prefix, raw_prefix.rstrip("/")}, key=len, reverse=True):
+                if pfx and pfx in out:
+                    pat = re.compile(re.escape(pfx) + r"/([^\s\"'`<>()\[\]{},;]+)")
+
+                    def _repl_extra(m: re.Match[str], _tgt: str = target_prefix) -> str:
+                        rel = m.group(1).strip().lstrip("/")
+                        return f"{_tgt}/{rel}"
+
+                    out = pat.sub(_repl_extra, out)
+
+    ordered = sorted(
+        workspaces,
+        key=lambda w: len(str(w.config.source_root.resolve())),
+        reverse=True,
+    )
+    for ws in ordered:
+        src_resolved = str(ws.config.source_root.resolve())
+        src_raw = str(ws.config.source_root.expanduser())
+        store = stores.get(ws.name)
+        for prefix in sorted({src_resolved, src_raw}, key=len, reverse=True):
+            if not prefix or prefix not in out:
+                continue
+            pat = re.compile(re.escape(prefix) + r"/([^\s\"'`<>()\[\]{},;]+)")
+
+            def _repl(m: re.Match[str], _ws: SandboxWorkspace = ws, _st: ProjectPseudonymStore | None = store) -> str:
+                rel = m.group(1).strip().lstrip("/")
+                mir_rel = rel
+                if _st is not None and rel in _st.real_relpath_to_mirror_relpath:
+                    mir_rel = _st.real_relpath_to_mirror_relpath[rel]
+                safe_ref = f"{_ws.name}/{mir_rel}"
+                mirror_to_display[safe_ref] = f"{_ws.name}/{rel}"
+                return safe_ref
+
+            out = pat.sub(_repl, out)
+            if prefix in out:
+                out = out.replace(prefix, f"[{ws.name}_root]")
+    return out, mirror_to_display
+
+
+def _token_label(token: str) -> str:
+    inner = token[2:-2] if token.startswith("<<") and token.endswith(">>") else token
+    parts = inner.rsplit("_", 2)
+    return parts[0] if len(parts) == 3 and parts[0] else "ENTITY"
+
+
+def _extract_redaction_diffs(before: str, after: str) -> list[tuple[str, str, str]]:
+    """Return `[(label, original, placeholder), ...]` for redaction markers introduced in `after`."""
+    if before == after or not _REDACTION_MARKER_RE.search(after):
+        return []
+    out: list[tuple[str, str, str]] = []
+    sm = difflib.SequenceMatcher(None, before, after)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace":
+            continue
+        orig_seg = before[i1:i2].strip()
+        new_seg = after[j1:j2].strip()
+        markers = list(_REDACTION_MARKER_RE.finditer(new_seg))
+        if len(markers) == 1 and orig_seg:
+            m = markers[0]
+            out.append((m.group(1), orig_seg, m.group(0)))
+        else:
+            for m in markers:
+                out.append((m.group(1), orig_seg or "[redacted]", m.group(0)))
+    return out
+
+
+class _ShieldTracker:
+    """Tracks real masked and stripped items touched across a single sandboxed run."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.items: list[dict[str, str]] = []
+        self._seen: set[tuple[str, str, str, str]] = set()
+
+    def record_item(
+        self,
+        label: str,
+        original: str,
+        placeholder: str,
+        action: Literal["masked", "stripped"],
+    ) -> None:
+        norm_lbl = str(label or "").strip().upper()
+        orig = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(original or "")).strip()[:200]
+        ph = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(placeholder or "")).strip()[:160]
+        if not norm_lbl or not orig or not ph:
+            return
+        key = (norm_lbl, orig, ph, action)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self.counts[norm_lbl] = self.counts.get(norm_lbl, 0) + 1
+        self.items.append(
+            {
+                "label": norm_lbl,
+                "original": orig,
+                "placeholder": ph,
+                "action": action,
+            }
+        )
+
+    def record_hard_redactions(
+        self,
+        before: str,
+        after: str,
+        perm_counts: Mapping[str, int],
+    ) -> None:
+        if not perm_counts:
+            return
+        diffs = _extract_redaction_diffs(before, after)
+        seen_labels: dict[str, int] = {}
+        for lbl, orig, ph in diffs:
+            norm_lbl = "SECRET" if lbl == "AUTH" else lbl
+            self.record_item(norm_lbl, orig, ph, "stripped")
+            seen_labels[norm_lbl] = seen_labels.get(norm_lbl, 0) + 1
+        for raw_lbl, cnt in perm_counts.items():
+            if not isinstance(cnt, int) or cnt <= 0:
+                continue
+            norm_lbl = str(raw_lbl).strip().upper()
+            if seen_labels.get(norm_lbl, 0) == 0:
+                self.record_item(norm_lbl, f"[{norm_lbl.lower()}_redacted]", f"[{norm_lbl}_REDACTED]", "stripped")
+
+    def record_custom_strips(self, before: str, after: str, hit_count: int) -> None:
+        if hit_count <= 0 or before == after:
+            return
+        diffs = _extract_redaction_diffs(before, after)
+        recorded = False
+        for lbl, orig, ph in diffs:
+            if lbl == "CUSTOM":
+                self.record_item("CUSTOM_REDACTED", orig, ph, "stripped")
+                recorded = True
+        if not recorded:
+            self.record_item("CUSTOM_REDACTED", "[custom_term]", "[CUSTOM_REDACTED]", "stripped")
+
+    def record_tokens_in_text(
+        self,
+        text: str,
+        stores: Mapping[str, ProjectPseudonymStore],
+        sessions: Mapping[str, AirlockSession],
+        extra_sessions: Sequence[AirlockSession] = (),
+    ) -> None:
+        if not text or "<<" not in text:
+            return
+        for tok in TYPED_TOKEN_RE.findall(text):
+            real_val: str | None = None
+            for store in stores.values():
+                if tok in store.mask_to_real:
+                    real_val = store.mask_to_real[tok]
+                    break
+            if real_val is None:
+                for sess in sessions.values():
+                    if tok in sess.vault.mask_to_real:
+                        real_val = sess.vault.mask_to_real[tok]
+                        break
+            if real_val is None:
+                for ext in extra_sessions:
+                    if tok in ext.vault.mask_to_real:
+                        real_val = ext.vault.mask_to_real[tok]
+                        break
+            if real_val:
+                self.record_item(_token_label(tok), real_val, tok, "masked")
+
+    def merge_hidden_items(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        extra_counts: Mapping[str, int] | None = None,
+    ) -> None:
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            lbl = str(item.get("label") or "")
+            orig = str(item.get("original") or "")
+            ph = str(item.get("placeholder") or "")
+            act = str(item.get("action") or "masked").strip().lower()
+            if act not in ("masked", "stripped"):
+                act = "masked"
+            self.record_item(lbl, orig, ph, act)  # type: ignore[arg-type]
+        if extra_counts:
+            for k, v in extra_counts.items():
+                norm_k = str(k).strip().upper()
+                if isinstance(v, int) and not isinstance(v, bool) and v > 0 and norm_k:
+                    if norm_k not in self.counts:
+                        self.counts[norm_k] = v
+
+
 __all__ = [
     "DEFAULT_MAX_FILE_BYTES",
+    "DEFAULT_MAX_TURNS",
+    "DEFAULT_MAX_WALL_SECONDS",
     "DEFAULT_PROPOSAL_MAX_AGE_SECONDS",
     "DEFAULT_PROPOSAL_MAX_BYTES",
     "DEFAULT_STRICT_STUB_TEXT",
     "HARD_SAFETY_FLOOR_LABELS",
     "LIVE_DIR_PREFIX",
+    "LocalStrictFallbackFn",
     "MIRROR_BRANCH_NAME",
     "MIRROR_MANIFEST_SCHEMA_VERSION",
     "MIRROR_REGISTRY_SCHEMA_VERSION",
@@ -7847,14 +8348,27 @@ __all__ = [
     "MirrorSyncResult",
     "ProjectMirrorConfig",
     "ProjectPseudonymStore",
+    "ProposedAction",
+    "SANDBOX_AGENT_SYSTEM_PREFIX",
+    "SANDBOX_DEAD_END_ERROR_CODES",
     "SENSITIVE_REASON_LABELS",
     "STAGED_PROPOSAL_SCHEMA_VERSION",
     "STANDARD_SENSITIVE_HOME_RELDIRS",
+    "SandboxAgentError",
+    "SandboxAgentResult",
     "SandboxRunResult",
+    "SandboxStatus",
+    "SandboxToolStep",
+    "SandboxWorkspace",
     "StagedProposal",
     "StagedProposalFile",
     "StagedProposalStore",
+    "StrictFilePolicy",
     "VALID_SENSITIVE_REASONS",
+    "_ESCAPED_TOKEN_RE",
+    "_ShieldTracker",
+    "_replace_with_url_variants",
+    "_rewrite_source_paths_to_mirror_paths",
     "apply_mirror_diff",
     "apply_staged_proposal",
     "build_seatbelt_sandbox_profile",
@@ -7866,6 +8380,7 @@ __all__ = [
     "derive_safe_project_id",
     "detect_mirror_profile",
     "extract_proposal_id_from_turns",
+    "format_limits_summary",
     "generate_proposal_id",
     "hard_redact_mirror_text",
     "has_plaintext_pseudonym_maps",

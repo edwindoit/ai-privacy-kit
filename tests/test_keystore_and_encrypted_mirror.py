@@ -272,13 +272,13 @@ class KeyFileKeyStoreTests(unittest.TestCase):
                 with self.assertRaises(KeyStoreError):
                     ks.get_or_create_key("race-none")
 
-    def test_load_secret_key_nonblocking_fifo_strict_mode_and_vault_delegation(self) -> None:
-        """P1 #3 + S1: load_secret_key refuses 0600 FIFOs without blocking, rejects 0700/0644, allows 0600/0400, and deduplicates vault_index."""
+    def test_load_secret_key_nonblocking_fifo_strict_mode_and_error_cls(self) -> None:
+        """P1 #3 + S1: load_secret_key refuses 0600 FIFOs without blocking, rejects 0700/0644, allows 0600/0400, and supports custom error_cls."""
+        from gateway.core.contracts import VaultSecurityError
         from gateway.core.keystore import MAX_SECRET_KEY_FILE_BYTES, load_secret_key
-        from gateway.core.vault_index import (
-            VaultSecurityError,
-            load_secret_key as vault_load_secret_key,
-        )
+
+        def vault_load_secret_key(*, api_key: str | None = None, api_key_file: Path | str | None = None) -> str | None:
+            return load_secret_key(api_key=api_key, api_key_file=api_key_file, error_cls=VaultSecurityError)
 
         with tempfile.TemporaryDirectory(prefix="ks-secret-") as td:
             root = Path(td).resolve()

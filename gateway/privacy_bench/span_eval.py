@@ -16,9 +16,12 @@ fixtures:
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import re
 import statistics
+import sys
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -1290,3 +1293,115 @@ def render_span_eval_table(report: SpanEvalReport, *, max_diag_rows: int = 12) -
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _split_csv_args(values: Sequence[str] | None) -> list[str]:
+    out: list[str] = []
+    if not values:
+        return out
+    for raw in values:
+        for part in str(raw).split(","):
+            item = part.strip()
+            if item and item not in out:
+                out.append(item)
+    return out
+
+
+def build_span_eval_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python3 -m gateway.privacy_bench.span_eval",
+        description="Strict span-level Precision / Recall / F1 / F2 pseudonymization benchmark & CI gate.",
+    )
+    p.add_argument(
+        "--domain",
+        "--domains",
+        dest="domains",
+        action="append",
+        default=None,
+        help=(
+            f"Optional domain filter (comma-separated or repeatable). "
+            f"Valid: {', '.join(SPAN_DOMAINS)}."
+        ),
+    )
+    p.add_argument(
+        "--json",
+        dest="stdout_json",
+        action="store_true",
+        help="Print structured JSON report to stdout instead of monospace table.",
+    )
+    p.add_argument(
+        "--min-hard-recall",
+        type=float,
+        default=0.995,
+        help="Minimum required micro Recall on Hard-Floor classes (default: 0.995).",
+    )
+    p.add_argument(
+        "--min-hard-precision",
+        type=float,
+        default=None,
+        help="Optional minimum required micro Precision on Hard-Floor classes.",
+    )
+    p.add_argument(
+        "--min-f2",
+        type=float,
+        default=0.85,
+        help="Minimum required overall micro F2 score (default: 0.85).",
+    )
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "span-eval":
+        raw_argv = raw_argv[1:]
+    parser = build_span_eval_parser()
+    args = parser.parse_args(raw_argv)
+    domains = _split_csv_args(args.domains) or None
+
+    try:
+        report = evaluate_span_corpus(domains=domains)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    failures: list[str] = []
+    if report.hard_floor.support > 0 and report.hard_floor.recall < args.min_hard_recall:
+        failures.append(
+            f"hard_floor recall {report.hard_floor.recall:.4f} < --min-hard-recall {args.min_hard_recall:.4f}"
+        )
+    if (
+        args.min_hard_precision is not None
+        and (report.hard_floor.tp + report.hard_floor.fp) > 0
+        and report.hard_floor.precision < args.min_hard_precision
+    ):
+        failures.append(
+            f"hard_floor precision {report.hard_floor.precision:.4f} < --min-hard-precision {args.min_hard_precision:.4f}"
+        )
+    if report.overall.support > 0 and report.overall.f2 < args.min_f2:
+        failures.append(
+            f"overall F2 {report.overall.f2:.4f} < --min-f2 {args.min_f2:.4f}"
+        )
+
+    if args.stdout_json:
+        payload = report.to_dict()
+        payload["gate"] = {
+            "passed": len(failures) == 0,
+            "min_hard_recall": args.min_hard_recall,
+            "min_hard_precision": args.min_hard_precision,
+            "min_f2": args.min_f2,
+            "leak_guard_blocked_count": len(report.leak_guard_blocked_cases),
+            "failures": failures,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(render_span_eval_table(report), end="")
+
+    if failures:
+        for msg in failures:
+            print(f"GATE FAILED: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

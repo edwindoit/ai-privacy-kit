@@ -155,7 +155,7 @@ class VisionReaderPurityAndDagTests(unittest.TestCase):
     """Verify stdlib-only imports, core DAG hygiene, zero chmod, and public-safe purity."""
 
     def test_stdlib_and_allowed_core_dag_imports_only(self) -> None:
-        allowed_sibling_core = {"contracts", "airlock", "egress", "telemetry", "vault_index"}
+        allowed_sibling_core = {"contracts", "airlock", "egress", "keystore", "telemetry"}
         source = VISION_READER_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
 

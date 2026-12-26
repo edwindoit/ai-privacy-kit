@@ -73,7 +73,7 @@ class WebSearchPortabilityAndDagTests(unittest.TestCase):
     """Verify stdlib-only imports, core DAG hygiene, zero os.chmod, and 100% public safety."""
 
     def test_stdlib_only_and_core_dag_hygiene(self) -> None:
-        allowed_sibling_core = {"airlock", "contracts", "egress", "telemetry", "vault_index"}
+        allowed_sibling_core = {"airlock", "contracts", "egress", "keystore", "telemetry"}
         source = WEB_SEARCH_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
 
