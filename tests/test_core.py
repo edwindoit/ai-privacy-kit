@@ -92,6 +92,7 @@ TRACK_A_MODULES = (
     "browser_agent",
     "desktop_agent",
     "keystore",
+    "launcher",
     "tool_restore",
 )
 
@@ -109,6 +110,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "egress",
                 "entity_seeder",
                 "keystore",
+                "launcher",
                 "masked_mirror",
                 "proxy",
                 "router",
@@ -120,6 +122,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "egress": {"contracts"},
             "encoded_scanner": {"router"},
             "keystore": {"contracts", "telemetry"},
+            "launcher": {"contracts", "egress", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
             "vault_index": {"contracts", "egress", "router", "telemetry"},
@@ -169,6 +172,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "encoded_scanner",
                 "entity_seeder",
                 "keystore",
+                "launcher",
                 "masked_mirror",
                 "privacy_mcp",
                 "reconciler_review",

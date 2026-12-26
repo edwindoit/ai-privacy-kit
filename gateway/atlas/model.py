@@ -808,6 +808,40 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Live Wall 3 sandbox escape probes require macOS `/usr/bin/sandbox-exec` (or injectable runner for unit tests)"],
     },
     {
+        "id": "core/launcher.py",
+        "rel_path": "core/launcher.py",
+        "name": "Fail-Closed Terminal Agent Launchers & Background Service Manager",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Pure-stdlib fail-closed terminal coding agent launcher (`privacy-kit run <agent>` and "
+            "one-word aliases `claude`, `codex`, `opencode`, `agy`) plus loopback-only background "
+            "service lifecycle (`privacy-kit service install|status|uninstall` for macOS LaunchAgent "
+            "via `plistlib.dumps` and Linux `systemd --user`). Verifies `/health` identity "
+            "(`service == 'ai-privacy-kit'`), strips all Bedrock/Vertex/Foundry/proxy bypass env "
+            "vars, fails loud on OAuth/subscription bypass risk, labels Proxy Hygiene Mode (Wall 2 "
+            "only) honestly, and enforces `0700`/`0600` via `O_NOFOLLOW` + descriptor `fchmod`."
+        ),
+        "inputs": [
+            "Target agent CLI (`claude`, `codex`, `opencode`, `agy`) and pass-through arguments",
+            "Loopback host (`127.0.0.1` / `localhost` / `::1`), port (`1024..65535`), and `--no-autostart` / `--allow-oauth-unproxied` flags",
+        ],
+        "outputs": [
+            "`AgentRunResult` (`privacy_launcher.v1`) and scrubbed loopback proxy child environment",
+            "`ServiceInstallResult`, `ServiceStatusResult`, and `ServiceUninstallResult` (`privacy_service.v1`)",
+        ],
+        "guarantees": [
+            "Verifies strict loopback `/health` via `build_safe_opener()` requiring HTTP 200 + `status='ok'` + `service='ai-privacy-kit'`; fails closed on identity mismatch or proxy startup failure without ever spawning the agent directly against cloud",
+            "Strips all 16 Bedrock/Vertex/Foundry/HTTP_PROXY/API_URL bypass variables and never logs, reads, or echoes API key values; fails loud on `agy` and key-less `claude`/`codex` unless `--allow-oauth-unproxied` is passed",
+            "Background service uses `plistlib.dumps`, `O_NOFOLLOW` + `os.fchmod` (`0700` logs dir, `0600` plist/unit/logs), zero pathname `os.chmod`, zero `sudo`, zero `launchctl setenv`, and `uninstall` removes only the plist/unit file",
+        ],
+        "caveats": [
+            "Terminal agent launchers run in Proxy Hygiene Mode (Wall 2 only — masks API traffic, does not sandbox local files or block direct Bash egress); Full 3-Wall protection requires Masked Mirror + Sandbox (`mirror onboard` + `mcp`)",
+        ],
+    },
+    {
         "id": "core/diff_risk.py",
         "rel_path": "core/diff_risk.py",
         "name": "Layer 1 Deterministic Diff Risk Scanner ($0)",
@@ -1086,9 +1120,11 @@ COMPONENTS: list[dict[str, Any]] = [
         "map_primary": True,
         "privacy_boundary": "never leaves host",
         "summary": (
-            "Standalone & unified v2 subcommands (`route`, `airlock`, `restore`, `schema-exec`, "
-            "`serve`, `audit`, `dashboard`, `bench`, `atlas`, `vault-index`, `vault-search`) supporting "
-            "`.csv`/`.json`/`.xlsx`, 0600 vault restoration, Privacy Shield HTML dashboard export, local vault indexing/search, and `--check-only` proxy validation."
+            "Standalone & unified v2 subcommands (`init`, `doctor`, `selftest`, `run`, `claude`, "
+            "`codex`, `opencode`, `agy`, `service`, `mcp`, `mirror`, `proposals`, `config`, `route`, "
+            "`airlock`, `restore`, `schema-exec`, `serve`, `audit`, `dashboard`, `bench`, `atlas`, "
+            "`vault-index`, `vault-search`, `seed`, `vision`, `search`) exposed via `privacy-kit`, "
+            "`privacy-gateway-v2`, and `privacy-gateway`."
         ),
         "inputs": ["CLI subcommand arguments (`--q`, `--text`, `--vault`, `--data`, `--sql`, `--root`, `--db`, `--check-only`, `--pipelines`)"],
         "outputs": ["Plain-text or JSON routing/masking/restore/schema-exec/audit/vault output", "Forwarded benchmark & Atlas results"],
