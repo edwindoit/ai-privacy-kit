@@ -48,6 +48,19 @@ from gateway.core.proxy import (  # noqa: E402
 from gateway.core.router import PrivacyRouter, TierAvailability  # noqa: E402
 
 
+def _fchmod_nofollow(path: Path, mode: int) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _write_exec_nofollow(path: Path, body: str, mode: int = 0o755) -> None:
+    path.write_text(body, encoding="utf-8")
+    _fchmod_nofollow(path, mode)
+
+
 def _make_decision(
     tier: Tier,
     *,
@@ -3574,6 +3587,263 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 "Optional custom host tools (mail, chats, internal APIs): see docs/custom-tools.md",
             )
 
+            # 6. Failing selftest aborts before Step 4 (service_installer_fn not called)
+            fail_st = SelftestReport(
+                ok=False,
+                checks=(
+                    DiagnosticCheck(
+                        id="outbound_raw_and_encoded_leaks",
+                        status="fail",
+                        category="selftest",
+                        summary="Canary leak check failed.",
+                    ),
+                ),
+                failed_count=1,
+                duration_ms=4.0,
+            )
+            service_calls.clear()
+            opened_urls.clear()
+            buf_fail_st = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=fail_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_fail_st),
+            ):
+                rc6 = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: "1",
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            self.assertEqual(rc6, 1, buf_fail_st.getvalue())
+            self.assertIn("✗ outbound_raw_and_encoded_leaks: Canary leak check failed.", buf_fail_st.getvalue())
+            self.assertEqual(service_calls, [])
+            self.assertEqual(opened_urls, [])
+
+            # 7. EOFError fails closed on Step 2 (essentials) and Step 4 (no service install, no browser)
+            service_calls.clear()
+            opened_urls.clear()
+            buf_eof = io.StringIO()
+
+            def _eof_input(_prompt: str) -> str:
+                raise EOFError
+
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_eof),
+            ):
+                rc_eof = v2_cli._run_setup(
+                    args,
+                    input_fn=_eof_input,
+                    ollama_bin_fn=lambda: "/opt/homebrew/bin/ollama",
+                    ollama_pull_fn=lambda _b, _m: (_ for _ in ()).throw(AssertionError("EOF must not pull")),
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            self.assertEqual(rc_eof, 0, buf_eof.getvalue())
+            self.assertEqual(service_calls, [("127.0.0.1", 8795, True)])
+            self.assertEqual(opened_urls, [])
+
+            # 8. Unrecognized yes/no answers ("nope", "q", "cancel") re-prompt and fail closed
+            service_calls.clear()
+            opened_urls.clear()
+            bad_answers = iter(["nope", "q", "cancel"])
+            buf_bad = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_bad),
+            ):
+                rc_bad = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: next(bad_answers),
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda url: opened_urls.append(url) or True,
+                )
+            out_bad = buf_bad.getvalue()
+            self.assertEqual(rc_bad, 0, out_bad)
+            self.assertEqual(out_bad.count("Please answer y or n."), 3)
+            self.assertEqual(service_calls, [("127.0.0.1", 8795, True)])
+            self.assertEqual(opened_urls, [])
+
+            # 9. KeyboardInterrupt returns exit 130 cleanly
+            buf_kb = io.StringIO()
+
+            def _kb_input(_prompt: str) -> str:
+                raise KeyboardInterrupt
+
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_kb),
+            ):
+                rc_kb = v2_cli._run_setup(
+                    args,
+                    input_fn=_kb_input,
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_fake_service_install,
+                )
+            self.assertEqual(rc_kb, 130, buf_kb.getvalue())
+            self.assertIn("Setup cancelled.", buf_kb.getvalue())
+
+            # 10. NONINTERACTIVE=1, NONINTERACTIVE=maybe, and non-TTY stdin stay non-interactive without crashing
+            for env_val in ("1", "maybe", None):
+                buf_ni = io.StringIO()
+                env_patch = {"NONINTERACTIVE": env_val} if env_val is not None else {}
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=False),
+                    mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                    mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                    mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                    mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                    redirect_stdout(buf_ni),
+                ):
+                    if env_val is None:
+                        os.environ.pop("NONINTERACTIVE", None)
+                    with mock.patch.object(sys, "stdin", io.StringIO("")):
+                        rc_ni = v2_cli._run_setup(
+                            args,
+                            input_fn=(
+                                (lambda _p: (_ for _ in ()).throw(AssertionError("must not prompt")))
+                                if env_val is not None
+                                else None
+                            ),
+                            ollama_bin_fn=lambda: "/opt/homebrew/bin/ollama",
+                            ollama_pull_fn=lambda _b, _m: (_ for _ in ()).throw(AssertionError("must not pull")),
+                            service_installer_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("must not install")),
+                            browser_open_fn=lambda _u: (_ for _ in ()).throw(AssertionError("must not open")),
+                        )
+                self.assertEqual(rc_ni, 0, f"env={env_val!r}: {buf_ni.getvalue()}")
+                self.assertIn("Privacy Shield — 60-Second Setup", buf_ni.getvalue())
+
+            # 11. --no-models, --no-service, and --no-open skip their respective interactive steps
+            args_flags = parser.parse_args([
+                "setup",
+                "--no-models",
+                "--no-service",
+                "--no-open",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            buf_flags = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_flags),
+            ):
+                rc_flags = v2_cli._run_setup(
+                    args_flags,
+                    input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("all interactive steps skipped")),
+                    ollama_bin_fn=lambda: (_ for _ in ()).throw(AssertionError("--no-models should skip ollama check")),
+                    service_installer_fn=lambda **_kw: (_ for _ in ()).throw(AssertionError("--no-service should skip")),
+                    browser_open_fn=lambda _u: (_ for _ in ()).throw(AssertionError("--no-open should skip")),
+                )
+            self.assertEqual(rc_flags, 0, buf_flags.getvalue())
+            self.assertNotIn("Step 2 — Optional Local Models", buf_flags.getvalue())
+            self.assertNotIn("Step 4 — Background Service", buf_flags.getvalue())
+
+            # 11b. --no-open still skips browser prompt even when service is installed
+            args_no_open = parser.parse_args([
+                "setup",
+                "--no-models",
+                "--no-open",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            service_calls.clear()
+            buf_no_open = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_no_open),
+            ):
+                rc_no_open = v2_cli._run_setup(
+                    args_no_open,
+                    input_fn=lambda _p: "y",
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=lambda _u: (_ for _ in ()).throw(AssertionError("--no-open must not open")),
+                )
+            self.assertEqual(rc_no_open, 0, buf_no_open.getvalue())
+            self.assertEqual(service_calls, [("127.0.0.1", 8795, True), ("127.0.0.1", 8795, False)])
+
+            # 12. Failing Step 4 preview returns 1 before prompting; browser error prints fallback URL cleanly
+            buf_prev_fail = io.StringIO()
+
+            def _bad_preview(*, host: str, port: int, dry_run: bool = False) -> ServiceInstallResult:
+                return ServiceInstallResult(
+                    ok=False,
+                    dry_run=dry_run,
+                    platform="darwin",
+                    service_file=str(root / "fake.plist"),
+                    log_dir=str(root / "logs"),
+                    host=host,
+                    port=port,
+                    content="",
+                    commands=(),
+                    detail="Unsupported host platform",
+                )
+
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_prev_fail),
+            ):
+                rc_pf = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("must not prompt on failed preview")),
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_bad_preview,
+                )
+            self.assertEqual(rc_pf, 1, buf_prev_fail.getvalue())
+            self.assertIn("Unsupported host platform", buf_prev_fail.getvalue())
+
+            buf_browser_err = io.StringIO()
+            ans_be = iter(["y", "y"])
+
+            def _raising_browser(_url: str) -> bool:
+                raise v2_cli.webbrowser.Error("no browser")
+
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_browser_err),
+            ):
+                rc_be = v2_cli._run_setup(
+                    args,
+                    input_fn=lambda _p: next(ans_be),
+                    ollama_bin_fn=lambda: None,
+                    service_installer_fn=_fake_service_install,
+                    health_probe_fn=_fake_health,
+                    browser_open_fn=_raising_browser,
+                )
+            self.assertEqual(rc_be, 0, buf_browser_err.getvalue())
+            self.assertIn("Open manually: http://127.0.0.1:8795/#setup", buf_browser_err.getvalue())
+
     def test_find_trusted_ollama_bin_rejects_world_writable_and_symlinks_to_world_writable(self) -> None:
         with tempfile.TemporaryDirectory(prefix="apk-ollama-trust-") as td:
             root = Path(td)
@@ -3584,60 +3854,85 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
 
             # 1. World-writable binary directly in trusted dir is rejected
             ww_bin = safe_dir / "ollama"
-            ww_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fd = os.open(ww_bin, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(fd, 0o777)
-            finally:
-                os.close(fd)
+            _write_exec_nofollow(ww_bin, "#!/bin/sh\nexit 0\n", mode=0o777)
             with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
                 self.assertIsNone(v2_cli._find_trusted_ollama_bin())
 
             # 2. Symlink in trusted dir pointing to a world-writable target is rejected
             ww_bin.unlink()
             ww_target = root / "target_ww"
-            ww_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fd = os.open(ww_target, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(fd, 0o757)
-            finally:
-                os.close(fd)
+            _write_exec_nofollow(ww_target, "#!/bin/sh\nexit 0\n", mode=0o757)
             os.symlink(ww_target, safe_dir / "ollama")
             with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
                 self.assertIsNone(v2_cli._find_trusted_ollama_bin())
 
-            # 3. Symlink pointing into a world-writable directory is rejected even if target is 0755
+            # 3. Symlink pointing into a world-writable directory (or nested child of one) is rejected
             (safe_dir / "ollama").unlink()
-            dir_fd = os.open(writable_dir, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(dir_fd, 0o777)
-            finally:
-                os.close(dir_fd)
-            target_in_ww_dir = writable_dir / "ollama_real"
-            target_in_ww_dir.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fd = os.open(target_in_ww_dir, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(fd, 0o755)
-            finally:
-                os.close(fd)
-            os.symlink(target_in_ww_dir, safe_dir / "ollama")
+            _fchmod_nofollow(writable_dir, 0o777)
+            nested_under_ww = writable_dir / "nested"
+            nested_under_ww.mkdir(mode=0o755)
+            target_in_ww_ancestor = nested_under_ww / "ollama_real"
+            _write_exec_nofollow(target_in_ww_ancestor, "#!/bin/sh\nexit 0\n", mode=0o755)
+            os.symlink(target_in_ww_ancestor, safe_dir / "ollama")
             with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
                 self.assertIsNone(v2_cli._find_trusted_ollama_bin())
 
-            # 4. Symlink to a regular 0755 binary in a non-world-writable dir is accepted
+            # 4. World-writable trusted directory itself is rejected even if symlink target is safe
             (safe_dir / "ollama").unlink()
             good_dir = root / "cellar_bin"
             good_dir.mkdir(mode=0o755)
             good_target = good_dir / "ollama"
-            good_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fd = os.open(good_target, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(fd, 0o755)
-            finally:
-                os.close(fd)
+            _write_exec_nofollow(good_target, "#!/bin/sh\nexit 0\n", mode=0o755)
+            os.symlink(good_target, writable_dir / "ollama")
+            with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(writable_dir),)):
+                self.assertIsNone(v2_cli._find_trusted_ollama_bin())
+
+            # 5. Binary owned by an untrusted UID (neither 0 nor geteuid()) is rejected
             os.symlink(good_target, safe_dir / "ollama")
+            real_lstat = os.lstat
+
+            def _fake_foreign_uid_lstat(path: Any) -> os.stat_result:
+                res = real_lstat(path)
+                return os.stat_result((
+                    res.st_mode, res.st_ino, res.st_dev, res.st_nlink,
+                    65534, res.st_gid, res.st_size, res.st_atime, res.st_mtime, res.st_ctime,
+                ))
+
+            with (
+                mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)),
+                mock.patch.object(v2_cli.os, "lstat", side_effect=_fake_foreign_uid_lstat),
+            ):
+                self.assertIsNone(v2_cli._find_trusted_ollama_bin())
+
+            # 6. Symlink to a regular 0755 binary owned by self/root in non-world-writable ancestors is accepted
             with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
                 self.assertEqual(v2_cli._find_trusted_ollama_bin(), os.path.realpath(str(good_target)))
+
+    def test_run_ollama_pull_rejects_invalid_model_names_without_subprocess(self) -> None:
+        bad_models = (
+            "",
+            "--help",
+            "-v",
+            "gemma4 12b",
+            "gemma4:12b\n",
+            "gemma4:12b;id",
+            "a" * 129,
+        )
+        for bad in bad_models:
+            with self.subTest(bad_model=bad), mock.patch.object(
+                v2_cli.subprocess,
+                "run",
+                side_effect=AssertionError("subprocess.run must not be called for invalid model"),
+            ):
+                self.assertFalse(v2_cli._run_ollama_pull("/opt/homebrew/bin/ollama", bad))
+
+        with mock.patch.object(v2_cli.subprocess, "run", return_value=mock.Mock(returncode=0)) as m_run:
+            self.assertTrue(v2_cli._run_ollama_pull("/opt/homebrew/bin/ollama", "gemma4:12b"))
+            m_run.assert_called_once_with(
+                ["/opt/homebrew/bin/ollama", "pull", "gemma4:12b"],
+                shell=False,
+                check=False,
+            )
 
     def test_install_script_syntax_flags_and_mocked_installers(self) -> None:
         import subprocess
@@ -3672,10 +3967,6 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 fake_bin.mkdir()
                 log_file = root / "calls.log"
 
-                def _write_exec(path: Path, body: str) -> None:
-                    path.write_text(body, encoding="utf-8")
-                    os.chmod(path, 0o755)
-
                 cli_stub_body = (
                     "#!/usr/bin/env bash\n"
                     f"printf 'cli:%s\\n' \"$*\" >> \"{log_file}\"\n"
@@ -3683,7 +3974,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 )
 
                 # Fake python3 that passes 3.11+ version check and fakes `-m venv` + `-m pip`
-                _write_exec(
+                _write_exec_nofollow(
                     fake_bin / "python3",
                     "#!/usr/bin/env bash\n"
                     f"printf 'py:%s\\n' \"$*\" >> \"{log_file}\"\n"
@@ -3702,7 +3993,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 )
 
                 if mode in ("uv", "pipx"):
-                    _write_exec(
+                    _write_exec_nofollow(
                         fake_bin / mode,
                         "#!/usr/bin/env bash\n"
                         f"printf '{mode}:%s\\n' \"$*\" >> \"{log_file}\"\n"
@@ -3734,7 +4025,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
                 calls = log_file.read_text(encoding="utf-8")
-                expected_spec = f"{REPO_ROOT}[recommended]"
+                expected_spec = f"{os.path.realpath(str(REPO_ROOT))}[recommended]"
                 if mode == "uv":
                     self.assertIn(f"uv:tool install --force --python {fake_bin / 'python3'} {expected_spec}", calls)
                 elif mode == "pipx":
@@ -3749,6 +4040,172 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 self.assertIn("cli:setup --yes --no-open --no-service", calls)
                 self.assertIn("PATH hint:", proc.stdout)
 
+        # 2b. Piped stdin (no --non-interactive) and NONINTERACTIVE=1 run setup non-interactively;
+        #     versioned python3.12 fallback works when python3 is <3.11; custom UV_TOOL_BIN_DIR is respected
+        for trigger in ("piped_stdin", "noninteractive_env"):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory(prefix=f"apk-inst-{trigger}-") as td:
+                root = Path(td)
+                fake_home = root / "home"
+                fake_home.mkdir()
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                custom_uv_bin = root / "custom-uv-bin"
+                log_file = root / "calls.log"
+
+                # python3 fails 3.11+ check; python3.12 passes
+                _write_exec_nofollow(fake_bin / "python3", "#!/usr/bin/env bash\nexit 1\n")
+                _write_exec_nofollow(
+                    fake_bin / "python3.12",
+                    "#!/usr/bin/env bash\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+                    "exit 0\n",
+                )
+                _write_exec_nofollow(
+                    fake_bin / "uv",
+                    "#!/usr/bin/env bash\n"
+                    f"printf 'uv:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "mkdir -p \"$UV_TOOL_BIN_DIR\"\n"
+                    "cat > \"$UV_TOOL_BIN_DIR/privacy-kit\" <<'EOC'\n"
+                    "#!/usr/bin/env bash\n"
+                    f"printf 'cli:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "exit 0\n"
+                    "EOC\n"
+                    "chmod 0755 \"$UV_TOOL_BIN_DIR/privacy-kit\"\n"
+                    "exit 0\n",
+                )
+                env = {
+                    "HOME": str(fake_home),
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "LANG": "C",
+                    "UV_TOOL_BIN_DIR": str(custom_uv_bin),
+                }
+                if trigger == "noninteractive_env":
+                    env["NONINTERACTIVE"] = "1"
+                proc = subprocess.run(
+                    ["/bin/bash", str(script_path), "--from-dir", str(REPO_ROOT)],
+                    input="",
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+                calls = log_file.read_text(encoding="utf-8")
+                self.assertIn(f"--python {fake_bin / 'python3.12'}", calls)
+                self.assertIn("cli:setup --yes --no-open --no-service", calls)
+                self.assertIn(f'PATH hint: export PATH="{custom_uv_bin}:$PATH"', proc.stdout)
+
+        # 2c. Leading-`-` --from-dir does not inject options into grep/cd; unsafe LOCAL_DIR chars fail closed
+        with tempfile.TemporaryDirectory(prefix="apk-from-dash-") as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            log_file = root / "calls.log"
+            _write_exec_nofollow(
+                fake_bin / "python3",
+                "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\nexit 0\n",
+            )
+            _write_exec_nofollow(
+                fake_bin / "uv",
+                "#!/usr/bin/env bash\n"
+                f"printf 'uv:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                "mkdir -p \"$HOME/.local/bin\"\n"
+                "printf '#!/usr/bin/env bash\\nexit 0\\n' > \"$HOME/.local/bin/privacy-kit\"\n"
+                "chmod 0755 \"$HOME/.local/bin/privacy-kit\"\n"
+                "exit 0\n",
+            )
+            env = {"HOME": str(fake_home), "PATH": f"{fake_bin}:/usr/bin:/bin", "LANG": "C"}
+
+            # Real relative checkout directory whose name starts with '-'
+            dash_repo = root / "-dash-checkout"
+            dash_repo.mkdir()
+            (dash_repo / "pyproject.toml").write_text('name = "ai-privacy-kit"\n', encoding="utf-8")
+            proc_dash = subprocess.run(
+                ["/bin/bash", str(script_path), "--from-dir", "-dash-checkout", "--non-interactive", "--no-setup"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_dash.returncode, 0, f"stdout={proc_dash.stdout}\nstderr={proc_dash.stderr}")
+            self.assertIn(f"{os.path.realpath(str(dash_repo))}[recommended]", log_file.read_text(encoding="utf-8"))
+
+            # Non-existent leading-`-` --from-dir fails cleanly without cd/grep option error
+            proc_missing_dash = subprocess.run(
+                ["/bin/bash", str(script_path), "--from-dir", "-nonexistent", "--non-interactive", "--no-setup"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_missing_dash.returncode, 0)
+            self.assertIn("--from-dir must point to an ai-privacy-kit checkout", proc_missing_dash.stderr)
+
+            # Checkout directory with PEP 508 delimiter ';' is rejected before invoking installer
+            log_file.unlink()
+            semi_repo = root / "bad;checkout"
+            semi_repo.mkdir()
+            (semi_repo / "pyproject.toml").write_text('name = "ai-privacy-kit"\n', encoding="utf-8")
+            proc_semi = subprocess.run(
+                ["/bin/bash", str(script_path), "--from-dir", str(semi_repo), "--non-interactive", "--no-setup"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_semi.returncode, 0)
+            self.assertFalse(log_file.exists())
+
+        # 2d. Symlinked $VENV_DIR, symlinked $BIN_DIR, directory $BIN_DIR/privacy-kit, and stale Python <3.11 venv fail closed
+        for bad_venv_case in ("symlink_venv", "symlink_bin", "dir_cli", "old_python_venv"):
+            with self.subTest(bad_venv_case=bad_venv_case), tempfile.TemporaryDirectory(prefix="apk-venv-safe-") as td:
+                root = Path(td)
+                fake_home = root / "home"
+                fake_home.mkdir()
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                log_file = root / "calls.log"
+                _write_exec_nofollow(
+                    fake_bin / "python3",
+                    "#!/usr/bin/env bash\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+                    f"printf 'py:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "exit 0\n",
+                )
+                local_dir = fake_home / ".local"
+                local_dir.mkdir()
+                if bad_venv_case == "symlink_venv":
+                    (local_dir / "venvs").mkdir()
+                    target = root / "outside"
+                    target.mkdir()
+                    os.symlink(target, local_dir / "venvs" / "ai-privacy-kit")
+                elif bad_venv_case == "symlink_bin":
+                    target = root / "outside_bin"
+                    target.mkdir()
+                    os.symlink(target, local_dir / "bin")
+                elif bad_venv_case == "dir_cli":
+                    (local_dir / "bin" / "privacy-kit").mkdir(parents=True)
+                elif bad_venv_case == "old_python_venv":
+                    old_py = local_dir / "venvs" / "ai-privacy-kit" / "bin" / "python"
+                    old_py.parent.mkdir(parents=True)
+                    _write_exec_nofollow(old_py, "#!/usr/bin/env bash\nexit 1\n")
+
+                env = {"HOME": str(fake_home), "PATH": f"{fake_bin}:/usr/bin:/bin", "LANG": "C"}
+                proc = subprocess.run(
+                    ["/bin/bash", str(script_path), "--from-dir", str(REPO_ROOT), "--non-interactive", "--no-setup"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected failure for {bad_venv_case}; stdout={proc.stdout}")
+                self.assertFalse(log_file.exists(), f"Should fail before pip/venv for {bad_venv_case}")
+
         # 3. Invalid AI_PRIVACY_KIT_REPO_URL fails closed before invoking any installer
         bad_urls = (
             "http://example.com/edwindoit/ai-privacy-kit.git",
@@ -3759,6 +4216,17 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             "https://example.com/repo.git\nevil",
             "https://example.com/repo.git;os_name=='posix'",
             "https://",
+            "https://example.com",
+            "https://example.com/",
+            "https://example.com/owner/repo.git?ref=main",
+            "https://example.com/owner/repo.git#egg=evil",
+            "https://example.com:0/owner/repo.git",
+            "https://example.com:65536/owner/repo.git",
+            "https://example..com/owner/repo.git",
+            "https://a.-b.com/owner/repo.git",
+            "git+https://example.com/owner/repo.git@--upload-pack=evil",
+            "git+https://example.com/owner/repo.git@",
+            "https://example.com/owner/repo.git$(id)",
         )
         for bad_url in bad_urls:
             with self.subTest(bad_repo_url=bad_url), tempfile.TemporaryDirectory(prefix="apk-bad-url-") as td:
@@ -3771,32 +4239,19 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 copied_script = root / "install.sh"
                 copied_script.write_text(script_text, encoding="utf-8")
 
-                py_stub = fake_bin / "python3"
-                py_stub.write_text(
+                _write_exec_nofollow(
+                    fake_bin / "python3",
                     "#!/usr/bin/env bash\n"
                     "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
                     f"printf 'py:%s\\n' \"$*\" >> \"{log_file}\"\n"
                     "exit 0\n",
-                    encoding="utf-8",
                 )
-                fd = os.open(py_stub, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    os.fchmod(fd, 0o755)
-                finally:
-                    os.close(fd)
-
-                uv_stub = fake_bin / "uv"
-                uv_stub.write_text(
+                _write_exec_nofollow(
+                    fake_bin / "uv",
                     "#!/usr/bin/env bash\n"
                     f"printf 'uv:%s\\n' \"$*\" >> \"{log_file}\"\n"
                     "exit 0\n",
-                    encoding="utf-8",
                 )
-                fd = os.open(uv_stub, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    os.fchmod(fd, 0o755)
-                finally:
-                    os.close(fd)
 
                 env = {
                     "HOME": str(fake_home),

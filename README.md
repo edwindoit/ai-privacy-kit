@@ -19,8 +19,10 @@ Paste this prompt into **T3 Code**, **Claude Code**, **Codex**, or **OpenCode** 
 ### Path 2 — Run 1 Command in Terminal (Interactive Wizard → Browser Handoff)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/main/scripts/install.sh | bash
+bash <(curl -fsSL https://raw.githubusercontent.com/edwindoit/ai-privacy-kit/main/scripts/install.sh)
 ```
+
+*(Piping `curl ... | bash` runs non-interactively without prompts; run `privacy-kit setup` right after if you pipe.)*
 
 Prefer inspecting the script before running it?
 

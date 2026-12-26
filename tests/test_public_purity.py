@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-_SCAN_DIRS = ("gateway", "tests", "docs")
+_SCAN_DIRS = ("gateway", "tests", "docs", "scripts")
 _SCAN_ROOT_FILES = (
     "README.md",
     "AGENT-GUIDE.md",
@@ -259,6 +259,8 @@ class PublicPurityAndArchitectureTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8", errors="ignore")
             for local_part, domain in _EMAIL_RE.findall(text):
                 d = domain.lower()
+                if re.fullmatch(r"\d+(?:\.\d+){1,2}", d):
+                    continue
                 if d in _RESERVED_EMAIL_DOMAINS or d.endswith(_RESERVED_EMAIL_TLDS):
                     continue
                 if d in _ALLOWED_SYNTHETIC_DEMO_DOMAINS:
