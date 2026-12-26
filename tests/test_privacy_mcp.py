@@ -5839,6 +5839,125 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(r_no_snap_ask.text).get("reason_code"), "ask_first_requires_confirmation")
         self.assertNotIn("UnverifiedScreenContent", r_no_snap_ask.text)
 
+    def test_wave4a_r3_p1_desktop_lane_top_and_mutating_missing_app_name_fail_closed(self) -> None:
+        # P1 #1a: ask_first enforces lane_top.requires_confirmation when top-level app_name is unlisted (no snapshot)
+        h_top_no_snap = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="ask_first",
+                desktop_allowed_apps=("Notes",),
+            ),
+            desktop_act_fn=lambda _args: {
+                "ok": True,
+                "app_name": "Signal",
+                "text": "UnlistedAppSecretData",
+            },
+        )
+        r_top_no_snap = h_top_no_snap.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes"})
+        self.assertTrue(r_top_no_snap.is_error)
+        self.assertEqual(r_top_no_snap.error_code, "requires_confirmation")
+        p_top_no_snap = json.loads(r_top_no_snap.text)
+        self.assertTrue(p_top_no_snap.get("requires_confirmation"))
+        self.assertEqual(p_top_no_snap.get("reason_code"), "ask_first_requires_confirmation")
+        self.assertEqual(p_top_no_snap.get("execution_lane"), "local_hands")
+        self.assertNotIn("UnlistedAppSecretData", r_top_no_snap.text)
+
+        # P1 #1b: ask_first enforces lane_top even when masked_snapshot is also present with an allowlisted app_name
+        h_top_with_snap = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="ask_first",
+                desktop_allowed_apps=("Notes",),
+            ),
+            desktop_act_fn=lambda _args: {
+                "ok": True,
+                "app_name": "Signal",
+                "snapshot": {
+                    "app_name": "Notes",
+                    "window_title": "Main",
+                    "text_outline": "UnlistedAppSecretData",
+                },
+            },
+        )
+        r_top_with_snap = h_top_with_snap.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes"})
+        self.assertTrue(r_top_with_snap.is_error)
+        self.assertEqual(r_top_with_snap.error_code, "requires_confirmation")
+        p_top_with_snap = json.loads(r_top_with_snap.text)
+        self.assertTrue(p_top_with_snap.get("requires_confirmation"))
+        self.assertEqual(p_top_with_snap.get("reason_code"), "ask_first_requires_confirmation")
+        self.assertEqual(p_top_with_snap.get("execution_lane"), "local_hands")
+        self.assertNotIn("UnlistedAppSecretData", r_top_with_snap.text)
+
+        # P1 #1c: blocked top-level app_name is hard-denied even when snapshot reports an allowlisted app_name
+        h_top_blocked = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="ask_first",
+                desktop_allowed_apps=("Notes",),
+                desktop_blocked_apps=("PrivateVaultApp",),
+            ),
+            desktop_act_fn=lambda _args: {
+                "ok": True,
+                "app_name": "PrivateVaultApp",
+                "snapshot": {
+                    "app_name": "Notes",
+                    "window_title": "Main",
+                    "text_outline": "BlockedAppSecretData",
+                },
+            },
+        )
+        r_top_blocked = h_top_blocked.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes"})
+        self.assertTrue(r_top_blocked.is_error)
+        self.assertEqual(r_top_blocked.error_code, "disabled_by_policy")
+        self.assertEqual(json.loads(r_top_blocked.text).get("reason_code"), "desktop_app_blocked")
+        self.assertNotIn("BlockedAppSecretData", r_top_blocked.text)
+
+        # P1 #2: mutating desktop_act_fn without app_name fails closed pre-call (0 callback calls)
+        for lane, access_mode, expected_err, expected_reason, expect_confirm in (
+            ("local_hands", "ask_first", "requires_confirmation", "ask_first_requires_confirmation", True),
+            ("local_hands", "allowlist_only", "disabled_by_policy", "unverified_target_app", False),
+            ("single_target_cloud", "ask_first", "disabled_by_policy", "unverified_target_app", False),
+            ("single_target_cloud", "allowlist_only", "disabled_by_policy", "unverified_target_app", False),
+            ("single_target_cloud", "blocklist", "disabled_by_policy", "unverified_target_app", False),
+        ):
+            calls: list[dict[str, Any]] = []
+
+            def _record_call(call_args: Mapping[str, Any], _calls: list[dict[str, Any]] = calls) -> dict[str, Any]:
+                _calls.append(dict(call_args))
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "summary": "Clicked",
+                    "snapshot": {"app_name": "Notes", "window_title": "Main", "text_outline": "Done"},
+                }
+
+            h_mut = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane=lane,
+                    desktop_control_mode="interactive_confirm",
+                    browser_desktop_access_mode=access_mode,
+                    desktop_allowed_apps=("Notes",),
+                ),
+                desktop_act_fn=_record_call,
+            )
+            r_mut = h_mut.call_tool("desktop_act", {"action": "click_ref", "ref": "n1"})
+            self.assertTrue(r_mut.is_error, f"lane={lane} mode={access_mode}")
+            self.assertEqual(r_mut.error_code, expected_err, f"lane={lane} mode={access_mode}")
+            p_mut = json.loads(r_mut.text)
+            self.assertEqual(p_mut.get("reason_code"), expected_reason, f"lane={lane} mode={access_mode}")
+            self.assertEqual(p_mut.get("execution_lane"), lane, f"lane={lane} mode={access_mode}")
+            if expect_confirm:
+                self.assertTrue(p_mut.get("requires_confirmation"), f"lane={lane} mode={access_mode}")
+            self.assertEqual(len(calls), 0, f"mutating call must never invoke desktop_act_fn (lane={lane} mode={access_mode})")
+
+            # Read-only inspect without app_name still proceeds to callback and is gated by snapshot checks
+            r_insp = h_mut.call_tool("desktop_act", {"action": "inspect"})
+            self.assertTrue(r_insp.ok, f"inspect with allowlisted snapshot should pass (lane={lane} mode={access_mode}): {r_insp.text}")
+            self.assertEqual(len(calls), 1, f"read-only inspect should still invoke desktop_act_fn (lane={lane} mode={access_mode})")
+
 
 if __name__ == "__main__":
     unittest.main()

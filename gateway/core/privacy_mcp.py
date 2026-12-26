@@ -4919,6 +4919,37 @@ class PrivacyMcpHandlers:
                             settings=settings, collector=collector, strip_signatures=True,
                             extra={"reason_code": lane_snap.reason_code, "execution_lane": lane_snap.lane},
                         )
+        elif (
+            self._desktop_controller is None
+            and d_action.kind in MUTATING_DESKTOP_ACTION_KINDS
+            and app_val is None
+        ):
+            if (
+                settings.execution_lane == "single_target_cloud"
+                or settings.browser_desktop_access_mode == "allowlist_only"
+            ):
+                return self._safe_policy_error(
+                    "desktop_act", "connector", "disabled_by_policy",
+                    "Mutating desktop action requires an explicit allowlisted app_name when no pre-action snapshot controller is attached.",
+                    "Specify an allowlisted app_name or attach a desktop_controller with pre-action snapshot verification.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                    extra={
+                        "reason_code": "unverified_target_app",
+                        "execution_lane": settings.execution_lane,
+                    },
+                )
+            if settings.browser_desktop_access_mode == "ask_first":
+                return self._safe_policy_error(
+                    "desktop_act", "connector", "requires_confirmation",
+                    "Mutating desktop action without an explicit app_name requires confirmation under browser_desktop_access_mode='ask_first'.",
+                    "Ask the user to confirm this desktop action, specify an allowlisted app_name, or change browser_desktop_access_mode in Privacy Control Center.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                    extra={
+                        "requires_confirmation": True,
+                        "reason_code": "ask_first_requires_confirmation",
+                        "execution_lane": settings.execution_lane,
+                    },
+                )
 
         claimed_sig: str | None = None
         effective_safety: Any = None
@@ -5034,16 +5065,28 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        # Post-call defense-in-depth: validate any returned snapshot app_name (or top-level app_name)
+        # Post-call defense-in-depth: validate any returned top-level app_name and snapshot app_name
         # against d_cfg and execution-lane / blocklist / access-mode policy before releasing output.
-        if returned_top_app and (d_res.masked_snapshot is None or not d_res.masked_snapshot.app_name):
+        if returned_top_app:
             lane_top = validate_execution_lane(
                 settings,
                 tool="desktop_act",
                 has_mounted_mirror=bool(self._workspaces),
                 target_app=returned_top_app,
             )
-            if not lane_top.allowed and not lane_top.requires_confirmation:
+            if not lane_top.allowed:
+                if lane_top.requires_confirmation:
+                    return self._safe_policy_error(
+                        "desktop_act", "connector", "requires_confirmation",
+                        lane_top.message,
+                        "Ask the user to confirm controlling this desktop app, add it to desktop_allowed_apps, or change browser_desktop_access_mode in Privacy Control Center.",
+                        settings=settings, collector=collector, strip_signatures=True,
+                        extra={
+                            "requires_confirmation": True,
+                            "reason_code": lane_top.reason_code,
+                            "execution_lane": lane_top.lane,
+                        },
+                    )
                 return self._safe_policy_error(
                     "desktop_act", "connector", "disabled_by_policy",
                     lane_top.message,
