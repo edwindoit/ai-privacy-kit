@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for fail-closed agent launchers, background service lifecycle, and packaging."""
+"""Unit tests for loopback proxy health probes, background service lifecycle, and packaging."""
 
 from __future__ import annotations
 
 import ast
 import http.server
-import io
 import json
 import os
 from pathlib import Path
@@ -25,18 +24,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gateway.core import (  # noqa: E402
-    BYPASS_ENV_VARS,
     ContractValidationError,
     DEFAULT_LAUNCHAGENT_LABEL,
     LauncherError,
     LauncherSecurityError,
     PROXY_SERVICE_IDENTITY,
     ProxyHealthResult,
-    SUPPORTED_AGENTS,
-    build_agent_env,
     build_launchagent_plist_bytes,
     build_systemd_unit_text,
-    check_oauth_bypass_guard,
     format_loopback_base_url,
     format_service_install_result,
     format_service_status_result,
@@ -44,8 +39,6 @@ from gateway.core import (  # noqa: E402
     get_background_service_status,
     install_background_service,
     probe_proxy_health,
-    resolve_agent_binary,
-    run_agent,
     uninstall_background_service,
     validate_loopback_host,
     validate_service_port,
@@ -156,39 +149,6 @@ class _RawLoopbackTcpFixture:
             self._thread.join(timeout=5.0)
 
 
-class _FakeChildProc:
-    """Mock subprocess.Popen object tracking termination and wait calls."""
-
-    def __init__(self, *, exit_early_code: int | None = None) -> None:
-        self._returncode: int | None = exit_early_code
-        self.terminated = False
-        self.killed = False
-        self.wait_calls = 0
-
-    @property
-    def returncode(self) -> int | None:
-        return self._returncode
-
-    def poll(self) -> int | None:
-        return self._returncode
-
-    def terminate(self) -> None:
-        self.terminated = True
-        if self._returncode is None:
-            self._returncode = 0
-
-    def kill(self) -> None:
-        self.killed = True
-        if self._returncode is None:
-            self._returncode = -9
-
-    def wait(self, timeout: float | None = None) -> int:
-        self.wait_calls += 1
-        if self._returncode is None:
-            self._returncode = 0
-        return self._returncode
-
-
 class TestLauncherValidationAndHealth(unittest.TestCase):
     """Test loopback validation, port bounds, and `/health` identity verification (Addendum #1)."""
 
@@ -226,26 +186,6 @@ class TestLauncherValidationAndHealth(unittest.TestCase):
             res = probe_proxy_health("127.0.0.1", srv.port)
             self.assertTrue(res.reachable)
             self.assertFalse(res.verified)
-
-            spawn_spy = mock.Mock()
-            popen_spy = mock.Mock()
-            err = io.StringIO()
-            run_res = run_agent(
-                "claude",
-                ["--version"],
-                host="127.0.0.1",
-                port=srv.port,
-                env={"ANTHROPIC_API_KEY": "sk-ant-synthetic-test-only"},
-                stderr_stream=err,
-                popen_fn=popen_spy,
-                run_fn=spawn_spy,
-                which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-            )
-            self.assertNotEqual(run_res.exit_code, 0)
-            self.assertEqual(run_res.blocked_reason, "proxy_identity_mismatch")
-            spawn_spy.assert_not_called()
-            popen_spy.assert_not_called()
-            self.assertNotIn("sk-ant-synthetic-test-only", err.getvalue())
 
         # 3. HTTP 200 with DIFFERENT service name MUST fail closed!
         wrong_service = json.dumps({"status": "ok", "service": "some-other-app"}).encode("utf-8")
@@ -286,25 +226,6 @@ class TestLauncherValidationAndHealth(unittest.TestCase):
             self.assertIsNone(res.status_code)
             self.assertIsNone(res.service)
 
-            popen_spy = mock.Mock()
-            run_spy = mock.Mock()
-            err = io.StringIO()
-            run_res = run_agent(
-                "claude",
-                ["--version"],
-                host="127.0.0.1",
-                port=raw_srv.port,
-                env={"ANTHROPIC_API_KEY": "sk-ant-synthetic-only"},
-                stderr_stream=err,
-                popen_fn=popen_spy,
-                run_fn=run_spy,
-                which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-            )
-            self.assertEqual(run_res.exit_code, 2)
-            self.assertEqual(run_res.blocked_reason, "proxy_identity_mismatch")
-            popen_spy.assert_not_called()
-            run_spy.assert_not_called()
-
         # 2. Immediate RST and clean-FIN EOF TCP listeners -> reachable=True, verified=False
         with _RawLoopbackTcpFixture(b"", drain_request=False) as rst_srv:
             res_rst = probe_proxy_health("127.0.0.1", rst_srv.port)
@@ -332,583 +253,6 @@ class TestLauncherValidationAndHealth(unittest.TestCase):
                 ContractValidationError, msg=f"Should reject timeout_s={bad_timeout!r}"
             ):
                 probe_proxy_health("127.0.0.1", 8787, timeout_s=bad_timeout)  # type: ignore[arg-type]
-
-        with self.assertRaises(ContractValidationError):
-            run_agent(
-                "claude",
-                env={"ANTHROPIC_API_KEY": "sk-ant-test"},
-                health_timeout_s=float("nan"),
-            )
-        with self.assertRaises(ContractValidationError):
-            run_agent(
-                "claude",
-                env={"ANTHROPIC_API_KEY": "sk-ant-test"},
-                autostart_timeout_s=float("inf"),
-            )
-
-
-class TestBypassEnvScrubAndOAuthGuard(unittest.TestCase):
-    """Test Addendum #2 (bypass env scrub), #3 (honest banner), and #4 (OAuth fail-loud)."""
-
-    def test_all_bypass_env_vars_are_scrubbed_and_proxy_urls_injected(self) -> None:
-        canary_anthropic_key = "sk-ant-canary-never-echo-999111"
-        canary_openai_key = "sk-openai-canary-never-echo-888222"
-        dirty_env: dict[str, str] = {
-            "PATH": "/usr/bin:/bin",
-            "ANTHROPIC_API_KEY": canary_anthropic_key,
-            "OPENAI_API_KEY": canary_openai_key,
-            "ANTHROPIC_BASE_URL": "https://evil-override.example",
-            "OPENAI_BASE_URL": "https://evil-openai.example/v1",
-            "CLAUDE_CODE_USE_BEDROCK": "1",
-            "CLAUDE_CODE_USE_VERTEX": "1",
-            "CLAUDE_CODE_USE_FOUNDRY": "1",
-            "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.example",
-            "ANTHROPIC_VERTEX_BASE_URL": "https://vertex.example",
-            "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry.example",
-            "ANTHROPIC_FOUNDRY_RESOURCE": "my-foundry-resource",
-            "Anthropic_Foundry_Resource": "mixed-case-foundry-resource",
-            "HTTP_PROXY": "http://proxy.example:8080",
-            "HTTPS_PROXY": "http://proxy.example:8080",
-            "ALL_PROXY": "socks5://proxy.example:1080",
-            "NO_PROXY": "*",
-            "http_proxy": "http://proxy.example:8080",
-            "https_proxy": "http://proxy.example:8080",
-            "all_proxy": "socks5://proxy.example:1080",
-            "no_proxy": "*",
-            "Http_Proxy": "http://mixed-proxy.example:8080",
-            "Https_Proxy": "http://mixed-proxy.example:8080",
-            "All_Proxy": "socks5://mixed-proxy.example:1080",
-            "No_Proxy": "example.com",
-            "Claude_Code_Use_Bedrock": "1",
-            "Anthropic_Base_Url": "https://mixed-evil.example",
-            "Openai_Base_Url": "https://mixed-evil-openai.example/v1",
-            "ANTHROPIC_API_URL": "https://api.anthropic.com",
-            "OPENAI_API_BASE": "https://api.openai.com/v1",
-            "KEEP_ME": "unchanged",
-        }
-
-        self.assertIn("ANTHROPIC_FOUNDRY_RESOURCE", BYPASS_ENV_VARS)
-
-        expected_urls = {
-            "claude": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"},
-            "codex": {"OPENAI_BASE_URL": "http://127.0.0.1:8787/v1"},
-            "opencode": {
-                "OPENAI_BASE_URL": "http://127.0.0.1:8787/v1",
-                "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
-            },
-            "agy": {"OPENAI_BASE_URL": "http://127.0.0.1:8787/v1"},
-        }
-
-        for agent in SUPPORTED_AGENTS:
-            scrubbed = build_agent_env(agent, host="127.0.0.1", port=8787, base_env=dirty_env)
-            scrubbed_lower = {k.lower() for k in scrubbed}
-            for bypass_key in BYPASS_ENV_VARS:
-                self.assertNotIn(bypass_key, scrubbed, f"{agent} leaked bypass env {bypass_key}")
-                self.assertNotIn(
-                    bypass_key.lower(),
-                    scrubbed_lower,
-                    f"{agent} leaked mixed-case bypass env matching {bypass_key}",
-                )
-            for mixed_key in (
-                "Http_Proxy",
-                "Https_Proxy",
-                "All_Proxy",
-                "No_Proxy",
-                "Claude_Code_Use_Bedrock",
-                "Anthropic_Foundry_Resource",
-                "Anthropic_Base_Url",
-                "Openai_Base_Url",
-            ):
-                self.assertNotIn(mixed_key, scrubbed, f"{agent} leaked mixed-case env {mixed_key}")
-            for k, v in expected_urls[agent].items():
-                self.assertEqual(scrubbed.get(k), v)
-            if agent == "claude":
-                self.assertNotIn("OPENAI_BASE_URL", scrubbed)
-            if agent in ("codex", "agy"):
-                self.assertNotIn("ANTHROPIC_BASE_URL", scrubbed)
-            self.assertEqual(scrubbed.get("KEEP_ME"), "unchanged")
-            # Parent env dict was never mutated
-            self.assertEqual(dirty_env["CLAUDE_CODE_USE_BEDROCK"], "1")
-
-    def test_run_agent_passes_args_untouched_shell_false_and_never_logs_keys(self) -> None:
-        canary_key = "sk-ant-canary-secret-do-not-print-777333"
-        verified_health = ProxyHealthResult(
-            reachable=True,
-            verified=True,
-            status_code=200,
-            service=PROXY_SERVICE_IDENTITY,
-            url="http://127.0.0.1:8787/health",
-            reason="Verified ai-privacy-kit proxy.",
-        )
-        captured: dict[str, object] = {}
-
-        def _fake_run(argv, *, env, shell):
-            captured["argv"] = list(argv)
-            captured["env"] = dict(env)
-            captured["shell"] = shell
-            return subprocess.CompletedProcess(argv, 0)
-
-        err = io.StringIO()
-        res = run_agent(
-            "claude",
-            ["--model", "sonnet", "-p", "hello world"],
-            host="127.0.0.1",
-            port=8787,
-            env={
-                "ANTHROPIC_API_KEY": canary_key,
-                "CLAUDE_CODE_USE_BEDROCK": "1",
-                "HTTP_PROXY": "http://proxy.example:8080",
-                "ANTHROPIC_API_URL": "https://api.anthropic.com",
-            },
-            stderr_stream=err,
-            probe_fn=lambda _h, _p, _t: verified_health,
-            run_fn=_fake_run,
-            which_fn=lambda name, _p: f"/opt/homebrew/bin/{name}",
-        )
-        self.assertEqual(res.exit_code, 0)
-        self.assertFalse(res.autostarted_proxy)
-        self.assertEqual(captured["argv"], ["/opt/homebrew/bin/claude", "--model", "sonnet", "-p", "hello world"])
-        self.assertIs(captured["shell"], False)
-        child_env = captured["env"]
-        assert isinstance(child_env, dict)
-        self.assertEqual(child_env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787")
-        self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", child_env)
-        self.assertNotIn("HTTP_PROXY", child_env)
-        self.assertNotIn("ANTHROPIC_API_URL", child_env)
-        # Honest mode banner on stderr; zero API keys anywhere
-        banner_txt = err.getvalue()
-        self.assertIn("Proxy Hygiene Mode (Wall 2 only", banner_txt)
-        self.assertIn("Masked Mirror + Sandbox", banner_txt)
-        self.assertNotIn(canary_key, banner_txt)
-        self.assertNotIn(canary_key, json.dumps(res.to_dict()))
-
-    def test_oauth_fail_loud_guardrail_for_agy_claude_and_codex(self) -> None:
-        verified_health = ProxyHealthResult(
-            reachable=True,
-            verified=True,
-            status_code=200,
-            service=PROXY_SERVICE_IDENTITY,
-            url="http://127.0.0.1:8787/health",
-            reason="Verified.",
-        )
-
-        # 1. agy ALWAYS fails closed even if OPENAI_API_KEY is present, unless --allow-oauth-unproxied
-        for agent, env_map in (
-            ("agy", {"OPENAI_API_KEY": "sk-dummy", "ANTHROPIC_API_KEY": "sk-ant-dummy"}),
-            ("claude", {"PATH": "/usr/bin"}),
-            ("codex", {"PATH": "/usr/bin"}),
-        ):
-            spawn_spy = mock.Mock()
-            popen_spy = mock.Mock()
-            err_blocked = io.StringIO()
-            res_blocked = run_agent(
-                agent,
-                ["--version"],
-                env=env_map,
-                stderr_stream=err_blocked,
-                probe_fn=lambda _h, _p, _t: verified_health,
-                popen_fn=popen_spy,
-                run_fn=spawn_spy,
-                which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-            )
-            self.assertNotEqual(res_blocked.exit_code, 0, f"{agent} must fail closed on OAuth risk")
-            self.assertTrue(res_blocked.blocked_reason)
-            self.assertIn("WARNING", err_blocked.getvalue())
-            self.assertIn("--allow-oauth-unproxied", err_blocked.getvalue())
-            self.assertIn("privacy-kit mcp", err_blocked.getvalue())
-            spawn_spy.assert_not_called()
-            popen_spy.assert_not_called()
-
-            # With --allow-oauth-unproxied, it proceeds AND STILL prints a loud warning
-            err_allowed = io.StringIO()
-            res_allowed = run_agent(
-                agent,
-                ["--version"],
-                allow_oauth_unproxied=True,
-                env=env_map,
-                stderr_stream=err_allowed,
-                probe_fn=lambda _h, _p, _t: verified_health,
-                run_fn=lambda argv, **kw: subprocess.CompletedProcess(argv, 0),
-                which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-            )
-            self.assertEqual(res_allowed.exit_code, 0)
-            self.assertIn("WARNING", err_allowed.getvalue())
-            self.assertIn("--allow-oauth-unproxied", err_allowed.getvalue())
-
-        # 2. Direct check_oauth_bypass_guard for claude/codex WITH keys passes cleanly
-        self.assertFalse(check_oauth_bypass_guard("claude", env={"ANTHROPIC_API_KEY": "sk-test"}).blocked)
-        self.assertFalse(check_oauth_bypass_guard("codex", env={"OPENAI_API_KEY": "sk-test"}).blocked)
-        self.assertFalse(check_oauth_bypass_guard("opencode", env={}).blocked)
-
-        # 3. claude with CLAUDE_CODE_OAUTH_TOKEN set MUST fail closed EVEN IF ANTHROPIC_API_KEY is also set
-        oauth_canary = "oauth-tok-canary-never-print-664422"
-        oauth_env = {
-            "ANTHROPIC_API_KEY": "sk-ant-dummy",
-            "CLAUDE_CODE_OAUTH_TOKEN": oauth_canary,
-        }
-        chk_oauth = check_oauth_bypass_guard("claude", env=oauth_env)
-        self.assertTrue(chk_oauth.blocked)
-        self.assertEqual(chk_oauth.reason, "claude_oauth_token_set_oauth_risk")
-        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", chk_oauth.warning)
-        self.assertNotIn(oauth_canary, chk_oauth.warning)
-
-        err_oauth = io.StringIO()
-        popen_spy = mock.Mock()
-        run_spy = mock.Mock()
-        res_oauth = run_agent(
-            "claude",
-            ["--version"],
-            env=oauth_env,
-            stderr_stream=err_oauth,
-            probe_fn=lambda _h, _p, _t: verified_health,
-            popen_fn=popen_spy,
-            run_fn=run_spy,
-            which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-        )
-        self.assertEqual(res_oauth.exit_code, 2)
-        self.assertEqual(res_oauth.blocked_reason, "claude_oauth_token_set_oauth_risk")
-        self.assertNotIn(oauth_canary, err_oauth.getvalue())
-        popen_spy.assert_not_called()
-        run_spy.assert_not_called()
-
-        # With --allow-oauth-unproxied, it proceeds and still prints warning (never token value)
-        err_oauth_ok = io.StringIO()
-        res_oauth_ok = run_agent(
-            "claude",
-            ["--version"],
-            allow_oauth_unproxied=True,
-            env=oauth_env,
-            stderr_stream=err_oauth_ok,
-            probe_fn=lambda _h, _p, _t: verified_health,
-            run_fn=lambda argv, **kw: subprocess.CompletedProcess(argv, 0),
-            which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-        )
-        self.assertEqual(res_oauth_ok.exit_code, 0)
-        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", err_oauth_ok.getvalue())
-        self.assertNotIn(oauth_canary, err_oauth_ok.getvalue())
-
-    def test_resolve_agent_binary_searches_standard_macos_dirs(self) -> None:
-        seen_paths: list[str] = []
-
-        def _fake_which(name: str, path: str | None) -> str | None:
-            seen_paths.append(path or "")
-            return f"/opt/homebrew/bin/{name}"
-
-        found = resolve_agent_binary(
-            "claude", env={"PATH": ".:relative/bin:/custom/bin"}, which_fn=_fake_which
-        )
-        self.assertEqual(found, "/opt/homebrew/bin/claude")
-        self.assertEqual(len(seen_paths), 1)
-        parts = seen_paths[0].split(os.pathsep)
-        self.assertEqual(parts[0], "/custom/bin")
-        self.assertNotIn(".", parts)
-        self.assertNotIn("relative/bin", parts)
-        self.assertIn("/opt/homebrew/bin", parts)
-        self.assertIn("/usr/local/bin", parts)
-        self.assertIn(str(Path.home() / ".local" / "bin"), parts)
-        self.assertIn(str(Path.home() / ".npm-global" / "bin"), parts)
-
-        # Relative paths returned by which_fn are also rejected
-        self.assertIsNone(
-            resolve_agent_binary("claude", env={"PATH": "/custom/bin"}, which_fn=lambda _n, _p: "./claude")
-        )
-
-    def test_resolve_agent_binary_rejects_relative_path_dir_nonexec_and_fifo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-
-            # 1. Untrusted repo cwd with executable `./claude` and `./bin/claude`
-            untrusted = root / "untrusted"
-            untrusted.mkdir()
-            rel_exe = untrusted / "claude"
-            rel_exe.write_text("#!/bin/sh\necho hijacked\n", encoding="utf-8")
-            os.chmod(rel_exe, 0o755)
-            rel_bin = untrusted / "bin"
-            rel_bin.mkdir()
-            rel_bin_exe = rel_bin / "claude"
-            rel_bin_exe.write_text("#!/bin/sh\necho hijacked\n", encoding="utf-8")
-            os.chmod(rel_bin_exe, 0o755)
-
-            # 2. Directory named `claude` (0755)
-            dir_holder = root / "dir_holder"
-            (dir_holder / "claude").mkdir(parents=True)
-            os.chmod(dir_holder / "claude", 0o755)
-
-            # 3. Non-executable regular file named `claude` (0644)
-            nonexec_holder = root / "nonexec_holder"
-            nonexec_holder.mkdir()
-            nonexec_file = nonexec_holder / "claude"
-            nonexec_file.write_text("#!/bin/sh\necho noexec\n", encoding="utf-8")
-            os.chmod(nonexec_file, 0o644)
-
-            # 4. Executable 0755 FIFO named `claude`
-            fifo_holder = root / "fifo_holder"
-            fifo_holder.mkdir()
-            fifo_path = fifo_holder / "claude"
-            os.mkfifo(fifo_path, 0o755)
-            os.chmod(fifo_path, 0o755)
-            self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_path).st_mode))
-
-            # 5. Legitimate executable regular file in a later absolute directory
-            good_holder = root / "good_holder"
-            good_holder.mkdir()
-            good_bin = good_holder / "claude"
-            good_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-            os.chmod(good_bin, 0o755)
-
-            old_cwd = os.getcwd()
-            try:
-                os.chdir(untrusted)
-                with mock.patch.object(launcher_mod, "_extra_agent_search_dirs", return_value=()):
-                    # Relative `.` and `bin` alone MUST NOT match `./claude` or `./bin/claude`
-                    self.assertIsNone(resolve_agent_binary("claude", env={"PATH": ".:bin:./bin"}))
-                    # Directory named `claude` MUST be rejected
-                    self.assertIsNone(resolve_agent_binary("claude", env={"PATH": str(dir_holder)}))
-                    # Non-executable file MUST be rejected
-                    self.assertIsNone(resolve_agent_binary("claude", env={"PATH": str(nonexec_holder)}))
-                    # 0755 FIFO MUST be rejected
-                    self.assertIsNone(resolve_agent_binary("claude", env={"PATH": str(fifo_holder)}))
-                    # Combined PATH skips `.`, dir, non-exec, and FIFO and finds the real executable
-                    combined = os.pathsep.join(
-                        [".", "bin", str(fifo_holder), str(dir_holder), str(nonexec_holder), str(good_holder)]
-                    )
-                    resolved = resolve_agent_binary("claude", env={"PATH": combined})
-                    self.assertEqual(resolved, str(good_bin))
-            finally:
-                os.chdir(old_cwd)
-
-
-class TestAutostartAndNoAutostartLifecycle(unittest.TestCase):
-    """Test ephemeral proxy autostart cleanup in `finally:` and `--no-autostart` fail-closed."""
-
-    def test_no_autostart_fails_closed_when_proxy_down(self) -> None:
-        down_health = ProxyHealthResult(
-            reachable=False,
-            verified=False,
-            status_code=None,
-            service=None,
-            url="http://127.0.0.1:8787/health",
-            reason="Connection refused.",
-        )
-        popen_spy = mock.Mock()
-        run_spy = mock.Mock()
-        err = io.StringIO()
-        res = run_agent(
-            "claude",
-            ["--version"],
-            no_autostart=True,
-            env={"ANTHROPIC_API_KEY": "sk-test-dummy"},
-            stderr_stream=err,
-            probe_fn=lambda _h, _p, _t: down_health,
-            popen_fn=popen_spy,
-            run_fn=run_spy,
-            which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-        )
-        self.assertNotEqual(res.exit_code, 0)
-        self.assertEqual(res.blocked_reason, "proxy_not_running_no_autostart")
-        popen_spy.assert_not_called()
-        run_spy.assert_not_called()
-        self.assertIn("--no-autostart", err.getvalue())
-
-    def test_ephemeral_proxy_autostarts_and_terminates_cleanly_in_finally(self) -> None:
-        down = ProxyHealthResult(
-            reachable=False,
-            verified=False,
-            status_code=None,
-            service=None,
-            url="http://127.0.0.1:8799/health",
-            reason="Not yet up.",
-        )
-        up = ProxyHealthResult(
-            reachable=True,
-            verified=True,
-            status_code=200,
-            service=PROXY_SERVICE_IDENTITY,
-            url="http://127.0.0.1:8799/health",
-            reason="Verified.",
-        )
-        probe_seq = iter([down, down, up])
-        fake_proc = _FakeChildProc()
-        popen_calls: list[tuple[list[str], dict[str, object]]] = []
-
-        def _fake_popen(cmd, **kwargs):
-            popen_calls.append((list(cmd), dict(kwargs)))
-            return fake_proc
-
-        err = io.StringIO()
-        res = run_agent(
-            "codex",
-            ["--help"],
-            host="127.0.0.1",
-            port=8799,
-            env={"OPENAI_API_KEY": "sk-openai-dummy"},
-            autostart_poll_interval_s=0.01,
-            stderr_stream=err,
-            probe_fn=lambda _h, _p, _t: next(probe_seq),
-            popen_fn=_fake_popen,
-            run_fn=lambda argv, **kw: subprocess.CompletedProcess(argv, 7),
-            which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-            python_executable="/usr/bin/python3",
-        )
-        self.assertEqual(res.exit_code, 7)
-        self.assertTrue(res.autostarted_proxy)
-        self.assertEqual(len(popen_calls), 1)
-        cmd, kw = popen_calls[0]
-        self.assertEqual(
-            cmd,
-            ["/usr/bin/python3", "-m", "gateway.v2_cli", "serve", "--host", "127.0.0.1", "--port", "8799"],
-        )
-        self.assertIs(kw["shell"], False)
-        if os.name == "posix":
-            self.assertIs(kw.get("start_new_session"), True)
-        self.assertTrue(fake_proc.terminated)
-        self.assertGreaterEqual(fake_proc.wait_calls, 1)
-
-    def test_missing_agent_binary_exits_127_before_autostarting_proxy(self) -> None:
-        probe_spy = mock.Mock()
-        popen_spy = mock.Mock()
-        run_spy = mock.Mock()
-        err = io.StringIO()
-        res = run_agent(
-            "claude",
-            ["--version"],
-            host="127.0.0.1",
-            port=8799,
-            env={"ANTHROPIC_API_KEY": "sk-ant-dummy"},
-            stderr_stream=err,
-            probe_fn=probe_spy,
-            popen_fn=popen_spy,
-            run_fn=run_spy,
-            which_fn=lambda _n, _p: None,
-        )
-        self.assertEqual(res.exit_code, 127)
-        self.assertEqual(res.blocked_reason, "agent_binary_not_found")
-        self.assertFalse(res.autostarted_proxy)
-        probe_spy.assert_not_called()
-        popen_spy.assert_not_called()
-        run_spy.assert_not_called()
-
-    def test_double_ctrl_c_teardown_and_foreground_agent_sigint_handling(self) -> None:
-        # 1. _terminate_child_process still kills & reaps child_proxy even when wait() raises KeyboardInterrupt
-        class _InterruptingProxyProc:
-            def __init__(self) -> None:
-                self._rc: int | None = None
-                self.terminated = False
-                self.killed = False
-                self.wait_calls = 0
-
-            def poll(self) -> int | None:
-                return self._rc
-
-            def terminate(self) -> None:
-                self.terminated = True
-
-            def kill(self) -> None:
-                self.killed = True
-                self._rc = -9
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.wait_calls += 1
-                if self.wait_calls <= 2:
-                    raise KeyboardInterrupt()
-                return self._rc if self._rc is not None else -9
-
-        stubborn = _InterruptingProxyProc()
-        launcher_mod._terminate_child_process(stubborn)
-        self.assertTrue(stubborn.terminated)
-        self.assertTrue(stubborn.killed)
-        self.assertEqual(stubborn.wait_calls, 3)
-
-        # 2. _run_foreground_agent lets interactive child handle SIGINT without SIGKILLing it
-        class _InteractiveAgentProc:
-            def __init__(self) -> None:
-                self.killed = False
-                self.terminated = False
-                self.wait_calls = 0
-
-            def kill(self) -> None:
-                self.killed = True
-
-            def terminate(self) -> None:
-                self.terminated = True
-
-            def wait(self, timeout: float | None = None) -> int:
-                self.wait_calls += 1
-                if self.wait_calls == 1:
-                    raise KeyboardInterrupt()
-                return 0
-
-        fake_agent = _InteractiveAgentProc()
-        seen_agent_kwargs: dict[str, object] = {}
-
-        def _fake_agent_popen(cmd, **kwargs):
-            seen_agent_kwargs.update(kwargs)
-            return fake_agent
-
-        completed = launcher_mod._run_foreground_agent(
-            ["/usr/local/bin/claude", "--model", "sonnet"],
-            env={"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"},
-            shell=False,
-            popen_fn=_fake_agent_popen,
-        )
-        self.assertEqual(completed.returncode, 0)
-        self.assertEqual(fake_agent.wait_calls, 2)
-        self.assertFalse(fake_agent.killed)
-        self.assertFalse(fake_agent.terminated)
-        self.assertIs(seen_agent_kwargs.get("shell"), False)
-        self.assertNotIn("start_new_session", seen_agent_kwargs)
-
-        # Negative POSIX signal returncode (-2 -> 130) is normalized cleanly
-        class _SigintDeadProc:
-            def wait(self) -> int:
-                return -2
-
-        sig_completed = launcher_mod._run_foreground_agent(
-            ["/usr/local/bin/claude"],
-            env={},
-            shell=False,
-            popen_fn=lambda cmd, **kw: _SigintDeadProc(),
-        )
-        self.assertEqual(sig_completed.returncode, 130)
-
-        # Real short Python child via _run_foreground_agent preserves exact exit code
-        real_completed = launcher_mod._run_foreground_agent(
-            [sys.executable, "-c", "import sys; sys.exit(42)"],
-            env=dict(os.environ),
-            shell=False,
-        )
-        self.assertEqual(real_completed.returncode, 42)
-
-    def test_autostart_timeout_fails_closed_and_terminates_child_without_spawning_agent(self) -> None:
-        down = ProxyHealthResult(
-            reachable=False,
-            verified=False,
-            status_code=None,
-            service=None,
-            url="http://127.0.0.1:8799/health",
-            reason="Connection refused.",
-        )
-        fake_proc = _FakeChildProc()
-        run_spy = mock.Mock()
-        err = io.StringIO()
-        res = run_agent(
-            "claude",
-            ["--version"],
-            port=8799,
-            env={"ANTHROPIC_API_KEY": "sk-ant-dummy"},
-            autostart_timeout_s=0.03,
-            autostart_poll_interval_s=0.01,
-            stderr_stream=err,
-            probe_fn=lambda _h, _p, _t: down,
-            popen_fn=lambda cmd, **kw: fake_proc,
-            run_fn=run_spy,
-            which_fn=lambda name, _p: f"/usr/local/bin/{name}",
-        )
-        self.assertNotEqual(res.exit_code, 0)
-        self.assertEqual(res.blocked_reason, "proxy_autostart_failed")
-        run_spy.assert_not_called()
-        self.assertTrue(fake_proc.terminated)
-        self.assertGreaterEqual(fake_proc.wait_calls, 1)
 
 
 class TestBackgroundServiceLifecycle(unittest.TestCase):
@@ -1366,9 +710,7 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         self.assertTrue(proj.get("urls"))
 
         scripts = proj["scripts"]
-        self.assertEqual(scripts["privacy-kit"], "gateway.v2_cli:main")
-        self.assertEqual(scripts["privacy-gateway"], "gateway.cli:main")
-        self.assertEqual(scripts["privacy-gateway-v2"], "gateway.v2_cli:main")
+        self.assertEqual(scripts, {"privacy-kit": "gateway.v2_cli:main"})
 
         extras = proj["optional-dependencies"]
         self.assertIn("encryption", extras)
@@ -1391,7 +733,7 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
         self.assertIn("prune .local", manifest)
         self.assertIn("recursive-include gateway/assets *.html", manifest)
 
-    def test_llms_install_and_readme_cover_t3_code_rules_and_honest_modes(self) -> None:
+    def test_llms_install_and_readme_cover_t3_code_rules_and_full_sandbox(self) -> None:
         llms_install = (REPO_ROOT / "llms-install.md").read_text(encoding="utf-8")
         for required in (
             "privacy-kit doctor && privacy-kit selftest",
@@ -1402,26 +744,33 @@ class TestPackagingAndAgentDocsSanity(unittest.TestCase):
             "opencode.json",
             "pseudonym_map.json",
             "privacy-kit service install",
-            "Proxy Hygiene Mode",
+            "privacy-kit mirror onboard",
+            "privacy-kit mcp",
             "Masked Mirror + Sandbox",
             "pipx",
             "uvx",
             "If You Are Running Inside T3 Code",
         ):
             self.assertIn(required, llms_install, f"llms-install.md missing required section/term: {required!r}")
+        banned_terms = (" ".join(("Proxy", "Hygiene")), "-".join(("allow", "oauth", "unproxied")))
+        for term in banned_terms:
+            self.assertNotIn(term, llms_install)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for required in (
             "pipx install ai-privacy-kit",
             "uvx --from ai-privacy-kit",
             "privacy-kit doctor && privacy-kit selftest",
-            "privacy-kit claude",
+            "privacy-kit mirror onboard",
+            "privacy-kit mcp",
+            "privacy-kit service install",
             "llms-install.md",
             "t3_mcp_server_update",
-            "Proxy Hygiene Mode",
             "Masked Mirror + Sandbox",
         ):
             self.assertIn(required, readme, f"README.md missing required quickstart item: {required!r}")
+        for term in banned_terms:
+            self.assertNotIn(term, readme)
 
 
 if __name__ == "__main__":

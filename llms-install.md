@@ -74,7 +74,7 @@ privacy-kit doctor && privacy-kit selftest
 - `privacy-kit doctor` runs strictly read-only host, permission (`0700`/`0600`), encryption, and live Wall 3 OS sandbox escape probes (macOS Seatbelt).
 - `privacy-kit selftest` mints fresh synthetic canaries and verifies Wall 2 end-to-end against an in-process proxy (0 external network calls, 0 persistent files left behind).
 
-**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain the two protection modes below, and ask for explicit approval before running Step 4 or Step 5.
+**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask for explicit approval before running Step 4 or Step 5.
 
 ---
 
@@ -101,35 +101,15 @@ Once running, the local Setup Wizard is at `http://127.0.0.1:8787/setup` and the
 
 ---
 
-### Step 5 — Connect an AI Agent (After User Approval)
+### Step 5 — Connect an AI Agent with Masked Mirror + Sandbox (After User Approval)
 
-Be completely honest about which walls each mode enforces:
+`ai-privacy-kit` enforces **Full 3-Wall protection (Wall 1 + Wall 2 + Wall 3)** via **Masked Mirror + Sandbox**:
 
-| Mode | How to Run | Walls Enforced | What It Does **NOT** Protect |
-|---|---|---|---|
-| **Proxy Hygiene Mode** | `privacy-kit claude`, `privacy-kit codex`, `privacy-kit opencode` (or `privacy-kit run <agent> -- <args>`) | **Wall 2 only** (Airlock masks & leak-checks API traffic through verified loopback proxy) | Does **not** sandbox local files, does **not** block direct Bash/shell network egress, and cannot intercept proprietary OAuth/web logins that ignore `BASE_URL` |
-| **Masked Mirror + Sandbox** | `privacy-kit mirror onboard <dir>` + `privacy-kit mcp` + `privacy-kit proposals` | **Full 3-Wall (Wall 1 + 2 + 3)**: Wall 1 masked mirror + private-file exclusion, Wall 2 Airlock & Safe Tools leak guard, Wall 3 offline OS Seatbelt sandbox | Requires explicit Review & Apply (`privacy-kit proposals apply`) before edits touch real files; OS Seatbelt isolation requires macOS |
-
-#### Option A: Terminal Coding Agents (Proxy Hygiene Mode — Wall 2 Only)
-
-```bash
-privacy-kit claude
-privacy-kit codex
-privacy-kit opencode
-
-# Pass extra agent arguments after `--`:
-privacy-kit run claude --port 8787 -- --model sonnet
-```
-
-Fail-closed guardrails enforced automatically by `privacy-kit run`:
-- Verifies `GET http://127.0.0.1:<port>/health` returns HTTP 200 with `"status": "ok"` and `"service": "ai-privacy-kit"`.
-- Starts a foreground-scoped ephemeral proxy cleaned up on exit (or fails closed with `--no-autostart`).
-- Strips all cloud/proxy bypass variables (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_VERTEX_BASE_URL`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in both cases, `ANTHROPIC_API_URL`, `OPENAI_API_BASE`) before setting `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
-- **OAuth bypass fail-loud guard:** `agy` (proprietary OAuth ignores `BASE_URL`) and key-less `claude` / `codex` (missing `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, which indicates OAuth/subscription login) fail closed with a prominent warning recommending API-key mode or Masked Mirror + MCP (`privacy-kit mcp`) unless `--allow-oauth-unproxied` is explicitly passed.
-
-> **Optional Wall-2 bypass lockdown (macOS, zero code):** Proxy Hygiene Mode masks API traffic but cannot stop an agent's Bash tool or OAuth login from dialing the internet directly. Install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to restrict agent binaries to `127.0.0.1:8787` only—or use **Masked Mirror + Sandbox** for full 3-Wall protection.
-
-#### Option B: Masked Mirror + Sandbox (Full 3-Wall Protection)
+| Wall | What It Enforces | CLI Entrypoint |
+|---|---|---|
+| **Wall 1 (Masked Mirror)** | Masks entities in a mirrored copy of approved folders, strips Hard Safety Floor secrets, and excludes `sensitivity: strict` notes | `privacy-kit mirror onboard <dir>` |
+| **Wall 2 (Airlock & Safe Tools)** | Masks & leak-checks tool outputs and optional loopback proxy requests before any bytes leave | `privacy-kit mcp`, `privacy-kit serve` |
+| **Wall 3 (Offline Sandbox)** | Runs agent workspace commands inside a default-deny macOS Seatbelt sandbox (`allow_network=False`, no `$HOME` access) | `privacy-kit mcp`, `privacy-kit proposals` |
 
 After the user approves which folder(s) to onboard:
 
@@ -145,6 +125,8 @@ privacy-kit proposals list
 privacy-kit proposals show <proposal_id>
 privacy-kit proposals apply <proposal_id>
 ```
+
+> **Optional macOS host egress firewall (zero code):** For defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to audit or restrict outbound connections from local binaries.
 
 ---
 
@@ -173,6 +155,6 @@ Follow these T3 Code-specific rules strictly:
    - `command`: `"privacy-kit"`, `args`: `["mcp"]` (when `privacy-kit` is on `PATH`), or
    - fallback `command`: absolute Python executable (`sys.executable`), `args`: `["-m", "gateway.v2_cli", "mcp"]`.
 3. **Recommend the background service (`privacy-kit service install`)** after user approval so the loopback proxy (`http://127.0.0.1:8787`) and Control Center dashboard (`http://127.0.0.1:8787/dashboard`) stay running across sessions.
-4. **Explain both T3 Code protection modes clearly to the user:**
-   - **Full 3-Wall Mode (Recommended — works with ALL T3 Code providers, including proprietary OAuth/web-login models):** Onboard folders via `privacy-kit mirror onboard <dir>` and register `privacy-kit mcp` via `t3_mcp_server_update`. Workspace access runs inside the Masked Mirror + offline Seatbelt sandbox (Wall 1 + 2 + 3), and edits are staged for local Review & Apply (`privacy-kit proposals`).
-   - **Proxy Hygiene Mode (Wall 2 only — API-key T3 Code providers only):** Set `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` or `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` in the API-key provider configuration. This masks API traffic only; it does **not** sandbox local files or block direct shell egress. Proprietary OAuth/web-login providers ignore `BASE_URL` and must use Full 3-Wall Mode (Masked Mirror + `privacy-kit mcp`).
+4. **Configure Full 3-Wall protection (Masked Mirror + Sandbox) for all T3 Code providers:**
+   - Onboard folders via `privacy-kit mirror onboard <dir>` and register `privacy-kit mcp` via `t3_mcp_server_update`.
+   - Workspace access runs inside the Masked Mirror + offline Seatbelt sandbox (Wall 1 + 2 + 3), works identically across API-key and OAuth/web-login providers, and stages all edits for local Review & Apply (`privacy-kit proposals`).

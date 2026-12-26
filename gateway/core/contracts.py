@@ -113,6 +113,10 @@ class EgressBlockedError(EgressPolicyError):
     """Raised when outbound transmission is blocked before any bytes leave the machine."""
 
 
+class PrivacyLeakError(CoreGatewayError):
+    """Output leaked a hard-excluded private chat ID or private marker (exit 2)."""
+
+
 class LocalUnavailableError(CoreGatewayError):
     """Raised when local-only execution is required and local inference is unavailable."""
 

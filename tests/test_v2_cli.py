@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gateway import cli, v2_cli  # noqa: E402
+from gateway import v2_cli  # noqa: E402
 from gateway.core.contracts import (  # noqa: E402
     ContractValidationError,
     EgressBlockedError,
@@ -357,8 +357,8 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
         for name in ALL_PIPELINE_NAMES:
             self.assertIn(f"| `{name}` |", md)
 
-    def test_v2_cli_route_airlock_restore_schema_exec_vault_serve_audit_bench_atlas(self) -> None:
-        # 1. route (via both gateway.cli and standalone gateway.v2_cli)
+    def test_v2_cli_route_airlock_restore_schema_exec_vault_serve_audit_bench(self) -> None:
+        # 1. route
         out = io.StringIO()
         with redirect_stdout(out):
             rc = v2_cli.main([
@@ -377,7 +377,7 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
 
         out_struct = io.StringIO()
         with redirect_stdout(out_struct):
-            rc_s = cli.main(["route", "--q", "Sum quarterly totals", "--structured", "--json"])
+            rc_s = v2_cli.main(["route", "--q", "Sum quarterly totals", "--structured", "--json"])
         self.assertEqual(rc_s, 0)
         self.assertEqual(json.loads(out_struct.getvalue())["tier"], Tier.TIER_0_SCHEMA_EXEC.value)
 
@@ -445,7 +445,7 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
             )
             out_se = io.StringIO()
             with redirect_stdout(out_se):
-                rc_se = cli.main([
+                rc_se = v2_cli.main([
                     "schema-exec",
                     "--data",
                     str(csv_path),
@@ -520,7 +520,7 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
             ledger_path = root / "audit.v2.jsonl"
             out_srv = io.StringIO()
             with redirect_stdout(out_srv):
-                rc_srv = cli.main([
+                rc_srv = v2_cli.main([
                     "serve",
                     "--host",
                     "127.0.0.1",
@@ -543,30 +543,22 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
 
             err_srv = io.StringIO()
             with redirect_stderr(err_srv):
-                rc_bad = cli.main(["serve", "--host", "0.0.0.0", "--check-only"])
+                rc_bad = v2_cli.main(["serve", "--host", "0.0.0.0", "--check-only"])
             self.assertEqual(rc_bad, 2)
 
             # 6. audit
             out_aud = io.StringIO()
             with redirect_stdout(out_aud):
-                rc_aud = cli.main(["audit", "--ledger", str(ledger_path), "--limit", "5", "--json"])
+                rc_aud = v2_cli.main(["audit", "--ledger", str(ledger_path), "--limit", "5", "--json"])
             self.assertEqual(rc_aud, 0)
             aud_data = json.loads(out_aud.getvalue())
             self.assertEqual(aud_data["entries"], [])
             self.assertEqual(aud_data["stats"]["total_requests"], 0)
 
-            # 7. atlas --out alias
-            atlas_html = root / "atlas.html"
-            out_atlas_exp = io.StringIO()
-            with redirect_stdout(out_atlas_exp):
-                rc_atlas_exp = cli.main(["atlas", "--out", str(atlas_html)])
-            self.assertEqual(rc_atlas_exp, 0)
-            self.assertTrue(atlas_html.is_file())
-
-        # 8. bench
+        # 7. bench
         out_bench = io.StringIO()
         with redirect_stdout(out_bench):
-            rc_bench = cli.main([
+            rc_bench = v2_cli.main([
                 "bench",
                 "--mock",
                 "--pipelines",
@@ -577,46 +569,6 @@ class TestFourPipelineRegistryAndV2CLI(unittest.TestCase):
         self.assertEqual(rc_bench, 0)
         self.assertIn("| `local_llm` |", out_bench.getvalue())
         self.assertIn("| `airlock_typed` |", out_bench.getvalue())
-
-        # 9. atlas --check
-        out_atlas = io.StringIO()
-        with redirect_stdout(out_atlas):
-            rc_atlas = cli.main(["atlas", "--check"])
-        self.assertEqual(rc_atlas, 0)
-        self.assertIn("atlas --check: OK", out_atlas.getvalue())
-
-    def test_v1_parser_commands_preserved(self) -> None:
-        parser = cli.build_parser()
-        args_h = parser.parse_args(["health", "--config", "examples/config.example.toml"])
-        self.assertEqual(args_h.command, "health")
-
-        args_q = parser.parse_args([
-            "query",
-            "--config",
-            "examples/config.example.toml",
-            "--q",
-            "budget status",
-            "--days",
-            "7",
-            "--mock",
-        ])
-        self.assertEqual(args_q.command, "query")
-        self.assertEqual(args_q.q, "budget status")
-        self.assertEqual(args_q.days, 7)
-        self.assertTrue(args_q.mock)
-
-        args_d = parser.parse_args([
-            "daily",
-            "--config",
-            "examples/config.example.toml",
-            "--date",
-            "2026-10-15",
-            "--no-save",
-            "--mock",
-        ])
-        self.assertEqual(args_d.command, "daily")
-        self.assertEqual(args_d.date, "2026-10-15")
-        self.assertTrue(args_d.no_save)
 
 
 class TestHardeningRegressions(unittest.TestCase):
@@ -827,7 +779,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 },
             ):
                 with redirect_stdout(out_srv):
-                    rc = cli.main([
+                    rc = v2_cli.main([
                         "serve",
                         "--audit-log",
                         str(ledger_path),
@@ -948,7 +900,7 @@ class TestHardeningRegressions(unittest.TestCase):
             xlsx_path.write_bytes(buf.getvalue())
             out = io.StringIO()
             with redirect_stdout(out):
-                rc = cli.main([
+                rc = v2_cli.main([
                     "schema-exec",
                     "--data",
                     str(xlsx_path),
@@ -994,7 +946,7 @@ class TestHardeningRegressions(unittest.TestCase):
             # 1. serve --check-only reports persisted path and supports :memory:
             out_check = io.StringIO()
             with redirect_stdout(out_check):
-                rc_mem = cli.main([
+                rc_mem = v2_cli.main([
                     "serve",
                     "--port", "0",
                     "--audit-log", str(ledger_path),
@@ -1055,7 +1007,7 @@ class TestHardeningRegressions(unittest.TestCase):
             # 3. Onboard a synthetic vault mirror and restart proxy -> persisted settings + live mirror providers!
             out_onb = io.StringIO()
             with redirect_stdout(out_onb):
-                rc_onb = cli.main([
+                rc_onb = v2_cli.main([
                     "mirror", "onboard", str(vault_src),
                     "--project-id", "demo-vault",
                     "--profile", "vault",
@@ -1102,7 +1054,7 @@ class TestHardeningRegressions(unittest.TestCase):
             with mock.patch("gateway.core.sandbox_agent.MaskedSandboxAgent", _SpyAgent):
                 out_ask = io.StringIO()
                 with redirect_stdout(out_ask):
-                    rc_ask = cli.main([
+                    rc_ask = v2_cli.main([
                         "mirror", "ask", "Summarize project",
                         "--project-id", "demo-vault",
                         "--mirrors-root", str(mirrors_root),
@@ -1157,7 +1109,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 v2_cli._load_persisted_control_settings(dangling_link)
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
-                rc_sym = cli.main([
+                rc_sym = v2_cli.main([
                     "mirror", "list",
                     "--mirrors-root", str(mirrors_root),
                     "--settings-path", str(dangling_link),
@@ -1175,7 +1127,7 @@ class TestHardeningRegressions(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
                 out_onb = io.StringIO()
                 with redirect_stdout(out_onb):
-                    rc_onb = cli.main([
+                    rc_onb = v2_cli.main([
                         "mirror", "onboard", str(vault_src),
                         "--project-id", "env-vault",
                         "--profile", "vault",
@@ -1204,7 +1156,7 @@ class TestHardeningRegressions(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
                 out_inc = io.StringIO()
                 with redirect_stdout(out_inc):
-                    rc_inc = cli.main([
+                    rc_inc = v2_cli.main([
                         "mirror", "onboard", str(vault_src),
                         "--project-id", "env-vault-inc",
                         "--profile", "vault",
@@ -1224,7 +1176,7 @@ class TestHardeningRegressions(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
                 out_sync = io.StringIO()
                 with redirect_stdout(out_sync):
-                    rc_sync = cli.main([
+                    rc_sync = v2_cli.main([
                         "mirror", "sync",
                         "--project-id", "env-vault",
                         "--force",
@@ -1711,7 +1663,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertEqual(rc_ask, 0)
             ask_txt = out_ask.getvalue()
             self.assertIn("Proposal ID: prop_", ask_txt)
-            self.assertIn("privacy-gateway-v2 proposals apply prop_", ask_txt)
+            self.assertIn("privacy-kit proposals apply prop_", ask_txt)
 
             # CoW isolation invariant: agent ran in a clone != canonical_mirror, and canonical mirror stayed clean!
             self.assertEqual(len(observed_mirror_roots), 1)
@@ -3022,10 +2974,10 @@ class TestSelftestAndDoctorCli(unittest.TestCase):
         self.assertEqual(data["total_checks"], len(SELFTEST_CHECK_IDS))
         self.assertEqual([c["id"] for c in data["checks"]], list(SELFTEST_CHECK_IDS))
 
-        # 2. Human-readable output via unified gateway.cli too
+        # 2. Human-readable output via privacy-kit CLI too
         out_h = io.StringIO()
         with redirect_stdout(out_h):
-            rc_h = cli.main(["selftest"])
+            rc_h = v2_cli.main(["selftest"])
         self.assertEqual(rc_h, 0)
         self.assertIn("✓", out_h.getvalue())
         self.assertIn("PASS", out_h.getvalue())
@@ -3204,88 +3156,18 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             self.assertIn("OPENAI_BASE_URL=http://127.0.0.1:8787/v1", out3)
             self.assertIn("t3_mcp_server_update", out3)
 
-    def test_launcher_and_service_cli_wiring(self) -> None:
+    def test_service_cli_wiring(self) -> None:
         from gateway.core.launcher import (  # noqa: PLC0415
-            AgentRunResult,
             PROXY_SERVICE_IDENTITY,
             ProxyHealthResult,
             ServiceStatusResult,
         )
 
-        # 1. `run` and one-word alias `claude` strip one leading `--` and pass flags cleanly
-        fake_result = AgentRunResult(
-            exit_code=0,
-            agent="claude",
-            proxy_url="http://127.0.0.1:8790",
-        )
-        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run:
-            rc_alias, _, _ = self._run_cli([
-                "claude",
-                "--port", "8790",
-                "--host", "127.0.0.1",
-                "--no-autostart",
-                "--allow-oauth-unproxied",
-                "--",
-                "--model", "sonnet",
-            ])
-            self.assertEqual(rc_alias, 0)
-            m_run.assert_called_once_with(
-                "claude",
-                ["--model", "sonnet"],
-                host="127.0.0.1",
-                port=8790,
-                no_autostart=True,
-                allow_oauth_unproxied=True,
-            )
+        # 1. Proxy-only agent wrappers and atlas subcommand are removed
+        for removed_cmd in ("run", "claude", "codex", "opencode", "agy", "atlas"):
+            self.assertNotIn(removed_cmd, v2_cli.V2_COMMANDS)
 
-        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run2:
-            rc_run, _, _ = self._run_cli([
-                "run",
-                "codex",
-                "--port", "8788",
-                "--",
-                "-p", "check tests",
-            ])
-            self.assertEqual(rc_run, 0)
-            m_run2.assert_called_once_with(
-                "codex",
-                ["-p", "check tests"],
-                host="127.0.0.1",
-                port=8788,
-                no_autostart=False,
-                allow_oauth_unproxied=False,
-            )
-
-        with mock.patch.object(v2_cli, "run_agent", return_value=fake_result) as m_run3:
-            rc_pass, _, _ = self._run_cli([
-                "run",
-                "codex",
-                "--",
-                "--port", "9999",
-                "--",
-                "literal",
-            ])
-            self.assertEqual(rc_pass, 0)
-            m_run3.assert_called_once_with(
-                "codex",
-                ["--port", "9999", "--", "literal"],
-                host="127.0.0.1",
-                port=8787,
-                no_autostart=False,
-                allow_oauth_unproxied=False,
-            )
-
-        # 2. Honest Proxy Hygiene Mode text appears in --help for `claude` and `run`
-        parser = v2_cli.build_v2_parser()
-        help_out = io.StringIO()
-        with redirect_stdout(help_out):
-            with self.assertRaises(SystemExit) as ctx:
-                parser.parse_args(["claude", "--help"])
-            self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("Proxy Hygiene Mode (Wall 2 only)", help_out.getvalue())
-        self.assertIn("Masked Mirror + Sandbox", help_out.getvalue())
-
-        # 3. `service install --dry-run` (human + json) touches nothing and emits plist/unit
+        # 2. `service install --dry-run` (human + json) touches nothing and emits plist/unit
         rc_dry, out_dry, err_dry = self._run_cli(["service", "install", "--dry-run", "--port", "8787"])
         self.assertEqual(rc_dry, 0, err_dry)
         self.assertIn("Dry run", out_dry)

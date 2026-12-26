@@ -24,11 +24,11 @@ Three more names tell you what gets hidden:
 ### What you can do with it
 
 - **Use one local model for all private work.** Connect any OpenAI-compatible server: `llama-server`, Ollama, MLX or LM Studio. When a better model comes out, change the address and test it with the built-in synthetic benchmark.
-- **Private Connector:** let a cloud agent use your chats and mail. Names, emails and companies become stand-ins, and `restore` puts them back on your device.
-- **Private Ops:** run daily digests and inbox sorting on your local model. If a privacy check fails, the run stops. Archives are readable only by you (`0600`).
+- **Full 3-Wall Masked Mirror + Sandbox:** onboard any local repo or Markdown vault (`privacy-kit mirror onboard`), isolate the agent inside an offline OS Seatbelt sandbox (`privacy-kit mirror ask` / `privacy-kit mcp`), and review & apply unmasked diffs back to real files (`privacy-kit proposals`).
+- **Standalone Airlock & Redaction:** mask names, emails and companies on your device (`privacy-kit airlock`), strip secrets/IBANs/cards/national IDs deterministically (`gateway/redactor.py`), and put originals back locally (`privacy-kit restore`).
 - **Ask your notes and tables:** search your Markdown and PDF notes on your device, then see exactly what would leave. You choose `send`, `strip`, `local` or `cancel`. For `.csv`, `.json` and `.xlsx` files, 0 real rows leave: the SQL runs on your device.
 
-Two pages work offline. The **[Privacy Shield dashboard](docs/dashboard.html)** shows your settings, tools and what stays hidden. The **[Interactive Architecture Atlas](docs/atlas.html)** shows every module, data flow and known limit. When Privacy Shield runs, open `http://127.0.0.1:8787/setup` for the 7-step setup and `/dashboard` for the live dashboard.
+Two pages work offline. The **[Privacy Shield dashboard](docs/dashboard.html)** shows your settings, tools and what stays hidden. The **[7-Step Setup Guide](docs/architecture-guide.html)** walks through setup offline. When Privacy Shield runs, open `http://127.0.0.1:8787/setup` for the live 7-step setup and `/dashboard` for the live dashboard.
 
 > **Point your AI agent here:**
 > - **Want an agent to install and verify it safely?** Give your agent **[llms-install.md](llms-install.md)**. It installs `privacy-kit`, runs `doctor` and `selftest`, stops for your approval, and never edits agent dotfiles or reads credentials.
@@ -65,7 +65,7 @@ flowchart TB
 | Where | Code | What leaves your device | Protection |
 |---|---|---|---|
 | **Tables on your device (Tier 0)** | `gateway/core/schema_exec.py` | PII-scrubbed column headers + 3 synthetic dummy rows (**0 real rows**) | Hardened `.csv`/`.json`/`.xlsx` loader (zip-bomb/traversal/XXE defenses), schema leak guard, restricted read-only SQLite `set_authorizer` (zero arbitrary Python) |
-| **Local model (Tier 1)** | `gateway/llm_client.py`, `gateway/core/vault_index.py`, `gateway/core/proxy.py` | **0 bytes** (`fallback="none"`, fail closed) | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, `0600` SQLite & archives |
+| **Local model (Tier 1)** | `gateway/core/vault_index.py`, `gateway/core/proxy.py` | **0 bytes** (`fallback="none"`, fail closed) | Loopback / Tailscale CGNAT (`100.64.0.0/10`) allowlist, tool-less text inference, `0600` SQLite & archives |
 | **Cloud model behind Privacy Shield (Tier 3A)** | `gateway/core/airlock.py`, `gateway/core/vault_gate.py`, `gateway/core/proxy.py` | Masked text with stand-ins (`<<PERSON_<nonce>_1>>`), or a short brief that you approved. Secrets are removed | Always Blocked details removed first (IBAN/BSN/card/secrets), one-time approval kept in memory, real details put back while the reply streams, spending limit |
 
 **Honest caveats:**
@@ -130,22 +130,26 @@ privacy-kit service status
 privacy-kit service uninstall
 ```
 
-### 3. Run a Terminal Agent or Connect T3 Code
+### 3. Onboard a Folder & Connect Safe Tools MCP (Full 3-Wall Sandbox)
+
+`ai-privacy-kit` enforces **Full 3-Wall protection (Wall 1 + Wall 2 + Wall 3)** via **Masked Mirror + Sandbox**:
 
 ```bash
-# Proxy Hygiene Mode (Wall 2 only — fails closed if proxy identity is unverified or OAuth may bypass BASE_URL)
-privacy-kit claude
-privacy-kit codex
-privacy-kit opencode
-
-# Full 3-Wall Mode (Wall 1 + 2 + 3 — Masked Mirror + offline Seatbelt sandbox + Safe Tools MCP)
+# 1. Onboard any local repo or Obsidian vault into a Masked Mirror (Wall 1)
 privacy-kit mirror onboard /path/to/your-repo-or-vault
+
+# 2. Connect Safe Tools MCP (Wall 2 leak guards + Wall 3 offline Seatbelt sandbox)
 privacy-kit mcp
+
+# 3. Review and apply staged edits back to your real files locally
+privacy-kit proposals list
+privacy-kit proposals show <proposal_id>
+privacy-kit proposals apply <proposal_id>
 ```
 
-- **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet and `t3_code_provider_env_hint`. Inside T3 Code, register `privacy-kit mcp` via T3 Code's `t3_mcp_server_update` tool (never hand-edit T3's `settings.json`). For API-key T3 providers, you can also point `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` or `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` at the proxy (Proxy Hygiene Mode — Wall 2 only); proprietary OAuth/web-login providers ignore `BASE_URL` and should use Masked Mirror + `privacy-kit mcp` (Full 3-Wall Mode). See **[llms-install.md](llms-install.md)** for the full T3 Code guide.
+- **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet. Inside T3 Code, register `privacy-kit mcp` via T3 Code's `t3_mcp_server_update` tool (never hand-edit T3's `settings.json`). Run `privacy-kit service install` so the loopback proxy (`127.0.0.1:8787`) and Control Center dashboard stay running across sessions. See **[llms-install.md](llms-install.md)** for the full T3 Code guide.
 
-> **Optional Wall-2 bypass lockdown (macOS, zero code):** Proxy Hygiene Mode masks API traffic but cannot stop an agent's Bash tool or OAuth login from dialing the internet directly. Install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to restrict agent binaries to `127.0.0.1:8787` only—or use **Masked Mirror + Sandbox** for full 3-Wall protection.
+> **Optional macOS host egress firewall (zero code):** For defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to audit or restrict outbound connections from local binaries.
 
 ### Private Cloud AI (TEE)
 
@@ -161,16 +165,16 @@ If a configured local TEE proxy (`tinfoil-proxy` / `maple-proxy`) is not running
 
 *Developer note:* For custom host adapters that want a pay-as-you-go E2EE SDK alternative, **NEAR AI Cloud** (`cloud.near.ai`, E2EE v4 SDK) can be integrated as a custom adapter without adding core runtime dependencies.
 
-### Honest Mode Comparison: Proxy Hygiene Mode vs. Masked Mirror + Sandbox
+### Full 3-Wall Protection (Masked Mirror + Sandbox)
 
-| Capability | Proxy Hygiene Mode (`privacy-kit claude` / `codex` / `opencode`) | Masked Mirror + Sandbox (`mirror onboard` + `privacy-kit mcp`) |
-|---|---|---|
-| **Walls enforced** | **Wall 2 only** (local Airlock API proxy + leak guard) | **Full 3-Wall (Wall 1 + Wall 2 + Wall 3)** |
-| **Masks API prompts & streams** | Yes — verifies `service == "ai-privacy-kit"` on `/health`, scrubs Bedrock/Vertex/Foundry/proxy bypass env vars | Yes — masked at rest in the mirror and checked on every Safe Tools call |
-| **Excludes private files & secret files** | No — agent still has normal local filesystem access | Yes (Wall 1) — Hard Safety Floor strips secrets and excludes `sensitivity: strict` notes |
-| **Blocks direct Bash / shell network egress** | No — direct shell commands (`curl`, `git`, etc.) bypass the API proxy | Yes (Wall 3) — default-deny macOS Seatbelt sandbox (`allow_network=False`) |
-| **Works with proprietary OAuth / web-login CLIs** | No — fails loud on `agy` and key-less `claude`/`codex` (OAuth logins can bypass `BASE_URL`) | Yes — works with every provider via Masked Mirror + `privacy-kit mcp` |
-| **Edits require local Review & Apply** | No — agent edits workspace directly | Yes — edits stay in the mirror until reviewed via `privacy-kit proposals` / `mirror diff` + `mirror apply` |
+| Capability | Masked Mirror + Sandbox (`mirror onboard` + `privacy-kit mcp`) |
+|---|---|
+| **Walls enforced** | **Full 3-Wall (Wall 1 + Wall 2 + Wall 3)** |
+| **Masks prompts, files & tool outputs** | Yes — masked at rest in the mirror and leak-checked on every Safe Tools call |
+| **Excludes private files & secret files** | Yes (Wall 1) — Hard Safety Floor strips secrets and excludes `sensitivity: strict` notes |
+| **Blocks direct Bash / shell network egress** | Yes (Wall 3) — default-deny macOS Seatbelt sandbox (`allow_network=False`) |
+| **Works with all AI providers (incl. OAuth / web-login)** | Yes — works with every provider via Masked Mirror + `privacy-kit mcp` |
+| **Edits require local Review & Apply** | Yes — edits stay in the mirror until reviewed via `privacy-kit proposals` / `mirror diff` + `mirror apply` |
 
 ---
 
@@ -227,29 +231,11 @@ python3 -m gateway.v2_cli mirror apply --project my-repo --dry-run
 
 # 9. Safe Tools: preview how a web search is cleaned before it leaves (0 network calls)
 python3 -m gateway.v2_cli search "Check my gift list for Clara Vance at Marketstraat 42 — running shop opening hours Rotterdam" --minimize-only
-
-# 10. Verify 100% live module coverage and regenerate the offline Architecture Atlas
-python3 -m gateway.atlas --check && python3 -m gateway.atlas --out docs/atlas.html
-```
-
-### Private Connector & Private Ops Quickstart (Inbox Digest & Scoped Query)
-
-```bash
-# Inspect Layer-1 deterministic drops before any AI runs
-python3 -m gateway.cli policy-check --config examples/config.example.toml
-
-# Run standalone deterministic PII & secret redactor
-python3 -m gateway.cli redact --text "Pay NL91ABNA0417164300, key sk-proj-fakeDemoKey1234567890abcdef, BSN 111222333, PR #482, Order #884120934"
-
-# Run Private Ops Mode A (nightly digest) and Private Connector Mode B (scoped query + privacy control) offline
-python3 -m gateway.cli daily --config examples/config.example.toml --date 2026-10-15 --mock --no-save
-python3 -m gateway.cli query --config examples/config.example.toml --q "What is the status of the Atlas migration?" --mock
-python3 -m gateway.cli query --config examples/config.example.toml --q "What did my family say about Aunt Clara?" --mock
 ```
 
 ### Swap & Benchmark a Real Local Model (`llama-server`, Ollama, MLX, or LM Studio)
 
-Start any OpenAI-compatible server on loopback (`127.0.0.1`) or Tailscale (`100.64.0.0/10`) — see [scripts/serve_llama.sh](scripts/serve_llama.sh) — then benchmark or serve live:
+Start any OpenAI-compatible server on loopback (`127.0.0.1`) or Tailscale (`100.64.0.0/10`), then benchmark or serve live:
 
 ```bash
 # Benchmark a candidate local model against all 12 synthetic scenarios (loopback/Tailscale enforced)
@@ -258,15 +244,10 @@ python3 -m gateway.privacy_bench \
   --live-base-url http://127.0.0.1:8080/v1 \
   --live-model your-new-local-model
 
-# Run Private Ops & Private Connector against your local model
-python3 -m gateway.cli health --config examples/config.example.toml
-python3 -m gateway.cli daily --config examples/config.example.toml --date 2026-10-15 --no-save
-python3 -m gateway.cli query --config examples/config.example.toml --q "When does Beacon go live?" --effort medium
-
 # Start Privacy Shield on 127.0.0.1:8787 (works with OpenAI and Anthropic apps)
 # Setup: http://127.0.0.1:8787/setup   Privacy Shield dashboard: http://127.0.0.1:8787/dashboard
 # (Opt-in Tailscale bind requires --allow-tailscale plus a 0600 --token-file or --token-env)
-python3 -m gateway.v2_cli serve --host 127.0.0.1 --port 8787 --preset safe-frontier
+privacy-kit serve --host 127.0.0.1 --port 8787 --preset safe-frontier
 ```
 
 ---
@@ -289,31 +270,25 @@ Read the full trade-off guide in [docs/01-is-this-for-you.md](docs/01-is-this-fo
 
 ## Repository Guide
 
-### Documentation, Privacy Shield Dashboard & Interactive Atlas
+### Documentation & Privacy Shield Dashboard
 
 Some technical docs, commands and file names still use older names. The table at the top links each term to its command.
 
 - **[docs/dashboard.html](docs/dashboard.html)** — Privacy Shield dashboard (demo with made-up data; the live one runs at `/dashboard`): presets, the local-only "What Privacy Shield Hid" list, connectors, Sandbox settings, health and call log, plus a test box that sends 0 bytes and the 12-scenario side-by-side test
 - **[docs/architecture-guide.html](docs/architecture-guide.html)** — The 7-step setup, as a demo (the live one runs at `/setup`)
-- **[docs/atlas.html](docs/atlas.html)** — Offline, self-contained interactive Architecture & Component Atlas (62 live modules via AST, product and local-model map, 5 data-flow walkthroughs, tier comparison, and honest threat matrix)
 - **[llms-install.md](llms-install.md)** — Agent-readable install, verification, and T3 Code onboarding guide (strict no-dotfile-edit and no-credential rules)
 - [AGENT-GUIDE.md](AGENT-GUIDE.md) — Assessment rubric and adoption guide for AI agents evaluating this repo
 - [docs/01-is-this-for-you.md](docs/01-is-this-for-you.md) — Full decision tree (local-only, confidential enclaves, policy ZDR, anonymous proxies, data minimization)
 - [docs/02-architecture.md](docs/02-architecture.md) — Architecture, the tiers (Tier 0, Tier 1, Tier 3A), and honest threat model
-- [docs/03-gateway-design.md](docs/03-gateway-design.md) — Private Ops Mode A (chunked daily digest + archive) vs Private Connector Mode B (scoped queries), leak guard, bounded client
 - [docs/04-pii-and-redaction.md](docs/04-pii-and-redaction.md) — Deterministic checksum-validated PII & secret redaction and false-positive guardrails
-- [docs/05-lora-triage-and-finetuning.md](docs/05-lora-triage-and-finetuning.md) — Fine-tuned local LoRA triage gate, blinded gold grading, and Colab L4 QLoRA-to-GGUF recipe
 - [docs/06-benchmarking-and-results.md](docs/06-benchmarking-and-results.md) — Verified local-model metrics + 12-scenario synthetic privacy benchmark & repeatable model-upgrade workflow
 
-### Code & Fixtures
+### Code & Tests
 
 - `gateway/core/` — Portable zero-dependency stdlib core (including `contracts.py`, `egress.py`, `router.py`, `encoded_scanner.py`, `person_scorer.py`, `entity_seeder.py`, `schema_exec.py`, `airlock.py`, `tool_restore.py`, `keystore.py`, `vault_index.py`, `vault_gate.py`, `masked_mirror.py`, `diff_risk.py`, `reconciler_review.py`, `rules_inheritance.py`, `sandbox_agent.py`, `privacy_mcp.py`, `vision_reader.py`, `web_search.py`, `browser_agent.py`, `desktop_agent.py`, `telemetry.py`, `control_center.py`, `dashboard.py`, `diagnostics.py`, `launcher.py`, and `proxy.py`)
-- `gateway/privacy_bench/` — 100% synthetic 12-scenario adversarial privacy & utility benchmark harness (5 pipelines including `local_llm`, deterministic exposure auditor, mock & live attacker/judge)
-- `gateway/atlas/` — Drift-checked AST introspector and static HTML renderer (`python3 -m gateway.atlas --check --out docs/atlas.html`)
-- `gateway/` — Private Connector & Private Ops inbox code (`config.py`, `policy.py`, `redactor.py`, `llm_client.py`, `mode_a.py`, `mode_b.py`, `pipeline.py`, `prompts.py`, `sources/`) and unified CLI (`cli.py`, `v2_cli.py`)
-- `examples/` — Synthetic multi-channel workday (`synthetic_inbox.jsonl`), config (`config.example.toml`), and test queries
-- `scripts/serve_llama.sh` — Loopback/Tailscale `llama-server` launch examples
-- `tests/` — Full unit, proxy, masking, note search, table SQL, benchmark, Atlas, CLI, DAG-acyclicity, and public-purity test suite
+- `gateway/privacy_bench/` — 100% synthetic 12-scenario adversarial privacy & utility benchmark harness (4 pipelines including `local_llm`, deterministic exposure auditor, mock & live attacker/judge)
+- `gateway/redactor.py` & `gateway/v2_cli.py` — Standalone deterministic structured PII/secret redactor and unified `privacy-kit` CLI
+- `tests/` — Full unit, proxy, masking, note search, table SQL, benchmark, CLI, DAG-acyclicity, and public-purity test suite
 
 ---
 

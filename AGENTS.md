@@ -10,7 +10,7 @@
 
 - **Stdlib-only runtime:** Zero third-party dependencies (`dependencies = []` in `pyproject.toml`, Python 3.11+). Only `gateway/core/airlock.py` may lazily import optional `cryptography`, `gliner`, or `newmean_pii`.
 - **Public purity:** Zero personal or client names, absolute local home paths, private tailnet hostnames/IPs, real email addresses, or secrets anywhere in code, docs, tests, or generated HTML. Always keep `tests/test_public_purity.py` green.
-- **Strict acyclic DAG & Atlas coverage:** Keep `gateway/core/` and `gateway/` strictly acyclic (verified by `tests/test_core.py` and `tests/test_public_purity.py`). Register every new live module in `gateway/atlas/model.py` so `python3 -m gateway.atlas.cli --check` passes.
+- **Strict acyclic DAG:** Keep `gateway/core/` and `gateway/` strictly acyclic (verified by `tests/test_core.py` and the self-contained AST module-graph cycle check in `tests/test_public_purity.py`).
 - **Filesystem & egress hygiene:** Never call `os.chmod` on pathnames — use `O_NOFOLLOW` + `fchmod` (`0600` files, `0700` dirs). Enforce fail-closed egress, outbound leak guards, and OS sandbox confinement on every outbound path.
 - **Dashboard CSP parity:** Whenever `gateway/core/dashboard.py` changes, regenerate `docs/dashboard.html` so its inline `<script>` matches the strict CSP `sha256-...` header.
 
@@ -20,7 +20,6 @@ Run before committing or pushing to `main`:
 
 ```sh
 python3 -W error -m unittest discover -s tests -p "test_*.py"
-python3 -m gateway.atlas.cli --check
 ```
 
 ## Mandatory Live-Update Rule (Upstream to Live Downstream Host)

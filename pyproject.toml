@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-privacy-kit"
 version = "0.2.0"
-description = "Zero-dependency local-AI privacy gateway, Airlock pseudonymizer, Masked Sandbox, and fail-closed agent launchers for minimizing data exposed to frontier models."
+description = "Zero-dependency local-AI privacy gateway, Airlock pseudonymizer, Masked Sandbox, and Safe Tools MCP for minimizing data exposed to frontier models."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -49,8 +49,6 @@ gliner = ["gliner>=0.2"]
 
 [project.scripts]
 privacy-kit = "gateway.v2_cli:main"
-privacy-gateway = "gateway.cli:main"
-privacy-gateway-v2 = "gateway.v2_cli:main"
 
 [tool.setuptools]
 include-package-data = false

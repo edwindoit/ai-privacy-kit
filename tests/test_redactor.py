@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from gateway.models import PrivacyLeakError
+from gateway.core.contracts import PrivacyLeakError
 from gateway.redactor import (
     IBAN_LENGTHS,
     assert_no_leaks,

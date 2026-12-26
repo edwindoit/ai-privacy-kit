@@ -23,7 +23,7 @@ import secrets
 from typing import Any
 import urllib.parse
 
-from gateway.models import PrivacyLeakError
+from gateway.core.contracts import PrivacyLeakError
 
 CONSUMER_EMAIL_DOMAINS = frozenset({
     "gmail.com",

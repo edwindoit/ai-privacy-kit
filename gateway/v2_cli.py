@@ -1,16 +1,15 @@
-"""Unified v2 privacy, vault, and proxy CLI subcommands for `ai-privacy-kit` (stdlib only).
+"""Unified CLI (`privacy-kit`) for `ai-privacy-kit` (stdlib only).
 
-Runnable either via `python3 -m gateway.cli <cmd>` (via `register_v2_subparsers`)
-or directly via `python3 -m gateway.v2_cli <cmd>`:
+Runnable via `privacy-kit <cmd>` or `python3 -m gateway.v2_cli <cmd>`:
   - `route`: pure local dry-run via `PrivacyRouter.route` (0 network calls)
   - `airlock`: pure local Airlock mask + optional 0600 vault export & round-trip check (0 network calls)
   - `restore`: locally restore Airlock typed tokens using a 0600 `airlock_vault.v1` JSON map (0 network calls)
   - `schema-exec`: Tier 0 local schema extraction (`.csv`, `.json`, `.xlsx`) + restricted read-only SQLite (0 network calls)
   - `serve`: local OpenAI/Anthropic compatible privacy proxy server (`--check-only` for non-blocking validation)
+  - `service`: manage the loopback-only background privacy proxy service (`install`, `status`, `uninstall`)
   - `audit`: inspect metadata-only `gateway_audit.v2` ledger entries and summary stats
   - `dashboard`: build or inspect the Privacy Shield Analytics & Blocked-Egress HTML dashboard
   - `bench`: forward arguments to `gateway.privacy_bench.cli.main`
-  - `atlas`: forward arguments to `gateway.atlas.cli.main`
   - `vault-index`: incrementally sync and inspect metadata-only stats for a local Markdown/file vault index
   - `vault-search`: run tiered local hybrid vault retrieval (`FTS5 + graph -> embeddings -> reranker`)
 """
@@ -36,7 +35,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .atlas import cli as atlas_cli
 from .core.airlock import AirlockConfig, AirlockError, AirlockMode, AirlockSession, VAULT_SCHEMA_VERSION
 from .core.contracts import (
     AUDIT_SCHEMA_VERSION,
@@ -112,14 +110,11 @@ from .core.diagnostics import (
 from .core.launcher import (
     DEFAULT_LAUNCHAGENT_LABEL,
     DEFAULT_LAUNCHAGENT_RELPATH,
-    PROXY_HYGIENE_HELP_NOTE,
-    SUPPORTED_AGENTS,
     format_service_install_result,
     format_service_status_result,
     format_service_uninstall_result,
     get_background_service_status,
     install_background_service,
-    run_agent,
     uninstall_background_service,
     write_launchagent_plist as _launcher_write_launchagent_plist,
 )
@@ -182,17 +177,12 @@ DEFAULT_MAX_PARALLEL_CALLS = 4
 _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
-    "agy",
-    "claude",
-    "codex",
     "config",
     "doctor",
     "init",
     "mcp",
-    "opencode",
     "proposals",
     "route",
-    "run",
     "airlock",
     "restore",
     "schema-exec",
@@ -202,7 +192,6 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "audit",
     "dashboard",
     "bench",
-    "atlas",
     "vault-index",
     "vault-search",
     "mirror",
@@ -1493,14 +1482,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     b.add_argument("--list-pipelines", action="store_true", help="List available pipelines.")
     b.add_argument("--list-scenarios", action="store_true", help="List available scenarios.")
 
-    at = sub.add_parser(
-        "atlas",
-        help="Verify or export the interactive Architecture & Component Atlas.",
-    )
-    at.add_argument("--check", action="store_true", help="Verify 100%% live module catalog coverage.")
-    at.add_argument("--export", "--out", dest="export", default=None, help="Export self-contained HTML Atlas to PATH.")
-    at.add_argument("--json", dest="json_out", default=None, help="Export Atlas JSON snapshot to PATH.")
-
     vi = sub.add_parser(
         "vault-index",
         help="Incrementally sync or inspect metadata-only stats for a local Markdown/file vault index.",
@@ -1974,57 +1955,6 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Optional state directory to inspect read-only (default: ~/.local/state/ai-privacy-kit).",
     )
 
-    def _add_launcher_flags(p: argparse.ArgumentParser) -> None:
-        p.add_argument(
-            "--port",
-            type=int,
-            default=DEFAULT_PROXY_PORT,
-            help=f"Local ai-privacy-kit proxy port (default: {DEFAULT_PROXY_PORT}).",
-        )
-        p.add_argument(
-            "--host",
-            default=DEFAULT_PROXY_HOST,
-            help=f"Strict loopback proxy host (127.0.0.1, localhost, or ::1; default: {DEFAULT_PROXY_HOST}).",
-        )
-        p.add_argument(
-            "--no-autostart",
-            action="store_true",
-            help="Fail closed instead of starting an ephemeral local proxy if none is running.",
-        )
-        p.add_argument(
-            "--allow-oauth-unproxied",
-            action="store_true",
-            help=(
-                "Explicitly allow launching even when OAuth/subscription login may bypass BASE_URL "
-                "(still prints a loud warning)."
-            ),
-        )
-        p.add_argument(
-            "agent_args",
-            nargs="*",
-            help="Arguments passed untouched to the agent CLI (prefix flags with `--`).",
-        )
-
-    run_p = sub.add_parser(
-        "run",
-        help="Launch a terminal coding agent fail-closed through the local privacy proxy (Proxy Hygiene Mode — Wall 2 only).",
-        description=f"Launch a terminal coding agent through the verified local ai-privacy-kit proxy.\n\n{PROXY_HYGIENE_HELP_NOTE}",
-    )
-    run_p.add_argument(
-        "agent",
-        choices=SUPPORTED_AGENTS,
-        help="Terminal coding agent CLI to launch.",
-    )
-    _add_launcher_flags(run_p)
-
-    for _agent_name in SUPPORTED_AGENTS:
-        ap = sub.add_parser(
-            _agent_name,
-            help=f"One-word alias for `run {_agent_name}` (Proxy Hygiene Mode — Wall 2 only).",
-            description=f"Launch `{_agent_name}` fail-closed through the verified local ai-privacy-kit proxy.\n\n{PROXY_HYGIENE_HELP_NOTE}",
-        )
-        _add_launcher_flags(ap)
-
     svc_p = sub.add_parser(
         "service",
         help="Manage the loopback-only background privacy proxy service (install, status, uninstall).",
@@ -2350,14 +2280,14 @@ def _run_serve(args: argparse.Namespace) -> int:
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
             print(
-                f"privacy-gateway serve check: OK ({summary['base_url']}, "
+                f"privacy-kit serve check: OK ({summary['base_url']}, "
                 f"bind_mode={summary['bind_mode']}, auth_required={summary['auth_required']}, "
                 f"preset={summary['default_preset']}, airlock_mode={summary['airlock_mode']})"
             )
         return 0
 
     print(
-        f"privacy-gateway serve: listening on {summary['base_url']} "
+        f"privacy-kit serve: listening on {summary['base_url']} "
         f"(bind_mode={summary['bind_mode']}, auth_required={summary['auth_required']}, "
         f"preset={summary['default_preset']})",
         file=sys.stderr,
@@ -2474,17 +2404,6 @@ def _run_bench(args: argparse.Namespace) -> int:
     if args.list_scenarios:
         fwd.append("--list-scenarios")
     return bench_cli.main(fwd)
-
-
-def _run_atlas(args: argparse.Namespace) -> int:
-    fwd: list[str] = []
-    if args.check:
-        fwd.append("--check")
-    if args.export:
-        fwd.extend(["--export", args.export])
-    if args.json_out:
-        fwd.extend(["--json", args.json_out])
-    return atlas_cli.main(fwd)
 
 
 def _run_vault_index(args: argparse.Namespace) -> int:
@@ -3144,7 +3063,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 payload["proposal_id"] = staged_proposal.proposal_id
                 payload["proposal"] = staged_proposal.to_dict()
                 payload["proposals_dir"] = str(proposals_dir)
-                payload["apply_command"] = f"privacy-gateway-v2 proposals apply {staged_proposal.proposal_id}"
+                payload["apply_command"] = f"privacy-kit proposals apply {staged_proposal.proposal_id}"
             if review_res is not None:
                 payload["review"] = review_res.to_dict()
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -3162,8 +3081,8 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 print(
                     f"\n---\nStaged {len(staged_proposal.files)} file edit(s) cleanly from an isolated CoW clone.\n"
                     f"Proposal ID: {staged_proposal.proposal_id}\n"
-                    f"Inspect: privacy-gateway-v2 proposals show {staged_proposal.proposal_id}\n"
-                    f"Apply:   privacy-gateway-v2 proposals apply {staged_proposal.proposal_id}"
+                    f"Inspect: privacy-kit proposals show {staged_proposal.proposal_id}\n"
+                    f"Apply:   privacy-kit proposals apply {staged_proposal.proposal_id}"
                 )
             elif auto_applied_results is not None:
                 print("\n---\nAuto-applied verified edits from isolated CoW clone back to source workspace.")
@@ -3675,7 +3594,7 @@ def _run_init(args: argparse.Namespace) -> int:
             if str(args.write_launchagent).strip()
             else (Path.home() / DEFAULT_LAUNCHAGENT_RELPATH)
         )
-        cli_bin = shutil.which("privacy-kit") or shutil.which("privacy-gateway-v2")
+        cli_bin = shutil.which("privacy-kit")
         if cli_bin:
             prog_args = [cli_bin, "serve", "--host", DEFAULT_PROXY_HOST, "--port", str(DEFAULT_PROXY_PORT)]
         else:
@@ -3721,15 +3640,14 @@ def _run_init(args: argparse.Namespace) -> int:
             "ANTHROPIC_BASE_URL": anthropic_proxy_url,
             "OPENAI_BASE_URL": openai_proxy_url,
         },
-        "mode": "proxy_hygiene_wall_2_only",
+        "mode": "full_sandbox_recommended",
         "mcp_registration_tool": "t3_mcp_server_update",
         "note": (
-            f"For API-key T3 Code providers, set ANTHROPIC_BASE_URL={anthropic_proxy_url} "
-            f"or OPENAI_BASE_URL={openai_proxy_url} (Proxy Hygiene Mode — Wall 2 only: masks "
-            "API traffic, does not sandbox local files or block direct shell egress). "
-            "Proprietary OAuth/web-login providers ignore BASE_URL and should use Masked Mirror "
-            "+ Safe Tools MCP (`privacy-kit mcp`) registered via `t3_mcp_server_update` "
-            "(never hand-edit T3 settings.json) for Full 3-Wall protection (Wall 1 + 2 + 3)."
+            "Use Full 3-Wall Masked Mirror + Sandbox protection (Wall 1 + 2 + 3): onboard "
+            "workspaces with `privacy-kit mirror onboard <dir>` and register Safe Tools MCP "
+            "(`privacy-kit mcp`) via `t3_mcp_server_update` (never hand-edit T3 settings.json). "
+            f"Optional local proxy URLs for API-key clients: ANTHROPIC_BASE_URL={anthropic_proxy_url} "
+            f"or OPENAI_BASE_URL={openai_proxy_url}."
         ),
     }
 
@@ -3793,7 +3711,7 @@ def _run_init(args: argparse.Namespace) -> int:
         ):
             print(f"\n[{client_label}]")
             print(json.dumps(mcp_configs[key], ensure_ascii=False, indent=2))
-        print("\n[T3 Code Provider Env Hint (API-key providers — Proxy Hygiene Mode / Wall 2 only)]")
+        print("\n[T3 Code / Local Proxy Env Hint]")
         print(f"  ANTHROPIC_BASE_URL={anthropic_proxy_url}")
         print(f"  OPENAI_BASE_URL={openai_proxy_url}")
         print(f"  Note: {t3_code_provider_env_hint['note']}")
@@ -3802,9 +3720,9 @@ def _run_init(args: argparse.Namespace) -> int:
         print("  1. Verify Wall 2 + Wall 3:  privacy-kit doctor && privacy-kit selftest")
         print(f"  2. Start background proxy:  privacy-kit service install (or `privacy-kit serve --port {DEFAULT_PROXY_PORT}`)")
         print(f"  3. Open Setup / Dashboard:  {setup_url}  |  {dashboard_url}")
-        print("  4. Proxy Hygiene launcher:  privacy-kit claude  (Wall 2 only — API traffic)")
         if not onboarded_reports:
-            print("  5. Full 3-Wall Mirror:      privacy-kit mirror onboard <dir>")
+            print("  4. Full 3-Wall Mirror:      privacy-kit mirror onboard <dir>")
+        print("  5. Safe Tools MCP server:   privacy-kit mcp  (register via t3_mcp_server_update in T3 Code)")
     return 0
 
 
@@ -4754,7 +4672,7 @@ def _run_config(args: argparse.Namespace) -> int:
 
             if key not in fields_schema:
                 raise ControlCenterValidationError(
-                    f"Unknown settings key {key!r}. Run `privacy-gateway-v2 config schema` to inspect valid keys."
+                    f"Unknown settings key {key!r}. Run `privacy-kit config schema` to inspect valid keys."
                 )
 
             parsed_val = _parse_config_cli_value(key, raw_val, fields_schema[key])
@@ -4982,21 +4900,6 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
-def _run_launcher(args: argparse.Namespace) -> int:
-    cmd = str(args.command)
-    agent = str(args.agent) if cmd == "run" else cmd
-    raw_agent_args = list(getattr(args, "agent_args", ()) or ())
-    res = run_agent(
-        agent,
-        raw_agent_args,
-        host=str(getattr(args, "host", DEFAULT_PROXY_HOST)),
-        port=int(getattr(args, "port", DEFAULT_PROXY_PORT)),
-        no_autostart=bool(getattr(args, "no_autostart", False)),
-        allow_oauth_unproxied=bool(getattr(args, "allow_oauth_unproxied", False)),
-    )
-    return int(res.exit_code)
-
-
 def _run_service(args: argparse.Namespace) -> int:
     action = str(args.service_action)
     as_json = bool(getattr(args, "json", False))
@@ -5049,8 +4952,6 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_selftest(args)
         if cmd == "doctor":
             return _run_doctor(args)
-        if cmd == "run" or cmd in SUPPORTED_AGENTS:
-            return _run_launcher(args)
         if cmd == "service":
             return _run_service(args)
         if cmd == "init":
@@ -5075,8 +4976,6 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
             return _run_dashboard(args)
         if cmd == "bench":
             return _run_bench(args)
-        if cmd == "atlas":
-            return _run_atlas(args)
         if cmd == "mirror":
             return _run_mirror(args)
         if cmd == "seed":
@@ -5096,13 +4995,13 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
                 CoreGatewayError,
                 ValueError,
             ) as exc:
-                print(f"privacy-gateway {cmd}: {exc}", file=sys.stderr)
+                print(f"privacy-kit {cmd}: {exc}", file=sys.stderr)
                 return 2
     except (CoreGatewayError, AirlockError, ValueError) as exc:
-        print(f"privacy-gateway {cmd}: {exc}", file=sys.stderr)
+        print(f"privacy-kit {cmd}: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
-        print(f"privacy-gateway {cmd}: {exc}", file=sys.stderr)
+        print(f"privacy-kit {cmd}: {exc}", file=sys.stderr)
         return 1
     return 0
 
