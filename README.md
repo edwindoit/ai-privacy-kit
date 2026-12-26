@@ -97,7 +97,7 @@ See full methodology, real-world local model results, and the new-model benchmar
 
 Requires **Python 3.11+** with **zero third-party runtime dependencies** (`cryptography`, `newmean-pii`, and `gliner` are strictly optional extras). For agent-assisted setup, see **[llms-install.md](llms-install.md)**.
 
-### 1. Install, Initialize, and Verify (0 Cloud Bytes)
+### 1. Install, Initialize, and Verify (Local only)
 
 ```bash
 # Install the `privacy-kit` CLI with pipx or uv (zero runtime dependencies)
@@ -112,7 +112,7 @@ pipx install ai-privacy-kit
 # Write 0600 local settings (preserves existing settings) and print MCP snippets
 privacy-kit init --yes
 
-# Verify Wall 2 live canary proxy checks + Wall 3 OS sandbox escape probes (0 cloud bytes)
+# Verify Wall 2 live canary proxy checks + Wall 3 OS sandbox escape probes (Local only)
 privacy-kit doctor && privacy-kit selftest
 ```
 

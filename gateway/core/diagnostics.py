@@ -62,11 +62,20 @@ import urllib.parse
 import urllib.request
 
 from .airlock import AirlockConfig, AirlockSession
-from .contracts import CoreGatewayError, ModelPricing, Preset, SpendBudget
+from .contracts import (
+    ContractValidationError,
+    CoreGatewayError,
+    EgressBlockedError,
+    ModelPricing,
+    Preset,
+    SpendBudget,
+)
 from .control_center import (
     ControlCenterSettings,
     ControlCenterStore,
     LOCAL_TEE_PROXY_PROVIDERS,
+    normalize_local_tee_proxy_endpoint,
+    tee_proxy_startup_hint,
 )
 from .egress import SpendGuard, build_safe_opener
 from .entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME
@@ -1953,15 +1962,6 @@ def _probe_local_llm_readonly(url: str, *, timeout_s: float) -> tuple[Diagnostic
     return "info", f"Local LLM offline or unreachable at {root} (optional when using masked frontier)."
 
 
-def _tee_proxy_start_hint(tee_provider: str, base_url: str) -> str:
-    prov = str(tee_provider or "").strip().lower()
-    if prov == "tinfoil":
-        return f"Start tinfoil-proxy on {base_url} (run `tinfoil-proxy`)."
-    if prov == "maple":
-        return f"Start maple-proxy on {base_url} (run `maple-proxy`)."
-    return f"Start your local E2EE TEE proxy on {base_url}."
-
-
 def _probe_local_tee_proxy_readonly(
     tee_provider: str,
     tee_proxy_url: str,
@@ -1978,38 +1978,20 @@ def _probe_local_tee_proxy_readonly(
             "Configure a loopback or Tailscale tee_proxy_url.",
         )
     try:
-        validated = validate_local_endpoint_url(cleaned, allow_tailscale=True)
-    except Exception as exc:
+        base_url, models_url = normalize_local_tee_proxy_endpoint(
+            cleaned,
+            "/models",
+            prov,
+            allow_tailscale=True,
+        )
+    except (EgressBlockedError, ContractValidationError, ValueError) as exc:
         return (
             "warn",
             f"Configured local TEE proxy URL ({prov}) rejected by loopback/Tailscale guard.",
             sanitize_audit_text(str(exc), max_length=160),
         )
 
-    trimmed = validated.rstrip("/")
-    if trimmed.endswith("/chat/completions"):
-        base_url = trimmed[: -len("/chat/completions")]
-        models_url = f"{base_url}/models"
-    elif trimmed.endswith("/models"):
-        models_url = trimmed
-        base_url = trimmed[: -len("/models")]
-    elif trimmed.endswith("/v1"):
-        base_url = trimmed
-        models_url = f"{trimmed}/models"
-    else:
-        base_url = f"{trimmed}/v1"
-        models_url = f"{trimmed}/v1/models"
-
-    try:
-        models_url = validate_local_endpoint_url(models_url, allow_tailscale=True)
-    except Exception as exc:
-        return (
-            "warn",
-            f"Configured local TEE proxy URL ({prov}) rejected by loopback/Tailscale guard.",
-            sanitize_audit_text(str(exc), max_length=160),
-        )
-
-    start_hint = _tee_proxy_start_hint(prov, base_url)
+    start_hint = tee_proxy_startup_hint(prov, base_url)
     opener = build_safe_opener()
     req = urllib.request.Request(
         models_url,
@@ -2031,6 +2013,12 @@ def _probe_local_tee_proxy_readonly(
                 f"Local E2EE TEE proxy ({prov}) returned HTTP {code} at {models_url}.",
                 start_hint,
             )
+    except EgressBlockedError:
+        return (
+            "warn",
+            f"Local E2EE TEE proxy ({prov}) at {models_url} returned a blocked HTTP redirect.",
+            f"Fail-closed redirect guard blocked HTTP 3xx redirect. {start_hint}",
+        )
     except urllib.error.HTTPError as http_err:
         code = int(http_err.code)
         try:

@@ -52,6 +52,10 @@ from .contracts import (
     normalize_sensitivity,
 )
 from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
+from .keystore import (
+    MAX_SECRET_KEY_FILE_BYTES,
+    load_secret_key as _keystore_load_secret_key,
+)
 from .router import (
     classify_sensitivity,
     has_sk_secret_token,
@@ -78,7 +82,7 @@ DEFAULT_CHUNK_OVERLAP_CHARS = 150
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_RERANK_DOC_CHARS = 1500
 DEFAULT_HTTP_TIMEOUT_S = 30.0
-MAX_KEY_FILE_BYTES = 4096
+MAX_KEY_FILE_BYTES = MAX_SECRET_KEY_FILE_BYTES
 RRF_K = 60
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".csv", ".json", ".pdf"})
@@ -363,64 +367,12 @@ def load_secret_key(
     api_key: str | None = None,
     api_key_file: Path | str | None = None,
 ) -> str | None:
-    """Load an optional local API key from a strict `0600` non-symlink file or string."""
-    if api_key_file is not None:
-        target = Path(api_key_file)
-        try:
-            parent_fd, leaf_name = open_parent_dir_nofollow(
-                target,
-                create_missing=False,
-                error_cls=VaultSecurityError,
-                label="api key file",
-            )
-        except FileNotFoundError as exc:
-            raise VaultSecurityError(f"API key file directory does not exist: {target}") from exc
-        try:
-            flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            try:
-                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-            except FileNotFoundError as exc:
-                raise VaultSecurityError(f"API key file does not exist: {target}") from exc
-            except OSError as exc:
-                raise VaultSecurityError(f"Refusing to open API key file {target}: {exc}") from exc
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise VaultSecurityError(f"API key path is not a regular file: {target}")
-                mode = stat.S_IMODE(st.st_mode)
-                if (mode & 0o077) != 0:
-                    raise VaultSecurityError(
-                        f"Refusing insecure API key file permissions ({oct(mode)}); "
-                        f"must be 0600 with zero group/world access."
-                    )
-                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-                    raise VaultSecurityError("Refusing API key file not owned by current user.")
-                raw = os.read(fd, MAX_KEY_FILE_BYTES + 1)
-                if len(raw) > MAX_KEY_FILE_BYTES:
-                    raise VaultSecurityError("API key file exceeds maximum allowed size.")
-            finally:
-                os.close(fd)
-        finally:
-            os.close(parent_fd)
-        try:
-            key_val = raw.decode("utf-8").strip()
-        except UnicodeDecodeError as exc:
-            raise VaultSecurityError("API key file must be valid UTF-8.") from exc
-        if not key_val or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in key_val):
-            raise VaultSecurityError("API key file must contain a non-empty printable ASCII key.")
-        return key_val
-
-    if api_key is not None:
-        if not isinstance(api_key, str):
-            raise ContractValidationError("api_key must be a string or None.")
-        cleaned = api_key.strip()
-        if not cleaned or any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in cleaned):
-            raise ContractValidationError("api_key must be a non-empty printable ASCII string.")
-        return cleaned
-
-    return None
+    """Load an optional local API key from a strict `0600`/`0400` non-symlink file or string."""
+    return _keystore_load_secret_key(
+        api_key=api_key,
+        api_key_file=api_key_file,
+        error_cls=VaultSecurityError,
+    )
 
 
 def _validate_positive_timeout(timeout_s: float) -> float:

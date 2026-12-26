@@ -356,7 +356,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertNotRegex(text, retired)
         for term in ("Privacy Shield", "Masked Mirror", "Sandbox", "Safe Tools", "Review & Apply", "Masking & Always Blocked", "Private Files", "Masked folders"):
             self.assertIn(term, visible)
-        # Edwin's locked Stream B vocabulary: plain labels, zero "0 bytes out" / "0 cloud bytes", zero "X/10" scores.
+        # Locked plain-English dashboard vocabulary: plain labels, zero "0 bytes out" / "0 cloud bytes", zero "X/10" scores.
         for label in ("Local AI", "Private Cloud AI (TEE)", "Frontier AI (Masked)", "People & Clients", "Optional Local Add-ons", "Not AI-reviewed"):
             self.assertIn(label, _DASHBOARD_JS)
         banned = re.compile(r"0 (?:cloud )?bytes (?:out|sent)|extra sensitive|protected folders?|zero-data-retention|\bZDR API\b|nightly name learning|STRICT\)|out of 10|\bTEE or ZDR\b", re.I)

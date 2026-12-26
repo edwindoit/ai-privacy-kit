@@ -11613,14 +11613,21 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 self.assertEqual(captured_reqs[0]["auth"], f"Bearer {secret_token}")
                 self.assertEqual(captured_reqs[0]["body"]["model"], "gemma4-31b")
 
-                # 5. Public/SSRF URL rejected fail-closed before any network I/O
-                with self.assertRaises(EgressBlockedError):
-                    dispatch_local_tee_proxy_chat(
-                        ureq,
-                        tee_provider="custom_tee_proxy",
-                        tee_proxy_url="https://public.evil.example/v1",
-                        home_dir=fake_home,
-                    )
+                # 5. Public/SSRF + query/fragment smuggling + dot traversal + DEL \x7f URLs rejected fail-closed before any network I/O
+                for bad_dispatch_url in (
+                    "https://public.evil.example/v1",
+                    "http://127.0.0.1:3301/admin#frag",
+                    "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+                    "http://127.0.0.1:3301/v1/../admin",
+                    "http://127.0.0.1:3301/v1\x7f",
+                ):
+                    with self.assertRaises(EgressBlockedError, msg=f"Dispatch must reject {bad_dispatch_url!r}"):
+                        dispatch_local_tee_proxy_chat(
+                            ureq,
+                            tee_provider="custom_tee_proxy",
+                            tee_proxy_url=bad_dispatch_url,
+                            home_dir=fake_home,
+                        )
 
                 # 6. Local TEE proxy HTTP 500 fails closed with startup hint and NEVER echoes secret
                 fail_mode["status"] = 500
@@ -11694,19 +11701,114 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                     self.assertIn("maple", st_json["curated_tee_providers"])
                     self.assertIn("openrouter_tee", st_json["curated_tee_providers"])
 
-                    # Reject SSRF tee_proxy_url on POST /v1/control/settings and /v1/control/config with HTTP 400
-                    for ep in ("/v1/control/settings", "/v1/control/config"):
-                        st_ssrf, _, _ = _http_raw_request(
+                    # Reject SSRF, query/fragment smuggling, dot traversal, and DEL \x7f tee_proxy_url with HTTP 400
+                    for bad_api_url in (
+                        "https://public.evil.example/v1",
+                        "http://127.0.0.1:3301/admin#frag",
+                        "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+                        "http://127.0.0.1:3301/v1/../admin",
+                        "http://127.0.0.1:3301/v1\x7f",
+                    ):
+                        for ep in ("/v1/control/settings", "/v1/control/config"):
+                            st_ssrf, _, _ = _http_raw_request(
+                                "127.0.0.1",
+                                srv.port,
+                                "POST",
+                                ep,
+                                headers=ctrl_hdrs,
+                                body=json.dumps(
+                                    {"tee_provider": "tinfoil", "tee_proxy_url": bad_api_url}
+                                ).encode("utf-8"),
+                            )
+                            self.assertEqual(st_ssrf, 400, f"{ep} must reject bad tee_proxy_url {bad_api_url!r}")
+
+                    # P2 #4: Tier-1 Local requests MUST NOT be stamped with TEE headers or tee_verified audit metadata
+                    # even while default_engine == "tee_or_zdr"!
+                    st_local, hdrs_local, raw_local = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        body=json.dumps(
+                            {
+                                "model": "privacy:local/local-reader",
+                                "messages": [{"role": "user", "content": "Private local calculation"}],
+                                "stream": False,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_local, 200, raw_local.decode("utf-8"))
+                    self.assertEqual(hdrs_local.get("x-privacy-tier"), Tier.TIER_1_LOCAL.value)
+                    self.assertNotIn("x-privacy-tee-provider", hdrs_local)
+                    self.assertNotIn("x-privacy-tee-trust-level", hdrs_local)
+                    local_req_id = hdrs_local.get("x-privacy-request-id")
+                    audit_entries = AuditLedger(root / "audit.v2.jsonl").recent(limit=20)
+                    local_audit = [e for e in audit_entries if e.get("request_id") == local_req_id]
+                    self.assertEqual(len(local_audit), 1)
+                    local_meta = local_audit[0].get("provider_calls_metadata") or {}
+                    self.assertNotIn("tee_verified", local_meta)
+                    self.assertNotIn("tee_provider", local_meta)
+                    self.assertNotIn("tee_trust_level", local_meta)
+                    self.assertEqual(len(cloud_spy.requests), 1)
+                    self.assertEqual(cloud_spy.requests[0].metadata, {})
+                    cloud_spy.requests.clear()
+
+                    # P2 #5: HTTP 503 tee_proxy_auth_error MUST return only logical path (~/.config/tinfoil/api-key)
+                    # and NEVER leak expanded local home or temp filesystem paths or secrets!
+                    loose_key_path = root / "home" / ".config" / "tinfoil" / "loose-api-key"
+                    _write_key(loose_key_path, secret_token + "\n", 0o644)
+                    with mock.patch("gateway.core.proxy.default_tee_api_key_path", return_value=loose_key_path):
+                        st_auth_503, _, raw_auth_503 = _http_raw_request(
                             "127.0.0.1",
                             srv.port,
                             "POST",
-                            ep,
-                            headers=ctrl_hdrs,
+                            "/v1/chat/completions",
                             body=json.dumps(
-                                {"tee_provider": "tinfoil", "tee_proxy_url": "https://public.evil.example/v1"}
+                                {
+                                    "model": "privacy:safe-frontier/gemma4-31b",
+                                    "messages": [{"role": "user", "content": "Summarize quarterly plan"}],
+                                    "stream": False,
+                                }
                             ).encode("utf-8"),
                         )
-                        self.assertEqual(st_ssrf, 400, f"{ep} must reject SSRF tee_proxy_url")
+                    self.assertEqual(st_auth_503, 503, raw_auth_503.decode("utf-8"))
+                    auth_err_obj = json.loads(raw_auth_503.decode("utf-8"))["error"]
+                    self.assertEqual(auth_err_obj["code"], "tee_proxy_auth_error")
+                    auth_err_msg = auth_err_obj["message"]
+                    self.assertIn("~/.config/tinfoil/api-key", auth_err_msg)
+                    self.assertNotIn(str(root), auth_err_msg)
+                    self.assertNotIn(str(loose_key_path), auth_err_msg)
+                    self.assertNotIn(secret_token, auth_err_msg)
+                    expanded_path_re = r"/" + r"(?:Users|home|var|private|tmp)/"
+                    self.assertNotRegex(auth_err_msg, expanded_path_re)
+
+                    # Also verify symlink parent directory fails with HTTP 503 and leaks ZERO expanded paths!
+                    sym_dir = root / "sym_tinfoil_dir"
+                    sym_dir.symlink_to(cfg_dir)
+                    sym_parent_key = sym_dir / "api-key"
+                    with mock.patch("gateway.core.proxy.default_tee_api_key_path", return_value=sym_parent_key):
+                        st_sym_503, _, raw_sym_503 = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/chat/completions",
+                            body=json.dumps(
+                                {
+                                    "model": "privacy:safe-frontier/gemma4-31b",
+                                    "messages": [{"role": "user", "content": "Summarize quarterly plan"}],
+                                    "stream": False,
+                                }
+                            ).encode("utf-8"),
+                        )
+                    self.assertEqual(st_sym_503, 503, raw_sym_503.decode("utf-8"))
+                    sym_err_obj = json.loads(raw_sym_503.decode("utf-8"))["error"]
+                    self.assertEqual(sym_err_obj["code"], "tee_proxy_auth_error")
+                    sym_err_msg = sym_err_obj["message"]
+                    self.assertIn("~/.config/tinfoil/api-key", sym_err_msg)
+                    self.assertIn("symlink", sym_err_msg.lower())
+                    self.assertNotIn(str(root), sym_err_msg)
+                    self.assertNotIn(str(sym_dir), sym_err_msg)
+                    self.assertNotRegex(sym_err_msg, expanded_path_re)
 
                     # Live chat request routes through local tinfoil-proxy (0 calls to cloud_spy)
                     with mock.patch("gateway.core.proxy.default_tee_api_key_path", return_value=key_path):

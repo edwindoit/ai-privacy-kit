@@ -599,7 +599,7 @@ def validate_egress_url(
     if not isinstance(url, str) or not url.strip():
         raise EgressBlockedError("Egress URL must be a non-empty string.")
     cleaned = url.strip()
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise EgressBlockedError("Egress URL must not contain whitespace or control characters.")
 
     try:
@@ -649,17 +649,39 @@ def validate_egress_url(
     )
 
 
-def validate_local_endpoint_url(url: str, *, allow_tailscale: bool = False) -> str:
+def validate_local_endpoint_url(
+    url: str,
+    *,
+    allow_tailscale: bool = False,
+    allow_query: bool = True,
+) -> str:
     """Validate that an endpoint URL targets loopback (or opt-in Tailscale only).
 
     Delegates primary scheme/credential/host validation to `validate_egress_url(url,
-    allowed_hosts=())` so public and LAN hosts are unconditionally refused, then
-    blocks Tailscale hosts unless `allow_tailscale=True`.
+    allowed_hosts=())` so public and LAN hosts are unconditionally refused, rejects
+    URL fragments (`#`), `.` / `..` path traversal segments, and backslashes, optionally
+    blocks query strings (`?`) for base URLs (`allow_query=False`), and blocks Tailscale
+    hosts unless `allow_tailscale=True`.
     """
     if not isinstance(allow_tailscale, bool):
         raise ContractValidationError("allow_tailscale must be a bool.")
+    if not isinstance(allow_query, bool):
+        raise ContractValidationError("allow_query must be a bool.")
     cleaned = validate_egress_url(url, allowed_hosts=())
     parsed = urllib.parse.urlsplit(cleaned)
+    if "#" in cleaned or parsed.fragment:
+        raise EgressBlockedError("Local endpoint URL must not contain a fragment ('#').")
+    if not allow_query and ("?" in cleaned or parsed.query):
+        raise EgressBlockedError("Local endpoint base URL must not contain a query string ('?').")
+    raw_path = parsed.path or ""
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if "\\" in raw_path or "\\" in unquoted_path:
+        raise EgressBlockedError("Local endpoint URL path must not contain backslashes.")
+    for seg in (*raw_path.split("/"), *unquoted_path.split("/")):
+        if seg in (".", ".."):
+            raise EgressBlockedError(
+                "Local endpoint URL path must not contain '.' or '..' path segments."
+            )
     host = (parsed.hostname or "").lower().rstrip(".")
     if host == "localhost":
         return cleaned

@@ -833,7 +833,7 @@ def load_secret_key(
     api_key_file: Path | str | None = None,
     error_cls: type[Exception] = KeyStoreError,
 ) -> str | None:
-    """Load an optional local API key from a strict `0600` non-symlink file or string."""
+    """Load an optional local API key from a strict `0600`/`0400` non-symlink regular file or string."""
     if api_key_file is not None:
         target = Path(api_key_file)
         try:
@@ -846,9 +846,11 @@ def load_secret_key(
         except FileNotFoundError as exc:
             raise error_cls(f"API key file directory does not exist: {target}") from exc
         try:
-            flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
             try:
                 fd = os.open(leaf_name, flags, dir_fd=parent_fd)
             except FileNotFoundError as exc:
@@ -860,16 +862,26 @@ def load_secret_key(
                 if not stat.S_ISREG(st.st_mode):
                     raise error_cls(f"API key path is not a regular file: {target}")
                 mode = stat.S_IMODE(st.st_mode)
-                if (mode & 0o077) != 0:
+                if (st.st_mode & 0o7177) != 0:
                     raise error_cls(
                         f"Refusing insecure API key file permissions ({oct(mode)}); "
-                        f"must be 0600 with zero group/world access."
+                        f"must be owner-only 0600 or 0400 with zero execute, special, group, or world bits."
                     )
                 if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
                     raise error_cls("Refusing API key file not owned by current user.")
-                raw = os.read(fd, MAX_SECRET_KEY_FILE_BYTES + 1)
-                if len(raw) > MAX_SECRET_KEY_FILE_BYTES:
+                if st.st_size > MAX_SECRET_KEY_FILE_BYTES:
                     raise error_cls("API key file exceeds maximum allowed size.")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    buf = os.read(fd, MAX_SECRET_KEY_FILE_BYTES + 1 - total)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > MAX_SECRET_KEY_FILE_BYTES:
+                        raise error_cls("API key file exceeds maximum allowed size.")
+                    chunks.append(buf)
+                raw = b"".join(chunks)
             finally:
                 os.close(fd)
         finally:

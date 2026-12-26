@@ -154,10 +154,12 @@ from .control_center import (
     is_local_only_lockdown,
     is_pseudonym_encryption_available,
     is_sensitive_system_app,
+    normalize_local_tee_proxy_endpoint,
     probe_local_endpoints,
     resolve_effective_strict_file_policy,
     run_ab_comparison,
     run_privacy_sandbox,
+    tee_proxy_startup_hint,
     validate_execution_lane,
 )
 from .telemetry import (
@@ -760,6 +762,7 @@ __all__ = [
     "merge_known_entities",
     "normalize_custom_strip_terms",
     "normalize_link_target",
+    "normalize_local_tee_proxy_endpoint",
     "normalize_preset",
     "normalize_sensitivity",
     "normalize_tier",
@@ -776,6 +779,7 @@ __all__ = [
     "sigmoid_calibrate",
     "strip_harness_wrappers",
     "strip_sql_quoted_literals",
+    "tee_proxy_startup_hint",
     "truncate_and_normalize_vector",
     "BrowserAction",
     "BrowserAgentError",

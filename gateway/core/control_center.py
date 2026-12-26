@@ -944,8 +944,84 @@ def _validate_local_url_or_empty(raw: Any, field_name: str) -> str:
         ) from exc
 
 
+def tee_proxy_startup_hint(tee_provider: str, base_url: str) -> str:
+    """Return a concise actionable startup hint for a local E2EE TEE proxy."""
+    prov = str(tee_provider or "").strip().lower()
+    if prov == "tinfoil":
+        return f"Start tinfoil-proxy on {base_url} (run `tinfoil-proxy`)."
+    if prov == "maple":
+        return f"Start maple-proxy on {base_url} (run `maple-proxy`)."
+    return f"Start your local E2EE TEE proxy on {base_url}."
+
+
+def normalize_local_tee_proxy_endpoint(
+    tee_proxy_url: str,
+    suffix: str = "/chat/completions",
+    tee_provider: str = "",
+    *,
+    allow_tailscale: bool = True,
+) -> tuple[str, str]:
+    """Validate a local/Tailscale TEE proxy base URL and return `(base_url, endpoint_url)`.
+
+    Blocks query/fragment smuggling (`?`, `#`), `.` / `..` path segments, backslashes,
+    control characters including `\\x7f`, embedded credentials, and non-loopback/non-Tailscale
+    hosts before normalizing the OpenAI-compatible path suffix (`/chat/completions` or `/models`).
+    """
+    if not isinstance(tee_proxy_url, str) or not tee_proxy_url.strip():
+        prov_note = (
+            f" ({tee_provider.strip().lower()})"
+            if isinstance(tee_provider, str) and tee_provider.strip()
+            else ""
+        )
+        raise EgressBlockedError(
+            f"Local TEE proxy{prov_note} URL must be a non-empty loopback or Tailscale URL."
+        )
+    if not isinstance(suffix, str) or not suffix.strip():
+        raise ContractValidationError("suffix must be a non-empty endpoint path string.")
+    clean_suffix = "/" + suffix.strip().lstrip("/").rstrip("/")
+    if (
+        clean_suffix == "/"
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean_suffix)
+        or "?" in clean_suffix
+        or "#" in clean_suffix
+        or "\\" in clean_suffix
+        or any(seg in (".", "..") for seg in clean_suffix.split("/"))
+    ):
+        raise ContractValidationError(f"Invalid TEE proxy endpoint suffix: {suffix!r}.")
+
+    validated = validate_local_endpoint_url(
+        tee_proxy_url.strip(),
+        allow_tailscale=allow_tailscale,
+        allow_query=False,
+    )
+    parsed = urllib.parse.urlsplit(validated)
+    path = (parsed.path or "").rstrip("/")
+    if path.endswith("/chat/completions"):
+        base_path = path[: -len("/chat/completions")]
+    elif path.endswith("/models"):
+        base_path = path[: -len("/models")]
+    elif path.endswith("/v1"):
+        base_path = path
+    else:
+        base_path = f"{path}/v1"
+    endpoint_path = f"{base_path}{clean_suffix}"
+    base_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, base_path, "", ""))
+    endpoint_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, endpoint_path, "", ""))
+    base_url = validate_local_endpoint_url(
+        base_url,
+        allow_tailscale=allow_tailscale,
+        allow_query=False,
+    )
+    endpoint_url = validate_local_endpoint_url(
+        endpoint_url,
+        allow_tailscale=allow_tailscale,
+        allow_query=False,
+    )
+    return base_url, endpoint_url
+
+
 def _validate_tee_proxy_url(raw: Any, tee_provider: str) -> str:
-    """Validate `tee_proxy_url` via `validate_local_endpoint_url(..., allow_tailscale=True)`."""
+    """Validate `tee_proxy_url` as a base URL via `validate_local_endpoint_url(..., allow_query=False)`."""
     if raw is None:
         cleaned = ""
     elif isinstance(raw, str):
@@ -957,7 +1033,7 @@ def _validate_tee_proxy_url(raw: Any, tee_provider: str) -> str:
         if not cleaned:
             return ""
         try:
-            return validate_local_endpoint_url(cleaned, allow_tailscale=True)
+            return validate_local_endpoint_url(cleaned, allow_tailscale=True, allow_query=False)
         except (EgressBlockedError, ContractValidationError, ValueError) as exc:
             raise ControlCenterValidationError(
                 f"tee_proxy_url must target localhost/127.0.0.1 or a private Tailscale address only: {exc}"
@@ -972,7 +1048,7 @@ def _validate_tee_proxy_url(raw: Any, tee_provider: str) -> str:
             )
 
     try:
-        return validate_local_endpoint_url(cleaned, allow_tailscale=True)
+        return validate_local_endpoint_url(cleaned, allow_tailscale=True, allow_query=False)
     except (EgressBlockedError, ContractValidationError, ValueError) as exc:
         raise ControlCenterValidationError(
             f"tee_proxy_url must target localhost/127.0.0.1 or a private Tailscale address only: {exc}"
@@ -1719,6 +1795,7 @@ class ControlCenterSettings:
         *,
         defaults: ControlCenterSettings | None = None,
         strict: bool = False,
+        _full_file_load: bool = False,
     ) -> ControlCenterSettings:
         """Build settings from a canonical or legacy JSON object.
 
@@ -1897,9 +1974,9 @@ class ControlCenterSettings:
             if "private_files_mode" not in data and merged.get("private_files_mode") == "tee_or_zdr":
                 merged["private_files_mode"] = "local_only"
 
-        # Backward-compatible migration (strict=False only): existing configs with TEE/ZDR
-        # enabled that omit `tee_provider` migrate cleanly to `openrouter_tee` so existing
-        # OpenRouter setups never break.
+        # Backward-compatible migration (full-file loads / defaults is None only): existing
+        # configs with TEE/ZDR enabled that omit `tee_provider` migrate cleanly to
+        # `openrouter_tee` without overwriting an already-configured `defaults` provider.
         legacy_zdr_active = (
             raw_zdr_flag is True
             or str(data.get("default_engine") or "").strip().lower() == "tee_or_zdr"
@@ -1907,7 +1984,7 @@ class ControlCenterSettings:
             or raw_pref_opt == "openweight_zdr"
             or (raw_sf_policy in ("route_zdr", "tee_zdr", "tee_or_zdr") and raw_zdr_flag is not False)
         )
-        if not strict and "tee_provider" not in data and legacy_zdr_active:
+        if not strict and (defaults is None or _full_file_load) and "tee_provider" not in data and legacy_zdr_active:
             merged["tee_provider"] = "openrouter_tee"
             if "tee_proxy_url" not in data:
                 merged["tee_proxy_url"] = ""
@@ -2163,6 +2240,7 @@ class ControlCenterStore:
             load_settings_obj,
             defaults=self._defaults,
             strict=False,
+            _full_file_load=True,
         )
         hist = parsed.get("history")
         if isinstance(hist, list):
@@ -2288,7 +2366,7 @@ class ControlCenterStore:
             restored_dict = dict(prev)
             restored_dict["encrypt_pseudonym_maps"] = prev_current.encrypt_pseudonym_maps
             self._current = ControlCenterSettings.from_dict(
-                restored_dict, defaults=self._defaults, strict=False
+                restored_dict, defaults=self._defaults, strict=False, _full_file_load=True
             )
             try:
                 self._persist_locked()
@@ -3285,9 +3363,11 @@ __all__ = [
     "is_local_only_lockdown",
     "is_pseudonym_encryption_available",
     "is_sensitive_system_app",
+    "normalize_local_tee_proxy_endpoint",
     "probe_local_endpoints",
     "resolve_effective_strict_file_policy",
     "run_ab_comparison",
     "run_privacy_sandbox",
+    "tee_proxy_startup_hint",
     "validate_execution_lane",
 ]

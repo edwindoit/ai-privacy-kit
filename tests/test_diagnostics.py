@@ -1255,15 +1255,106 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
                 )
                 self.assertNotIn("tee-proxy-reachability", {c.id for c in rep_or.checks})
 
-                # 5. SSRF guard in _probe_local_tee_proxy_readonly rejects public URLs
-                st_ssrf, sum_ssrf, det_ssrf = diagnostics_mod._probe_local_tee_proxy_readonly(
-                    "custom_tee_proxy",
+                # 5. SSRF + query/fragment smuggling + dot traversal + DEL \x7f guard in _probe_local_tee_proxy_readonly
+                for bad_tee_url in (
                     "https://public.evil.example/v1",
-                    timeout_s=0.1,
+                    "http://127.0.0.1:3301/admin#frag",
+                    "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+                    "http://127.0.0.1:3301/v1/../admin",
+                    "http://127.0.0.1:3301/v1\x7f",
+                ):
+                    st_ssrf, sum_ssrf, det_ssrf = diagnostics_mod._probe_local_tee_proxy_readonly(
+                        "custom_tee_proxy",
+                        bad_tee_url,
+                        timeout_s=0.1,
+                    )
+                    self.assertEqual(st_ssrf, "warn", bad_tee_url)
+                    self.assertIn("rejected", sum_ssrf.lower(), bad_tee_url)
+                    self.assertTrue(det_ssrf, bad_tee_url)
+
+                # 6. P1 #1: run_environment_doctor fails closed on smuggled tee_proxy_url in control-center.json
+                st_smug = root / "st_smug"
+                _mkdir_mode(st_smug, 0o700)
+                _write_mode(
+                    st_smug / "control-center.json",
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "tee_or_zdr",
+                                "tee_provider": "tinfoil",
+                                "tee_proxy_url": "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+                            }
+                        }
+                    ),
+                    0o600,
                 )
-                self.assertEqual(st_ssrf, "warn")
-                self.assertIn("rejected", sum_ssrf.lower())
-                self.assertTrue(det_ssrf)
+                rep_smug = run_environment_doctor(
+                    state_dir=st_smug,
+                    skip_sandbox=True,
+                    home_dir=root,
+                    local_llm_timeout_s=0.05,
+                )
+                self.assertFalse(rep_smug.ok)
+                by_smug = {c.id: c for c in rep_smug.checks}
+                self.assertEqual(by_smug["control-center-settings"].status, "fail")
+                self.assertNotIn("tee-proxy-reachability", by_smug)
+
+                # 7. P1 #2: Live loopback HTTP 302 redirect returns warn cleanly (NEVER crashes doctor!)
+                class _RedirectTeeHandler(http.server.BaseHTTPRequestHandler):
+                    def do_GET(self) -> None:  # noqa: N802
+                        self.send_response(302)
+                        self.send_header("Location", "https://public.evil.example/v1/models")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                        return
+
+                redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectTeeHandler)
+                redir_port = redir_srv.server_address[1]
+                redir_thread = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+                redir_thread.start()
+                try:
+                    st_r, sum_r, det_r = diagnostics_mod._probe_local_tee_proxy_readonly(
+                        "tinfoil",
+                        f"http://127.0.0.1:{redir_port}/v1",
+                        timeout_s=2.0,
+                    )
+                    self.assertEqual(st_r, "warn")
+                    self.assertIn("redirect", sum_r.lower())
+                    self.assertIn("redirect", det_r.lower())
+
+                    st_redir = root / "st_redir"
+                    _mkdir_mode(st_redir, 0o700)
+                    _write_mode(
+                        st_redir / "control-center.json",
+                        json.dumps(
+                            {
+                                "settings": {
+                                    "default_engine": "tee_or_zdr",
+                                    "tee_provider": "tinfoil",
+                                    "tee_proxy_url": f"http://127.0.0.1:{redir_port}/v1",
+                                    "openweight_zdr_model": "gemma4-31b",
+                                }
+                            }
+                        ),
+                        0o600,
+                    )
+                    rep_redir = run_environment_doctor(
+                        state_dir=st_redir,
+                        skip_sandbox=True,
+                        home_dir=root,
+                        local_llm_timeout_s=0.05,
+                        tee_proxy_timeout_s=2.0,
+                    )
+                    self.assertTrue(rep_redir.ok)
+                    by_redir = {c.id: c for c in rep_redir.checks}
+                    self.assertIn("tee-proxy-reachability", by_redir)
+                    self.assertEqual(by_redir["tee-proxy-reachability"].status, "warn")
+                    self.assertIn("redirect", by_redir["tee-proxy-reachability"].summary.lower())
+                finally:
+                    redir_srv.shutdown()
+                    redir_srv.server_close()
         finally:
             srv.shutdown()
             srv.server_close()

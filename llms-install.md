@@ -63,7 +63,7 @@ Run the non-interactive initializer. It probes loopback local LLM servers only (
 privacy-kit init --yes
 ```
 
-### Step 3 — Verify Wall 2 and Wall 3 Locally (0 Cloud Bytes)
+### Step 3 — Verify Wall 2 and Wall 3 Locally (Local only)
 
 Run both built-in verification suites before connecting any agent:
 

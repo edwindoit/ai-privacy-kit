@@ -1644,18 +1644,46 @@ class LocalShieldEventLogTests(unittest.TestCase):
         with self.assertRaises(ControlCenterValidationError):
             classify_tee_trust_level("invalid_provider", "gemma4-31b")
 
-        # 3. SSRF rejection of public/LAN/credential/non-HTTP URLs; loopback & Tailscale accepted
+        # 3. SSRF, query/fragment smuggling, dot-segment traversal, and \x7f control char rejection;
+        #    loopback & Tailscale accepted
         for bad_url in (
             "https://api.openai.com/v1",
             "http://192.168.1.20:3301/v1",
             "http://169.254.169.254/latest/meta-data",
             "http://user:pass@127.0.0.1:3301/v1",
             "file:///etc/passwd",
+            "http://127.0.0.1:3301/admin#frag",
+            "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+            "http://127.0.0.1:3301/v1/../admin",
+            "http://127.0.0.1:3301/v1/./admin",
+            "http://127.0.0.1:3301/v1\x7f",
         ):
             with self.assertRaises(ControlCenterValidationError, msg=f"Must reject {bad_url!r}"):
                 ControlCenterSettings(tee_provider="tinfoil", tee_proxy_url=bad_url)
             with self.assertRaises(ControlCenterValidationError, msg=f"Must reject custom {bad_url!r}"):
                 ControlCenterSettings(tee_provider="custom_tee_proxy", tee_proxy_url=bad_url)
+
+        # Shared endpoint normalizer rejects all smuggling/traversal/DEL vectors fail-closed
+        from gateway.core.control_center import normalize_local_tee_proxy_endpoint
+        from gateway.core.contracts import EgressBlockedError
+
+        for bad_smuggle in (
+            "http://127.0.0.1:3301/admin#frag",
+            "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+            "http://127.0.0.1:3301/v1/../admin",
+            "http://127.0.0.1:3301/v1/./admin",
+            "http://127.0.0.1:3301/v1\x7f",
+        ):
+            with self.assertRaises(EgressBlockedError, msg=f"Normalizer must reject {bad_smuggle!r}"):
+                normalize_local_tee_proxy_endpoint(bad_smuggle, "/chat/completions", "tinfoil")
+        self.assertEqual(
+            normalize_local_tee_proxy_endpoint("http://127.0.0.1:3301/v1", "/chat/completions", "tinfoil"),
+            ("http://127.0.0.1:3301/v1", "http://127.0.0.1:3301/v1/chat/completions"),
+        )
+        self.assertEqual(
+            normalize_local_tee_proxy_endpoint("http://127.0.0.1:3301/v1/chat/completions", "/models", "tinfoil"),
+            ("http://127.0.0.1:3301/v1", "http://127.0.0.1:3301/v1/models"),
+        )
 
         # custom_tee_proxy requires a non-empty local/Tailscale URL
         with self.assertRaises(ControlCenterValidationError):
@@ -1735,6 +1763,47 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(loaded.openweight_zdr_model, "google/gemma-4-31b-it:tee")
             self.assertEqual(loaded.tee_trust_level, "provider_declared_tee")
             self.assertFalse(loaded.tee_verified)
+
+        # 5. P2 #6: Non-strict from_dict(..., defaults=existing, strict=False) and apply_patch(..., strict=False)
+        #    MUST preserve an already-configured maple / custom_tee_proxy provider (never overwrite with openrouter_tee!)
+        existing_maple = ControlCenterSettings(
+            default_engine="frontier_masked",
+            tee_provider="maple",
+            tee_proxy_url="http://127.0.0.1:8080/v1",
+            openweight_zdr_model="deepseek-v4-1-flash",
+        )
+        patched_maple = ControlCenterSettings.from_dict(
+            {"default_engine": "tee_or_zdr"},
+            defaults=existing_maple,
+            strict=False,
+        )
+        self.assertEqual(patched_maple.tee_provider, "maple")
+        self.assertEqual(patched_maple.tee_proxy_url, "http://127.0.0.1:8080/v1")
+        self.assertEqual(patched_maple.openweight_zdr_model, "deepseek-v4-1-flash")
+        self.assertTrue(patched_maple.tee_verified)
+
+        patched_maple_2 = existing_maple.apply_patch(
+            {"private_files_mode": "tee_or_zdr", "openweight_zdr_enabled": True},
+            strict=False,
+        )
+        self.assertEqual(patched_maple_2.tee_provider, "maple")
+        self.assertEqual(patched_maple_2.tee_proxy_url, "http://127.0.0.1:8080/v1")
+
+        existing_custom = ControlCenterSettings(
+            default_engine="frontier_masked",
+            tee_provider="custom_tee_proxy",
+            tee_proxy_url="http://127.0.0.1:9443/v1",
+            openweight_zdr_model="custom-enclave-model",
+        )
+        patched_custom = ControlCenterSettings.from_dict(
+            {"openweight_zdr_enabled": True, "default_engine": "tee_or_zdr"},
+            defaults=existing_custom,
+            strict=False,
+        )
+        self.assertEqual(patched_custom.tee_provider, "custom_tee_proxy")
+        self.assertEqual(patched_custom.tee_proxy_url, "http://127.0.0.1:9443/v1")
+        self.assertEqual(patched_custom.openweight_zdr_model, "custom-enclave-model")
+        self.assertTrue(patched_custom.tee_verified)
 
 
 if __name__ == "__main__":

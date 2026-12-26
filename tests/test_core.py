@@ -125,7 +125,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "launcher": {"contracts", "egress", "telemetry"},
             "router": {"contracts", "egress"},
             "schema_exec": {"contracts"},
-            "vault_index": {"contracts", "egress", "router", "telemetry"},
+            "vault_index": {"contracts", "egress", "keystore", "router", "telemetry"},
             "vault_gate": {"airlock", "contracts", "schema_exec", "vault_index"},
             "masked_mirror": {"airlock", "contracts", "diff_risk", "entity_seeder", "keystore", "telemetry", "vault_index"},
             "privacy_mcp": {
@@ -579,16 +579,36 @@ class EgressPolicyAndSpendGuardTests(unittest.TestCase):
         with self.assertRaises(EgressBlockedError):
             validate_egress_url("https://api.example.com/v1", allowed_hosts=("*", "*.example.com"))
 
-        # Embedded credentials and non-HTTP schemes are blocked everywhere.
+        # Embedded credentials, non-HTTP schemes, and control chars (including DEL \x7f) are blocked everywhere.
         for bad_url in (
             "http://user:pass@127.0.0.1:8080/v1",
             "https://token@api.example.com/v1",
             "file:///etc/passwd",
             "ftp://127.0.0.1/file",
             "https://api.example.com/v1\nX-Injected: 1",
+            "http://127.0.0.1:3301/v1\x7f",
         ):
-            with self.assertRaises(EgressBlockedError):
+            with self.assertRaises(EgressBlockedError, msg=f"Must reject {bad_url!r}"):
                 validate_egress_url(bad_url, allowed_hosts=("api.example.com",))
+
+        # Local endpoint validation rejects fragments, dot segments, DEL \x7f, and query strings for base URLs.
+        from gateway.core.egress import validate_local_endpoint_url
+
+        for bad_local in (
+            "http://127.0.0.1:3301/admin#frag",
+            "http://127.0.0.1:3301/v1/../admin",
+            "http://127.0.0.1:3301/v1/./admin",
+            "http://127.0.0.1:3301/v1/%2e%2e/admin",
+            "http://127.0.0.1:3301/v1\x7f",
+        ):
+            with self.assertRaises(EgressBlockedError, msg=f"Must reject local URL {bad_local!r}"):
+                validate_local_endpoint_url(bad_local, allow_tailscale=True)
+        with self.assertRaises(EgressBlockedError):
+            validate_local_endpoint_url(
+                "http://127.0.0.1:3301/admin?x=/v1/chat/completions",
+                allow_tailscale=True,
+                allow_query=False,
+            )
 
     def test_build_safe_opener_disables_proxies_and_blocks_redirects(self) -> None:
         with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}):
