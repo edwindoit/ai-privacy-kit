@@ -70,14 +70,36 @@ from .airlock import (
     OptionalDependencyError,
     SessionVault,
     TYPED_TOKEN_RE,
+    _FILE_URI_QUOTED_RE,
+    _FILE_URI_RE,
+    _NON_PII_ID_PREFIX_RE,
     _OTP_FORWARD_RE,
     _OTP_REVERSE_RE,
+    _PEM_COMPLETE_RE,
+    _PEM_TRUNCATED_RE,
+    _POSIX_PATH_RE,
+    _POSIX_QUOTED_PATH_RE,
     _PROVIDER_SECRET_RE,
+    _TILDE_PATH_RE,
+    _TILDE_QUOTED_PATH_RE,
+    _WINDOWS_PATH_RE,
+    _WINDOWS_QUOTED_PATH_RE,
     _detect_labeled_secret_spans,
     _has_provider_secret,
+    _has_unescaped_userinfo,
+    _is_sensitive_query_param,
     _iter_provider_secret_spans,
+    _trim_balanced_url,
+    _unquote_deep,
     decrypt_aead_payload,
     encrypt_aead_payload,
+    has_local_path as _has_surviving_local_path,
+    is_valid_bsn as _is_valid_bsn,
+    is_valid_luhn as _is_valid_luhn,
+    matches_secret_when_unquoted as _matches_secret_when_unquoted,
+    redact_hard_floor_financial_and_ids,
+    redact_local_paths,
+    redact_unquoted_local_paths as _redact_unquoted_local_paths,
 )
 from .contracts import (
     ContractValidationError,
@@ -103,6 +125,10 @@ from .keystore import (
     KeyFileKeyStore,
     KeyStoreError,
     MirrorKeyStore,
+    atomic_write_nofollow as _keystore_atomic_write_nofollow,
+    open_dir_nofollow as _keystore_open_dir_nofollow,
+    read_regular_file_nofollow as _keystore_read_regular_file_nofollow,
+    read_regular_file_stat_nofollow as _keystore_read_regular_file_stat_nofollow,
     resolve_default_keystore,
 )
 from .telemetry import (
@@ -606,14 +632,6 @@ _PROTECTED_MARKER_RE = re.compile(
 )
 
 # Hard Safety Floor patterns (portable, public-safe, zero hardcoded paths).
-_PEM_COMPLETE_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.IGNORECASE,
-)
-_PEM_TRUNCATED_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
-    re.IGNORECASE,
-)
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
     re.IGNORECASE,
@@ -675,152 +693,9 @@ _is_source_code_syntax_path = is_source_code_syntax_path
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
 _URL_USERINFO_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
-_NESTED_URL_USERINFO_RE = re.compile(r"https?://([^/?#\s]+)@", re.IGNORECASE)
 # Strictly linear O(N) non-backtracking match for tokens containing `%XX` (avoids quadratic ReDoS on minified files).
 _PCT_TOKEN_RE = re.compile(
     r"(?<![^\s<>\"'`|)\]()])(?:[^\s<>\"'`|)\]()%]|%(?![0-9A-Fa-f]{2}))*%[0-9A-Fa-f]{2}[^\s<>\"'`|)\]()]*",
-)
-_SENSITIVE_EXACT_PARAMS: frozenset[str] = frozenset({
-    "token",
-    "code",
-    "key",
-    "sig",
-    "signature",
-    "auth",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "otp",
-    "jwt",
-    "apikey",
-    "accesstoken",
-    "authcode",
-    "clientsecret",
-    "magic",
-    "magiclink",
-    "bearer",
-    "sessionid",
-    "session_id",
-})
-_SENSITIVE_PARAM_PARTS: frozenset[str] = frozenset({
-    "token",
-    "key",
-    "sig",
-    "signature",
-    "auth",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "otp",
-    "jwt",
-    "bearer",
-    "session",
-    "magic",
-})
-_SENSITIVE_CODE_PREFIXES: frozenset[str] = frozenset({
-    "auth",
-    "verify",
-    "verification",
-    "login",
-    "oauth",
-    "otp",
-    "access",
-    "reset",
-    "invite",
-    "confirm",
-    "confirmation",
-    "session",
-    "magic",
-    "security",
-    "2fa",
-    "mfa",
-})
-
-_HSEP = r"[ \t\u00a0-]"
-_CARD_CANDIDATE_RE = re.compile(
-    rf"(?<![A-Za-z0-9._/#-])(?<!\d:)((?:\d{_HSEP}?){{12,18}}\d)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
-)
-_CARD_GROUPING_RE = re.compile(
-    rf"^(?:\d{{13,19}}|\d{{4}}(?:{_HSEP}\d{{4}}){{2,3}}(?:{_HSEP}\d{{1,3}})?|\d{{4}}{_HSEP}\d{{6}}{_HSEP}\d{{4,5}})$"
-)
-_BSN_LABELED_RE = re.compile(
-    r"(\b(?:bsn|burgerservicenummer)\b(?:[ \t-]+(?:nummer|nr\.?|number))?[ \t]*[:=#-]?[ \t]*)"
-    r"(?<!\d)(\d{9}|\d{4}[ .\-]\d{2}[ .\-]\d{3})(?!\d)",
-    re.IGNORECASE,
-)
-_BSN_STANDALONE_RE = re.compile(
-    r"(?<![A-Za-z0-9._/#+-])(?<!\d:)(\d{9})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9]|:\d)"
-)
-_SSN_RE = re.compile(r"(?<!\d)(\d{3}-\d{2}-\d{4})(?!\d)")
-_NON_PII_ID_PREFIX_RE = re.compile(
-    r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
-    r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
-    r"kvk|agb|ura|btw|vat|port|pid|cve|inbox)"
-    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
-    re.IGNORECASE,
-)
-_CLINICAL_ADJACENT_BEFORE_RE = re.compile(r"\d[.,]$|\d[ \t]*/[ \t]*$")
-_CLINICAL_ADJACENT_AFTER_RE = re.compile(r"^[.,]\d|^[ \t]*/[ \t]*\d")
-
-# Local path patterns (built via alternation so source never embeds literal host paths).
-_POSIX_ROOTS = r"(?:Users|home|Volumes|private|var|tmp|etc|opt|Library|Applications|System)"
-_PATH_STOP_WORDS = (
-    r"and|or|with|for|from|to|in|at|on|is|are|was|were|by|of|as|via|into|onto|then|not|but|than"
-)
-_PATH_POSIX_SEG = r"(?:\\ |[^\s\"'`<>()\[\]{},;/])+"
-_PATH_POSIX_SPACED_DIR_TAIL = (
-    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)(?:\\ |[^\s\"'`<>()\[\]{{}},;/])+){{1,4}}"
-    r"(?=/(?:[^\s\"'`<>()\[\]{},;]|$))"
-)
-_PATH_WIN_SEG = r"[^\s\"'`<>()\[\]{},;/\\]+"
-_PATH_WIN_SPACED_DIR_TAIL = (
-    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)[^\s\"'`<>()\[\]{{}},;/\\]+){{1,4}}"
-    r"(?=[/\\](?:[^\s\"'`<>()\[\]{},;]|$))"
-)
-_PATH_SPACED_FILE_TAIL_RE = re.compile(
-    rf"(?:[ ](?!({_PATH_STOP_WORDS})\b)[A-Za-z0-9_-]+){{1,4}}\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9/\\])",
-    re.IGNORECASE,
-)
-_FILE_URI_QUOTED_RE = re.compile(
-    r"(?P<q>[\"'`])(file://(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_FILE_URI_RE = re.compile(
-    rf"\b(file://(?:"
-    rf"(?:{_PATH_POSIX_SEG})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)+/?"
-    rf"|[A-Za-z]:[/\\](?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?"
-    rf"|[^\s\"'`<>|)\],;]+"
-    rf"))",
-    re.IGNORECASE,
-)
-_POSIX_QUOTED_PATH_RE = re.compile(
-    rf"(?P<q>[\"'`])(/{_POSIX_ROOTS}/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_POSIX_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/-])"
-    rf"(/{_POSIX_ROOTS}/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
-    re.IGNORECASE,
-)
-_TILDE_QUOTED_PATH_RE = re.compile(
-    r"(?P<q>[\"'`])(~/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_TILDE_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/-])"
-    rf"(~/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
-    re.IGNORECASE,
-)
-_WINDOWS_QUOTED_PATH_RE = re.compile(
-    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
-    re.IGNORECASE,
-)
-_WINDOWS_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/\\])"
-    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
-    re.IGNORECASE,
 )
 
 
@@ -1506,36 +1381,12 @@ def _sanitize_file_mode(mode: int, *, default: int = 0o644) -> int:
 
 def _open_dir_nofollow(path: Path, *, label: str = "directory") -> int:
     """Open an existing non-symlink directory via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`."""
-    reject_symlinks(path, error_cls=MirrorSecurityError, label=label)
-    pfd, leaf_name = open_parent_dir_nofollow(
+    return _keystore_open_dir_nofollow(
         path,
-        create_missing=False,
         error_cls=MirrorSecurityError,
         label=label,
+        preserve_file_not_found=False,
     )
-    try:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_DIRECTORY"):
-            flags |= os.O_DIRECTORY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        try:
-            fd = os.open(leaf_name, flags, dir_fd=pfd)
-        except OSError as exc:
-            raise MirrorSecurityError(f"Refusing to open {label} {path}: {exc}") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISDIR(st.st_mode):
-                raise MirrorSecurityError(f"{label} is not a directory: {path}")
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        return fd
-    finally:
-        os.close(pfd)
 
 
 def _lstat_regular_file_mode_nofollow(path: Path, *, label: str = "file") -> int | None:
@@ -1605,45 +1456,13 @@ def _read_regular_file_and_mode_nofollow(
     label: str = "file",
 ) -> tuple[bytes, int]:
     """Read a regular file and its POSIX mode safely via `O_NOFOLLOW`, refusing symlinks."""
-    parent_fd, leaf_name = open_parent_dir_nofollow(
+    data, st = _keystore_read_regular_file_stat_nofollow(
         path,
-        create_missing=False,
+        max_bytes=max_bytes,
         error_cls=MirrorSecurityError,
         label=label,
     )
-    try:
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_NONBLOCK"):
-            flags |= os.O_NONBLOCK
-        try:
-            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            raise MirrorSecurityError(f"Refusing to open {label} {path}: {exc}") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise MirrorSecurityError(f"{label} is not a regular file: {path}")
-            if max_bytes is not None and st.st_size > max_bytes:
-                raise MirrorSecurityError(f"{label} exceeds max_bytes ({max_bytes}): {path}")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                buf = os.read(fd, 65_536)
-                if not buf:
-                    break
-                total += len(buf)
-                if max_bytes is not None and total > max_bytes:
-                    raise MirrorSecurityError(f"{label} exceeded max_bytes ({max_bytes}) during read.")
-                chunks.append(buf)
-            return b"".join(chunks), stat.S_IMODE(st.st_mode)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent_fd)
+    return data, stat.S_IMODE(st.st_mode)
 
 
 def _read_regular_file_nofollow(
@@ -1653,8 +1472,12 @@ def _read_regular_file_nofollow(
     label: str = "file",
 ) -> bytes:
     """Read a regular file safely via `O_NOFOLLOW`, refusing symlinks and non-regular files."""
-    data, _ = _read_regular_file_and_mode_nofollow(path, max_bytes=max_bytes, label=label)
-    return data
+    return _keystore_read_regular_file_nofollow(
+        path,
+        max_bytes=max_bytes,
+        error_cls=MirrorSecurityError,
+        label=label,
+    )
 
 
 def _read_regular_fd_bounded(fd: int, *, max_bytes: int, label: str) -> bytes:
@@ -1767,91 +1590,15 @@ def _atomic_write_nofollow(
     label: str = "file",
 ) -> None:
     """Atomically write `data` to `target` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmod` + `fsync`."""
-    parent_fd, target_name = open_parent_dir_nofollow(
+    _keystore_atomic_write_nofollow(
         target,
-        create_missing=True,
+        data,
+        file_mode=file_mode,
+        dir_mode=dir_mode,
+        preserve_mtime_ns=preserve_mtime_ns,
         error_cls=MirrorSecurityError,
         label=label,
     )
-    try:
-        if dir_mode is not None:
-            os.fchmod(parent_fd, dir_mode)
-
-        # Refuse if existing target is a symlink or non-regular file.
-        try:
-            dst_st = os.lstat(target_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            dst_st = None
-        if dst_st is not None:
-            if stat.S_ISLNK(dst_st.st_mode):
-                raise MirrorSecurityError(f"Refusing symlink target for {label}: {target}")
-            if not stat.S_ISREG(dst_st.st_mode):
-                raise MirrorSecurityError(f"Refusing non-regular target for {label}: {target}")
-
-        tmp_name = f".tmp.{os.getpid()}.{secrets.token_hex(6)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        effective_mode = _sanitize_file_mode(file_mode, default=0o600)
-        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-        try:
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise MirrorSecurityError(f"Short write while saving {label}.")
-                written += n
-            if (
-                preserve_mtime_ns is not None
-                and not isinstance(preserve_mtime_ns, bool)
-                and isinstance(preserve_mtime_ns, int)
-                and preserve_mtime_ns >= 0
-            ):
-                try:
-                    os.utime(fd, ns=(preserve_mtime_ns, preserve_mtime_ns))
-                except (OSError, NotImplementedError, TypeError):
-                    pass
-            os.fchmod(fd, effective_mode)
-            os.fsync(fd)
-        except Exception:
-            os.close(fd)
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-
-        # Re-check target immediately before replace.
-        try:
-            dst_st2 = os.lstat(target_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            dst_st2 = None
-        if dst_st2 is not None and stat.S_ISLNK(dst_st2.st_mode):
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise MirrorSecurityError(f"Refusing symlink target for {label}: {target}")
-
-        try:
-            if os.replace in os.supports_dir_fd:
-                os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            elif os.rename in os.supports_dir_fd and os.name == "posix":
-                os.rename(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            else:
-                reject_symlinks(target, error_cls=MirrorSecurityError, label=label)
-                os.replace(target.parent / tmp_name, target)
-        except Exception:
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-    finally:
-        os.close(parent_fd)
 
 
 def _unlink_regular_file_nofollow(target: Path, *, stop_prune_at: Path | None = None, label: str = "file") -> bool:
@@ -1902,88 +1649,6 @@ def _unlink_regular_file_nofollow(target: Path, *, stop_prune_at: Path | None = 
 
 
 _is_valid_iban = is_valid_iban
-
-
-def _is_valid_luhn(candidate: str) -> bool:
-    digits = [int(ch) for ch in candidate if ch.isdigit()]
-    if not (13 <= len(digits) <= 19) or len(set(digits)) == 1:
-        return False
-    if digits[0] not in (3, 4, 5, 6):
-        return False
-    total = 0
-    for idx, d in enumerate(reversed(digits)):
-        if idx % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return (total % 10) == 0
-
-
-def _is_valid_bsn(candidate: str) -> bool:
-    digits = [int(ch) for ch in candidate if ch.isdigit()]
-    if len(digits) != 9 or len(set(digits)) == 1:
-        return False
-    total = sum(d * w for d, w in zip(digits, (9, 8, 7, 6, 5, 4, 3, 2, -1)))
-    return total > 0 and (total % 11) == 0
-
-
-def _unquote_deep(value: str, *, passes: int = 2) -> str:
-    cur = value
-    for _ in range(passes):
-        nxt = urllib.parse.unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
-
-
-def _trim_balanced_url(raw: str) -> str:
-    url = raw
-    while url:
-        if url[-1] in ".,;:!?":
-            url = url[:-1]
-            continue
-        if url[-1] == ")" and url.count(")") > url.count("("):
-            url = url[:-1]
-            continue
-        if url[-1] == "]" and url.count("]") > url.count("["):
-            url = url[:-1]
-            continue
-        break
-    return url
-
-
-def _is_sensitive_query_param(name: str) -> bool:
-    raw = (name or "").strip()
-    if not raw:
-        return False
-    low = raw.lower()
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
-    if low in _SENSITIVE_EXACT_PARAMS or snake in _SENSITIVE_EXACT_PARAMS:
-        return True
-    parts = [p for p in re.split(r"[_.-]+", snake) if p]
-    if any(p in _SENSITIVE_PARAM_PARTS for p in parts):
-        return True
-    if "code" in parts and any(p in _SENSITIVE_CODE_PREFIXES for p in parts):
-        return True
-    return False
-
-
-def _has_unescaped_userinfo(text: str) -> bool:
-    return any(m.group(1) != "[AUTH_REDACTED]" for m in _NESTED_URL_USERINFO_RE.finditer(text))
-
-
-def _matches_secret_when_unquoted(raw_segment: str) -> bool:
-    if not raw_segment:
-        return False
-    decoded = _unquote_deep(raw_segment, passes=2)
-    return bool(
-        _has_provider_secret(decoded)
-        or _PEM_COMPLETE_RE.search(decoded)
-        or _PEM_TRUNCATED_RE.search(decoded)
-        or _has_unescaped_userinfo(decoded)
-    )
 
 
 def _sanitize_query_or_fragment_kv(blob: str) -> tuple[str, bool]:
@@ -2085,68 +1750,6 @@ def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
         return updated + trailing
 
     return _URL_RE.sub(_repl_url, text)
-
-
-def _strip_trailing_path_punct(raw: str) -> tuple[str, str]:
-    core = raw
-    tail = ""
-    while core and core[-1] in ".,;:!?)":
-        if core[-1] == ")" and core.count("(") >= core.count(")"):
-            break
-        tail = core[-1] + tail
-        core = core[:-1]
-    return core, tail
-
-
-def _redact_unquoted_local_paths(
-    text: str,
-    pattern: re.Pattern[str],
-    counts: dict[str, int],
-) -> str:
-    out: list[str] = []
-    pos = 0
-    n = len(text)
-    for m in pattern.finditer(text):
-        start, end = m.start(1), m.end(1)
-        if start < pos:
-            continue
-        matched = m.group(1)
-        last_sep = max(matched.rfind("/"), matched.rfind("\\"))
-        last_seg = matched[last_sep + 1 :] if last_sep != -1 else matched
-        if last_seg and "." not in last_seg and end < n:
-            ext_m = _PATH_SPACED_FILE_TAIL_RE.match(text, end)
-            if ext_m:
-                end = ext_m.end()
-                matched = text[start:end]
-        core, tail = _strip_trailing_path_punct(matched)
-        if not core:
-            continue
-        out.append(text[pos:start])
-        out.append("[LOCAL_PATH_REDACTED]")
-        if tail:
-            out.append(tail)
-        counts["LOCAL_PATH"] = counts.get("LOCAL_PATH", 0) + 1
-        pos = end
-    if pos == 0:
-        return text
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def _has_surviving_local_path(text: str) -> bool:
-    for pat in (
-        _FILE_URI_QUOTED_RE,
-        _POSIX_QUOTED_PATH_RE,
-        _TILDE_QUOTED_PATH_RE,
-        _WINDOWS_QUOTED_PATH_RE,
-        _FILE_URI_RE,
-        _POSIX_PATH_RE,
-        _TILDE_PATH_RE,
-        _WINDOWS_PATH_RE,
-    ):
-        if pat.search(text):
-            return True
-    return False
 
 
 def _compile_custom_term_pattern(term: str) -> re.Pattern[str]:
@@ -2318,85 +1921,11 @@ def hard_redact_mirror_text(
             otp_parts.append(out[otp_pos:])
             out = "".join(otp_parts)
 
-    # 7. ISO 13616 MOD-97 validated IBANs (reusing canonical `core.router.iter_valid_iban_spans`).
-    iban_spans = iter_valid_iban_spans(out)
-    if iban_spans:
-        iban_parts: list[str] = []
-        pos = 0
-        for start, end in iban_spans:
-            iban_parts.append(out[pos:start])
-            iban_parts.append("[IBAN_REDACTED]")
-            _bump("IBAN")
-            pos = end
-        iban_parts.append(out[pos:])
-        out = "".join(iban_parts)
-
-    # 8. Luhn-validated payment cards.
-    def _repl_card(m: re.Match[str]) -> str:
-        cand = m.group(1)
-        if not _CARD_GROUPING_RE.fullmatch(cand):
-            return m.group(0)
-        if _NON_PII_ID_PREFIX_RE.search(out[max(0, m.start(1) - 28) : m.start(1)]):
-            return m.group(0)
-        if _is_valid_luhn(cand):
-            _bump("CARD")
-            return "[CARD_REDACTED]"
-        return m.group(0)
-
-    out = _CARD_CANDIDATE_RE.sub(_repl_card, out)
-
-    # 9. Dutch BSN (11-proef) and US SSN.
-    def _repl_bsn_labeled(m: re.Match[str]) -> str:
-        if _is_valid_bsn(m.group(2)):
-            _bump("NATIONAL_ID")
-            return f"{m.group(1)}[NATIONAL_ID_REDACTED]"
-        return m.group(0)
-
-    out = _BSN_LABELED_RE.sub(_repl_bsn_labeled, out)
-
-    def _repl_bsn_standalone(m: re.Match[str]) -> str:
-        s, e = m.start(1), m.end(1)
-        before = out[max(0, s - 28) : s]
-        after = out[e : min(len(out), e + 16)]
-        if _NON_PII_ID_PREFIX_RE.search(before):
-            return m.group(0)
-        if _CLINICAL_ADJACENT_BEFORE_RE.search(before) or _CLINICAL_ADJACENT_AFTER_RE.match(after):
-            return m.group(0)
-        if _is_valid_bsn(m.group(1)):
-            _bump("NATIONAL_ID")
-            return "[NATIONAL_ID_REDACTED]"
-        return m.group(0)
-
-    out = _BSN_STANDALONE_RE.sub(_repl_bsn_standalone, out)
-
-    def _repl_ssn(m: re.Match[str]) -> str:
-        s, e = m.start(1), m.end(1)
-        before = out[max(0, s - 28) : s]
-        after = out[e : min(len(out), e + 16)]
-        if _NON_PII_ID_PREFIX_RE.search(before):
-            return m.group(0)
-        if _CLINICAL_ADJACENT_BEFORE_RE.search(before) or _CLINICAL_ADJACENT_AFTER_RE.match(after):
-            return m.group(0)
-        _bump("NATIONAL_ID")
-        return "[NATIONAL_ID_REDACTED]"
-
-    out = _SSN_RE.sub(_repl_ssn, out)
+    # 7-9. ISO 13616 IBANs, Luhn payment cards, Dutch BSN (11-proef), and US SSN.
+    out = redact_hard_floor_financial_and_ids(out, counts)
 
     # 10. Local POSIX, tilde, file://, and Windows paths.
-    def _repl_quoted_path(m: re.Match[str]) -> str:
-        _bump("LOCAL_PATH")
-        q = m.group("q")
-        return f"{q}[LOCAL_PATH_REDACTED]{q}"
-
-    out = _FILE_URI_QUOTED_RE.sub(_repl_quoted_path, out)
-    out = _POSIX_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-    out = _TILDE_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-    out = _WINDOWS_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-
-    out = _redact_unquoted_local_paths(out, _FILE_URI_RE, counts)
-    out = _redact_unquoted_local_paths(out, _POSIX_PATH_RE, counts)
-    out = _redact_unquoted_local_paths(out, _TILDE_PATH_RE, counts)
-    out = _redact_unquoted_local_paths(out, _WINDOWS_PATH_RE, counts)
+    out = redact_local_paths(out, counts)
 
     return out, counts
 

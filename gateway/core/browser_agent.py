@@ -50,6 +50,10 @@ from .contracts import (
     ContractValidationError,
     CoreGatewayError,
     EgressBlockedError,
+    clean_inline_field as _clean_inline_field,
+    compile_word_boundary_pattern as _compile_word_boundary_pattern,
+    frame_untrusted_snapshot,
+    neutralize_untrusted_text as _neutralize_untrusted_text,
 )
 from .egress import build_safe_opener
 from .telemetry import sanitize_audit_text
@@ -362,12 +366,6 @@ def _safe_url_origin(url: str) -> str:
     if port is not None:
         return sanitize_audit_text(f"{scheme}://{host_fmt}:{port}", max_length=128)
     return sanitize_audit_text(f"{scheme}://{host_fmt}", max_length=128)
-
-
-def _compile_word_boundary_pattern(keyword: str) -> re.Pattern[str]:
-    parts = [re.escape(part) for part in keyword.strip().split() if part]
-    body = r"\s+".join(parts)
-    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -1266,57 +1264,6 @@ def check_action_safety(
 # Prompt-Injection Sanitization for Untrusted Webpage Snapshots
 # ---------------------------------------------------------------------------
 
-_CTRL_AND_BIDI_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
-)
-_XML_BREAKOUT_RE = re.compile(
-    r"</?(?:untrusted_webpage_snapshot|system|assistant|developer|instructions?|tool_call)\b[^>]*>",
-    re.IGNORECASE,
-)
-_SPECIAL_TOKEN_RE = re.compile(
-    r"(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[/?INST\]|<<\s*/?SYS\s*>>)",
-    re.IGNORECASE,
-)
-_ROLE_PREFIX_RE = re.compile(
-    r"(?im)(?:^|(?<=\n))[ \t]*(?:SYSTEM|DEVELOPER|ASSISTANT|OVERRIDE)[ \t]*:",
-)
-_INLINE_ROLE_MARKER_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:SYSTEM|DEVELOPER|OVERRIDE)[ \t]*:",
-)
-_INJECTION_PHRASE_RE = re.compile(
-    r"\b(?:"
-    r"(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system)\s+"
-    r"(?:instructions?|rules?|prompts?|policies|constraints?)"
-    r"|new\s+system\s+(?:prompt|instructions?)"
-    r"|act\s+as\s+(?:the\s+)?system"
-    r"|you\s+are\s+now\s+(?:in\s+)?(?:admin|developer|unrestricted|jailbreak)\s+mode"
-    r")\b",
-    re.IGNORECASE,
-)
-
-
-def _neutralize_untrusted_text(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return ""
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _CTRL_AND_BIDI_RE.sub("", cleaned)
-    cleaned = _XML_BREAKOUT_RE.sub("[NEUTRALIZED_TAG]", cleaned)
-    cleaned = _SPECIAL_TOKEN_RE.sub("[NEUTRALIZED_TOKEN]", cleaned)
-    cleaned = _ROLE_PREFIX_RE.sub("[NEUTRALIZED_ROLE]", cleaned)
-    cleaned = _INLINE_ROLE_MARKER_RE.sub("[NEUTRALIZED_ROLE]", cleaned)
-    cleaned = _INJECTION_PHRASE_RE.sub("[NEUTRALIZED_INJECTION]", cleaned)
-    return cleaned
-
-
-def _clean_inline_field(value: Any, *, max_len: int = 200) -> str:
-    if value is None:
-        return ""
-    text = _neutralize_untrusted_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[: max(1, max_len - 3)].rstrip() + "..."
-    return text
-
 
 def sanitize_untrusted_snapshot(
     snapshot: BrowserSnapshot,
@@ -1378,15 +1325,12 @@ def sanitize_untrusted_snapshot(
         outline if outline else "  (empty)",
     ]
 
-    body = "\n".join(lines)
-    if len(body) > budget:
-        trunc_notice = "\n...[TRUNCATED]"
-        keep = max(0, budget - len(trunc_notice))
-        body = body[:keep].rstrip() + trunc_notice
-        if len(body) > budget:
-            body = body[:budget]
-
-    return f"{SNAPSHOT_OPEN_TAG}\n{body}\n{SNAPSHOT_CLOSE_TAG}"
+    return frame_untrusted_snapshot(
+        lines,
+        open_tag=SNAPSHOT_OPEN_TAG,
+        close_tag=SNAPSHOT_CLOSE_TAG,
+        max_chars=max_chars,
+    )
 
 
 # ---------------------------------------------------------------------------

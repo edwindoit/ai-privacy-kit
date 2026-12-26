@@ -37,7 +37,14 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .contracts import ContractValidationError, CoreGatewayError
-from .telemetry import open_parent_dir_nofollow, reject_symlinks
+from .telemetry import (
+    atomic_write_nofollow,
+    open_dir_nofollow,
+    open_parent_dir_nofollow,
+    read_regular_file_nofollow,
+    read_regular_file_stat_nofollow,
+    reject_symlinks,
+)
 
 KEY_BYTES = 32
 DEFAULT_KEYCHAIN_SERVICE = "ai-privacy-kit.mirror-key"
@@ -920,8 +927,13 @@ __all__ = [
     "MacOSKeychainKeyStore",
     "MirrorKeyStore",
     "VALID_KEYSTORE_BACKENDS",
+    "atomic_write_nofollow",
     "detect_pseudonym_encryption_capability",
     "load_secret_key",
+    "open_dir_nofollow",
+    "open_parent_dir_nofollow",
+    "read_regular_file_nofollow",
+    "read_regular_file_stat_nofollow",
     "resolve_default_keystore",
     "validate_key_bytes",
     "validate_project_id",

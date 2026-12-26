@@ -88,6 +88,9 @@ from .contracts import (
     EgressBlockedError,
     EgressPolicyError,
     LocalUnavailableError,
+    _reject_duplicate_json_keys,
+    _reject_json_constant,
+    parse_strict_json as _core_parse_strict_json,
     Preset,
     RequestEnvelope,
     RoutingDecision,
@@ -2091,35 +2094,9 @@ def validate_host_header(
     return False
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
-        obj[key] = value
-    return obj
-
-
-def _reject_json_constant(constant: str) -> Any:
-    raise ValueError(f"Non-standard JSON constant {constant!r} is not permitted.")
-
-
 def parse_strict_json(raw: bytes) -> dict[str, Any]:
     """Strictly decode a UTF-8 JSON object, rejecting duplicate keys and NaN/Infinity."""
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError("Request body must be valid UTF-8.") from exc
-    if not text.strip():
-        raise ValueError("Request body must be a non-empty JSON object.")
-    parsed = json.loads(
-        text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_json_constant,
-    )
-    if not isinstance(parsed, dict):
-        raise ValueError("Request body must be a JSON object.")
-    return parsed
+    return _core_parse_strict_json(raw, require_object=True)
 
 
 def resolve_preset_and_model(

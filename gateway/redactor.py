@@ -80,19 +80,6 @@ _MAILTO_URI_RE = re.compile(
     r"\bmailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(\?[^\s<>)\[\]\"'`|]+)?",
     re.IGNORECASE,
 )
-_SENSITIVE_URL_EXACT_PARAMS = frozenset({
-    "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
-    "otp", "jwt", "apikey", "accesstoken", "authcode", "clientsecret", "magic", "magiclink",
-    "bearer", "sessionid", "session_id",
-})
-_SENSITIVE_URL_PART_TOKENS = frozenset({
-    "token", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd", "otp",
-    "jwt", "bearer",
-})
-_SENSITIVE_URL_CODE_PREFIXES = frozenset({
-    "auth", "verify", "verification", "login", "oauth", "otp", "access", "reset", "invite",
-    "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
-})
 
 _AUTH_HEADER_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?![A-Za-z0-9._~+/=-])",
@@ -180,20 +167,7 @@ def _redact_provider_secrets(text: str) -> str:
 
 def is_valid_iban(raw: str) -> bool:
     """Validate IBAN country length and ISO 13616 MOD-97-10 checksum."""
-    raw_s = raw or ""
-    compact = re.sub(r"[ \t\u00a0-]+", "", raw_s)
-    if not re.fullmatch(r"[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}", compact):
-        return False
-    # Never match unseparated all-lowercase hex hashes; allow spaced/hyphenated lowercase IBANs.
-    if compact == raw_s and compact.islower() and re.fullmatch(r"[0-9a-f]+", compact):
-        return False
-    upper = compact.upper()
-    cc = upper[:2]
-    if cc not in IBAN_LENGTHS or len(upper) != IBAN_LENGTHS[cc]:
-        return False
-    rearranged = upper[4:] + upper[:4]
-    expanded = "".join(str(ord(ch) - 55) if ch.isalpha() else ch for ch in rearranged)
-    return int(expanded) % 97 == 1
+    return _router_is_valid_iban(raw)
 
 
 def is_valid_nl_bsn(raw: str) -> bool:
@@ -216,19 +190,7 @@ def is_valid_luhn(raw: str) -> bool:
 
 
 def _is_sensitive_url_param(name: str) -> bool:
-    raw = (name or "").strip()
-    if not raw:
-        return False
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
-    key = raw.lower()
-    if key in _SENSITIVE_URL_EXACT_PARAMS or snake in _SENSITIVE_URL_EXACT_PARAMS:
-        return True
-    parts = [p for p in re.split(r"[_.-]+", snake) if p]
-    if any(p in _SENSITIVE_URL_PART_TOKENS for p in parts):
-        return True
-    if "code" in parts and any(p in _SENSITIVE_URL_CODE_PREFIXES for p in parts):
-        return True
-    return False
+    return _router_is_sensitive_url_param(name)
 
 
 def _mask_emails_in_text(text: str, preserve_emails: frozenset[str]) -> str:
@@ -412,11 +374,8 @@ def _looks_like_auth_token(tok: str) -> bool:
 
 
 def _looks_like_secret_token(tok: str) -> bool:
-    """Parity check for 6-7 char unquoted labeled secrets (matches `airlock._looks_like_secret_token`)."""
-    has_digit = any(c.isdigit() for c in tok)
-    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
-    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
-    return has_digit or has_sym or has_mixed
+    """Parity check for 6-7 char unquoted labeled secrets (matches `router.looks_like_secret_token`)."""
+    return _router_looks_like_secret_token(tok)
 
 
 def redact_pii_and_secrets(
@@ -701,8 +660,11 @@ from gateway.core.router import (  # noqa: E402
     find_line_comment_start,
     is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
+    is_sensitive_url_param as _router_is_sensitive_url_param,
+    is_valid_iban as _router_is_valid_iban,
     is_valid_luhn as _router_is_valid_luhn,
     is_valid_nl_bsn as _router_is_valid_nl_bsn,
     is_valid_us_ssn as _router_is_valid_us_ssn,
+    looks_like_secret_token as _router_looks_like_secret_token,
     redact_provider_secrets,
 )

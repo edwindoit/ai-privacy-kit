@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 
 AUDIT_SCHEMA_VERSION = "gateway_audit.v2"
@@ -673,3 +674,153 @@ class SchemaExecutionResult:
             "elapsed_ms": round(self.elapsed_ms, 3),
             "metadata": dict(self.metadata),
         }
+
+
+# ---------------------------------------------------------------------------
+# Canonical Strict JSON Parsing Helpers
+# ---------------------------------------------------------------------------
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` that fails closed on duplicate object keys."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(constant: str) -> Any:
+    """`json.loads` `parse_constant` hook that fails closed on NaN/Infinity."""
+    raise ValueError(f"Non-standard JSON constant {constant!r} is not permitted.")
+
+
+def parse_strict_json(
+    raw: bytes | bytearray | str,
+    *,
+    require_object: bool = False,
+    allow_bom: bool = False,
+    error_cls: type[Exception] = ValueError,
+) -> Any:
+    """Strictly parse UTF-8 JSON, rejecting duplicate object keys and NaN/Infinity."""
+    if isinstance(raw, (bytes, bytearray)):
+        encoding = "utf-8-sig" if allow_bom else "utf-8"
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise error_cls("Payload is not valid UTF-8.") from exc
+    elif isinstance(raw, str):
+        text = raw[1:] if (allow_bom and raw.startswith("\ufeff")) else raw
+    else:
+        raise error_cls("JSON payload must be bytes or str.")
+    if not text.strip():
+        raise error_cls("JSON payload must not be empty.")
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as exc:
+        if error_cls is ValueError:
+            raise
+        raise error_cls(str(exc)) from exc
+    if require_object and not isinstance(parsed, dict):
+        raise error_cls("JSON payload must be a JSON object.")
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Canonical Prompt-Injection & Untrusted Snapshot Sanitization Helpers
+# ---------------------------------------------------------------------------
+
+_UNTRUSTED_CTRL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_UNTRUSTED_XML_BREAKOUT_RE = re.compile(
+    r"</?(?:untrusted_(?:webpage|desktop)_snapshot|system|assistant|developer|instructions?|tool_call)\b[^>]*>",
+    re.IGNORECASE,
+)
+_UNTRUSTED_SPECIAL_TOKEN_RE = re.compile(
+    r"(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[/?INST\]|<<\s*/?SYS\s*>>)",
+    re.IGNORECASE,
+)
+_UNTRUSTED_ROLE_PREFIX_RE = re.compile(
+    r"(?im)(?:^|(?<=\n))[ \t]*(?:SYSTEM|DEVELOPER|ASSISTANT|OVERRIDE)[ \t]*:",
+)
+_UNTRUSTED_INLINE_ROLE_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:SYSTEM|DEVELOPER|OVERRIDE)[ \t]*:",
+)
+_UNTRUSTED_INJECTION_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system)\s+"
+    r"(?:instructions?|rules?|prompts?|policies|constraints?)"
+    r"|new\s+system\s+(?:prompt|instructions?)"
+    r"|act\s+as\s+(?:the\s+)?system"
+    r"|you\s+are\s+now\s+(?:in\s+)?(?:admin|developer|unrestricted|jailbreak)\s+mode"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def compile_word_boundary_pattern(keyword: str) -> re.Pattern[str]:
+    """Compile a case-insensitive word-boundary regex for multi-word safety keywords."""
+    parts = [re.escape(part) for part in keyword.strip().split() if part]
+    body = r"\s+".join(parts)
+    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.IGNORECASE)
+
+
+def neutralize_untrusted_text(
+    text: str,
+    *,
+    neutralize_role_markers: bool = True,
+) -> str:
+    """Strip control/bidi chars and neutralize prompt-injection breakout tags/phrases."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _UNTRUSTED_CTRL_AND_BIDI_RE.sub("", cleaned)
+    cleaned = _UNTRUSTED_XML_BREAKOUT_RE.sub("[NEUTRALIZED_TAG]", cleaned)
+    cleaned = _UNTRUSTED_SPECIAL_TOKEN_RE.sub("[NEUTRALIZED_TOKEN]", cleaned)
+    if neutralize_role_markers:
+        cleaned = _UNTRUSTED_ROLE_PREFIX_RE.sub("[NEUTRALIZED_ROLE]", cleaned)
+        cleaned = _UNTRUSTED_INLINE_ROLE_MARKER_RE.sub("[NEUTRALIZED_ROLE]", cleaned)
+    cleaned = _UNTRUSTED_INJECTION_PHRASE_RE.sub("[NEUTRALIZED_INJECTION]", cleaned)
+    return cleaned
+
+
+def clean_inline_field(
+    value: Any,
+    *,
+    max_len: int = 200,
+    neutralize_role_markers: bool = True,
+) -> str:
+    """Neutralize and collapse an untrusted inline field value to one bounded line."""
+    if value is None:
+        return ""
+    text = neutralize_untrusted_text(str(value), neutralize_role_markers=neutralize_role_markers)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[: max(1, max_len - 3)].rstrip() + "..."
+    return text
+
+
+def frame_untrusted_snapshot(
+    lines: Sequence[str],
+    *,
+    open_tag: str,
+    close_tag: str,
+    max_chars: int,
+) -> str:
+    """Wrap sanitized untrusted-snapshot lines in strict XML delimiters clipped to `max_chars`."""
+    wrapper_overhead = len(open_tag) + len(close_tag) + 2
+    budget = max(0, max_chars - wrapper_overhead)
+    body = "\n".join(lines)
+    if len(body) > budget:
+        trunc_notice = "\n...[TRUNCATED]"
+        keep = max(0, budget - len(trunc_notice))
+        body = body[:keep].rstrip() + trunc_notice
+        if len(body) > budget:
+            body = body[:budget]
+    return f"{open_tag}\n{body}\n{close_tag}"

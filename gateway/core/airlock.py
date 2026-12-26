@@ -66,8 +66,14 @@ from .router import (
     has_provider_secret as _has_provider_secret,
     is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
+    is_sensitive_url_param as _router_is_sensitive_url_param,
     iter_provider_secret_spans as _router_iter_provider_secret_spans,
+    iter_raw_query_param_spans as _iter_raw_query_param_spans,
+    iter_valid_iban_spans,
+    looks_like_secret_token as _looks_like_secret_token,
     redact_provider_secrets,
+    trim_balanced_url as _trim_balanced_url,
+    unquote_deep as _unquote_deep,
 )
 
 
@@ -437,6 +443,14 @@ _HSEP = r"[ \t\u00a0-]"
 _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
 )
+_PEM_COMPLETE_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.IGNORECASE,
+)
+_PEM_TRUNCATED_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
+    re.IGNORECASE,
+)
 
 
 def _iter_provider_secret_spans(text: str) -> Iterator[tuple[int, int, str]]:
@@ -533,42 +547,72 @@ _PCT_TOKEN_RE = re.compile(
 )
 
 
-def _trim_balanced_url(raw: str) -> str:
-    """Trim trailing sentence punctuation and unmatched closing parens/brackets from a URL."""
-    url = raw
-    while url:
-        if url[-1] in ".,;:!?":
-            url = url[:-1]
-            continue
-        if url[-1] == ")" and url.count(")") > url.count("("):
-            url = url[:-1]
-            continue
-        if url[-1] == "]" and url.count("]") > url.count("["):
-            url = url[:-1]
-            continue
-        break
-    return url
-
-
 def _iter_url_spans(text: str) -> Iterator[tuple[int, int, str]]:
     """Yield `(start, end, url_str)` with balanced-parenthesis/bracket URL scanning."""
     for m in _URL_RE.finditer(text):
         url_str = _trim_balanced_url(m.group(0))
         if url_str:
             yield m.start(), m.start() + len(url_str), url_str
-_SENSITIVE_EXACT_PARAMS = frozenset({
-    "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
-    "otp", "jwt", "apikey", "accesstoken", "authcode", "clientsecret", "magic", "magiclink",
-    "bearer", "sessionid", "session_id",
-})
-_SENSITIVE_PARAM_PARTS = frozenset({
-    "token", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd", "otp",
-    "jwt", "bearer", "session", "magic",
-})
-_SENSITIVE_CODE_PREFIXES = frozenset({
-    "auth", "verify", "verification", "login", "oauth", "otp", "access", "reset", "invite",
-    "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
-})
+
+
+# Canonical local filesystem path patterns (built via alternation, zero hardcoded host paths).
+_POSIX_ROOT_NAMES = r"(?:Users|home|Volumes|private|var|tmp|etc|opt|Library|Applications|System)"
+_PATH_STOP_WORDS = (
+    r"and|or|with|for|from|to|in|at|on|is|are|was|were|by|of|as|via|into|onto|then|not|but|than"
+)
+_PATH_POSIX_SEG = r"(?:\\ |[^\s\"'`<>()\[\]{},;/])+"
+_PATH_POSIX_SPACED_DIR_TAIL = (
+    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)(?:\\ |[^\s\"'`<>()\[\]{{}},;/])+){{1,4}}"
+    r"(?=/(?:[^\s\"'`<>()\[\]{},;]|$))"
+)
+_PATH_WIN_SEG = r"[^\s\"'`<>()\[\]{},;/\\]+"
+_PATH_WIN_SPACED_DIR_TAIL = (
+    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)[^\s\"'`<>()\[\]{{}},;/\\]+){{1,4}}"
+    r"(?=[/\\](?:[^\s\"'`<>()\[\]{},;]|$))"
+)
+_PATH_SPACED_FILE_TAIL_RE = re.compile(
+    rf"(?:[ ](?!({_PATH_STOP_WORDS})\b)[A-Za-z0-9_-]+){{1,4}}\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9/\\])",
+    re.IGNORECASE,
+)
+_FILE_URI_QUOTED_RE = re.compile(
+    r"(?P<q>[\"'`])(file://(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_FILE_URI_RE = re.compile(
+    rf"\b(file://(?:"
+    rf"(?:{_PATH_POSIX_SEG})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)+/?"
+    rf"|[A-Za-z]:[/\\](?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?"
+    rf"|[^\s\"'`<>|)\],;]+"
+    rf"))",
+    re.IGNORECASE,
+)
+_POSIX_QUOTED_PATH_RE = re.compile(
+    rf"(?P<q>[\"'`])(/{_POSIX_ROOT_NAMES}/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_POSIX_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-])"
+    rf"(/{_POSIX_ROOT_NAMES}/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
+    re.IGNORECASE,
+)
+_TILDE_QUOTED_PATH_RE = re.compile(
+    r"(?P<q>[\"'`])(~/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
+    re.IGNORECASE,
+)
+_TILDE_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/-])"
+    rf"(~/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
+    re.IGNORECASE,
+)
+_WINDOWS_QUOTED_PATH_RE = re.compile(
+    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
+    re.IGNORECASE,
+)
+_WINDOWS_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.:/\\])"
+    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9][A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
+    re.IGNORECASE,
+)
 
 _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
@@ -809,29 +853,7 @@ _CURRENCY_AMOUNT_RE = re.compile(
 
 
 def _is_sensitive_query_param(name: str) -> bool:
-    raw = (name or "").strip()
-    if not raw:
-        return False
-    low = raw.lower()
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
-    if low in _SENSITIVE_EXACT_PARAMS or snake in _SENSITIVE_EXACT_PARAMS:
-        return True
-    parts = [p for p in re.split(r"[_.-]+", snake) if p]
-    if any(p in _SENSITIVE_PARAM_PARTS for p in parts):
-        return True
-    if "code" in parts and any(p in _SENSITIVE_CODE_PREFIXES for p in parts):
-        return True
-    return False
-
-
-def _unquote_deep(value: str, *, passes: int = 2) -> str:
-    cur = value
-    for _ in range(passes):
-        nxt = urllib.parse.unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
+    return _router_is_sensitive_url_param(name, include_session_magic_parts=True)
 
 
 def _has_unescaped_userinfo(text: str) -> bool:
@@ -839,6 +861,186 @@ def _has_unescaped_userinfo(text: str) -> bool:
         m.group(1) != "[AUTH_REDACTED]"
         for m in _NESTED_URL_USERINFO_RE.finditer(text)
     )
+
+
+def matches_secret_when_unquoted(raw_segment: str, *, check_userinfo: bool = True) -> bool:
+    """Return True if percent-decoding `raw_segment` reveals a provider secret, PEM key, or userinfo."""
+    if not raw_segment:
+        return False
+    decoded = _unquote_deep(raw_segment, passes=2)
+    return bool(
+        _has_provider_secret(decoded)
+        or _PEM_COMPLETE_RE.search(decoded)
+        or _PEM_TRUNCATED_RE.search(decoded)
+        or (check_userinfo and _has_unescaped_userinfo(decoded))
+    )
+
+
+def _strip_trailing_path_punct(raw: str, *, extra_closers: bool = False) -> tuple[str, str]:
+    core = raw
+    tail = ""
+    punct = ".,;:!?)]}>\"'`" if extra_closers else ".,;:!?)"
+    while core and core[-1] in punct:
+        if core[-1] == ")" and core.count("(") >= core.count(")"):
+            break
+        tail = core[-1] + tail
+        core = core[:-1]
+    return core, tail
+
+
+def redact_unquoted_local_paths(
+    text: str,
+    pattern: re.Pattern[str],
+    counts: dict[str, int],
+    *,
+    extra_closers: bool = False,
+) -> str:
+    """Replace unquoted local filesystem paths matching `pattern` with `[LOCAL_PATH_REDACTED]`."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in pattern.finditer(text):
+        start, end = m.start(1), m.end(1)
+        if start < pos:
+            continue
+        matched = m.group(1)
+        last_sep = max(matched.rfind("/"), matched.rfind("\\"))
+        last_seg = matched[last_sep + 1 :] if last_sep != -1 else matched
+        if last_seg and "." not in last_seg and end < n:
+            ext_m = _PATH_SPACED_FILE_TAIL_RE.match(text, end)
+            if ext_m:
+                end = ext_m.end()
+                matched = text[start:end]
+        core, tail = _strip_trailing_path_punct(matched, extra_closers=extra_closers)
+        if not core:
+            continue
+        out.append(text[pos:start])
+        out.append("[LOCAL_PATH_REDACTED]")
+        if tail:
+            out.append(tail)
+        counts["LOCAL_PATH"] = counts.get("LOCAL_PATH", 0) + 1
+        pos = end
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def redact_local_paths(
+    text: str,
+    counts: dict[str, int],
+    *,
+    extra_closers: bool = False,
+) -> str:
+    """Redact quoted and unquoted file://, POSIX, tilde, and Windows local filesystem paths."""
+    if not text:
+        return text
+
+    def _repl_quoted_path(m: re.Match[str]) -> str:
+        counts["LOCAL_PATH"] = counts.get("LOCAL_PATH", 0) + 1
+        q = m.group("q")
+        return f"{q}[LOCAL_PATH_REDACTED]{q}"
+
+    out = _FILE_URI_QUOTED_RE.sub(_repl_quoted_path, text)
+    out = _POSIX_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+    out = _TILDE_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+    out = _WINDOWS_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
+
+    out = redact_unquoted_local_paths(out, _FILE_URI_RE, counts, extra_closers=extra_closers)
+    out = redact_unquoted_local_paths(out, _POSIX_PATH_RE, counts, extra_closers=extra_closers)
+    out = redact_unquoted_local_paths(out, _TILDE_PATH_RE, counts, extra_closers=extra_closers)
+    out = redact_unquoted_local_paths(out, _WINDOWS_PATH_RE, counts, extra_closers=extra_closers)
+    return out
+
+
+def has_local_path(text: str) -> bool:
+    """Return True if `text` contains any quoted or unquoted local filesystem path."""
+    for pat in (
+        _FILE_URI_QUOTED_RE,
+        _POSIX_QUOTED_PATH_RE,
+        _TILDE_QUOTED_PATH_RE,
+        _WINDOWS_QUOTED_PATH_RE,
+        _FILE_URI_RE,
+        _POSIX_PATH_RE,
+        _TILDE_PATH_RE,
+        _WINDOWS_PATH_RE,
+    ):
+        if pat.search(text):
+            return True
+    return False
+
+
+def redact_hard_floor_financial_and_ids(text: str, counts: dict[str, int]) -> str:
+    """Irreversibly redact ISO 13616 IBANs, Luhn payment cards, Dutch BSNs, and US SSNs."""
+    if not text:
+        return text
+    out = text
+
+    def _bump(cat: str, n: int = 1) -> None:
+        if n > 0:
+            counts[cat] = counts.get(cat, 0) + n
+
+    # 1. ISO 13616 MOD-97 validated IBANs.
+    iban_spans = iter_valid_iban_spans(out)
+    if iban_spans:
+        iban_parts: list[str] = []
+        pos = 0
+        for start, end in iban_spans:
+            iban_parts.append(out[pos:start])
+            iban_parts.append("[IBAN_REDACTED]")
+            _bump("IBAN")
+            pos = end
+        iban_parts.append(out[pos:])
+        out = "".join(iban_parts)
+
+    # 2. Luhn-validated payment cards.
+    def _repl_card(m: re.Match[str]) -> str:
+        cand = m.group(1)
+        if not _CARD_GROUPING_RE.fullmatch(cand):
+            return m.group(0)
+        if _NON_PII_ID_PREFIX_RE.search(out[max(0, m.start(1) - 28) : m.start(1)]):
+            return m.group(0)
+        if is_valid_luhn(cand):
+            _bump("CARD")
+            return "[CARD_REDACTED]"
+        return m.group(0)
+
+    out = _CARD_CANDIDATE_RE.sub(_repl_card, out)
+
+    # 3. Dutch BSN (11-proef) labeled & standalone, and US SSN.
+    def _repl_bsn_labeled(m: re.Match[str]) -> str:
+        if is_valid_bsn(m.group(1)):
+            _bump("NATIONAL_ID")
+            prefix = m.group(0)[: m.start(1) - m.start()]
+            return f"{prefix}[NATIONAL_ID_REDACTED]"
+        return m.group(0)
+
+    out = _BSN_LABELED_RE.sub(_repl_bsn_labeled, out)
+
+    def _repl_bsn_standalone(m: re.Match[str]) -> str:
+        s, e = m.start(1), m.end(1)
+        if _NON_PII_ID_PREFIX_RE.search(out[max(0, s - 28) : s]):
+            return m.group(0)
+        if _is_clinical_or_measurement_adjacent(out, s, e):
+            return m.group(0)
+        if is_valid_bsn(m.group(1)):
+            _bump("NATIONAL_ID")
+            return "[NATIONAL_ID_REDACTED]"
+        return m.group(0)
+
+    out = _BSN_STANDALONE_RE.sub(_repl_bsn_standalone, out)
+
+    def _repl_ssn(m: re.Match[str]) -> str:
+        s, e = m.start(1), m.end(1)
+        if _NON_PII_ID_PREFIX_RE.search(out[max(0, s - 28) : s]):
+            return m.group(0)
+        if _is_clinical_or_measurement_adjacent(out, s, e):
+            return m.group(0)
+        _bump("NATIONAL_ID")
+        return "[NATIONAL_ID_REDACTED]"
+
+    out = _SSN_RE.sub(_repl_ssn, out)
+    return out
 
 
 def _has_nested_sensitive_url_secret(decoded: str) -> bool:
@@ -872,33 +1074,6 @@ def _has_nested_sensitive_url_secret(decoded: str) -> bool:
                 ):
                     return True
     return False
-
-
-def _iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[str, str, int, int]]:
-    """Yield `(raw_key, raw_val, val_start, val_end)` preserving exact offsets in raw URL text."""
-    pos = 0
-    n = len(blob)
-    while pos < n:
-        amp = blob.find("&", pos)
-        semi = blob.find(";", pos)
-        if amp == -1 and semi == -1:
-            end = n
-        elif amp == -1:
-            end = semi
-        elif semi == -1:
-            end = amp
-        else:
-            end = min(amp, semi)
-        seg = blob[pos:end]
-        eq = seg.find("=")
-        if eq != -1:
-            raw_k = seg[:eq]
-            raw_v = seg[eq + 1 :]
-            v_start = blob_offset + pos + eq + 1
-            v_end = blob_offset + end
-            if raw_v:
-                yield raw_k, raw_v, v_start, v_end
-        pos = end + 1
 
 
 def _detect_url_secret_spans(
@@ -1037,13 +1212,6 @@ def _detect_url_secret_spans(
                             )
                 seg_pos = seg_end + 1
     return spans
-
-
-def _looks_like_secret_token(tok: str) -> bool:
-    has_digit = any(c.isdigit() for c in tok)
-    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
-    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
-    return has_digit or has_sym or has_mixed
 
 
 def _detect_labeled_secret_spans(

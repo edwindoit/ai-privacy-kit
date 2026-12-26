@@ -70,7 +70,14 @@ from .airlock import (
     encrypt_aead_payload,
 )
 from .contracts import CoreGatewayError
-from .keystore import KeyFileKeyStore, MirrorKeyStore, validate_project_id
+from .keystore import (
+    KeyFileKeyStore,
+    MirrorKeyStore,
+    atomic_write_nofollow as _keystore_atomic_write_nofollow,
+    open_dir_nofollow as _keystore_open_dir_nofollow,
+    read_regular_file_stat_nofollow as _keystore_read_regular_file_stat_nofollow,
+    validate_project_id,
+)
 from .person_scorer import (
     AMBIGUOUS_GIVEN_NAMES,
     AMBIGUOUS_SURNAMES,
@@ -1445,39 +1452,12 @@ def merge_known_entities(
 
 def _open_dir_nofollow(path: Path, *, label: str) -> int:
     """Open an existing directory safely via `O_DIRECTORY | O_NOFOLLOW`, refusing symlinks."""
-    reject_symlinks(path, error_cls=EntitySeederSecurityError, label=label)
-    abs_path = path if path.is_absolute() else (Path.cwd() / path)
-    if not abs_path.parts:
-        raise EntitySeederSecurityError(f"Invalid directory for {label}.")
-    parent_fd, leaf_name = open_parent_dir_nofollow(
-        abs_path,
-        create_missing=False,
+    return _keystore_open_dir_nofollow(
+        path,
         error_cls=EntitySeederSecurityError,
         label=label,
+        preserve_file_not_found=True,
     )
-    try:
-        dir_flags = os.O_RDONLY
-        if hasattr(os, "O_DIRECTORY"):
-            dir_flags |= os.O_DIRECTORY
-        if hasattr(os, "O_NOFOLLOW"):
-            dir_flags |= os.O_NOFOLLOW
-        try:
-            fd = os.open(leaf_name, dir_flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise EntitySeederSecurityError(
-                    f"Refusing symlink or non-directory for {label}."
-                ) from exc
-            raise EntitySeederSecurityError(f"Unable to open {label}: {exc}") from exc
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode):
-            os.close(fd)
-            raise EntitySeederSecurityError(f"{label} is not a directory.")
-        return fd
-    finally:
-        os.close(parent_fd)
 
 
 def _read_fd_bounded(
@@ -1531,49 +1511,13 @@ def _read_regular_file_nofollow(
     require_owner_only_mode: bool = False,
 ) -> tuple[bytes, os.stat_result]:
     """Read a regular file safely via `open_parent_dir_nofollow` + `O_NOFOLLOW | O_NONBLOCK`."""
-    parent_fd, leaf_name = open_parent_dir_nofollow(
+    return _keystore_read_regular_file_stat_nofollow(
         path,
-        create_missing=False,
+        max_bytes=max_bytes,
         error_cls=EntitySeederSecurityError,
         label=label,
+        require_owner_only_mode=require_owner_only_mode,
     )
-    try:
-        if require_owner_only_mode:
-            parent_st = os.fstat(parent_fd)
-            if not stat.S_ISDIR(parent_st.st_mode):
-                raise EntitySeederSecurityError(f"Parent of {label} is not a directory.")
-            if (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
-                raise EntitySeederSecurityError(
-                    f"Refusing {label} inside parent directory with loose permissions "
-                    "(group/other bits set); expected 0700."
-                )
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_NONBLOCK"):
-            flags |= os.O_NONBLOCK
-        try:
-            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise EntitySeederSecurityError(f"Refusing symlink for {label}.") from exc
-            raise EntitySeederSecurityError(f"Unable to open {label}: {exc}") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise EntitySeederSecurityError(f"Refusing non-regular file for {label}.")
-            if require_owner_only_mode and (stat.S_IMODE(st.st_mode) & 0o077 != 0):
-                raise EntitySeederSecurityError(
-                    f"Refusing {label} with loose permissions (group/other bits set); expected 0600."
-                )
-            data, _ = _read_fd_bounded(fd, max_bytes=max_bytes, label=label, fail_on_exceed=True)
-            return (data, st)
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent_fd)
 
 
 def _lstat_regular_file_nofollow(path: Path, *, label: str) -> os.stat_result:
@@ -1629,77 +1573,15 @@ def _atomic_write_nofollow(
     label: str = "seed state",
 ) -> None:
     """Atomically write `data` to `target` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `os.fchmod` + `os.replace`."""
-    parent_fd, leaf_name = open_parent_dir_nofollow(
+    _keystore_atomic_write_nofollow(
         target,
-        create_missing=True,
+        data,
+        file_mode=file_mode,
+        dir_mode=dir_mode,
         error_cls=EntitySeederSecurityError,
+        short_write_error_cls=EntitySeederError,
         label=label,
     )
-    try:
-        os.fchmod(parent_fd, dir_mode)
-
-        try:
-            dst_st = os.lstat(leaf_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            dst_st = None
-        if dst_st is not None:
-            if stat.S_ISLNK(dst_st.st_mode):
-                raise EntitySeederSecurityError(f"Refusing symlink target for {label}.")
-            if not stat.S_ISREG(dst_st.st_mode):
-                raise EntitySeederSecurityError(f"Refusing non-regular target for {label}.")
-
-        tmp_name = f".tmp.{os.getpid()}.{secrets.token_hex(6)}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-        try:
-            os.fchmod(fd, file_mode)
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise EntitySeederError(f"Short write while saving {label}.")
-                written += n
-            os.fsync(fd)
-        except Exception:
-            os.close(fd)
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-
-        try:
-            dst_st2 = os.lstat(leaf_name, dir_fd=parent_fd)
-        except FileNotFoundError:
-            dst_st2 = None
-        if dst_st2 is not None and (stat.S_ISLNK(dst_st2.st_mode) or not stat.S_ISREG(dst_st2.st_mode)):
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise EntitySeederSecurityError(f"Refusing symlink or non-regular target for {label}.")
-
-        try:
-            if os.replace in os.supports_dir_fd:
-                os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            elif os.rename in os.supports_dir_fd and os.name == "posix":
-                os.rename(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            else:
-                reject_symlinks(target, error_cls=EntitySeederSecurityError, label=label)
-                os.replace(target.parent / tmp_name, target)
-        except Exception:
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-    finally:
-        os.close(parent_fd)
 
 
 # ---------------------------------------------------------------------------

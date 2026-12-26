@@ -49,7 +49,10 @@ from .contracts import (
     EgressBlockedError,
     RequestEnvelope,
     SensitivityLevel,
+    _reject_duplicate_json_keys,
+    _reject_json_constant,
     normalize_sensitivity,
+    parse_strict_json,
 )
 from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
 from .keystore import (
@@ -327,39 +330,6 @@ class VaultClientError(VaultIndexError):
 # ---------------------------------------------------------------------------
 # Strict JSON, Local Endpoint & Secret Key Helpers (Reused by vault_gate)
 # ---------------------------------------------------------------------------
-
-
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
-        obj[key] = value
-    return obj
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted.")
-
-
-def parse_strict_json(raw: bytes | str) -> Any:
-    """Strictly parse UTF-8 JSON, rejecting duplicate object keys and NaN/Infinity."""
-    if isinstance(raw, (bytes, bytearray)):
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Payload is not valid UTF-8.") from exc
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        raise ValueError("JSON payload must be bytes or str.")
-    if not text.strip():
-        raise ValueError("JSON payload must not be empty.")
-    return json.loads(
-        text,
-        object_pairs_hook=_reject_duplicate_json_keys,
-        parse_constant=_reject_json_constant,
-    )
 
 
 def load_secret_key(

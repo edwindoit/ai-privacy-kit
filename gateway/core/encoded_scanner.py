@@ -41,11 +41,15 @@ import urllib.parse
 from .router import (
     has_provider_secret,
     is_non_secret_code_expr,
+    is_sensitive_url_param as _is_sensitive_url_param,
     is_valid_iban as _router_is_valid_iban,
     is_valid_luhn as _is_valid_luhn,
     is_valid_nl_bsn as _is_valid_nl_bsn,
     is_valid_us_ssn as _is_valid_us_ssn,
+    iter_raw_query_param_spans as _iter_raw_query_param_spans,
     iter_valid_iban_spans,
+    looks_like_secret_token as _looks_like_secret_token,
+    unquote_deep as _unquote_deep,
 )
 
 DEFAULT_MAX_BLOCK_DECODED_BYTES = 64 * 1024  # 64 KiB per encoded block
@@ -95,19 +99,6 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
 _URL_START_RE = re.compile(r"https?://", re.IGNORECASE)
 _URL_STOP_CHARS = frozenset("<>\"'`|")
 _URL_USERINFO_RE = re.compile(r"^https?://([^/?#]+)@", re.IGNORECASE)
-_SENSITIVE_URL_EXACT_PARAMS = frozenset({
-    "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
-    "otp", "jwt", "apikey", "accesstoken", "authcode", "clientsecret", "magic", "magiclink",
-    "bearer", "sessionid", "session_id",
-})
-_SENSITIVE_URL_PART_TOKENS = frozenset({
-    "token", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd", "otp",
-    "jwt", "bearer",
-})
-_SENSITIVE_URL_CODE_PREFIXES = frozenset({
-    "auth", "verify", "verification", "login", "oauth", "otp", "access", "reset", "invite",
-    "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
-})
 
 _HSEP = r"[ \t\u00a0-]"
 _CARD_CANDIDATE_RE = re.compile(
@@ -313,31 +304,6 @@ class _ScanBudget:
 # ---------------------------------------------------------------------------
 # Pure-stdlib Hard Safety Floor payload checks
 # ---------------------------------------------------------------------------
-
-
-def _looks_like_secret_token(tok: str) -> bool:
-    if _REDACTED_PLACEHOLDER_RE.fullmatch(tok):
-        return False
-    has_digit = any(c.isdigit() for c in tok)
-    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
-    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
-    return has_digit or has_sym or has_mixed
-
-
-def _is_sensitive_url_param(name: str) -> bool:
-    raw = (name or "").strip()
-    if not raw:
-        return False
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
-    key = raw.lower()
-    if key in _SENSITIVE_URL_EXACT_PARAMS or snake in _SENSITIVE_URL_EXACT_PARAMS:
-        return True
-    parts = [p for p in re.split(r"[_.-]+", snake) if p]
-    if any(p in _SENSITIVE_URL_PART_TOKENS for p in parts):
-        return True
-    if "code" in parts and any(p in _SENSITIVE_URL_CODE_PREFIXES for p in parts):
-        return True
-    return False
 
 
 def _has_sensitive_url(text: str) -> bool:
@@ -1472,41 +1438,6 @@ def _iter_balanced_url_spans(text: str) -> Iterator[tuple[int, int, str]]:
         if end > m.end():
             yield start, end, text[start:end]
         pos = max(end, m.end())
-
-
-def _iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[str, str, int, int]]:
-    """Yield `(raw_key, raw_val, val_start, val_end)` preserving exact offsets in raw URL text."""
-    pos = 0
-    n = len(blob)
-    while pos < n:
-        amp = blob.find("&", pos)
-        semi = blob.find(";", pos)
-        if amp == -1 and semi == -1:
-            end = n
-        elif amp == -1:
-            end = semi
-        elif semi == -1:
-            end = amp
-        else:
-            end = min(amp, semi)
-        seg = blob[pos:end]
-        eq = seg.find("=")
-        if eq != -1:
-            raw_k = seg[:eq]
-            raw_v = seg[eq + 1 :]
-            if raw_v:
-                yield raw_k, raw_v, blob_offset + pos + eq + 1, blob_offset + end
-        pos = end + 1
-
-
-def _unquote_deep(value: str, *, passes: int = 2) -> str:
-    cur = value
-    for _ in range(passes):
-        nxt = urllib.parse.unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
 
 
 def _scan_percent_encoded_urls(

@@ -30,6 +30,9 @@ from .contracts import (
     SchemaExecutionResult,
     SchemaLeakError,
     SqlPolicyViolationError,
+    _reject_duplicate_json_keys,
+    _reject_json_constant,
+    parse_strict_json,
 )
 
 # Strictly allowlisted pure read-only SQLite functions (excludes memory-amplifying
@@ -1969,19 +1972,6 @@ def _load_csv_bytes(
     return {table_name: rows}
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"Duplicate JSON key {key!r} is not permitted.")
-        obj[key] = value
-    return obj
-
-
-def _reject_json_constant(constant: str) -> Any:
-    raise ValueError(f"Non-standard JSON constant {constant!r} is not permitted.")
-
-
 def _sanitize_nested_json_cell(value: Any, *, table_label: str) -> Any:
     """Validate and clean nested JSON dicts/lists within strict depth & node caps."""
     nodes = 0
@@ -2109,11 +2099,7 @@ def _load_json_bytes(
         raise ContractValidationError(f"JSON file {Path(filename).name!r} must be valid UTF-8: {exc}") from exc
 
     try:
-        parsed = json.loads(
-            text,
-            object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_json_constant,
-        )
+        parsed = parse_strict_json(text)
     except ValueError as exc:
         raise ContractValidationError(f"Invalid JSON file {Path(filename).name!r}: {exc}") from exc
 

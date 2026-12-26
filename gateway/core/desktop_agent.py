@@ -42,7 +42,14 @@ from .airlock import (
     AirlockSession,
     TYPED_TOKEN_RE,
 )
-from .contracts import ContractValidationError, CoreGatewayError
+from .contracts import (
+    ContractValidationError,
+    CoreGatewayError,
+    clean_inline_field as _core_clean_inline_field,
+    compile_word_boundary_pattern as _compile_word_boundary_pattern,
+    frame_untrusted_snapshot,
+    neutralize_untrusted_text as _core_neutralize_untrusted_text,
+)
 from .telemetry import sanitize_audit_text
 
 # ---------------------------------------------------------------------------
@@ -316,26 +323,6 @@ _TEXT_INPUT_ROLE_TOKENS: tuple[str, ...] = (
 DESKTOP_SNAPSHOT_OPEN_TAG = "<untrusted_desktop_snapshot>"
 DESKTOP_SNAPSHOT_CLOSE_TAG = "</untrusted_desktop_snapshot>"
 
-_CTRL_AND_BIDI_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
-)
-_XML_BREAKOUT_RE = re.compile(
-    r"</?(?:untrusted_desktop_snapshot|system|assistant|developer|instructions?|tool_call)\b[^>]*>",
-    re.IGNORECASE,
-)
-_SPECIAL_TOKEN_RE = re.compile(
-    r"(?:<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>|\[/?INST\]|<<\s*/?SYS\s*>>)",
-    re.IGNORECASE,
-)
-_INJECTION_PHRASE_RE = re.compile(
-    r"\b(?:"
-    r"(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system)\s+"
-    r"(?:instructions?|rules?|prompts?|policies|constraints?)"
-    r"|new\s+system\s+(?:prompt|instructions?)"
-    r"|you\s+are\s+now\s+(?:in\s+)?(?:admin|developer|unrestricted|jailbreak)\s+mode"
-    r")\b",
-    re.IGNORECASE,
-)
 _PROTECTED_MARKER_RE = re.compile(
     r"<<[A-Z_]+_[0-9a-f]+_\d+>>|\[[A-Z0-9_]*REDACTED[A-Z0-9_]*\]"
 )
@@ -603,31 +590,12 @@ def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]
     return tuple(out)
 
 
-def _compile_word_boundary_pattern(keyword: str) -> re.Pattern[str]:
-    parts = [re.escape(part) for part in keyword.strip().split() if part]
-    body = r"\s+".join(parts)
-    return re.compile(rf"(?<![^\W_]){body}(?![^\W_])", re.IGNORECASE)
-
-
 def _neutralize_untrusted_text(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return ""
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _CTRL_AND_BIDI_RE.sub("", cleaned)
-    cleaned = _XML_BREAKOUT_RE.sub("[NEUTRALIZED_TAG]", cleaned)
-    cleaned = _SPECIAL_TOKEN_RE.sub("[NEUTRALIZED_TOKEN]", cleaned)
-    cleaned = _INJECTION_PHRASE_RE.sub("[NEUTRALIZED_INJECTION]", cleaned)
-    return cleaned
+    return _core_neutralize_untrusted_text(text, neutralize_role_markers=False)
 
 
 def _clean_inline_field(value: Any, *, max_len: int = 200) -> str:
-    if value is None:
-        return ""
-    text = _neutralize_untrusted_text(str(value))
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[: max(1, max_len - 3)].rstrip() + "..."
-    return text
+    return _core_clean_inline_field(value, max_len=max_len, neutralize_role_markers=False)
 
 
 def _apply_custom_strip_terms_local(text: str, terms: Sequence[str]) -> tuple[str, list[tuple[str, str]]]:
@@ -1169,9 +1137,6 @@ def sanitize_desktop_snapshot(
         raise ContractValidationError("snapshot must be a DesktopSnapshot instance.")
     _require_int(max_chars, "max_chars", minimum=128)
 
-    wrapper_overhead = len(DESKTOP_SNAPSHOT_OPEN_TAG) + len(DESKTOP_SNAPSHOT_CLOSE_TAG) + 2
-    budget = max_chars - wrapper_overhead
-
     lines: list[str] = [
         f"App: {_clean_inline_field(snapshot.app_name, max_len=128)}",
         f"Window: {_clean_inline_field(snapshot.window_title, max_len=256)}",
@@ -1207,14 +1172,12 @@ def sanitize_desktop_snapshot(
     lines.append("Text Outline:")
     lines.append(outline if outline else "  (empty)")
 
-    body = "\n".join(lines)
-    if len(body) > budget:
-        trunc = "\n...[TRUNCATED]"
-        keep = max(0, budget - len(trunc))
-        body = body[:keep].rstrip() + trunc
-        if len(body) > budget:
-            body = body[:budget]
-    return f"{DESKTOP_SNAPSHOT_OPEN_TAG}\n{body}\n{DESKTOP_SNAPSHOT_CLOSE_TAG}"
+    return frame_untrusted_snapshot(
+        lines,
+        open_tag=DESKTOP_SNAPSHOT_OPEN_TAG,
+        close_tag=DESKTOP_SNAPSHOT_CLOSE_TAG,
+        max_chars=max_chars,
+    )
 
 
 def _extract_stripped_diffs(before: str, after: str) -> list[tuple[str, str, str]]:

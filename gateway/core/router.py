@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Mapping
+from typing import Iterator, Mapping
 
 from .contracts import (
     ContractValidationError,
@@ -136,7 +137,12 @@ class TierAvailability:
 
 def is_valid_iban(candidate: str) -> bool:
     """Validate an ISO 13616 IBAN using exact country-code length and MOD-97 checksum."""
-    cleaned = re.sub(r"[ \t\u00a0-]+", "", candidate).upper()
+    raw = candidate or ""
+    compact = re.sub(r"[ \t\u00a0-]+", "", raw)
+    # Never match unseparated all-lowercase hex digests; allow spaced/hyphenated lowercase IBANs.
+    if compact == raw and compact.islower() and re.fullmatch(r"[0-9a-f]+", compact):
+        return False
+    cleaned = compact.upper()
     if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isascii() or not cleaned.isalnum():
         return False
     cc = cleaned[:2]
@@ -363,6 +369,119 @@ _is_valid_iban = is_valid_iban
 _has_valid_iban = has_valid_iban
 _is_probable_unprefixed_sk_key = is_probable_unprefixed_sk_key
 _has_sk_secret_token = has_sk_secret_token
+
+
+# ---------------------------------------------------------------------------
+# Canonical URL / Query / Secret-Token Inspection Helpers
+# ---------------------------------------------------------------------------
+
+_ROUTER_REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
+
+SENSITIVE_URL_EXACT_PARAMS: frozenset[str] = frozenset({
+    "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
+    "otp", "jwt", "apikey", "accesstoken", "authcode", "clientsecret", "magic", "magiclink",
+    "bearer", "sessionid", "session_id",
+})
+SENSITIVE_URL_PART_TOKENS: frozenset[str] = frozenset({
+    "token", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd", "otp",
+    "jwt", "bearer",
+})
+SENSITIVE_URL_EXTENDED_PART_TOKENS: frozenset[str] = SENSITIVE_URL_PART_TOKENS | frozenset({
+    "session", "magic",
+})
+SENSITIVE_URL_CODE_PREFIXES: frozenset[str] = frozenset({
+    "auth", "verify", "verification", "login", "oauth", "otp", "access", "reset", "invite",
+    "confirm", "confirmation", "session", "magic", "security", "2fa", "mfa",
+})
+
+
+def unquote_deep(value: str, *, passes: int = 2) -> str:
+    """Percent-decode `value` up to `passes` times, stopping early at a fixed point."""
+    cur = value
+    for _ in range(passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def trim_balanced_url(raw: str) -> str:
+    """Trim trailing sentence punctuation and unmatched closing parens/brackets from a URL."""
+    url = raw
+    while url:
+        if url[-1] in ".,;:!?":
+            url = url[:-1]
+            continue
+        if url[-1] == ")" and url.count(")") > url.count("("):
+            url = url[:-1]
+            continue
+        if url[-1] == "]" and url.count("]") > url.count("["):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[str, str, int, int]]:
+    """Yield `(raw_key, raw_val, val_start, val_end)` preserving exact offsets in raw URL text."""
+    pos = 0
+    n = len(blob)
+    while pos < n:
+        amp = blob.find("&", pos)
+        semi = blob.find(";", pos)
+        if amp == -1 and semi == -1:
+            end = n
+        elif amp == -1:
+            end = semi
+        elif semi == -1:
+            end = amp
+        else:
+            end = min(amp, semi)
+        seg = blob[pos:end]
+        eq = seg.find("=")
+        if eq != -1:
+            raw_k = seg[:eq]
+            raw_v = seg[eq + 1 :]
+            if raw_v:
+                yield raw_k, raw_v, blob_offset + pos + eq + 1, blob_offset + end
+        pos = end + 1
+
+
+def looks_like_secret_token(tok: str) -> bool:
+    """Return True if `tok` has secret-like character diversity (digits, symbols, or mixed case)."""
+    if not tok or _ROUTER_REDACTED_PLACEHOLDER_RE.fullmatch(tok):
+        return False
+    has_digit = any(c.isdigit() for c in tok)
+    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
+    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
+    return has_digit or has_sym or has_mixed
+
+
+def is_sensitive_url_param(
+    name: str,
+    *,
+    include_session_magic_parts: bool = False,
+) -> bool:
+    """Return True if a URL query/fragment parameter name indicates auth/secret material."""
+    raw = (name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw).lower()
+    if low in SENSITIVE_URL_EXACT_PARAMS or snake in SENSITIVE_URL_EXACT_PARAMS:
+        return True
+    parts = [p for p in re.split(r"[_.-]+", snake) if p]
+    part_tokens = (
+        SENSITIVE_URL_EXTENDED_PART_TOKENS
+        if include_session_magic_parts
+        else SENSITIVE_URL_PART_TOKENS
+    )
+    if any(p in part_tokens for p in parts):
+        return True
+    if "code" in parts and any(p in SENSITIVE_URL_CODE_PREFIXES for p in parts):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------

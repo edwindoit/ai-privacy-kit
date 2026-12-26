@@ -47,29 +47,33 @@ from .airlock import (
     AirlockSession,
     IBAN_LENGTHS,
     _AUTH_HEADER_RE,
-    _BSN_LABELED_RE,
-    _BSN_STANDALONE_RE,
-    _CARD_CANDIDATE_RE,
-    _CARD_GROUPING_RE,
-    _IBAN_START_RE,
+    _FILE_URI_QUOTED_RE,
+    _FILE_URI_RE,
     _LABELED_SECRET_RE,
-    _NON_PII_ID_PREFIX_RE,
     _NON_SECRET_WORDS,
     _PCT_TOKEN_RE,
+    _PEM_COMPLETE_RE,
     _PEM_RE,
+    _PEM_TRUNCATED_RE,
+    _POSIX_PATH_RE,
+    _POSIX_QUOTED_PATH_RE,
     _PROVIDER_SECRET_RE,
-    _SSN_RE,
+    _TILDE_PATH_RE,
+    _TILDE_QUOTED_PATH_RE,
     _URL_RE,
+    _WINDOWS_PATH_RE,
+    _WINDOWS_QUOTED_PATH_RE,
     _detect_url_secret_spans,
-    _is_clinical_or_measurement_adjacent,
     _iter_url_spans,
     _looks_like_secret_token,
     _trim_balanced_url,
     _unquote_deep,
+    has_local_path as _has_local_path,
     is_non_secret_code_expr,
-    is_valid_bsn,
-    is_valid_iban,
-    is_valid_luhn,
+    matches_secret_when_unquoted as _matches_secret_when_unquoted,
+    redact_hard_floor_financial_and_ids,
+    redact_local_paths,
+    redact_unquoted_local_paths as _redact_unquoted_local_paths,
 )
 from .contracts import (
     ContractValidationError,
@@ -129,74 +133,7 @@ _OCR_LANG_SPEC_RE = re.compile(r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$")
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think\s*>", re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
-_PEM_COMPLETE_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.IGNORECASE,
-)
-_PEM_TRUNCATED_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*",
-    re.IGNORECASE,
-)
 _URL_USERINFO_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
-
-# Local filesystem path patterns (kept generic without literal home-directory strings).
-_POSIX_ROOT_NAMES = r"(?:Users|home|Volumes|private|var|tmp|etc|opt|Library|Applications|System)"
-_PATH_STOP_WORDS = (
-    r"and|or|with|for|from|to|in|at|on|is|are|was|were|by|of|as|via|into|onto|then|not|but|than"
-)
-_PATH_POSIX_SEG = r"(?:\\ |[^\s\"'`<>()\[\]{},;/])+"
-_PATH_POSIX_SPACED_DIR_TAIL = (
-    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)(?:\\ |[^\s\"'`<>()\[\]{{}},;/])+){{1,4}}"
-    r"(?=/(?:[^\s\"'`<>()\[\]{},;]|$))"
-)
-_PATH_WIN_SEG = r"[^\s\"'`<>()\[\]{},;/\\]+"
-_PATH_WIN_SPACED_DIR_TAIL = (
-    rf"(?:[ ]+(?!({_PATH_STOP_WORDS})\b)[^\s\"'`<>()\[\]{{}},;/\\]+){{1,4}}"
-    r"(?=[/\\](?:[^\s\"'`<>()\[\]{},;]|$))"
-)
-_PATH_SPACED_FILE_TAIL_RE = re.compile(
-    rf"(?:[ ](?!({_PATH_STOP_WORDS})\b)[A-Za-z0-9_-]+){{1,4}}\.[A-Za-z0-9]{{1,8}}(?![A-Za-z0-9/\\])",
-    re.IGNORECASE,
-)
-_FILE_URI_QUOTED_RE = re.compile(
-    r"(?P<q>[\"'`])(file://(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_FILE_URI_RE = re.compile(
-    rf"\b(file://(?:"
-    rf"(?:{_PATH_POSIX_SEG})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)+/?"
-    rf"|[A-Za-z]:[/\\](?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?"
-    rf"|[^\s\"'`<>|)\],;]+"
-    rf"))",
-    re.IGNORECASE,
-)
-_POSIX_QUOTED_PATH_RE = re.compile(
-    rf"(?P<q>[\"'`])(/{_POSIX_ROOT_NAMES}/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_POSIX_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/-])"
-    rf"(/{_POSIX_ROOT_NAMES}/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
-    re.IGNORECASE,
-)
-_TILDE_QUOTED_PATH_RE = re.compile(
-    r"(?P<q>[\"'`])(~/(?:(?!(?P=q))[^\r\n<>|])+)(?P=q)",
-    re.IGNORECASE,
-)
-_TILDE_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/-])"
-    rf"(~/(?:{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?(?:/{_PATH_POSIX_SEG}(?:{_PATH_POSIX_SPACED_DIR_TAIL})?)*)?/?)",
-    re.IGNORECASE,
-)
-_WINDOWS_QUOTED_PATH_RE = re.compile(
-    r"(?P<q>[\"'`])([A-Za-z]:[/\\](?:(?!(?P=q))[^\r\n<>|]+)|\\\\[A-Za-z0-9_.-]+\\(?:(?!(?P=q))[^\r\n<>|]+))(?P=q)",
-    re.IGNORECASE,
-)
-_WINDOWS_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.:/\\])"
-    rf"((?:[A-Za-z]:[/\\]|\\\\[A-Za-z0-9_.-]+\\)(?:{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?(?:[/\\]{_PATH_WIN_SEG}(?:{_PATH_WIN_SPACED_DIR_TAIL})?)*)?[/\\]?)",
-    re.IGNORECASE,
-)
 
 _HEIC_BRANDS: frozenset[bytes] = frozenset({b"heic", b"heix", b"hevc", b"hevx"})
 _HEIF_BRANDS: frozenset[bytes] = frozenset({b"mif1", b"msf1", b"heif", b"heim", b"heis", b"hevm", b"hevs"})
@@ -1028,15 +965,6 @@ def run_local_ocr(
 # ---------------------------------------------------------------------------
 
 
-def _matches_secret_when_unquoted(raw_segment: str) -> bool:
-    decoded = _unquote_deep(raw_segment)
-    if _PROVIDER_SECRET_RE.search(decoded) or _PEM_RE.search(decoded):
-        return True
-    if _PEM_TRUNCATED_RE.search(decoded):
-        return True
-    return False
-
-
 def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
     spans = list(_iter_url_spans(text))
     if not spans:
@@ -1071,59 +999,6 @@ def _sanitize_url_secrets(text: str, counts: dict[str, int]) -> str:
         pos = u_end
     out.append(text[pos:])
     return "".join(out)
-
-
-def _strip_trailing_path_punct(raw: str) -> tuple[str, str]:
-    body = raw
-    while body and body[-1] in ".,;:!?)]}>\"'`":
-        body = body[:-1]
-    return body, raw[len(body) :]
-
-
-def _redact_unquoted_local_paths(
-    text: str,
-    pattern: re.Pattern[str],
-    counts: dict[str, int],
-) -> str:
-    out: list[str] = []
-    pos = 0
-    for m in pattern.finditer(text):
-        start, end = m.span(1)
-        if start < pos:
-            continue
-        matched = m.group(1)
-        body, trailing = _strip_trailing_path_punct(matched)
-        # Consume optional spaced filename tail (e.g. `/tmp/my doc.pdf`)
-        if not trailing:
-            tail_m = _PATH_SPACED_FILE_TAIL_RE.match(text, end)
-            if tail_m is not None:
-                end = tail_m.end()
-                body = text[start:end]
-        if not body:
-            continue
-        out.append(text[pos:start])
-        out.append("[LOCAL_PATH_REDACTED]")
-        out.append(trailing)
-        counts["LOCAL_PATH"] = counts.get("LOCAL_PATH", 0) + 1
-        pos = end
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def _has_local_path(text: str) -> bool:
-    for pat in (
-        _FILE_URI_QUOTED_RE,
-        _FILE_URI_RE,
-        _POSIX_QUOTED_PATH_RE,
-        _POSIX_PATH_RE,
-        _TILDE_QUOTED_PATH_RE,
-        _TILDE_PATH_RE,
-        _WINDOWS_QUOTED_PATH_RE,
-        _WINDOWS_PATH_RE,
-    ):
-        if pat.search(text):
-            return True
-    return False
 
 
 def hard_scrub_extracted_text(text: str) -> tuple[str, dict[str, int]]:
@@ -1221,106 +1096,11 @@ def hard_scrub_extracted_text(text: str) -> tuple[str, dict[str, int]]:
 
     out = _LABELED_SECRET_RE.sub(_repl_labeled, out)
 
-    # 7. ISO 13616 MOD-97 validated IBANs.
-    iban_parts: list[str] = []
-    pos = 0
-    length = len(out)
-    for m in _IBAN_START_RE.finditer(out):
-        start = m.start()
-        if start < pos:
-            continue
-        cc = m.group(1)[:2].upper()
-        target_len = IBAN_LENGTHS.get(cc)
-        if not target_len:
-            continue
-        i = m.end()
-        alnum = 4
-        ok = True
-        while i < length and alnum < target_len:
-            ch = out[i]
-            if ch.isalnum() and ch.isascii():
-                alnum += 1
-                i += 1
-            elif ch in " \t\u00a0-" and i + 1 < length and out[i + 1].isalnum() and out[i + 1].isascii():
-                i += 1
-            else:
-                ok = False
-                break
-        if not ok or alnum != target_len or (i < length and out[i].isalnum()):
-            continue
-        cand = out[start:i]
-        if is_valid_iban(cand):
-            iban_parts.append(out[pos:start])
-            iban_parts.append("[IBAN_REDACTED]")
-            _bump("IBAN")
-            pos = i
-    if iban_parts:
-        iban_parts.append(out[pos:])
-        out = "".join(iban_parts)
-
-    # 8. Luhn-validated payment cards.
-    def _repl_card(m: re.Match[str]) -> str:
-        cand = m.group(1)
-        if not _CARD_GROUPING_RE.fullmatch(cand):
-            return m.group(0)
-        if _NON_PII_ID_PREFIX_RE.search(out[max(0, m.start(1) - 28) : m.start(1)]):
-            return m.group(0)
-        if is_valid_luhn(cand):
-            _bump("CARD")
-            return "[CARD_REDACTED]"
-        return m.group(0)
-
-    out = _CARD_CANDIDATE_RE.sub(_repl_card, out)
-
-    # 9. Dutch BSN (11-proef) and US SSN.
-    def _repl_bsn_labeled(m: re.Match[str]) -> str:
-        if is_valid_bsn(m.group(1)):
-            _bump("NATIONAL_ID")
-            prefix = m.group(0)[: m.start(1) - m.start()]
-            return f"{prefix}[NATIONAL_ID_REDACTED]"
-        return m.group(0)
-
-    out = _BSN_LABELED_RE.sub(_repl_bsn_labeled, out)
-
-    def _repl_bsn_standalone(m: re.Match[str]) -> str:
-        s, e = m.start(1), m.end(1)
-        if _NON_PII_ID_PREFIX_RE.search(out[max(0, s - 28) : s]):
-            return m.group(0)
-        if _is_clinical_or_measurement_adjacent(out, s, e):
-            return m.group(0)
-        if is_valid_bsn(m.group(1)):
-            _bump("NATIONAL_ID")
-            return "[NATIONAL_ID_REDACTED]"
-        return m.group(0)
-
-    out = _BSN_STANDALONE_RE.sub(_repl_bsn_standalone, out)
-
-    def _repl_ssn(m: re.Match[str]) -> str:
-        s, e = m.start(1), m.end(1)
-        if _NON_PII_ID_PREFIX_RE.search(out[max(0, s - 28) : s]):
-            return m.group(0)
-        if _is_clinical_or_measurement_adjacent(out, s, e):
-            return m.group(0)
-        _bump("NATIONAL_ID")
-        return "[NATIONAL_ID_REDACTED]"
-
-    out = _SSN_RE.sub(_repl_ssn, out)
+    # 7-9. ISO 13616 IBANs, Luhn payment cards, Dutch BSN (11-proef), and US SSN.
+    out = redact_hard_floor_financial_and_ids(out, counts)
 
     # 10. Local POSIX, tilde, file://, and Windows paths.
-    def _repl_quoted_path(m: re.Match[str]) -> str:
-        _bump("LOCAL_PATH")
-        q = m.group("q")
-        return f"{q}[LOCAL_PATH_REDACTED]{q}"
-
-    out = _FILE_URI_QUOTED_RE.sub(_repl_quoted_path, out)
-    out = _POSIX_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-    out = _TILDE_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-    out = _WINDOWS_QUOTED_PATH_RE.sub(_repl_quoted_path, out)
-
-    out = _redact_unquoted_local_paths(out, _FILE_URI_RE, counts)
-    out = _redact_unquoted_local_paths(out, _POSIX_PATH_RE, counts)
-    out = _redact_unquoted_local_paths(out, _TILDE_PATH_RE, counts)
-    out = _redact_unquoted_local_paths(out, _WINDOWS_PATH_RE, counts)
+    out = redact_local_paths(out, counts, extra_closers=True)
 
     return out, counts
 

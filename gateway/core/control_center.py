@@ -71,7 +71,11 @@ from .desktop_agent import (
     is_sensitive_system_app,
 )
 from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
-from .keystore import detect_pseudonym_encryption_capability
+from .keystore import (
+    atomic_write_nofollow,
+    detect_pseudonym_encryption_capability,
+    read_regular_file_nofollow,
+)
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
     DEFAULT_SHIELD_RING_MAX_EVENTS,
@@ -2188,39 +2192,15 @@ class ControlCenterStore:
 
     def _load_locked(self) -> None:
         assert self._path is not None
-        parent_fd, leaf_name = open_parent_dir_nofollow(
-            self._path,
-            create_missing=False,
-            error_cls=TelemetrySecurityError,
-            label="control center settings path",
-        )
         try:
-            flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            try:
-                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise TelemetrySecurityError(
-                    f"Refusing to open control center settings {self._path}: {exc}"
-                ) from exc
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise TelemetrySecurityError(
-                        f"Control center settings path is not a regular file: {self._path}"
-                    )
-                if st.st_size > MAX_SETTINGS_FILE_BYTES:
-                    raise TelemetrySecurityError("Control center settings file exceeds size limit.")
-                raw = os.read(fd, MAX_SETTINGS_FILE_BYTES + 1)
-                if len(raw) > MAX_SETTINGS_FILE_BYTES:
-                    raise TelemetrySecurityError("Control center settings file exceeds size limit.")
-            finally:
-                os.close(fd)
-        finally:
-            os.close(parent_fd)
+            raw = read_regular_file_nofollow(
+                self._path,
+                max_bytes=MAX_SETTINGS_FILE_BYTES,
+                error_cls=TelemetrySecurityError,
+                label="control center settings path",
+            )
+        except FileNotFoundError:
+            return
 
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
@@ -2271,51 +2251,15 @@ class ControlCenterStore:
                     f"Serialized control center settings exceed maximum size of {MAX_SETTINGS_FILE_BYTES} bytes."
                 )
 
-        parent_fd, leaf_name = open_parent_dir_nofollow(
+        atomic_write_nofollow(
             self._path,
-            create_missing=True,
+            blob,
+            file_mode=0o600,
             error_cls=TelemetrySecurityError,
+            short_write_error_cls=OSError,
             label="control center settings path",
         )
-        try:
-            try:
-                st = os.lstat(leaf_name, dir_fd=parent_fd)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise TelemetrySecurityError(
-                        f"Refusing symlink or non-regular settings target: {self._path}"
-                    )
-            except FileNotFoundError:
-                pass
-
-            tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-            try:
-                os.fchmod(fd, 0o600)
-                view = memoryview(blob)
-                written = 0
-                while written < len(blob):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short write persisting control center settings")
-                    written += n
-                os.fsync(fd)
-            except BaseException:
-                try:
-                    os.close(fd)
-                finally:
-                    try:
-                        os.unlink(tmp_name, dir_fd=parent_fd)
-                    except OSError:
-                        pass
-                raise
-            os.close(fd)
-            os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            self._history = trimmed_history
-        finally:
-            os.close(parent_fd)
+        self._history = trimmed_history
 
     def update(self, patch: Mapping[str, Any], *, strict: bool = True) -> ControlCenterSettings:
         with self._lock:

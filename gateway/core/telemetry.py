@@ -462,6 +462,249 @@ def open_parent_dir_nofollow(
     return cur_fd, abs_target.name
 
 
+def _sanitize_nofollow_file_mode(mode: int, *, default: int = 0o600) -> int:
+    """Strip setuid/setgid/sticky and group/other write bits; never widen beyond 0o755."""
+    if isinstance(mode, bool) or not isinstance(mode, int):
+        return default
+    clean = (mode & 0o0777) & 0o0755
+    return clean if clean else default
+
+
+def open_dir_nofollow(
+    path: Path,
+    *,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "directory",
+    preserve_file_not_found: bool = False,
+) -> int:
+    """Open an existing non-symlink directory via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`."""
+    reject_symlinks(path, error_cls=error_cls, label=label)
+    abs_path = path if path.is_absolute() else (Path.cwd() / path)
+    if not abs_path.parts:
+        raise error_cls(f"Invalid directory for {label}.")
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        abs_path,
+        create_missing=False,
+        error_cls=error_cls,
+        label=label,
+    )
+    try:
+        dir_flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            dir_flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            dir_flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(leaf_name, dir_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if preserve_file_not_found:
+                raise
+            raise error_cls(f"Refusing to open {label} {path}: directory does not exist.") from None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise error_cls(
+                    f"Refusing symlink or non-directory for {label}: {path}"
+                ) from exc
+            raise error_cls(f"Refusing to open {label} {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise error_cls(f"{label} is not a directory: {path}")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        return fd
+    finally:
+        os.close(parent_fd)
+
+
+def read_regular_file_stat_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "file",
+    require_owner_only_mode: bool = False,
+) -> tuple[bytes, os.stat_result]:
+    """Read a regular file and its `os.stat_result` via `O_NOFOLLOW | O_NONBLOCK`, refusing symlinks."""
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        path,
+        create_missing=False,
+        error_cls=error_cls,
+        label=label,
+    )
+    try:
+        if require_owner_only_mode:
+            parent_st = os.fstat(parent_fd)
+            if not stat.S_ISDIR(parent_st.st_mode):
+                raise error_cls(f"Parent of {label} is not a directory.")
+            if (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
+                raise error_cls(
+                    f"Refusing {label} inside parent directory with loose permissions "
+                    "(group/other bits set); expected 0700."
+                )
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise error_cls(f"Refusing symlink for {label}: {path}") from exc
+            raise error_cls(f"Refusing to open {label} {path}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise error_cls(f"{label} is not a regular file: {path}")
+            if require_owner_only_mode and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise error_cls(
+                    f"Refusing {label} with loose permissions (group/other bits set); expected 0600."
+                )
+            if max_bytes is not None and st.st_size > max_bytes:
+                raise error_cls(f"{label} exceeds max_bytes ({max_bytes}): {path}")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = os.read(fd, 65_536)
+                if not buf:
+                    break
+                total += len(buf)
+                if max_bytes is not None and total > max_bytes:
+                    raise error_cls(f"{label} exceeded max_bytes ({max_bytes}) during read.")
+                chunks.append(buf)
+            return b"".join(chunks), st
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
+def read_regular_file_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    label: str = "file",
+    require_owner_only_mode: bool = False,
+) -> bytes:
+    """Read a regular file safely via `O_NOFOLLOW | O_NONBLOCK`, refusing symlinks and non-regular files."""
+    data, _ = read_regular_file_stat_nofollow(
+        path,
+        max_bytes=max_bytes,
+        error_cls=error_cls,
+        label=label,
+        require_owner_only_mode=require_owner_only_mode,
+    )
+    return data
+
+
+def atomic_write_nofollow(
+    target: Path,
+    data: bytes,
+    *,
+    file_mode: int = 0o600,
+    dir_mode: int | None = None,
+    preserve_mtime_ns: int | None = None,
+    error_cls: type[Exception] = TelemetrySecurityError,
+    short_write_error_cls: type[Exception] | None = None,
+    label: str = "file",
+) -> None:
+    """Atomically write `data` to `target` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `os.fchmod` + `fsync`."""
+    parent_fd, leaf_name = open_parent_dir_nofollow(
+        target,
+        create_missing=True,
+        error_cls=error_cls,
+        label=label,
+    )
+    try:
+        if dir_mode is not None:
+            os.fchmod(parent_fd, dir_mode)
+
+        try:
+            dst_st = os.lstat(leaf_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise error_cls(f"Refusing symlink target for {label}: {target}")
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise error_cls(f"Refusing non-regular target for {label}: {target}")
+
+        tmp_name = f".tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        effective_mode = _sanitize_nofollow_file_mode(file_mode, default=0o600)
+        write_err = short_write_error_cls or error_cls
+        fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise write_err(f"Short write while saving {label}.")
+                written += n
+            if (
+                preserve_mtime_ns is not None
+                and not isinstance(preserve_mtime_ns, bool)
+                and isinstance(preserve_mtime_ns, int)
+                and preserve_mtime_ns >= 0
+            ):
+                try:
+                    os.utime(fd, ns=(preserve_mtime_ns, preserve_mtime_ns))
+                except (OSError, NotImplementedError, TypeError):
+                    pass
+            os.fchmod(fd, effective_mode)
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            raise
+        else:
+            os.close(fd)
+
+        try:
+            dst_st2 = os.lstat(leaf_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            dst_st2 = None
+        if dst_st2 is not None and (stat.S_ISLNK(dst_st2.st_mode) or not stat.S_ISREG(dst_st2.st_mode)):
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise error_cls(f"Refusing symlink or non-regular target for {label}: {target}")
+
+        try:
+            if os.replace in os.supports_dir_fd:
+                os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            elif os.rename in os.supports_dir_fd and os.name == "posix":
+                os.rename(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            else:
+                reject_symlinks(target, error_cls=error_cls, label=label)
+                os.replace(target.parent / tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(parent_fd)
+
+
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format (`Z` suffix)."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -1404,49 +1647,14 @@ class LocalShieldEventLog:
         if self._path is None:
             return
         try:
-            parent_fd, leaf_name = open_parent_dir_nofollow(
+            raw_bytes = read_regular_file_nofollow(
                 self._path,
-                create_missing=False,
+                max_bytes=MAX_SHIELD_FILE_BYTES,
                 error_cls=TelemetrySecurityError,
                 label="local shield event log path",
             )
         except FileNotFoundError:
             return
-        try:
-            flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            try:
-                fd = os.open(leaf_name, flags, dir_fd=parent_fd)
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise TelemetrySecurityError(
-                    f"Refusing to open local shield event log {self._path}: {exc}"
-                ) from exc
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise TelemetrySecurityError(
-                        f"Local shield event log path is not a regular file: {self._path}"
-                    )
-                if st.st_size > MAX_SHIELD_FILE_BYTES:
-                    raise TelemetrySecurityError("Local shield event log exceeds size limit.")
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    buf = os.read(fd, 65_536)
-                    if not buf:
-                        break
-                    total += len(buf)
-                    if total > MAX_SHIELD_FILE_BYTES:
-                        raise TelemetrySecurityError("Local shield event log exceeds size limit.")
-                    chunks.append(buf)
-                raw_bytes = b"".join(chunks)
-            finally:
-                os.close(fd)
-        finally:
-            os.close(parent_fd)
 
         if not raw_bytes.strip():
             return
@@ -1527,62 +1735,25 @@ class LocalShieldEventLog:
     def _persist_locked(self) -> None:
         if self._path is None:
             return
-        parent_fd, leaf_name = open_parent_dir_nofollow(
+        payload = {
+            "schema_version": LOCAL_SHIELD_SCHEMA_VERSION,
+            "local_only": True,
+            "max_events": self._max_events,
+            "events": [ev.to_dict() for ev in self._events],
+        }
+        blob = (
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        ).encode("utf-8")
+        if len(blob) > MAX_SHIELD_FILE_BYTES:
+            raise TelemetrySecurityError("Serialized local shield event log exceeds size limit.")
+        atomic_write_nofollow(
             self._path,
-            create_missing=True,
+            blob,
+            file_mode=0o600,
             error_cls=TelemetrySecurityError,
+            short_write_error_cls=TelemetryError,
             label="local shield event log path",
         )
-        try:
-            try:
-                st = os.lstat(leaf_name, dir_fd=parent_fd)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    raise TelemetrySecurityError(
-                        f"Refusing symlink or non-regular local shield log target: {self._path}"
-                    )
-            except FileNotFoundError:
-                pass
-
-            payload = {
-                "schema_version": LOCAL_SHIELD_SCHEMA_VERSION,
-                "local_only": True,
-                "max_events": self._max_events,
-                "events": [ev.to_dict() for ev in self._events],
-            }
-            blob = (
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-            ).encode("utf-8")
-            if len(blob) > MAX_SHIELD_FILE_BYTES:
-                raise TelemetrySecurityError("Serialized local shield event log exceeds size limit.")
-
-            tmp_name = f".{leaf_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(tmp_name, flags, 0o600, dir_fd=parent_fd)
-            try:
-                os.fchmod(fd, 0o600)
-                view = memoryview(blob)
-                written = 0
-                while written < len(blob):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise TelemetryError("Short write persisting local shield event log.")
-                    written += n
-                os.fsync(fd)
-            except BaseException:
-                try:
-                    os.close(fd)
-                finally:
-                    try:
-                        os.unlink(tmp_name, dir_fd=parent_fd)
-                    except OSError:
-                        pass
-                raise
-            os.close(fd)
-            os.replace(tmp_name, leaf_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        finally:
-            os.close(parent_fd)
 
     def record(
         self,
@@ -1846,12 +2017,16 @@ __all__ = [
     "TelemetrySecurityError",
     "VALID_HIDDEN_ITEM_ACTIONS",
     "VALID_SHIELD_PRODUCTS",
+    "atomic_write_nofollow",
     "build_audit_record",
     "format_leaves_machine_summary",
     "generate_trace_id",
     "is_macos_system_root_symlink",
     "mask_sensitive_fingerprint",
+    "open_dir_nofollow",
     "open_parent_dir_nofollow",
+    "read_regular_file_nofollow",
+    "read_regular_file_stat_nofollow",
     "reject_symlinks",
     "sanitize_audit_text",
     "sanitize_error_code",
