@@ -5009,7 +5009,7 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
 def build_v2_parser() -> argparse.ArgumentParser:
     """Build a standalone parser exposing all v2 privacy, vault, and proxy subcommands."""
     parser = argparse.ArgumentParser(
-        prog="python3 -m gateway.v2_cli",
+        prog="privacy-kit",
         description="Local-first privacy router, Airlock, Vault search, Schema SQL, and proxy CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)

@@ -23,8 +23,6 @@ import secrets
 from typing import Any
 import urllib.parse
 
-from gateway.core.contracts import PrivacyLeakError
-
 CONSUMER_EMAIL_DOMAINS = frozenset({
     "gmail.com",
     "googlemail.com",
@@ -691,8 +689,10 @@ def assert_no_leaks(
 
 # Imported after redactor symbols are defined so eager `gateway.core.__init__` loading
 # never hits a partially-initialized `gateway.redactor` module while preserving a single
-# canonical implementation of provider secret & sk- key detection in `gateway.core.router`
-# and encoded-secret scanning in `gateway.core.encoded_scanner`.
+# canonical implementation of contracts in `gateway.core.contracts`, provider secret & sk-
+# key detection in `gateway.core.router`, and encoded-secret scanning in
+# `gateway.core.encoded_scanner`.
+from gateway.core.contracts import PrivacyLeakError  # noqa: E402
 from gateway.core.encoded_scanner import (  # noqa: E402
     redact_encoded_secrets,
 )

@@ -6,6 +6,7 @@ import ast
 import ipaddress
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -56,28 +57,9 @@ _ALLOWED_SYNTHETIC_DEMO_DOMAINS = frozenset({
     "gmail.com",
     "icloud.com",
 })
-_V2_TEST_FILES = frozenset({
-    "tests/test_core.py",
-    "tests/test_airlock.py",
-    "tests/test_encoded_scanner.py",
-    "tests/test_person_scorer.py",
-    "tests/test_proxy.py",
-    "tests/test_dashboard.py",
-    "tests/test_control_center_and_telemetry.py",
-    "tests/test_desktop_agent.py",
-    "tests/test_diagnostics.py",
-    "tests/test_launcher.py",
-    "tests/test_browser_agent.py",
-    "tests/test_sandbox_agent.py",
-    "tests/test_privacy_mcp.py",
-    "tests/test_reconciler_review.py",
-    "tests/test_diff_risk.py",
-    "tests/test_schema_exec.py",
-    "tests/test_telemetry.py",
-    "tests/test_vault.py",
-    "tests/test_privacy_bench.py",
-    "tests/test_v2_cli.py",
-    "tests/test_public_purity.py",
+# Only legacy redactor unit tests contain synthetic non-example email fixtures.
+_EMAIL_EXEMPT_TEST_FILES = frozenset({
+    "tests/test_redactor.py",
 })
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
 
@@ -104,6 +86,120 @@ def _iter_public_files() -> list[Path]:
                 continue
             files.append(p)
     return sorted(set(files))
+
+
+def _build_gateway_import_graph(gateway_root: Path) -> dict[str, list[str]]:
+    """Build the intra-package AST import graph for a `gateway/` tree."""
+    py_files = sorted(
+        p for p in gateway_root.rglob("*.py")
+        if not any(part in _SKIP_DIRS for part in p.parts)
+    )
+    known = {p.relative_to(gateway_root).as_posix() for p in py_files}
+
+    def resolve(parts: list[str]) -> str | None:
+        if not parts:
+            return "__init__.py" if "__init__.py" in known else None
+        for n in range(len(parts), 0, -1):
+            prefix = "/".join(parts[:n])
+            if f"{prefix}.py" in known:
+                return f"{prefix}.py"
+            if f"{prefix}/__init__.py" in known:
+                return f"{prefix}/__init__.py"
+        return None
+
+    def add_from_edges(
+        deps: set[str],
+        mod_parts: list[str],
+        names: list[ast.alias],
+        *,
+        include_base: bool,
+    ) -> None:
+        if include_base:
+            hit = resolve(mod_parts)
+            if hit:
+                deps.add(hit)
+        for alias in names:
+            if alias.name == "*":
+                if not include_base:
+                    hit = resolve(mod_parts)
+                    if hit:
+                        deps.add(hit)
+                continue
+            child = resolve(mod_parts + [alias.name])
+            if child:
+                deps.add(child)
+
+    graph: dict[str, list[str]] = {}
+    for py_file in py_files:
+        rel = py_file.relative_to(gateway_root).as_posix()
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        parts = [p for p in rel[:-3].split("/") if p]
+        pkg_parts = parts[:-1]
+        deps: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    up = node.level - 1
+                    if up > len(pkg_parts):
+                        continue
+                    base = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
+                    if node.module:
+                        add_from_edges(
+                            deps,
+                            base + node.module.split("."),
+                            node.names,
+                            include_base=True,
+                        )
+                    else:
+                        add_from_edges(deps, base, node.names, include_base=False)
+                elif node.module == "gateway":
+                    add_from_edges(deps, [], node.names, include_base=True)
+                elif node.module and node.module.startswith("gateway."):
+                    add_from_edges(
+                        deps,
+                        node.module[len("gateway.") :].split("."),
+                        node.names,
+                        include_base=True,
+                    )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "gateway":
+                        hit = resolve([])
+                        if hit:
+                            deps.add(hit)
+                    elif alias.name.startswith("gateway."):
+                        hit = resolve(alias.name[len("gateway.") :].split("."))
+                        if hit:
+                            deps.add(hit)
+        deps.discard(rel)
+        graph[rel] = sorted(deps)
+    return graph
+
+
+def _find_import_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    """Return all directed cycles found via 3-color DFS (0=unvisited, 1=visiting, 2=done)."""
+    state: dict[str, int] = {node: 0 for node in graph}
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    def dfs(node: str) -> None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in graph.get(node, ()):
+            if nxt not in state:
+                continue
+            if state[nxt] == 1:
+                idx = stack.index(nxt)
+                cycles.append(stack[idx:] + [nxt])
+            elif state[nxt] == 0:
+                dfs(nxt)
+        stack.pop()
+        state[node] = 2
+
+    for mod in sorted(graph):
+        if state[mod] == 0:
+            dfs(mod)
+    return cycles
 
 
 class PublicPurityAndArchitectureTests(unittest.TestCase):
@@ -158,8 +254,7 @@ class PublicPurityAndArchitectureTests(unittest.TestCase):
         violations: list[str] = []
         for path in _iter_public_files():
             rel = path.relative_to(REPO_ROOT).as_posix()
-            if rel.startswith("tests/") and rel not in _V2_TEST_FILES:
-                # Legacy v1 redactor unit tests include synthetic email redaction fixtures.
+            if rel in _EMAIL_EXEMPT_TEST_FILES:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             for local_part, domain in _EMAIL_RE.findall(text):
@@ -171,103 +266,84 @@ class PublicPurityAndArchitectureTests(unittest.TestCase):
                 if d in ("docs.google.com", "google.com") and "noreply" in local_part.lower():
                     continue
                 violations.append(f"{rel}: {local_part}@{domain}")
-        self.assertEqual(violations, [], f"Unexpected email domain in public source/docs/v2 tests: {violations}")
+        self.assertEqual(violations, [], f"Unexpected email domain in public source/docs/tests: {violations}")
 
     def test_gateway_package_module_dag_is_strictly_acyclic(self) -> None:
-        gateway_root = REPO_ROOT / "gateway"
-        py_files = sorted(
-            p for p in gateway_root.rglob("*.py")
-            if not any(part in _SKIP_DIRS for part in p.parts)
-        )
-        known = {p.relative_to(gateway_root).as_posix() for p in py_files}
-
-        def resolve(parts: list[str]) -> str | None:
-            if not parts:
-                return "__init__.py" if "__init__.py" in known else None
-            for n in range(len(parts), 0, -1):
-                prefix = "/".join(parts[:n])
-                if f"{prefix}.py" in known:
-                    return f"{prefix}.py"
-                if f"{prefix}/__init__.py" in known:
-                    return f"{prefix}/__init__.py"
-            return None
-
-        graph: dict[str, list[str]] = {}
-        for py_file in py_files:
-            rel = py_file.relative_to(gateway_root).as_posix()
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
-            parts = [p for p in rel[:-3].split("/") if p]
-            pkg_parts = parts[:-1]
-            deps: set[str] = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    if node.level > 0:
-                        up = node.level - 1
-                        if up > len(pkg_parts):
-                            continue
-                        base = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
-                        if node.module:
-                            mod_parts = base + node.module.split(".")
-                            hit = resolve(mod_parts)
-                            if hit:
-                                deps.add(hit)
-                            else:
-                                for alias in node.names:
-                                    if alias.name != "*":
-                                        child = resolve(mod_parts + [alias.name])
-                                        if child:
-                                            deps.add(child)
-                        else:
-                            for alias in node.names:
-                                if alias.name != "*":
-                                    hit = resolve(base + [alias.name])
-                                    if hit:
-                                        deps.add(hit)
-                    elif node.module == "gateway":
-                        for alias in node.names:
-                            if alias.name != "*":
-                                hit = resolve([alias.name])
-                                if hit:
-                                    deps.add(hit)
-                    elif node.module and node.module.startswith("gateway."):
-                        hit = resolve(node.module[len("gateway.") :].split("."))
-                        if hit:
-                            deps.add(hit)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name.startswith("gateway."):
-                            hit = resolve(alias.name[len("gateway.") :].split("."))
-                            if hit:
-                                deps.add(hit)
-            deps.discard(rel)
-            graph[rel] = sorted(deps)
-
+        graph = _build_gateway_import_graph(REPO_ROOT / "gateway")
         self.assertGreaterEqual(len(graph), 40)
-
-        # Standard 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done)
-        state: dict[str, int] = {node: 0 for node in graph}
-        stack: list[str] = []
-        cycles: list[list[str]] = []
-
-        def dfs(node: str) -> None:
-            state[node] = 1
-            stack.append(node)
-            for nxt in graph.get(node, ()):
-                if nxt not in state:
-                    continue
-                if state[nxt] == 1:
-                    idx = stack.index(nxt)
-                    cycles.append(stack[idx:] + [nxt])
-                elif state[nxt] == 0:
-                    dfs(nxt)
-            stack.pop()
-            state[node] = 2
-
-        for mod in sorted(graph):
-            if state[mod] == 0:
-                dfs(mod)
-
+        cycles = _find_import_cycles(graph)
         self.assertEqual(cycles, [], f"Cyclic module imports detected in gateway/: {cycles}")
+
+    def test_import_cycle_detector_catches_all_cycle_shapes(self) -> None:
+        cases: list[tuple[str, dict[str, str], set[str]]] = [
+            (
+                "relative_from_pkg_import_submod",
+                {
+                    "__init__.py": "",
+                    "caller.py": "from .pkg import submod\n",
+                    "pkg/__init__.py": "",
+                    "pkg/submod.py": "from .. import caller\n",
+                },
+                {"caller.py", "pkg/submod.py"},
+            ),
+            (
+                "absolute_from_gateway_core_import_submod",
+                {
+                    "__init__.py": "",
+                    "caller.py": "from gateway.core import submod\n",
+                    "core/__init__.py": "",
+                    "core/submod.py": "from gateway import caller\n",
+                },
+                {"caller.py", "core/submod.py"},
+            ),
+            (
+                "bare_import_gateway",
+                {
+                    "__init__.py": "from gateway.helper import VALUE\n",
+                    "helper.py": "import gateway\nVALUE = 1\n",
+                },
+                {"__init__.py", "helper.py"},
+            ),
+            (
+                "direct_relative_cycle",
+                {
+                    "__init__.py": "",
+                    "alpha.py": "from . import beta\n",
+                    "beta.py": "from . import alpha\n",
+                },
+                {"alpha.py", "beta.py"},
+            ),
+        ]
+        for label, files, expected_nodes in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "gateway"
+                for rel_path, content in files.items():
+                    target = root / rel_path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                graph = _build_gateway_import_graph(root)
+                cycles = _find_import_cycles(graph)
+                self.assertTrue(cycles, f"Expected cycle for {label}, graph={graph}")
+                self.assertTrue(
+                    any(expected_nodes.issubset(set(cycle)) for cycle in cycles),
+                    f"Expected cycle covering {expected_nodes} for {label}, got {cycles}",
+                )
+
+        # Acyclic tree reports zero cycles.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "gateway"
+            for rel_path, content in {
+                "__init__.py": "from gateway.caller import run\n",
+                "caller.py": "from .pkg import submod\nfrom gateway.core import leaf\nrun = 1\n",
+                "pkg/__init__.py": "",
+                "pkg/submod.py": "from gateway.core import leaf\n",
+                "core/__init__.py": "",
+                "core/leaf.py": "VALUE = 1\n",
+            }.items():
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            self.assertEqual(_find_import_cycles(_build_gateway_import_graph(root)), [])
 
     def test_gateway_package_stdlib_only_runtime_imports(self) -> None:
         gateway_root = REPO_ROOT / "gateway"
