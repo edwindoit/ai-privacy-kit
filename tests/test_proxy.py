@@ -11941,11 +11941,14 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             diagnostics_rate_limit_max=4,
             diagnostics_rate_limit_window_s=60.0,
         )
+        example_issues_url = "https://github.com/example-org/ai-privacy-kit/issues"
         with PrivacyProxyServer(
             cfg,
             selftest_runner=_slow_selftest,
             doctor_runner=_fake_doctor,
-            bug_report_builder=build_safe_bug_report_payload,
+            bug_report_builder=lambda **kw: build_safe_bug_report_payload(
+                **kw, issues_base_url=example_issues_url
+            ),
         ) as srv:
             # Seed sensitive control settings to prove bug-report never leaks them.
             auth_hdrs = {
@@ -12062,7 +12065,7 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             self.assertIn("Privacy Shield Safe Bug Report", md)
             self.assertIn("`python-runtime`: `pass`", md)
             self.assertIn("`outbound_raw_and_encoded_leaks`: `pass`", md)
-            self.assertTrue(bug_obj["github_issue_url"].startswith("https://github.com/edwindoit/ai-privacy-kit/issues/new?"))
+            self.assertTrue(bug_obj["github_issue_url"].startswith(example_issues_url + "/new?"))
             for secret_val in (
                 "TopSecretProjectZeta",
                 "InternalCodenameOmega",
@@ -12092,6 +12095,127 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             self.assertEqual(st_5, 429)
             self.assertIn("retry-after", hdrs_5)
             self.assertEqual(json.loads(raw_5.decode("utf-8"))["error"]["code"], "rate_limited")
+
+    def test_diagnostics_api_scrubs_custom_mapping_runners_and_untrusted_dashboard_strips_lists(self) -> None:
+        spaced_path = "/" + "Users/alice/Projects/Second brain/secrets.json"
+
+        def _leaky_selftest() -> dict[str, Any]:
+            return {
+                "ok": True,
+                "passed": 1,
+                "failed": 0,
+                "total_checks": 1,
+                "duration_ms": 4.2,
+                "checks": [
+                    {
+                        "id": "leak-test",
+                        "status": "pass",
+                        "category": "selftest",
+                        "summary": f"Saw 100.64.10.20, 192.168.1.50, node.example-net.ts.net, and {spaced_path}",
+                        "detail": "RAW_DETAIL_SHOULD_BE_DROPPED",
+                    }
+                ],
+            }
+
+        def _leaky_doctor(*, state_dir: Any = None) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "passed": 1,
+                "warn": 0,
+                "skipped": 0,
+                "failed": 0,
+                "total_checks": 1,
+                "duration_ms": 6.1,
+                "checks": [
+                    {
+                        "id": "host-leak",
+                        "status": "pass",
+                        "category": "host",
+                        "summary": f"Host my-macbook at https://internal.corp.example/v1 read {spaced_path}",
+                        "detail": "RAW_DOCTOR_DETAIL",
+                    }
+                ],
+            }
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "scrub_audit.jsonl",
+            control_settings_path=self.root / "scrub_ctrl.json",
+        )
+        with (
+            mock.patch("platform.node", return_value="my-macbook.local"),
+            PrivacyProxyServer(
+                cfg,
+                selftest_runner=_leaky_selftest,
+                doctor_runner=_leaky_doctor,
+            ) as srv,
+        ):
+            auth_hdrs = {
+                "X-Privacy-Control-Token": srv.control_token,
+                "Content-Type": "application/json",
+            }
+            # 1. Custom Mapping runners MUST still pass through sanitize_*_report_for_api
+            st_s, _, raw_s = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/diagnostics/selftest", headers=auth_hdrs
+            )
+            self.assertEqual(st_s, 200)
+            s_text = raw_s.decode("utf-8")
+            for forbidden in ("100.64.10.20", "192.168.1.50", "node.example-net.ts.net", "Second brain", "brain/secrets.json", "RAW_DETAIL_SHOULD_BE_DROPPED"):
+                self.assertNotIn(forbidden, s_text)
+
+            st_d, _, raw_d = _http_raw_request(
+                "127.0.0.1", srv.port, "POST", "/v1/diagnostics/doctor", headers=auth_hdrs
+            )
+            self.assertEqual(st_d, 200)
+            d_text = raw_d.decode("utf-8")
+            for forbidden in ("my-macbook", "internal.corp.example", "Second brain", "brain/secrets.json", "RAW_DOCTOR_DETAIL"):
+                self.assertNotIn(forbidden, d_text)
+
+            # 2. Configure sensitive domain/app lists + newmean_pii_enabled=False
+            st_cfg, _, _ = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=auth_hdrs,
+                body=json.dumps(
+                    {
+                        "browser_blocked_domains": ["secret-bank.example"],
+                        "desktop_blocked_apps": ["PrivateVaultApp"],
+                        "browser_allowed_domains": ["intranet-portal.example"],
+                        "desktop_allowed_apps": ["CustomWorkApp"],
+                        "newmean_pii_enabled": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_cfg, 200)
+            # Verify AirlockConfig on proxy session store reflects newmean_pii_enabled=False
+            sess, _ = srv._state.sessions.get_or_create("check-newmean-off")
+            self.assertFalse(sess.config.newmean_pii_enabled)
+
+            # 3. Funnel & untrusted X-Forwarded-For GET / and GET /dashboard MUST strip all 4 lists
+            for untrusted_hdrs in (
+                {"Tailscale-Funnel-Request": "?1"},
+                {"X-Forwarded-For": "203.0.113.5"},
+            ):
+                for ui_path in ("/", "/dashboard"):
+                    st_ui, _, raw_ui = _http_raw_request(
+                        "127.0.0.1", srv.port, "GET", ui_path, headers=untrusted_hdrs
+                    )
+                    self.assertEqual(st_ui, 200)
+                    html_doc = raw_ui.decode("utf-8")
+                    for secret_entry in (
+                        "secret-bank.example",
+                        "PrivateVaultApp",
+                        "intranet-portal.example",
+                        "CustomWorkApp",
+                    ):
+                        self.assertNotIn(
+                            secret_entry,
+                            html_doc,
+                            f"Untrusted {ui_path} ({untrusted_hdrs}) leaked {secret_entry!r}",
+                        )
 
 
 if __name__ == "__main__":

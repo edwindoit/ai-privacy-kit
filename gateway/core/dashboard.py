@@ -1383,7 +1383,16 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
             k_low = k.strip().lower()
             if k_low in _EXPORT_STRIPPED_SECRET_KEYS or k_low in _EXPORT_STRIPPED_LIVE_KEYS:
                 continue
-            if k_low in ("custom_strip_terms", "mirror_strict_allowlist", "mirror_strict_additions", "strict_excluded_files"):
+            if k_low in (
+                "custom_strip_terms",
+                "mirror_strict_allowlist",
+                "mirror_strict_additions",
+                "strict_excluded_files",
+                "browser_blocked_domains",
+                "desktop_blocked_apps",
+                "browser_allowed_domains",
+                "desktop_allowed_apps",
+            ):
                 out[k] = []
                 continue
             if k_low == "strict_reasons":

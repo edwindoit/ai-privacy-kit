@@ -271,6 +271,8 @@ def register_default_diagnostics_runners(
     selftest_runner: Callable[[], Any] | None = None,
     doctor_runner: Callable[..., Any] | None = None,
     bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
+    selftest_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
+    doctor_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
 ) -> None:
     """Register default diagnostics callables without introducing a proxy -> diagnostics import cycle."""
     with _DEFAULT_DIAGNOSTICS_LOCK:
@@ -280,6 +282,10 @@ def register_default_diagnostics_runners(
             _DEFAULT_DIAGNOSTICS_RUNNERS["doctor"] = doctor_runner
         if bug_report_builder is not None:
             _DEFAULT_DIAGNOSTICS_RUNNERS["bug_report"] = bug_report_builder
+        if selftest_sanitizer is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["selftest_sanitizer"] = selftest_sanitizer
+        if doctor_sanitizer is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["doctor_sanitizer"] = doctor_sanitizer
 _DEFAULT_BROWSER_INSTALL_COMMAND = "npm install -g playwright && playwright install chromium"
 _DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
 _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
@@ -8570,138 +8576,69 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._state.mirrors_root.parent
         return None
 
-    @staticmethod
-    def _coerce_selftest_payload(raw_res: Any) -> dict[str, Any]:
-        if isinstance(raw_res, Mapping):
-            return dict(raw_res)
-        if hasattr(raw_res, "to_dict") and callable(raw_res.to_dict):
-            data = raw_res.to_dict()
-            checks = list(data.get("checks") or ())
-            passed = sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "pass")
-            failed = int(data.get("failed_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "fail")))
-            return {
-                "ok": bool(data.get("ok", failed == 0)),
-                "schema_version": str(data.get("schema_version") or "privacy_selftest.v1"),
-                "passed": passed,
-                "failed": failed,
-                "total_checks": len(checks),
-                "duration_ms": round(float(data.get("duration_ms", 0.0)), 2),
-                "checks": [
-                    {
-                        "id": str(c.get("id") or ""),
-                        "status": str(c.get("status") or ""),
-                        "category": str(c.get("category") or "selftest"),
-                        "summary": sanitize_audit_text(str(c.get("summary") or ""), max_length=200),
-                    }
-                    for c in checks
-                    if isinstance(c, Mapping)
-                ],
-            }
-        raise ValueError("Unsupported selftest runner result.")
+    def _sanitize_diagnostics_result(self, sanitizer_name: str, raw_res: Any) -> dict[str, Any]:
+        sanitizer = self._resolve_diagnostics_runner(sanitizer_name)
+        if sanitizer is None:
+            raise RuntimeError(f"Diagnostics sanitizer {sanitizer_name!r} is unavailable.")
+        sanitized = sanitizer(raw_res)
+        if not isinstance(sanitized, dict):
+            raise ValueError(f"Diagnostics sanitizer {sanitizer_name!r} returned an invalid payload.")
+        return sanitized
 
-    def _coerce_doctor_payload(self, raw_res: Any) -> dict[str, Any]:
-        if isinstance(raw_res, Mapping):
-            return dict(raw_res)
-        if hasattr(raw_res, "to_dict") and callable(raw_res.to_dict):
-            data = raw_res.to_dict()
-            checks = list(data.get("checks") or ())
-            passed = sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "pass")
-            warn = int(data.get("warn_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "warn")))
-            skipped = int(data.get("skipped_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "skipped")))
-            failed = int(data.get("failed_count", sum(1 for c in checks if isinstance(c, Mapping) and c.get("status") == "fail")))
-            return {
-                "ok": bool(data.get("ok", failed == 0)),
-                "schema_version": str(data.get("schema_version") or "privacy_doctor.v1"),
-                "passed": passed,
-                "warn": warn,
-                "skipped": skipped,
-                "failed": failed,
-                "total_checks": len(checks),
-                "duration_ms": round(float(data.get("duration_ms", 0.0)), 2),
-                "checks": [
-                    {
-                        "id": str(c.get("id") or ""),
-                        "status": str(c.get("status") or ""),
-                        "category": str(c.get("category") or "host"),
-                        "summary": self._scrub_activity_field(str(c.get("summary") or ""), max_length=200),
-                    }
-                    for c in checks
-                    if isinstance(c, Mapping)
-                ],
-            }
-        raise ValueError("Unsupported doctor runner result.")
+    def _run_diagnostics_endpoint(
+        self,
+        *,
+        runner_name: str,
+        error_code: str,
+        execute: Callable[[Callable[..., Any]], dict[str, Any]],
+    ) -> None:
+        runner = self._resolve_diagnostics_runner(runner_name)
+        if runner is None:
+            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
+            return
+        if not self._state.diagnostics_lock.acquire(blocking=False):
+            self._send_json(409, {"ok": False, "error": "already_running"})
+            return
+        try:
+            self._enforce_diagnostics_rate_limit()
+            payload = execute(runner)
+            self._send_json(200, payload)
+        except _HttpRequestError:
+            raise
+        except Exception as exc:
+            self._send_json(
+                500,
+                {
+                    "ok": False,
+                    "error": error_code,
+                    "message": self._scrub_warning(exc),
+                },
+            )
+        finally:
+            try:
+                self._state.diagnostics_lock.release()
+            except RuntimeError:
+                pass
 
     def _handle_post_diagnostics_selftest(self) -> None:
-        runner = self._resolve_diagnostics_runner("selftest")
-        if runner is None:
-            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
-            return
-        if not self._state.diagnostics_lock.acquire(blocking=False):
-            self._send_json(409, {"ok": False, "error": "already_running"})
-            return
-        try:
-            self._enforce_diagnostics_rate_limit()
-            raw_res = runner()
-            payload = self._coerce_selftest_payload(raw_res)
-            self._send_json(200, payload)
-        except _HttpRequestError:
-            raise
-        except Exception as exc:
-            self._send_json(
-                500,
-                {
-                    "ok": False,
-                    "error": "selftest_failed",
-                    "message": self._scrub_warning(exc),
-                },
-            )
-        finally:
-            try:
-                self._state.diagnostics_lock.release()
-            except RuntimeError:
-                pass
+        self._run_diagnostics_endpoint(
+            runner_name="selftest",
+            error_code="selftest_failed",
+            execute=lambda runner: self._sanitize_diagnostics_result("selftest_sanitizer", runner()),
+        )
 
     def _handle_post_diagnostics_doctor(self) -> None:
-        runner = self._resolve_diagnostics_runner("doctor")
-        if runner is None:
-            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
-            return
-        if not self._state.diagnostics_lock.acquire(blocking=False):
-            self._send_json(409, {"ok": False, "error": "already_running"})
-            return
-        try:
-            self._enforce_diagnostics_rate_limit()
-            state_dir = self._resolve_diagnostics_state_dir()
-            raw_res = runner(state_dir=state_dir)
-            payload = self._coerce_doctor_payload(raw_res)
-            self._send_json(200, payload)
-        except _HttpRequestError:
-            raise
-        except Exception as exc:
-            self._send_json(
-                500,
-                {
-                    "ok": False,
-                    "error": "doctor_failed",
-                    "message": self._scrub_warning(exc),
-                },
-            )
-        finally:
-            try:
-                self._state.diagnostics_lock.release()
-            except RuntimeError:
-                pass
+        self._run_diagnostics_endpoint(
+            runner_name="doctor",
+            error_code="doctor_failed",
+            execute=lambda runner: self._sanitize_diagnostics_result(
+                "doctor_sanitizer",
+                runner(state_dir=self._resolve_diagnostics_state_dir()),
+            ),
+        )
 
     def _handle_post_diagnostics_bug_report(self) -> None:
-        builder = self._resolve_diagnostics_runner("bug_report")
-        if builder is None:
-            self._send_json(503, {"ok": False, "error": "diagnostics_unavailable"})
-            return
-        if not self._state.diagnostics_lock.acquire(blocking=False):
-            self._send_json(409, {"ok": False, "error": "already_running"})
-            return
-        try:
-            self._enforce_diagnostics_rate_limit()
+        def _exec_bug_report(builder: Callable[..., Any]) -> dict[str, Any]:
             doc_runner = self._resolve_diagnostics_runner("doctor")
             st_runner = self._resolve_diagnostics_runner("selftest")
             state_dir = self._resolve_diagnostics_state_dir()
@@ -8715,30 +8652,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             if not isinstance(raw_payload, Mapping) or not isinstance(raw_payload.get("markdown"), str):
                 raise ValueError("Invalid bug report payload.")
-            self._send_json(
-                200,
-                {
-                    "ok": bool(raw_payload.get("ok", True)),
-                    "markdown": str(raw_payload["markdown"]),
-                    "github_issue_url": str(raw_payload.get("github_issue_url") or ""),
-                },
-            )
-        except _HttpRequestError:
-            raise
-        except Exception as exc:
-            self._send_json(
-                500,
-                {
-                    "ok": False,
-                    "error": "bug_report_failed",
-                    "message": self._scrub_warning(exc),
-                },
-            )
-        finally:
-            try:
-                self._state.diagnostics_lock.release()
-            except RuntimeError:
-                pass
+            return {
+                "ok": bool(raw_payload.get("ok", True)),
+                "markdown": str(raw_payload["markdown"]),
+                "github_issue_url": str(raw_payload.get("github_issue_url") or ""),
+            }
+
+        self._run_diagnostics_endpoint(
+            runner_name="bug_report",
+            error_code="bug_report_failed",
+            execute=_exec_bug_report,
+        )
 
     def _handle_post_gliner_run(self) -> None:
         run_fn = self._state.gliner_run_fn

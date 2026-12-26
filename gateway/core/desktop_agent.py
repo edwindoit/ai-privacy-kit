@@ -1401,6 +1401,7 @@ def parse_and_validate_desktop_act_args(
     *,
     desktop_control_mode: str,
     desktop_allowed_apps: Sequence[str] = (),
+    desktop_blocked_apps: Sequence[str] = (),
     lane_validator: Callable[[str | None], Any] | None = None,
     inspect_block_error_code: str = "disabled_by_policy",
 ) -> DesktopActArgsValidationResult:
@@ -1724,6 +1725,30 @@ def parse_and_validate_desktop_act_args(
                 execution_lane=str(getattr(lane_dec, "lane", "")),
                 handoff_tool=handoff_t,
             )
+
+    # Enforce user-configured desktop_blocked_apps across canonical app identities.
+    if app_val is not None and desktop_blocked_apps:
+        target_idents = set(extract_desktop_app_target_identity(app_val))
+        target_compacts = {
+            c for ident in target_idents if (c := re.sub(r"[\s._-]+", "", ident))
+        }
+        for blocked_entry in desktop_blocked_apps:
+            b_idents = extract_desktop_app_target_identity(blocked_entry)
+            if not b_idents:
+                continue
+            b_cand = b_idents[0]
+            b_compact = re.sub(r"[\s._-]+", "", b_cand)
+            if b_cand in target_idents or (b_compact and b_compact in target_compacts):
+                return DesktopActArgsValidationResult(
+                    ok=False,
+                    error_code="disabled_by_policy",
+                    reason_code="desktop_app_blocked",
+                    message=(
+                        f"App {sanitize_audit_text(app_val, max_length=64)!r} is blocked "
+                        "by desktop_blocked_apps."
+                    ),
+                    remediation="Choose an application not listed in desktop_blocked_apps.",
+                )
 
     # Validate resolved app/bundle against desktop_allowed_apps & validate_desktop_app.
     raw_allow_entries = tuple(

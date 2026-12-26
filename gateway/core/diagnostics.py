@@ -44,6 +44,7 @@ import getpass
 import http.client
 import importlib.metadata
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -76,6 +77,27 @@ from .control_center import (
     ControlCenterSettings,
     ControlCenterStore,
     LOCAL_TEE_PROXY_PROVIDERS,
+    MAX_SANDBOX_MAX_WALL_SECONDS,
+    MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    MIN_SANDBOX_MAX_WALL_SECONDS,
+    MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    VALID_BROWSER_DESKTOP_ACCESS_MODES,
+    VALID_BROWSER_INTERACTION_MODES,
+    VALID_COMMS_PERSONAL_MODES,
+    VALID_DEFAULT_ENGINES,
+    VALID_DESKTOP_CONTROL_MODES,
+    VALID_EXECUTION_LANES,
+    VALID_IMAGE_POLICY_MODES,
+    VALID_MIRROR_MODES,
+    VALID_PRIVATE_FILES_MODES,
+    VALID_RECONCILER_REVIEW_MODES,
+    VALID_SANDBOX_ACTION_APPROVALS,
+    VALID_SANDBOX_EDIT_APPROVALS,
+    VALID_SANDBOX_GIT_MODES,
+    VALID_SANDBOX_HARNESS_MODES,
+    VALID_TEE_PROVIDERS,
+    VALID_WEB_SEARCH_BACKENDS,
+    VALID_WEB_SEARCH_POLICY_MODES,
     normalize_local_tee_proxy_endpoint,
     tee_proxy_startup_hint,
 )
@@ -3265,18 +3287,38 @@ def _run_wall3_sandbox_probes(
 # Sanitized Diagnostics API Payloads & Safe Bug Report Builder
 # ---------------------------------------------------------------------------
 
-BUG_REPORT_GITHUB_NEW_ISSUE_URL = "https://github.com/edwindoit/ai-privacy-kit/issues/new"
 MAX_BUG_REPORT_ISSUE_URL_CHARS = 3500
 
 _SAFE_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_SAFE_ENUM_VALUE_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 _SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z._+-]{1,32}$")
+_TAILSCALE_V4_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_TAILSCALE_V6_NET = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+_PRIVATE_V4_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+)
+_URL_AUTHORITY_RE = re.compile(
+    r"\b(https?|wss?)://((?:[^/\s'\"`<>|),;@\[]+@)?(?:\[[0-9A-Fa-f:.]+\]|[^/\s'\"`<>|),;:\[\]]+)(?::\d{1,5})?)",
+    re.IGNORECASE,
+)
+_IPV4_CANDIDATE_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
+_TAILSCALE_V6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Fa-f:])(fd7a:115c:a1e0:[0-9A-Fa-f:]+)(?![0-9A-Fa-f:])",
+    re.IGNORECASE,
+)
+_PRIVATE_HOST_SUFFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:ts\.net|local)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+# Match space-containing local home/volume paths up to newline/quote/bracket/punctuation terminator.
 _HOME_PATH_SCRUB_RE = re.compile(
-    r"(?:/(?:Users|home)/[^\s'\"`<>|),;]+|[A-Za-z]:\\Users\\[^\s'\"`<>|),;]+)",
+    r"(?:(?:/(?:Users|home|Volumes)/|[A-Za-z]:\\Users\\|~/)[^\r\n'\"`<>|()\[\]{},;:!?]+)",
     re.IGNORECASE,
 )
 _GENERIC_ABS_PATH_SCRUB_RE = re.compile(
-    r"(?:~\/[^\s'\"`<>|),;]+|(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]*)"
+    r"(?<![A-Za-z0-9_:/\]])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]*"
 )
 _BUG_REPORT_SAFE_SETTINGS_KEYS: tuple[str, ...] = (
     "default_engine",
@@ -3314,7 +3356,85 @@ _BUG_REPORT_SAFE_SETTINGS_KEYS: tuple[str, ...] = (
     "gliner_auto_learn_enabled",
     "newmean_pii_enabled",
 )
+_BUG_REPORT_BOOL_KEYS: frozenset[str] = frozenset({
+    "mask_third_party_details",
+    "schema_exec_alias_columns",
+    "lockdown",
+    "mirror_auto_onboard_projects",
+    "encrypt_pseudonym_maps",
+    "sandbox_allow_edits",
+    "sandbox_allow_exec",
+    "sandbox_allow_subagents",
+    "sandbox_prefer_deterministic_tables",
+    "sandbox_preflight_approval",
+    "sandbox_inherit_workspace_rules",
+    "enable_ocr_fallback",
+    "gliner_auto_learn_enabled",
+    "newmean_pii_enabled",
+})
+_BUG_REPORT_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "sandbox_subagent_max_parallel": (MIN_SANDBOX_SUBAGENT_MAX_PARALLEL, MAX_SANDBOX_SUBAGENT_MAX_PARALLEL),
+    "sandbox_max_turns": (2, 16),
+    "sandbox_max_wall_seconds": (MIN_SANDBOX_MAX_WALL_SECONDS, MAX_SANDBOX_MAX_WALL_SECONDS),
+}
+_BUG_REPORT_ENUM_ALLOWED: dict[str, frozenset[str]] = {
+    "default_engine": frozenset(VALID_DEFAULT_ENGINES),
+    "private_files_mode": frozenset(VALID_PRIVATE_FILES_MODES),
+    "execution_lane": frozenset(VALID_EXECUTION_LANES),
+    "tee_provider": frozenset(VALID_TEE_PROVIDERS),
+    "mirror_mode": frozenset(VALID_MIRROR_MODES),
+    "reconciler_review_mode": frozenset(VALID_RECONCILER_REVIEW_MODES),
+    "sandbox_edit_approval": frozenset(VALID_SANDBOX_EDIT_APPROVALS),
+    "sandbox_git_mode": frozenset(VALID_SANDBOX_GIT_MODES),
+    "sandbox_action_approval": frozenset(VALID_SANDBOX_ACTION_APPROVALS),
+    "sandbox_harness_mode": frozenset(VALID_SANDBOX_HARNESS_MODES),
+    "comms_personal_mode": frozenset(VALID_COMMS_PERSONAL_MODES),
+    "image_policy_mode": frozenset(VALID_IMAGE_POLICY_MODES),
+    "web_search_policy_mode": frozenset(VALID_WEB_SEARCH_POLICY_MODES),
+    "web_search_backend": frozenset(VALID_WEB_SEARCH_BACKENDS),
+    "browser_interaction_mode": frozenset(VALID_BROWSER_INTERACTION_MODES),
+    "browser_desktop_access_mode": frozenset(VALID_BROWSER_DESKTOP_ACCESS_MODES),
+    "desktop_control_mode": frozenset(VALID_DESKTOP_CONTROL_MODES),
+}
 _VALID_DIAG_STATUSES: frozenset[str] = frozenset({"pass", "fail", "warn", "info", "skipped"})
+
+
+def resolve_bug_report_issues_url(issues_base_url: str | None = None) -> str:
+    """Resolve the GitHub new-issue URL dynamically from package metadata or an explicit override.
+
+    Reads `Project-URL` entries from `importlib.metadata.metadata("ai-privacy-kit")` for the
+    `Issues` URL and appends `/new` if needed; returns `""` when not installed or unavailable.
+    """
+    raw_url = ""
+    if issues_base_url is not None:
+        if not isinstance(issues_base_url, str):
+            return ""
+        raw_url = issues_base_url.strip()
+    else:
+        try:
+            meta = importlib.metadata.metadata("ai-privacy-kit")
+            project_urls = meta.get_all("Project-URL") or ()
+        except Exception:
+            project_urls = ()
+        for entry in project_urls:
+            if not isinstance(entry, str) or "," not in entry:
+                continue
+            label, candidate = entry.split(",", 1)
+            if label.strip().lower() == "issues":
+                raw_url = candidate.strip()
+                break
+    if not raw_url:
+        return ""
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return ""
+    cleaned = raw_url.rstrip("/")
+    if not cleaned.endswith("/new"):
+        cleaned = cleaned + "/new"
+    return cleaned
+
+
+BUG_REPORT_GITHUB_NEW_ISSUE_URL: str = resolve_bug_report_issues_url()
 
 
 def _get_privacy_shield_version(explicit_version: str | None = None) -> str:
@@ -3331,45 +3451,161 @@ def _get_privacy_shield_version(explicit_version: str | None = None) -> str:
     return "0.2.0"
 
 
-def _collect_host_identifiers_to_scrub() -> tuple[str, ...]:
-    vals: list[str] = []
+def _collect_host_identifiers_to_scrub() -> tuple[tuple[str, str], ...]:
+    """Return `(identifier, kind)` pairs sorted longest-first for host/user/path scrubbing."""
+    items: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(val: str, kind: str) -> None:
+        key = (val.lower(), kind)
+        if val and key not in seen:
+            seen.add(key)
+            items.append((val, kind))
+
     try:
         home_p = Path.home()
         for cand in (str(home_p), os.path.realpath(str(home_p))):
-            if cand and cand != "/" and cand not in vals:
-                vals.append(cand)
-        if home_p.name and len(home_p.name) >= 3 and home_p.name not in vals:
-            vals.append(home_p.name)
+            if cand and cand != "/":
+                _add(cand, "path")
+        if home_p.name and len(home_p.name) >= 3:
+            _add(home_p.name, "user")
     except Exception:
         pass
     try:
         user = getpass.getuser()
-        if user and len(user) >= 3 and user not in vals:
-            vals.append(user)
+        if user and len(user) >= 3:
+            _add(user, "user")
     except Exception:
         pass
     try:
-        node = platform.node()
-        if node and len(node) >= 3 and node not in vals:
-            vals.append(node)
+        node = platform.node().strip()
+        if node and len(node) >= 3:
+            _add(node, "host")
+        short_node = node.split(".", 1)[0].strip() if node else ""
+        if short_node and len(short_node) >= 3:
+            _add(short_node, "host")
     except Exception:
         pass
-    # Longest strings first so full paths are replaced before shorter username substrings.
-    vals.sort(key=len, reverse=True)
-    return tuple(vals)
+    items.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return tuple(items)
+
+
+def _classify_url_host_redaction(bare_host: str) -> str | None:
+    """Return redaction token for a non-loopback URL host, or None if strictly loopback."""
+    host = bare_host.strip().lower().rstrip(".")
+    if not host:
+        return "[HOST_REDACTED]"
+    if host == "localhost":
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host.endswith(".ts.net") or host.endswith(".local"):
+            return "[PRIVATE_HOST_REDACTED]"
+        return "[HOST_REDACTED]"
+    if ip.is_loopback:
+        return None
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in _TAILSCALE_V4_NET:
+            return "[TAILSCALE_IP_REDACTED]"
+        if any(ip in net for net in _PRIVATE_V4_NETS):
+            return "[PRIVATE_IP_REDACTED]"
+        return "[HOST_REDACTED]"
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _TAILSCALE_V6_NET:
+            return "[TAILSCALE_IP_REDACTED]"
+        if ip.is_private or ip.is_link_local:
+            return "[PRIVATE_IP_REDACTED]"
+        return "[HOST_REDACTED]"
+    return "[HOST_REDACTED]"
+
+
+def _scrub_url_authority_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    authority = match.group(2)
+    has_userinfo = "@" in authority
+    hostport = authority.rsplit("@", 1)[1] if has_userinfo else authority
+    port_part = ""
+    if hostport.startswith("["):
+        end_br = hostport.find("]")
+        if end_br != -1:
+            bare_host = hostport[1:end_br]
+            host_display = hostport[: end_br + 1]
+            port_part = hostport[end_br + 1 :]
+        else:
+            bare_host = hostport
+            host_display = hostport
+    elif ":" in hostport:
+        bare_host, raw_port = hostport.rsplit(":", 1)
+        host_display = bare_host
+        port_part = f":{raw_port}" if raw_port else ""
+    else:
+        bare_host = hostport
+        host_display = hostport
+
+    redaction = _classify_url_host_redaction(bare_host)
+    if redaction is None:
+        if has_userinfo:
+            return f"{scheme}://[USER_REDACTED]@{host_display}{port_part}"
+        return match.group(0)
+    return f"{scheme}://{redaction}{port_part}"
+
+
+def _scrub_ipv4_match(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    try:
+        ip = ipaddress.IPv4Address(raw)
+    except ValueError:
+        return raw
+    if ip in _TAILSCALE_V4_NET:
+        return "[TAILSCALE_IP_REDACTED]"
+    if any(ip in net for net in _PRIVATE_V4_NETS):
+        return "[PRIVATE_IP_REDACTED]"
+    return raw
+
+
+def _scrub_tailscale_v6_match(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    try:
+        ip = ipaddress.IPv6Address(raw)
+    except ValueError:
+        return "[TAILSCALE_IP_REDACTED]"
+    if ip in _TAILSCALE_V6_NET:
+        return "[TAILSCALE_IP_REDACTED]"
+    return raw
+
+
+def _scrub_local_path_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    trailing = ""
+    while raw and raw[-1] in " \t.":
+        trailing = raw[-1] + trailing
+        raw = raw[:-1]
+    return "[LOCAL_PATH_REDACTED]" + trailing
 
 
 def _scrub_host_text(text: str, *, max_length: int = 240) -> str:
     if not text:
         return ""
     cleaned = str(text)
-    cleaned = _HOME_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", cleaned)
+    cleaned = _URL_AUTHORITY_RE.sub(_scrub_url_authority_match, cleaned)
+    cleaned = _HOME_PATH_SCRUB_RE.sub(_scrub_local_path_match, cleaned)
     cleaned = _GENERIC_ABS_PATH_SCRUB_RE.sub("[LOCAL_PATH_REDACTED]", cleaned)
-    for ident in _collect_host_identifiers_to_scrub():
+    cleaned = _TAILSCALE_V6_CANDIDATE_RE.sub(_scrub_tailscale_v6_match, cleaned)
+    cleaned = _IPV4_CANDIDATE_RE.sub(_scrub_ipv4_match, cleaned)
+    cleaned = _PRIVATE_HOST_SUFFIX_RE.sub("[PRIVATE_HOST_REDACTED]", cleaned)
+    for ident, kind in _collect_host_identifiers_to_scrub():
         if not ident:
             continue
-        if "/" in ident or "\\" in ident:
+        if kind == "path" or "/" in ident or "\\" in ident:
             cleaned = cleaned.replace(ident, "[LOCAL_PATH_REDACTED]")
+        elif kind == "host":
+            cleaned = re.sub(
+                rf"(?<![A-Za-z0-9_-]){re.escape(ident)}(?![A-Za-z0-9_-])",
+                "[HOST_REDACTED]",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
         else:
             cleaned = re.sub(
                 rf"(?<![A-Za-z0-9_]){re.escape(ident)}(?![A-Za-z0-9_])",
@@ -3381,49 +3617,149 @@ def _scrub_host_text(text: str, *, max_length: int = 240) -> str:
     return sanitize_audit_text(cleaned, max_length=max_length)
 
 
-def sanitize_selftest_report_for_api(report: SelftestReport) -> dict[str, Any]:
-    """Return a compact, host-path-free JSON dict for `POST /v1/diagnostics/selftest`."""
-    passed = sum(1 for c in report.checks if c.status == "pass")
-    return {
-        "ok": bool(report.ok),
-        "schema_version": report.schema_version,
-        "passed": passed,
-        "failed": int(report.failed_count),
-        "total_checks": len(report.checks),
-        "duration_ms": round(float(report.duration_ms), 2),
-        "checks": [
+def _extract_sanitized_api_checks(
+    raw_checks: Sequence[Any],
+    *,
+    default_category: str,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for chk in raw_checks:
+        if isinstance(chk, DiagnosticCheck):
+            cid = chk.id
+            status = chk.status
+            category = chk.category
+            summary = chk.summary
+        elif isinstance(chk, Mapping):
+            cid = str(chk.get("id") or "").strip()
+            status = str(chk.get("status") or "").strip().lower()
+            category = str(chk.get("category") or default_category).strip() or default_category
+            summary = str(chk.get("summary") or "")
+        else:
+            continue
+        out.append(
             {
-                "id": c.id,
-                "status": c.status,
-                "category": c.category,
-                "summary": _scrub_host_text(c.summary, max_length=200),
+                "id": sanitize_audit_text(cid, max_length=64),
+                "status": status if status in _VALID_DIAG_STATUSES else "info",
+                "category": sanitize_audit_text(category, max_length=32) or default_category,
+                "summary": _scrub_host_text(summary, max_length=200),
             }
-            for c in report.checks
-        ],
+        )
+    return out
+
+
+def _coerce_nonneg_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return fallback
+    return max(0, value)
+
+
+def sanitize_selftest_report_for_api(report: SelftestReport | Mapping[str, Any]) -> dict[str, Any]:
+    """Return a compact, host-path- and network-scrubbed JSON dict for `POST /v1/diagnostics/selftest`."""
+    if isinstance(report, SelftestReport):
+        checks = _extract_sanitized_api_checks(report.checks, default_category="selftest")
+        passed = sum(1 for c in report.checks if c.status == "pass")
+        return {
+            "ok": bool(report.ok),
+            "schema_version": report.schema_version,
+            "passed": passed,
+            "failed": int(report.failed_count),
+            "total_checks": len(checks),
+            "duration_ms": round(float(report.duration_ms), 2),
+            "checks": checks,
+        }
+    if isinstance(report, Mapping):
+        data = report
+    elif hasattr(report, "to_dict") and callable(report.to_dict):
+        data = report.to_dict()
+        if not isinstance(data, Mapping):
+            raise ValueError("Unsupported selftest runner result.")
+    else:
+        raise ValueError("Unsupported selftest runner result.")
+
+    raw_checks = data.get("checks") or ()
+    checks = _extract_sanitized_api_checks(
+        raw_checks if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes)) else (),
+        default_category="selftest",
+    )
+    computed_passed = sum(1 for c in checks if c["status"] == "pass")
+    computed_failed = sum(1 for c in checks if c["status"] == "fail")
+    passed = _coerce_nonneg_int(data.get("passed"), computed_passed)
+    failed = _coerce_nonneg_int(data.get("failed", data.get("failed_count")), computed_failed)
+    total_checks = _coerce_nonneg_int(data.get("total_checks"), len(checks))
+    schema_ver = sanitize_audit_text(str(data.get("schema_version") or SELFTEST_SCHEMA_VERSION), max_length=48) or SELFTEST_SCHEMA_VERSION
+    try:
+        dur = round(float(data.get("duration_ms", 0.0)), 2)
+        if not math.isfinite(dur) or dur < 0.0:
+            dur = 0.0
+    except (TypeError, ValueError):
+        dur = 0.0
+    return {
+        "ok": bool(data.get("ok", failed == 0)),
+        "schema_version": schema_ver,
+        "passed": passed,
+        "failed": failed,
+        "total_checks": total_checks,
+        "duration_ms": dur,
+        "checks": checks,
     }
 
 
-def sanitize_doctor_report_for_api(report: DoctorReport) -> dict[str, Any]:
-    """Return a compact, host-path- and username-free JSON dict for `POST /v1/diagnostics/doctor`."""
-    passed = sum(1 for c in report.checks if c.status == "pass")
+def sanitize_doctor_report_for_api(report: DoctorReport | Mapping[str, Any]) -> dict[str, Any]:
+    """Return a compact, host-path-, hostname-, and network-scrubbed JSON dict for `POST /v1/diagnostics/doctor`."""
+    if isinstance(report, DoctorReport):
+        checks = _extract_sanitized_api_checks(report.checks, default_category="host")
+        passed = sum(1 for c in report.checks if c.status == "pass")
+        return {
+            "ok": bool(report.ok),
+            "schema_version": report.schema_version,
+            "passed": passed,
+            "warn": int(report.warn_count),
+            "skipped": int(report.skipped_count),
+            "failed": int(report.failed_count),
+            "total_checks": len(checks),
+            "duration_ms": round(float(report.duration_ms), 2),
+            "checks": checks,
+        }
+    if isinstance(report, Mapping):
+        data = report
+    elif hasattr(report, "to_dict") and callable(report.to_dict):
+        data = report.to_dict()
+        if not isinstance(data, Mapping):
+            raise ValueError("Unsupported doctor runner result.")
+    else:
+        raise ValueError("Unsupported doctor runner result.")
+
+    raw_checks = data.get("checks") or ()
+    checks = _extract_sanitized_api_checks(
+        raw_checks if isinstance(raw_checks, Sequence) and not isinstance(raw_checks, (str, bytes)) else (),
+        default_category="host",
+    )
+    computed_passed = sum(1 for c in checks if c["status"] == "pass")
+    computed_warn = sum(1 for c in checks if c["status"] == "warn")
+    computed_skipped = sum(1 for c in checks if c["status"] == "skipped")
+    computed_failed = sum(1 for c in checks if c["status"] == "fail")
+    passed = _coerce_nonneg_int(data.get("passed"), computed_passed)
+    warn = _coerce_nonneg_int(data.get("warn", data.get("warn_count")), computed_warn)
+    skipped = _coerce_nonneg_int(data.get("skipped", data.get("skipped_count")), computed_skipped)
+    failed = _coerce_nonneg_int(data.get("failed", data.get("failed_count")), computed_failed)
+    total_checks = _coerce_nonneg_int(data.get("total_checks"), len(checks))
+    schema_ver = sanitize_audit_text(str(data.get("schema_version") or DOCTOR_SCHEMA_VERSION), max_length=48) or DOCTOR_SCHEMA_VERSION
+    try:
+        dur = round(float(data.get("duration_ms", 0.0)), 2)
+        if not math.isfinite(dur) or dur < 0.0:
+            dur = 0.0
+    except (TypeError, ValueError):
+        dur = 0.0
     return {
-        "ok": bool(report.ok),
-        "schema_version": report.schema_version,
+        "ok": bool(data.get("ok", failed == 0)),
+        "schema_version": schema_ver,
         "passed": passed,
-        "warn": int(report.warn_count),
-        "skipped": int(report.skipped_count),
-        "failed": int(report.failed_count),
-        "total_checks": len(report.checks),
-        "duration_ms": round(float(report.duration_ms), 2),
-        "checks": [
-            {
-                "id": c.id,
-                "status": c.status,
-                "category": c.category,
-                "summary": _scrub_host_text(c.summary, max_length=200),
-            }
-            for c in report.checks
-        ],
+        "warn": warn,
+        "skipped": skipped,
+        "failed": failed,
+        "total_checks": total_checks,
+        "duration_ms": dur,
+        "checks": checks,
     }
 
 
@@ -3504,14 +3840,18 @@ def build_safe_bug_report_markdown(
         if key not in settings_map:
             continue
         val = settings_map[key]
-        if isinstance(val, bool):
-            safe_flags.append((key, "true" if val else "false"))
-        elif isinstance(val, int):
-            safe_flags.append((key, str(val)))
-        elif isinstance(val, str):
-            norm_v = val.strip().lower()
-            if _SAFE_ENUM_VALUE_RE.fullmatch(norm_v):
-                safe_flags.append((key, norm_v))
+        if key in _BUG_REPORT_BOOL_KEYS:
+            if isinstance(val, bool):
+                safe_flags.append((key, "true" if val else "false"))
+        elif key in _BUG_REPORT_INT_BOUNDS:
+            lo, hi = _BUG_REPORT_INT_BOUNDS[key]
+            if isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi:
+                safe_flags.append((key, str(val)))
+        elif key in _BUG_REPORT_ENUM_ALLOWED:
+            if isinstance(val, str):
+                norm_v = val.strip().lower()
+                if norm_v in _BUG_REPORT_ENUM_ALLOWED[key]:
+                    safe_flags.append((key, norm_v))
 
     lines: list[str] = [
         "## Privacy Shield Safe Bug Report",
@@ -3587,6 +3927,7 @@ def build_safe_bug_report_payload(
     doctor_report: DoctorReport | Mapping[str, Any] | None = None,
     selftest_report: SelftestReport | Mapping[str, Any] | None = None,
     version: str | None = None,
+    issues_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Return `{"ok": True, "markdown": ..., "github_issue_url": ...}` with bounded URL length."""
     md = build_safe_bug_report_markdown(
@@ -3595,23 +3936,27 @@ def build_safe_bug_report_payload(
         selftest_report=selftest_report,
         version=version,
     )
-    title = "Bug report: Privacy Shield"
-    base_prefix = (
-        f"{BUG_REPORT_GITHUB_NEW_ISSUE_URL}?"
-        f"{urllib.parse.urlencode({'title': title})}&body="
-    )
-    max_encoded_body = max(256, MAX_BUG_REPORT_ISSUE_URL_CHARS - len(base_prefix))
-    encoded_body = urllib.parse.quote(md, safe="")
-    if len(encoded_body) > max_encoded_body:
-        trunc_note = "\n\n(Truncated for URL length — paste the full Markdown report from clipboard.)"
-        note_enc = urllib.parse.quote(trunc_note, safe="")
-        budget = max(64, max_encoded_body - len(note_enc))
-        # Trim on clean character boundaries so percent-encoding is never split.
-        trimmed = md
-        while trimmed and len(urllib.parse.quote(trimmed, safe="")) > budget:
-            trimmed = trimmed[: max(0, len(trimmed) - max(16, len(trimmed) // 8))]
-        encoded_body = urllib.parse.quote(trimmed.rstrip(), safe="") + note_enc
-    issue_url = base_prefix + encoded_body
+    new_issue_url = resolve_bug_report_issues_url(issues_base_url)
+    if not new_issue_url:
+        issue_url = ""
+    else:
+        title = "Bug report: Privacy Shield"
+        base_prefix = (
+            f"{new_issue_url}?"
+            f"{urllib.parse.urlencode({'title': title})}&body="
+        )
+        max_encoded_body = max(256, MAX_BUG_REPORT_ISSUE_URL_CHARS - len(base_prefix))
+        encoded_body = urllib.parse.quote(md, safe="")
+        if len(encoded_body) > max_encoded_body:
+            trunc_note = "\n\n(Truncated for URL length — paste the full Markdown report from clipboard.)"
+            note_enc = urllib.parse.quote(trunc_note, safe="")
+            budget = max(64, max_encoded_body - len(note_enc))
+            # Trim on clean character boundaries so percent-encoding is never split.
+            trimmed = md
+            while trimmed and len(urllib.parse.quote(trimmed, safe="")) > budget:
+                trimmed = trimmed[: max(0, len(trimmed) - max(16, len(trimmed) // 8))]
+            encoded_body = urllib.parse.quote(trimmed.rstrip(), safe="") + note_enc
+        issue_url = base_prefix + encoded_body
     return {
         "ok": True,
         "markdown": md,
@@ -3628,6 +3973,8 @@ register_default_diagnostics_runners(
         run_environment_doctor(state_dir=state_dir)
     ),
     bug_report_builder=build_safe_bug_report_payload,
+    selftest_sanitizer=sanitize_selftest_report_for_api,
+    doctor_sanitizer=sanitize_doctor_report_for_api,
 )
 
 
@@ -3655,6 +4002,7 @@ __all__ = [
     "build_safe_bug_report_payload",
     "format_doctor_report",
     "format_selftest_report",
+    "resolve_bug_report_issues_url",
     "run_environment_doctor",
     "run_host_doctor",
     "run_live_canary_selftest",

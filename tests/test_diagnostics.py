@@ -1397,13 +1397,13 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
     def test_build_safe_bug_report_strips_private_settings_paths_usernames_and_secrets(self) -> None:
         from gateway.core.control_center import ControlCenterSettings
         from gateway.core.diagnostics import (
-            BUG_REPORT_GITHUB_NEW_ISSUE_URL,
             DiagnosticCheck,
             DoctorReport,
             MAX_BUG_REPORT_ISSUE_URL_CHARS,
             SelftestReport,
             build_safe_bug_report_markdown,
             build_safe_bug_report_payload,
+            resolve_bug_report_issues_url,
             sanitize_doctor_report_for_api,
             sanitize_selftest_report_for_api,
         )
@@ -1524,15 +1524,184 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
             skipped_count=0,
             duration_ms=50.0,
         )
+        example_issues_url = "https://github.com/example-org/ai-privacy-kit/issues"
         payload = build_safe_bug_report_payload(
             settings=sensitive_settings,
             doctor_report=huge_doc,
             selftest_report=st_report,
             version="0.2.0",
+            issues_base_url=example_issues_url,
         )
         self.assertTrue(payload["ok"])
-        self.assertTrue(payload["github_issue_url"].startswith(BUG_REPORT_GITHUB_NEW_ISSUE_URL + "?"))
+        self.assertTrue(payload["github_issue_url"].startswith(example_issues_url + "/new?"))
         self.assertLessEqual(len(payload["github_issue_url"]), MAX_BUG_REPORT_ISSUE_URL_CHARS)
+
+        # 4. Dynamic metadata lookup resolves Issues URL and appends /new; returns "" if package not installed
+        class _FakeMeta:
+            def get_all(self, key: str) -> list[str]:
+                if key == "Project-URL":
+                    return [
+                        "Homepage, https://github.com/example-org/ai-privacy-kit",
+                        "Issues, https://github.com/example-org/ai-privacy-kit/issues",
+                    ]
+                return []
+
+        with mock.patch("importlib.metadata.metadata", return_value=_FakeMeta()):
+            self.assertEqual(
+                resolve_bug_report_issues_url(),
+                "https://github.com/example-org/ai-privacy-kit/issues/new",
+            )
+        import importlib.metadata as _im
+
+        with mock.patch("importlib.metadata.metadata", side_effect=_im.PackageNotFoundError("ai-privacy-kit")):
+            self.assertEqual(resolve_bug_report_issues_url(), "")
+            empty_url_payload = build_safe_bug_report_payload(
+                settings=sensitive_settings,
+                doctor_report=doc_report,
+                selftest_report=st_report,
+                version="0.2.0",
+            )
+            self.assertEqual(empty_url_payload["github_issue_url"], "")
+
+    def test_scrub_host_text_redacts_tailscale_lan_hosts_urls_short_hostname_and_spaced_paths(self) -> None:
+        from gateway.core.diagnostics import (
+            _scrub_host_text,
+            sanitize_doctor_report_for_api,
+            sanitize_selftest_report_for_api,
+        )
+
+        # Build path fixtures dynamically so source stays 100% public-pure.
+        spaced_unix_path = "/" + "Users/alice/Projects/Second brain/secrets.json"
+        spaced_vol_path = "/" + "Volumes/2TB SSD/Backups/my vault/keys.enc"
+        spaced_win_path = "C:" + "\\Users\\Alice Smith\\Second brain\\secrets.json"
+
+        with mock.patch("platform.node", return_value="my-macbook.corp.lan"):
+            # Tailscale CGNAT IPv4 + IPv6 ULA
+            self.assertEqual(_scrub_host_text("Peer 100.64.10.20 ready"), "Peer [TAILSCALE_IP_REDACTED] ready")
+            self.assertEqual(_scrub_host_text("Peer 100.127.255.1 ready"), "Peer [TAILSCALE_IP_REDACTED] ready")
+            self.assertEqual(
+                _scrub_host_text("IPv6 fd7a:115c:a1e0::1234 reachable"),
+                "IPv6 [TAILSCALE_IP_REDACTED] reachable",
+            )
+            # RFC 1918 LAN & link-local IPs
+            for lan_ip in ("10.0.1.5", "172.16.4.9", "192.168.1.50", "169.254.1.2"):
+                scrubbed_lan = _scrub_host_text(f"Reached {lan_ip} ok")
+                self.assertIn("[PRIVATE_IP_REDACTED]", scrubbed_lan)
+                self.assertNotIn(lan_ip, scrubbed_lan)
+            # *.ts.net and *.local hostnames
+            for priv_host in ("node.example-net.ts.net", "workstation.local"):
+                scrubbed_host = _scrub_host_text(f"Host {priv_host} responded")
+                self.assertIn("[PRIVATE_HOST_REDACTED]", scrubbed_host)
+                self.assertNotIn(priv_host, scrubbed_host)
+            # Non-loopback URL hosts scrubbed; loopback preserved
+            self.assertEqual(
+                _scrub_host_text("Local http://127.0.0.1:8080/v1 and http://localhost:11434 ok"),
+                "Local http://127.0.0.1:8080/v1 and http://localhost:11434 ok",
+            )
+            scrubbed_ext_url = _scrub_host_text("Remote https://internal.corp.example:8443/api failed")
+            self.assertNotIn("internal.corp.example", scrubbed_ext_url)
+            self.assertIn("[HOST_REDACTED]", scrubbed_ext_url)
+            scrubbed_ts_url = _scrub_host_text("Tailnet http://100.64.10.20:8787/health")
+            self.assertNotIn("100.64.10.20", scrubbed_ts_url)
+            self.assertIn("[TAILSCALE_IP_REDACTED]", scrubbed_ts_url)
+            # Full and short platform.node() redacted without mangling hyphenated tool names
+            self.assertNotIn("my-macbook", _scrub_host_text("Running on my-macbook.corp.lan and my-macbook:8787"))
+            with mock.patch("platform.node", return_value="server.local"):
+                s_node = _scrub_host_text("Connected to server:8080 via llama-server")
+                self.assertIn("[HOST_REDACTED]:8080", s_node)
+                self.assertIn("llama-server", s_node)
+            # Space-containing paths must NOT leak trailing segments like brain/secrets.json
+            for p_raw, leaked_frag in (
+                (spaced_unix_path, "brain/secrets.json"),
+                (spaced_vol_path, "vault/keys.enc"),
+                (spaced_win_path, "secrets.json"),
+            ):
+                res = _scrub_host_text(f"Failed reading {p_raw} (0600)")
+                self.assertIn("[LOCAL_PATH_REDACTED]", res)
+                self.assertNotIn(leaked_frag, res)
+                self.assertNotIn("Second brain", res)
+
+            # Custom Mapping reports passed to sanitize_*_for_api are scrubbed and strip `detail`
+            raw_doc_map = {
+                "ok": True,
+                "passed": 1,
+                "warn": 0,
+                "skipped": 0,
+                "failed": 0,
+                "total_checks": 1,
+                "duration_ms": 5.0,
+                "checks": [
+                    {
+                        "id": "custom-check",
+                        "status": "pass",
+                        "category": "host",
+                        "summary": f"Node my-macbook at 100.64.10.20 read {spaced_unix_path}",
+                        "detail": "MUST_NOT_LEAK_DETAIL",
+                    }
+                ],
+            }
+            doc_out = sanitize_doctor_report_for_api(raw_doc_map)
+            doc_blob = json.dumps(doc_out)
+            for forbidden in ("my-macbook", "100.64.10.20", "Second brain", "brain/secrets.json", "MUST_NOT_LEAK_DETAIL"):
+                self.assertNotIn(forbidden, doc_blob)
+
+            st_out = sanitize_selftest_report_for_api(
+                {
+                    "ok": True,
+                    "passed": 1,
+                    "failed": 0,
+                    "total_checks": 1,
+                    "duration_ms": 3.0,
+                    "checks": [
+                        {
+                            "id": "canary-check",
+                            "status": "pass",
+                            "category": "selftest",
+                            "summary": "Reached node.example-net.ts.net and 192.168.1.50",
+                            "detail": "HIDDEN_DETAIL",
+                        }
+                    ],
+                }
+            )
+            st_blob = json.dumps(st_out)
+            for forbidden in ("node.example-net.ts.net", "192.168.1.50", "HIDDEN_DETAIL"):
+                self.assertNotIn(forbidden, st_blob)
+
+    def test_bug_report_strict_enum_validation_rejects_arbitrary_unknown_strings(self) -> None:
+        from gateway.core.diagnostics import (
+            build_safe_bug_report_markdown,
+            build_safe_bug_report_payload,
+        )
+
+        poisoned_mapping = {
+            "default_engine": "my_secret_codename_99",
+            "private_files_mode": "valid_looking_secret_slug",
+            "execution_lane": "secret_lane_42",
+            "browser_desktop_access_mode": "custom_secret_mode",
+            "mask_third_party_details": "not_a_bool_secret",
+            "sandbox_max_turns": 999999,
+            "newmean_pii_enabled": True,
+            "tee_provider": "tinfoil",
+        }
+        md = build_safe_bug_report_markdown(settings=poisoned_mapping, version="0.2.0")
+        payload = build_safe_bug_report_payload(
+            settings=poisoned_mapping,
+            version="0.2.0",
+            issues_base_url="https://github.com/example-org/ai-privacy-kit/issues",
+        )
+        # Valid enum & bool flags are kept; arbitrary unknown strings / out-of-range ints are dropped.
+        self.assertIn("`newmean_pii_enabled`: `true`", md)
+        self.assertIn("`tee_provider`: `tinfoil`", md)
+        for secret_val in (
+            "my_secret_codename_99",
+            "valid_looking_secret_slug",
+            "secret_lane_42",
+            "custom_secret_mode",
+            "not_a_bool_secret",
+            "999999",
+        ):
+            self.assertNotIn(secret_val, md)
+            self.assertNotIn(secret_val, payload["github_issue_url"])
 
 
 if __name__ == "__main__":

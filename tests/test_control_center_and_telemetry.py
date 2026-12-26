@@ -1905,6 +1905,86 @@ class LocalShieldEventLogTests(unittest.TestCase):
             self.assertEqual(reloaded.browser_blocked_domains, ("ads.example",))
             self.assertEqual(reloaded.desktop_blocked_apps, ("Keychain Access", "Terminal"))
 
+    def test_domain_253_char_cap_and_runtime_enforcement_of_wave4a_settings(self) -> None:
+        # 1. P2 #6: RFC 1035 253-char total domain length cap applies to both allowed and blocked domains
+        ok_253 = ("a" * 63 + ".") * 3 + ("b" * 57) + ".com"  # 64*3 + 61 = 253
+        too_long_254 = ("a" * 63 + ".") * 3 + ("b" * 58) + ".com"  # 254
+        self.assertEqual(len(ok_253), 253)
+        self.assertEqual(len(too_long_254), 254)
+        self.assertEqual(ControlCenterSettings(browser_allowed_domains=(ok_253,)).browser_allowed_domains, (ok_253,))
+        self.assertEqual(ControlCenterSettings(browser_blocked_domains=(ok_253,)).browser_blocked_domains, (ok_253,))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(browser_allowed_domains=(too_long_254,))
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(browser_blocked_domains=(too_long_254,))
+
+        # 2. P1 #4: newmean_pii_enabled propagates into build_airlock_config()
+        self.assertTrue(ControlCenterSettings(newmean_pii_enabled=True).build_airlock_config().newmean_pii_enabled)
+        self.assertFalse(ControlCenterSettings(newmean_pii_enabled=False).build_airlock_config().newmean_pii_enabled)
+
+        # 3. P1 #4: browser_blocked_domains & desktop_blocked_apps enforced across ALL modes
+        for mode in ("ask_first", "blocklist", "allowlist_only"):
+            s = ControlCenterSettings(
+                execution_lane="local_hands",
+                browser_desktop_access_mode=mode,
+                browser_allowed_domains=("bank.example", "docs.example"),
+                browser_blocked_domains=("bank.example",),
+                desktop_allowed_apps=("Calculator", "PrivateVaultApp"),
+                desktop_blocked_apps=("PrivateVaultApp",),
+            )
+            # Exact domain & subdomain blocked even if present in browser_allowed_domains
+            for dom in ("bank.example", "https://login.bank.example/auth"):
+                dec = validate_execution_lane(s, tool="web_browse", target_domain=dom)
+                self.assertFalse(dec.allowed, f"mode={mode} must block {dom}")
+                self.assertEqual(dec.reason_code, "browser_domain_blocked")
+            # Custom blocked app blocked by canonical identity, and sensitive system apps stay blocked
+            for app in ("PrivateVaultApp", "/Applications/PrivateVaultApp.app"):
+                dec_app = validate_execution_lane(s, tool="desktop_act", target_app=app)
+                self.assertFalse(dec_app.allowed, f"mode={mode} must block {app}")
+                self.assertEqual(dec_app.reason_code, "desktop_app_blocked")
+            dec_sens = validate_execution_lane(s, tool="desktop_act", target_app="Keychain Access")
+            self.assertFalse(dec_sens.allowed)
+            self.assertEqual(dec_sens.reason_code, "sensitive_system_app_blocked")
+
+        # 4. P1 #4: allowlist_only fails closed when allowlists are empty or target is unlisted
+        s_empty_allow = ControlCenterSettings(
+            execution_lane="local_hands",
+            browser_desktop_access_mode="allowlist_only",
+            browser_allowed_domains=(),
+            desktop_allowed_apps=(),
+        )
+        self.assertFalse(validate_execution_lane(s_empty_allow, tool="web_browse", target_domain="docs.example").allowed)
+        self.assertFalse(validate_execution_lane(s_empty_allow, tool="desktop_act", target_app="Calculator").allowed)
+
+        s_nonempty_allow = ControlCenterSettings(
+            execution_lane="local_hands",
+            browser_desktop_access_mode="allowlist_only",
+            browser_allowed_domains=("docs.example",),
+            desktop_allowed_apps=("Calculator",),
+        )
+        self.assertTrue(validate_execution_lane(s_nonempty_allow, tool="web_browse", target_domain="api.docs.example").allowed)
+        self.assertFalse(validate_execution_lane(s_nonempty_allow, tool="web_browse", target_domain="other.example").allowed)
+        self.assertTrue(validate_execution_lane(s_nonempty_allow, tool="desktop_act", target_app="Calculator").allowed)
+        self.assertFalse(validate_execution_lane(s_nonempty_allow, tool="desktop_act", target_app="Notes").allowed)
+
+        # 5. P1 #4: blocklist mode allows unlisted targets in Lane 2, while still enforcing Lane 3 requirements
+        s_blocklist_l2 = ControlCenterSettings(
+            execution_lane="local_hands",
+            browser_desktop_access_mode="blocklist",
+            browser_blocked_domains=("bank.example",),
+            desktop_blocked_apps=("PrivateVaultApp",),
+        )
+        self.assertTrue(validate_execution_lane(s_blocklist_l2, tool="web_browse", target_domain="other.example").allowed)
+        self.assertTrue(validate_execution_lane(s_blocklist_l2, tool="desktop_act", target_app="Notes").allowed)
+
+        s_blocklist_l3 = ControlCenterSettings(
+            execution_lane="single_target_cloud",
+            browser_desktop_access_mode="blocklist",
+            browser_allowed_domains=(),
+            desktop_allowed_apps=(),
+        )
+        self.assertFalse(validate_execution_lane(s_blocklist_l3, tool="web_browse", target_domain="other.example").allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

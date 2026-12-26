@@ -49,7 +49,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -222,6 +222,17 @@ _VALID_COMMS_SCOPES: frozenset[str] = frozenset({"work", "personal", "all"})
 _VALID_COMMS_NETS: tuple[str, ...] = ("slack", "mail", "whatsapp", "telegram")
 _VALID_COMMS_NETS_SET: frozenset[str] = frozenset(_VALID_COMMS_NETS)
 _PERSONAL_COMMS_NETS: frozenset[str] = frozenset({"whatsapp", "telegram"})
+_ALLOWED_SEARCH_COMMS_KEYS: frozenset[str] = frozenset({
+    "query",
+    "scope",
+    "top_k",
+    "nets",
+    "days",
+    "contact",
+    "chat",
+    "since",
+    "until",
+})
 _MAX_COMMS_FILTER_TEXT_CHARS = 120
 _MAX_COMMS_FILTER_DATE_CHARS = 40
 _COMMS_FILTER_DATE_RE = re.compile(
@@ -1741,17 +1752,30 @@ def _inspect_accepted_kwargs(fn: Callable[..., Any]) -> tuple[bool, frozenset[st
 
 
 def _validate_comms_text_filter(raw: Any, field_name: str) -> str | None:
-    """Validate optional `contact`/`chat` filter: reject NUL/newlines, strip control chars, cap <=120."""
+    """Validate optional `contact`/`chat` filter: reject NUL/line separators, strip control chars, cap <=120."""
     if raw is None:
         return None
     if not isinstance(raw, str):
         raise ValueError(f"{field_name} must be a string.")
-    if "\x00" in raw or "\n" in raw or "\r" in raw:
-        raise ValueError(f"{field_name} must not contain NUL bytes or newlines.")
+    if any(ch in raw for ch in ("\x00", "\n", "\r", "\u2028", "\u2029")):
+        raise ValueError(f"{field_name} must not contain NUL bytes or line separators.")
     cleaned = _COMMS_STRIP_CTRL_RE.sub("", raw).strip()
     if len(cleaned) > _MAX_COMMS_FILTER_TEXT_CHARS:
         raise ValueError(f"{field_name} must be at most {_MAX_COMMS_FILTER_TEXT_CHARS} characters.")
     return cleaned or None
+
+
+def _parse_comms_iso_bound(value: str, *, is_end: bool) -> datetime:
+    parse_target = value[:-1] + "+00:00" if value.endswith("Z") else value
+    if "T" not in parse_target and "t" not in parse_target and " " not in parse_target:
+        d = date.fromisoformat(parse_target)
+        if is_end:
+            return datetime(d.year, d.month, d.day, 23, 59, 59, 999999, tzinfo=timezone.utc)
+        return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(parse_target)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _validate_comms_iso_date(raw: Any, field_name: str) -> str | None:
@@ -1760,8 +1784,8 @@ def _validate_comms_iso_date(raw: Any, field_name: str) -> str | None:
         return None
     if not isinstance(raw, str):
         raise ValueError(f"{field_name} must be an ISO date or timestamp string.")
-    if "\x00" in raw or "\n" in raw or "\r" in raw:
-        raise ValueError(f"{field_name} must not contain NUL bytes or newlines.")
+    if any(ch in raw for ch in ("\x00", "\n", "\r", "\u2028", "\u2029")):
+        raise ValueError(f"{field_name} must not contain NUL bytes or line separators.")
     cleaned = raw.strip()
     if not cleaned:
         return None
@@ -2202,6 +2226,7 @@ class PrivacyMcpHandlers:
             cfg.mode,
             cfg.disabled_mask_labels,
             cfg.permanent_strip_labels,
+            cfg.newmean_pii_enabled,
         )
         with self._session_lock:
             if self._cached_session is not None and self._cached_session_key == key:
@@ -3353,6 +3378,15 @@ class PrivacyMcpHandlers:
                 extra={"reason_code": "local_only_policy"},
             )
 
+        unknown_keys = sorted(str(k) for k in args.keys() if k not in _ALLOWED_SEARCH_COMMS_KEYS)
+        if unknown_keys:
+            return self._safe_policy_error(
+                "search_comms", "connector", "invalid_params",
+                f"Unsupported search_comms argument(s): {', '.join(unknown_keys[:5])}.",
+                "Pass only supported search_comms arguments: query, scope, top_k, nets, days, contact, chat, since, until.",
+                settings=settings, collector=collector,
+            )
+
         raw_q = args.get("query")
         if not isinstance(raw_q, str) or not raw_q.strip():
             return self._safe_policy_error(
@@ -3434,6 +3468,9 @@ class PrivacyMcpHandlers:
             chat = _validate_comms_text_filter(args.get("chat"), "chat")
             since = _validate_comms_iso_date(args.get("since"), "since")
             until = _validate_comms_iso_date(args.get("until"), "until")
+            if since is not None and until is not None:
+                if _parse_comms_iso_bound(since, is_end=False) > _parse_comms_iso_bound(until, is_end=True):
+                    raise ValueError("Invalid date range: 'since' must not be after 'until'.")
         except ValueError as exc:
             return self._safe_policy_error(
                 "search_comms", "connector", "invalid_params",
@@ -4543,8 +4580,36 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        if settings.browser_allowed_domains:
-            host = (urllib.parse.urlsplit(clean_url).hostname or "").lower().rstrip(".")
+        host = (urllib.parse.urlsplit(clean_url).hostname or "").lower().rstrip(".")
+        if settings.browser_blocked_domains and any(
+            host == dom or host.endswith(f".{dom}") for dom in settings.browser_blocked_domains
+        ):
+            return self._safe_policy_error(
+                "web_browse", "connector", "disabled_by_policy",
+                "Target domain is blocked by browser_blocked_domains (0 bytes sent).",
+                "Remove the domain from browser_blocked_domains in Privacy Control Center or choose another site.",
+                settings=settings, collector=collector,
+                extra={"reason_code": "browser_domain_blocked"},
+            )
+
+        if settings.browser_desktop_access_mode == "allowlist_only":
+            if not settings.browser_allowed_domains:
+                return self._safe_policy_error(
+                    "web_browse", "connector", "disabled_by_policy",
+                    "browser_desktop_access_mode='allowlist_only' requires a non-empty browser_allowed_domains list (0 bytes sent).",
+                    "Add allowed domains to browser_allowed_domains or change browser_desktop_access_mode in Privacy Control Center.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "allowlist_only_requires_browser_domains"},
+                )
+            if not any(host == dom or host.endswith(f".{dom}") for dom in settings.browser_allowed_domains):
+                return self._safe_policy_error(
+                    "web_browse", "connector", "disabled_by_policy",
+                    "Target domain is not in browser_allowed_domains (allowlist_only mode; 0 bytes sent).",
+                    "Add the domain to browser_allowed_domains in Privacy Control Center.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": "allowlist_only_domain_not_allowed"},
+                )
+        elif settings.browser_desktop_access_mode != "blocklist" and settings.browser_allowed_domains:
             if not any(host == dom or host.endswith(f".{dom}") for dom in settings.browser_allowed_domains):
                 return self._safe_policy_error(
                     "web_browse", "connector", "disabled_by_policy",
@@ -4754,10 +4819,20 @@ class PrivacyMcpHandlers:
                 extra=extra_dl,
             )
 
+        effective_desktop_allowed_apps = (
+            ()
+            if (
+                settings.browser_desktop_access_mode == "blocklist"
+                and settings.execution_lane != "single_target_cloud"
+            )
+            else settings.desktop_allowed_apps
+        )
+
         parsed_da = parse_and_validate_desktop_act_args(
             args,
             desktop_control_mode=settings.desktop_control_mode,
-            desktop_allowed_apps=settings.desktop_allowed_apps,
+            desktop_allowed_apps=effective_desktop_allowed_apps,
+            desktop_blocked_apps=settings.desktop_blocked_apps,
             lane_validator=lambda target_app: validate_execution_lane(
                 settings,
                 tool="desktop_act",
@@ -4798,7 +4873,7 @@ class PrivacyMcpHandlers:
 
         sess = self._get_airlock_session(settings)
         safe_desktop_apps = tuple(
-            a for a in settings.desktop_allowed_apps if not is_sensitive_system_app(a)
+            a for a in effective_desktop_allowed_apps if not is_sensitive_system_app(a)
         )
         d_cfg = DesktopAgentConfig(
             mode=settings.desktop_control_mode,  # type: ignore[arg-type]
@@ -4949,7 +5024,7 @@ class PrivacyMcpHandlers:
             )
 
         # Post-call defense-in-depth: validate any returned snapshot app_name against d_cfg
-        # before merging hidden items or releasing any snapshot text.
+        # and execution-lane / blocklist / access-mode policy before releasing snapshot text.
         if d_res.masked_snapshot is not None:
             try:
                 validate_desktop_app(d_res.masked_snapshot.app_name, d_cfg)
@@ -4960,6 +5035,21 @@ class PrivacyMcpHandlers:
                     "Desktop application is blocked by policy.",
                     settings=settings, collector=collector, strip_signatures=True,
                 )
+            if d_res.masked_snapshot.app_name:
+                lane_post = validate_execution_lane(
+                    settings,
+                    tool="desktop_act",
+                    has_mounted_mirror=bool(self._workspaces),
+                    target_app=d_res.masked_snapshot.app_name,
+                )
+                if not lane_post.allowed:
+                    return self._safe_policy_error(
+                        "desktop_act", "connector", "disabled_by_policy",
+                        lane_post.message,
+                        "Blocked or unallowlisted desktop apps are disallowed by policy.",
+                        settings=settings, collector=collector, strip_signatures=True,
+                        extra={"reason_code": lane_post.reason_code, "execution_lane": lane_post.lane},
+                    )
 
         collector.merge_hidden_items(d_res.hidden_items, d_res.entities_masked_counts)
 

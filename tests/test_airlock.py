@@ -1024,6 +1024,80 @@ class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
             ],
         )
 
+    def test_airlock_config_newmean_pii_enabled_false_skips_loading_and_running_detector(self) -> None:
+        import types
+        from gateway.core.airlock import (
+            AirlockConfig,
+            AirlockSession,
+            CompositeEntityDetector,
+            HeuristicEntityDetector,
+            NewmeanPiiSpanDetector,
+        )
+
+        # 1. Explicit validation of bool type
+        with self.assertRaises(ValueError):
+            AirlockConfig(newmean_pii_enabled="false")  # type: ignore[arg-type]
+
+        # 2. When newmean_pii_enabled=False, AirlockSession skips loading/running NewmeanPiiSpanDetector
+        #    even when `newmean_pii` is available in sys.modules, while built-in rules remain always on!
+        create_calls: list[int] = []
+        detect_calls: list[str] = []
+
+        class _TrackingRedactor:
+            def detect(self, text: str) -> list[dict]:
+                detect_calls.append(text)
+                idx = text.find("Zorba Quixote")
+                if idx >= 0:
+                    return [{"start": idx, "end": idx + len("Zorba Quixote"), "label": "PERSON", "score": 0.99}]
+                return []
+
+        fake_mod = types.ModuleType("newmean_pii")
+
+        def _fake_create_redactor(**kwargs: Any) -> _TrackingRedactor:
+            create_calls.append(1)
+            return _TrackingRedactor()
+
+        fake_mod.create_redactor = _fake_create_redactor  # type: ignore[attr-defined]
+
+        sample = "Contact Zorba Quixote at alice@example.org with IBAN NL91ABNA0417164300."
+        with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+            # Disabled -> 0 calls to create_redactor or detect; built-in rules still mask email & hard-redact IBAN!
+            sess_off = AirlockSession("nm-off", config=AirlockConfig(newmean_pii_enabled=False))
+            res_off = sess_off.mask(sample)
+            self.assertEqual(create_calls, [])
+            self.assertEqual(detect_calls, [])
+            self.assertNotIn("alice@example.org", res_off.masked_text)
+            self.assertNotIn("NL91ABNA0417164300", res_off.masked_text)
+
+            # Enabled -> loads & runs NewmeanPiiSpanDetector alongside built-in rules
+            sess_on = AirlockSession("nm-on", config=AirlockConfig(newmean_pii_enabled=True))
+            res_on = sess_on.mask(sample)
+            self.assertEqual(len(create_calls), 1)
+            self.assertEqual(len(detect_calls), 1)
+            self.assertNotIn("Zorba Quixote", res_on.masked_text)
+            self.assertNotIn("alice@example.org", res_on.masked_text)
+            self.assertNotIn("NL91ABNA0417164300", res_on.masked_text)
+
+            # Hot-updating sess_on.config to newmean_pii_enabled=False stops calling NewmeanPiiSpanDetector!
+            sess_on.config = AirlockConfig(newmean_pii_enabled=False)
+            res_hot_off = sess_on.mask("Second message for Zorba Quixote at bob@example.org")
+            self.assertEqual(len(detect_calls), 1)
+            self.assertNotIn("bob@example.org", res_hot_off.masked_text)
+
+        # 3. CompositeEntityDetector & standalone NewmeanPiiSpanDetector also honor newmean_pii_enabled=False
+        manual_detect_calls: list[str] = []
+
+        class _ManualRedactor:
+            def detect(self, text: str) -> list[dict]:
+                manual_detect_calls.append(text)
+                return []
+
+        comp = CompositeEntityDetector([HeuristicEntityDetector(), NewmeanPiiSpanDetector(redactor=_ManualRedactor())])
+        sess_comp_off = AirlockSession("nm-comp-off", config=AirlockConfig(newmean_pii_enabled=False), detector=comp)
+        res_comp = sess_comp_off.mask("Email carol@example.org")
+        self.assertEqual(manual_detect_calls, [])
+        self.assertNotIn("carol@example.org", res_comp.masked_text)
+
 
 class HygieneAndLazyImportTests(unittest.TestCase):
     """Ensure zero hard third-party imports and zero personal/private strings in core/airlock.py."""

@@ -618,7 +618,11 @@ def _domain_matches_allowlist(domain: str, allowlist: Sequence[str]) -> bool:
         host = (urllib.parse.urlsplit(host).hostname or "").lower().rstrip(".")
     if not host:
         return False
-    return any(host == dom or host.endswith(f".{dom}") for dom in allowlist)
+    for raw_dom in allowlist:
+        dom = str(raw_dom).strip().lower().rstrip(".")
+        if dom and (host == dom or host.endswith(f".{dom}")):
+            return True
+    return False
 
 
 def _app_matches_allowlist(app_name: str, allowlist: Sequence[str]) -> bool:
@@ -670,6 +674,9 @@ def validate_execution_lane(
     has_filesystem_access: bool = False,
     browser_allowed_domains: Sequence[str] | None = None,
     desktop_allowed_apps: Sequence[str] | None = None,
+    browser_blocked_domains: Sequence[str] | None = None,
+    desktop_blocked_apps: Sequence[str] | None = None,
+    browser_desktop_access_mode: str | None = None,
     target_domain: str | None = None,
     target_app: str | None = None,
     action_kind: str | None = None,
@@ -692,6 +699,21 @@ def validate_execution_lane(
             if desktop_allowed_apps is None
             else tuple(desktop_allowed_apps)
         )
+        eff_blocked_domains = (
+            tuple(lane_or_settings.browser_blocked_domains)
+            if browser_blocked_domains is None
+            else tuple(browser_blocked_domains)
+        )
+        eff_blocked_apps = (
+            tuple(lane_or_settings.desktop_blocked_apps)
+            if desktop_blocked_apps is None
+            else tuple(desktop_blocked_apps)
+        )
+        eff_access_mode = (
+            lane_or_settings.browser_desktop_access_mode
+            if browser_desktop_access_mode is None
+            else str(browser_desktop_access_mode).strip().lower()
+        )
         eff_lockdown = lane_or_settings.lockdown if lockdown is None else bool(lockdown)
     elif isinstance(lane_or_settings, Mapping):
         lane = str(lane_or_settings.get("execution_lane") or "masked_mirror").strip().lower()
@@ -705,6 +727,21 @@ def validate_execution_lane(
             if desktop_allowed_apps is None
             else tuple(desktop_allowed_apps)
         )
+        eff_blocked_domains = (
+            tuple(lane_or_settings.get("browser_blocked_domains") or ())
+            if browser_blocked_domains is None
+            else tuple(browser_blocked_domains)
+        )
+        eff_blocked_apps = (
+            tuple(lane_or_settings.get("desktop_blocked_apps") or ())
+            if desktop_blocked_apps is None
+            else tuple(desktop_blocked_apps)
+        )
+        eff_access_mode = (
+            str(lane_or_settings.get("browser_desktop_access_mode") or "ask_first").strip().lower()
+            if browser_desktop_access_mode is None
+            else str(browser_desktop_access_mode).strip().lower()
+        )
         eff_lockdown = (
             bool(lane_or_settings.get("lockdown", False))
             if lockdown is None
@@ -714,6 +751,9 @@ def validate_execution_lane(
         lane = str(lane_or_settings or "").strip().lower()
         eff_domains = tuple(browser_allowed_domains or ())
         eff_apps = tuple(desktop_allowed_apps or ())
+        eff_blocked_domains = tuple(browser_blocked_domains or ())
+        eff_blocked_apps = tuple(desktop_blocked_apps or ())
+        eff_access_mode = str(browser_desktop_access_mode or "ask_first").strip().lower()
         eff_lockdown = bool(lockdown) if lockdown is not None else False
 
     norm_tool = str(tool or "").strip().lower()
@@ -726,6 +766,17 @@ def validate_execution_lane(
             message=f"Unsupported execution lane {lane!r}; expected one of: {', '.join(EXECUTION_LANES)}.",
         )
 
+    if eff_access_mode not in VALID_BROWSER_DESKTOP_ACCESS_MODES:
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="invalid_browser_desktop_access_mode",
+            message=(
+                f"Unsupported browser_desktop_access_mode {eff_access_mode!r}; "
+                f"expected one of: {', '.join(VALID_BROWSER_DESKTOP_ACCESS_MODES)}."
+            ),
+        )
+
     if eff_lockdown and (lane == "single_target_cloud" or norm_tool in ("web_browse", "desktop_act")):
         return ExecutionLaneDecision(
             allowed=False,
@@ -734,7 +785,7 @@ def validate_execution_lane(
             message="Lockdown mode blocks cloud browser/desktop sessions and live browser/desktop automation.",
         )
 
-    # Hard block sensitive system apps unconditionally across EVERY lane.
+    # Hard block sensitive system apps unconditionally across EVERY lane and EVERY access mode.
     if target_app and is_sensitive_system_app(target_app):
         code = "lane_3_sensitive_app_blocked" if lane == "single_target_cloud" else "sensitive_system_app_blocked"
         return ExecutionLaneDecision(
@@ -759,6 +810,74 @@ def validate_execution_lane(
             ),
         )
 
+    # Unconditionally enforce user-configured domain & app blocklists across ALL lanes and ALL access modes.
+    if target_domain and eff_blocked_domains and _domain_matches_allowlist(target_domain, eff_blocked_domains):
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="browser_domain_blocked",
+            message="Target website is blocked by browser_blocked_domains.",
+        )
+
+    if target_app and eff_blocked_apps and _app_matches_allowlist(target_app, eff_blocked_apps):
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="desktop_app_blocked",
+            message=(
+                f"App {sanitize_audit_text(target_app, max_length=64)!r} is blocked "
+                "by desktop_blocked_apps."
+            ),
+        )
+
+    def _check_allowlist_only() -> ExecutionLaneDecision | None:
+        if eff_access_mode != "allowlist_only":
+            return None
+        if norm_tool == "web_browse":
+            if not eff_domains:
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="allowlist_only_requires_browser_domains",
+                    message=(
+                        "browser_desktop_access_mode='allowlist_only' requires a non-empty "
+                        "browser_allowed_domains list."
+                    ),
+                )
+            if target_domain and not _domain_matches_allowlist(target_domain, eff_domains):
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="allowlist_only_domain_not_allowed",
+                    message="Target website is not in browser_allowed_domains (allowlist_only mode).",
+                )
+        if norm_tool == "desktop_act":
+            safe_allow = [
+                a
+                for a in eff_apps
+                if not is_sensitive_system_app(a)
+                and not (eff_blocked_apps and _app_matches_allowlist(a, eff_blocked_apps))
+                and bool(extract_desktop_app_target_identity(a))
+            ]
+            if not safe_allow:
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="allowlist_only_requires_desktop_apps",
+                    message=(
+                        "browser_desktop_access_mode='allowlist_only' requires a non-empty "
+                        "non-blocked desktop_allowed_apps list."
+                    ),
+                )
+            if target_app and not _app_matches_allowlist(target_app, safe_allow):
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="allowlist_only_app_not_allowed",
+                    message="Target app is not in desktop_allowed_apps (allowlist_only mode).",
+                )
+        return None
+
     # ------------------------------------------------------------------
     # Lane 1: masked_mirror (default cloud agent)
     # ------------------------------------------------------------------
@@ -775,6 +894,9 @@ def validate_execution_lane(
                 ),
                 handoff_tool="propose_action",
             )
+        allow_only_dec = _check_allowlist_only()
+        if allow_only_dec is not None:
+            return allow_only_dec
         if is_irreversible_write_action(action_kind, detail=action_detail):
             return ExecutionLaneDecision(
                 allowed=False,
@@ -811,7 +933,10 @@ def validate_execution_lane(
                         "SpendGuard per-task cost cap."
                     ),
                 )
-        if norm_tool == "web_browse" and target_domain and eff_domains:
+        allow_only_dec = _check_allowlist_only()
+        if allow_only_dec is not None:
+            return allow_only_dec
+        if norm_tool == "web_browse" and target_domain and eff_domains and eff_access_mode != "blocklist":
             if not _domain_matches_allowlist(target_domain, eff_domains):
                 return ExecutionLaneDecision(
                     allowed=False,
@@ -819,7 +944,7 @@ def validate_execution_lane(
                     reason_code="lane_2_domain_not_allowlisted",
                     message="Target website is not in browser_allowed_domains.",
                 )
-        if norm_tool == "desktop_act" and target_app and eff_apps:
+        if norm_tool == "desktop_act" and target_app and eff_apps and eff_access_mode != "blocklist":
             safe_apps_l2 = [a for a in eff_apps if not is_sensitive_system_app(a)]
             if not _app_matches_allowlist(target_app, safe_apps_l2):
                 return ExecutionLaneDecision(
@@ -1253,7 +1378,7 @@ def _validate_domain_allowlist(
     out: list[str] = []
     seen: set[str] = set()
     for dom in items:
-        if any(ch.isspace() for ch in dom) or not _SAFE_DOMAIN_RE.fullmatch(dom):
+        if len(dom) > 253 or any(ch.isspace() for ch in dom) or not _SAFE_DOMAIN_RE.fullmatch(dom):
             raise ControlCenterValidationError(f"Invalid domain in {field_name}: {dom!r}.")
         if dom not in seen:
             seen.add(dom)
@@ -2221,6 +2346,7 @@ class ControlCenterSettings:
             mode="typed_token",
             strict_outbound_leak_check=strict_outbound_leak_check,
             hard_redact_secrets=True,
+            newmean_pii_enabled=self.newmean_pii_enabled,
             disabled_mask_labels=disabled,
             permanent_strip_labels=HARD_LOCKED_STRIP_ENTITIES,
         )

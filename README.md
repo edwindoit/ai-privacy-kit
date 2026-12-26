@@ -40,6 +40,8 @@ pip install --no-build-isolation --no-deps -e .
 privacy-kit setup
 ```
 
+When you run `privacy-kit setup`, it is **non-destructive**: it probes `127.0.0.1` for local/TEE endpoints, initializes `0600` Control Center config if absent, runs `doctor` and `selftest`, and prints the exact next-step command (`privacy-kit service install`) and URL (`http://127.0.0.1:<port>/#setup`). It never installs background services or opens a browser automatically (`--yes`, `--no-open`, and `--no-service` are non-interactive no-op compatibility flags).
+
 When you start the local service (`privacy-kit service install`), open **`http://127.0.0.1:8787/`** (or **`http://127.0.0.1:8787/#setup`** to open the setup flow directly).
 
 > **Want to check fit before installing?** Give your AI agent **[AGENT-GUIDE.md](AGENT-GUIDE.md)** and ask: *"Read `README.md` and `AGENT-GUIDE.md`, ask me a few quick questions about my privacy goals, tools, and hardware, and tell me honestly if `ai-privacy-kit` fits my workflow."*

@@ -5541,6 +5541,142 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
         self.assertTrue(r_leg2.ok, r_leg2.text)
         self.assertEqual(legacy_calls, [("invoice", 5, "work"), ("invoice", 5, "work")])
 
+        # 6. P2 #8: Reject Unicode line separators (\u2028, \u2029), inverted date ranges (since > until),
+        #    and unknown extra keys (additionalProperties: False).
+        for tightened_bad in (
+            {"query": "q", "contact": "alice\u2028bob"},
+            {"query": "q", "contact": "alice\u2029bob"},
+            {"query": "q", "chat": "chan\u2028nel"},
+            {"query": "q", "chat": "chan\u2029nel"},
+            {"query": "q", "since": "2026-12-20", "until": "2026-12-10"},
+            {"query": "q", "since": "2026-12-15T18:00:00Z", "until": "2026-12-15T10:00:00Z"},
+            {"query": "q", "since": "2026-12-16T00:00:01Z", "until": "2026-12-15"},
+            {"query": "q", "unexpected_param": "evil"},
+            {"query": "q", "raw_sql": "SELECT * FROM messages"},
+        ):
+            r_tight = h_on_demand.call_tool("search_comms", tightened_bad)
+            self.assertTrue(r_tight.is_error, f"Expected error for {tightened_bad!r}")
+            self.assertEqual(r_tight.error_code, "invalid_params", f"Wrong code for {tightened_bad!r}: {r_tight.text}")
+
+        # Valid same-day and ordered ranges succeed
+        r_same_day = h_on_demand.call_tool(
+            "search_comms",
+            {"query": "kickoff", "since": "2026-12-15", "until": "2026-12-15"},
+        )
+        self.assertTrue(r_same_day.ok, r_same_day.text)
+
+    def test_wave4a_web_browse_and_desktop_act_enforce_blocklists_and_access_modes(self) -> None:
+        browse_calls: list[str] = []
+
+        def _fake_browse(url: str, goal: str, interaction_mode: str = "read_only") -> dict[str, Any]:
+            browse_calls.append(url)
+            return {"ok": True, "status": "ok", "text": "Clean page content.", "bytes_outbound": 12}
+
+        desktop_calls: list[dict[str, Any]] = []
+
+        def _fake_desktop(call_args: Mapping[str, Any]) -> dict[str, Any]:
+            desktop_calls.append(dict(call_args))
+            app = str(call_args.get("app_name") or "Notes")
+            return {
+                "ok": True,
+                "status": "ok",
+                "summary": f"Inspected {app}",
+                "snapshot": {"app_name": app, "window_title": "Main", "text_outline": "Clean UI"},
+            }
+
+        # 1. browser_blocked_domains blocks exact + subdomain in ALL modes (0 calls to driver)
+        for mode in ("ask_first", "blocklist", "allowlist_only"):
+            h_blk = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="local_hands",
+                    web_search_policy_mode="auto_minimize",
+                    browser_interaction_mode="read_only",
+                    desktop_control_mode="inspect",
+                    browser_desktop_access_mode=mode,
+                    browser_allowed_domains=("bank.example", "docs.example"),
+                    browser_blocked_domains=("bank.example",),
+                    desktop_allowed_apps=("Calculator", "PrivateVaultApp"),
+                    desktop_blocked_apps=("PrivateVaultApp",),
+                ),
+                web_browse_fn=_fake_browse,
+                desktop_act_fn=_fake_desktop,
+                resolve_public_dns=False,
+            )
+            for bad_url in ("https://bank.example/home", "https://login.bank.example/sso"):
+                r_b = h_blk.call_tool("web_browse", {"url": bad_url, "goal": "check status"})
+                self.assertTrue(r_b.is_error, f"mode={mode} must block {bad_url}")
+                self.assertEqual(r_b.error_code, "disabled_by_policy")
+            for bad_app in ("PrivateVaultApp", "/Applications/PrivateVaultApp.app", "Keychain Access"):
+                r_d = h_blk.call_tool("desktop_act", {"action": "inspect", "app_name": bad_app})
+                self.assertTrue(r_d.is_error, f"mode={mode} must block {bad_app}")
+                self.assertEqual(r_d.error_code, "disabled_by_policy")
+        self.assertEqual(browse_calls, [])
+        self.assertEqual(desktop_calls, [])
+
+        # 2. allowlist_only fails closed when allowlists are empty or target is unlisted
+        h_allow_empty = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="allowlist_only",
+                browser_allowed_domains=(),
+                desktop_allowed_apps=(),
+            ),
+            web_browse_fn=_fake_browse,
+            desktop_act_fn=_fake_desktop,
+            resolve_public_dns=False,
+        )
+        self.assertEqual(
+            h_allow_empty.call_tool("web_browse", {"url": "https://docs.example/a", "goal": "read"}).error_code,
+            "disabled_by_policy",
+        )
+        self.assertEqual(
+            h_allow_empty.call_tool("desktop_act", {"action": "inspect", "app_name": "Calculator"}).error_code,
+            "disabled_by_policy",
+        )
+
+        # 3. blocklist mode allows unlisted non-blocked domain & app in Lane 2
+        h_blocklist = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="blocklist",
+                browser_blocked_domains=("bank.example",),
+                desktop_blocked_apps=("PrivateVaultApp",),
+            ),
+            web_browse_fn=_fake_browse,
+            desktop_act_fn=_fake_desktop,
+            resolve_public_dns=False,
+        )
+        r_ok_web = h_blocklist.call_tool("web_browse", {"url": "https://docs.example/a", "goal": "read"})
+        self.assertTrue(r_ok_web.ok, r_ok_web.text)
+        r_ok_desk = h_blocklist.call_tool("desktop_act", {"action": "inspect", "app_name": "Calculator"})
+        self.assertTrue(r_ok_desk.ok, r_ok_desk.text)
+
+        # 4. Post-call snapshot check blocks desktop_blocked_apps even when caller omits app_name
+        h_post_block = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="blocklist",
+                desktop_blocked_apps=("PrivateVaultApp",),
+            ),
+            desktop_act_fn=lambda _args: {
+                "ok": True,
+                "status": "ok",
+                "summary": "Snapshot",
+                "snapshot": {"app_name": "PrivateVaultApp", "window_title": "Secret", "text_outline": "SecretVaultData"},
+            },
+        )
+        r_post = h_post_block.call_tool("desktop_act", {"action": "inspect"})
+        self.assertTrue(r_post.is_error)
+        self.assertEqual(r_post.error_code, "disabled_by_policy")
+        self.assertNotIn("SecretVaultData", r_post.text)
+
 
 if __name__ == "__main__":
     unittest.main()

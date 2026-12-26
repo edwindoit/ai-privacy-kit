@@ -27,6 +27,7 @@ import contextlib
 import errno
 import hashlib
 import hmac
+import importlib.util
 import inspect
 import json
 import math
@@ -327,6 +328,7 @@ class AirlockConfig:
     hard_redact_secrets: bool = True
     enable_person_scorer: bool = True
     enable_encoded_scanner: bool = True
+    newmean_pii_enabled: bool = True
     preserve_code_syntax: bool = False
     disabled_mask_labels: tuple[str, ...] = ()
     permanent_strip_labels: tuple[str, ...] = ()
@@ -342,6 +344,8 @@ class AirlockConfig:
             )
         if not isinstance(self.enable_encoded_scanner, bool):
             raise ValueError("enable_encoded_scanner must be a bool.")
+        if not isinstance(self.newmean_pii_enabled, bool):
+            raise ValueError("newmean_pii_enabled must be a bool.")
         if self.token_id_mode not in ("session_hmac", "random_opaque"):
             raise ValueError(
                 f"Unsupported token_id_mode {self.token_id_mode!r}; expected 'session_hmac' or 'random_opaque'."
@@ -2162,10 +2166,28 @@ class CompositeEntityDetector:
         extra_known_names: Iterable[str] = (),
         extra_known_orgs: Iterable[str] = (),
         enable_encoded_scanner: bool = True,
+        enable_newmean_pii: bool = True,
     ) -> list[EntitySpan]:
         all_spans: list[EntitySpan] = []
         for det in self.detectors:
-            if isinstance(det, (HeuristicEntityDetector, CompositeEntityDetector)):
+            if not enable_newmean_pii and isinstance(det, NewmeanPiiSpanDetector):
+                continue
+            if isinstance(det, CompositeEntityDetector):
+                all_spans.extend(
+                    det.detect(
+                        text,
+                        known_entities=known_entities,
+                        enable_date_detection=enable_date_detection,
+                        enable_amount_detection=enable_amount_detection,
+                        preserve_code_syntax=preserve_code_syntax,
+                        enable_person_detection=enable_person_detection,
+                        extra_known_names=extra_known_names,
+                        extra_known_orgs=extra_known_orgs,
+                        enable_encoded_scanner=enable_encoded_scanner,
+                        enable_newmean_pii=enable_newmean_pii,
+                    )
+                )
+            elif isinstance(det, HeuristicEntityDetector):
                 all_spans.extend(
                     det.detect(
                         text,
@@ -2190,6 +2212,16 @@ class CompositeEntityDetector:
                     sub_spans = [sp for sp in sub_spans if sp.label != "PERSON"]
                 all_spans.extend(sub_spans)
         return _resolve_overlapping_spans(all_spans)
+
+
+def _is_newmean_pii_available() -> bool:
+    """Return True when optional `newmean_pii` is importable or pre-loaded in `sys.modules`."""
+    if sys.modules.get("newmean_pii") is not None:
+        return True
+    try:
+        return importlib.util.find_spec("newmean_pii") is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -3992,12 +4024,21 @@ class AirlockSession:
         )
         if self.vault.session_id != session_id:
             raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
-        self.detector: EntityDetector = detector or HeuristicEntityDetector(
+        self._custom_detector: bool = detector is not None
+        self._heuristic_detector = HeuristicEntityDetector(
             enable_person_scorer=config.enable_person_scorer,
             enable_encoded_scanner=config.enable_encoded_scanner,
             extra_known_names=config.extra_known_names,
             extra_known_orgs=config.extra_known_orgs,
         )
+        if detector is not None:
+            self.detector: EntityDetector = detector
+        elif config.newmean_pii_enabled and _is_newmean_pii_available():
+            self.detector = CompositeEntityDetector(
+                [self._heuristic_detector, NewmeanPiiSpanDetector()]
+            )
+        else:
+            self.detector = self._heuristic_detector
         self._lock = threading.RLock()
         # Incremental exact-token index over `self.vault.real_to_mask` so multi-thousand-entry
         # persistent project vaults stay O(|text|) instead of O(|vault| * |text|).
@@ -4165,8 +4206,43 @@ class AirlockSession:
         allow_dates = "DATE" not in disabled_labels
         allow_amounts = "AMOUNT" not in disabled_labels
 
-        if isinstance(self.detector, (HeuristicEntityDetector, CompositeEntityDetector)):
+        if (
+            not self._custom_detector
+            and self.config.newmean_pii_enabled
+            and isinstance(self.detector, HeuristicEntityDetector)
+            and _is_newmean_pii_available()
+        ):
+            self.detector = CompositeEntityDetector(
+                [self._heuristic_detector, NewmeanPiiSpanDetector()]
+            )
+
+        if isinstance(self.detector, CompositeEntityDetector):
             detected = self.detector.detect(
+                text,
+                known_entities=known_entities,
+                enable_date_detection=allow_dates,
+                enable_amount_detection=allow_amounts,
+                preserve_code_syntax=eff_code,
+                enable_person_detection=("PERSON" not in disabled_labels),
+                extra_known_names=self.config.extra_known_names,
+                extra_known_orgs=self.config.extra_known_orgs,
+                enable_encoded_scanner=False,
+                enable_newmean_pii=self.config.newmean_pii_enabled,
+            )
+        elif isinstance(self.detector, HeuristicEntityDetector):
+            detected = self.detector.detect(
+                text,
+                known_entities=known_entities,
+                enable_date_detection=allow_dates,
+                enable_amount_detection=allow_amounts,
+                preserve_code_syntax=eff_code,
+                enable_person_detection=("PERSON" not in disabled_labels),
+                extra_known_names=self.config.extra_known_names,
+                extra_known_orgs=self.config.extra_known_orgs,
+                enable_encoded_scanner=False,
+            )
+        elif isinstance(self.detector, NewmeanPiiSpanDetector) and not self.config.newmean_pii_enabled:
+            detected = self._heuristic_detector.detect(
                 text,
                 known_entities=known_entities,
                 enable_date_detection=allow_dates,

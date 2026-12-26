@@ -1194,11 +1194,30 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     """Attach v2 privacy gateway subcommands to a parent `argparse` subparsers group."""
     stp = sub.add_parser(
         "setup",
-        help="60-second setup: detect local/TEE endpoints, init 0600 config, and run doctor + selftest.",
+        help="Non-destructive 60-second setup: detect local/TEE endpoints, init 0600 config, run doctor + selftest, and print next-step commands.",
+        description=(
+            "Non-destructive setup: probes 127.0.0.1 for optional local/TEE endpoints, initializes 0600 "
+            "Control Center config if absent, runs `doctor` and `selftest`, and prints the exact next-step "
+            "command (`privacy-kit service install`) and URL (`http://127.0.0.1:<port>/#setup`). "
+            "Never installs background services or opens a browser automatically."
+        ),
     )
-    stp.add_argument("--yes", "-y", action="store_true", help="Run non-interactively with safe defaults.")
-    stp.add_argument("--no-open", action="store_true", help="Do not open the dashboard URL in a browser.")
-    stp.add_argument("--no-service", action="store_true", help="Do not install or start the background service.")
+    stp.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Non-interactive no-op compatibility flag (setup is always non-interactive and non-destructive).",
+    )
+    stp.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Non-interactive no-op compatibility flag (setup never opens a browser automatically; prints http://127.0.0.1:<port>/#setup).",
+    )
+    stp.add_argument(
+        "--no-service",
+        action="store_true",
+        help="Non-interactive no-op compatibility flag (setup never installs background services; prints `privacy-kit service install`).",
+    )
     stp.add_argument(
         "--port",
         type=int,
