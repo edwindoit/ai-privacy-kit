@@ -81,6 +81,56 @@ is_apk_checkout() {
   [ -f "$dir/pyproject.toml" ] && grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*"ai-privacy-kit"[[:space:]]*$' "$dir/pyproject.toml"
 }
 
+validate_repo_url() {
+  local url="$1"
+  local rest=""
+  local authority=""
+  local host=""
+  local port=""
+  case "$url" in
+    git+https://*) rest="${url#git+https://}" ;;
+    https://*) rest="${url#https://}" ;;
+    *)
+      printf 'Error: AI_PRIVACY_KIT_REPO_URL must use https:// or git+https://.\n' >&2
+      exit 1
+      ;;
+  esac
+  case "$url" in
+    *[[:space:]]*|*[[:cntrl:]]*|*\;*|*\"*|*\'*|*\\*)
+      printf 'Error: AI_PRIVACY_KIT_REPO_URL must not contain whitespace, control characters, or unsafe delimiters.\n' >&2
+      exit 1
+      ;;
+  esac
+  authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%\#*}"
+  case "$authority" in
+    *@*)
+      printf 'Error: AI_PRIVACY_KIT_REPO_URL must not contain @ userinfo credentials.\n' >&2
+      exit 1
+      ;;
+  esac
+  host="$authority"
+  case "$authority" in
+    *:*)
+      host="${authority%%:*}"
+      port="${authority#*:}"
+      case "$port" in
+        ""|*[!0-9]*)
+          printf 'Error: AI_PRIVACY_KIT_REPO_URL has an invalid port.\n' >&2
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
+  case "$host" in
+    ""|.*|-*|*[!A-Za-z0-9.-]*)
+      printf 'Error: AI_PRIVACY_KIT_REPO_URL has an invalid host.\n' >&2
+      exit 1
+      ;;
+  esac
+}
+
 PYTHON_BIN="$(find_python || true)"
 if [ -z "$PYTHON_BIN" ]; then
   cat >&2 <<'EOF'
@@ -112,6 +162,7 @@ if [ -n "$LOCAL_DIR" ]; then
   INSTALL_SPEC="${LOCAL_DIR}[recommended]"
   SOURCE_LABEL="$LOCAL_DIR"
 else
+  validate_repo_url "$REPO_URL"
   INSTALL_SPEC="ai-privacy-kit[recommended] @ ${REPO_URL}"
   SOURCE_LABEL="$REPO_URL"
 fi
@@ -126,12 +177,15 @@ if command -v uv >/dev/null 2>&1; then
 elif command -v pipx >/dev/null 2>&1; then
   pipx install --force --python "$PYTHON_BIN" "$INSTALL_SPEC"
 else
-  (umask 077 && mkdir -p "$BIN_DIR" "$(dirname "$VENV_DIR")")
-  if [ ! -x "$VENV_DIR/bin/python" ]; then
-    "$PYTHON_BIN" -m venv "$VENV_DIR"
-  fi
-  "$VENV_DIR/bin/python" -m pip install --upgrade "$INSTALL_SPEC"
-  ln -sfn "$VENV_DIR/bin/privacy-kit" "$BIN_DIR/privacy-kit"
+  (
+    umask 077
+    mkdir -p "$BIN_DIR" "$(dirname "$VENV_DIR")"
+    if [ ! -x "$VENV_DIR/bin/python" ]; then
+      "$PYTHON_BIN" -m venv "$VENV_DIR"
+    fi
+    "$VENV_DIR/bin/python" -m pip install --upgrade "$INSTALL_SPEC"
+    ln -sfn "$VENV_DIR/bin/privacy-kit" "$BIN_DIR/privacy-kit"
+  )
 fi
 
 CLI_BIN=""

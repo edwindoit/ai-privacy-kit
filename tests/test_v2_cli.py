@@ -3455,9 +3455,11 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             self.assertEqual(len(prompts), 3)
             self.assertIn("Step 1 — Essentials & Local Detection", out)
             self.assertIn("Step 2 — Optional Local Models", out)
+            self.assertIn("Pull recommended local model via Ollama (gemma4:12b — local chat + vision)", out)
             self.assertIn("Step 3 — Verify Privacy Walls", out)
             self.assertIn("✓ Privacy Shield is installed, verified, and running!", out)
             self.assertIn("Setup dashboard: http://127.0.0.1:8795/#setup", out)
+            self.assertIn("Custom host tools (mail, chats, internal APIs)? See docs/custom-tools.md", out)
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
 
             # 2. Ollama absent + user declines service -> zero ollama/service-install/browser calls
@@ -3483,6 +3485,7 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
             out2 = buf_no_svc.getvalue()
             self.assertEqual(rc2, 0, out2)
             self.assertIn("Ollama not detected", out2)
+            self.assertIn("Custom host tools (mail, chats, internal APIs)? See docs/custom-tools.md", out2)
             self.assertEqual(service_calls, [("127.0.0.1", 8795, True)])
             self.assertEqual(opened_urls, [])
 
@@ -3539,6 +3542,102 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                 )
             self.assertEqual(rc4, 0, buf_yes.getvalue())
             self.assertIn("Privacy Shield — 60-Second Setup", buf_yes.getvalue())
+            self.assertIn(
+                "Optional custom host tools (mail, chats, internal APIs): see docs/custom-tools.md",
+                buf_yes.getvalue(),
+            )
+
+            # 5. Non-interactive --json also includes the 4th custom host tools next_step
+            args_yes_json = parser.parse_args([
+                "setup",
+                "--yes",
+                "--no-open",
+                "--no-service",
+                "--json",
+                "--port", "8795",
+                "--settings-path", str(settings_path),
+                "--mirrors-root", str(mirrors_root),
+            ])
+            buf_yes_json = io.StringIO()
+            with (
+                mock.patch.object(v2_cli, "detect_local_and_tee_endpoints", return_value=[]),
+                mock.patch.object(v2_cli, "run_environment_doctor", return_value=pass_doc),
+                mock.patch.object(v2_cli, "run_proxy_selftest", return_value=pass_st),
+                mock.patch.object(v2_cli, "is_pseudonym_encryption_available", return_value=False),
+                redirect_stdout(buf_yes_json),
+            ):
+                rc5 = v2_cli._run_setup(args_yes_json)
+            self.assertEqual(rc5, 0, buf_yes_json.getvalue())
+            data5 = json.loads(buf_yes_json.getvalue())
+            self.assertEqual(
+                data5["next_steps"][3],
+                "Optional custom host tools (mail, chats, internal APIs): see docs/custom-tools.md",
+            )
+
+    def test_find_trusted_ollama_bin_rejects_world_writable_and_symlinks_to_world_writable(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-ollama-trust-") as td:
+            root = Path(td)
+            safe_dir = root / "safe_bin"
+            safe_dir.mkdir(mode=0o755)
+            writable_dir = root / "writable_dir"
+            writable_dir.mkdir(mode=0o755)
+
+            # 1. World-writable binary directly in trusted dir is rejected
+            ww_bin = safe_dir / "ollama"
+            ww_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fd = os.open(ww_bin, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o777)
+            finally:
+                os.close(fd)
+            with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
+                self.assertIsNone(v2_cli._find_trusted_ollama_bin())
+
+            # 2. Symlink in trusted dir pointing to a world-writable target is rejected
+            ww_bin.unlink()
+            ww_target = root / "target_ww"
+            ww_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fd = os.open(ww_target, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o757)
+            finally:
+                os.close(fd)
+            os.symlink(ww_target, safe_dir / "ollama")
+            with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
+                self.assertIsNone(v2_cli._find_trusted_ollama_bin())
+
+            # 3. Symlink pointing into a world-writable directory is rejected even if target is 0755
+            (safe_dir / "ollama").unlink()
+            dir_fd = os.open(writable_dir, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(dir_fd, 0o777)
+            finally:
+                os.close(dir_fd)
+            target_in_ww_dir = writable_dir / "ollama_real"
+            target_in_ww_dir.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fd = os.open(target_in_ww_dir, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+            os.symlink(target_in_ww_dir, safe_dir / "ollama")
+            with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
+                self.assertIsNone(v2_cli._find_trusted_ollama_bin())
+
+            # 4. Symlink to a regular 0755 binary in a non-world-writable dir is accepted
+            (safe_dir / "ollama").unlink()
+            good_dir = root / "cellar_bin"
+            good_dir.mkdir(mode=0o755)
+            good_target = good_dir / "ollama"
+            good_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fd = os.open(good_target, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+            os.symlink(good_target, safe_dir / "ollama")
+            with mock.patch.object(v2_cli, "_TRUSTED_OLLAMA_DIRS", (str(safe_dir),)):
+                self.assertEqual(v2_cli._find_trusted_ollama_bin(), os.path.realpath(str(good_target)))
 
     def test_install_script_syntax_flags_and_mocked_installers(self) -> None:
         import subprocess
@@ -3645,9 +3744,76 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
                     self.assertIn(f"py:-m pip install --upgrade {expected_spec}", calls)
                     self.assertTrue((fake_home / ".local/bin/privacy-kit").is_symlink())
                     self.assertEqual(stat.S_IMODE(os.lstat(fake_home / ".local/bin").st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(os.lstat(fake_home / ".local/venvs/ai-privacy-kit").st_mode), 0o700)
                 self.assertIn("cli:--help", calls)
                 self.assertIn("cli:setup --yes --no-open --no-service", calls)
                 self.assertIn("PATH hint:", proc.stdout)
+
+        # 3. Invalid AI_PRIVACY_KIT_REPO_URL fails closed before invoking any installer
+        bad_urls = (
+            "http://example.com/edwindoit/ai-privacy-kit.git",
+            "file:///tmp/ai-privacy-kit",
+            "https://user:pass@example.com/edwindoit/ai-privacy-kit.git",
+            "git+https://token@example.com/edwindoit/ai-privacy-kit.git",
+            "https://example.com/repo.git --extra-index-url https://evil.example",
+            "https://example.com/repo.git\nevil",
+            "https://example.com/repo.git;os_name=='posix'",
+            "https://",
+        )
+        for bad_url in bad_urls:
+            with self.subTest(bad_repo_url=bad_url), tempfile.TemporaryDirectory(prefix="apk-bad-url-") as td:
+                root = Path(td)
+                fake_home = root / "home"
+                fake_home.mkdir()
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                log_file = root / "calls.log"
+                copied_script = root / "install.sh"
+                copied_script.write_text(script_text, encoding="utf-8")
+
+                py_stub = fake_bin / "python3"
+                py_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "if [ \"${1:-}\" = \"-c\" ]; then exit 0; fi\n"
+                    f"printf 'py:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                fd = os.open(py_stub, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(fd, 0o755)
+                finally:
+                    os.close(fd)
+
+                uv_stub = fake_bin / "uv"
+                uv_stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf 'uv:%s\\n' \"$*\" >> \"{log_file}\"\n"
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                fd = os.open(uv_stub, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(fd, 0o755)
+                finally:
+                    os.close(fd)
+
+                env = {
+                    "HOME": str(fake_home),
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "LANG": "C",
+                    "AI_PRIVACY_KIT_REPO_URL": bad_url,
+                }
+                proc = subprocess.run(
+                    ["/bin/bash", str(copied_script), "--non-interactive", "--no-setup"],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected rejection for {bad_url!r}; stdout={proc.stdout}")
+                self.assertFalse(log_file.exists(), f"Installer was invoked for invalid URL {bad_url!r}")
 
 
 if __name__ == "__main__":

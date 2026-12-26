@@ -4526,8 +4526,18 @@ def _find_trusted_ollama_bin() -> str | None:
     """Return an executable `ollama` binary from fixed trusted system directories only."""
     for directory in _TRUSTED_OLLAMA_DIRS:
         candidate = os.path.join(directory, "ollama")
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
+        try:
+            resolved = os.path.realpath(candidate)
+            st = os.lstat(resolved)
+            parent_st = os.stat(os.path.dirname(resolved))
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if (st.st_mode & 0o002) != 0 or (parent_st.st_mode & 0o002) != 0:
+            continue
+        if os.access(resolved, os.X_OK):
+            return resolved
     return None
 
 
@@ -4763,7 +4773,7 @@ def _run_setup(
                 if eff_ollama_bin:
                     models_label = ", ".join(DEFAULT_OLLAMA_RECOMMENDED_MODELS)
                     print("  [1] Essentials only (Recommended — fast, ready now)")
-                    print(f"  [2] Pull recommended local models via Ollama ({models_label} + local chat)")
+                    print(f"  [2] Pull recommended local model via Ollama ({models_label} — local chat + vision)")
                     print("  [3] Skip for now")
                     choice = _prompt_line("Choose [1/2/3] (Enter = 1): ", eff_input) or "1"
                     if choice == "2":
@@ -4857,6 +4867,7 @@ def _run_setup(
             if service_installed:
                 print("✓ Privacy Shield is installed, verified, and running!")
                 print(f"  Setup dashboard: {setup_url}")
+                print("  Custom host tools (mail, chats, internal APIs)? See docs/custom-tools.md")
                 if not bool(getattr(args, "no_open", False)):
                     eff_browser_open = (
                         browser_open_fn if browser_open_fn is not None else webbrowser.open
@@ -4871,6 +4882,7 @@ def _run_setup(
                 print("✓ Privacy Shield is installed and verified!")
                 print(f"  Start service:   privacy-kit service install --port {port}")
                 print(f"  Setup dashboard: {setup_url}")
+                print("  Custom host tools (mail, chats, internal APIs)? See docs/custom-tools.md")
             return 0
         except KeyboardInterrupt:
             print("\nSetup cancelled.")
@@ -4895,6 +4907,7 @@ def _run_setup(
         f"Start background service: privacy-kit service install --port {port}",
         f"Open Privacy Shield setup: {setup_url}",
         "Onboard a folder: privacy-kit mirror onboard <dir>",
+        "Optional custom host tools (mail, chats, internal APIs): see docs/custom-tools.md",
     ]
 
     payload: dict[str, Any] = {

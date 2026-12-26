@@ -83,7 +83,10 @@ privacy-kit doctor && privacy-kit selftest
 - `privacy-kit doctor` runs strictly read-only host, permission (`0700`/`0600`), encryption, and live Wall 3 OS sandbox escape probes (macOS Seatbelt).
 - `privacy-kit selftest` mints fresh synthetic canaries and verifies Wall 2 end-to-end against an in-process proxy (zero external network calls, zero persistent files left behind).
 
-**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask for explicit approval before running Step 3 or Step 4.
+**STOP HERE.** Report the exact `doctor` and `selftest` results to the user, explain Full 3-Wall protection (**Masked Mirror + Sandbox**), and ask the user explicitly whether they want to:
+- (a) start the background service (**Step 3**),
+- (b) onboard folders and connect their AI agent (**Step 4**), and
+- (c) plug in any custom host tools (mail, chats, calendar, internal APIs — see `docs/custom-tools.md`).
 
 ---
 
@@ -136,6 +139,15 @@ privacy-kit proposals apply <proposal_id>
 ```
 
 > **Optional macOS host egress firewall (zero code):** For defense-in-depth alongside Masked Mirror + Sandbox, install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to audit or restrict outbound connections from local binaries.
+
+#### Optional: Plug In Custom Host Tools (Mail, Chats, Internal APIs)
+
+Ask whether the user wants to connect custom host CLIs or MCPs (such as mail, messaging, calendar, or internal APIs) and direct them to `docs/custom-tools.md`. Follow one of the two safe patterns:
+
+- **Host-side Airlock MCP Wall (for Frontier cloud models):** Wrap read-only host tools on the host side behind `PrivacyMcpHandlers` using the active session's `AirlockSession` pseudonym map and `verify_no_outbound_leaks`, and stage writes through `propose_action` for human approval.
+- **Local AI or Verified E2EE TEE only:** Run raw custom host tools strictly with a Local AI (`default_engine=local_only`) or Verified E2EE TEE (`tinfoil` / `maple`) model so no plaintext leaves for a Frontier cloud provider.
+
+Never expose raw, unmasked mail, chat, or database tools directly to a cloud model or inside the offline Seatbelt sandbox.
 
 ---
 
