@@ -51,6 +51,7 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_HARNESS_MODES,
     compute_recommendations,
     is_irreversible_write_action,
+    is_local_only_lockdown,
     is_sensitive_system_app,
     probe_local_endpoints,
     resolve_effective_strict_file_policy,
@@ -1416,6 +1417,93 @@ class LocalShieldEventLogTests(unittest.TestCase):
         self.assertEqual(
             entry_explicit["tool_sink_decisions"],
             {"restored": 7, "kept_masked_network_guard": 3},
+        )
+
+    def test_round1_p0_p1_p2_settings_validation_legacy_migration_and_lockdown_semantics(self) -> None:
+        """P0-2/S1 + P1-1 + P2-1 regression tests on ControlCenterSettings & is_local_only_lockdown."""
+        # 1. P0-2 / S1: strict=True REJECTS sensitive system apps (display name, bundle path, bundle ID).
+        for bad_app in (
+            "Terminal",
+            "Terminal.app/",
+            "/System/Applications/Utilities/Terminal.app/",
+            "/Applications/Obsidian.app/Contents/MacOS/Electron",
+            "/Applications/Bitwarden.app/Contents/MacOS/Electron",
+            "/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "com.apple.finder",
+            "com.bitwarden.desktop",
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.apple.keychainaccess",
+            "com.apple.passwords",
+            "com.apple.systempreferences",
+            "md.obsidian",
+            "com.apple.activitymonitor",
+            "com.apple.diskutility",
+            "com.apple.console",
+        ):
+            with self.assertRaises(ControlCenterValidationError, msg=f"strict=True must reject {bad_app!r}"):
+                ControlCenterSettings.from_dict({"desktop_allowed_apps": [bad_app]}, strict=True)
+
+        # 2. P0-2 / S1: strict=False (legacy 0600 load) silently strips sensitive apps without crashing!
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "legacy_apps.json"
+            payload_bytes = json.dumps(
+                {
+                    "settings": {
+                        "desktop_allowed_apps": [
+                            "Terminal",
+                            "/Applications/Bitwarden.app/Contents/MacOS/Electron",
+                            "com.1password.1password",
+                            "Calculator",
+                        ],
+                        "strict_file_policy": "block",
+                        "preset": "local",
+                    }
+                }
+            ).encode("utf-8")
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, payload_bytes)
+            finally:
+                os.close(fd)
+            loaded = ControlCenterStore(p).get()
+            self.assertEqual(loaded.desktop_allowed_apps, ("Calculator",))
+            self.assertEqual(loaded.private_files_mode, "local_only")
+            self.assertEqual(loaded.default_engine, "local_only")
+
+        # 3. P1-1: Legacy strict_file_policy='block' & preset/posture local/local_only migrate safely!
+        s_block = ControlCenterSettings.from_dict({"strict_file_policy": "block"}, strict=False)
+        self.assertEqual(s_block.private_files_mode, "local_only")
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings.from_dict({"strict_file_policy": "allow_masked"}, strict=True)
+
+        for legacy_local_payload in (
+            {"preset": "local"},
+            {"preset": "local_only"},
+            {"posture": "local"},
+            {"posture": "local_only"},
+        ):
+            migrated = ControlCenterSettings.from_dict(legacy_local_payload, strict=False)
+            self.assertEqual(migrated.default_engine, "local_only", legacy_local_payload)
+
+        # 4. P2-1: is_local_only_lockdown() is True ONLY when lockdown=True (NOT merely default_engine='local_only').
+        self.assertTrue(is_local_only_lockdown(ControlCenterSettings(lockdown=True)))
+        self.assertTrue(is_local_only_lockdown(ControlCenterSettings.default_for_lockdown()))
+        self.assertFalse(is_local_only_lockdown(ControlCenterSettings(default_engine="local_only", lockdown=False)))
+        self.assertFalse(
+            is_local_only_lockdown(
+                ControlCenterSettings(
+                    execution_lane="local_hands",
+                    default_engine="local_only",
+                    lockdown=False,
+                    browser_interaction_mode="read_only",
+                    desktop_control_mode="inspect",
+                )
+            )
         )
 
 

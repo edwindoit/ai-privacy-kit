@@ -246,7 +246,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts", "router"},
             "dashboard": {"contracts", "telemetry"},
-            "control_center": {"airlock", "contracts", "egress", "router", "telemetry", "vault_gate"},
+            "control_center": {"airlock", "contracts", "desktop_agent", "egress", "router", "telemetry", "vault_gate"},
             "proxy": {
                 "airlock",
                 "browser_agent",
@@ -11230,6 +11230,142 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             # Check Rehydration Oracle warning surfaced when fabricated tokens appeared
             oracle_hdr = int(hdrs_c.get("x-privacy-rehydration-oracle-blocked", "0"))
             self.assertGreaterEqual(oracle_hdr, 1)
+
+    def test_round1_p0_2_sensitive_app_http_rejection_and_p1_3_server_side_lane3_mirror_block(self) -> None:
+        """P0-2 + P1-3/S3: HTTP rejects sensitive desktop_allowed_apps with 400; Lane 3 fails closed when live mirrors are mounted."""
+        live_mirrors_state = {"mounted": True}
+
+        def mirror_status_cb() -> dict[str, Any]:
+            if live_mirrors_state["mounted"]:
+                return {
+                    "projects": [
+                        {
+                            "name": "vault",
+                            "project_id": "vault",
+                            "profile": "vault",
+                            "mode": "persistent",
+                            "status": "ready",
+                            "files": 12,
+                            "strict_excluded_count": 2,
+                            "blocked_files_count": 0,
+                            "last_sync_at": "2026-12-26T00:00:00Z",
+                        }
+                    ],
+                    "project_count": 1,
+                    "last_sync_at": "2026-12-26T00:00:00Z",
+                }
+            return {"projects": [], "project_count": 0, "last_sync_at": ""}
+
+        class _OkDispatcher:
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                return UpstreamResult(provider_id="mock", model=request.model, content="ok")
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "r1_lane3.jsonl",
+            control_settings_path=self.root / "r1_lane3_ctrl.json",
+        )
+        with PrivacyProxyServer(
+            cfg,
+            availability=_default_availability(),
+            dispatcher=_OkDispatcher(),
+            mirror_status_provider=mirror_status_cb,
+        ) as srv:
+            ctrl_hdrs = {"X-Privacy-Control-Token": srv.control_token}
+
+            # 1. P0-2: BOTH /v1/control/settings and /v1/control/config REJECT sensitive system apps with HTTP 400!
+            for ep in ("/v1/control/settings", "/v1/control/config"):
+                for bad_app in (
+                    "Terminal",
+                    "com.apple.Terminal",
+                    "/Applications/Bitwarden.app/Contents/MacOS/Electron",
+                    "com.1password.1password",
+                    "md.obsidian",
+                ):
+                    st_bad, _, raw_bad = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        ep,
+                        headers=ctrl_hdrs,
+                        body=json.dumps({"desktop_allowed_apps": [bad_app]}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bad, 400, f"{ep} should reject {bad_app!r}: {raw_bad!r}")
+
+            # 2. Switch to Lane 3 (single_target_cloud) with approved non-sensitive target.
+            st_set, _, raw_set = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/control/settings",
+                headers=ctrl_hdrs,
+                body=json.dumps(
+                    {
+                        "execution_lane": "single_target_cloud",
+                        "browser_allowed_domains": ["example.org"],
+                        "desktop_allowed_apps": ["Calculator"],
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_set, 200, raw_set.decode("utf-8"))
+            state_json = json.loads(raw_set.decode("utf-8"))
+            self.assertFalse(state_json["execution_lane_status"]["allowed"])
+            self.assertEqual(state_json["execution_lane_status"]["reason_code"], "lane_3_forbids_mirror_mount")
+
+            # 3. P1-3 / S3: Lane 3 inference MUST fail closed with HTTP 403 lane_3_forbids_mirror_mount
+            #    EVEN WHEN X-Privacy-Mounted-Mirror header is OMITTED or explicitly "false"!
+            for extra_hdr in ({}, {"X-Privacy-Mounted-Mirror": "false"}):
+                st_inf, _, raw_inf = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/chat/completions",
+                    headers=extra_hdr,
+                    body=json.dumps(
+                        {
+                            "model": "privacy:safe-frontier/gpt-5.4",
+                            "messages": [{"role": "user", "content": "Hello"}],
+                            "stream": False,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(st_inf, 403, raw_inf.decode("utf-8"))
+                self.assertEqual(json.loads(raw_inf.decode("utf-8"))["error"]["code"], "lane_3_forbids_mirror_mount")
+
+            # 4. Once zero live mirrors are mounted, Lane 3 succeeds cleanly (and explicit header=true still blocks)!
+            live_mirrors_state["mounted"] = False
+            st_ok, _, raw_ok = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                        "stream": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200, raw_ok.decode("utf-8"))
+
+            st_hdr_blk, _, raw_hdr_blk = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"X-Privacy-Mounted-Mirror": "true"},
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": "Hello"}],
+                        "stream": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_hdr_blk, 403, raw_hdr_blk.decode("utf-8"))
+            self.assertEqual(json.loads(raw_hdr_blk.decode("utf-8"))["error"]["code"], "lane_3_forbids_mirror_mount")
 
 
 if __name__ == "__main__":

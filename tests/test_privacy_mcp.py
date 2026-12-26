@@ -1275,10 +1275,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertEqual(r_dis.error_code, "disabled_by_policy")
         self.assertEqual(exec_calls, [])
 
-        # 2. Local-only lockdown (default_for_lockdown AND default_engine='local_only' even if sandbox_allow_exec=True)
+        # 2. Local-only lockdown (default_for_lockdown AND lockdown=True even if sandbox_allow_exec=True)
         for lock_settings in (
             ControlCenterSettings.default_for_lockdown(),
-            ControlCenterSettings(default_engine="local_only", sandbox_allow_exec=True, sandbox_allow_edits=True),
+            ControlCenterSettings(lockdown=True, sandbox_allow_exec=True, sandbox_allow_edits=True),
         ):
             h_lock = PrivacyMcpHandlers(settings=lock_settings, sandbox_exec_fn=fake_exec)
             self.assertNotIn("sandbox_exec", {t["name"] for t in h_lock.list_tools()})
@@ -5009,7 +5009,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         for lock_label, lock_settings in (
             ("lockdown_flag", ControlCenterSettings(lockdown=True, **all_enabled_kwargs)),
             ("default_for_lockdown", ControlCenterSettings.default_for_lockdown()),
-            ("default_engine_local_only", ControlCenterSettings(default_engine="local_only", **all_enabled_kwargs)),
+            ("legacy_lockdown_posture", ControlCenterSettings.from_dict({"posture": "lockdown"}, strict=False)),
         ):
             with self.subTest(lock_label=lock_label):
                 handlers = PrivacyMcpHandlers(
@@ -5242,6 +5242,98 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
             )
             self.assertTrue(r_t_off.ok, r_t_off.text)
             self.assertIn("employee_salary_eur", r_t_off.text)
+
+    def test_round1_p0_1_p1_2_p2_1_desktop_args_web_browse_writes_and_lane2_local_only(self) -> None:
+        """P0-1/S2 + P1-2 + P2-1 regression tests in PrivacyMcpHandlers."""
+        # 1. P0-1 / S2: desktop_act blocks sensitive apps across ALL 5 keys even on inspect & paired with allowed app_name,
+        #    and rejects conflicting app keys without ever calling desktop_act_fn.
+        desk_calls: list[dict[str, Any]] = []
+        h_desk = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="single_target_cloud",
+                desktop_control_mode="interactive_confirm",
+                desktop_allowed_apps=("Notes", "Calculator"),
+            ),
+            workspaces=[],
+            desktop_act_fn=lambda req: desk_calls.append(dict(req)) or {"ok": True, "text": "ok"},
+        )
+        for bad_args in (
+            {"action": "inspect", "app_name": "Notes", "bundle_id": "com.apple.Terminal"},
+            {"action": "inspect", "app_name": "Notes", "app": "/Applications/Bitwarden.app/Contents/MacOS/Electron"},
+            {"action": "inspect", "app_name": "Notes", "target": "/Applications/Obsidian.app/Contents/MacOS/Electron"},
+            {"action": "inspect", "app_name": "Notes", "target_label": "com.1password.1password"},
+            {"action": "inspect", "bundle_id": "com.apple.keychainaccess"},
+        ):
+            r_bad = h_desk.call_tool("desktop_act", bad_args)
+            self.assertTrue(r_bad.is_error, bad_args)
+            self.assertEqual(r_bad.error_code, "disabled_by_policy", bad_args)
+
+        r_conf = h_desk.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes", "app": "Calculator"})
+        self.assertTrue(r_conf.is_error)
+        self.assertEqual(r_conf.error_code, "invalid_params")
+        self.assertEqual(desk_calls, [])
+
+        # 2. P1-2: web_browse with req_mode != 'read_only' blocks irreversible writes BEFORE invoking web_browse_fn!
+        wb_calls: list[tuple[str, str, str]] = []
+        for mode in ("interactive_confirm", "interactive_auto"):
+            h_wb = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="single_target_cloud",
+                    browser_interaction_mode=mode,
+                    browser_allowed_domains=("example.org",),
+                ),
+                workspaces=[],
+                web_browse_fn=lambda u, g, interaction_mode="read_only": wb_calls.append((u, g, interaction_mode))
+                or {"ok": True, "text": "done"},
+                resolve_public_dns=False,
+            )
+            before_n = len(wb_calls)
+            for goal in ("Pay invoice #42", "Send reply to client", "Submit tax return", "Delete project", "Upload receipt"):
+                r_w = h_wb.call_tool(
+                    "web_browse",
+                    {"url": "https://example.org/app", "goal": goal, "interaction_mode": mode},
+                )
+                self.assertTrue(r_w.is_error, (mode, goal))
+                self.assertEqual(r_w.error_code, "requires_confirmation", (mode, goal))
+                self.assertIn("requires_confirmation", r_w.text)
+            self.assertEqual(len(wb_calls), before_n)
+
+            # Safe non-write interactive goal still works cleanly!
+            r_safe = h_wb.call_tool(
+                "web_browse",
+                {"url": "https://example.org/app", "goal": "Open next page tab", "interaction_mode": mode},
+            )
+            self.assertTrue(r_safe.ok, r_safe.text)
+        self.assertEqual(len(wb_calls), 2)
+
+        # 3. P2-1: Lane 2 (local_hands) + default_engine='local_only' + lockdown=False lists and executes local web_browse & desktop_act!
+        l2_wb_hits: list[Any] = []
+        l2_dk_hits: list[Any] = []
+        h_l2_local = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                default_engine="local_only",
+                lockdown=False,
+                execution_lane="local_hands",
+                browser_interaction_mode="read_only",
+                browser_allowed_domains=("example.org",),
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=("Calculator",),
+            ),
+            workspaces=[],
+            web_browse_fn=lambda u, g, interaction_mode="read_only": l2_wb_hits.append((u, g, interaction_mode))
+            or {"ok": True, "text": "Local page"},
+            desktop_act_fn=lambda req: l2_dk_hits.append(dict(req)) or {"ok": True, "text": "Calc window"},
+            resolve_public_dns=False,
+        )
+        listed_l2 = {t["name"] for t in h_l2_local.list_tools()}
+        self.assertIn("web_browse", listed_l2)
+        self.assertIn("desktop_act", listed_l2)
+        r_l2_wb = h_l2_local.call_tool("web_browse", {"url": "https://example.org/docs", "goal": "Read docs"})
+        self.assertTrue(r_l2_wb.ok, r_l2_wb.text)
+        r_l2_dk = h_l2_local.call_tool("desktop_act", {"action": "inspect", "app_name": "Calculator"})
+        self.assertTrue(r_l2_dk.ok, r_l2_dk.text)
+        self.assertEqual(len(l2_wb_hits), 1)
+        self.assertEqual(len(l2_dk_hits), 1)
 
 
 if __name__ == "__main__":

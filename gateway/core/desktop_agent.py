@@ -127,6 +127,101 @@ DEFAULT_BLOCKED_DESKTOP_APPS: tuple[str, ...] = (
     "disk utility",
 )
 
+SENSITIVE_SYSTEM_APPS_BLOCKLIST: frozenset[str] = frozenset({
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "alacritty",
+    "kitty",
+    "finder",
+    "bitwarden",
+    "1password",
+    "keychain access",
+    "passwords",
+    "system settings",
+    "system preferences",
+    "obsidian",
+    "activity monitor",
+    "disk utility",
+    "console",
+})
+_SENSITIVE_SYSTEM_APP_COMPACT: frozenset[str] = frozenset(
+    re.sub(r"[\s._-]+", "", name.lower()) for name in SENSITIVE_SYSTEM_APPS_BLOCKLIST
+) | frozenset({
+    "onepassword",
+    "onepassword7",
+    "onepassword8",
+    "1password7",
+    "1password8",
+    "bitwardendesktop",
+    "warpstable",
+    "warppreview",
+    "keychain",
+})
+_SENSITIVE_BUNDLE_IDS: frozenset[str] = frozenset({
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.googlecode.iterm",
+    "dev.warp.warp-stable",
+    "dev.warp.warp",
+    "dev.warp.warp-preview",
+    "org.alacritty",
+    "io.alacritty",
+    "net.kovidgoyal.kitty",
+    "com.apple.finder",
+    "com.bitwarden.desktop",
+    "com.1password.1password",
+    "com.1password.mac",
+    "com.1password.browser-helper",
+    "com.agilebits.onepassword7",
+    "com.agilebits.onepassword8",
+    "com.agilebits.onepassword-osx",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.apple.systempreferences",
+    "com.apple.systemsettings",
+    "md.obsidian",
+    "com.apple.activitymonitor",
+    "com.apple.diskutility",
+    "com.apple.console",
+})
+_SENSITIVE_LEADING_TOKENS: frozenset[str] = frozenset({
+    "1password",
+    "onepassword",
+    "bitwarden",
+    "iterm2",
+    "alacritty",
+    "obsidian",
+})
+_SENSITIVE_BUNDLE_PART_SUBSTRINGS: tuple[str, ...] = (
+    "1password",
+    "onepassword",
+    "bitwarden",
+    "keychainaccess",
+    "systemsettings",
+    "systempreferences",
+    "activitymonitor",
+    "diskutility",
+    "iterm",
+    "alacritty",
+    "obsidian",
+)
+_FORBIDDEN_DESKTOP_MODEL_KEYS: frozenset[str] = frozenset({
+    "approved_action_signature",
+    "approved_action_signatures",
+    "pending_action_signature",
+    "confirmation_token",
+    "approval_token",
+    "signature",
+    "bypass_confirmation",
+    "force_confirm",
+})
+_FORBIDDEN_DESKTOP_MODEL_KEY_RE = re.compile(
+    r"(?:signature|confirm|approv|token|bypass|override|authorize|force_confirm|(?:^|_)sig(?:$|_))",
+    re.IGNORECASE,
+)
+
 DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS: tuple[str, ...] = (
     "pay",
     "payment",
@@ -290,31 +385,104 @@ def _require_int(
 
 
 def _normalize_single_app_name(app_name: str) -> str:
-    """Normalize an app name or bundle path to a canonical lowercase base name."""
+    """Normalize an app name, bundle path, or bundle ID to a canonical lowercase base name."""
     cleaned = app_name.strip().rstrip("/\\").strip()
     if "/" in cleaned or "\\" in cleaned:
         cleaned = re.split(r"[/\\]+", cleaned)[-1].strip()
     norm = " ".join(cleaned.lower().split())
-    if norm.endswith(".app"):
-        norm = norm[:-4].strip()
+    for suffix in (".app", ".exe"):
+        if norm.endswith(suffix):
+            norm = norm[: -len(suffix)].strip()
     return norm
 
 
 def _extract_app_name_candidates(app_name: str) -> tuple[str, tuple[str, ...]]:
-    """Return `(primary_norm, all_candidate_norms)` including any `.app` bundle path segments."""
+    """Return `(primary_norm, all_candidate_norms)` inspecting every path segment and `.app` bundle."""
     primary = _normalize_single_app_name(app_name)
     candidates: list[str] = []
-    if primary:
-        candidates.append(primary)
     cleaned = app_name.strip().rstrip("/\\").strip()
-    if "/" in cleaned or "\\" in cleaned:
-        for seg in re.split(r"[/\\]+", cleaned):
-            seg_clean = seg.strip()
-            if seg_clean.lower().endswith(".app"):
+    if cleaned:
+        full_norm = " ".join(cleaned.lower().split())
+        if primary:
+            candidates.append(primary)
+        if full_norm and full_norm not in candidates:
+            candidates.append(full_norm)
+        if "/" in cleaned or "\\" in cleaned:
+            for seg in re.split(r"[/\\]+", cleaned):
+                seg_clean = seg.strip()
+                if not seg_clean:
+                    continue
+                seg_raw_low = " ".join(seg_clean.lower().split())
+                if seg_raw_low and seg_raw_low not in candidates:
+                    candidates.append(seg_raw_low)
                 seg_norm = _normalize_single_app_name(seg_clean)
                 if seg_norm and seg_norm not in candidates:
                     candidates.append(seg_norm)
     return primary, tuple(candidates)
+
+
+def _match_sensitive_candidate(raw_candidate: str) -> bool:
+    """Return True if a single normalized identifier/segment matches any sensitive system app or bundle ID."""
+    norm = " ".join(raw_candidate.strip().rstrip("/\\").strip().lower().split())
+    if not norm:
+        return False
+    stripped = norm
+    for suffix in (".app", ".exe"):
+        if stripped.endswith(suffix):
+            stripped = stripped[: -len(suffix)].strip()
+    for variant in (norm, stripped):
+        if not variant:
+            continue
+        if variant in SENSITIVE_SYSTEM_APPS_BLOCKLIST or variant in _SENSITIVE_BUNDLE_IDS:
+            return True
+        compact = re.sub(r"[\s._-]+", "", variant)
+        if compact in _SENSITIVE_SYSTEM_APP_COMPACT:
+            return True
+        head_parts = [p for p in re.split(r"[\s_-]+", variant) if p]
+        if head_parts and head_parts[0] in _SENSITIVE_LEADING_TOKENS:
+            return True
+        if "." in variant:
+            parts = [p.strip() for p in variant.split(".") if p.strip()]
+            for part in parts:
+                part_compact = re.sub(r"[\s._-]+", "", part)
+                if part in SENSITIVE_SYSTEM_APPS_BLOCKLIST or part_compact in _SENSITIVE_SYSTEM_APP_COMPACT:
+                    return True
+                for blocked_sub in _SENSITIVE_BUNDLE_PART_SUBSTRINGS:
+                    if blocked_sub in part_compact:
+                        return True
+                if part_compact.startswith("warp") and ("warp" in parts or parts[0] == "dev"):
+                    return True
+    return False
+
+
+def is_sensitive_system_app(value: str | None) -> bool:
+    """Canonical fail-closed check for sensitive system apps across names, bundle paths, and bundle IDs.
+
+    Normalizes whitespace and trailing `/` or `\\`, inspects EVERY path segment (including any
+    `.app` bundle segment such as `/Applications/Bitwarden.app/Contents/MacOS/Electron`), and
+    matches both display names and reverse-DNS bundle IDs case-insensitively.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return False
+    cleaned = value.strip().rstrip("/\\").strip()
+    if not cleaned:
+        return False
+    if _match_sensitive_candidate(cleaned):
+        return True
+    if "/" in cleaned or "\\" in cleaned:
+        for seg in re.split(r"[/\\]+", cleaned):
+            seg_clean = seg.strip()
+            if seg_clean and _match_sensitive_candidate(seg_clean):
+                return True
+    return False
+
+
+def _is_forbidden_desktop_model_key(key: Any) -> bool:
+    """Return True if a model-supplied parameter key looks like a confirmation/approval/signature override."""
+    low = str(key).strip().lower()
+    if low in _FORBIDDEN_DESKTOP_MODEL_KEYS:
+        return True
+    return bool(_FORBIDDEN_DESKTOP_MODEL_KEY_RE.search(low))
 
 
 def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]:
@@ -1119,21 +1287,364 @@ def mask_desktop_snapshot(
 
 
 def validate_desktop_app(app_name: str, config: DesktopAgentConfig) -> str:
-    """Validate target desktop application against allow/block policy."""
+    """Validate target desktop application against sensitive-app blocklist and allow/block policy."""
     if not isinstance(config, DesktopAgentConfig):
         raise ContractValidationError("config must be a DesktopAgentConfig instance.")
     if not isinstance(app_name, str) or not app_name.strip():
         raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
+    if is_sensitive_system_app(app_name):
+        raise DesktopPolicyError(
+            f"Desktop application {app_name!r} is permanently blocked by the sensitive system apps blocklist."
+        )
     norm, candidates = _extract_app_name_candidates(app_name)
     if not norm:
         raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
     if any(cand in config.blocked_apps for cand in candidates):
         raise DesktopPolicyError(f"Desktop application {app_name!r} is blocked by policy.blocked_apps.")
-    if config.allowed_apps and norm not in config.allowed_apps:
+    if config.allowed_apps and not any(cand in config.allowed_apps for cand in candidates):
         raise DesktopPolicyError(
             f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
         )
     return app_name.strip()
+
+
+@dataclass(frozen=True)
+class DesktopActArgsValidationResult:
+    """Structured result from the unified `parse_and_validate_desktop_act_args` validator."""
+
+    ok: bool
+    action: DesktopAction | None = None
+    canonical_args: dict[str, Any] | None = None
+    resolved_app: str | None = None
+    error_code: str = ""
+    reason_code: str = ""
+    message: str = ""
+    remediation: str = ""
+    execution_lane: str = ""
+    handoff_tool: str = ""
+
+
+def parse_and_validate_desktop_act_args(
+    args: Mapping[str, Any],
+    *,
+    desktop_control_mode: str,
+    desktop_allowed_apps: Sequence[str] = (),
+    lane_validator: Callable[[str | None], Any] | None = None,
+    inspect_block_error_code: str = "disabled_by_policy",
+) -> DesktopActArgsValidationResult:
+    """Unified fail-closed parser & validator for `desktop_act` arguments.
+
+    Shared by both `privacy_mcp.py` and `sandbox_agent.py`:
+    - Strips any untrusted LLM-supplied confirmation/approval/signature keys.
+    - Rejects conflicting `action` vs `kind` values.
+    - Inspects EVERY app-identifying key (`app_name`, `app`, `bundle_id`, `target`, `target_label`)
+      and rejects ANY value matching `is_sensitive_system_app()` (even on `inspect`, and even when
+      paired with an allowed `app_name`).
+    - Fails closed if multiple explicit app keys (`app_name`, `app`, `bundle_id`, plus `target` on
+      `focus_app`) conflict.
+    - Validates the resolved app/bundle against `desktop_allowed_apps`, `validate_desktop_app()`,
+      and optional `lane_validator(...)`.
+    - Returns canonical `DesktopAction.to_dict()` (never raw `args`).
+    """
+    if not isinstance(args, Mapping):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_args",
+            message="desktop_act arguments must be a JSON object.",
+            remediation="Provide a valid AX+SoM desktop action object.",
+        )
+
+    sanitized_args: dict[str, Any] = {
+        k: v for k, v in args.items() if not _is_forbidden_desktop_model_key(k)
+    }
+
+    has_action = "action" in sanitized_args and sanitized_args.get("action") is not None
+    has_kind = "kind" in sanitized_args and sanitized_args.get("kind") is not None
+    if has_action and not isinstance(sanitized_args.get("action"), str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_action",
+            message="desktop_act 'action' must be a non-empty string.",
+            remediation="Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
+        )
+    if has_kind and not isinstance(sanitized_args.get("kind"), str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_kind",
+            message="desktop_act 'kind' must be a non-empty string if provided.",
+            remediation="Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
+        )
+    action_val = sanitized_args["action"].strip() if has_action else ""
+    kind_val = sanitized_args["kind"].strip() if has_kind else ""
+    if has_action and has_kind and action_val != kind_val:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="conflicting_action_kind",
+            message="desktop_act received conflicting 'action' and 'kind' values.",
+            remediation="Provide only 'action' (or ensure 'action' and 'kind' match exactly).",
+        )
+    act_kind = action_val or kind_val
+    if not act_kind:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="missing_action",
+            message="desktop_act requires a non-empty string 'action'.",
+            remediation="Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
+        )
+
+    mode_norm = str(desktop_control_mode or "off").strip().lower()
+    if mode_norm not in VALID_DESKTOP_CONTROL_MODES or mode_norm == "off":
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="disabled_by_policy",
+            reason_code="desktop_mode_off",
+            message="Desktop control is disabled by policy (desktop_control_mode='off').",
+            remediation="Enable desktop_control_mode ('inspect' or 'interactive_confirm') in Privacy Control Center.",
+        )
+
+    # Type-check and extract EVERY app-identifying key up front (before any allow decision).
+    app_key_values: dict[str, str | None] = {}
+    for app_key in ("app_name", "app", "bundle_id", "target", "target_label"):
+        raw_val = sanitized_args.get(app_key)
+        if raw_val is not None and not isinstance(raw_val, str):
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="invalid_params",
+                reason_code="invalid_app_key",
+                message=f"desktop_act '{app_key}' must be a string if provided.",
+                remediation=f"Pass a string value for '{app_key}'.",
+            )
+        cleaned_val = raw_val.strip() if isinstance(raw_val, str) and raw_val.strip() else None
+        app_key_values[app_key] = cleaned_val
+
+    app_name_str = app_key_values["app_name"]
+    app_alias_str = app_key_values["app"]
+    bundle_id_str = app_key_values["bundle_id"]
+    target_str = app_key_values["target"]
+    target_label_str = app_key_values["target_label"]
+
+    # Hard block ANY sensitive system app across ALL 5 keys (even on `inspect`, even paired with allowed app_name).
+    for key_name in ("app_name", "app", "bundle_id", "target", "target_label"):
+        candidate = app_key_values[key_name]
+        if candidate and is_sensitive_system_app(candidate):
+            if lane_validator is not None:
+                lane_dec = lane_validator(candidate)
+                if not getattr(lane_dec, "allowed", True):
+                    return DesktopActArgsValidationResult(
+                        ok=False,
+                        error_code="disabled_by_policy",
+                        reason_code=str(getattr(lane_dec, "reason_code", "sensitive_system_app_blocked")),
+                        message=str(getattr(lane_dec, "message", "Sensitive system app blocked.")),
+                        remediation="Choose an approved non-sensitive app for the active execution lane.",
+                        execution_lane=str(getattr(lane_dec, "lane", "")),
+                        handoff_tool=str(getattr(lane_dec, "handoff_tool", "")),
+                    )
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="disabled_by_policy",
+                reason_code="sensitive_system_app_blocked",
+                message=(
+                    f"App {sanitize_audit_text(candidate, max_length=64)!r} (in '{key_name}') is permanently "
+                    "blocked by the sensitive system apps blocklist."
+                ),
+                remediation="Choose an approved non-sensitive application.",
+            )
+
+    if mode_norm == "inspect" and act_kind in MUTATING_DESKTOP_ACTION_KINDS:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code=inspect_block_error_code,
+            reason_code="inspect_only_mode",
+            message=f"Desktop action '{act_kind}' is blocked in inspect-only mode.",
+            remediation="Use action='inspect' or switch desktop_control_mode to 'interactive_confirm'.",
+        )
+
+    # Fail closed if multiple explicit app-identifying keys conflict.
+    explicit_app_pairs: list[tuple[str, str]] = []
+    if app_name_str:
+        explicit_app_pairs.append(("app_name", app_name_str))
+    if app_alias_str:
+        explicit_app_pairs.append(("app", app_alias_str))
+    if bundle_id_str:
+        explicit_app_pairs.append(("bundle_id", bundle_id_str))
+    if act_kind == "focus_app" and target_str:
+        explicit_app_pairs.append(("target", target_str))
+    if len(explicit_app_pairs) > 1:
+        norm_identities = {
+            _normalize_single_app_name(val) for _k, val in explicit_app_pairs
+        }
+        if len(norm_identities) > 1:
+            keys_str = ", ".join(f"'{k}'" for k, _v in explicit_app_pairs)
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="invalid_params",
+                reason_code="conflicting_app_keys",
+                message=f"desktop_act received conflicting app identifiers across {keys_str}.",
+                remediation="Provide a single unambiguous 'app_name' (or ensure all app keys match).",
+            )
+
+    app_val = (
+        app_name_str
+        or app_alias_str
+        or bundle_id_str
+        or (target_str if act_kind in ("focus_app", "inspect") else None)
+    )
+
+    raw_ref = sanitized_args.get("ref")
+    if raw_ref is not None and not isinstance(raw_ref, str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_ref",
+            message="desktop_act 'ref' must be a string if provided.",
+            remediation="Pass a string node ref for 'ref'.",
+        )
+    ref_val = (
+        (
+            raw_ref.strip()
+            if isinstance(raw_ref, str) and raw_ref.strip()
+            else target_str
+        )
+        if act_kind in ("click_ref", "double_click_ref", "type_ref")
+        else None
+    )
+
+    raw_key = sanitized_args.get("key")
+    if raw_key is not None and not isinstance(raw_key, str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_key",
+            message="desktop_act 'key' must be a string if provided.",
+            remediation="Pass a string key name for 'key'.",
+        )
+    if act_kind == "press_key":
+        if raw_key is not None:
+            if raw_key in (" ", "\n", "\r", "\r\n"):
+                key_val: str | None = raw_key
+            elif raw_key.endswith(" ") and raw_key.strip():
+                key_val = raw_key.lstrip()
+            else:
+                key_val = raw_key.strip() or None
+        else:
+            key_val = target_str
+    else:
+        key_val = None
+
+    raw_delta = sanitized_args.get("delta_y", 0)
+    if isinstance(raw_delta, bool) or (raw_delta is not None and not isinstance(raw_delta, int)):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_delta_y",
+            message="delta_y must be an integer.",
+            remediation="Pass an integer delta_y for scroll actions.",
+        )
+    delta_y_val = int(raw_delta or 0) if act_kind == "scroll" else 0
+
+    raw_text = sanitized_args.get("text")
+    if raw_text is not None and not isinstance(raw_text, str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_text",
+            message="text must be a string if provided.",
+            remediation="Pass a string value for 'text'.",
+        )
+    text_val = raw_text if act_kind in ("type_ref", "done") else None
+
+    raw_reason = sanitized_args.get("reason")
+    if raw_reason is not None and not isinstance(raw_reason, str):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_reason",
+            message="reason must be a string if provided.",
+            remediation="Pass a string value for 'reason'.",
+        )
+    reason_val = raw_reason or ""
+
+    target_label_val = target_label_str or (target_str or "")
+
+    try:
+        d_action = DesktopAction(
+            kind=act_kind,  # type: ignore[arg-type]
+            ref=ref_val,
+            text=text_val,
+            key=key_val,
+            app_name=app_val,
+            delta_y=delta_y_val,
+            target_label=target_label_val,
+            reason=reason_val,
+        )
+    except (ContractValidationError, ValueError) as exc:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="invalid_params",
+            reason_code="invalid_action_args",
+            message=f"Invalid desktop_act arguments: {sanitize_audit_text(str(exc), max_length=140)}",
+            remediation="Provide a valid AX+SoM desktop action kind and required parameters.",
+        )
+
+    # Execution lane validation (handles Lane 1 mirror block, Lane 2 allowlist, Lane 3 target/mirror rules).
+    if lane_validator is not None:
+        lane_dec = lane_validator(app_val)
+        if not getattr(lane_dec, "allowed", True):
+            handoff_t = str(getattr(lane_dec, "handoff_tool", ""))
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="disabled_by_policy",
+                reason_code=str(getattr(lane_dec, "reason_code", "lane_blocked")),
+                message=str(getattr(lane_dec, "message", "Desktop action blocked by execution lane policy.")),
+                remediation=(
+                    "Use propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session."
+                    if handoff_t
+                    else "Choose an approved non-sensitive app for the active execution lane."
+                ),
+                execution_lane=str(getattr(lane_dec, "lane", "")),
+                handoff_tool=handoff_t,
+            )
+
+    # Validate resolved app/bundle against desktop_allowed_apps & validate_desktop_app.
+    raw_allow_entries = tuple(
+        str(a).strip() for a in (desktop_allowed_apps or ()) if isinstance(a, str) and str(a).strip()
+    )
+    safe_allowed = tuple(a for a in raw_allow_entries if not is_sensitive_system_app(a))
+    if raw_allow_entries and not safe_allowed:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="disabled_by_policy",
+            reason_code="sensitive_system_app_blocked",
+            message="Every configured app in desktop_allowed_apps is blocked by the sensitive system apps blocklist.",
+            remediation="Configure at least one non-sensitive app in desktop_allowed_apps.",
+        )
+    if app_val is not None:
+        d_cfg_check = DesktopAgentConfig(
+            mode=mode_norm,  # type: ignore[arg-type]
+            allowed_apps=safe_allowed,
+        )
+        try:
+            validate_desktop_app(app_val, d_cfg_check)
+        except DesktopPolicyError as exc:
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="disabled_by_policy",
+                reason_code="app_policy",
+                message=sanitize_audit_text(str(exc), max_length=180),
+                remediation="Choose an approved non-sensitive application in desktop_allowed_apps.",
+            )
+
+    return DesktopActArgsValidationResult(
+        ok=True,
+        action=d_action,
+        canonical_args=d_action.to_dict(),
+        resolved_app=app_val,
+    )
 
 
 def desktop_action_signature(
@@ -1645,6 +2156,7 @@ __all__ = [
     "DEFAULT_DESKTOP_IRREVERSIBLE_KEYWORDS",
     "DESKTOP_SNAPSHOT_CLOSE_TAG",
     "DESKTOP_SNAPSHOT_OPEN_TAG",
+    "DesktopActArgsValidationResult",
     "DesktopAction",
     "DesktopActionKind",
     "DesktopActionSafetyDecision",
@@ -1663,12 +2175,15 @@ __all__ = [
     "LocalDesktopAgent",
     "MUTATING_DESKTOP_ACTION_KINDS",
     "MaskedDesktopSnapshot",
+    "SENSITIVE_SYSTEM_APPS_BLOCKLIST",
     "VALID_DESKTOP_ACTION_KINDS",
     "VALID_DESKTOP_CONTROL_MODES",
     "VALID_DESKTOP_RUN_STATUSES",
     "check_desktop_action_safety",
     "desktop_action_signature",
+    "is_sensitive_system_app",
     "mask_desktop_snapshot",
+    "parse_and_validate_desktop_act_args",
     "sanitize_desktop_snapshot",
     "validate_desktop_app",
 ]

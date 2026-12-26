@@ -356,7 +356,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # Edwin's locked Stream B vocabulary: plain labels, zero "0 bytes out" / "0 cloud bytes", zero "X/10" scores.
         for label in ("Local AI", "Private Cloud AI (TEE)", "Frontier AI (Masked)", "People & Clients", "Optional Local Add-ons", "Not AI-reviewed"):
             self.assertIn(label, _DASHBOARD_JS)
-        banned = re.compile(r"0 bytes out|0 cloud bytes|extra sensitive|protected folders?|zero-data-retention|\bZDR API\b|nightly name learning|STRICT\)|out of 10|\bTEE or ZDR\b", re.I)
+        banned = re.compile(r"0 (?:cloud )?bytes (?:out|sent)|extra sensitive|protected folders?|zero-data-retention|\bZDR API\b|nightly name learning|STRICT\)|out of 10|\bTEE or ZDR\b", re.I)
         for text in [visible, *spoken]:
             self.assertNotRegex(text, banned)
 
@@ -765,7 +765,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('err.status === 404 || err.status === 403 ? "embedded"', threads)
         self.assertIn("if (activity.threads) {", threads)
         self.assertIn('["thread_key", "thread_id", "session_id"]', threads)
-        self.assertIn('"Sent with details hidden" : "0 bytes sent"', _DASHBOARD_JS)
+        self.assertIn('"Sent with details hidden" : "Local only"', _DASHBOARD_JS)
         self.assertNotIn("masked egress", self.demo.lower())
         for part in ("thread-search", "thread-list", "thread-detail", "timeline-box", "block-reasons", "log-body"):
             self.assertIn(f'id="{part}"', self.demo)
@@ -1013,7 +1013,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_kept_local_threads_say_what_stayed(self) -> None:
         threads = _js_block("// ---- What stayed on this computer ----", "function narrow() {")
-        self.assertIn("Kept 100% on your device \\u00b7 0 bytes sent to cloud", threads)
+        self.assertIn("Kept 100% on your device \\u00b7 Stays on this Mac", threads)
         self.assertIn("kept ? keptBox(t) :", threads)
         for part in ("stayed local", "kept local", "private details", "Handled by", "Sensitivity", "Why it stayed local: "):
             self.assertIn(part, threads)
@@ -1226,7 +1226,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
         self.assertTrue(any(c["blocked"] for c in calls))
         detail = _js_block("var PUBLIC_WEB = ", "function narrow() {")
-        for part in ("Safe Tools & what stayed hidden", '"0 bytes sent"', '"Blocked"', "if (!t.calls.length)"):
+        for part in ("Safe Tools & what stayed hidden", '"Local only"', '"Blocked"', "if (!t.calls.length)"):
             self.assertIn(part, detail)
         self.assertIn("kept: plain(c.kept_local_summary)", _DASHBOARD_JS)
         # A tool name or a label from the log never finds a built-in object property, and a size is never negative.
@@ -2670,8 +2670,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
             self.assertIn(f'"{lane_val}"', script)
         for review_mode in ("auto", "always", "off"):
             self.assertIn(f'reconciler_review_mode: "{review_mode}"', script)
-        # Zero banned "0 bytes out" / "0 cloud bytes" copy anywhere in /setup.
-        self.assertIsNone(re.search(r"0 bytes out|0 cloud bytes", html_doc, re.IGNORECASE))
+        # Zero banned "0 (cloud )?bytes (out|sent)" copy anywhere in /setup.
+        self.assertIsNone(re.search(r"0 (?:cloud )?bytes (?:out|sent)", html_doc, re.IGNORECASE))
 
     def test_architecture_guide_endpoints_csp_and_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2914,8 +2914,9 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_stream_b_compact_inline_stages_3_layer_review_fingerprints_and_zero_banned_copy(self) -> None:
-        # 1. Zero "0 bytes out" or "0 cloud bytes" across dashboard.py, docs/dashboard.html, and both architecture guides.
-        banned_re = re.compile(r"0 bytes out|0 cloud bytes", re.IGNORECASE)
+        # 1. Zero "0 (cloud )?bytes (out|sent)" across dashboard.py, docs/dashboard.html, and both architecture guides,
+        #    and both architecture guides are byte-identical!
+        banned_re = re.compile(r"0 (?:cloud )?bytes (?:out|sent)", re.IGNORECASE)
         for rel in (
             "gateway/core/dashboard.py",
             "docs/dashboard.html",
@@ -2924,6 +2925,15 @@ class PrivacyControlCenterTests(unittest.TestCase):
         ):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIsNone(banned_re.search(text), f"Banned phrase found in {rel}")
+        self.assertEqual(
+            (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes(),
+            (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes(),
+        )
+        # jumpToLine uses safe DOM attribute lookup (zero CSS selector string interpolation).
+        jump_js = _js_block("function jumpToLine(id, path, line) {", "function lineCounts(files) {")
+        self.assertIn("Array.prototype.find.call(document.querySelectorAll(", jump_js)
+        self.assertIn('getAttribute("data-proposal") === String(id)', jump_js)
+        self.assertNotIn('article[data-proposal="\'', jump_js)
 
         # 2. Compact v2.4 Overview has NO stacked duplicate 3-settings summary card above Stage 1.
         demo_html = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)

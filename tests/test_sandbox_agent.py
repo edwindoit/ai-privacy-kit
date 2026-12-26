@@ -2964,6 +2964,149 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertTrue(saw_clipped_output)
             self.assertIn("Elena Vance", res.final_answer)
 
+    def test_round1_p0_1_p1_2_p2_1_lane3_empty_workspaces_canonical_desktop_and_web_write_gate(self) -> None:
+        """P0-1/S2 + P1-2 + P2-1 regression tests in MaskedSandboxAgent."""
+        # 1. P2-1: MaskedSandboxAgent accepts workspaces=() for single_target_cloud,
+        #    while still rejecting workspaces=() for masked_mirror!
+        with self.assertRaises(ContractValidationError):
+            MaskedSandboxAgent(
+                (),
+                llm_fn=lambda _s, _m: json.dumps({"final_answer": "x"}),
+                config=SandboxAgentConfig(execution_lane="masked_mirror"),
+            )
+
+        # 2. P0-1/S2 + P1-2 + P2-1 end-to-end inside a Lane 3 (single_target_cloud) agent with workspaces=():
+        desk_received: list[dict[str, Any]] = []
+        wb_received: list[tuple[str, str, str]] = []
+        l3_obs: list[str] = []
+        turn_c = {"n": 0}
+
+        def l3_llm(_s: str, msgs: Sequence[Mapping[str, str]]) -> str:
+            turn_c["n"] += 1
+            if turn_c["n"] == 1:
+                return json.dumps(
+                    {
+                        "tool_calls": [
+                            # P0-1: sensitive bundle_id paired with allowed app_name="Notes" -> blocked!
+                            {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "Notes", "bundle_id": "com.apple.Terminal"}},
+                            # P0-1: sensitive target_label -> blocked!
+                            {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "Notes", "target_label": "/Applications/Bitwarden.app/Contents/MacOS/Electron"}},
+                            # P0-1: conflicting non-empty app keys -> blocked!
+                            {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "Notes", "app": "Calculator"}},
+                            # P0-1 / S2: valid inspect with extra spoofed keys -> forwards ONLY DesktopAction.to_dict()!
+                            {
+                                "tool": "desktop_act",
+                                "args": {
+                                    "action": "inspect",
+                                    "app": "Notes",
+                                    "extra_smuggled": "must_drop",
+                                    "bypass_confirmation": True,
+                                },
+                            },
+                            # P1-2: irreversible web_browse write -> requires_confirmation BEFORE callback!
+                            {
+                                "tool": "web_browse",
+                                "args": {
+                                    "url": "https://example.org/checkout",
+                                    "goal": "Pay invoice now",
+                                    "interaction_mode": "interactive_auto",
+                                },
+                            },
+                            # Safe non-write web_browse -> allowed!
+                            {
+                                "tool": "web_browse",
+                                "args": {
+                                    "url": "https://example.org/docs",
+                                    "goal": "Open pricing tab",
+                                    "interaction_mode": "interactive_auto",
+                                },
+                            },
+                        ]
+                    }
+                )
+            l3_obs.append(msgs[-1]["content"])
+            return json.dumps({"final_answer": "Completed isolated Lane 3 check."})
+
+        ag_l3 = MaskedSandboxAgent(
+            (),
+            llm_fn=l3_llm,
+            config=SandboxAgentConfig(
+                max_turns=3,
+                execution_lane="single_target_cloud",
+                browser_interaction_mode="interactive_auto",
+                browser_allowed_domains=("example.org",),
+                desktop_control_mode="interactive_confirm",
+                desktop_allowed_apps=("Notes", "Calculator"),
+                allow_web_search=True,
+                circuit_breaker_threshold=10,
+            ),
+            desktop_act_fn=lambda req: desk_received.append(dict(req)) or {"ok": True, "text": "Notes ready"},
+            web_browse_fn=lambda u, g, interaction_mode="read_only": wb_received.append((u, g, interaction_mode))
+            or {"ok": True, "text": "Pricing tab"},
+            resolve_browse_dns=False,
+        )
+        r_l3 = ag_l3.run("Run Lane 3 checks for Elena Lindqvist")
+        self.assertEqual(r_l3.status, "ok", r_l3.error)
+        self.assertEqual(len(desk_received), 1)
+        expected_canonical_keys = {"kind", "ref", "text", "key", "app_name", "delta_y", "target_label", "reason"}
+        self.assertEqual(set(desk_received[0].keys()), expected_canonical_keys)
+        self.assertEqual(desk_received[0]["app_name"], "Notes")
+        self.assertNotIn("extra_smuggled", desk_received[0])
+        self.assertNotIn("bypass_confirmation", desk_received[0])
+        self.assertEqual(len(wb_received), 1)
+        self.assertEqual(wb_received[0][0], "https://example.org/docs")
+        self.assertIn("requires_confirmation", l3_obs[0])
+
+        # 3. P2-1: Lane 2 (local_hands) + default_engine='local_only' + lockdown=False executes local web_browse & desktop_act!
+        with tempfile.TemporaryDirectory(prefix="sbx-l2-local-") as td:
+            root = Path(td).resolve()
+            src, mir, st = root / "src", root / "mir", root / "state"
+            src.mkdir()
+            (src / "readme.md").write_text("Hello\n", encoding="utf-8")
+            m_cfg = ProjectMirrorConfig(project_id="l2-ws", source_root=src, mirror_root=mir, state_dir=st)
+            sync_project_mirror(m_cfg)
+
+            cc_l2_local = ControlCenterSettings(
+                default_engine="local_only",
+                lockdown=False,
+                execution_lane="local_hands",
+                browser_interaction_mode="read_only",
+                browser_allowed_domains=("example.org",),
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=("Calculator",),
+            )
+            l2_wb: list[Any] = []
+            l2_dk: list[Any] = []
+            l2_t = {"n": 0}
+
+            def l2_local_llm(_s: str, _m: Sequence[Mapping[str, str]]) -> str:
+                l2_t["n"] += 1
+                if l2_t["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "web_browse", "args": {"url": "https://example.org/info", "goal": "Read page"}},
+                                {"tool": "desktop_act", "args": {"action": "inspect", "app_name": "Calculator"}},
+                            ]
+                        }
+                    )
+                return json.dumps({"final_answer": "Local Lane 2 complete."})
+
+            ag_l2 = MaskedSandboxAgent(
+                [SandboxWorkspace("ws", m_cfg)],
+                llm_fn=l2_local_llm,
+                config=SandboxAgentConfig.from_control_center(cc_l2_local),
+                control_settings=cc_l2_local,
+                web_browse_fn=lambda u, g, interaction_mode="read_only": l2_wb.append((u, g, interaction_mode))
+                or {"ok": True, "text": "Page body"},
+                desktop_act_fn=lambda req: l2_dk.append(dict(req)) or {"ok": True, "text": "Calc body"},
+                resolve_browse_dns=False,
+            )
+            r_l2 = ag_l2.run("Check local tools in Lane 2")
+            self.assertEqual(r_l2.status, "ok", r_l2.error)
+            self.assertEqual(len(l2_wb), 1)
+            self.assertEqual(len(l2_dk), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,12 @@ from .contracts import (
     Tier,
     normalize_preset,
 )
+from .desktop_agent import (
+    SENSITIVE_SYSTEM_APPS_BLOCKLIST,
+    _extract_app_name_candidates,
+    _normalize_single_app_name,
+    is_sensitive_system_app,
+)
 from .egress import build_safe_opener, validate_egress_url
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
@@ -139,52 +145,6 @@ VALID_DEFAULT_ENGINES: tuple[str, ...] = ("local_only", "tee_or_zdr", "frontier_
 VALID_PRIVATE_FILES_MODES: tuple[str, ...] = ("local_only", "tee_or_zdr")
 EXECUTION_LANES: tuple[str, ...] = ("masked_mirror", "local_hands", "single_target_cloud")
 VALID_EXECUTION_LANES: tuple[str, ...] = EXECUTION_LANES
-
-SENSITIVE_SYSTEM_APPS_BLOCKLIST: frozenset[str] = frozenset({
-    "terminal",
-    "iterm",
-    "iterm2",
-    "warp",
-    "alacritty",
-    "kitty",
-    "finder",
-    "bitwarden",
-    "1password",
-    "keychain access",
-    "passwords",
-    "system settings",
-    "system preferences",
-    "obsidian",
-    "activity monitor",
-    "disk utility",
-    "console",
-})
-_SENSITIVE_SYSTEM_APP_COMPACT: frozenset[str] = frozenset(
-    re.sub(r"[\s._-]+", "", name.lower()) for name in SENSITIVE_SYSTEM_APPS_BLOCKLIST
-) | frozenset({"onepassword", "onepassword7", "onepassword8", "1password7", "1password8"})
-_SENSITIVE_BUNDLE_IDS: frozenset[str] = frozenset({
-    "com.apple.terminal",
-    "com.googlecode.iterm2",
-    "dev.warp.warp-stable",
-    "dev.warp.warp",
-    "org.alacritty",
-    "io.alacritty",
-    "net.kovidgoyal.kitty",
-    "com.apple.finder",
-    "com.bitwarden.desktop",
-    "com.1password.1password",
-    "com.1password.mac",
-    "com.agilebits.onepassword7",
-    "com.agilebits.onepassword-osx",
-    "com.apple.keychainaccess",
-    "com.apple.passwords",
-    "com.apple.systempreferences",
-    "com.apple.systemsettings",
-    "md.obsidian",
-    "com.apple.activitymonitor",
-    "com.apple.diskutility",
-    "com.apple.console",
-})
 
 IRREVERSIBLE_WRITE_ACTIONS: frozenset[str] = frozenset({
     "pay",
@@ -457,44 +417,6 @@ def _utc_now_iso() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _normalize_app_identifier(raw: str) -> str:
-    cleaned = raw.strip().replace("\\", "/")
-    if "/" in cleaned:
-        cleaned = cleaned.rsplit("/", 1)[-1]
-    cleaned = cleaned.strip().lower()
-    if cleaned.endswith(".app"):
-        cleaned = cleaned[:-4]
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
-
-
-def is_sensitive_system_app(app_name: str | None) -> bool:
-    """Return True if `app_name` (display name, `.app` path, or bundle ID) is in `SENSITIVE_SYSTEM_APPS_BLOCKLIST`."""
-    if not isinstance(app_name, str) or not app_name.strip():
-        return False
-    norm = _normalize_app_identifier(app_name)
-    if not norm:
-        return False
-    if norm in SENSITIVE_SYSTEM_APPS_BLOCKLIST or norm in _SENSITIVE_BUNDLE_IDS:
-        return True
-    compact = re.sub(r"[\s._-]+", "", norm)
-    if compact in _SENSITIVE_SYSTEM_APP_COMPACT:
-        return True
-    # Reverse-DNS bundle identifier checks (e.g. com.apple.Terminal, com.1password.1password, dev.warp.Warp-Stable)
-    if "." in norm:
-        parts = [p for p in norm.split(".") if p]
-        for part in parts:
-            part_compact = re.sub(r"[\s._-]+", "", part)
-            if part in SENSITIVE_SYSTEM_APPS_BLOCKLIST or part_compact in _SENSITIVE_SYSTEM_APP_COMPACT:
-                return True
-            for blocked in ("1password", "onepassword", "bitwarden", "keychainaccess", "systemsettings", "systempreferences", "activitymonitor", "diskutility"):
-                if blocked in part_compact:
-                    return True
-            if part_compact.startswith("warp") and ("warp" in parts or parts[0] == "dev"):
-                return True
-    return False
-
-
 def is_irreversible_write_action(action: str | None, *, detail: str = "") -> bool:
     """Return True if `action` or `detail` matches any action in `IRREVERSIBLE_WRITE_ACTIONS`."""
     blob = " ".join(p.strip() for p in (str(action or ""), str(detail or "")) if p and str(p).strip())
@@ -513,15 +435,16 @@ def _domain_matches_allowlist(domain: str, allowlist: Sequence[str]) -> bool:
 
 
 def _app_matches_allowlist(app_name: str, allowlist: Sequence[str]) -> bool:
-    target = _normalize_app_identifier(app_name)
+    target, target_candidates = _extract_app_name_candidates(app_name)
     if not target:
         return False
-    target_compact = re.sub(r"[\s._-]+", "", target)
+    target_set = set(target_candidates)
+    target_compacts = {re.sub(r"[\s._-]+", "", c) for c in target_candidates}
     for item in allowlist:
-        cand = _normalize_app_identifier(item)
+        cand = _normalize_single_app_name(item)
         if not cand:
             continue
-        if target == cand or target_compact == re.sub(r"[\s._-]+", "", cand):
+        if cand in target_set or re.sub(r"[\s._-]+", "", cand) in target_compacts:
             return True
     return False
 
@@ -1011,7 +934,7 @@ def _validate_domain_allowlist(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _validate_desktop_allowed_apps(raw: Any) -> tuple[str, ...]:
+def _validate_desktop_allowed_apps(raw: Any, *, strict: bool = False) -> tuple[str, ...]:
     if raw is None:
         return ()
     if isinstance(raw, str):
@@ -1039,6 +962,12 @@ def _validate_desktop_allowed_apps(raw: Any) -> tuple[str, ...]:
     for app in items:
         if len(app) > 120:
             raise ControlCenterValidationError("desktop_allowed_apps entry exceeds 120 characters.")
+        if is_sensitive_system_app(app):
+            if strict:
+                raise ControlCenterValidationError(
+                    f"Sensitive system app {app!r} is permanently blocked and cannot be added to desktop_allowed_apps."
+                )
+            continue
         key = app.lower()
         if key not in seen:
             seen.add(key)
@@ -1150,16 +1079,12 @@ class ControlCenterSettings:
         """Derived legacy shim: True whenever `default_engine` or `private_files_mode` targets `'tee_or_zdr'`."""
         return self.default_engine == "tee_or_zdr" or self.private_files_mode == "tee_or_zdr"
 
+    _validate_desktop_allowed_apps = staticmethod(_validate_desktop_allowed_apps)
+
     @property
     def posture(self) -> str:
-        """Derived legacy shim: `'lockdown'` when locked down or fully local-only, else `'balanced'`."""
-        if self.lockdown or (
-            self.default_engine == "local_only"
-            and self.private_files_mode == "local_only"
-            and self.image_policy_mode == "local_only"
-        ):
-            return "lockdown"
-        return "balanced"
+        """Derived legacy shim: `'lockdown'` when locked down, else `'balanced'`."""
+        return "lockdown" if self.lockdown else "balanced"
 
     @property
     def normie_preset(self) -> str:
@@ -1431,7 +1356,7 @@ class ControlCenterSettings:
         object.__setattr__(
             self,
             "desktop_allowed_apps",
-            _validate_desktop_allowed_apps(self.desktop_allowed_apps),
+            _validate_desktop_allowed_apps(self.desktop_allowed_apps, strict=False),
         )
 
         # Enforce immutable Lockdown kill-switch invariants AFTER validating every field.
@@ -1623,6 +1548,8 @@ class ControlCenterSettings:
                     raise ControlCenterValidationError(
                         f"Invalid private_files_mode {raw_pfm!r}; expected one of: {', '.join(VALID_PRIVATE_FILES_MODES)}."
                     )
+            if "desktop_allowed_apps" in data:
+                _validate_desktop_allowed_apps(data["desktop_allowed_apps"], strict=True)
 
         # Validate types of legacy string/bool keys if provided.
         for s_key in ("posture", "preset", "normie_preset", "default_preset", "preferred_privacy_option", "strict_file_policy"):
@@ -1649,6 +1576,8 @@ class ControlCenterSettings:
         )
         legacy_local_signal = (
             legacy_lockdown_signal
+            or raw_posture in ("local", "local_only")
+            or raw_preset in ("local", "local_only")
             or raw_def_preset == Preset.LOCAL.value
             or raw_pref_opt in ("local_only", "local")
         )
@@ -1699,7 +1628,7 @@ class ControlCenterSettings:
                     merged["private_files_mode"] = "local_only"
                 else:
                     merged["private_files_mode"] = "tee_or_zdr"
-            elif raw_sf_policy in ("auto_local", "block_and_notify", "ask_case_by_case", "allow_masked", "local_only"):
+            elif raw_sf_policy in ("auto_local", "block", "block_and_notify", "ask_case_by_case", "allow_masked", "local_only"):
                 merged["private_files_mode"] = "local_only"
             else:
                 raise ControlCenterValidationError(f"Unknown strict_file_policy: {raw_sf_policy!r}.")
@@ -2887,29 +2816,18 @@ def apply_settings_custom_strip(
 
 
 def is_local_only_lockdown(settings: ControlCenterSettings | Mapping[str, Any] | Any) -> bool:
-    """Return True when Control Center settings enforce a Local only policy."""
+    """Return True ONLY when the Lockdown kill-switch is active (not merely default_engine='local_only')."""
     if settings is None:
         return False
     if isinstance(settings, Mapping):
-        if bool(settings.get("lockdown", False)):
-            return True
-        def_eng = str(settings.get("default_engine") or "").strip().lower()
+        if "lockdown" in settings:
+            return bool(settings.get("lockdown", False))
         posture = str(settings.get("posture") or "").strip().lower()
-        pref = str(settings.get("preferred_privacy_option") or "").strip().lower()
-        def_preset = str(settings.get("default_preset") or "").strip().lower()
-    else:
-        if bool(getattr(settings, "lockdown", False)):
-            return True
-        def_eng = str(getattr(settings, "default_engine", "") or "").strip().lower()
-        posture = str(getattr(settings, "posture", "") or "").strip().lower()
-        pref = str(getattr(settings, "preferred_privacy_option", "") or "").strip().lower()
-        def_preset = str(getattr(settings, "default_preset", "") or "").strip().lower()
-    return (
-        def_eng == "local_only"
-        or posture in ("lockdown", "maximum_privacy")
-        or pref in ("local_only", "local")
-        or def_preset == Preset.LOCAL.value
-    )
+        return posture in ("lockdown", "maximum_privacy")
+    if hasattr(settings, "lockdown"):
+        return bool(getattr(settings, "lockdown", False))
+    posture = str(getattr(settings, "posture", "") or "").strip().lower()
+    return posture in ("lockdown", "maximum_privacy")
 
 
 def resolve_effective_strict_file_policy(

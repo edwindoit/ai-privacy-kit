@@ -63,6 +63,8 @@ from .contracts import (
 from .control_center import (
     EXECUTION_LANES,
     ExecutionLane,
+    is_irreversible_write_action,
+    is_local_only_lockdown,
     is_sensitive_system_app,
     validate_execution_lane,
 )
@@ -81,6 +83,7 @@ from .desktop_agent import (
     check_desktop_action_safety,
     desktop_action_signature,
     mask_desktop_snapshot,
+    parse_and_validate_desktop_act_args,
     sanitize_desktop_snapshot,
     validate_desktop_app,
 )
@@ -1510,19 +1513,25 @@ class _CallbackPolicyError(SandboxAgentError):
 
 
 def _is_control_settings_local_only(settings: Any) -> bool:
-    """Return True when Control Center settings enforce a local-only (0 cloud egress) policy."""
+    """Return True when Control Center settings forbid cloud frontier execution."""
     if settings is None:
         return False
+    if is_local_only_lockdown(settings):
+        return True
     if isinstance(settings, Mapping):
-        posture = str(settings.get("posture") or "").strip().lower()
+        lane = str(settings.get("execution_lane") or "masked_mirror").strip().lower()
+        def_eng = str(settings.get("default_engine") or "").strip().lower()
         pref = str(settings.get("preferred_privacy_option") or "").strip().lower()
         def_preset = str(settings.get("default_preset") or "").strip().lower()
     else:
-        posture = str(getattr(settings, "posture", "") or "").strip().lower()
+        lane = str(getattr(settings, "execution_lane", "masked_mirror") or "masked_mirror").strip().lower()
+        def_eng = str(getattr(settings, "default_engine", "") or "").strip().lower()
         pref = str(getattr(settings, "preferred_privacy_option", "") or "").strip().lower()
         def_preset = str(getattr(settings, "default_preset", "") or "").strip().lower()
+    if lane == "local_hands":
+        return False
     return (
-        posture in ("lockdown", "maximum_privacy")
+        def_eng == "local_only"
         or pref in ("local_only", "local")
         or def_preset == Preset.LOCAL.value
     )
@@ -2009,25 +2018,31 @@ def _build_sandbox_system_prompt(
     has_table_analyze: bool = True,
     workspace_rules_block: str = "",
 ) -> str:
-    inv_lines = [_build_workspace_inventory(ws) for ws in workspaces]
-    ws_names = ", ".join(ws.name for ws in workspaces)
-    tools_desc = [
-        '- `list_dir`: `{"tool":"list_dir","args":{"workspace":"<name>","path":"."}}`',
-        '- `find_files`: `{"tool":"find_files","args":{"workspace":"<name>","pattern":"*keyword*"}}`',
-        '- `grep`: `{"tool":"grep","args":{"workspace":"<name>","pattern":"regex_or_text","path":"."}}`',
-        '- `read_file`: `{"tool":"read_file","args":{"workspace":"<name>","path":"rel/path","start_line":1,"end_line":300}}`',
-    ]
-    if config.allow_tests:
+    inv_lines = (
+        [_build_workspace_inventory(ws) for ws in workspaces]
+        if workspaces
+        else ["(none — single_target_cloud forbids mounting any Masked Mirror or local filesystem)"]
+    )
+    ws_names = ", ".join(ws.name for ws in workspaces) if workspaces else "none (isolated single-target session)"
+    tools_desc: list[str] = []
+    if workspaces:
+        tools_desc.extend([
+            '- `list_dir`: `{"tool":"list_dir","args":{"workspace":"<name>","path":"."}}`',
+            '- `find_files`: `{"tool":"find_files","args":{"workspace":"<name>","pattern":"*keyword*"}}`',
+            '- `grep`: `{"tool":"grep","args":{"workspace":"<name>","pattern":"regex_or_text","path":"."}}`',
+            '- `read_file`: `{"tool":"read_file","args":{"workspace":"<name>","path":"rel/path","start_line":1,"end_line":300}}`',
+        ])
+    if workspaces and config.allow_tests:
         tools_desc.append(
             '- `run_tests`: `{"tool":"run_tests","args":{"workspace":"<name>","runner":"python_unittest|python_compile|node_test","target":"rel/test_file"}}` '
             "(runs offline inside OS Seatbelt sandbox locked to the masked mirror)"
         )
-    if config.allow_exec and config.allow_edits and config.edit_approval_mode != "read_only":
+    if workspaces and config.allow_exec and config.allow_edits and config.edit_approval_mode != "read_only":
         tools_desc.append(
             '- `sandbox_exec`: `{"tool":"sandbox_exec","args":{"workspace":"<name>","argv":["python3","-m","unittest"],"cwd":"."}}` '
             "(runs validated build/test argv commands strictly inside the offline OS-locked masked mirror sandbox; output is scrubbed and masked)"
         )
-    if config.prefer_deterministic_tables and has_table_analyze:
+    if workspaces and config.prefer_deterministic_tables and has_table_analyze:
         tools_desc.append(
             '- `analyze_table`: `{"tool":"analyze_table","args":{"workspace":"<name>","path":"data.csv","task":"sum revenue by region","sql":""}}` '
             "(inspects `.csv`/`.json`/`.xlsx` via schema + 3 synthetic sample rows only, or executes read-only aggregate SQL locally; zero raw rows leave the machine)"
@@ -2061,15 +2076,16 @@ def _build_sandbox_system_prompt(
         tools_desc.append(
             '- `edit_file`: `{"tool":"edit_file","args":{"workspace":"<name>","path":"rel/path","old_text":"exact text (or empty string to create new file)","new_text":"replacement text"}}`'
         )
-    if config.allow_web_search and config.preset != Preset.LOCAL:
-        tools_desc.append(
-            '- `web_search`: `{"tool":"web_search","args":{"query":"clean public search query with zero private names/secrets"}}` '
-            "(fast cookie-free public search for facts, docs, pricing, laws, or releases; always try first before browsing)"
-        )
-        tools_desc.append(
-            '- `web_fetch`: `{"tool":"web_fetch","args":{"url":"https://public-page-url"}}` '
-            "(fast cookie-free public webpage text extractor to verify exact tables, specs, or official docs; zero private/local/auth URLs)"
-        )
+    if config.allow_web_search and (config.preset != Preset.LOCAL or config.execution_lane == "local_hands"):
+        if config.preset != Preset.LOCAL:
+            tools_desc.append(
+                '- `web_search`: `{"tool":"web_search","args":{"query":"clean public search query with zero private names/secrets"}}` '
+                "(fast cookie-free public search for facts, docs, pricing, laws, or releases; always try first before browsing)"
+            )
+            tools_desc.append(
+                '- `web_fetch`: `{"tool":"web_fetch","args":{"url":"https://public-page-url"}}` '
+                "(fast cookie-free public webpage text extractor to verify exact tables, specs, or official docs; zero private/local/auth URLs)"
+            )
         if has_web_browse and config.browser_interaction_mode != "off":
             tools_desc.append(
                 '- `web_browse`: `{"tool":"web_browse","args":{"url":"https://public-page-url","goal":"concise goal","interaction_mode":"'
@@ -2232,7 +2248,13 @@ class MaskedSandboxAgent:
         keystore: MirrorKeyStore | None = None,
         aead_cls: Any | None = None,
     ) -> None:
-        if not workspaces:
+        self.config = config if config is not None else SandboxAgentConfig()
+        if self.config.execution_lane == "single_target_cloud":
+            if workspaces:
+                raise ContractValidationError(
+                    "single_target_cloud (lane 3) forbids mounting any Masked Mirror or local filesystem workspace."
+                )
+        elif not workspaces:
             raise ContractValidationError("MaskedSandboxAgent requires at least one SandboxWorkspace.")
         ws_map: dict[str, SandboxWorkspace] = {}
         for ws in workspaces:
@@ -2244,11 +2266,6 @@ class MaskedSandboxAgent:
         self._workspaces = tuple(workspaces)
         self._ws_by_name = ws_map
         self._llm_fn = llm_fn
-        self.config = config if config is not None else SandboxAgentConfig()
-        if self.config.execution_lane == "single_target_cloud" and self._workspaces:
-            raise ContractValidationError(
-                "single_target_cloud (lane 3) forbids mounting any Masked Mirror or local filesystem workspace."
-            )
         self._local_only_lockdown = bool(self.config.local_only_lockdown) or _is_control_settings_local_only(
             control_settings
         )
@@ -2360,6 +2377,7 @@ class MaskedSandboxAgent:
         sessions: Mapping[str, AirlockSession],
         *,
         tracker: _ShieldTracker | None = None,
+        fallback_session: AirlockSession | None = None,
     ) -> tuple[str, dict[str, str]]:
         rewritten, path_map = _rewrite_source_paths_to_mirror_paths(
             prompt,
@@ -2372,7 +2390,7 @@ class MaskedSandboxAgent:
                 src_s = str(ws.config.source_root.resolve())
                 if src_s and src_s in prompt:
                     tracker.record_item("LOCAL_PATH", src_s, f"[{ws.name}_root]", "stripped")
-        all_code = all(ws.config.profile == "code" for ws in self._workspaces)
+        all_code = bool(self._workspaces) and all(ws.config.profile == "code" for ws in self._workspaces)
         cur, perm_counts = hard_redact_mirror_text(rewritten, preserve_code_syntax=all_code)
         if tracker is not None and perm_counts:
             tracker.record_hard_redactions(rewritten, cur, perm_counts)
@@ -2383,19 +2401,29 @@ class MaskedSandboxAgent:
                 tracker.record_custom_strips(before_custom, cur, c_hits)
 
         # Mask through vault workspaces first (rich entity consistency with vault mirror),
-        # then code workspaces (emails/phones/secrets).
+        # then code workspaces (emails/phones/secrets); use fallback_session when no mirrors are mounted (Lane 3).
         ordered_ws = sorted(
             self._workspaces,
             key=lambda w: 0 if w.config.profile == "vault" else 1,
         )
-        for ws in ordered_ws:
-            sess = sessions[ws.name]
+        if ordered_ws:
+            for ws in ordered_ws:
+                sess = sessions[ws.name]
+                before_mask = cur
+                res = sess.mask(cur)
+                cur = res.masked_text
+                sess.verify_no_outbound_leaks(cur, res.spans)
+                if tracker is not None:
+                    tracker.record_tokens_in_text(cur, stores, sessions)
+                    if res.permanent_counts:
+                        tracker.record_hard_redactions(before_mask, cur, res.permanent_counts)
+        elif fallback_session is not None:
             before_mask = cur
-            res = sess.mask(cur)
+            res = fallback_session.mask(cur)
             cur = res.masked_text
-            sess.verify_no_outbound_leaks(cur, res.spans)
+            fallback_session.verify_no_outbound_leaks(cur, res.spans)
             if tracker is not None:
-                tracker.record_tokens_in_text(cur, stores, sessions)
+                tracker.record_tokens_in_text(cur, stores, sessions, (fallback_session,))
                 if res.permanent_counts:
                     tracker.record_hard_redactions(before_mask, cur, res.permanent_counts)
         if self.config.custom_strip_terms:
@@ -2884,6 +2912,31 @@ class MaskedSandboxAgent:
                             + "\n</local_vault_index_hints>"
                         )
 
+        runtime_extra_sessions: list[AirlockSession] = list(extra_rehydrate_sessions)
+        desktop_mask_session: AirlockSession | None = None
+
+        def _get_desktop_mask_session() -> AirlockSession:
+            nonlocal desktop_mask_session
+            if desktop_mask_session is not None:
+                return desktop_mask_session
+            vault_ws_d = next((w for w in self._workspaces if w.config.profile == "vault"), None)
+            if vault_ws_d is not None:
+                desktop_mask_session = sessions[vault_ws_d.name]
+                return desktop_mask_session
+            desktop_mask_session = AirlockSession(
+                f"sbx_desk_{int(time.time() * 1000) & 0xFFFFFF:06x}",
+                config=AirlockConfig(
+                    mode="typed_token",
+                    strict_outbound_leak_check=True,
+                    hard_redact_secrets=True,
+                    permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
+                ),
+            )
+            runtime_extra_sessions.append(desktop_mask_session)
+            return desktop_mask_session
+
+        prompt_fallback_sess = _get_desktop_mask_session() if not self._workspaces else None
+
         # Mask user prompt (and optional local-vision image descriptions & prior turns) fail-closed.
         combined_user_input = prompt.strip()
         if image_context_blocks:
@@ -2900,9 +2953,13 @@ class MaskedSandboxAgent:
                 )
         try:
             masked_prompt, path_map = self._mask_prompt(
-                combined_user_input, stores, sessions, tracker=tracker
+                combined_user_input,
+                stores,
+                sessions,
+                tracker=tracker,
+                fallback_session=prompt_fallback_sess,
             )
-            tracker.record_tokens_in_text(masked_prompt, stores, sessions, extra_rehydrate_sessions)
+            tracker.record_tokens_in_text(masked_prompt, stores, sessions, runtime_extra_sessions)
         except AirlockSecurityError as exc:
             return _finalize(
                 SandboxAgentResult(
@@ -2950,7 +3007,7 @@ class MaskedSandboxAgent:
             has_git_inspect=self._git_inspect_fn is not None,
             has_web_browse=self._web_browse_fn is not None,
             has_desktop_act=(self._desktop_act_fn is not None or self._desktop_controller is not None),
-            has_table_analyze=True,
+            has_table_analyze=bool(self._workspaces),
             workspace_rules_block=workspace_rules_block,
         )
         conversation: list[dict[str, str]] = []
@@ -2962,15 +3019,25 @@ class MaskedSandboxAgent:
             if not content:
                 continue
             try:
-                masked_prev, prev_pm = self._mask_prompt(content, stores, sessions, tracker=tracker)
+                masked_prev, prev_pm = self._mask_prompt(
+                    content,
+                    stores,
+                    sessions,
+                    tracker=tracker,
+                    fallback_session=prompt_fallback_sess,
+                )
                 path_map.update(prev_pm)
             except AirlockSecurityError:
                 continue
             conversation.append({"role": role, "content": masked_prev})
         ws_label = ", ".join(ws.name for ws in self._workspaces)
+        if ws_label:
+            scope_tail = f"To inspect the mounted mirrors ({ws_label})"
+        else:
+            scope_tail = "To use the approved single-target tools"
         protocol_tail = (
             f"\n\n[ORCHESTRATOR JSON PROTOCOL: Your native CLI tools are disabled on purpose. "
-            f"Do NOT say you lack file access. To inspect the mounted mirrors ({ws_label})"
+            f"Do NOT say you lack file access. {scope_tail}"
             + (" or run web_search" if (self.config.allow_web_search and self.config.preset != Preset.LOCAL) else "")
             + ', reply ONLY with strict JSON: {"tool_calls": [{"tool": "...", "args": {...}}, ...]}. '
             'Once you have verified all needed facts, reply with {"final_answer": "..."}.]'
@@ -2986,30 +3053,8 @@ class MaskedSandboxAgent:
         bytes_outbound = 0
         consecutive_dead_ends = 0
         recent_dead_end_summaries: list[str] = []
-        default_ws_name = self._workspaces[0].name
-        runtime_extra_sessions: list[AirlockSession] = list(extra_rehydrate_sessions)
+        default_ws_name = self._workspaces[0].name if self._workspaces else ""
         remaining_approved_desktop_sigs: set[str] = set(self.config.approved_desktop_signatures)
-        desktop_mask_session: AirlockSession | None = None
-
-        def _get_desktop_mask_session() -> AirlockSession:
-            nonlocal desktop_mask_session
-            if desktop_mask_session is not None:
-                return desktop_mask_session
-            vault_ws_d = next((w for w in self._workspaces if w.config.profile == "vault"), None)
-            if vault_ws_d is not None:
-                desktop_mask_session = sessions[vault_ws_d.name]
-                return desktop_mask_session
-            desktop_mask_session = AirlockSession(
-                f"sbx_desk_{int(time.time() * 1000) & 0xFFFFFF:06x}",
-                config=AirlockConfig(
-                    mode="typed_token",
-                    strict_outbound_leak_check=True,
-                    hard_redact_secrets=True,
-                    permanent_strip_labels=("SECRET", "IBAN", "NATIONAL_ID", "CARD"),
-                ),
-            )
-            runtime_extra_sessions.append(desktop_mask_session)
-            return desktop_mask_session
 
         def _scrub_and_mask_cloud_text(
             raw_text: str,
@@ -4137,7 +4182,7 @@ class MaskedSandboxAgent:
                                 before_ex = red_ex
                                 red_ex, c_hex = _apply_custom_strip_terms(red_ex, self.config.custom_strip_terms)
                                 tracker.record_custom_strips(before_ex, red_ex, c_hex)
-                            p_sess = next(iter(sessions.values()))
+                            p_sess = next(iter(sessions.values()), _get_desktop_mask_session())
                             m_ex = p_sess.mask(red_ex)
                             p_sess.verify_no_outbound_leaks(m_ex.masked_text, m_ex.spans)
                             tracker.record_tokens_in_text(m_ex.masked_text, stores, sessions, extra_rehydrate_sessions)
@@ -4230,34 +4275,31 @@ class MaskedSandboxAgent:
 
                 if tool_name == "desktop_act":
                     t_da = time.monotonic()
-                    act_kind = str(args.get("action") or args.get("kind") or "inspect").strip()
-                    app_name_d = args.get("app_name")
-                    lane_da = validate_execution_lane(
+                    lane_da_pre = validate_execution_lane(
                         self.config.execution_lane,
                         tool="desktop_act",
                         has_mounted_mirror=bool(self._workspaces),
                         has_filesystem_access=bool(self._workspaces),
                         browser_allowed_domains=self.config.browser_allowed_domains,
                         desktop_allowed_apps=self.config.desktop_allowed_apps,
-                        target_app=str(app_name_d).strip() if isinstance(app_name_d, str) and app_name_d.strip() else None,
                         lockdown=self._local_only_lockdown,
                     )
-                    if not lane_da.allowed:
-                        if lane_da.handoff_tool:
+                    if not lane_da_pre.allowed:
+                        if lane_da_pre.handoff_tool:
                             msg = json.dumps(
                                 {
                                     "ok": False,
                                     "error_code": "disabled_by_policy",
-                                    "reason_code": lane_da.reason_code,
-                                    "execution_lane": lane_da.lane,
-                                    "handoff_tool": lane_da.handoff_tool,
+                                    "reason_code": lane_da_pre.reason_code,
+                                    "execution_lane": lane_da_pre.lane,
+                                    "handoff_tool": lane_da_pre.handoff_tool,
                                     "proposed_handoff": {
-                                        "tool": lane_da.handoff_tool,
+                                        "tool": lane_da_pre.handoff_tool,
                                         "kind": "desktop_handoff",
                                         "read_only": True,
-                                        "reason_code": lane_da.reason_code,
+                                        "reason_code": lane_da_pre.reason_code,
                                     },
-                                    "message": lane_da.message,
+                                    "message": lane_da_pre.message,
                                     "remediation": "Call propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session.",
                                 },
                                 ensure_ascii=False,
@@ -4265,8 +4307,10 @@ class MaskedSandboxAgent:
                         else:
                             msg = _structured_tool_error(
                                 "disabled_by_policy",
-                                lane_da.message,
+                                lane_da_pre.message,
                                 "Review execution_lane and desktop_allowed_apps in Control Center.",
+                                reason_code=lane_da_pre.reason_code,
+                                execution_lane=lane_da_pre.lane,
                             )
                         outputs_by_idx[c_idx] = (
                             msg,
@@ -4277,16 +4321,44 @@ class MaskedSandboxAgent:
                                 False,
                                 0.0,
                                 len(msg),
-                                detail=lane_da.reason_code,
+                                detail=lane_da_pre.reason_code,
                                 error_code="disabled_by_policy",
                             ),
                         )
                         continue
-                    if self.config.desktop_control_mode == "off":
+
+                    parsed_da = parse_and_validate_desktop_act_args(
+                        args,
+                        desktop_control_mode=self.config.desktop_control_mode,
+                        desktop_allowed_apps=self.config.desktop_allowed_apps,
+                        lane_validator=lambda target_app: validate_execution_lane(
+                            self.config.execution_lane,
+                            tool="desktop_act",
+                            has_mounted_mirror=bool(self._workspaces),
+                            has_filesystem_access=bool(self._workspaces),
+                            browser_allowed_domains=self.config.browser_allowed_domains,
+                            desktop_allowed_apps=self.config.desktop_allowed_apps,
+                            target_app=target_app,
+                            lockdown=self._local_only_lockdown,
+                        ),
+                        inspect_block_error_code="read_only_mode",
+                    )
+                    if not parsed_da.ok or parsed_da.action is None or parsed_da.canonical_args is None:
+                        err_da = (
+                            parsed_da.error_code
+                            if parsed_da.error_code in ("read_only_mode", "invalid_params")
+                            else "disabled_by_policy"
+                        )
+                        extra_da_err: dict[str, Any] = {}
+                        if parsed_da.reason_code:
+                            extra_da_err["reason_code"] = parsed_da.reason_code
+                        if parsed_da.execution_lane:
+                            extra_da_err["execution_lane"] = parsed_da.execution_lane
                         msg = _structured_tool_error(
-                            "disabled_by_policy",
-                            "Desktop control is disabled by policy (desktop_control_mode='off').",
-                            "Enable desktop_control_mode ('inspect' or 'interactive_confirm') in Control Center.",
+                            err_da,
+                            parsed_da.message or "Invalid desktop_act arguments.",
+                            parsed_da.remediation or "Review desktop_act arguments and Control Center policy.",
+                            **extra_da_err,
                         )
                         outputs_by_idx[c_idx] = (
                             msg,
@@ -4297,11 +4369,12 @@ class MaskedSandboxAgent:
                                 False,
                                 0.0,
                                 len(msg),
-                                detail="disabled_by_policy",
-                                error_code="disabled_by_policy",
+                                detail=parsed_da.reason_code or err_da,
+                                error_code=err_da,
                             ),
                         )
                         continue
+
                     if self._desktop_controller is None and self._desktop_act_fn is None:
                         msg = _structured_tool_error(
                             "disabled_by_policy",
@@ -4322,65 +4395,10 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
-                    if self.config.desktop_control_mode == "inspect" and act_kind in MUTATING_DESKTOP_ACTION_KINDS:
-                        msg = _structured_tool_error(
-                            "read_only_mode",
-                            f"Desktop action `{act_kind}` is blocked in inspect-only mode.",
-                            "Use action='inspect' or switch desktop_control_mode to 'interactive_confirm'.",
-                        )
-                        outputs_by_idx[c_idx] = (
-                            msg,
-                            SandboxToolStep(
-                                turn_idx,
-                                "desktop_act",
-                                "desktop",
-                                False,
-                                0.0,
-                                len(msg),
-                                detail="read_only_mode",
-                                error_code="read_only_mode",
-                            ),
-                        )
-                        continue
 
-                    try:
-                        raw_key_d = args.get("key")
-                        if isinstance(raw_key_d, str) and raw_key_d in (" ", "\n", "\r", "\r\n"):
-                            norm_key_d = raw_key_d
-                        elif isinstance(raw_key_d, str) and raw_key_d.endswith(" ") and raw_key_d.strip():
-                            norm_key_d = raw_key_d.lstrip()
-                        else:
-                            norm_key_d = str(raw_key_d).strip() if raw_key_d is not None else None
-                        d_action = DesktopAction(
-                            kind=act_kind,  # type: ignore[arg-type]
-                            ref=str(args["ref"]).strip() if args.get("ref") is not None else None,
-                            text=str(args["text"]) if args.get("text") is not None else None,
-                            key=norm_key_d,
-                            app_name=str(app_name_d).strip() if isinstance(app_name_d, str) and app_name_d.strip() else None,
-                            delta_y=int(args.get("delta_y", 0) or 0),
-                            target_label=str(args.get("target_label") or ""),
-                            reason=str(args.get("reason") or ""),
-                        )
-                    except (ContractValidationError, ValueError) as exc:
-                        msg = _structured_tool_error(
-                            "disabled_by_policy",
-                            f"Invalid desktop_act arguments: {sanitize_audit_text(str(exc), max_length=140)}",
-                            "Provide a valid AX+SoM desktop action kind and required fields.",
-                        )
-                        outputs_by_idx[c_idx] = (
-                            msg,
-                            SandboxToolStep(
-                                turn_idx,
-                                "desktop_act",
-                                "desktop",
-                                False,
-                                0.0,
-                                len(msg),
-                                detail="invalid_args",
-                                error_code="disabled_by_policy",
-                            ),
-                        )
-                        continue
+                    d_action = parsed_da.action
+                    act_kind = d_action.kind
+                    app_name_d = parsed_da.resolved_app
 
                     # NEVER accept confirmation signatures from untrusted LLM tool arguments (`args`),
                     # and NEVER leak raw confirmation signatures back to the LLM!
@@ -4473,19 +4491,12 @@ class MaskedSandboxAgent:
                             assert self._desktop_act_fn is not None
                             if matched_pre_sig is not None:
                                 remaining_approved_desktop_sigs.discard(matched_pre_sig)
-                            local_args_d = {
-                                k: v
-                                for k, v in args.items()
-                                if str(k).strip().lower()
-                                not in (
-                                    "approved_action_signature",
-                                    "approved_action_signatures",
-                                    "confirmation_token",
-                                    "approval_token",
-                                )
-                            }
-                            if d_action.text:
+                            # Forward ONLY canonical DesktopAction.to_dict() fields (NEVER raw `args`!).
+                            local_args_d: dict[str, Any] = dict(parsed_da.canonical_args)
+                            if d_action.text is not None and d_action.kind == "type_ref":
                                 local_args_d["text"] = str(_rehydrate_local_value(d_action.text))
+                            else:
+                                local_args_d["text"] = None
                             raw_d = self._desktop_act_fn(local_args_d)
                             if isinstance(raw_d, DesktopAgentResult):
                                 if raw_d.masked_snapshot is not None:
@@ -4767,6 +4778,19 @@ class MaskedSandboxAgent:
                             msg,
                             SandboxToolStep(
                                 turn_idx, "search_notes", "vault", False, (time.monotonic() - t_sn) * 1000.0, len(msg), detail="error"
+                            ),
+                        )
+                        continue
+                    if not self._workspaces:
+                        msg = _structured_tool_error(
+                            "project_not_mounted",
+                            "search_notes requires a mounted workspace mirror.",
+                            "No local workspaces are mounted in this isolated session.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx, "search_notes", "vault", False, 0.0, len(msg), detail="project_not_mounted", error_code="project_not_mounted"
                             ),
                         )
                         continue
@@ -5070,8 +5094,11 @@ class MaskedSandboxAgent:
                             ),
                         )
                         continue
-                    mask_ws = next((w for w in self._workspaces if w.config.profile == "vault"), self._workspaces[0])
-                    m_sess = sessions[mask_ws.name]
+                    mask_ws = next(
+                        (w for w in self._workspaces if w.config.profile == "vault"),
+                        self._workspaces[0] if self._workspaces else None,
+                    )
+                    m_sess = sessions[mask_ws.name] if mask_ws is not None else _get_desktop_mask_session()
                     strict_hidden = 0
                     blocks_out: list[str] = []
                     for hit in raw_hits[:top_k]:
@@ -5399,7 +5426,7 @@ class MaskedSandboxAgent:
                     if (
                         self.config.browser_interaction_mode == "off"
                         or not self.config.allow_web_search
-                        or self.config.preset == Preset.LOCAL
+                        or (self.config.preset == Preset.LOCAL and self.config.execution_lane != "local_hands")
                         or self._web_browse_fn is None
                         or (
                             self._web_search_client is not None
@@ -5537,6 +5564,72 @@ class MaskedSandboxAgent:
                         before_gb = safe_goal
                         safe_goal, c_hgb = _apply_custom_strip_terms(safe_goal, self.config.custom_strip_terms)
                         tracker.record_custom_strips(before_gb, safe_goal, c_hgb)
+                    if req_mode != "read_only":
+                        lane_wb_write = validate_execution_lane(
+                            self.config.execution_lane,
+                            tool="web_browse",
+                            has_mounted_mirror=bool(self._workspaces),
+                            has_filesystem_access=bool(self._workspaces),
+                            browser_allowed_domains=self.config.browser_allowed_domains,
+                            desktop_allowed_apps=self.config.desktop_allowed_apps,
+                            target_domain=clean_url,
+                            action_kind="web_browse",
+                            action_detail=safe_goal,
+                            lockdown=self._local_only_lockdown,
+                        )
+                        if not lane_wb_write.allowed or is_irreversible_write_action(safe_goal):
+                            if lane_wb_write.requires_confirmation or is_irreversible_write_action(safe_goal):
+                                msg = _structured_tool_error(
+                                    "requires_confirmation",
+                                    (
+                                        lane_wb_write.message
+                                        if not lane_wb_write.allowed
+                                        else "Irreversible write actions (pay, send, submit, delete, upload) require explicit human confirmation."
+                                    ),
+                                    "Ask the user to explicitly confirm this irreversible browser action.",
+                                    url=clean_url,
+                                    interaction_mode=req_mode,
+                                    requires_confirmation=True,
+                                    reason_code=(
+                                        lane_wb_write.reason_code
+                                        if not lane_wb_write.allowed
+                                        else "irreversible_write_requires_confirmation"
+                                    ),
+                                    execution_lane=lane_wb_write.lane,
+                                )
+                                outputs_by_idx[c_idx] = (
+                                    msg,
+                                    SandboxToolStep(
+                                        turn_idx,
+                                        "web_browse",
+                                        "web",
+                                        False,
+                                        (time.monotonic() - t_wb) * 1000.0,
+                                        len(msg),
+                                        detail="requires_confirmation",
+                                        error_code="requires_confirmation",
+                                    ),
+                                )
+                                continue
+                            msg = _structured_tool_error(
+                                "disabled_by_policy",
+                                lane_wb_write.message,
+                                "Ensure the target domain is in browser_allowed_domains for the active execution lane.",
+                            )
+                            outputs_by_idx[c_idx] = (
+                                msg,
+                                SandboxToolStep(
+                                    turn_idx,
+                                    "web_browse",
+                                    "web",
+                                    False,
+                                    (time.monotonic() - t_wb) * 1000.0,
+                                    len(msg),
+                                    detail=lane_wb_write.reason_code,
+                                    error_code="disabled_by_policy",
+                                ),
+                            )
+                            continue
                     req_mode_explicit = isinstance(req_mode_raw, str) and bool(req_mode_raw.strip())
                     try:
                         wb_res = _call_web_browse(

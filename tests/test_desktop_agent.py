@@ -31,7 +31,9 @@ from gateway.core.desktop_agent import (  # noqa: E402
     DesktopSnapshot,
     check_desktop_action_safety,
     desktop_action_signature,
+    is_sensitive_system_app,
     mask_desktop_snapshot,
+    parse_and_validate_desktop_act_args,
     validate_desktop_app,
 )
 
@@ -488,6 +490,99 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
         self.assertEqual(cfg_allowed.allowed_apps, ("notesapp",))
         self.assertEqual(validate_desktop_app("NotesApp", cfg_allowed), "NotesApp")
         self.assertEqual(validate_desktop_app("/Applications/NotesApp.app/", cfg_allowed), "/Applications/NotesApp.app/")
+
+    def test_p0_canonical_sensitive_app_matcher_bundle_ids_paths_and_unified_arg_validator(self) -> None:
+        """P0-1/P0-2/S1/S2: Canonical is_sensitive_system_app + validate_desktop_app + parse_and_validate_desktop_act_args."""
+        sensitive_variants = (
+            "Terminal",
+            "  Terminal.app///  ",
+            "/System/Applications/Utilities/Terminal.app/",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            "/Applications/Obsidian.app/Contents/MacOS/Electron",
+            "/Applications/Bitwarden.app/Contents/MacOS/Electron",
+            "/Applications/1Password.app/Contents/MacOS/op-ssh-sign",
+            "C:\\Program Files\\Bitwarden\\Bitwarden.app\\",
+            "com.apple.terminal",
+            "com.apple.Terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "DEV.WARP.WARP-STABLE",
+            "com.apple.finder",
+            "com.bitwarden.desktop",
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.apple.keychainaccess",
+            "com.apple.passwords",
+            "com.apple.systempreferences",
+            "md.obsidian",
+            "com.apple.activitymonitor",
+            "com.apple.diskutility",
+            "com.apple.console",
+        )
+        cfg_open = DesktopAgentConfig(mode="inspect", include_default_blocked_apps=False, blocked_apps=())
+        for variant in sensitive_variants:
+            self.assertTrue(is_sensitive_system_app(variant), f"Expected sensitive: {variant!r}")
+            with self.assertRaises(DesktopPolicyError, msg=f"validate_desktop_app must deny {variant!r}"):
+                validate_desktop_app(variant, cfg_open)
+
+        for safe_app in ("Calculator", "Notes", "/Applications/Notes.app/", "com.apple.Notes", "InvoiceDesk"):
+            self.assertFalse(is_sensitive_system_app(safe_app), f"Unexpected sensitive: {safe_app!r}")
+
+        # Unified arg validator rejects sensitive values in ANY of the 5 app-identifying keys, even on `inspect`
+        # and even when paired with an allowed `app_name="Notes"`.
+        for key_name, bad_val in (
+            ("app_name", "com.apple.Terminal"),
+            ("app", "/Applications/Bitwarden.app/Contents/MacOS/Electron"),
+            ("bundle_id", "com.1password.1password"),
+            ("target", "/Applications/Obsidian.app/Contents/MacOS/Electron"),
+            ("target_label", "Keychain Access"),
+        ):
+            payload = {"action": "inspect", "app_name": "Notes", key_name: bad_val}
+            if key_name == "app_name":
+                payload = {"action": "inspect", "app_name": bad_val}
+            res = parse_and_validate_desktop_act_args(
+                payload,
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=("Notes",),
+            )
+            self.assertFalse(res.ok, f"Expected reject for {key_name}={bad_val!r}")
+            self.assertEqual(res.error_code, "disabled_by_policy")
+            self.assertEqual(res.reason_code, "sensitive_system_app_blocked")
+
+        # Conflicting non-empty app keys fail closed with invalid_params.
+        for conflict_payload in (
+            {"action": "inspect", "app_name": "Notes", "app": "Calculator"},
+            {"action": "inspect", "app_name": "Notes", "bundle_id": "com.apple.Calculator"},
+            {"action": "inspect", "app_name": "Notes", "bundle_id": "com.apple.Notes"},
+            {"action": "focus_app", "app_name": "Notes", "target": "Calculator"},
+        ):
+            r_conf = parse_and_validate_desktop_act_args(
+                conflict_payload,
+                desktop_control_mode="interactive_confirm",
+                desktop_allowed_apps=("Notes", "Calculator"),
+            )
+            self.assertFalse(r_conf.ok, conflict_payload)
+            self.assertEqual(r_conf.error_code, "invalid_params")
+            self.assertEqual(r_conf.reason_code, "conflicting_app_keys")
+
+        # Valid call returns strictly canonical DesktopAction.to_dict() (zero extra keys!).
+        r_ok = parse_and_validate_desktop_act_args(
+            {
+                "action": "inspect",
+                "app": "Notes",
+                "extra_untrusted_field": "drop_me",
+                "approved_action_signature": "forged",
+            },
+            desktop_control_mode="inspect",
+            desktop_allowed_apps=("Notes",),
+        )
+        self.assertTrue(r_ok.ok, r_ok.message)
+        assert r_ok.action is not None and r_ok.canonical_args is not None
+        self.assertEqual(r_ok.canonical_args, r_ok.action.to_dict())
+        self.assertEqual(r_ok.canonical_args["app_name"], "Notes")
+        self.assertNotIn("app", r_ok.canonical_args)
+        self.assertNotIn("extra_untrusted_field", r_ok.canonical_args)
+        self.assertNotIn("approved_action_signature", r_ok.canonical_args)
 
 
 if __name__ == "__main__":

@@ -2959,6 +2959,33 @@ class TestSeedAndMirrorNoSeedCli(unittest.TestCase):
             self.assertEqual(sync_data["seeded_orgs_count"], 0)
             self.assertFalse((state_dir / SEED_STATE_JSON_FILENAME).exists())
 
+    def test_config_set_rejects_sensitive_system_apps_in_desktop_allowed_apps(self) -> None:
+        """P0-2 / S1: `v2_cli config set desktop_allowed_apps=...` fails closed (rc=2) on sensitive apps."""
+        with tempfile.TemporaryDirectory(prefix="cli-desk-apps-") as td:
+            settings_path = Path(td).resolve() / "settings.json"
+            for bad_app in (
+                "Terminal",
+                "com.apple.Terminal",
+                "/Applications/Bitwarden.app/Contents/MacOS/Electron",
+                "com.1password.1password",
+                "md.obsidian",
+            ):
+                rc, _out, err = self._run_cli([
+                    "config", "set",
+                    f"desktop_allowed_apps={bad_app}",
+                    "--settings-path", str(settings_path),
+                ])
+                self.assertEqual(rc, 2, f"Expected rc=2 for {bad_app!r}, got {rc}, err={err!r}")
+
+            rc_ok, out_ok, err_ok = self._run_cli([
+                "config", "set",
+                "desktop_allowed_apps=Calculator,Notes",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertEqual(json.loads(out_ok)["settings"]["desktop_allowed_apps"], ["Calculator", "Notes"])
+
 
 if __name__ == "__main__":
     unittest.main()

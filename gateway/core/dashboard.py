@@ -1958,7 +1958,7 @@ _DASHBOARD_JS = r"""
   // Plain words for internal values. The audit log and other server text can still use the internal names.
   var TIER_WORDS = { tier0_schema_exec: "Local Math (column names only)", tier1_local: "On this computer", tier3a_airlock: "Cloud (masked)" };
   var LEVEL_WORDS = { low: "Low", medium: "Medium", high: "High", strict: "Sensitive" };
-  var PROMISE_WORDS = { local_zero_egress: "0 bytes sent", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
+  var PROMISE_WORDS = { local_zero_egress: "Local only", schema_only_egress: "no real rows sent", pseudonymized_frontier: "private details hidden" };
   var STEP_WORDS = { staged: "waits for your OK", strip: "words removed", send: "sent after your OK", local: "answered here", cancel: "cancelled" };
   var PLAIN_TERMS = [
     [/\bAirlock-pseudonymized\b/g, "masked"], [/\b(?:Local )?Airlock\b/g, "Privacy Shield"], [/\bControl Center\b/g, "Privacy Shield"],
@@ -2320,7 +2320,7 @@ _DASHBOARD_JS = r"""
   function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, n - 1) + "\u2026" : text; }
   function textList(value) { return Array.isArray(value) ? value.filter(function (v) { return typeof v === "string" && v; }) : []; }
   function sum(map) { return Object.keys(map || {}).reduce(function (n, k) { return n + Number(map[k] || 0); }, 0); }
-  function sentText(bytes) { return Number(bytes) ? "Sent with details hidden" : "0 bytes sent"; }
+  function sentText(bytes) { return Number(bytes) ? "Sent with details hidden" : "Local only"; }
 
   function button(text, cls, run, extra) { return el("button", Object.assign({ type: "button", class: cls, onclick: run }, extra || {}), text); }
 
@@ -3243,9 +3243,14 @@ _DASHBOARD_JS = r"""
     ui.focusLine[file.relpath] = Number(line) || 0;
     renderPending();
     setTimeout(function () {
-      var card = document.querySelector('article[data-proposal="' + id.replace(/"/g, "") + '"]');
+      var card = Array.prototype.find.call(document.querySelectorAll("article[data-proposal]"), function (node) {
+        return node.getAttribute("data-proposal") === String(id);
+      });
       if (!card) return;
-      var target = (line ? card.querySelector('.diff-lines span.hit[data-line="' + Number(line) + '"]') : null) || card.querySelector(".diff-box");
+      var lineStr = Number(line) ? String(Number(line)) : "";
+      var target = (lineStr ? Array.prototype.find.call(card.querySelectorAll(".diff-lines span.hit"), function (node) {
+        return node.getAttribute("data-line") === lineStr;
+      }) : null) || card.querySelector(".diff-box");
       if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center", behavior: smooth() });
     }, 0);
   }
@@ -4926,7 +4931,7 @@ _DASHBOARD_JS = r"""
   // Plain words for the advice that the gateway is known to send: title, now, with this change, button.
   var TIP_WORDS = {
     re_enable_direct_pii_masking: ["Names or contact details are not masked", "Some of these leave this computer as real values.", "The AI sees stand-ins, and you still get the real values back.", "Turn on masking"],
-    enable_local_review_checker: ["No local check on AI edits", "No model checks AI edits before they reach your files.", "A model on this computer checks risky and large edits, with 0 bytes sent.", "Turn on Auto review"],
+    enable_local_review_checker: ["No local check on AI edits", "No model checks AI edits before they reach your files.", "A model on this computer checks risky and large edits locally (Stays on this Mac).", "Turn on Auto review"],
     add_custom_strip_terms: ["No blocked words yet", "Your list of Blocked words is empty, so special names can be missed.", "These words never leave this computer.", "Add words"],
     shadow_unrestored_tokens: ["Some answers still show a stand-in", "A few stand-ins did not change back to the real value.", "Real values come back in each answer.", "Use labels"]
   };
@@ -5411,7 +5416,7 @@ _DASHBOARD_JS = r"""
       levels.length ? ["Sensitivity", LEVEL_WORDS[levels[0]]] : null
     ].filter(Boolean), tags = localTags(t);
     return el("section", { class: "kept", "data-part": "kept-local", "aria-label": "What stayed local" }, [
-      el("h4", null, [icon("lock"), tool ? "Real values kept on your device \u00b7 0 bytes sent by the tool" : "Kept 100% on your device \u00b7 0 bytes sent to cloud"]),
+      el("h4", null, [icon("lock"), tool ? "Real values kept on your device \u00b7 Local only" : "Kept 100% on your device \u00b7 Stays on this Mac"]),
       el("dl", null, facts.map(function (f) { return el("div", null, [el("dt", { text: f[0] }), el("dd", { text: f[1] })]); })),
       tags.length ? el("div", { class: "tags" }, tags) : null,
       el("p", null, [el("b", { text: "Why it stayed local: " }), keptWhy(last)])
@@ -5422,7 +5427,7 @@ _DASHBOARD_JS = r"""
     return threadRoute(t) === "blocked" ? "Privacy Shield stopped this request." + (t.bytes ? "" : " 0 bytes left this computer.") : "No private details were found in this thread.";
   }
 
-  // These tools contact a website, so "0 bytes sent" would not be the full story for them.
+  // These tools contact a website, so "Local only" would not be the full story for them.
   var PUBLIC_WEB = { web_search: 1, web_fetch: 1, web_browse: 1 };
   function toolCalls(t) {
     if (!t.calls.length) return t.turns.some(toolOf) ? el("p", { class: "small muted", text: "This older thread has no list of Safe Tool calls." }) : null;
@@ -5433,7 +5438,7 @@ _DASHBOARD_JS = r"""
         if (tags.length) tags.unshift(el("span", { class: "small muted", text: "Hidden:" }));
         if (c.blocked) tags.push(el("span", { class: "badge b-blocked", text: "Blocked" }));
         if (c.failed) tags.push(el("span", { class: "badge b-error", text: "Error" }));
-        if (c.bytes === 0 && (c.blocked || !has(PUBLIC_WEB, c.name))) tags.push(el("span", { class: "badge b-local", title: "The tool sent nothing itself. Your AI gets only the masked result.", text: "0 bytes sent" }));
+        if (c.bytes === 0 && (c.blocked || !has(PUBLIC_WEB, c.name))) tags.push(el("span", { class: "badge b-local", title: "The tool sent nothing itself. Your AI gets only the masked result.", text: "Local only" }));
         else if (c.bytes) tags.push(el("span", { class: "badge b-cloud", text: fmtBytes(c.bytes) + " sent, cleaned first" }));
         return el("li", { class: "tool-call", "data-tool": c.name }, [
           el("span", { class: "etag mono", title: has(TOOL_SOURCES, c.name) ? TOOL_SOURCES[c.name] : "Safe Tool", text: c.name + (c.times > 1 ? " \u00d7" + c.times : "") }),
@@ -5633,7 +5638,7 @@ _DASHBOARD_JS = r"""
     var k = a.kpis || {};
     fill(byId("kpi-grid"), [
       kpi("Private items hidden", fmtNum(k.total_items_protected), fmtNum(k.permanently_removed_total) + " stripped, " + fmtNum(k.reversibly_masked_total) + " masked"),
-      kpi("Kept local", fmtNum(k.zero_egress_requests) + " of " + fmtNum(k.total_requests), "requests with 0 bytes sent"),
+      kpi("Kept local", fmtNum(k.zero_egress_requests) + " of " + fmtNum(k.total_requests), "Local only requests (Stays on this Mac)"),
       kpi("Sent to the cloud", fmtNum(Number(k.total_requests || 0) - Number(k.zero_egress_requests || 0)) + " of " + fmtNum(k.total_requests), "requests with private details hidden"),
       kpi("Stopped", fmtNum(k.hard_blocked_requests), (k.leak_guard_pass_pct == null ? 100 : k.leak_guard_pass_pct) + "% passed the leak check")
     ]);
@@ -5978,7 +5983,7 @@ _DASHBOARD_JS = r"""
         ])
       ]],
       ["Test", [
-        section("simulator", "Privacy simulator", "See what would leave, with 0 bytes sent", el("div", { id: "sim-root", class: "stack" })),
+        section("simulator", "Privacy simulator", "See what would leave (Local only)", el("div", { id: "sim-root", class: "stack" })),
         section("ab", "A/B lab", "Compare settings on 12 made-up examples", el("div", { id: "ab-root", class: "stack" })),
         section("quality", "Answer quality", "Masked answers compared with direct answers", [
           el("div", { id: "quality-box" }),

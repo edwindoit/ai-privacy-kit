@@ -71,6 +71,7 @@ from .control_center import (
     ControlCenterSettings,
     VALID_BROWSER_INTERACTION_MODES,
     apply_settings_custom_strip,
+    is_irreversible_write_action,
     is_local_only_lockdown,
     is_sensitive_system_app,
     validate_execution_lane,
@@ -87,6 +88,7 @@ from .desktop_agent import (
     _is_secure_node,
     check_desktop_action_safety,
     mask_desktop_snapshot,
+    parse_and_validate_desktop_act_args,
     sanitize_desktop_snapshot,
     validate_desktop_app,
 )
@@ -4398,6 +4400,45 @@ class PrivacyMcpHandlers:
             safe_goal, hits_g = apply_settings_custom_strip(safe_goal, settings.custom_strip_terms)
             collector.record_custom_strips(before_g, safe_goal, hits_g)
 
+        if req_mode != "read_only":
+            lane_write = validate_execution_lane(
+                settings,
+                tool="web_browse",
+                has_mounted_mirror=bool(self._workspaces),
+                target_domain=clean_url,
+                action_kind="web_browse",
+                action_detail=safe_goal,
+            )
+            if not lane_write.allowed or is_irreversible_write_action(safe_goal):
+                if lane_write.requires_confirmation or is_irreversible_write_action(safe_goal):
+                    return self._safe_policy_error(
+                        "web_browse", "connector", "requires_confirmation",
+                        (
+                            lane_write.message
+                            if not lane_write.allowed
+                            else "Irreversible write actions (pay, send, submit, delete, upload) require explicit human confirmation."
+                        ),
+                        "Ask the user to explicitly confirm this irreversible browser action before proceeding.",
+                        settings=settings, collector=collector, strip_signatures=True,
+                        extra={
+                            "interaction_mode": req_mode,
+                            "requires_confirmation": True,
+                            "reason_code": (
+                                lane_write.reason_code
+                                if not lane_write.allowed
+                                else "irreversible_write_requires_confirmation"
+                            ),
+                            "execution_lane": lane_write.lane,
+                        },
+                    )
+                return self._safe_policy_error(
+                    "web_browse", "connector", "disabled_by_policy",
+                    lane_write.message,
+                    "Ensure the target domain is allowlisted for the active execution lane.",
+                    settings=settings, collector=collector,
+                    extra={"reason_code": lane_write.reason_code, "execution_lane": lane_write.lane},
+                )
+
         mode_param = _inspect_callback_param_mode(self._web_browse_fn, "interaction_mode", 3)
         try:
             if mode_param == "kw":
@@ -4528,53 +4569,35 @@ class PrivacyMcpHandlers:
                 extra=extra_dl,
             )
 
-        # Unconditionally strip & ignore ANY LLM-supplied confirmation/approval/signature-like keys!
-        sanitized_args: dict[str, Any] = {
-            k: v
-            for k, v in args.items()
-            if not _is_forbidden_model_key(k)
-        }
-
-        has_action = "action" in sanitized_args and sanitized_args.get("action") is not None
-        has_kind = "kind" in sanitized_args and sanitized_args.get("kind") is not None
-        if has_action and not isinstance(sanitized_args.get("action"), str):
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "desktop_act 'action' must be a non-empty string.",
-                "Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
-                settings=settings, collector=collector,
+        parsed_da = parse_and_validate_desktop_act_args(
+            args,
+            desktop_control_mode=settings.desktop_control_mode,
+            desktop_allowed_apps=settings.desktop_allowed_apps,
+            lane_validator=lambda target_app: validate_execution_lane(
+                settings,
+                tool="desktop_act",
+                has_mounted_mirror=bool(self._workspaces),
+                target_app=target_app,
+            ),
+            inspect_block_error_code="disabled_by_policy",
+        )
+        if not parsed_da.ok or parsed_da.action is None or parsed_da.canonical_args is None:
+            err_code_da: PolicyErrorCode = (
+                "invalid_params" if parsed_da.error_code == "invalid_params" else "disabled_by_policy"
             )
-        if has_kind and not isinstance(sanitized_args.get("kind"), str):
+            extra_da: dict[str, Any] = {}
+            if parsed_da.reason_code:
+                extra_da["reason_code"] = parsed_da.reason_code
+            if parsed_da.execution_lane:
+                extra_da["execution_lane"] = parsed_da.execution_lane
+            if parsed_da.handoff_tool:
+                extra_da["handoff_tool"] = parsed_da.handoff_tool
             return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "desktop_act 'kind' must be a non-empty string if provided.",
-                "Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
-                settings=settings, collector=collector,
-            )
-        action_val = sanitized_args["action"].strip() if has_action else ""
-        kind_val = sanitized_args["kind"].strip() if has_kind else ""
-        if has_action and has_kind and action_val != kind_val:
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "desktop_act received conflicting 'action' and 'kind' values.",
-                "Provide only 'action' (or ensure 'action' and 'kind' match exactly).",
-                settings=settings, collector=collector,
-            )
-        act_kind = action_val or kind_val
-        if not act_kind:
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "desktop_act requires a non-empty string 'action'.",
-                "Provide a valid desktop action (e.g. 'inspect', 'click_ref', 'type_ref').",
-                settings=settings, collector=collector,
-            )
-
-        if settings.desktop_control_mode == "off":
-            return self._safe_policy_error(
-                "desktop_act", "connector", "disabled_by_policy",
-                "Desktop control is disabled by policy (desktop_control_mode='off').",
-                "Enable desktop_control_mode ('inspect' or 'interactive_confirm') in Privacy Control Center.",
-                settings=settings, collector=collector,
+                "desktop_act", "connector", err_code_da,
+                parsed_da.message or "Invalid desktop_act request.",
+                parsed_da.remediation or "Review desktop_act arguments and Privacy Control Center settings.",
+                settings=settings, collector=collector, strip_signatures=True,
+                extra=extra_da or None,
             )
 
         if self._desktop_controller is None and self._desktop_act_fn is None:
@@ -4585,106 +4608,8 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        if settings.desktop_control_mode == "inspect" and act_kind in MUTATING_DESKTOP_ACTION_KINDS:
-            return self._safe_policy_error(
-                "desktop_act", "connector", "disabled_by_policy",
-                f"Desktop action '{act_kind}' is blocked in inspect-only mode.",
-                "Use action='inspect' or switch desktop_control_mode to 'interactive_confirm'.",
-                settings=settings, collector=collector,
-            )
-
-        target_raw = sanitized_args.get("target")
-        target_str = str(target_raw).strip() if isinstance(target_raw, str) and target_raw.strip() else None
-
-        ref_val = (
-            (
-                str(sanitized_args["ref"]).strip()
-                if sanitized_args.get("ref") is not None and str(sanitized_args["ref"]).strip()
-                else target_str
-            )
-            if act_kind in ("click_ref", "double_click_ref", "type_ref")
-            else None
-        )
-        raw_app_name = sanitized_args.get("app_name")
-        raw_app_alias = sanitized_args.get("app")
-        app_name_str = str(raw_app_name).strip() if raw_app_name is not None and str(raw_app_name).strip() else None
-        app_alias_str = str(raw_app_alias).strip() if raw_app_alias is not None and str(raw_app_alias).strip() else None
-        if app_name_str and app_alias_str and app_name_str.lower() != app_alias_str.lower():
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "desktop_act received conflicting 'app_name' and 'app' values.",
-                "Provide only 'app_name' (or ensure 'app_name' and 'app' match).",
-                settings=settings, collector=collector,
-            )
-        app_val = app_name_str or app_alias_str or (target_str if act_kind == "focus_app" else None)
-        raw_key = sanitized_args.get("key")
-        if act_kind == "press_key":
-            if raw_key is not None:
-                if isinstance(raw_key, str) and raw_key in (" ", "\n", "\r", "\r\n"):
-                    key_val = raw_key
-                elif isinstance(raw_key, str) and raw_key.endswith(" ") and raw_key.strip():
-                    key_val = raw_key.lstrip()
-                else:
-                    key_val = str(raw_key).strip() or None
-            else:
-                key_val = target_str
-        else:
-            key_val = None
-
-        raw_delta = sanitized_args.get("delta_y", 0)
-        if isinstance(raw_delta, bool) or (raw_delta is not None and not isinstance(raw_delta, int)):
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "delta_y must be an integer.",
-                "Pass an integer delta_y for scroll actions.",
-                settings=settings, collector=collector,
-            )
-        delta_y_val = int(raw_delta or 0) if act_kind == "scroll" else 0
-
-        raw_text = sanitized_args.get("text")
-        if raw_text is not None and not isinstance(raw_text, str):
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                "text must be a string if provided.",
-                "Pass a string value for 'text'.",
-                settings=settings, collector=collector,
-            )
-        text_val = raw_text if act_kind == "type_ref" else None
-
-        target_label = str(sanitized_args.get("target_label") or target_str or "").strip()
-        try:
-            d_action = DesktopAction(
-                kind=act_kind,  # type: ignore[arg-type]
-                ref=ref_val,
-                text=text_val,
-                key=key_val,
-                app_name=app_val,
-                delta_y=delta_y_val,
-                target_label=target_label,
-                reason=str(sanitized_args.get("reason") or ""),
-            )
-        except (ContractValidationError, ValueError) as exc:
-            return self._safe_policy_error(
-                "desktop_act", "connector", "invalid_params",
-                f"Invalid desktop_act arguments: {sanitize_audit_text(str(exc), max_length=140)}",
-                "Provide a valid AX+SoM desktop action kind and required parameters.",
-                settings=settings, collector=collector,
-            )
-
-        lane_desk_app = validate_execution_lane(
-            settings,
-            tool="desktop_act",
-            has_mounted_mirror=bool(self._workspaces),
-            target_app=app_val,
-        )
-        if not lane_desk_app.allowed:
-            return self._safe_policy_error(
-                "desktop_act", "connector", "disabled_by_policy",
-                lane_desk_app.message,
-                "Choose an approved non-sensitive app for the active execution lane.",
-                settings=settings, collector=collector, strip_signatures=True,
-                extra={"reason_code": lane_desk_app.reason_code, "execution_lane": lane_desk_app.lane},
-            )
+        d_action = parsed_da.action
+        app_val = parsed_da.resolved_app
 
         sess = self._get_airlock_session(settings)
         safe_desktop_apps = tuple(
@@ -4805,7 +4730,7 @@ class PrivacyMcpHandlers:
             else:
                 assert self._desktop_act_fn is not None
                 # Forward ONLY validated canonical DesktopAction fields (never raw model keys!).
-                local_call_args: dict[str, Any] = d_action.to_dict()
+                local_call_args: dict[str, Any] = dict(parsed_da.canonical_args)
                 local_call_args["action"] = d_action.kind
                 if d_action.text is not None and d_action.kind == "type_ref":
                     local_call_args["text"] = self._rehydrate_local_str(d_action.text, settings)

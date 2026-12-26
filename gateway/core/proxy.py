@@ -5303,7 +5303,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "id": "frontier_agents_subagents",
                 "title": "Frontier Agents & Subagents",
                 "scope": "masked_cloud",
-                "enabled": not is_local_only_lockdown(settings),
+                "enabled": (not is_local_only_lockdown(settings)) and (settings.default_engine != "local_only"),
                 "active_model": cloud_model,
                 "tee_verified": cloud_model.lower().endswith(":tee"),
                 "zero_cloud_egress": False,
@@ -5466,6 +5466,33 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         self._state.mirrors_cache_expires_at = time.monotonic() + ttl_s
                         self._state.mirrors_cache_registry_sig = load_sig
         return out
+
+    def _has_live_mounted_mirrors(
+        self,
+        *,
+        mirror_status: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Return True if any live Masked Mirror is mounted via status provider or registry (fail-closed)."""
+        if isinstance(mirror_status, Mapping):
+            if bool(mirror_status.get("project_count")) or bool(mirror_status.get("projects")):
+                return True
+        elif self._state.mirror_status_provider is not None:
+            try:
+                raw_ms = self._state.mirror_status_provider()
+                sanitized_ms = _sanitize_mirror_status(raw_ms)
+                if sanitized_ms and (
+                    bool(sanitized_ms.get("project_count")) or bool(sanitized_ms.get("projects"))
+                ):
+                    return True
+            except Exception:
+                return True
+        if self._state.mirrors_root is not None:
+            try:
+                if self._list_live_mirrors():
+                    return True
+            except Exception:
+                return True
+        return False
 
     @staticmethod
     def _parse_optional_bool_query(
@@ -5642,7 +5669,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             health_status=self._state.last_model_health or None,
             shadow_summary=shadow_summary,
         )
-        has_live_mirrors = bool((mirror_status or {}).get("project_count"))
+        has_live_mirrors = self._has_live_mounted_mirrors(mirror_status=mirror_status)
         lane_status = validate_execution_lane(
             settings,
             has_mounted_mirror=has_live_mirrors,
@@ -9040,8 +9067,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         sensitivity_override = self._parse_optional_sensitivity()
         session_id = self._parse_optional_session_id()
 
-        # Enforce Maximum Privacy / local-only lockdown: NEVER permit per-request cloud preset overrides!
-        local_only_locked = is_local_only_lockdown(ctrl_settings)
+        # Enforce Maximum Privacy / local-only policy: NEVER permit per-request cloud preset overrides!
+        local_only_locked = is_local_only_lockdown(ctrl_settings) or (
+            ctrl_settings.default_engine == "local_only"
+        )
         if local_only_locked:
             has_explicit_override = bool(
                 (isinstance(header_preset_raw, str) and header_preset_raw.strip())
@@ -9215,7 +9244,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             ctrl_settings.execution_lane == "local_hands" and decision.tier != Tier.TIER_1_LOCAL
         ):
             mounted_hdr = str(self.headers.get("X-Privacy-Mounted-Mirror") or "").strip().lower()
-            has_mounted_mirror_req = mounted_hdr in ("1", "true", "yes")
+            has_mounted_mirror_req = (
+                mounted_hdr in ("1", "true", "yes")
+                or self._has_live_mounted_mirrors()
+            )
             lane_req = validate_execution_lane(
                 ctrl_settings,
                 has_mounted_mirror=has_mounted_mirror_req,
