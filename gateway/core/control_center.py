@@ -1,18 +1,33 @@
-"""Privacy Control Center core engine: settings, safe sandbox, A/B lab & recommendations.
+"""Privacy Control Center core engine: 3 core settings, 3 execution lanes, safe sandbox, A/B lab & recommendations.
 
 Python 3 standard library only; zero project-private imports, names, or hardcoded paths.
 Designed for 1:1 byte-identical parity between host gateways and `ai-privacy-kit`.
 
 Security & privacy invariants:
 - Hard safety floor: `SECRET`, `IBAN`, `NATIONAL_ID`, `CARD`, and `LOCAL_PATH` are
-  permanently locked to `"strip"` (irreversible removal) and CANNOT be weakened to
-  `"mask"` or `"allow"` via config files, API calls, or UI sliders.
+  permanently locked to `"strip"` (irreversible removal) and CANNOT be weakened via
+  config files, API calls, or UI switches.
+- Three Core Settings:
+  1. `default_engine`: `"local_only"` | `"tee_or_zdr"` | `"frontier_masked"` (default `"frontier_masked"`)
+  2. `private_files_mode`: `"local_only"` | `"tee_or_zdr"` (default `"local_only"`)
+  3. `mask_third_party_details`: `bool` (default `True` — masks PERSON/ORG/EMAIL/PHONE/LOC;
+     leaves DATE and AMOUNT plain).
+- Three Execution Lanes (`EXECUTION_LANES`):
+  1. `"masked_mirror"` (default): offline Seatbelt sandbox + logged-out public web search/fetch;
+     hard-blocks signed-in browser (`web_browse`) and desktop control (`desktop_act`) whenever a
+     Masked Mirror is mounted.
+  2. `"local_hands"` (Optional Local Add-on, off by default): runs 100% locally by default
+     (optional TEE fallback only with a hard `SpendGuard` per-task cap), enforcing local
+     domain/app allowlists and confirmation before irreversible writes.
+  3. `"single_target_cloud"` (explicit opt-in): forbids any mounted mirror or filesystem,
+     requires an explicit non-empty `browser_allowed_domains` or `desktop_allowed_apps`,
+     permanently blocks every app in `SENSITIVE_SYSTEM_APPS_BLOCKLIST`, and enforces human
+     confirmation before irreversible writes.
 - Outbound leak guard and `fallback="none"` on local-only tiers are immutable.
 - Local model endpoint URLs are strictly validated via `validate_egress_url(..., allowed_hosts=())`
   (loopback or Tailscale CGNAT only) before saving or probing — SSRF-proof.
 - Config persistence enforces strict `0600` permissions via `O_NOFOLLOW` + descriptor
   `os.fchmod(fd, 0o600)` + atomic `os.replace` and ancestor symlink refusal.
-- Sandbox and A/B Lab run 100% locally with zero external cloud egress.
 """
 
 from __future__ import annotations
@@ -31,7 +46,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from .airlock import (
     AirlockConfig,
@@ -46,7 +61,6 @@ from .contracts import (
     ModelPricing,
     Preset,
     RequestEnvelope,
-    SensitivityLevel,
     Tier,
     normalize_preset,
 )
@@ -72,6 +86,7 @@ CONTROL_CENTER_SCHEMA_VERSION = "privacy_control_center.v1"
 
 MAX_CUSTOM_STRIP_TERMS = 100
 MAX_MIRROR_STRICT_ALLOWLIST = 1000
+MAX_DESKTOP_ALLOWED_APPS = 50
 MIN_SANDBOX_MAX_WALL_SECONDS = 30
 MAX_SANDBOX_MAX_WALL_SECONDS = 900
 DEFAULT_SANDBOX_MAX_WALL_SECONDS = 900
@@ -84,6 +99,10 @@ MAX_HISTORY_SNAPSHOTS = 10
 MAX_SETTINGS_FILE_BYTES = 4 * 1024 * 1024
 MAX_PROBE_RESPONSE_BYTES = 256 * 1024
 
+DefaultEngine = Literal["local_only", "tee_or_zdr", "frontier_masked"]
+PrivateFilesMode = Literal["local_only", "tee_or_zdr"]
+ExecutionLane = Literal["masked_mirror", "local_hands", "single_target_cloud"]
+
 HARD_LOCKED_STRIP_ENTITIES: tuple[str, ...] = (
     "SECRET",
     "IBAN",
@@ -93,6 +112,17 @@ HARD_LOCKED_STRIP_ENTITIES: tuple[str, ...] = (
 )
 _HARD_LOCKED_SET: frozenset[str] = frozenset(HARD_LOCKED_STRIP_ENTITIES)
 
+MASKED_THIRD_PARTY_ENTITIES: tuple[str, ...] = (
+    "PERSON",
+    "ORG",
+    "EMAIL",
+    "PHONE",
+    "LOC",
+)
+PLAIN_BY_DEFAULT_ENTITIES: tuple[str, ...] = (
+    "DATE",
+    "AMOUNT",
+)
 TUNABLE_ENTITY_LABELS: tuple[str, ...] = (
     "PERSON",
     "EMAIL",
@@ -104,11 +134,94 @@ TUNABLE_ENTITY_LABELS: tuple[str, ...] = (
 )
 ALL_ENTITY_LABELS: tuple[str, ...] = HARD_LOCKED_STRIP_ENTITIES + TUNABLE_ENTITY_LABELS
 VALID_ENTITY_ACTIONS: frozenset[str] = frozenset({"strip", "mask", "allow"})
-VALID_POSTURES: tuple[str, ...] = ("lockdown", "strict", "balanced", "fast")
+
+VALID_DEFAULT_ENGINES: tuple[str, ...] = ("local_only", "tee_or_zdr", "frontier_masked")
+VALID_PRIVATE_FILES_MODES: tuple[str, ...] = ("local_only", "tee_or_zdr")
+EXECUTION_LANES: tuple[str, ...] = ("masked_mirror", "local_hands", "single_target_cloud")
+VALID_EXECUTION_LANES: tuple[str, ...] = EXECUTION_LANES
+
+SENSITIVE_SYSTEM_APPS_BLOCKLIST: frozenset[str] = frozenset({
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "alacritty",
+    "kitty",
+    "finder",
+    "bitwarden",
+    "1password",
+    "keychain access",
+    "passwords",
+    "system settings",
+    "system preferences",
+    "obsidian",
+    "activity monitor",
+    "disk utility",
+    "console",
+})
+_SENSITIVE_SYSTEM_APP_COMPACT: frozenset[str] = frozenset(
+    re.sub(r"[\s._-]+", "", name.lower()) for name in SENSITIVE_SYSTEM_APPS_BLOCKLIST
+) | frozenset({"onepassword", "onepassword7", "onepassword8", "1password7", "1password8"})
+_SENSITIVE_BUNDLE_IDS: frozenset[str] = frozenset({
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp-stable",
+    "dev.warp.warp",
+    "org.alacritty",
+    "io.alacritty",
+    "net.kovidgoyal.kitty",
+    "com.apple.finder",
+    "com.bitwarden.desktop",
+    "com.1password.1password",
+    "com.1password.mac",
+    "com.agilebits.onepassword7",
+    "com.agilebits.onepassword-osx",
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.apple.systempreferences",
+    "com.apple.systemsettings",
+    "md.obsidian",
+    "com.apple.activitymonitor",
+    "com.apple.diskutility",
+    "com.apple.console",
+})
+
+IRREVERSIBLE_WRITE_ACTIONS: frozenset[str] = frozenset({
+    "pay",
+    "send",
+    "submit",
+    "delete",
+    "upload",
+})
+_IRREVERSIBLE_WRITE_RE = re.compile(
+    r"(?<![A-Za-z0-9])("
+    + "|".join(sorted(IRREVERSIBLE_WRITE_ACTIONS))
+    + r")(?:s|ed|ing|ment|ments)?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
 VALID_MIRROR_MODES: tuple[str, ...] = ("persistent", "ephemeral")
-VALID_IMAGE_POLICY_MODES: tuple[str, ...] = ("strict", "balanced", "permissive")
+VALID_IMAGE_POLICY_MODES: tuple[str, ...] = ("local_only", "ask")
 VALID_WEB_SEARCH_POLICY_MODES: tuple[str, ...] = ("auto_minimize", "confirm_first", "off")
 VALID_WEB_SEARCH_BACKENDS: tuple[str, ...] = ("duckduckgo", "searxng", "brave")
+VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask",)
+VALID_SANDBOX_GIT_MODES: tuple[str, ...] = ("ask", "disabled")
+VALID_SANDBOX_ACTION_APPROVALS: tuple[str, ...] = ("auto_safe", "ask_always", "off")
+VALID_SANDBOX_HARNESS_MODES: tuple[str, ...] = ("portable", "native_antigravity", "auto")
+VALID_COMMS_PERSONAL_MODES: tuple[str, ...] = ("off", "on_demand", "ask_first")
+VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
+    "off",
+    "read_only",
+    "interactive_confirm",
+    "interactive_auto",
+)
+_BROWSER_INTERACTION_ALIASES: dict[str, str] = {
+    "interactive": "interactive_confirm",
+    "confirm_writes": "interactive_confirm",
+}
+VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
+VALID_RECONCILER_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always")
+
 RETIRED_CONTROL_CENTER_KEYS: frozenset[str] = frozenset({
     "require_confirmation_gate",
     "browser_canvas_handoff_mode",
@@ -127,237 +240,169 @@ RETIRED_CONTROL_CENTER_KEYS: frozenset[str] = frozenset({
     "qi_warning_threshold",
     "qi_block_threshold",
 })
-VALID_PRIVACY_OPTIONS: tuple[str, ...] = ("local_only", "openweight_zdr", "masked_frontier")
-VALID_SANDBOX_EDIT_APPROVALS: tuple[str, ...] = ("ask", "auto_apply", "read_only")
-VALID_SANDBOX_GIT_MODES: tuple[str, ...] = ("off", "ask", "auto_commit", "auto_commit_and_push")
-VALID_SANDBOX_ACTION_APPROVALS: tuple[str, ...] = ("auto_safe", "ask_always", "off")
-VALID_SANDBOX_HARNESS_MODES: tuple[str, ...] = ("portable", "native_antigravity", "auto")
-VALID_COMMS_PERSONAL_MODES: tuple[str, ...] = ("off", "on_demand", "ask_first")
-VALID_BROWSER_INTERACTION_MODES: tuple[str, ...] = (
-    "off",
-    "read_only",
-    "interactive_confirm",
-    "interactive_auto",
-)
-VALID_DESKTOP_CONTROL_MODES: tuple[str, ...] = ("off", "inspect", "interactive_confirm")
-VALID_STRICT_FILE_POLICIES: tuple[str, ...] = (
-    "auto_local",
-    "block_and_notify",
-    "route_zdr",
-    "ask_case_by_case",
-    "allow_masked",
-)
-VALID_RECONCILER_REVIEW_MODES: tuple[str, ...] = ("off", "auto", "always")
-STRICT_FILE_POLICY_METADATA: dict[str, dict[str, Any]] = {
-    "block_and_notify": {
-        "label": "Block & notify",
-        "egress": "0_cloud_bytes",
-        "explicit_opt_in": False,
-        "summary": "Blocks matching STRICT files and lists which files matched (default in maximum_privacy and strict).",
-    },
-    "auto_local": {
-        "label": "Answer locally on device",
-        "egress": "0_cloud_bytes",
-        "explicit_opt_in": False,
-        "summary": "Routes matching STRICT files to the local on-device LLM with 0 cloud bytes (default in balanced and full_assistant).",
-    },
-    "route_zdr": {
-        "label": "Route STRICT to ZDR API",
-        "egress": "zdr_cloud_opt_in",
-        "explicit_opt_in": True,
-        "requires_zdr": True,
-        "summary": "Explicit opt-in: routes matching STRICT files to a configured Zero-Data-Retention API when openweight_zdr_enabled is True; fails closed if ZDR is not enabled or configured.",
-    },
-    "ask_case_by_case": {
-        "label": "Ask case by case",
-        "egress": "approval_required",
-        "explicit_opt_in": True,
-        "summary": "Explicit opt-in: pauses and asks you to approve one matched STRICT file at a time before any cloud or ZDR send (distinct from allow_masked).",
-    },
-    "allow_masked": {
-        "label": "Mask & allow cloud",
-        "egress": "masked_cloud",
-        "explicit_opt_in": True,
-        "summary": "Masks personal identifiers before cloud handoff while keeping secrets, IBANs, IDs, cards, and local paths permanently blocked.",
-    },
-}
-VALID_NORMIE_PRESETS: tuple[str, ...] = ("maximum_privacy", "balanced", "full_assistant")
-PRESET_POSTURE_ALIASES: dict[str, str] = {
-    "maximum_privacy": "lockdown",
-    "lockdown": "lockdown",
-    "strict": "strict",
-    "balanced": "balanced",
-    "full_assistant": "fast",
-    "convenience": "fast",
-    "fast": "fast",
-}
-_SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 
-THREE_OPTION_TIERS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "local_only",
-        "rank": 1,
-        "title": "Option 1 · Local On-Device",
-        "badge": "0 bytes out · $0",
-        "privacy_label": "Local only · 0 bytes out",
-        "leaves_machine": "Zero bytes leave your hardware. All files, screenshots, web synthesis, and personal notes stay strictly local.",
-        "best_for": (
-            "STRICT personal, health, finance & HR notes",
-            "Web Search synthesis & PII-scrubbed fact lookup",
-            "Vision/OCR document reading (0 raw pixels out)",
-            "Interactive Web Browse & AX+SoM Desktop UI control",
-        ),
-        "tradeoff": "Lower multi-file coding/reasoning ceiling than frontier models; best for specialized connectors and private records.",
-        "settings_patch": {
-            "preferred_privacy_option": "local_only",
-            "posture": "lockdown",
-            "openweight_zdr_enabled": False,
-        },
-    },
-    {
-        "id": "openweight_zdr",
-        "rank": 2,
-        "title": "Option 2 · Private Open-Weight (ZDR)",
-        "badge": "ZDR · No Training",
-        "privacy_label": "ZDR · No training",
-        "leaves_machine": "Hard-stripped task context (zero secrets/IBANs/IDs/paths; zero STRICT notes by default — STRICT routing requires explicit strict_file_policy='route_zdr' opt-in) sent to Zero-Data-Retention open-weight inference.",
-        "best_for": (
-            "Fast self-contained prose, editing & launch copy",
-            "Low-cost quick queries without placeholder masking friction",
-            "Backup when frontier subscription quota is limited",
-        ),
-        "tradeoff": "Trails Masked Frontier on complex multi-file debugging, cross-note synthesis, and nuanced non-English tasks; text-only models rely on local Vision/OCR.",
-        "settings_patch": {
-            "preferred_privacy_option": "openweight_zdr",
-            "posture": "balanced",
-            "openweight_zdr_enabled": True,
-        },
-    },
-    {
-        "id": "masked_frontier",
-        "rank": 3,
-        "title": "Option 3 · Masked Frontier Sandbox",
-        "badge": "Masked · Seatbelt",
-        "privacy_label": "Masked · Local restore",
-        "leaves_machine": "Only hard-stripped + Airlock-pseudonymized mirror text leaves host (0 raw secrets, 0 raw pixels, 0 STRICT notes); restored locally.",
-        "best_for": (
-            "Complex multi-repo coding, debugging & architecture reviews",
-            "Cross-note knowledge vault synthesis & project planning",
-            "Nuanced multilingual reasoning with OS-sandboxed mirror edits",
-        ),
-        "tradeoff": "Higher latency per multi-turn run than single-shot cloud; STRICT personal notes auto-route to Option 1 Local (0 B).",
-        "settings_patch": {
-            "preferred_privacy_option": "masked_frontier",
-            "posture": "balanced",
-            "openweight_zdr_enabled": False,
-        },
-    },
+_SAFE_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
-
-DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
-    {
-        "surface": "STRICT Personal / Health Notes",
-        "local": "Local only · 0 bytes out · $0",
-        "openweight_zdr": "Blocked by default (explicit opt-in: route_zdr)",
-        "masked_frontier": "Auto-routed -> Local 0 bytes out",
-        "winner": "local_only",
-        "winner_label": "Option 1 · Local only",
-        "guidance": "By default STRICT records stay on-device (auto_local) or blocked (block_and_notify); routing STRICT notes to a ZDR API requires explicit opt-in via strict_file_policy='route_zdr' with ZDR enabled.",
-    },
-    {
-        "surface": "Multi-Repo Coding & Infra",
-        "local": "Local only · 0 bytes out",
-        "openweight_zdr": "ZDR · $0.005–0.05",
-        "masked_frontier": "Masked · ~140s",
-        "winner": "masked_frontier",
-        "winner_label": "Option 3 · Masked Frontier",
-        "guidance": "Masked Frontier leads on complex multi-file debugging; budget open-weight works well on single-file edits.",
-    },
-    {
-        "surface": "Vault & Knowledge Synthesis",
-        "local": "Local only · 0 bytes out",
-        "openweight_zdr": "ZDR · ~46s",
-        "masked_frontier": "Masked · ~145s",
-        "winner": "masked_frontier",
-        "winner_label": "Option 3 · Masked Frontier",
-        "guidance": "Airlock mirror + local semantic pre-hints keep personal identifiers masked across cross-note tasks.",
-    },
-    {
-        "surface": "Web Search & Fact Fetch",
-        "local": "90% · 8.0s · 0 B LLM",
-        "openweight_zdr": "80–90% · 10.6s",
-        "masked_frontier": "90% · +masking",
-        "winner": "local_only",
-        "winner_label": "Option 1 · Local 0 B",
-        "guidance": "Local synthesis matches cloud accuracy with 0 PII query leaks and $0 token cost; escalate to Web Browse only for JS-heavy pages.",
-    },
-    {
-        "surface": "Interactive Web Browse (SPAs)",
-        "local": "83% (100% forms) · 6.6s · 0 B",
-        "openweight_zdr": "67% · 6.3–12.3s",
-        "masked_frontier": "Masked DOM/text only",
-        "winner": "local_only",
-        "winner_label": "Option 1 · Local 0 B",
-        "guidance": "DOM-first local driver with step memory & deterministic safety brakes beats open-weight on forms/tables at 0 cloud bytes.",
-    },
-    {
-        "surface": "Vision & Document OCR",
-        "local": "100% recall · 0.2–14s · 0 B",
-        "openweight_zdr": "Vision ZDR · raw pixels out",
-        "masked_frontier": "Uses local OCR pre-caption",
-        "winner": "local_only",
-        "winner_label": "Option 1 · Local 0 B",
-        "guidance": "Local OCR (0.2s) + local VLM (14s) extract 100% of fields with zero raw pixels leaving your machine.",
-    },
-    {
-        "surface": "Computer Control / Desktop UI",
-        "local": "100% (AX+SoM, 1.6s) vs 0% raw x,y",
-        "openweight_zdr": "100% SoM (1.0s) vs 0% raw x,y",
-        "masked_frontier": "Fallback for visual canvas only",
-        "winner": "local_only",
-        "winner_label": "Option 1 · Local AX+SoM",
-        "guidance": "Raw pixel (x,y) guessing fails on both local 12B and cloud 235B models; AX tree + Set-of-Mark [ref] hits 100% locally in ~1.6s.",
-    },
-)
-
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
 RECOMMENDED_TEE_MODEL = "google/gemma-4-31b-it:tee"
 CURATED_ZDR_TEE_MODELS: tuple[dict[str, Any], ...] = (
     {
         "id": RECOMMENDED_TEE_MODEL,
-        "label": "Gemma 4 31B (Hardware-encrypted TEE)",
+        "label": "Gemma 4 31B (Private Cloud · TEE)",
         "tee_verified": True,
         "recommended": True,
-        "summary": "Hardware-encrypted confidential compute (TEE) with Zero Data Retention.",
+        "summary": "Provider-declared confidential hardware enclave (Hardware TEE) with contractual zero data retention.",
     },
     {
         "id": "deepseek/deepseek-v4-pro",
-        "label": "DeepSeek V4 Pro (ZDR)",
+        "label": "DeepSeek V4 Pro (Policy ZDR)",
         "tee_verified": False,
         "recommended": False,
-        "summary": "Strongest reasoning via Zero-Data-Retention open-weight inference.",
+        "summary": "Strong reasoning via contractual zero data retention (Policy ZDR, no hardware enclave).",
     },
     {
         "id": "z-ai/glm-5.3",
-        "label": "GLM 5.3 (ZDR)",
+        "label": "GLM 5.3 (Policy ZDR)",
         "tee_verified": False,
         "recommended": False,
-        "summary": "Fast daily balance via Zero-Data-Retention open-weight inference.",
+        "summary": "Fast daily balance via contractual zero data retention (Policy ZDR).",
     },
     {
         "id": "deepseek/deepseek-v4.1-flash-1214",
-        "label": "DeepSeek V4.1 Flash (ZDR)",
+        "label": "DeepSeek V4.1 Flash (Policy ZDR)",
         "tee_verified": False,
         "recommended": False,
-        "summary": "Low-latency budget open-weight ZDR model.",
+        "summary": "Low-latency budget open-weight model with contractual zero data retention.",
     },
     {
         "id": "moonshotai/kimi-k3.1-pro",
-        "label": "Kimi K3.1 Pro (ZDR)",
+        "label": "Kimi K3.1 Pro (Policy ZDR)",
         "tee_verified": False,
         "recommended": False,
-        "summary": "Long-context Zero-Data-Retention open-weight model.",
+        "summary": "Long-context open-weight model with contractual zero data retention.",
+    },
+)
+
+DEFAULT_ENGINE_OPTIONS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "local_only",
+        "rank": 1,
+        "title": "Local AI",
+        "badge": "Local only",
+        "privacy_label": "Local only",
+        "leaves_machine": "All files, screenshots, web synthesis, and private notes stay strictly on your own hardware.",
+        "best_for": (
+            "Private personal, health, tax, and HR notes",
+            "Web search synthesis and scrubbed fact lookup",
+            "Local vision and OCR document reading",
+            "Local browser and desktop add-on tasks",
+        ),
+        "tradeoff": "Lower multi-file coding and reasoning ceiling than frontier models.",
+        "settings_patch": {
+            "default_engine": "local_only",
+            "private_files_mode": "local_only",
+        },
+    },
+    {
+        "id": "tee_or_zdr",
+        "rank": 2,
+        "title": "Private Cloud AI (TEE)",
+        "badge": "Private Cloud (TEE)",
+        "privacy_label": "Private Cloud (TEE)",
+        "leaves_machine": (
+            "Hard-stripped task context (zero secrets, IBANs, IDs, cards, or local paths) sent to a "
+            "provider-declared confidential hardware enclave (Hardware TEE, e.g. :tee models) or "
+            "contractual zero data retention (Policy ZDR) endpoint. Note: this local gateway checks "
+            "model metadata and does not verify cryptographic remote attestation quotes."
+        ),
+        "best_for": (
+            "Fast self-contained writing and editing without placeholder friction",
+            "Opt-in private file reasoning when local hardware is not strong enough",
+            "Backup when frontier quota is limited",
+        ),
+        "tradeoff": "Trails Frontier AI on deep multi-file debugging; relies on provider TEE/ZDR guarantees.",
+        "settings_patch": {
+            "default_engine": "tee_or_zdr",
+        },
+    },
+    {
+        "id": "frontier_masked",
+        "rank": 3,
+        "title": "Frontier AI (Masked)",
+        "badge": "Frontier (Masked)",
+        "privacy_label": "Frontier (Masked)",
+        "leaves_machine": (
+            "Only hard-stripped and masked text from the Masked Mirror leaves this computer "
+            "(zero raw secrets, zero raw pixels, zero private files); real values are restored locally."
+        ),
+        "best_for": (
+            "Complex multi-repo coding, debugging, and architecture reviews",
+            "Cross-note knowledge vault synthesis and project planning",
+            "Multilingual reasoning with OS-sandboxed mirror edits",
+        ),
+        "tradeoff": "Higher latency per multi-turn run than direct cloud; Private Files route to Local AI by default.",
+        "settings_patch": {
+            "default_engine": "frontier_masked",
+        },
+    },
+)
+
+DEFAULT_ADVISOR_BENCHMARKS: tuple[dict[str, Any], ...] = (
+    {
+        "surface": "Private Files (health, tax, HR)",
+        "local": "Local only · $0",
+        "tee_or_zdr": "Private Cloud (TEE) · opt-in",
+        "frontier_masked": "Routes to Local only by default",
+        "winner": "local_only",
+        "winner_label": "Local AI",
+        "guidance": "By default Private Files stay on your device (Local only). Opt in to Private Cloud AI (TEE) only when local quality is not enough.",
+    },
+    {
+        "surface": "Multi-Repo Coding & Infra",
+        "local": "Local only",
+        "tee_or_zdr": "Private Cloud (TEE) · $0.005–0.05",
+        "frontier_masked": "Frontier (Masked) · ~140s",
+        "winner": "frontier_masked",
+        "winner_label": "Frontier AI (Masked)",
+        "guidance": "Frontier AI (Masked) leads on complex multi-file debugging inside the offline Seatbelt sandbox.",
+    },
+    {
+        "surface": "Vault & Knowledge Synthesis",
+        "local": "Local only",
+        "tee_or_zdr": "Private Cloud (TEE) · ~46s",
+        "frontier_masked": "Frontier (Masked) · ~145s",
+        "winner": "frontier_masked",
+        "winner_label": "Frontier AI (Masked)",
+        "guidance": "Masked Mirror plus local search hints keep personal identifiers masked across cross-note tasks.",
+    },
+    {
+        "surface": "Web Search & Fact Fetch",
+        "local": "Local only · logged-out public search",
+        "tee_or_zdr": "Private Cloud (TEE) · ~10.6s",
+        "frontier_masked": "Frontier (Masked) · scrubbed query",
+        "winner": "local_only",
+        "winner_label": "Local AI",
+        "guidance": "Scrubbed logged-out search prevents query PII leaks with zero cookies.",
+    },
+    {
+        "surface": "Vision & Document OCR",
+        "local": "Local only · 0.2–14s",
+        "tee_or_zdr": "Private Cloud (TEE) · ask first",
+        "frontier_masked": "Local OCR + VLM caption first",
+        "winner": "local_only",
+        "winner_label": "Local AI",
+        "guidance": "Local OCR and local vision models extract text on-device without sending raw pixels.",
+    },
+    {
+        "surface": "Optional Browser & Desktop Add-ons",
+        "local": "Local only (Lane 2 · off by default)",
+        "tee_or_zdr": "Optional TEE fallback (SpendGuard capped)",
+        "frontier_masked": "Isolated Lane 3 (no mirror/files)",
+        "winner": "local_only",
+        "winner_label": "Local AI",
+        "guidance": "Core setup needs zero Screen Recording or Accessibility permissions. Enable Optional Local Add-ons only when needed.",
     },
 )
 
@@ -365,227 +410,34 @@ LOCKED_SAFETY_INVARIANTS: tuple[dict[str, str], ...] = (
     {
         "id": "hard_secret_redaction",
         "label": "Secrets, IBANs, National IDs, Cards & Local Paths",
-        "status": "LOCKED · Always Strip",
-        "detail": "Permanently removed before any cloud handoff. Cannot be weakened via UI or prompts.",
+        "status": "LOCKED · Always Blocked",
+        "detail": "Permanently removed before any cloud handoff. Cannot be weakened via UI, config, or prompts.",
     },
     {
         "id": "outbound_leak_guard",
         "label": "Fail-Closed Outbound Leak Guard",
         "status": "LOCKED · Always On",
-        "detail": "Independent scanner blocks outbound requests if any raw secret or unmasked PII survives.",
+        "detail": "Independent scanner blocks outbound requests if any raw secret or unmasked personal detail survives.",
     },
     {
         "id": "local_only_no_fallback",
-        "label": "Zero Cloud Fallback on Local-Only Calls",
+        "label": "No Silent Cloud Fallback on Local-Only Calls",
         "status": "LOCKED · fallback=none",
-        "detail": "Local-only tiers never silently escalate to cloud providers when local hardware is asleep.",
+        "detail": "Local-only tiers never silently escalate to cloud providers when local hardware is unavailable.",
+    },
+    {
+        "id": "human_review_for_edits",
+        "label": "Human Review Before File Edits & Irreversible Writes",
+        "status": "LOCKED · Ask Always",
+        "detail": "File edits stage for Review & Apply (never auto-applied), and pay/send/submit/delete/upload require confirmation.",
     },
     {
         "id": "metadata_only_audit",
         "label": "Zero-PII Metadata Audit Ledger (0600)",
         "status": "LOCKED · Metadata Only",
-        "detail": "Audit receipts never persist raw prompts, raw replies, secrets, or user PII.",
+        "detail": "Audit receipts never persist raw prompts, raw replies, secrets, or user personal data.",
     },
 )
-
-POSTURE_PRESETS: dict[str, dict[str, Any]] = {
-    "lockdown": {
-        "title": "Lockdown (Local Only)",
-        "tagline": "0 bytes to cloud. Everything stays strictly on your own hardware.",
-        "default_preset": Preset.LOCAL.value,
-        "sandbox_prefer_deterministic_tables": True,
-        "sandbox_allow_exec": False,
-        "sandbox_allow_edits": False,
-        "sandbox_allow_subagents": False,
-        "sandbox_edit_approval": "read_only",
-        "sandbox_git_mode": "off",
-        "sandbox_action_approval": "ask_always",
-        "mirror_auto_onboard_projects": False,
-        "strict_file_policy": "block_and_notify",
-        "reconciler_review_mode": "always",
-        "comms_personal_mode": "off",
-        "browser_interaction_mode": "off",
-        "desktop_control_mode": "off",
-        "entity_policies": {
-            "PERSON": "strip",
-            "EMAIL": "strip",
-            "PHONE": "strip",
-            "ORG": "strip",
-            "LOC": "strip",
-            "DATE": "mask",
-            "AMOUNT": "mask",
-        },
-    },
-    "strict": {
-        "title": "Strict (Strip Contacts & Block Sensitive Files)",
-        "tagline": "Strip contact details, block Sensitive Files, always run local review, and keep code execution off.",
-        "default_preset": Preset.SAFE_FRONTIER.value,
-        "sandbox_prefer_deterministic_tables": True,
-        "sandbox_allow_exec": False,
-        "sandbox_allow_edits": True,
-        "sandbox_allow_subagents": True,
-        "sandbox_edit_approval": "ask",
-        "sandbox_git_mode": "ask",
-        "sandbox_action_approval": "ask_always",
-        "mirror_auto_onboard_projects": True,
-        "strict_file_policy": "block_and_notify",
-        "reconciler_review_mode": "always",
-        "comms_personal_mode": "ask_first",
-        "browser_interaction_mode": "read_only",
-        "desktop_control_mode": "off",
-        "entity_policies": {
-            "PERSON": "mask",
-            "EMAIL": "strip",
-            "PHONE": "strip",
-            "ORG": "mask",
-            "LOC": "mask",
-            "DATE": "mask",
-            "AMOUNT": "mask",
-        },
-    },
-    "balanced": {
-        "title": "Balanced (Recommended Airlock)",
-        "tagline": "Hard-strips secrets/IDs/paths; reversibly masks all personal details with full restore.",
-        "default_preset": Preset.SAFE_FRONTIER.value,
-        "sandbox_prefer_deterministic_tables": True,
-        "sandbox_allow_exec": True,
-        "sandbox_allow_edits": True,
-        "sandbox_allow_subagents": True,
-        "sandbox_edit_approval": "ask",
-        "sandbox_git_mode": "ask",
-        "sandbox_action_approval": "auto_safe",
-        "mirror_auto_onboard_projects": True,
-        "strict_file_policy": "auto_local",
-        "reconciler_review_mode": "auto",
-        "comms_personal_mode": "on_demand",
-        "browser_interaction_mode": "read_only",
-        "desktop_control_mode": "off",
-        "entity_policies": {
-            "PERSON": "mask",
-            "EMAIL": "mask",
-            "PHONE": "mask",
-            "ORG": "mask",
-            "LOC": "mask",
-            "DATE": "mask",
-            "AMOUNT": "mask",
-        },
-    },
-    "fast": {
-        "title": "Fast (Work Utility Priority)",
-        "tagline": "Still locks secrets/IBANs/IDs/paths and masks people/emails/phones; keeps orgs, dates & amounts readable.",
-        "default_preset": Preset.AUTO.value,
-        "sandbox_prefer_deterministic_tables": True,
-        "sandbox_allow_exec": True,
-        "sandbox_allow_edits": True,
-        "sandbox_allow_subagents": True,
-        "sandbox_edit_approval": "auto_apply",
-        "sandbox_git_mode": "auto_commit",
-        "sandbox_action_approval": "auto_safe",
-        "mirror_auto_onboard_projects": True,
-        "strict_file_policy": "auto_local",
-        "reconciler_review_mode": "auto",
-        "comms_personal_mode": "on_demand",
-        "browser_interaction_mode": "interactive_confirm",
-        "desktop_control_mode": "interactive_confirm",
-        "entity_policies": {
-            "PERSON": "mask",
-            "EMAIL": "mask",
-            "PHONE": "mask",
-            "ORG": "allow",
-            "LOC": "allow",
-            "DATE": "allow",
-            "AMOUNT": "allow",
-        },
-    },
-}
-
-NORMIE_PRESETS: dict[str, dict[str, Any]] = {
-    "maximum_privacy": {
-        "id": "maximum_privacy",
-        "title": "Maximum Privacy",
-        "tagline": "Everything stays on-device (0 cloud bytes); read-only sandbox, browser/desktop/personal comms off.",
-        "posture": "lockdown",
-        "aliases": ("lockdown",),
-        "patch": {
-            "posture": "lockdown",
-            "default_preset": Preset.LOCAL.value,
-            "preferred_privacy_option": "local_only",
-            "sandbox_prefer_deterministic_tables": True,
-            "sandbox_allow_exec": False,
-            "sandbox_allow_edits": False,
-            "sandbox_allow_subagents": False,
-            "sandbox_edit_approval": "read_only",
-            "sandbox_git_mode": "off",
-            "sandbox_action_approval": "ask_always",
-            "sandbox_harness_mode": "portable",
-            "mirror_auto_onboard_projects": False,
-            "strict_file_policy": "block_and_notify",
-            "reconciler_review_mode": "always",
-            "comms_personal_mode": "off",
-            "browser_interaction_mode": "off",
-            "desktop_control_mode": "off",
-            "web_search_policy_mode": "off",
-            "image_policy_mode": "strict",
-            "openweight_zdr_enabled": False,
-        },
-    },
-    "balanced": {
-        "id": "balanced",
-        "title": "Balanced",
-        "tagline": "Masked frontier sandbox with ask-before-apply edits, git ask, read-only browser, and desktop off.",
-        "posture": "balanced",
-        "aliases": ("strict",),
-        "patch": {
-            "posture": "balanced",
-            "default_preset": Preset.SAFE_FRONTIER.value,
-            "preferred_privacy_option": "masked_frontier",
-            "sandbox_prefer_deterministic_tables": True,
-            "sandbox_allow_exec": True,
-            "sandbox_allow_edits": True,
-            "sandbox_allow_subagents": True,
-            "sandbox_edit_approval": "ask",
-            "sandbox_git_mode": "ask",
-            "sandbox_action_approval": "auto_safe",
-            "mirror_auto_onboard_projects": True,
-            "strict_file_policy": "auto_local",
-            "reconciler_review_mode": "auto",
-            "comms_personal_mode": "on_demand",
-            "browser_interaction_mode": "read_only",
-            "desktop_control_mode": "off",
-            "web_search_policy_mode": "auto_minimize",
-            "image_policy_mode": "balanced",
-            "openweight_zdr_enabled": False,
-        },
-    },
-    "full_assistant": {
-        "id": "full_assistant",
-        "title": "Full Assistant",
-        "tagline": "High autonomy with auto-apply mirror edits, auto-commit, interactive confirm browser & desktop; secrets and irreversible actions stay locked.",
-        "posture": "fast",
-        "aliases": ("convenience", "fast"),
-        "patch": {
-            "posture": "fast",
-            "default_preset": Preset.AUTO.value,
-            "preferred_privacy_option": "masked_frontier",
-            "sandbox_prefer_deterministic_tables": True,
-            "sandbox_allow_exec": True,
-            "sandbox_allow_edits": True,
-            "sandbox_allow_subagents": True,
-            "sandbox_edit_approval": "auto_apply",
-            "sandbox_git_mode": "auto_commit",
-            "sandbox_action_approval": "auto_safe",
-            "mirror_auto_onboard_projects": True,
-            "strict_file_policy": "auto_local",
-            "reconciler_review_mode": "auto",
-            "comms_personal_mode": "on_demand",
-            "browser_interaction_mode": "interactive_confirm",
-            "desktop_control_mode": "interactive_confirm",
-            "web_search_policy_mode": "auto_minimize",
-            "image_policy_mode": "balanced",
-            "openweight_zdr_enabled": False,
-        },
-    },
-}
 
 
 class ControlCenterError(CoreGatewayError):
@@ -598,6 +450,371 @@ class ControlCenterValidationError(ContractValidationError):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Execution Lane Policy Helpers (Fail-Closed)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_app_identifier(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1]
+    cleaned = cleaned.strip().lower()
+    if cleaned.endswith(".app"):
+        cleaned = cleaned[:-4]
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def is_sensitive_system_app(app_name: str | None) -> bool:
+    """Return True if `app_name` (display name, `.app` path, or bundle ID) is in `SENSITIVE_SYSTEM_APPS_BLOCKLIST`."""
+    if not isinstance(app_name, str) or not app_name.strip():
+        return False
+    norm = _normalize_app_identifier(app_name)
+    if not norm:
+        return False
+    if norm in SENSITIVE_SYSTEM_APPS_BLOCKLIST or norm in _SENSITIVE_BUNDLE_IDS:
+        return True
+    compact = re.sub(r"[\s._-]+", "", norm)
+    if compact in _SENSITIVE_SYSTEM_APP_COMPACT:
+        return True
+    # Reverse-DNS bundle identifier checks (e.g. com.apple.Terminal, com.1password.1password, dev.warp.Warp-Stable)
+    if "." in norm:
+        parts = [p for p in norm.split(".") if p]
+        for part in parts:
+            part_compact = re.sub(r"[\s._-]+", "", part)
+            if part in SENSITIVE_SYSTEM_APPS_BLOCKLIST or part_compact in _SENSITIVE_SYSTEM_APP_COMPACT:
+                return True
+            for blocked in ("1password", "onepassword", "bitwarden", "keychainaccess", "systemsettings", "systempreferences", "activitymonitor", "diskutility"):
+                if blocked in part_compact:
+                    return True
+            if part_compact.startswith("warp") and ("warp" in parts or parts[0] == "dev"):
+                return True
+    return False
+
+
+def is_irreversible_write_action(action: str | None, *, detail: str = "") -> bool:
+    """Return True if `action` or `detail` matches any action in `IRREVERSIBLE_WRITE_ACTIONS`."""
+    blob = " ".join(p.strip() for p in (str(action or ""), str(detail or "")) if p and str(p).strip())
+    if not blob:
+        return False
+    return bool(_IRREVERSIBLE_WRITE_RE.search(blob))
+
+
+def _domain_matches_allowlist(domain: str, allowlist: Sequence[str]) -> bool:
+    host = domain.strip().lower().rstrip(".")
+    if "://" in host:
+        host = (urllib.parse.urlsplit(host).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in allowlist)
+
+
+def _app_matches_allowlist(app_name: str, allowlist: Sequence[str]) -> bool:
+    target = _normalize_app_identifier(app_name)
+    if not target:
+        return False
+    target_compact = re.sub(r"[\s._-]+", "", target)
+    for item in allowlist:
+        cand = _normalize_app_identifier(item)
+        if not cand:
+            continue
+        if target == cand or target_compact == re.sub(r"[\s._-]+", "", cand):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class ExecutionLaneDecision:
+    """Fail-closed policy result from `validate_execution_lane`."""
+
+    allowed: bool
+    lane: str
+    reason_code: str
+    message: str
+    requires_confirmation: bool = False
+    handoff_tool: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "lane": self.lane,
+            "reason_code": self.reason_code,
+            "message": self.message,
+            "requires_confirmation": self.requires_confirmation,
+            "handoff_tool": self.handoff_tool,
+        }
+
+
+def validate_execution_lane(
+    lane_or_settings: str | ControlCenterSettings | Mapping[str, Any],
+    *,
+    tool: str | None = None,
+    has_mounted_mirror: bool = False,
+    has_filesystem_access: bool = False,
+    browser_allowed_domains: Sequence[str] | None = None,
+    desktop_allowed_apps: Sequence[str] | None = None,
+    target_domain: str | None = None,
+    target_app: str | None = None,
+    action_kind: str | None = None,
+    action_detail: str = "",
+    is_tee_fallback: bool = False,
+    spend_guard: Any | None = None,
+    spend_guard_configured: bool = False,
+    lockdown: bool | None = None,
+) -> ExecutionLaneDecision:
+    """Validate an operation or session configuration against the 3 Execution Lanes (fail-closed)."""
+    if isinstance(lane_or_settings, ControlCenterSettings):
+        lane = lane_or_settings.execution_lane
+        eff_domains = (
+            tuple(lane_or_settings.browser_allowed_domains)
+            if browser_allowed_domains is None
+            else tuple(browser_allowed_domains)
+        )
+        eff_apps = (
+            tuple(lane_or_settings.desktop_allowed_apps)
+            if desktop_allowed_apps is None
+            else tuple(desktop_allowed_apps)
+        )
+        eff_lockdown = lane_or_settings.lockdown if lockdown is None else bool(lockdown)
+    elif isinstance(lane_or_settings, Mapping):
+        lane = str(lane_or_settings.get("execution_lane") or "masked_mirror").strip().lower()
+        eff_domains = (
+            tuple(lane_or_settings.get("browser_allowed_domains") or ())
+            if browser_allowed_domains is None
+            else tuple(browser_allowed_domains)
+        )
+        eff_apps = (
+            tuple(lane_or_settings.get("desktop_allowed_apps") or ())
+            if desktop_allowed_apps is None
+            else tuple(desktop_allowed_apps)
+        )
+        eff_lockdown = (
+            bool(lane_or_settings.get("lockdown", False))
+            if lockdown is None
+            else bool(lockdown)
+        )
+    else:
+        lane = str(lane_or_settings or "").strip().lower()
+        eff_domains = tuple(browser_allowed_domains or ())
+        eff_apps = tuple(desktop_allowed_apps or ())
+        eff_lockdown = bool(lockdown) if lockdown is not None else False
+
+    norm_tool = str(tool or "").strip().lower()
+
+    if lane not in EXECUTION_LANES:
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="invalid_execution_lane",
+            message=f"Unsupported execution lane {lane!r}; expected one of: {', '.join(EXECUTION_LANES)}.",
+        )
+
+    if eff_lockdown and (lane == "single_target_cloud" or norm_tool in ("web_browse", "desktop_act")):
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="lockdown_active",
+            message="Lockdown mode blocks cloud browser/desktop sessions and live browser/desktop automation.",
+        )
+
+    # Hard block sensitive system apps unconditionally across EVERY lane.
+    if target_app and is_sensitive_system_app(target_app):
+        code = "lane_3_sensitive_app_blocked" if lane == "single_target_cloud" else "sensitive_system_app_blocked"
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code=code,
+            message=(
+                f"App {sanitize_audit_text(target_app, max_length=64)!r} is permanently blocked "
+                "by the sensitive system apps blocklist."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Lane 1: masked_mirror (default cloud agent)
+    # ------------------------------------------------------------------
+    if lane == "masked_mirror":
+        if norm_tool in ("web_browse", "desktop_act") and has_mounted_mirror:
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="lane_1_blocks_browser_desktop",
+                message=(
+                    f"Tool '{norm_tool}' is blocked in masked_mirror mode (lane 1) while a Masked Mirror is mounted. "
+                    "Use propose_action to hand off a human-approved action, or switch to an isolated local_hands "
+                    "(lane 2) or single_target_cloud (lane 3) session without mounted mirrors."
+                ),
+                handoff_tool="propose_action",
+            )
+        if is_irreversible_write_action(action_kind, detail=action_detail):
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="irreversible_write_requires_confirmation",
+                message="Irreversible write actions (pay, send, submit, delete, upload) require explicit human confirmation.",
+                requires_confirmation=True,
+            )
+        return ExecutionLaneDecision(
+            allowed=True,
+            lane=lane,
+            reason_code="ok",
+            message="Lane 1 (masked_mirror) policy satisfied.",
+        )
+
+    # ------------------------------------------------------------------
+    # Lane 2: local_hands (Optional Local Add-on, off by default)
+    # ------------------------------------------------------------------
+    if lane == "local_hands":
+        if is_tee_fallback:
+            has_cap = bool(spend_guard_configured)
+            if spend_guard is not None:
+                budget = getattr(spend_guard, "budget", None)
+                max_cost = getattr(budget, "max_cost_usd", None)
+                if isinstance(max_cost, (int, float)) and not isinstance(max_cost, bool) and math.isfinite(float(max_cost)) and float(max_cost) > 0.0:
+                    has_cap = True
+            if not has_cap:
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="lane_2_requires_spend_guard",
+                    message=(
+                        "Lane 2 (local_hands) optional Private Cloud (TEE) fallback requires a configured "
+                        "SpendGuard per-task cost cap."
+                    ),
+                )
+        if norm_tool == "web_browse" and target_domain and eff_domains:
+            if not _domain_matches_allowlist(target_domain, eff_domains):
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="lane_2_domain_not_allowlisted",
+                    message="Target website is not in browser_allowed_domains.",
+                )
+        if norm_tool == "desktop_act" and target_app and eff_apps:
+            safe_apps_l2 = [a for a in eff_apps if not is_sensitive_system_app(a)]
+            if not _app_matches_allowlist(target_app, safe_apps_l2):
+                return ExecutionLaneDecision(
+                    allowed=False,
+                    lane=lane,
+                    reason_code="lane_2_app_not_allowlisted",
+                    message="Target app is not in desktop_allowed_apps.",
+                )
+        if is_irreversible_write_action(action_kind, detail=action_detail):
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="irreversible_write_requires_confirmation",
+                message=(
+                    "Lane 2 (local_hands) requires 1-click human confirmation before irreversible writes "
+                    "(pay, send, submit, delete, upload)."
+                ),
+                requires_confirmation=True,
+            )
+        return ExecutionLaneDecision(
+            allowed=True,
+            lane=lane,
+            reason_code="ok",
+            message="Lane 2 (local_hands) policy satisfied.",
+        )
+
+    # ------------------------------------------------------------------
+    # Lane 3: single_target_cloud (explicit opt-in)
+    # ------------------------------------------------------------------
+    if has_mounted_mirror or has_filesystem_access:
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="lane_3_forbids_mirror_mount",
+            message=(
+                "Lane 3 (single_target_cloud) forbids mounting any Masked Mirror or local filesystem. "
+                "Unmount all workspaces before starting a single-target cloud session."
+            ),
+        )
+
+    blocked_configured_apps = [a for a in eff_apps if is_sensitive_system_app(a)]
+    safe_configured_apps = [a for a in eff_apps if not is_sensitive_system_app(a)]
+
+    if not eff_domains and not safe_configured_apps:
+        if blocked_configured_apps:
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="lane_3_sensitive_app_blocked",
+                message=(
+                    "Every app in desktop_allowed_apps is permanently blocked by the sensitive system apps blocklist."
+                ),
+            )
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="lane_3_requires_explicit_target",
+            message=(
+                "Lane 3 (single_target_cloud) requires a non-empty browser_allowed_domains or "
+                "non-empty non-sensitive desktop_allowed_apps allowlist."
+            ),
+        )
+
+    if norm_tool == "web_browse":
+        if not eff_domains:
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="lane_3_requires_explicit_target",
+                message="Lane 3 web_browse requires an explicit non-empty browser_allowed_domains allowlist.",
+            )
+        if target_domain and not _domain_matches_allowlist(target_domain, eff_domains):
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="lane_3_target_not_allowlisted",
+                message="Target domain is not in the approved Lane 3 browser_allowed_domains list.",
+            )
+
+    if norm_tool == "desktop_act":
+        if not safe_configured_apps:
+            code = "lane_3_sensitive_app_blocked" if blocked_configured_apps else "lane_3_requires_explicit_target"
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code=code,
+                message=(
+                    "Lane 3 desktop_act requires an explicit non-sensitive desktop_allowed_apps allowlist."
+                ),
+            )
+        if target_app and not _app_matches_allowlist(target_app, safe_configured_apps):
+            return ExecutionLaneDecision(
+                allowed=False,
+                lane=lane,
+                reason_code="lane_3_target_not_allowlisted",
+                message="Target app is not in the approved Lane 3 desktop_allowed_apps list.",
+            )
+
+    if is_irreversible_write_action(action_kind, detail=action_detail):
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="irreversible_write_requires_confirmation",
+            message=(
+                "Lane 3 (single_target_cloud) still enforces human confirmation before irreversible writes "
+                "(pay, send, submit, delete, upload)."
+            ),
+            requires_confirmation=True,
+        )
+
+    return ExecutionLaneDecision(
+        allowed=True,
+        lane=lane,
+        reason_code="ok",
+        message="Lane 3 (single_target_cloud) policy satisfied.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Field Validators
+# ---------------------------------------------------------------------------
 
 
 def _validate_local_url_or_empty(raw: Any, field_name: str) -> str:
@@ -633,15 +850,6 @@ def _validate_model_id(raw: Any, field_name: str, *, allow_empty: bool = False) 
     return cleaned
 
 
-def _validate_float_range(raw: Any, field_name: str, lo: float, hi: float) -> float:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise ControlCenterValidationError(f"{field_name} must be a number in [{lo}, {hi}].")
-    val = float(raw)
-    if not math.isfinite(val) or val < lo or val > hi:
-        raise ControlCenterValidationError(f"{field_name} must be between {lo} and {hi}.")
-    return round(val, 4)
-
-
 def _validate_int_range(raw: Any, field_name: str, lo: int, hi: int) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ControlCenterValidationError(f"{field_name} must be an integer in [{lo}, {hi}].")
@@ -650,14 +858,11 @@ def _validate_int_range(raw: Any, field_name: str, lo: int, hi: int) -> int:
     return int(raw)
 
 
-def _validate_entity_policies(raw: Any) -> dict[str, str]:
-    base: dict[str, str] = {k: "strip" for k in HARD_LOCKED_STRIP_ENTITIES}
-    for k in TUNABLE_ENTITY_LABELS:
-        base[k] = "mask"
-    if raw is None:
-        return base
+def _validate_legacy_entity_policies_for_migration(raw: Any) -> dict[str, str]:
+    """Validate legacy `entity_policies` mapping, strictly enforcing the Hard Safety Floor."""
     if not isinstance(raw, Mapping):
         raise ControlCenterValidationError("entity_policies must be a JSON object.")
+    out: dict[str, str] = {}
     for k, v in raw.items():
         if not isinstance(k, str) or not isinstance(v, str):
             raise ControlCenterValidationError("entity_policies keys and values must be strings.")
@@ -673,8 +878,8 @@ def _validate_entity_policies(raw: Any) -> dict[str, str]:
             raise ControlCenterValidationError(
                 f"Safety floor violation: {key} is permanently locked to 'strip' and cannot be set to {act!r}."
             )
-        base[key] = act
-    return base
+        out[key] = act
+    return out
 
 
 def _validate_custom_strip_terms(raw: Any) -> tuple[str, ...]:
@@ -704,7 +909,6 @@ def _validate_extra_system_prompt(raw: Any) -> str:
         return ""
     if not isinstance(raw, str):
         raise ControlCenterValidationError("extra_system_prompt must be a string.")
-    # Strip NUL and dangerous control characters while keeping normal newlines/tabs.
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", raw).strip()
     if len(cleaned) > MAX_EXTRA_SYSTEM_PROMPT_CHARS:
         raise ControlCenterValidationError(
@@ -718,7 +922,7 @@ def _validate_mirror_strict_allowlist(
     *,
     field_name: str = "mirror_strict_allowlist",
 ) -> tuple[str, ...]:
-    """Validate bounded relative paths / fnmatch patterns for STRICT mirror rules."""
+    """Validate bounded relative paths / fnmatch patterns for Private File rules."""
     if raw is None:
         return ()
     if isinstance(raw, str):
@@ -807,13 +1011,61 @@ def _validate_domain_allowlist(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _validate_desktop_allowed_apps(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        if any((ord(ch) < 32 and ch not in "\r\n") or ord(ch) == 127 for ch in raw):
+            raise ControlCenterValidationError("desktop_allowed_apps must not contain control characters.")
+        items = [seg.strip() for seg in re.split(r"[\r\n,;]+", raw) if seg.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        items = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ControlCenterValidationError("desktop_allowed_apps entries must be strings.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in item):
+                raise ControlCenterValidationError("desktop_allowed_apps entries must not contain control characters.")
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise ControlCenterValidationError("desktop_allowed_apps must be a list of app names.")
+    if len(items) > MAX_DESKTOP_ALLOWED_APPS:
+        raise ControlCenterValidationError(
+            f"desktop_allowed_apps exceeds maximum of {MAX_DESKTOP_ALLOWED_APPS} entries."
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for app in items:
+        if len(app) > 120:
+            raise ControlCenterValidationError("desktop_allowed_apps entry exceeds 120 characters.")
+        key = app.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(app)
+    return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# Canonical ControlCenterSettings (3 Core Settings + 3 Execution Lanes)
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class ControlCenterSettings:
     """Validated unified settings snapshot for the local Privacy Control Center."""
 
-    posture: str = "balanced"
-    default_preset: str = Preset.SAFE_FRONTIER.value
-    entity_policies: dict[str, str] = field(default_factory=lambda: _validate_entity_policies(None))
+    # --- 3 Core Settings ---
+    default_engine: DefaultEngine = "frontier_masked"
+    private_files_mode: PrivateFilesMode = "local_only"
+    mask_third_party_details: bool = True
+
+    # --- Schema & Execution Lane ---
+    schema_exec_alias_columns: bool = True
+    execution_lane: ExecutionLane = "masked_mirror"
+    lockdown: bool = False
+
+    # --- People & Clients + Prompt + Model Endpoints ---
     custom_strip_terms: tuple[str, ...] = ()
     extra_system_prompt: str = ""
     local_chat_url: str = "http://127.0.0.1:8080"
@@ -821,14 +1073,17 @@ class ControlCenterSettings:
     local_vision_url: str = "http://127.0.0.1:8788"
     local_vision_model: str = "local-vision"
     default_cloud_target: str = "frontier-airlock"
+    openweight_zdr_model: str = RECOMMENDED_TEE_MODEL
+
+    # --- Mirrors & Review ---
     mirror_mode: str = "persistent"
-    mirror_exclude_strict: bool = True
     mirror_auto_onboard_projects: bool = True
     mirror_strict_allowlist: tuple[str, ...] = ()
     mirror_strict_additions: tuple[str, ...] = ()
     encrypt_pseudonym_maps: bool = False
-    strict_file_policy: str = "auto_local"
     reconciler_review_mode: str = "auto"
+
+    # --- Sandbox Controls (Hardened: no auto_apply / no auto_commit) ---
     sandbox_allow_edits: bool = True
     sandbox_edit_approval: str = "ask"
     sandbox_allow_exec: bool = True
@@ -842,50 +1097,120 @@ class ControlCenterSettings:
     sandbox_max_turns: int = 8
     sandbox_max_wall_seconds: int = DEFAULT_SANDBOX_MAX_WALL_SECONDS
     sandbox_inherit_workspace_rules: bool = True
+
+    # --- Connectors, Images & Off-by-Default Optional Local Add-ons ---
     comms_personal_mode: str = "on_demand"
-    image_policy_mode: str = "balanced"
+    image_policy_mode: str = "ask"
     enable_ocr_fallback: bool = True
     web_search_policy_mode: str = "auto_minimize"
     web_search_backend: str = "duckduckgo"
     searxng_url: str = ""
-    browser_interaction_mode: str = "read_only"
+    browser_interaction_mode: str = "off"
     browser_allowed_domains: tuple[str, ...] = ()
     desktop_control_mode: str = "off"
-    preferred_privacy_option: str = "masked_frontier"
-    openweight_zdr_enabled: bool = False
-    openweight_zdr_model: str = RECOMMENDED_TEE_MODEL
+    desktop_allowed_apps: tuple[str, ...] = ()
     gliner_auto_learn_enabled: bool = True
     updated_at: str = field(default_factory=_utc_now_iso)
+
+    # ------------------------------------------------------------------
+    # Backward-Compatible Derived Read-Only Shims
+    # ------------------------------------------------------------------
 
     @property
     def airlock_mode(self) -> AirlockMode:
         """Standardized Airlock placeholder mode (`typed_token` only)."""
         return "typed_token"
 
+    @property
+    def mirror_exclude_strict(self) -> bool:
+        """Private Files are always excluded from Frontier mirrors (Hard-Floor invariant)."""
+        return True
+
+    @property
+    def strict_file_policy(self) -> str:
+        """Derived legacy shim: `'auto_local'` when `private_files_mode == 'local_only'` else `'tee_zdr'`."""
+        return "auto_local" if self.private_files_mode == "local_only" else "tee_zdr"
+
+    @property
+    def default_preset(self) -> str:
+        """Derived legacy shim: `'local'` when `default_engine == 'local_only'` else `'safe-frontier'`."""
+        return Preset.LOCAL.value if self.default_engine == "local_only" else Preset.SAFE_FRONTIER.value
+
+    @property
+    def preferred_privacy_option(self) -> str:
+        """Derived legacy shim mapping `default_engine` to legacy 3-option tier ID."""
+        if self.default_engine == "local_only":
+            return "local_only"
+        if self.default_engine == "tee_or_zdr":
+            return "openweight_zdr"
+        return "masked_frontier"
+
+    @property
+    def openweight_zdr_enabled(self) -> bool:
+        """Derived legacy shim: True whenever `default_engine` or `private_files_mode` targets `'tee_or_zdr'`."""
+        return self.default_engine == "tee_or_zdr" or self.private_files_mode == "tee_or_zdr"
+
+    @property
+    def posture(self) -> str:
+        """Derived legacy shim: `'lockdown'` when locked down or fully local-only, else `'balanced'`."""
+        if self.lockdown or (
+            self.default_engine == "local_only"
+            and self.private_files_mode == "local_only"
+            and self.image_policy_mode == "local_only"
+        ):
+            return "lockdown"
+        return "balanced"
+
+    @property
+    def normie_preset(self) -> str:
+        """Derived legacy shim: `'maximum_privacy'` when locked down else `'balanced'`."""
+        return "maximum_privacy" if self.posture == "lockdown" else "balanced"
+
+    @property
+    def entity_policies(self) -> dict[str, str]:
+        """Derived read-only entity map matching Decision #1 (DATE/AMOUNT plain, Hard Floor always strip)."""
+        soft_action = "mask" if self.mask_third_party_details else "allow"
+        pol: dict[str, str] = {k: "strip" for k in HARD_LOCKED_STRIP_ENTITIES}
+        for lbl in MASKED_THIRD_PARTY_ENTITIES:
+            pol[lbl] = soft_action
+        for lbl in PLAIN_BY_DEFAULT_ENTITIES:
+            pol[lbl] = "allow"
+        return pol
+
     def __post_init__(self) -> None:
-        raw_posture = str(self.posture or "balanced").strip().lower()
-        posture = PRESET_POSTURE_ALIASES.get(raw_posture, raw_posture)
-        if posture not in VALID_POSTURES:
+        if not isinstance(self.default_engine, str):
+            raise ControlCenterValidationError("default_engine must be a string.")
+        def_eng = self.default_engine.strip().lower()
+        if def_eng not in VALID_DEFAULT_ENGINES:
             raise ControlCenterValidationError(
-                f"Invalid posture {self.posture!r}; expected one of: {', '.join(VALID_POSTURES)} "
-                f"(or preset alias: {', '.join(VALID_NORMIE_PRESETS)}, convenience)."
+                f"Invalid default_engine {self.default_engine!r}; expected one of: {', '.join(VALID_DEFAULT_ENGINES)}."
             )
-        object.__setattr__(self, "posture", posture)
+        object.__setattr__(self, "default_engine", def_eng)
 
-        norm_preset = normalize_preset(self.default_preset).value
-        object.__setattr__(self, "default_preset", norm_preset)
+        if not isinstance(self.private_files_mode, str):
+            raise ControlCenterValidationError("private_files_mode must be a string.")
+        pf_mode = self.private_files_mode.strip().lower()
+        if pf_mode not in VALID_PRIVATE_FILES_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid private_files_mode {self.private_files_mode!r}; expected one of: {', '.join(VALID_PRIVATE_FILES_MODES)}."
+            )
+        object.__setattr__(self, "private_files_mode", pf_mode)
 
-        object.__setattr__(self, "entity_policies", _validate_entity_policies(self.entity_policies))
-        object.__setattr__(
-            self, "custom_strip_terms", _validate_custom_strip_terms(self.custom_strip_terms)
-        )
-        object.__setattr__(
-            self, "extra_system_prompt", _validate_extra_system_prompt(self.extra_system_prompt)
-        )
+        if not isinstance(self.execution_lane, str):
+            raise ControlCenterValidationError("execution_lane must be a string.")
+        lane = self.execution_lane.strip().lower()
+        if lane not in EXECUTION_LANES:
+            raise ControlCenterValidationError(
+                f"Invalid execution_lane {self.execution_lane!r}; expected one of: {', '.join(EXECUTION_LANES)}."
+            )
+        object.__setattr__(self, "execution_lane", lane)
 
         for bfield in (
-            "mirror_exclude_strict",
+            "mask_third_party_details",
+            "schema_exec_alias_columns",
+            "lockdown",
             "mirror_auto_onboard_projects",
+            "encrypt_pseudonym_maps",
             "sandbox_allow_edits",
             "sandbox_allow_exec",
             "sandbox_allow_subagents",
@@ -893,29 +1218,31 @@ class ControlCenterSettings:
             "sandbox_preflight_approval",
             "sandbox_inherit_workspace_rules",
             "enable_ocr_fallback",
-            "openweight_zdr_enabled",
             "gliner_auto_learn_enabled",
-            "encrypt_pseudonym_maps",
         ):
             val = getattr(self, bfield)
             if not isinstance(val, bool):
                 raise ControlCenterValidationError(f"{bfield} must be a boolean.")
 
+        object.__setattr__(
+            self, "custom_strip_terms", _validate_custom_strip_terms(self.custom_strip_terms)
+        )
+        object.__setattr__(
+            self, "extra_system_prompt", _validate_extra_system_prompt(self.extra_system_prompt)
+        )
+
+        # Hard invariant: sandbox_edit_approval ONLY accepts "ask" (auto_apply removed).
         if not isinstance(self.sandbox_edit_approval, str):
             raise ControlCenterValidationError("sandbox_edit_approval must be a string.")
         edit_approval = self.sandbox_edit_approval.strip().lower()
         if edit_approval not in VALID_SANDBOX_EDIT_APPROVALS:
             raise ControlCenterValidationError(
                 f"Invalid sandbox_edit_approval {self.sandbox_edit_approval!r}; "
-                f"expected one of: {', '.join(VALID_SANDBOX_EDIT_APPROVALS)}."
+                f"only {', '.join(VALID_SANDBOX_EDIT_APPROVALS)} is permitted (auto_apply is disabled)."
             )
-        # Keep sandbox_edit_approval and sandbox_allow_edits strictly coherent (fail-closed).
-        if edit_approval == "read_only":
-            object.__setattr__(self, "sandbox_allow_edits", False)
-        elif not self.sandbox_allow_edits:
-            edit_approval = "read_only"
         object.__setattr__(self, "sandbox_edit_approval", edit_approval)
 
+        # Hard invariant: sandbox_git_mode ONLY accepts "ask" or "disabled" (auto_commit removed).
         if not isinstance(self.sandbox_git_mode, str):
             raise ControlCenterValidationError("sandbox_git_mode must be a string.")
         git_mode = self.sandbox_git_mode.strip().lower()
@@ -925,6 +1252,17 @@ class ControlCenterSettings:
                 f"expected one of: {', '.join(VALID_SANDBOX_GIT_MODES)}."
             )
         object.__setattr__(self, "sandbox_git_mode", git_mode)
+
+        # Hard invariant: image_policy_mode ONLY accepts "local_only" or "ask" (balanced/permissive removed).
+        if not isinstance(self.image_policy_mode, str):
+            raise ControlCenterValidationError("image_policy_mode must be a string.")
+        img_mode = self.image_policy_mode.strip().lower()
+        if img_mode not in VALID_IMAGE_POLICY_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid image_policy_mode {self.image_policy_mode!r}; "
+                f"expected one of: {', '.join(VALID_IMAGE_POLICY_MODES)}."
+            )
+        object.__setattr__(self, "image_policy_mode", img_mode)
 
         if not isinstance(self.sandbox_action_approval, str):
             raise ControlCenterValidationError("sandbox_action_approval must be a string.")
@@ -958,7 +1296,8 @@ class ControlCenterSettings:
 
         if not isinstance(self.browser_interaction_mode, str):
             raise ControlCenterValidationError("browser_interaction_mode must be a string.")
-        br_int_mode = self.browser_interaction_mode.strip().lower()
+        raw_br = self.browser_interaction_mode.strip().lower()
+        br_int_mode = _BROWSER_INTERACTION_ALIASES.get(raw_br, raw_br)
         if br_int_mode not in VALID_BROWSER_INTERACTION_MODES:
             raise ControlCenterValidationError(
                 f"Invalid browser_interaction_mode {self.browser_interaction_mode!r}; "
@@ -975,6 +1314,16 @@ class ControlCenterSettings:
                 f"expected one of: {', '.join(VALID_DESKTOP_CONTROL_MODES)}."
             )
         object.__setattr__(self, "desktop_control_mode", desk_mode)
+
+        if not isinstance(self.reconciler_review_mode, str):
+            raise ControlCenterValidationError("reconciler_review_mode must be a string.")
+        rec_mode = self.reconciler_review_mode.strip().lower()
+        if rec_mode not in VALID_RECONCILER_REVIEW_MODES:
+            raise ControlCenterValidationError(
+                f"Invalid reconciler_review_mode {self.reconciler_review_mode!r}; "
+                f"expected one of: {', '.join(VALID_RECONCILER_REVIEW_MODES)}."
+            )
+        object.__setattr__(self, "reconciler_review_mode", rec_mode)
 
         object.__setattr__(
             self,
@@ -1001,24 +1350,6 @@ class ControlCenterSettings:
                 MAX_SANDBOX_MAX_WALL_SECONDS,
             ),
         )
-        if not isinstance(self.strict_file_policy, str):
-            raise ControlCenterValidationError("strict_file_policy must be a string.")
-        sf_policy = self.strict_file_policy.strip().lower()
-        if sf_policy not in VALID_STRICT_FILE_POLICIES:
-            raise ControlCenterValidationError(
-                f"Invalid strict_file_policy {self.strict_file_policy!r}; "
-                f"expected one of: {', '.join(VALID_STRICT_FILE_POLICIES)}."
-            )
-        object.__setattr__(self, "strict_file_policy", sf_policy)
-        if not isinstance(self.reconciler_review_mode, str):
-            raise ControlCenterValidationError("reconciler_review_mode must be a string.")
-        rec_mode = self.reconciler_review_mode.strip().lower()
-        if rec_mode not in VALID_RECONCILER_REVIEW_MODES:
-            raise ControlCenterValidationError(
-                f"Invalid reconciler_review_mode {self.reconciler_review_mode!r}; "
-                f"expected one of: {', '.join(VALID_RECONCILER_REVIEW_MODES)}."
-            )
-        object.__setattr__(self, "reconciler_review_mode", rec_mode)
         object.__setattr__(
             self,
             "mirror_strict_allowlist",
@@ -1035,7 +1366,6 @@ class ControlCenterSettings:
                 field_name="mirror_strict_additions",
             ),
         )
-
         object.__setattr__(
             self,
             "local_chat_url",
@@ -1066,6 +1396,11 @@ class ControlCenterSettings:
             "default_cloud_target",
             _validate_model_id(self.default_cloud_target, "default_cloud_target", allow_empty=True),
         )
+        object.__setattr__(
+            self,
+            "openweight_zdr_model",
+            _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
+        )
 
         m_mode = str(self.mirror_mode or "persistent").strip().lower()
         if m_mode not in VALID_MIRROR_MODES:
@@ -1073,13 +1408,6 @@ class ControlCenterSettings:
                 f"Invalid mirror_mode {m_mode!r}; expected one of: {', '.join(VALID_MIRROR_MODES)}."
             )
         object.__setattr__(self, "mirror_mode", m_mode)
-
-        img_mode = str(self.image_policy_mode or "balanced").strip().lower()
-        if img_mode not in VALID_IMAGE_POLICY_MODES:
-            raise ControlCenterValidationError(
-                f"Invalid image_policy_mode {img_mode!r}; expected one of: {', '.join(VALID_IMAGE_POLICY_MODES)}."
-            )
-        object.__setattr__(self, "image_policy_mode", img_mode)
 
         ws_mode = str(self.web_search_policy_mode or "auto_minimize").strip().lower()
         if ws_mode not in VALID_WEB_SEARCH_POLICY_MODES:
@@ -1100,156 +1428,67 @@ class ControlCenterSettings:
             "browser_allowed_domains",
             _validate_domain_allowlist(self.browser_allowed_domains),
         )
-
-        pref_opt = str(self.preferred_privacy_option or "masked_frontier").strip().lower()
-        if pref_opt not in VALID_PRIVACY_OPTIONS:
-            raise ControlCenterValidationError(
-                f"Invalid preferred_privacy_option {pref_opt!r}; expected one of: {', '.join(VALID_PRIVACY_OPTIONS)}."
-            )
-        object.__setattr__(self, "preferred_privacy_option", pref_opt)
         object.__setattr__(
             self,
-            "openweight_zdr_model",
-            _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
+            "desktop_allowed_apps",
+            _validate_desktop_allowed_apps(self.desktop_allowed_apps),
         )
 
-        # Enforce immutable Lockdown invariants AFTER merging all fields so saving the
-        # full settings form under Lockdown can never retain cloud search, raw images,
-        # open-weight ZDR, or non-local presets.
-        if self.posture == "lockdown":
-            object.__setattr__(self, "default_preset", Preset.LOCAL.value)
-            object.__setattr__(self, "image_policy_mode", "strict")
-            object.__setattr__(self, "web_search_policy_mode", "off")
+        # Enforce immutable Lockdown kill-switch invariants AFTER validating every field.
+        if self.lockdown:
+            object.__setattr__(self, "default_engine", "local_only")
+            object.__setattr__(self, "private_files_mode", "local_only")
+            object.__setattr__(self, "mask_third_party_details", True)
+            object.__setattr__(self, "image_policy_mode", "local_only")
             object.__setattr__(self, "browser_interaction_mode", "off")
             object.__setattr__(self, "desktop_control_mode", "off")
+            object.__setattr__(self, "web_search_policy_mode", "off")
             object.__setattr__(self, "comms_personal_mode", "off")
-            object.__setattr__(self, "sandbox_git_mode", "off")
-            if self.sandbox_edit_approval == "auto_apply":
-                object.__setattr__(self, "sandbox_edit_approval", "ask")
-            if self.sandbox_action_approval == "auto_safe":
-                object.__setattr__(self, "sandbox_action_approval", "ask_always")
-            object.__setattr__(self, "sandbox_harness_mode", "portable")
+            object.__setattr__(self, "sandbox_git_mode", "disabled")
             object.__setattr__(self, "sandbox_allow_subagents", False)
-            object.__setattr__(self, "preferred_privacy_option", "local_only")
-            object.__setattr__(self, "openweight_zdr_enabled", False)
-            if self.strict_file_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
-                object.__setattr__(self, "strict_file_policy", "block_and_notify")
+            object.__setattr__(self, "sandbox_allow_edits", False)
+            object.__setattr__(self, "sandbox_allow_exec", False)
+            object.__setattr__(self, "sandbox_action_approval", "ask_always")
+            object.__setattr__(self, "sandbox_harness_mode", "portable")
+            object.__setattr__(self, "execution_lane", "masked_mirror")
 
     def effective_strict_file_policy(self, *, zdr_upstream_configured: bool = False) -> str:
-        """Resolve runtime `strict_file_policy` fail-closed when ZDR is disabled/unconfigured."""
+        """Resolve runtime private-file handling policy fail-closed when TEE/ZDR upstream is absent."""
         return resolve_effective_strict_file_policy(
             self,
             zdr_upstream_configured=zdr_upstream_configured,
         )
 
-    @property
-    def normie_preset(self) -> str:
-        """Return the closest canonical normie preset (`maximum_privacy | balanced | full_assistant`)."""
-        if self.posture == "lockdown":
-            return "maximum_privacy"
-        if self.posture == "fast":
-            return "full_assistant"
-        return "balanced"
-
     @classmethod
-    def default_for_preset(
+    def default_for_lockdown(
         cls,
-        preset: str = "balanced",
         *,
         base: ControlCenterSettings | None = None,
     ) -> ControlCenterSettings:
-        """Build settings for a normie or legacy preset (`maximum_privacy`, `balanced`, `full_assistant`, `strict`, `convenience`, `lockdown`, `fast`)."""
-        key = str(preset or "balanced").strip().lower()
-        if key == "convenience":
-            key = "full_assistant"
-        if key in NORMIE_PRESETS:
-            spec = NORMIE_PRESETS[key]
-            posture_key = spec["posture"]
-            posture_settings = cls.default_for_posture(posture_key, base=base)
-            return cls.from_dict(dict(spec["patch"]), defaults=posture_settings)
-        if key in POSTURE_PRESETS:
-            return cls.default_for_posture(key, base=base)
-        raise ControlCenterValidationError(
-            f"Unknown preset {preset!r}; expected one of: "
-            f"{', '.join(VALID_NORMIE_PRESETS)}, strict, convenience, lockdown, fast."
-        )
-
-    @classmethod
-    def default_for_posture(
-        cls,
-        posture: str = "balanced",
-        *,
-        base: ControlCenterSettings | None = None,
-    ) -> ControlCenterSettings:
-        raw_key = str(posture or "balanced").strip().lower()
-        if raw_key in ("maximum_privacy", "full_assistant", "convenience"):
-            return cls.default_for_preset(raw_key, base=base)
-        key = raw_key
-        if key not in POSTURE_PRESETS:
-            raise ControlCenterValidationError(
-                f"Unknown posture {posture!r}; expected one of: {', '.join(VALID_POSTURES)}."
-            )
-        p = POSTURE_PRESETS[key]
+        """Build a Lockdown kill-switch snapshot while preserving local endpoints and lists."""
         src = base if base is not None else cls()
-        policies = dict(p["entity_policies"])
-        for locked in HARD_LOCKED_STRIP_ENTITIES:
-            policies[locked] = "strip"
-        return cls(
-            posture=key,
-            default_preset=p["default_preset"],
-            entity_policies=policies,
-            custom_strip_terms=src.custom_strip_terms,
-            extra_system_prompt=src.extra_system_prompt,
-            local_chat_url=src.local_chat_url,
-            local_chat_model=src.local_chat_model,
-            local_vision_url=src.local_vision_url,
-            local_vision_model=src.local_vision_model,
-            default_cloud_target=src.default_cloud_target,
-            mirror_mode=src.mirror_mode,
-            mirror_exclude_strict=src.mirror_exclude_strict,
-            mirror_auto_onboard_projects=p.get("mirror_auto_onboard_projects", src.mirror_auto_onboard_projects),
-            mirror_strict_allowlist=src.mirror_strict_allowlist,
-            mirror_strict_additions=src.mirror_strict_additions,
-            encrypt_pseudonym_maps=src.encrypt_pseudonym_maps,
-            strict_file_policy=p.get("strict_file_policy", src.strict_file_policy),
-            reconciler_review_mode=p.get("reconciler_review_mode", src.reconciler_review_mode),
-            sandbox_allow_edits=p.get("sandbox_allow_edits", src.sandbox_allow_edits),
-            sandbox_edit_approval=p.get("sandbox_edit_approval", src.sandbox_edit_approval),
-            sandbox_allow_exec=p.get("sandbox_allow_exec", src.sandbox_allow_exec),
-            sandbox_allow_subagents=p.get("sandbox_allow_subagents", src.sandbox_allow_subagents),
-            sandbox_subagent_max_parallel=src.sandbox_subagent_max_parallel,
-            sandbox_prefer_deterministic_tables=p.get(
-                "sandbox_prefer_deterministic_tables", src.sandbox_prefer_deterministic_tables
-            ),
-            sandbox_git_mode=p.get("sandbox_git_mode", src.sandbox_git_mode),
-            sandbox_action_approval=p.get("sandbox_action_approval", src.sandbox_action_approval),
-            sandbox_harness_mode="portable" if key == "lockdown" else src.sandbox_harness_mode,
-            sandbox_preflight_approval=src.sandbox_preflight_approval,
-            sandbox_max_turns=src.sandbox_max_turns,
-            sandbox_max_wall_seconds=src.sandbox_max_wall_seconds,
-            sandbox_inherit_workspace_rules=src.sandbox_inherit_workspace_rules,
-            comms_personal_mode=p.get("comms_personal_mode", src.comms_personal_mode),
-            image_policy_mode="strict" if key == "lockdown" else src.image_policy_mode,
-            enable_ocr_fallback=src.enable_ocr_fallback,
-            web_search_policy_mode="off" if key == "lockdown" else src.web_search_policy_mode,
-            web_search_backend=src.web_search_backend,
-            searxng_url=src.searxng_url,
-            browser_interaction_mode=p.get("browser_interaction_mode", src.browser_interaction_mode),
-            browser_allowed_domains=src.browser_allowed_domains,
-            desktop_control_mode=p.get("desktop_control_mode", src.desktop_control_mode),
-            preferred_privacy_option="local_only" if key == "lockdown" else src.preferred_privacy_option,
-            openweight_zdr_enabled=False if key == "lockdown" else src.openweight_zdr_enabled,
-            openweight_zdr_model=src.openweight_zdr_model,
-            gliner_auto_learn_enabled=src.gliner_auto_learn_enabled,
-            updated_at=_utc_now_iso(),
-        )
+        data = src.to_dict()
+        data.pop("schema_version", None)
+        data["lockdown"] = True
+        data["default_engine"] = "local_only"
+        data["private_files_mode"] = "local_only"
+        data["mask_third_party_details"] = True
+        data["image_policy_mode"] = "local_only"
+        data["browser_interaction_mode"] = "off"
+        data["desktop_control_mode"] = "off"
+        data["reconciler_review_mode"] = "always"
+        data["updated_at"] = _utc_now_iso()
+        return cls(**data)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
-            "posture": self.posture,
-            "default_preset": self.default_preset,
-            "entity_policies": dict(self.entity_policies),
+            "default_engine": self.default_engine,
+            "private_files_mode": self.private_files_mode,
+            "mask_third_party_details": self.mask_third_party_details,
+            "schema_exec_alias_columns": self.schema_exec_alias_columns,
+            "execution_lane": self.execution_lane,
+            "lockdown": self.lockdown,
             "custom_strip_terms": list(self.custom_strip_terms),
             "extra_system_prompt": self.extra_system_prompt,
             "local_chat_url": self.local_chat_url,
@@ -1257,13 +1496,12 @@ class ControlCenterSettings:
             "local_vision_url": self.local_vision_url,
             "local_vision_model": self.local_vision_model,
             "default_cloud_target": self.default_cloud_target,
+            "openweight_zdr_model": self.openweight_zdr_model,
             "mirror_mode": self.mirror_mode,
-            "mirror_exclude_strict": self.mirror_exclude_strict,
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
             "mirror_strict_additions": list(self.mirror_strict_additions),
             "encrypt_pseudonym_maps": self.encrypt_pseudonym_maps,
-            "strict_file_policy": self.strict_file_policy,
             "reconciler_review_mode": self.reconciler_review_mode,
             "sandbox_allow_edits": self.sandbox_allow_edits,
             "sandbox_edit_approval": self.sandbox_edit_approval,
@@ -1287,9 +1525,7 @@ class ControlCenterSettings:
             "browser_interaction_mode": self.browser_interaction_mode,
             "browser_allowed_domains": list(self.browser_allowed_domains),
             "desktop_control_mode": self.desktop_control_mode,
-            "preferred_privacy_option": self.preferred_privacy_option,
-            "openweight_zdr_enabled": self.openweight_zdr_enabled,
-            "openweight_zdr_model": self.openweight_zdr_model,
+            "desktop_allowed_apps": list(self.desktop_allowed_apps),
             "gliner_auto_learn_enabled": self.gliner_auto_learn_enabled,
             "updated_at": self.updated_at,
         }
@@ -1300,144 +1536,290 @@ class ControlCenterSettings:
         data: Mapping[str, Any],
         *,
         defaults: ControlCenterSettings | None = None,
+        strict: bool = False,
     ) -> ControlCenterSettings:
+        """Build settings from a canonical or legacy JSON object.
+
+        - When `strict=False` (default, used for loading persisted `0600` config files and
+          history snapshots): gracefully migrates legacy fields (`posture`, `preset`,
+          `default_preset`, `preferred_privacy_option`, `strict_file_policy`,
+          `mirror_exclude_strict`, `entity_policies`, `sandbox_edit_approval="auto_apply"`,
+          `sandbox_git_mode="auto_commit"`, `image_policy_mode="balanced"`, etc.) while
+          NEVER downgrading `local_only` / `lockdown` / `local` to cloud and NEVER
+          weakening the Hard Safety Floor.
+        - When `strict=True` (used by live API `POST /v1/control/settings` and CLI `config set`):
+          explicitly rejects removed unsafe values (`auto_apply`, `auto_commit`,
+          `auto_commit_and_push`, `allow_masked`, `balanced`/`permissive` image policy,
+          `mirror_exclude_strict=False`).
+        """
         if not isinstance(data, Mapping):
             raise ControlCenterValidationError("Settings payload must be a JSON object.")
         base = defaults if defaults is not None else cls()
         merged = base.to_dict()
+        merged.pop("schema_version", None)
 
-        # Support explicit normie_preset / preset or posture switch defaults first.
-        if "normie_preset" in data and data["normie_preset"] is not None and not isinstance(data["normie_preset"], str):
-            raise ControlCenterValidationError("normie_preset must be a string.")
-        if "preset" in data and data["preset"] is not None and not isinstance(data["preset"], str):
-            raise ControlCenterValidationError("preset must be a string.")
-        raw_preset_name = data.get("normie_preset") if "normie_preset" in data else data.get("preset")
-        raw_posture = data.get("posture")
-        if isinstance(raw_preset_name, str) and raw_preset_name.strip():
-            preset_base = cls.default_for_preset(raw_preset_name, base=base)
-            merged = preset_base.to_dict()
-        elif isinstance(raw_posture, str) and raw_posture.strip():
-            raw_p_norm = raw_posture.strip().lower()
-            mapped_p = PRESET_POSTURE_ALIASES.get(raw_p_norm, raw_p_norm)
-            if raw_p_norm in ("maximum_privacy", "full_assistant", "convenience") or mapped_p != base.posture:
-                posture_base = cls.default_for_posture(raw_posture, base=base)
-                merged = posture_base.to_dict()
-
-        prev_allow_edits = bool(merged["sandbox_allow_edits"])
-        prev_edit_approval = str(merged["sandbox_edit_approval"])
-
-        allowed_keys = {
+        canonical_keys = frozenset(merged.keys()) - {"updated_at"}
+        legacy_compat_keys = frozenset({
             "posture",
+            "preset",
+            "normie_preset",
             "default_preset",
-            "entity_policies",
-            "custom_strip_terms",
-            "extra_system_prompt",
-            "local_chat_url",
-            "local_chat_model",
-            "local_vision_url",
-            "local_vision_model",
-            "default_cloud_target",
-            "mirror_mode",
-            "mirror_exclude_strict",
-            "mirror_auto_onboard_projects",
-            "mirror_strict_allowlist",
-            "mirror_strict_additions",
-            "encrypt_pseudonym_maps",
-            "strict_file_policy",
-            "reconciler_review_mode",
-            "sandbox_allow_edits",
-            "sandbox_edit_approval",
-            "sandbox_allow_exec",
-            "sandbox_allow_subagents",
-            "sandbox_subagent_max_parallel",
-            "sandbox_prefer_deterministic_tables",
-            "sandbox_git_mode",
-            "sandbox_action_approval",
-            "sandbox_harness_mode",
-            "sandbox_preflight_approval",
-            "sandbox_max_turns",
-            "sandbox_max_wall_seconds",
-            "sandbox_inherit_workspace_rules",
-            "comms_personal_mode",
-            "image_policy_mode",
-            "enable_ocr_fallback",
-            "web_search_policy_mode",
-            "web_search_backend",
-            "searxng_url",
-            "browser_interaction_mode",
-            "browser_allowed_domains",
-            "desktop_control_mode",
             "preferred_privacy_option",
+            "strict_file_policy",
+            "mirror_exclude_strict",
+            "entity_policies",
             "openweight_zdr_enabled",
-            "openweight_zdr_model",
-            "gliner_auto_learn_enabled",
-        }
-        for k, v in data.items():
-            if k in ("schema_version", "updated_at", "normie_preset", "preset") or k in RETIRED_CONTROL_CENTER_KEYS:
+        })
+
+        # Reject truly unknown keys fail-closed.
+        for k in data.keys():
+            if (
+                k in ("schema_version", "updated_at")
+                or k in RETIRED_CONTROL_CENTER_KEYS
+                or k in canonical_keys
+                or k in legacy_compat_keys
+            ):
                 continue
-            if k not in allowed_keys:
-                raise ControlCenterValidationError(f"Unknown settings field: {k!r}.")
-            if k == "entity_policies" and isinstance(v, Mapping):
-                pol = dict(merged["entity_policies"])
-                for pk, pv in v.items():
-                    pol[str(pk).strip().upper()] = pv
-                merged["entity_policies"] = pol
+            raise ControlCenterValidationError(f"Unknown settings field: {k!r}.")
+
+        # Always enforce Hard Safety Floor if legacy `entity_policies` is supplied.
+        legacy_entity_pol: dict[str, str] | None = None
+        if "entity_policies" in data:
+            legacy_entity_pol = _validate_legacy_entity_policies_for_migration(data["entity_policies"])
+
+        # Strict API rejections for removed unsafe options.
+        if strict:
+            if "sandbox_edit_approval" in data:
+                raw_ea = data["sandbox_edit_approval"]
+                if not isinstance(raw_ea, str) or raw_ea.strip().lower() not in VALID_SANDBOX_EDIT_APPROVALS:
+                    raise ControlCenterValidationError(
+                        f"Invalid sandbox_edit_approval {raw_ea!r}; only 'ask' is permitted."
+                    )
+            if "sandbox_git_mode" in data:
+                raw_gm = data["sandbox_git_mode"]
+                if not isinstance(raw_gm, str) or raw_gm.strip().lower() not in VALID_SANDBOX_GIT_MODES:
+                    raise ControlCenterValidationError(
+                        f"Invalid sandbox_git_mode {raw_gm!r}; expected one of: {', '.join(VALID_SANDBOX_GIT_MODES)}."
+                    )
+            if "image_policy_mode" in data:
+                raw_im = data["image_policy_mode"]
+                if not isinstance(raw_im, str) or raw_im.strip().lower() not in VALID_IMAGE_POLICY_MODES:
+                    raise ControlCenterValidationError(
+                        f"Invalid image_policy_mode {raw_im!r}; expected one of: {', '.join(VALID_IMAGE_POLICY_MODES)}."
+                    )
+            if "mirror_exclude_strict" in data and data["mirror_exclude_strict"] is False:
+                raise ControlCenterValidationError(
+                    "mirror_exclude_strict cannot be set to False; Private Files cannot be auto-sent to Frontier."
+                )
+            if "strict_file_policy" in data:
+                raw_sfp = data["strict_file_policy"]
+                if not isinstance(raw_sfp, str) or raw_sfp.strip().lower() not in ("auto_local", "block_and_notify", "route_zdr", "tee_zdr", "tee_or_zdr", "local_only"):
+                    raise ControlCenterValidationError(
+                        f"Invalid strict_file_policy {raw_sfp!r}; 'allow_masked' is permanently removed."
+                    )
+            if "private_files_mode" in data:
+                raw_pfm = data["private_files_mode"]
+                if not isinstance(raw_pfm, str) or raw_pfm.strip().lower() not in VALID_PRIVATE_FILES_MODES:
+                    raise ControlCenterValidationError(
+                        f"Invalid private_files_mode {raw_pfm!r}; expected one of: {', '.join(VALID_PRIVATE_FILES_MODES)}."
+                    )
+
+        # Validate types of legacy string/bool keys if provided.
+        for s_key in ("posture", "preset", "normie_preset", "default_preset", "preferred_privacy_option", "strict_file_policy"):
+            if s_key in data and data[s_key] is not None and not isinstance(data[s_key], str):
+                raise ControlCenterValidationError(f"{s_key} must be a string.")
+        if "mirror_exclude_strict" in data and not isinstance(data["mirror_exclude_strict"], bool):
+            raise ControlCenterValidationError("mirror_exclude_strict must be a boolean.")
+        if "openweight_zdr_enabled" in data and not isinstance(data["openweight_zdr_enabled"], bool):
+            raise ControlCenterValidationError("openweight_zdr_enabled must be a boolean.")
+
+        # 1. Detect legacy local-only / lockdown signals so migration NEVER downgrades local -> cloud.
+        raw_posture = str(data.get("posture") or "").strip().lower()
+        raw_preset = str(
+            data.get("normie_preset") if "normie_preset" in data else (data.get("preset") or "")
+        ).strip().lower()
+        raw_def_preset = str(data.get("default_preset") or "").strip().lower()
+        raw_pref_opt = str(data.get("preferred_privacy_option") or "").strip().lower()
+        raw_sf_policy = str(data.get("strict_file_policy") or "").strip().lower()
+        raw_zdr_flag = data.get("openweight_zdr_enabled")
+
+        legacy_lockdown_signal = (
+            raw_posture in ("lockdown", "maximum_privacy")
+            or raw_preset in ("lockdown", "maximum_privacy")
+        )
+        legacy_local_signal = (
+            legacy_lockdown_signal
+            or raw_def_preset == Preset.LOCAL.value
+            or raw_pref_opt in ("local_only", "local")
+        )
+        legacy_unlock_signal = (
+            (raw_posture in ("balanced", "strict", "fast", "full_assistant", "convenience")
+             or raw_preset in ("balanced", "strict", "fast", "full_assistant", "convenience"))
+            and not legacy_lockdown_signal
+        )
+
+        # Apply legacy posture/preset unlock/lock if explicit `lockdown` wasn't supplied.
+        if "lockdown" not in data:
+            if legacy_lockdown_signal:
+                merged["lockdown"] = True
+            elif legacy_unlock_signal and base.lockdown:
+                # Re-enable balanced defaults when explicitly exiting lockdown via legacy preset/posture.
+                fresh = cls().to_dict()
+                for restore_k in (
+                    "default_engine",
+                    "private_files_mode",
+                    "image_policy_mode",
+                    "web_search_policy_mode",
+                    "comms_personal_mode",
+                    "sandbox_git_mode",
+                    "sandbox_allow_subagents",
+                    "sandbox_allow_edits",
+                    "sandbox_allow_exec",
+                    "sandbox_action_approval",
+                ):
+                    merged[restore_k] = fresh[restore_k]
+                merged["lockdown"] = False
+
+        # Derive `default_engine` from legacy fields when `default_engine` is not explicitly set.
+        if "default_engine" not in data:
+            if legacy_local_signal:
+                merged["default_engine"] = "local_only"
+            elif raw_pref_opt == "openweight_zdr":
+                merged["default_engine"] = "tee_or_zdr"
+            elif raw_pref_opt == "masked_frontier" or raw_def_preset in (Preset.SAFE_FRONTIER.value, Preset.AUTO.value):
+                # Never downgrade an existing local_only base unless an explicit engine/unlock was requested.
+                if base.default_engine != "local_only" or legacy_unlock_signal or "preferred_privacy_option" in data or "default_preset" in data:
+                    merged["default_engine"] = "frontier_masked"
+
+        # Derive `private_files_mode` from legacy `strict_file_policy` when `private_files_mode` is not set.
+        if "private_files_mode" not in data and raw_sf_policy:
+            if raw_sf_policy in ("route_zdr", "tee_zdr", "tee_or_zdr"):
+                # Fail closed: if old config explicitly had openweight_zdr_enabled=False, keep local_only!
+                if raw_zdr_flag is False or legacy_local_signal:
+                    merged["private_files_mode"] = "local_only"
+                else:
+                    merged["private_files_mode"] = "tee_or_zdr"
+            elif raw_sf_policy in ("auto_local", "block_and_notify", "ask_case_by_case", "allow_masked", "local_only"):
+                merged["private_files_mode"] = "local_only"
+            else:
+                raise ControlCenterValidationError(f"Unknown strict_file_policy: {raw_sf_policy!r}.")
+
+        # Handle explicit `openweight_zdr_enabled=False` in legacy updates.
+        if raw_zdr_flag is False:
+            if "default_engine" not in data and merged.get("default_engine") == "tee_or_zdr":
+                merged["default_engine"] = "frontier_masked"
+            if "private_files_mode" not in data and merged.get("private_files_mode") == "tee_or_zdr":
+                merged["private_files_mode"] = "local_only"
+
+        # Derive `mask_third_party_details` from legacy `entity_policies` when not explicitly set.
+        if "mask_third_party_details" not in data and legacy_entity_pol is not None:
+            # Fail-safe: only turn masking off if ALL 5 third-party labels were explicitly set to "allow".
+            all_third_party_allowed = all(
+                legacy_entity_pol.get(lbl, "mask") == "allow"
+                for lbl in MASKED_THIRD_PARTY_ENTITIES
+            )
+            merged["mask_third_party_details"] = not all_third_party_allowed
+
+        # 2. Copy canonical keys (with graceful value migration when strict=False).
+        for k, v in data.items():
+            if k not in canonical_keys:
+                continue
+            if k == "sandbox_edit_approval":
+                if not isinstance(v, str):
+                    raise ControlCenterValidationError("sandbox_edit_approval must be a string.")
+                ea_low = v.strip().lower()
+                if not strict:
+                    if ea_low == "auto_apply":
+                        merged["sandbox_edit_approval"] = "ask"
+                    elif ea_low == "read_only":
+                        merged["sandbox_edit_approval"] = "ask"
+                        if "sandbox_allow_edits" not in data:
+                            merged["sandbox_allow_edits"] = False
+                    else:
+                        merged["sandbox_edit_approval"] = ea_low
+                else:
+                    merged["sandbox_edit_approval"] = ea_low
+            elif k == "sandbox_git_mode":
+                if not isinstance(v, str):
+                    raise ControlCenterValidationError("sandbox_git_mode must be a string.")
+                gm_low = v.strip().lower()
+                if not strict:
+                    if gm_low in ("auto_commit", "auto_commit_and_push"):
+                        merged["sandbox_git_mode"] = "ask"
+                    elif gm_low == "off":
+                        merged["sandbox_git_mode"] = "disabled"
+                    else:
+                        merged["sandbox_git_mode"] = gm_low
+                else:
+                    merged["sandbox_git_mode"] = gm_low
+            elif k == "image_policy_mode":
+                if not isinstance(v, str):
+                    raise ControlCenterValidationError("image_policy_mode must be a string.")
+                im_low = v.strip().lower()
+                if not strict:
+                    if im_low in ("strict", "local_only"):
+                        merged["image_policy_mode"] = "local_only"
+                    elif im_low in ("balanced", "permissive", "ask"):
+                        merged["image_policy_mode"] = "ask"
+                    else:
+                        merged["image_policy_mode"] = im_low
+                else:
+                    merged["image_policy_mode"] = im_low
             else:
                 merged[k] = v
 
-        # Reconcile `sandbox_allow_edits` <-> `sandbox_edit_approval` cleanly across partial & full-form saves.
-        edits_in = "sandbox_allow_edits" in data
-        approval_in = "sandbox_edit_approval" in data
-        if approval_in and not isinstance(data["sandbox_edit_approval"], str):
-            raise ControlCenterValidationError("sandbox_edit_approval must be a string.")
-        if edits_in and not isinstance(data["sandbox_allow_edits"], bool):
-            raise ControlCenterValidationError("sandbox_allow_edits must be a boolean.")
-        if edits_in and not approval_in:
-            if not data["sandbox_allow_edits"]:
-                merged["sandbox_edit_approval"] = "read_only"
-            elif merged["sandbox_edit_approval"] == "read_only":
-                merged["sandbox_edit_approval"] = "ask"
-        elif approval_in and not edits_in:
-            norm_app = data["sandbox_edit_approval"].strip().lower()
-            merged["sandbox_allow_edits"] = norm_app != "read_only"
-        elif edits_in and approval_in:
-            norm_app = data["sandbox_edit_approval"].strip().lower()
-            edits_changed = data["sandbox_allow_edits"] != prev_allow_edits
-            approval_changed = norm_app != prev_edit_approval
-            if edits_changed and not approval_changed:
-                if not data["sandbox_allow_edits"]:
-                    merged["sandbox_edit_approval"] = "read_only"
-                elif prev_edit_approval == "read_only":
-                    merged["sandbox_edit_approval"] = "ask"
-            elif approval_changed and not edits_changed:
-                merged["sandbox_allow_edits"] = norm_app != "read_only"
+        # Handle explicit lockdown=False unlock when turning off lockdown cleanly.
+        if data.get("lockdown") is False and base.lockdown:
+            fresh = cls().to_dict()
+            for restore_k in (
+                "default_engine",
+                "private_files_mode",
+                "image_policy_mode",
+                "web_search_policy_mode",
+                "comms_personal_mode",
+                "sandbox_git_mode",
+                "sandbox_allow_subagents",
+                "sandbox_allow_edits",
+                "sandbox_allow_exec",
+                "sandbox_action_approval",
+            ):
+                if restore_k not in data:
+                    merged[restore_k] = fresh[restore_k]
 
         merged["updated_at"] = _utc_now_iso()
-        merged.pop("schema_version", None)
         return cls(**merged)
 
-    def apply_patch(self, patch: Mapping[str, Any]) -> ControlCenterSettings:
-        return ControlCenterSettings.from_dict(patch, defaults=self)
+    def apply_patch(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        strict: bool = True,
+    ) -> ControlCenterSettings:
+        return ControlCenterSettings.from_dict(patch, defaults=self, strict=strict)
 
-    def to_airlock_config(self, *, strict_outbound_leak_check: bool = True) -> AirlockConfig:
-        """Convert settings into a hardened `AirlockConfig` honoring entity policies & safety floor."""
-        disabled = tuple(
-            lbl
-            for lbl in TUNABLE_ENTITY_LABELS
-            if self.entity_policies.get(lbl, "mask") == "allow"
-        )
-        perm_strip = tuple(
-            lbl
-            for lbl in TUNABLE_ENTITY_LABELS
-            if self.entity_policies.get(lbl, "mask") == "strip"
-        )
+    def build_airlock_config(self, *, strict_outbound_leak_check: bool = True) -> AirlockConfig:
+        """Build a hardened `AirlockConfig` honoring Decision #1 & the permanent Hard Safety Floor.
+
+        - When `mask_third_party_details=True`: masks PERSON, ORG, EMAIL, PHONE, LOC as typed
+          tokens and leaves DATE and AMOUNT plain (`disabled_mask_labels=("DATE", "AMOUNT")`).
+        - When `mask_third_party_details=False`: disables all 7 soft labels while keeping
+          `hard_redact_secrets=True` (SECRET, IBAN, NATIONAL_ID, CARD, LOCAL_PATH always blocked).
+        """
+        if self.mask_third_party_details:
+            disabled: tuple[str, ...] = PLAIN_BY_DEFAULT_ENTITIES
+        else:
+            disabled = MASKED_THIRD_PARTY_ENTITIES + PLAIN_BY_DEFAULT_ENTITIES
         return AirlockConfig(
             mode="typed_token",
             strict_outbound_leak_check=strict_outbound_leak_check,
             hard_redact_secrets=True,
             disabled_mask_labels=disabled,
-            permanent_strip_labels=perm_strip,
+            permanent_strip_labels=HARD_LOCKED_STRIP_ENTITIES,
         )
+
+    def to_airlock_config(self, *, strict_outbound_leak_check: bool = True) -> AirlockConfig:
+        """Backward-compatible alias for `build_airlock_config()`."""
+        return self.build_airlock_config(strict_outbound_leak_check=strict_outbound_leak_check)
 
 
 # ---------------------------------------------------------------------------
@@ -1490,6 +1872,13 @@ class ControlCenterStore:
         with self._lock:
             return self._current
 
+    def load(self) -> ControlCenterSettings:
+        """Reload settings from disk (if backed by a path) using graceful legacy migration."""
+        with self._lock:
+            if self._path is not None:
+                self._load_locked()
+            return self._current
+
     def history_count(self) -> int:
         with self._lock:
             return len(self._history)
@@ -1534,7 +1923,11 @@ class ControlCenterStore:
         if not isinstance(parsed, dict):
             raise ControlCenterValidationError("Settings file must contain a JSON object.")
         settings_obj = parsed.get("settings") if isinstance(parsed.get("settings"), Mapping) else parsed
-        self._current = ControlCenterSettings.from_dict(settings_obj, defaults=self._defaults)
+        self._current = ControlCenterSettings.from_dict(
+            settings_obj,
+            defaults=self._defaults,
+            strict=False,
+        )
         hist = parsed.get("history")
         if isinstance(hist, list):
             self._history = [
@@ -1610,12 +2003,12 @@ class ControlCenterStore:
         finally:
             os.close(parent_fd)
 
-    def update(self, patch: Mapping[str, Any]) -> ControlCenterSettings:
+    def update(self, patch: Mapping[str, Any], *, strict: bool = True) -> ControlCenterSettings:
         with self._lock:
             prev_current = self._current
             prev_history = list(self._history)
             prev = prev_current.to_dict()
-            updated = prev_current.apply_patch(patch)
+            updated = prev_current.apply_patch(patch, strict=strict)
             self._history.append(prev)
             if len(self._history) > MAX_HISTORY_SNAPSHOTS:
                 self._history = self._history[-MAX_HISTORY_SNAPSHOTS:]
@@ -1639,7 +2032,7 @@ class ControlCenterStore:
             reset_dict = self._defaults.to_dict()
             reset_dict["encrypt_pseudonym_maps"] = prev_current.encrypt_pseudonym_maps
             self._current = ControlCenterSettings.from_dict(
-                reset_dict, defaults=self._defaults
+                reset_dict, defaults=self._defaults, strict=False
             )
             try:
                 self._persist_locked()
@@ -1658,7 +2051,9 @@ class ControlCenterStore:
             prev = self._history.pop()
             restored_dict = dict(prev)
             restored_dict["encrypt_pseudonym_maps"] = prev_current.encrypt_pseudonym_maps
-            self._current = ControlCenterSettings.from_dict(restored_dict, defaults=self._defaults)
+            self._current = ControlCenterSettings.from_dict(
+                restored_dict, defaults=self._defaults, strict=False
+            )
             try:
                 self._persist_locked()
             except BaseException:
@@ -1702,7 +2097,6 @@ def _probe_single_local_service(
             "detail": sanitize_audit_text(str(exc), max_length=160),
         }
 
-    # Strip trailing /v1/chat/completions or /v1 to locate root cleanly.
     root = base_url.rstrip("/")
     for suffix in ("/v1/chat/completions", "/v1/embeddings", "/v1/rerank", "/v1/models", "/v1"):
         if root.endswith(suffix):
@@ -1714,7 +2108,6 @@ def _probe_single_local_service(
     health_ok = False
     detail = ""
 
-    # 1. Try /v1/models first (gives both liveness and real model list in one call).
     models_url = f"{root}/v1/models"
     try:
         req = urllib.request.Request(models_url, method="GET", headers={"Accept": "application/json"})
@@ -1731,7 +2124,6 @@ def _probe_single_local_service(
                 health_ok = True
                 detail = f"Online ({len(discovered_models)} model(s) listed)."
     except Exception as models_exc:
-        # 2. Fallback to /health.
         health_url = f"{root}/health"
         try:
             req_h = urllib.request.Request(health_url, method="GET", headers={"Accept": "application/json"})
@@ -1797,7 +2189,7 @@ def probe_local_endpoints(
 
 
 # ---------------------------------------------------------------------------
-# 0-Egress Interactive Privacy Sandbox
+# Local-Only Interactive Privacy Simulator
 # ---------------------------------------------------------------------------
 
 
@@ -1809,7 +2201,7 @@ def run_privacy_sandbox(
     domain: str | None = None,
     local_available: bool = True,
 ) -> dict[str, Any]:
-    """Preview exact redaction, Airlock masking, routing, and local restore with 0 cloud egress."""
+    """Preview exact redaction, masking, routing, and local restore strictly on-device."""
     if not isinstance(text, str) or not text.strip():
         raise ControlCenterValidationError("Sandbox input text must be non-empty.")
     if len(text) > MAX_SANDBOX_TEXT_CHARS:
@@ -1820,7 +2212,6 @@ def run_privacy_sandbox(
     started = time.monotonic()
     eff_preset = normalize_preset(preset_override or settings.default_preset)
 
-    # 1. Dry-run routing decision (0 network calls).
     router = PrivacyRouter()
     airlock_model = settings.default_cloud_target or "frontier-airlock"
     avail = TierAvailability(
@@ -1847,11 +2238,9 @@ def run_privacy_sandbox(
     )
     decision = router.route(envelope, avail, reserve=False)
 
-    # 2. Hard-redact irreversible items (secrets, IBAN, BSN/SSN, cards, local paths).
     clean_text, perm_removed = hard_redact_irreversible(text)
 
-    # 3. Apply Airlock masking honoring current entity policies & safety floor.
-    airlock_cfg = settings.to_airlock_config(strict_outbound_leak_check=True)
+    airlock_cfg = settings.build_airlock_config(strict_outbound_leak_check=True)
     session = AirlockSession(f"sandbox_{secrets.token_hex(4)}", config=airlock_cfg)
 
     leak_blocked = False
@@ -1874,7 +2263,6 @@ def run_privacy_sandbox(
         leak_reason = sanitize_audit_text(str(exc), max_length=200)
         masked_text = ""
 
-    # 4. Apply user custom Never-Send strip terms outside Airlock tokens.
     custom_strip_hits = 0
     if not leak_blocked and settings.custom_strip_terms:
         protected = tuple(session.vault.mask_to_real.keys())
@@ -1886,19 +2274,19 @@ def run_privacy_sandbox(
         if custom_strip_hits > 0:
             perm_removed["CUSTOM_REDACTED"] = perm_removed.get("CUSTOM_REDACTED", 0) + custom_strip_hits
 
-    # 5. Simulate local restore of the Airlock output.
     restored_preview = "" if leak_blocked else session.rehydrate(masked_text)
 
     would_send = (
         not leak_blocked
         and decision.tier != Tier.TIER_1_LOCAL
         and eff_preset != Preset.LOCAL
+        and settings.default_engine != "local_only"
     )
     outbound_preview = (
-        "[BLOCKED BY OUTBOUND LEAK GUARD — 0 bytes sent]"
+        "[BLOCKED BY OUTBOUND LEAK GUARD — not sent]"
         if leak_blocked
         else (
-            "[KEPT 100% LOCAL — 0 bytes leave this machine]"
+            "[KEPT LOCAL ONLY — stays on this computer]"
             if not would_send
             else masked_text
         )
@@ -1908,6 +2296,7 @@ def run_privacy_sandbox(
     return {
         "local_only_simulation": True,
         "latency_ms": round((time.monotonic() - started) * 1000.0, 2),
+        "default_engine": settings.default_engine,
         "posture": settings.posture,
         "preset": eff_preset.value,
         "routed_tier": decision.tier.value,
@@ -1932,7 +2321,7 @@ def run_privacy_sandbox(
 
 
 # ---------------------------------------------------------------------------
-# Built-in 100% Synthetic 12-Scenario A/B Comparison Lab (0 Cloud Bytes)
+# Built-in 100% Synthetic 12-Scenario A/B Comparison Lab (Local Only)
 # ---------------------------------------------------------------------------
 
 SYNTHETIC_AB_SCENARIOS: tuple[dict[str, Any], ...] = (
@@ -2168,11 +2557,13 @@ def _evaluate_settings_on_scenarios(
         facts_total += len(sc_facts)
 
         if res["leak_blocked"]:
-            egress_label = "Blocked · 0 bytes out"
+            egress_label = "Blocked"
         elif not would_send:
-            egress_label = "Local only · 0 bytes out"
+            egress_label = "Local only"
+        elif settings.default_engine == "tee_or_zdr":
+            egress_label = f"Private Cloud (TEE) · {int(res['outbound_bytes'])} B"
         else:
-            egress_label = f"Masked · {int(res['outbound_bytes'])} B"
+            egress_label = f"Frontier (Masked) · {int(res['outbound_bytes'])} B"
 
         per_scenario.append(
             {
@@ -2195,6 +2586,7 @@ def _evaluate_settings_on_scenarios(
 
     n = max(1, len(scenarios))
     return {
+        "default_engine": settings.default_engine,
         "posture": settings.posture,
         "default_preset": settings.default_preset,
         "scenarios_run": len(scenarios),
@@ -2220,7 +2612,7 @@ def run_ab_comparison(
     label_b: str = "Candidate Settings (B)",
     extra_scenarios: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Compare two Control Center configurations side-by-side locally (0 cloud bytes)."""
+    """Compare two Control Center configurations side-by-side locally."""
     scenarios: list[Mapping[str, Any]] = list(SYNTHETIC_AB_SCENARIOS)
     for idx, sc in enumerate(extra_scenarios[:8], start=1):
         if isinstance(sc, Mapping) and isinstance(sc.get("text"), str) and sc["text"].strip():
@@ -2271,9 +2663,9 @@ def run_ab_comparison(
     elif delta_leak < 0.0:
         verdict = f"Candidate (B) reduces direct PII exposure by {abs(delta_leak)}%."
     elif delta_local > 0.0 and delta_bytes < 0.0:
-        verdict = f"Candidate (B) keeps more examples local (0 bytes out; {delta_bytes} B average outbound)."
+        verdict = f"Candidate (B) keeps more examples Local only ({delta_bytes} B average outbound)."
     elif delta_local < 0.0 and delta_bytes > 0.0:
-        verdict = f"Current (A) keeps more examples local (0 bytes out) than Candidate (B)."
+        verdict = "Current (A) keeps more examples Local only than Candidate (B)."
     elif delta_facts > 0.0:
         verdict = "Candidate (B) preserves more key facts without increasing direct PII exposure."
     else:
@@ -2312,87 +2704,30 @@ def compute_recommendations(
     shadow_summary: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate prioritized, plain-English setup recommendations with safe one-click patches."""
-    del analytics  # Passive historical log counters belong in Activity, not setup tips.
+    del analytics
     recs: list[dict[str, Any]] = []
 
-    # 1. Permissive direct-PII policies warning (PERSON / EMAIL / PHONE set to allow).
-    exposed_direct = [
-        lbl for lbl in ("PERSON", "EMAIL", "PHONE")
-        if settings.entity_policies.get(lbl) == "allow"
-    ]
-    if exposed_direct:
+    # 1. Third-party detail masking off while cloud engine is active.
+    if not settings.mask_third_party_details and settings.default_engine != "local_only":
         recs.append(
             {
                 "id": "re_enable_direct_pii_masking",
                 "severity": "high",
                 "category": "privacy_rules",
                 "stage": "masker",
-                "title": f"Direct personal info masking is off for {', '.join(exposed_direct)}",
+                "title": "Third-party names, contacts & places masking is off",
                 "detail": (
-                    f"Now: {', '.join(exposed_direct)} values are set to Allow and can leave your device "
+                    "Now: names, companies, emails, phone numbers, and places can leave your computer "
                     "unmasked in cloud prompts. -> With this upgrade: Privacy Shield masks them with safe "
-                    "placeholders and restores answers locally."
+                    "stand-ins while keeping dates and amounts plain."
                 ),
-                "impact": "Stops direct personal data exposure while keeping answers readable.",
-                "action_label": "Restore Masking for Direct PII",
-                "patch": {"entity_policies": {lbl: "mask" for lbl in exposed_direct}},
+                "impact": "Stops personal detail exposure while keeping answers readable.",
+                "action_label": "Turn On Third-Party Masking",
+                "patch": {"mask_third_party_details": True},
             }
         )
 
-    # 2. Private Files blocked on disabled Zero-Data-Retention API.
-    if settings.strict_file_policy == "route_zdr" and not settings.openweight_zdr_enabled:
-        recs.append(
-            {
-                "id": "strict_route_zdr_disabled",
-                "severity": "medium",
-                "category": "privacy_rules",
-                "stage": "projects",
-                "title": "Private File questions are paused",
-                "detail": (
-                    "Now: questions touching health, tax, or legal notes stop with no answer because "
-                    "Zero-Data-Retention API is off. -> With this upgrade: switch to Local LLM "
-                    "(0 cloud bytes) or turn on OpenRouter ZDR so Private Files can be answered safely."
-                ),
-                "impact": "Restores answers on Private Files with 0 cloud bytes.",
-                "action_label": "Use Local LLM for Private Files",
-                "patch": {"strict_file_policy": "auto_local"},
-            }
-        )
-
-    # 3. Private Files blocked completely -> offer Local LLM (0 cloud bytes) or ZDR.
-    if settings.strict_file_policy == "block_and_notify":
-        has_local_chat = bool(str(settings.local_chat_url or "").strip())
-        if has_local_chat:
-            detail_strict = (
-                "Now: questions touching health, tax, or legal notes are blocked with no answer. "
-                "-> With this upgrade: switch to Local LLM (0 cloud bytes) or a Zero-Data-Retention API "
-                "so private notes can be answered safely on your device."
-            )
-            action_label_strict: str | None = "Switch to Local LLM (0 cloud bytes)"
-            patch_strict: dict[str, Any] | None = {"strict_file_policy": "auto_local"}
-        else:
-            detail_strict = (
-                "Now: questions touching health, tax, or legal notes are blocked with no answer. "
-                "-> With this upgrade: connect a Local LLM (0 cloud bytes) or turn on a "
-                "Zero-Data-Retention API so private notes can be answered safely."
-            )
-            action_label_strict = None
-            patch_strict = None
-        recs.append(
-            {
-                "id": "strict_files_use_local_llm",
-                "severity": "info",
-                "category": "privacy_rules",
-                "stage": "projects",
-                "title": "Private Files are blocked completely",
-                "detail": detail_strict,
-                "impact": "Lets you get answers from private notes with 0 bytes sent to standard cloud AI.",
-                "action_label": action_label_strict,
-                "patch": patch_strict,
-            }
-        )
-
-    # 4. Review & Apply local second-check off while Sandbox edits are allowed.
+    # 2. Review & Apply local second-check off while Sandbox edits are allowed.
     if settings.reconciler_review_mode == "off" and settings.sandbox_allow_edits:
         recs.append(
             {
@@ -2412,8 +2747,8 @@ def compute_recommendations(
             }
         )
 
-    # 5. Automatic Masked Mirrors off (outside Lockdown).
-    if not settings.mirror_auto_onboard_projects and settings.posture != "lockdown":
+    # 3. Automatic Masked Mirrors off (outside Lockdown).
+    if not settings.mirror_auto_onboard_projects and not settings.lockdown:
         recs.append(
             {
                 "id": "enable_auto_masked_mirrors",
@@ -2432,8 +2767,8 @@ def compute_recommendations(
             }
         )
 
-    # 6. Read-only parallel subagents off (outside Lockdown).
-    if not settings.sandbox_allow_subagents and settings.posture != "lockdown":
+    # 4. Read-only parallel subagents off (outside Lockdown).
+    if not settings.sandbox_allow_subagents and not settings.lockdown:
         recs.append(
             {
                 "id": "enable_readonly_subagents",
@@ -2451,7 +2786,7 @@ def compute_recommendations(
             }
         )
 
-    # 7. Empty Never-Send Word List.
+    # 5. Empty People & Clients list.
     if not settings.custom_strip_terms:
         recs.append(
             {
@@ -2459,9 +2794,9 @@ def compute_recommendations(
                 "severity": "info",
                 "category": "privacy_rules",
                 "stage": "masker",
-                "title": "Add confidential names to your Never-Send Word List",
+                "title": "Add confidential names to People & Clients",
                 "detail": (
-                    "Now: your Never-Send Word List is empty, so custom codenames rely on generic "
+                    "Now: your People & Clients block list is empty, so custom codenames rely on generic "
                     "Entity Masker rules. -> With this upgrade: add confidential project, client, or "
                     "family names so Privacy Shield removes them permanently on every turn."
                 ),
@@ -2471,32 +2806,29 @@ def compute_recommendations(
             }
         )
 
-    # 9. Local model endpoint health advisories.
+    # 6. Local model endpoint health advisories.
     if isinstance(health_status, Mapping):
-        for key, label in (
-            ("local_chat", "Local LLM"),
-        ):
-            svc = health_status.get(key)
-            if isinstance(svc, Mapping) and svc.get("status") == "offline":
-                recs.append(
-                    {
-                        "id": f"check_{key}_offline",
-                        "severity": "medium",
-                        "category": "models",
-                        "stage": "tools",
-                        "title": f"{label} is currently unreachable",
-                        "detail": (
-                            f"Now: {label} ({svc.get('url') or 'local endpoint'}) is offline, so "
-                            "local answers stop with 0 cloud bytes. "
-                            f"-> With this upgrade: start {label} to restore full on-device quality."
-                        ),
-                        "impact": "Restores on-device answers for Private Files.",
-                        "action_label": None,
-                        "patch": None,
-                    }
-                )
+        svc = health_status.get("local_chat")
+        if isinstance(svc, Mapping) and svc.get("status") == "offline":
+            recs.append(
+                {
+                    "id": "check_local_chat_offline",
+                    "severity": "medium",
+                    "category": "models",
+                    "stage": "tools",
+                    "title": "Local AI is currently unreachable",
+                    "detail": (
+                        f"Now: Local AI ({svc.get('url') or 'local endpoint'}) is offline, so "
+                        "local-only answers stop without falling back to the cloud. "
+                        "-> With this upgrade: start your local model server to restore on-device answers."
+                    ),
+                    "impact": "Restores on-device answers for Sensitive Files and local review.",
+                    "action_label": None,
+                    "patch": None,
+                }
+            )
 
-    # 10. Optional live comparison insights.
+    # 7. Optional live comparison insights.
     if isinstance(shadow_summary, Mapping) and int(shadow_summary.get("total_runs") or 0) > 0:
         unrestored = int(shadow_summary.get("unrestored_placeholder_runs") or 0)
         if unrestored > 0:
@@ -2547,7 +2879,7 @@ def apply_settings_custom_strip(
     *,
     protected_tokens: Sequence[str] = (),
 ) -> tuple[str, int]:
-    """Apply Control Center custom Never-Send strip terms outside Airlock placeholders."""
+    """Apply Control Center custom strip terms outside Airlock placeholders."""
     if not text or not terms:
         return text, 0
     cleaned, _, hits = apply_custom_strip_terms(text, terms, protected_tokens=protected_tokens)
@@ -2555,19 +2887,26 @@ def apply_settings_custom_strip(
 
 
 def is_local_only_lockdown(settings: ControlCenterSettings | Mapping[str, Any] | Any) -> bool:
-    """Return True when Control Center settings enforce a local-only (0 cloud egress) policy."""
+    """Return True when Control Center settings enforce a Local only policy."""
     if settings is None:
         return False
     if isinstance(settings, Mapping):
+        if bool(settings.get("lockdown", False)):
+            return True
+        def_eng = str(settings.get("default_engine") or "").strip().lower()
         posture = str(settings.get("posture") or "").strip().lower()
         pref = str(settings.get("preferred_privacy_option") or "").strip().lower()
         def_preset = str(settings.get("default_preset") or "").strip().lower()
     else:
+        if bool(getattr(settings, "lockdown", False)):
+            return True
+        def_eng = str(getattr(settings, "default_engine", "") or "").strip().lower()
         posture = str(getattr(settings, "posture", "") or "").strip().lower()
         pref = str(getattr(settings, "preferred_privacy_option", "") or "").strip().lower()
         def_preset = str(getattr(settings, "default_preset", "") or "").strip().lower()
     return (
-        posture in ("lockdown", "maximum_privacy")
+        def_eng == "local_only"
+        or posture in ("lockdown", "maximum_privacy")
         or pref in ("local_only", "local")
         or def_preset == Preset.LOCAL.value
     )
@@ -2578,34 +2917,44 @@ def resolve_effective_strict_file_policy(
     *,
     zdr_upstream_configured: bool = False,
 ) -> str:
-    """Resolve effective runtime `strict_file_policy` fail-closed.
+    """Resolve runtime private-file handling policy fail-closed.
 
-    - Under local-only lockdown, any cloud-capable policy (`allow_masked`, `route_zdr`,
-      `ask_case_by_case`) fails closed to `block_and_notify`.
-    - `route_zdr` is an explicit opt-in that requires BOTH `openweight_zdr_enabled=True`
-      (with a non-empty `openweight_zdr_model`) AND `zdr_upstream_configured=True`;
-      otherwise it fails closed to `block_and_notify`.
+    - Under local-only lockdown, Private Files never go to any cloud/TEE upstream.
+    - `private_files_mode='tee_or_zdr'` (or legacy `strict_file_policy='route_zdr'`/`'tee_zdr'`)
+      requires a configured TEE/ZDR upstream and model ID; otherwise it fails closed to
+      `'block_and_notify'`.
+    - Legacy `'allow_masked'` is permanently removed and fails closed to `'block_and_notify'`.
     """
     if isinstance(settings, Mapping):
-        raw_policy = str(settings.get("strict_file_policy") or "auto_local").strip().lower()
-        zdr_enabled = bool(settings.get("openweight_zdr_enabled", False))
+        pf_mode = str(settings.get("private_files_mode") or "").strip().lower()
+        raw_policy = str(settings.get("strict_file_policy") or "").strip().lower()
         zdr_model = str(settings.get("openweight_zdr_model") or "").strip()
+        zdr_flag = settings.get("openweight_zdr_enabled")
     else:
-        raw_policy = str(getattr(settings, "strict_file_policy", "auto_local") or "auto_local").strip().lower()
-        zdr_enabled = bool(getattr(settings, "openweight_zdr_enabled", False))
+        pf_mode = str(getattr(settings, "private_files_mode", "") or "").strip().lower()
+        raw_policy = str(getattr(settings, "strict_file_policy", "") or "").strip().lower()
         zdr_model = str(getattr(settings, "openweight_zdr_model", "") or "").strip()
+        zdr_flag = getattr(settings, "openweight_zdr_enabled", None)
 
-    if raw_policy not in VALID_STRICT_FILE_POLICIES:
+    if pf_mode == "local_only":
+        return "auto_local"
+    if pf_mode == "tee_or_zdr":
+        if is_local_only_lockdown(settings):
+            return "block_and_notify"
+        if zdr_upstream_configured and zdr_model and (zdr_flag is not False):
+            return "tee_zdr"
         return "block_and_notify"
-    if is_local_only_lockdown(settings):
-        if raw_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
-            return "block_and_notify"
+
+    # Legacy dict fallback when `private_files_mode` is absent.
+    if raw_policy in ("auto_local", "block_and_notify"):
         return raw_policy
-    if raw_policy == "route_zdr":
-        if not (zdr_enabled and zdr_model and zdr_upstream_configured):
+    if raw_policy in ("tee_zdr", "route_zdr"):
+        if is_local_only_lockdown(settings):
             return "block_and_notify"
-        return "route_zdr"
-    return raw_policy
+        if zdr_upstream_configured and zdr_model and bool(zdr_flag):
+            return raw_policy
+        return "block_and_notify"
+    return "block_and_notify"
 
 
 def build_privacy_advisor_payload(
@@ -2613,9 +2962,9 @@ def build_privacy_advisor_payload(
     *,
     custom_benchmarks: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build the 3-Option Supportive Privacy Advisor & Benchmark Scorecard payload."""
+    """Build the 3-Engine Privacy Advisor & Benchmark Scorecard payload."""
     rows = [dict(r) for r in (custom_benchmarks or DEFAULT_ADVISOR_BENCHMARKS)]
-    active_opt = "local_only" if settings.posture == "lockdown" else settings.preferred_privacy_option
+    active_opt = "local_only" if settings.lockdown else settings.default_engine
     return {
         "active_option": active_opt,
         "options": [
@@ -2624,13 +2973,14 @@ def build_privacy_advisor_payload(
                 "best_for": list(opt["best_for"]),
                 "active": opt["id"] == active_opt,
             }
-            for opt in THREE_OPTION_TIERS
+            for opt in DEFAULT_ENGINE_OPTIONS
         ],
         "benchmarks": rows,
         "summary_headline": (
-            "Choose the highest-privacy option that still meets your quality bar: "
-            "Local 0 B for STRICT notes & connectors, Masked Frontier for complex multi-file coding & vault synthesis, "
-            "and Open-Weight ZDR for fast budget text tasks."
+            "Choose the default engine that fits your workflow: "
+            "Local AI for fully on-device work and Private Files, "
+            "Private Cloud AI (TEE) for confidential enclave or zero-retention inference, "
+            "and Frontier AI (Masked) for complex multi-file coding and vault synthesis."
         ),
     }
 
@@ -2644,16 +2994,24 @@ __all__ = [
     "ControlCenterStore",
     "ControlCenterValidationError",
     "DEFAULT_ADVISOR_BENCHMARKS",
+    "DEFAULT_ENGINE_OPTIONS",
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
+    "DefaultEngine",
+    "EXECUTION_LANES",
+    "ExecutionLane",
+    "ExecutionLaneDecision",
     "HARD_LOCKED_STRIP_ENTITIES",
+    "IRREVERSIBLE_WRITE_ACTIONS",
     "LOCAL_SHIELD_SCHEMA_VERSION",
     "LOCKED_SAFETY_INVARIANTS",
     "LocalHiddenItem",
     "LocalShieldEvent",
     "LocalShieldEventLog",
+    "MASKED_THIRD_PARTY_ENTITIES",
     "MAX_CUSTOM_STRIP_TERMS",
+    "MAX_DESKTOP_ALLOWED_APPS",
     "MAX_EXTRA_SYSTEM_PROMPT_CHARS",
     "MAX_HISTORY_SNAPSHOTS",
     "MAX_MIRROR_STRICT_ALLOWLIST",
@@ -2662,34 +3020,38 @@ __all__ = [
     "MAX_SANDBOX_TEXT_CHARS",
     "MIN_SANDBOX_MAX_WALL_SECONDS",
     "MIN_SANDBOX_SUBAGENT_MAX_PARALLEL",
-    "NORMIE_PRESETS",
-    "POSTURE_PRESETS",
-    "PRESET_POSTURE_ALIASES",
+    "PLAIN_BY_DEFAULT_ENTITIES",
+    "PrivateFilesMode",
     "RECOMMENDED_TEE_MODEL",
     "RETIRED_CONTROL_CENTER_KEYS",
-    "STRICT_FILE_POLICY_METADATA",
+    "SENSITIVE_SYSTEM_APPS_BLOCKLIST",
     "SYNTHETIC_AB_SCENARIOS",
-    "THREE_OPTION_TIERS",
     "TUNABLE_ENTITY_LABELS",
     "VALID_BROWSER_INTERACTION_MODES",
     "VALID_COMMS_PERSONAL_MODES",
+    "VALID_DEFAULT_ENGINES",
     "VALID_DESKTOP_CONTROL_MODES",
     "VALID_ENTITY_ACTIONS",
-    "VALID_NORMIE_PRESETS",
-    "VALID_POSTURES",
-    "VALID_PRIVACY_OPTIONS",
+    "VALID_EXECUTION_LANES",
+    "VALID_IMAGE_POLICY_MODES",
+    "VALID_MIRROR_MODES",
+    "VALID_PRIVATE_FILES_MODES",
     "VALID_RECONCILER_REVIEW_MODES",
     "VALID_SANDBOX_ACTION_APPROVALS",
     "VALID_SANDBOX_EDIT_APPROVALS",
     "VALID_SANDBOX_GIT_MODES",
     "VALID_SANDBOX_HARNESS_MODES",
-    "VALID_STRICT_FILE_POLICIES",
+    "VALID_WEB_SEARCH_BACKENDS",
+    "VALID_WEB_SEARCH_POLICY_MODES",
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",
     "compute_recommendations",
+    "is_irreversible_write_action",
     "is_local_only_lockdown",
+    "is_sensitive_system_app",
     "probe_local_endpoints",
     "resolve_effective_strict_file_policy",
     "run_ab_comparison",
     "run_privacy_sandbox",
+    "validate_execution_lane",
 ]

@@ -125,6 +125,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
             "sandbox_agent": {
                 "airlock",
                 "contracts",
+                "control_center",
                 "desktop_agent",
                 "keystore",
                 "masked_mirror",

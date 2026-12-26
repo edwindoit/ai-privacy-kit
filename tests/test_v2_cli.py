@@ -1038,7 +1038,7 @@ class TestHardeningRegressions(unittest.TestCase):
                     headers=good_hdrs,
                     body={
                         "reconciler_review_mode": "always",
-                        "strict_file_policy": "ask_case_by_case",
+                        "private_files_mode": "tee_or_zdr",
                         "sandbox_max_turns": 5,
                         "custom_strip_terms": ["ProjectKestrel"],
                     },
@@ -1046,7 +1046,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.assertEqual(st_save, 200)
                 saved = json.loads(raw_save.decode("utf-8"))["settings"]
                 self.assertEqual(saved["reconciler_review_mode"], "always")
-                self.assertEqual(saved["strict_file_policy"], "ask_case_by_case")
+                self.assertEqual(saved["private_files_mode"], "tee_or_zdr")
 
             self.assertTrue(settings_path.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
@@ -1071,7 +1071,7 @@ class TestHardeningRegressions(unittest.TestCase):
                 self.assertEqual(st2, 200)
                 data2 = json.loads(raw2.decode("utf-8"))
                 self.assertEqual(data2["settings"]["reconciler_review_mode"], "always")
-                self.assertEqual(data2["settings"]["strict_file_policy"], "ask_case_by_case")
+                self.assertEqual(data2["settings"]["private_files_mode"], "tee_or_zdr")
                 self.assertEqual(data2["settings"]["sandbox_max_turns"], 5)
                 self.assertEqual(data2["strict_excluded_files"], ["health/annual-labs.md"])
                 ms2 = data2["mirror_status"]
@@ -1112,7 +1112,7 @@ class TestHardeningRegressions(unittest.TestCase):
                     ])
             self.assertEqual(rc_ask, 0)
             self.assertEqual(len(captured_configs), 1)
-            self.assertEqual(captured_configs[0].strict_file_policy, "ask_case_by_case")
+            self.assertEqual(captured_configs[0].strict_file_policy, "block_and_notify")
             self.assertEqual(captured_configs[0].max_turns, 5)
             self.assertIn("ProjectKestrel", captured_configs[0].custom_strip_terms)
 
@@ -1216,10 +1216,10 @@ class TestHardeningRegressions(unittest.TestCase):
             self.assertEqual(rc_inc, 0)
             self.assertEqual(json.loads(out_inc.getvalue())["sync"]["strict_excluded_count"], 0)
 
-            # 4. Update persisted settings and run mirror sync --force (also via AI_PRIVACY_KIT_MIRRORS_ROOT env).
+            # 4. Update persisted settings (add LaterRotateToken & allowlist blocked-strict.md) and run mirror sync --force.
             store.update({
                 "custom_strip_terms": ["ProjectKestrel", "LaterRotateToken"],
-                "mirror_exclude_strict": False,
+                "mirror_strict_allowlist": ["health/allowed-strict.md", "health/blocked-strict.md"],
             })
             with mock.patch.dict(os.environ, {"AI_PRIVACY_KIT_MIRRORS_ROOT": str(mirrors_root)}):
                 out_sync = io.StringIO()
@@ -1360,8 +1360,8 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertIn("propose_action", tool_names)
             self.assertIn("web_search", tool_names)
             self.assertIn("web_fetch", tool_names)
-            self.assertIn("web_browse", tool_names)
-            self.assertNotIn("desktop_act", tool_names)  # Honestly un-bundled!
+            self.assertNotIn("web_browse", tool_names)  # Optional local add-on off by default!
+            self.assertNotIn("desktop_act", tool_names)  # Optional local add-on off by default!
             self.assertNotIn("sandbox_exec", tool_names)  # read_only because --allow-edits not set
 
             table_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
@@ -1577,7 +1577,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             # 5. Interactive TTY wizard path prompts cleanly and writes 0600 settings
             tty_settings = root / "state-tty" / "control-center.json"
             out_tty = io.StringIO()
-            prompts = iter(["full_assistant", "http://127.0.0.1:1234", "lmstudio-demo", ""])
+            prompts = iter(["frontier_masked", "http://127.0.0.1:1234", "lmstudio-demo", ""])
             fake_tty_stdin = mock.Mock()
             fake_tty_stdin.isatty.return_value = True
             with (
@@ -1599,7 +1599,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
             self.assertTrue(tty_settings.is_file())
             self.assertEqual(stat.S_IMODE(os.lstat(tty_settings).st_mode), 0o600)
             tty_payload = json.loads(out_tty.getvalue())
-            self.assertEqual(tty_payload["preset"], "full_assistant")
+            self.assertEqual(tty_payload["default_engine"], "frontier_masked")
             self.assertEqual(tty_payload["local_llm_url"], "http://127.0.0.1:1234")
             self.assertEqual(tty_payload["local_model"], "lmstudio-demo")
 
@@ -1923,7 +1923,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
 
             cc_store = ControlCenterStore(path=settings_path)
             cc_store.update({
-                "sandbox_edit_approval": "auto_apply",
+                "sandbox_edit_approval": "ask",
                 "reconciler_review_mode": "always",
                 "local_chat_url": "http://127.0.0.1:8080",
                 "local_chat_model": "local-review-test",
@@ -2050,7 +2050,7 @@ class TestConvergencePhase2FriendCli(unittest.TestCase):
 
             cc_store = ControlCenterStore(path=settings_path)
             cc_store.update({
-                "sandbox_edit_approval": "auto_apply",
+                "sandbox_edit_approval": "ask",
                 "reconciler_review_mode": "off",
             })
 
@@ -2399,7 +2399,10 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(show_data["schema_version"], CONTROL_CENTER_SCHEMA_VERSION)
             self.assertEqual(show_data["settings_path"], str(settings_path))
             self.assertFalse(show_data["persisted"])
-            self.assertEqual(show_data["settings"]["posture"], "balanced")
+            self.assertEqual(show_data["settings"]["default_engine"], "frontier_masked")
+            self.assertEqual(show_data["settings"]["private_files_mode"], "local_only")
+            self.assertTrue(show_data["settings"]["mask_third_party_details"])
+            self.assertTrue(show_data["settings"]["schema_exec_alias_columns"])
 
             # 2. `config schema --json` covers 100% of ControlCenterSettings fields
             rc, out, err = self._run_cli(["config", "--settings-path", str(settings_path), "schema", "--json"])
@@ -2415,33 +2418,35 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["min"], 1)
             self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["max"], 5)
             self.assertEqual(schema_data["fields"]["sandbox_subagent_max_parallel"]["default"], 3)
-            self.assertIn("block_and_notify", schema_data["fields"]["strict_file_policy"]["allowed"])
+            self.assertEqual(schema_data["fields"]["private_files_mode"]["allowed"], ["local_only", "tee_or_zdr"])
+            self.assertEqual(schema_data["fields"]["image_policy_mode"]["allowed"], ["local_only", "ask"])
 
-            # 3. `config set` atomically updates booleans, ints, floats, strings, JSON arrays, and dotted entity_policies
+            # 3. `config set` atomically updates 3 core settings, booleans, ints, strings, and JSON arrays
             rc, out, err = self._run_cli([
                 "config",
                 "set",
                 "--settings-path",
                 str(settings_path),
-                "entity_policies.ORG=strip",
-                "entity_policies.DATE=allow",
+                "default_engine=tee_or_zdr",
+                "private_files_mode=tee_or_zdr",
+                "mask_third_party_details=false",
+                "schema_exec_alias_columns=false",
                 "sandbox_allow_exec=false",
                 "sandbox_max_turns=12",
                 "sandbox_subagent_max_parallel=5",
-                "strict_file_policy=block_and_notify",
                 'browser_allowed_domains=["example.com","docs.example.org"]',
                 "--json",
             ])
             self.assertEqual(rc, 0, err)
             set_data = json.loads(out)
             self.assertTrue(set_data["ok"])
-            self.assertEqual(set_data["settings"]["entity_policies"]["ORG"], "strip")
-            self.assertEqual(set_data["settings"]["entity_policies"]["DATE"], "allow")
-            self.assertEqual(set_data["settings"]["entity_policies"]["PERSON"], "mask")
+            self.assertEqual(set_data["settings"]["default_engine"], "tee_or_zdr")
+            self.assertEqual(set_data["settings"]["private_files_mode"], "tee_or_zdr")
+            self.assertFalse(set_data["settings"]["mask_third_party_details"])
+            self.assertFalse(set_data["settings"]["schema_exec_alias_columns"])
             self.assertFalse(set_data["settings"]["sandbox_allow_exec"])
             self.assertEqual(set_data["settings"]["sandbox_max_turns"], 12)
             self.assertEqual(set_data["settings"]["sandbox_subagent_max_parallel"], 5)
-            self.assertEqual(set_data["settings"]["strict_file_policy"], "block_and_notify")
             self.assertEqual(
                 set_data["settings"]["browser_allowed_domains"],
                 ["example.com", "docs.example.org"],
@@ -2449,17 +2454,19 @@ class TestConfigCLI(unittest.TestCase):
             # Persisted atomically with 0600 mode
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)
 
-            # 4. Fail-closed rejections: unknown key, invalid enum, invalid int, hard-locked entity floor
+            # 4. Fail-closed rejections: unknown key, invalid/removed enum, invalid int, hard-locked floor
             before_bytes = settings_path.read_bytes()
             for bad_assign in (
                 "unknown_key_xyz=1",
-                "strict_file_policy=not_a_real_policy",
+                "private_files_mode=allow_masked",
+                "sandbox_edit_approval=auto_apply",
+                "sandbox_git_mode=auto_commit",
+                "image_policy_mode=balanced",
                 "sandbox_max_turns=999",
                 "sandbox_subagent_max_parallel=6",
                 "sandbox_subagent_max_parallel=0",
                 "sandbox_allow_exec=not_a_bool",
                 "entity_policies.SECRET=allow",
-                "entity_policies.UNKNOWN_CAT=mask",
                 "local_chat_url=https://evil.example/v1",
                 "missing_equals_sign",
             ):
@@ -2524,7 +2531,7 @@ class TestConfigCLI(unittest.TestCase):
             # Settings remain unchanged after refused reset
             rc, out, _ = self._run_cli(["config", "show", "--settings-path", str(settings_path), "--json"])
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out)["settings"]["entity_policies"]["ORG"], "strip")
+            self.assertFalse(json.loads(out)["settings"]["mask_third_party_details"])
 
             rc_reset, out_reset, err_reset = self._run_cli([
                 "config",
@@ -2537,7 +2544,9 @@ class TestConfigCLI(unittest.TestCase):
             self.assertEqual(rc_reset, 0, err_reset)
             reset_data = json.loads(out_reset)
             self.assertTrue(reset_data["reset"])
-            self.assertEqual(reset_data["settings"]["entity_policies"]["ORG"], "mask")
+            self.assertTrue(reset_data["settings"]["mask_third_party_details"])
+            self.assertEqual(reset_data["settings"]["default_engine"], "frontier_masked")
+            self.assertEqual(reset_data["settings"]["private_files_mode"], "local_only")
             self.assertEqual(reset_data["settings"]["custom_strip_terms"], [])
             self.assertEqual(reset_data["settings"]["mirror_strict_allowlist"], [])
             self.assertEqual(stat.S_IMODE(os.lstat(settings_path).st_mode), 0o600)

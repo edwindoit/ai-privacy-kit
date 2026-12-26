@@ -31,25 +31,30 @@ from gateway.core.control_center import (  # noqa: E402
     ControlCenterStore,
     ControlCenterValidationError,
     DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
+    IRREVERSIBLE_WRITE_ACTIONS,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
-    NORMIE_PRESETS,
     RECOMMENDED_TEE_MODEL,
     RETIRED_CONTROL_CENTER_KEYS,
-    STRICT_FILE_POLICY_METADATA,
+    SENSITIVE_SYSTEM_APPS_BLOCKLIST,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
+    VALID_DEFAULT_ENGINES,
     VALID_DESKTOP_CONTROL_MODES,
-    VALID_NORMIE_PRESETS,
+    VALID_IMAGE_POLICY_MODES,
+    VALID_PRIVATE_FILES_MODES,
     VALID_RECONCILER_REVIEW_MODES,
     VALID_SANDBOX_ACTION_APPROVALS,
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
-    VALID_STRICT_FILE_POLICIES,
     compute_recommendations,
+    is_irreversible_write_action,
+    is_sensitive_system_app,
     probe_local_endpoints,
     resolve_effective_strict_file_policy,
+    validate_execution_lane,
 )
 from gateway.core.telemetry import (  # noqa: E402
     AuditLedger,
@@ -63,8 +68,19 @@ from gateway.core.telemetry import (  # noqa: E402
 
 
 class CanonicalControlCenterSettingsTests(unittest.TestCase):
-    def test_defaults_and_roundtrip_all_nine_canonical_fields(self) -> None:
+    def test_defaults_and_roundtrip_all_canonical_core_fields(self) -> None:
         s = ControlCenterSettings()
+        # 3 Core Settings + Decisions #1-#4 + Execution Lane defaults
+        self.assertEqual(s.default_engine, "frontier_masked")
+        self.assertEqual(s.private_files_mode, "local_only")
+        self.assertTrue(s.mask_third_party_details)
+        self.assertTrue(s.schema_exec_alias_columns)
+        self.assertEqual(s.execution_lane, "masked_mirror")
+        self.assertFalse(s.lockdown)
+        self.assertEqual(s.image_policy_mode, "ask")
+        self.assertEqual(s.browser_interaction_mode, "off")
+        self.assertEqual(s.desktop_control_mode, "off")
+        self.assertEqual(s.desktop_allowed_apps, ())
         self.assertTrue(s.sandbox_prefer_deterministic_tables)
         self.assertTrue(s.sandbox_allow_exec)
         self.assertTrue(s.sandbox_allow_subagents)
@@ -76,16 +92,50 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(s.sandbox_harness_mode, "portable")
         self.assertTrue(s.mirror_auto_onboard_projects)
         self.assertEqual(s.comms_personal_mode, "on_demand")
-        self.assertEqual(s.browser_interaction_mode, "read_only")
-        self.assertEqual(s.desktop_control_mode, "off")
         self.assertEqual(s.sandbox_max_wall_seconds, 900)
-        self.assertEqual(s.strict_file_policy, "auto_local")
         self.assertEqual(s.reconciler_review_mode, "auto")
         self.assertEqual(s.mirror_strict_allowlist, ())
-        self.assertEqual(s.normie_preset, "balanced")
+
+        # Backward-compatible derived @property shims
+        self.assertTrue(s.mirror_exclude_strict)
+        self.assertEqual(s.strict_file_policy, "auto_local")
+        self.assertEqual(s.default_preset, "safe-frontier")
+        self.assertEqual(s.preferred_privacy_option, "masked_frontier")
+        self.assertFalse(s.openweight_zdr_enabled)
+        self.assertEqual(s.posture, "balanced")
+        # Decision #1: PERSON/ORG/EMAIL/PHONE/LOC masked, DATE/AMOUNT plain, Hard Floor stripped
+        self.assertEqual(s.entity_policies["PERSON"], "mask")
+        self.assertEqual(s.entity_policies["ORG"], "mask")
+        self.assertEqual(s.entity_policies["EMAIL"], "mask")
+        self.assertEqual(s.entity_policies["PHONE"], "mask")
+        self.assertEqual(s.entity_policies["LOC"], "mask")
+        self.assertEqual(s.entity_policies["DATE"], "allow")
+        self.assertEqual(s.entity_policies["AMOUNT"], "allow")
+        for locked in HARD_LOCKED_STRIP_ENTITIES:
+            self.assertEqual(s.entity_policies[locked], "strip")
+
+        # Decision #1 build_airlock_config()
+        ac_on = s.build_airlock_config()
+        self.assertTrue(ac_on.hard_redact_secrets)
+        self.assertEqual(set(ac_on.disabled_mask_labels), {"DATE", "AMOUNT"})
+        s_off = s.apply_patch({"mask_third_party_details": False})
+        ac_off = s_off.build_airlock_config()
+        self.assertTrue(ac_off.hard_redact_secrets)
+        self.assertEqual(
+            set(ac_off.disabled_mask_labels),
+            {"PERSON", "ORG", "EMAIL", "PHONE", "LOC", "DATE", "AMOUNT"},
+        )
+        for locked in HARD_LOCKED_STRIP_ENTITIES:
+            self.assertEqual(s_off.entity_policies[locked], "strip")
 
         d = s.to_dict()
         restored = ControlCenterSettings.from_dict(d)
+        self.assertEqual(restored.default_engine, s.default_engine)
+        self.assertEqual(restored.private_files_mode, s.private_files_mode)
+        self.assertEqual(restored.mask_third_party_details, s.mask_third_party_details)
+        self.assertEqual(restored.schema_exec_alias_columns, s.schema_exec_alias_columns)
+        self.assertEqual(restored.execution_lane, s.execution_lane)
+        self.assertEqual(restored.image_policy_mode, s.image_policy_mode)
         self.assertEqual(restored.sandbox_prefer_deterministic_tables, s.sandbox_prefer_deterministic_tables)
         self.assertEqual(restored.sandbox_allow_exec, s.sandbox_allow_exec)
         self.assertEqual(restored.sandbox_allow_subagents, s.sandbox_allow_subagents)
@@ -96,37 +146,83 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         self.assertEqual(restored.sandbox_harness_mode, "portable")
         self.assertEqual(restored.mirror_auto_onboard_projects, s.mirror_auto_onboard_projects)
         self.assertEqual(restored.comms_personal_mode, s.comms_personal_mode)
-        self.assertEqual(restored.browser_interaction_mode, s.browser_interaction_mode)
-        self.assertEqual(restored.desktop_control_mode, s.desktop_control_mode)
+        self.assertEqual(restored.browser_interaction_mode, "off")
+        self.assertEqual(restored.desktop_control_mode, "off")
         self.assertEqual(restored.sandbox_max_wall_seconds, 900)
         self.assertEqual(restored.strict_file_policy, "auto_local")
         self.assertEqual(restored.reconciler_review_mode, "auto")
         self.assertEqual(restored.mirror_strict_allowlist, ())
 
-    def test_backwards_compatibility_with_legacy_settings_json(self) -> None:
+    def test_backwards_compatibility_and_safe_legacy_0600_migration(self) -> None:
+        # Legacy balanced config with removed modes upgrades safely without crashing.
         legacy_payload = {
             "schema_version": "privacy_control_center.v1",
             "posture": "balanced",
             "default_preset": "safe-frontier",
+            "strict_file_policy": "allow_masked",
+            "mirror_exclude_strict": False,
+            "sandbox_edit_approval": "auto_apply",
+            "sandbox_git_mode": "auto_commit",
+            "image_policy_mode": "balanced",
             "sandbox_allow_edits": False,
             "custom_strip_terms": ["ProjectKestrel"],
         }
         loaded = ControlCenterSettings.from_dict(legacy_payload)
+        self.assertEqual(loaded.default_engine, "frontier_masked")
+        # allow_masked / mirror_exclude_strict=False upgrades safely to local_only!
+        self.assertEqual(loaded.private_files_mode, "local_only")
+        self.assertTrue(loaded.mirror_exclude_strict)
+        # auto_apply -> ask, auto_commit -> ask, balanced image -> ask
+        self.assertEqual(loaded.sandbox_edit_approval, "ask")
         self.assertFalse(loaded.sandbox_allow_edits)
-        self.assertEqual(loaded.sandbox_edit_approval, "read_only")
-        self.assertTrue(loaded.sandbox_prefer_deterministic_tables)
-        self.assertTrue(loaded.sandbox_allow_exec)
         self.assertEqual(loaded.sandbox_git_mode, "ask")
-        self.assertEqual(loaded.sandbox_action_approval, "auto_safe")
-        self.assertEqual(loaded.sandbox_harness_mode, "portable")
-        self.assertTrue(loaded.mirror_auto_onboard_projects)
-        self.assertEqual(loaded.comms_personal_mode, "on_demand")
-        self.assertEqual(loaded.browser_interaction_mode, "read_only")
+        self.assertEqual(loaded.image_policy_mode, "ask")
+        self.assertEqual(loaded.browser_interaction_mode, "off")
         self.assertEqual(loaded.desktop_control_mode, "off")
-        self.assertEqual(loaded.sandbox_max_wall_seconds, 900)
-        self.assertEqual(loaded.strict_file_policy, "auto_local")
-        self.assertEqual(loaded.reconciler_review_mode, "auto")
-        self.assertEqual(loaded.mirror_strict_allowlist, ())
+
+        # NEVER silently downgrade local_only / lockdown / local to cloud!
+        for local_legacy in (
+            {"posture": "lockdown"},
+            {"default_preset": "local"},
+            {"preferred_privacy_option": "local_only"},
+            {"preset": "maximum_privacy"},
+            {"normie_preset": "maximum_privacy"},
+        ):
+            mig = ControlCenterSettings.from_dict(local_legacy)
+            self.assertEqual(mig.default_engine, "local_only", local_legacy)
+            self.assertEqual(mig.private_files_mode, "local_only", local_legacy)
+
+        # Preserve strict/local_only image mode during migration (never downgrade to ask!)
+        mig_img = ControlCenterSettings.from_dict({"image_policy_mode": "strict"})
+        self.assertEqual(mig_img.image_policy_mode, "local_only")
+        mig_img2 = ControlCenterSettings.from_dict({"image_policy_mode": "local_only"})
+        self.assertEqual(mig_img2.image_policy_mode, "local_only")
+
+        # Migrate route_zdr + openweight_zdr_enabled=True cleanly to tee_or_zdr, fail-closed when False
+        mig_tee = ControlCenterSettings.from_dict(
+            {"strict_file_policy": "route_zdr", "openweight_zdr_enabled": True}
+        )
+        self.assertEqual(mig_tee.private_files_mode, "tee_or_zdr")
+        self.assertTrue(mig_tee.openweight_zdr_enabled)
+        mig_tee_off = ControlCenterSettings.from_dict(
+            {"strict_file_policy": "route_zdr", "openweight_zdr_enabled": False}
+        )
+        self.assertEqual(mig_tee_off.private_files_mode, "local_only")
+
+        # Strict mode (live API updates) rejects removed unsafe values with ControlCenterValidationError
+        base = ControlCenterSettings()
+        for unsafe_patch in (
+            {"sandbox_edit_approval": "auto_apply"},
+            {"sandbox_git_mode": "auto_commit"},
+            {"sandbox_git_mode": "auto_commit_and_push"},
+            {"strict_file_policy": "allow_masked"},
+            {"private_files_mode": "allow_masked"},
+            {"mirror_exclude_strict": False},
+            {"image_policy_mode": "balanced"},
+            {"image_policy_mode": "permissive"},
+        ):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Must reject {unsafe_patch!r}"):
+                base.apply_patch(unsafe_patch, strict=True)
 
     def test_retired_keys_ignored_on_load_dropped_from_output_and_unknown_still_rejected(self) -> None:
         expected_retired = frozenset({
@@ -235,10 +331,11 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
                 for snap in persisted["history"]:
                     self.assertNotIn(retired_key, snap)
 
-            rolled = store.rollback().to_dict()
-            self.assertEqual(rolled["posture"], "balanced")
+            rolled = store.rollback()
+            self.assertEqual(rolled.default_engine, "frontier_masked")
+            rolled_dict = rolled.to_dict()
             for retired_key in expected_retired:
-                self.assertNotIn(retired_key, rolled)
+                self.assertNotIn(retired_key, rolled_dict)
 
         # 4. probe_local_endpoints probes only local_chat and local_vision (zero 8081/8082 probes)
         probed_urls: list[str] = []
@@ -263,58 +360,43 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_sec!r}"):
                 ControlCenterSettings.from_dict({"sandbox_max_wall_seconds": bad_sec})
 
-        # Valid strict_file_policy values (including explicit route_zdr and ask_case_by_case opt-ins)
-        self.assertEqual(
-            set(VALID_STRICT_FILE_POLICIES),
-            {"auto_local", "block_and_notify", "route_zdr", "ask_case_by_case", "allow_masked"},
-        )
-        self.assertEqual(set(STRICT_FILE_POLICY_METADATA.keys()), set(VALID_STRICT_FILE_POLICIES))
-        self.assertTrue(STRICT_FILE_POLICY_METADATA["route_zdr"]["explicit_opt_in"])
-        self.assertTrue(STRICT_FILE_POLICY_METADATA["ask_case_by_case"]["explicit_opt_in"])
-        for pol in VALID_STRICT_FILE_POLICIES:
-            cfg = ControlCenterSettings.from_dict({"strict_file_policy": pol})
-            self.assertEqual(cfg.strict_file_policy, pol)
-            self.assertEqual(ControlCenterSettings.from_dict(cfg.to_dict()).strict_file_policy, pol)
-        for bad_pol in ("send_raw", "", 42, None, True):
+        # Valid private_files_mode values (Decision #2: only local_only or tee_or_zdr — NO allow_masked)
+        self.assertEqual(VALID_PRIVATE_FILES_MODES, ("local_only", "tee_or_zdr"))
+        self.assertEqual(VALID_DEFAULT_ENGINES, ("local_only", "tee_or_zdr", "frontier_masked"))
+        self.assertEqual(VALID_IMAGE_POLICY_MODES, ("local_only", "ask"))
+        for mode in VALID_PRIVATE_FILES_MODES:
+            cfg = ControlCenterSettings.from_dict({"private_files_mode": mode})
+            self.assertEqual(cfg.private_files_mode, mode)
+            self.assertEqual(ControlCenterSettings.from_dict(cfg.to_dict()).private_files_mode, mode)
+        for bad_pol in ("send_raw", "allow_masked", "", 42, None, True):
             with self.assertRaises(ControlCenterValidationError):
-                ControlCenterSettings.from_dict({"strict_file_policy": bad_pol})
+                ControlCenterSettings.from_dict({"private_files_mode": bad_pol}, strict=True)
 
-        # Lockdown clamps cloud-capable strict_file_policy options -> block_and_notify
-        for cloud_pol in ("allow_masked", "route_zdr", "ask_case_by_case"):
-            locked = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": cloud_pol})
-            self.assertEqual(locked.strict_file_policy, "block_and_notify", cloud_pol)
-        locked_local = ControlCenterSettings.from_dict({"posture": "lockdown", "strict_file_policy": "auto_local"})
-        self.assertEqual(locked_local.strict_file_policy, "auto_local")
-
-        # route_zdr fails closed unless BOTH openweight_zdr_enabled=True AND zdr_upstream_configured=True
-        zdr_off = ControlCenterSettings.from_dict({"strict_file_policy": "route_zdr", "openweight_zdr_enabled": False})
-        self.assertEqual(zdr_off.effective_strict_file_policy(zdr_upstream_configured=True), "block_and_notify")
-        self.assertEqual(resolve_effective_strict_file_policy(zdr_off, zdr_upstream_configured=False), "block_and_notify")
-
-        zdr_on_no_upstream = ControlCenterSettings.from_dict(
-            {"strict_file_policy": "route_zdr", "openweight_zdr_enabled": True, "openweight_zdr_model": "z-ai/glm-5.3"}
+        # Lockdown forces local_only for default_engine, private_files_mode, and image_policy_mode
+        locked = ControlCenterSettings.from_dict(
+            {"lockdown": True, "default_engine": "frontier_masked", "private_files_mode": "tee_or_zdr", "image_policy_mode": "ask"}
         )
-        self.assertEqual(zdr_on_no_upstream.effective_strict_file_policy(zdr_upstream_configured=False), "block_and_notify")
-        self.assertEqual(zdr_on_no_upstream.effective_strict_file_policy(zdr_upstream_configured=True), "route_zdr")
+        self.assertEqual(locked.default_engine, "local_only")
+        self.assertEqual(locked.private_files_mode, "local_only")
+        self.assertEqual(locked.image_policy_mode, "local_only")
+        self.assertEqual(locked.browser_interaction_mode, "off")
+        self.assertEqual(locked.desktop_control_mode, "off")
+        self.assertTrue(locked.mask_third_party_details)
+        self.assertEqual(locked.strict_file_policy, "auto_local")
 
-        # Default ZDR without strict_file_policy="route_zdr" keeps STRICT files local/blocked
-        zdr_default = ControlCenterSettings.from_dict({"openweight_zdr_enabled": True})
-        self.assertEqual(zdr_default.strict_file_policy, "auto_local")
-        self.assertEqual(zdr_default.effective_strict_file_policy(zdr_upstream_configured=True), "auto_local")
+        # tee_or_zdr fails closed to block_and_notify unless zdr_upstream_configured=True
+        tee_cfg = ControlCenterSettings.from_dict({"private_files_mode": "tee_or_zdr"})
+        self.assertEqual(tee_cfg.strict_file_policy, "tee_zdr")
+        self.assertEqual(tee_cfg.effective_strict_file_policy(zdr_upstream_configured=False), "block_and_notify")
+        self.assertEqual(resolve_effective_strict_file_policy(tee_cfg, zdr_upstream_configured=False), "block_and_notify")
+        self.assertEqual(tee_cfg.effective_strict_file_policy(zdr_upstream_configured=True), "tee_zdr")
 
-        # Presets: maximum_privacy & strict default to block_and_notify + always; balanced & full_assistant -> auto_local + auto
-        self.assertEqual(ControlCenterSettings.default_for_preset("maximum_privacy").strict_file_policy, "block_and_notify")
-        self.assertEqual(ControlCenterSettings.default_for_posture("strict").strict_file_policy, "block_and_notify")
-        self.assertEqual(ControlCenterSettings.default_for_preset("balanced").strict_file_policy, "auto_local")
-        self.assertEqual(ControlCenterSettings.default_for_preset("full_assistant").strict_file_policy, "auto_local")
+        # Lockdown defaults
+        self.assertEqual(ControlCenterSettings.default_for_lockdown().private_files_mode, "local_only")
+        self.assertEqual(ControlCenterSettings.default_for_lockdown().reconciler_review_mode, "always")
 
-        # reconciler_review_mode validation, preset defaults, and persistence round-trip
+        # reconciler_review_mode validation and persistence round-trip
         self.assertEqual(VALID_RECONCILER_REVIEW_MODES, ("off", "auto", "always"))
-        self.assertEqual(ControlCenterSettings.default_for_preset("maximum_privacy").reconciler_review_mode, "always")
-        self.assertEqual(ControlCenterSettings.default_for_posture("lockdown").reconciler_review_mode, "always")
-        self.assertEqual(ControlCenterSettings.default_for_posture("strict").reconciler_review_mode, "always")
-        self.assertEqual(ControlCenterSettings.default_for_preset("balanced").reconciler_review_mode, "auto")
-        self.assertEqual(ControlCenterSettings.default_for_preset("full_assistant").reconciler_review_mode, "auto")
         for rec_mode in VALID_RECONCILER_REVIEW_MODES:
             cfg_rec = ControlCenterSettings.from_dict({"reconciler_review_mode": rec_mode})
             self.assertEqual(cfg_rec.reconciler_review_mode, rec_mode)
@@ -325,10 +407,10 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             store_path = Path(td) / "cc-roundtrip.json"
             st1 = ControlCenterStore(path=store_path)
-            st1.update({"reconciler_review_mode": "off", "strict_file_policy": "ask_case_by_case"})
+            st1.update({"reconciler_review_mode": "off", "private_files_mode": "tee_or_zdr"})
             st2 = ControlCenterStore(path=store_path)
             self.assertEqual(st2.get().reconciler_review_mode, "off")
-            self.assertEqual(st2.get().strict_file_policy, "ask_case_by_case")
+            self.assertEqual(st2.get().private_files_mode, "tee_or_zdr")
 
             # Dangling symlink at control_settings_path must fail closed on read (never silently return defaults).
             dangling_path = Path(td) / "dangling-cc.json"
@@ -436,153 +518,214 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
                     trim_store.update({"mirror_strict_allowlist": ["notes/too-small-limit.md"]})
             self.assertEqual(trim_store.get().mirror_strict_allowlist, prev_before_fail)
 
-    def test_sandbox_edit_approval_and_allow_edits_coherence(self) -> None:
-        # Direct construction coherence
+    def test_sandbox_edit_approval_and_allow_edits_invariants(self) -> None:
+        # sandbox_edit_approval ONLY accepts "ask"; read-only is controlled via sandbox_allow_edits=False
         s1 = ControlCenterSettings(sandbox_allow_edits=False)
         self.assertFalse(s1.sandbox_allow_edits)
-        self.assertEqual(s1.sandbox_edit_approval, "read_only")
+        self.assertEqual(s1.sandbox_edit_approval, "ask")
 
-        s2 = ControlCenterSettings(sandbox_edit_approval="read_only")
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(sandbox_edit_approval="auto_apply")  # type: ignore[arg-type]
+
+        s2 = ControlCenterSettings().apply_patch({"sandbox_allow_edits": False})
         self.assertFalse(s2.sandbox_allow_edits)
-        self.assertEqual(s2.sandbox_edit_approval, "read_only")
+        self.assertEqual(s2.sandbox_edit_approval, "ask")
 
-        s3 = ControlCenterSettings(sandbox_edit_approval="auto_apply")
+        s3 = s2.apply_patch({"sandbox_allow_edits": True})
         self.assertTrue(s3.sandbox_allow_edits)
-        self.assertEqual(s3.sandbox_edit_approval, "auto_apply")
+        self.assertEqual(s3.sandbox_edit_approval, "ask")
 
-        # Partial patches keep both fields synchronized
-        s4 = s3.apply_patch({"sandbox_allow_edits": False})
+        # Legacy from_dict (non-strict) migrates read_only -> sandbox_allow_edits=False, ask
+        s4 = ControlCenterSettings.from_dict({"sandbox_edit_approval": "read_only"})
         self.assertFalse(s4.sandbox_allow_edits)
-        self.assertEqual(s4.sandbox_edit_approval, "read_only")
-
-        s5 = s4.apply_patch({"sandbox_allow_edits": True})
-        self.assertTrue(s5.sandbox_allow_edits)
-        self.assertEqual(s5.sandbox_edit_approval, "ask")
-
-        s6 = s4.apply_patch({"sandbox_edit_approval": "auto_apply"})
-        self.assertTrue(s6.sandbox_allow_edits)
-        self.assertEqual(s6.sandbox_edit_approval, "auto_apply")
-
-        # Full-form legacy save toggling only sandbox_allow_edits
-        full_form = s3.to_dict()
-        full_form["sandbox_allow_edits"] = False
-        s7 = ControlCenterSettings.from_dict(full_form, defaults=s3)
-        self.assertFalse(s7.sandbox_allow_edits)
-        self.assertEqual(s7.sandbox_edit_approval, "read_only")
+        self.assertEqual(s4.sandbox_edit_approval, "ask")
 
     def test_validation_rejects_invalid_enum_and_boolean_values(self) -> None:
         bad_patches = [
             {"sandbox_prefer_deterministic_tables": "yes"},
             {"sandbox_allow_exec": 1},
             {"mirror_auto_onboard_projects": "true"},
+            {"schema_exec_alias_columns": "yes"},
+            {"mask_third_party_details": 1},
+            {"default_engine": "gpt_raw"},
+            {"private_files_mode": "allow_masked"},
+            {"execution_lane": "unrestricted_lane"},
             {"sandbox_edit_approval": "yolo"},
+            {"sandbox_edit_approval": "auto_apply"},
             {"sandbox_git_mode": "force_push"},
+            {"sandbox_git_mode": "auto_commit"},
+            {"sandbox_git_mode": "auto_commit_and_push"},
             {"sandbox_action_approval": "allow_all"},
             {"sandbox_harness_mode": "unsafe_direct"},
             {"sandbox_harness_mode": 42},
             {"comms_personal_mode": "always"},
             {"browser_interaction_mode": "unrestricted"},
             {"desktop_control_mode": "full_root"},
-            {"normie_preset": "unknown_preset"},
-            {"normie_preset": 123},
+            {"image_policy_mode": "balanced"},
+            {"image_policy_mode": "permissive"},
         ]
         for patch in bad_patches:
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {patch!r}"):
-                ControlCenterSettings.from_dict(patch)
+                ControlCenterSettings.from_dict(patch, strict=True)
 
         # Every declared enum value is accepted cleanly.
+        for val in VALID_DEFAULT_ENGINES:
+            ControlCenterSettings.from_dict({"default_engine": val}, strict=True)
+        for val in VALID_PRIVATE_FILES_MODES:
+            ControlCenterSettings.from_dict({"private_files_mode": val}, strict=True)
+        for val in VALID_IMAGE_POLICY_MODES:
+            ControlCenterSettings.from_dict({"image_policy_mode": val}, strict=True)
+        for val in EXECUTION_LANES:
+            ControlCenterSettings.from_dict({"execution_lane": val}, strict=True)
         for val in VALID_SANDBOX_EDIT_APPROVALS:
-            ControlCenterSettings.from_dict({"sandbox_edit_approval": val})
+            ControlCenterSettings.from_dict({"sandbox_edit_approval": val}, strict=True)
         for val in VALID_SANDBOX_GIT_MODES:
-            ControlCenterSettings.from_dict({"sandbox_git_mode": val})
+            ControlCenterSettings.from_dict({"sandbox_git_mode": val}, strict=True)
         for val in VALID_SANDBOX_ACTION_APPROVALS:
-            ControlCenterSettings.from_dict({"sandbox_action_approval": val})
+            ControlCenterSettings.from_dict({"sandbox_action_approval": val}, strict=True)
         for val in VALID_SANDBOX_HARNESS_MODES:
-            cfg_h = ControlCenterSettings.from_dict({"sandbox_harness_mode": val})
+            cfg_h = ControlCenterSettings.from_dict({"sandbox_harness_mode": val}, strict=True)
             self.assertEqual(cfg_h.sandbox_harness_mode, val)
-        # Lockdown clamps native_antigravity / auto back to portable (0 cloud bytes)
+        # Lockdown clamps native_antigravity / auto back to portable
         locked_h = ControlCenterSettings.from_dict(
-            {"posture": "lockdown", "sandbox_harness_mode": "native_antigravity"}
+            {"lockdown": True, "sandbox_harness_mode": "native_antigravity"}
         )
         self.assertEqual(locked_h.sandbox_harness_mode, "portable")
         for val in VALID_COMMS_PERSONAL_MODES:
-            ControlCenterSettings.from_dict({"comms_personal_mode": val})
+            ControlCenterSettings.from_dict({"comms_personal_mode": val}, strict=True)
         for val in VALID_BROWSER_INTERACTION_MODES:
-            ControlCenterSettings.from_dict({"browser_interaction_mode": val})
+            ControlCenterSettings.from_dict({"browser_interaction_mode": val}, strict=True)
         for val in VALID_DESKTOP_CONTROL_MODES:
-            ControlCenterSettings.from_dict({"desktop_control_mode": val})
+            ControlCenterSettings.from_dict({"desktop_control_mode": val}, strict=True)
 
-    def test_three_normie_presets_and_legacy_preset_aliases_keep_safety_floor(self) -> None:
-        self.assertEqual(VALID_NORMIE_PRESETS, ("maximum_privacy", "balanced", "full_assistant"))
-        self.assertEqual(set(NORMIE_PRESETS.keys()), set(VALID_NORMIE_PRESETS))
+    def test_three_execution_lanes_and_sensitive_app_blocklist(self) -> None:
+        self.assertEqual(EXECUTION_LANES, ("masked_mirror", "local_hands", "single_target_cloud"))
+        self.assertTrue(
+            {"terminal", "iterm", "iterm2", "warp", "alacritty", "kitty", "finder", "bitwarden", "1password", "keychain access", "passwords", "system settings", "obsidian", "activity monitor", "disk utility", "console"}.issubset(
+                SENSITIVE_SYSTEM_APPS_BLOCKLIST
+            )
+        )
+        self.assertEqual(IRREVERSIBLE_WRITE_ACTIONS, frozenset({"pay", "send", "submit", "delete", "upload"}))
 
-        max_priv = ControlCenterSettings.default_for_preset("maximum_privacy")
-        self.assertEqual(max_priv.posture, "lockdown")
-        self.assertEqual(max_priv.normie_preset, "maximum_privacy")
-        self.assertEqual(max_priv.default_preset, Preset.LOCAL.value)
-        self.assertFalse(max_priv.sandbox_allow_exec)
-        self.assertFalse(max_priv.sandbox_allow_subagents)
-        self.assertFalse(max_priv.sandbox_allow_edits)
-        self.assertEqual(max_priv.sandbox_edit_approval, "read_only")
-        self.assertEqual(max_priv.sandbox_git_mode, "off")
-        self.assertEqual(max_priv.comms_personal_mode, "off")
-        self.assertEqual(max_priv.browser_interaction_mode, "off")
-        self.assertEqual(max_priv.desktop_control_mode, "off")
+        # Case-insensitive, .app stripped, bundle-id checked
+        for blocked_app in (
+            "Terminal",
+            "Terminal.app",
+            "com.apple.Terminal",
+            "iTerm2.app",
+            "Warp",
+            "Bitwarden.app",
+            "1Password",
+            "Keychain Access",
+            "System Settings.app",
+            "Obsidian",
+            "Activity Monitor",
+            "Disk Utility",
+            "Console",
+        ):
+            self.assertTrue(is_sensitive_system_app(blocked_app), blocked_app)
+        self.assertFalse(is_sensitive_system_app("Calculator"))
+        self.assertFalse(is_sensitive_system_app("Notion"))
 
-        bal = ControlCenterSettings.default_for_preset("balanced")
-        self.assertEqual(bal.posture, "balanced")
-        self.assertEqual(bal.normie_preset, "balanced")
-        self.assertTrue(bal.sandbox_allow_exec)
-        self.assertTrue(bal.sandbox_allow_subagents)
-        self.assertEqual(bal.sandbox_subagent_max_parallel, 3)
-        self.assertEqual(bal.sandbox_edit_approval, "ask")
-        self.assertEqual(bal.sandbox_git_mode, "ask")
-        self.assertEqual(bal.browser_interaction_mode, "read_only")
-        self.assertEqual(bal.desktop_control_mode, "off")
+        for write_act in ("pay", "send", "submit", "delete", "upload", "Click Submit Invoice", "Upload receipt"):
+            self.assertTrue(is_irreversible_write_action(write_act), write_act)
+        self.assertFalse(is_irreversible_write_action("scroll_down"))
 
-        full_a = ControlCenterSettings.default_for_preset("full_assistant")
-        conv = ControlCenterSettings.default_for_preset("convenience")
-        self.assertEqual(full_a.posture, "fast")
-        self.assertEqual(conv.posture, "fast")
-        self.assertEqual(full_a.normie_preset, "full_assistant")
-        self.assertEqual(full_a.sandbox_edit_approval, "auto_apply")
-        self.assertTrue(full_a.sandbox_allow_subagents)
-        self.assertEqual(full_a.sandbox_subagent_max_parallel, 3)
-        self.assertEqual(full_a.sandbox_git_mode, "auto_commit")
-        self.assertEqual(full_a.browser_interaction_mode, "interactive_confirm")
-        self.assertEqual(full_a.desktop_control_mode, "interactive_confirm")
-        self.assertEqual(conv.sandbox_edit_approval, "auto_apply")
+        # Lane 1 (masked_mirror): hard-blocks web_browse and desktop_act when a mirror is mounted
+        lane1 = ControlCenterSettings(
+            execution_lane="masked_mirror",
+            browser_interaction_mode="read_only",
+            desktop_control_mode="inspect",
+        )
+        d_browse = validate_execution_lane(lane1, tool="web_browse", has_mounted_mirror=True)
+        self.assertFalse(d_browse.allowed)
+        self.assertEqual(d_browse.reason_code, "lane_1_blocks_browser_desktop")
+        self.assertEqual(d_browse.handoff_tool, "propose_action")
 
-        strict_p = ControlCenterSettings.default_for_preset("strict")
-        self.assertEqual(strict_p.posture, "strict")
-        self.assertEqual(strict_p.comms_personal_mode, "ask_first")
-        self.assertEqual(strict_p.sandbox_action_approval, "ask_always")
+        d_desk = validate_execution_lane(lane1, tool="desktop_act", has_mounted_mirror=True)
+        self.assertFalse(d_desk.allowed)
+        self.assertEqual(d_desk.reason_code, "lane_1_blocks_browser_desktop")
+        self.assertEqual(d_desk.handoff_tool, "propose_action")
 
-        # Hard safety floor remains permanently locked to strip across all presets!
-        for cfg in (max_priv, bal, full_a, conv, strict_p):
-            for locked in HARD_LOCKED_STRIP_ENTITIES:
-                self.assertEqual(cfg.entity_policies[locked], "strip")
+        d_search = validate_execution_lane(lane1, tool="web_search", has_mounted_mirror=True)
+        self.assertTrue(d_search.allowed)
 
-        # Applying normie_preset via ControlCenterStore persists cleanly at 0600.
+        # Lane 2 (local_hands): local by default; optional TEE fallback requires hard SpendGuard cap; confirms writes
+        lane2 = ControlCenterSettings(
+            execution_lane="local_hands",
+            browser_interaction_mode="interactive_confirm",
+            desktop_control_mode="interactive_confirm",
+            desktop_allowed_apps=("Calculator",),
+        )
+        self.assertTrue(validate_execution_lane(lane2, tool="desktop_act", target_app="Calculator").allowed)
+        d_tee_nocap = validate_execution_lane(
+            lane2, tool="web_browse", is_tee_fallback=True, spend_guard_configured=False
+        )
+        self.assertFalse(d_tee_nocap.allowed)
+        self.assertEqual(d_tee_nocap.reason_code, "lane_2_requires_spend_guard")
+        self.assertTrue(
+            validate_execution_lane(
+                lane2, tool="web_browse", is_tee_fallback=True, spend_guard_configured=True
+            ).allowed
+        )
+        d_write = validate_execution_lane(
+            lane2, tool="desktop_act", target_app="Calculator", action_kind="pay"
+        )
+        self.assertFalse(d_write.allowed)
+        self.assertTrue(d_write.requires_confirmation)
+
+        # Lane 3 (single_target_cloud): forbids mounted mirror, requires target allowlist, hard-blocks sensitive apps
+        lane3_empty = ControlCenterSettings(execution_lane="single_target_cloud")
+        d_mirror = validate_execution_lane(lane3_empty, tool="web_browse", has_mounted_mirror=True)
+        self.assertFalse(d_mirror.allowed)
+        self.assertEqual(d_mirror.reason_code, "lane_3_forbids_mirror_mount")
+
+        d_notarget = validate_execution_lane(lane3_empty, tool="web_browse", has_mounted_mirror=False)
+        self.assertFalse(d_notarget.allowed)
+        self.assertEqual(d_notarget.reason_code, "lane_3_requires_explicit_target")
+
+        # Even if Terminal or Bitwarden is explicitly put into desktop_allowed_apps, Lane 3 hard-blocks it!
+        lane3_bad_app = ControlCenterSettings(
+            execution_lane="single_target_cloud",
+            desktop_control_mode="interactive_confirm",
+            desktop_allowed_apps=("Terminal", "Bitwarden.app", "Calculator"),
+        )
+        for blocked in ("Terminal", "Bitwarden.app", "com.apple.Terminal"):
+            d_blk = validate_execution_lane(
+                lane3_bad_app, tool="desktop_act", has_mounted_mirror=False, target_app=blocked
+            )
+            self.assertFalse(d_blk.allowed, blocked)
+            self.assertEqual(d_blk.reason_code, "lane_3_sensitive_app_blocked")
+
+        # Allowed non-sensitive app works for multi-step reads/edits, still confirms irreversible writes
+        d_l3_ok = validate_execution_lane(
+            lane3_bad_app, tool="desktop_act", has_mounted_mirror=False, target_app="Calculator", action_kind="click"
+        )
+        self.assertTrue(d_l3_ok.allowed)
+        self.assertFalse(d_l3_ok.requires_confirmation)
+        d_l3_write = validate_execution_lane(
+            lane3_bad_app, tool="desktop_act", has_mounted_mirror=False, target_app="Calculator", action_kind="upload"
+        )
+        self.assertFalse(d_l3_write.allowed)
+        self.assertTrue(d_l3_write.requires_confirmation)
+
+        # Persisting 0600 settings with desktop_allowed_apps and execution_lane works cleanly
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "settings.json"
             store = ControlCenterStore(p)
             updated = store.update(
                 {
-                    "normie_preset": "full_assistant",
-                    "sandbox_git_mode": "auto_commit_and_push",
-                    "sandbox_harness_mode": "auto",
+                    "execution_lane": "single_target_cloud",
+                    "browser_allowed_domains": ["example.com"],
+                    "desktop_allowed_apps": ["Calculator"],
+                    "schema_exec_alias_columns": False,
                 }
             )
-            self.assertEqual(updated.sandbox_git_mode, "auto_commit_and_push")
-            self.assertEqual(updated.sandbox_harness_mode, "auto")
-            self.assertEqual(updated.browser_interaction_mode, "interactive_confirm")
+            self.assertEqual(updated.execution_lane, "single_target_cloud")
+            self.assertEqual(updated.browser_allowed_domains, ("example.com",))
+            self.assertEqual(updated.desktop_allowed_apps, ("Calculator",))
+            self.assertFalse(updated.schema_exec_alias_columns)
             self.assertEqual(stat.S_IMODE(os.lstat(p).st_mode), 0o600)
-
-            reloaded = ControlCenterStore(p).get()
-            self.assertEqual(reloaded.sandbox_git_mode, "auto_commit_and_push")
-            self.assertEqual(reloaded.sandbox_harness_mode, "auto")
-            self.assertEqual(reloaded.desktop_control_mode, "interactive_confirm")
 
     def test_subagent_policy_controls_validation_and_lockdown_clamping(self) -> None:
         self.assertEqual(DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL, 3)
@@ -610,15 +753,13 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             with self.assertRaises(ControlCenterValidationError, msg=f"Should reject {bad_max!r}"):
                 ControlCenterSettings.from_dict({"sandbox_subagent_max_parallel": bad_max})
 
-        # Lockdown / maximum_privacy forces sandbox_allow_subagents=False even if form passes True
+        # Lockdown forces sandbox_allow_subagents=False even if form passes True
         locked_override = ControlCenterSettings.from_dict(
-            {"posture": "lockdown", "sandbox_allow_subagents": True}
+            {"lockdown": True, "sandbox_allow_subagents": True}
         )
         self.assertFalse(locked_override.sandbox_allow_subagents)
-        self.assertFalse(ControlCenterSettings.default_for_preset("maximum_privacy").sandbox_allow_subagents)
-        self.assertFalse(ControlCenterSettings.default_for_posture("lockdown").sandbox_allow_subagents)
-        self.assertTrue(ControlCenterSettings.default_for_preset("balanced").sandbox_allow_subagents)
-        self.assertTrue(ControlCenterSettings.default_for_preset("full_assistant").sandbox_allow_subagents)
+        self.assertFalse(ControlCenterSettings.default_for_lockdown().sandbox_allow_subagents)
+        self.assertTrue(ControlCenterSettings().sandbox_allow_subagents)
 
     def test_compute_recommendations_actionable_now_to_upgrade_and_plain_terms(self) -> None:
         import re
@@ -626,7 +767,8 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         retired_re = re.compile(
             r"airlock|control center|reconciler|hard safety floor|always stripped|name scorer|"
             r"clean room|masked sandbox|privacy mcp|sidecar|mirror diff|staged proposal|egress|"
-            r"re-?hydrat|\b(?:your|the|this|own) gateway\b|STRICT (?:notes?|work|routing|files?)",
+            r"re-?hydrat|\b(?:your|the|this|own) gateway\b|STRICT (?:notes?|work|routing|files?)|"
+            r"0 bytes out|0 cloud bytes",
             re.I,
         )
         noisy_analytics = {
@@ -634,10 +776,10 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
             "block_reasons": [{"code": "outbound_leak_blocked", "count": 7}],
         }
 
-        # 1. Obscure math tips & passive historical log counters are NOT emitted
+        # 1. Clean default settings emit all_checks_healthy with zero jargon
         s_clean = ControlCenterSettings(
             custom_strip_terms=("ProjectKestrel",),
-            strict_file_policy="auto_local",
+            private_files_mode="local_only",
             reconciler_review_mode="auto",
             mirror_auto_onboard_projects=True,
             sandbox_allow_subagents=True,
@@ -645,19 +787,10 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         recs_clean = compute_recommendations(noisy_analytics, s_clean)
         clean_ids = {r["id"] for r in recs_clean}
         self.assertEqual(clean_ids, {"all_checks_healthy"})
-        for forbidden_id in (
-            "tighten_strict_pruning",
-            "enable_confirm_gate_after_leaks",
-            "review_leak_blocks",
-            "leak_guard_stopped",
-        ):
-            self.assertNotIn(forbidden_id, clean_ids)
 
-        # 2. Private Files paused on disabled ZDR + off toggles
+        # 2. Off toggles trigger actionable upgrades with valid patches and zero retired jargon
         s_needs_upgrades = ControlCenterSettings(
-            posture="balanced",
-            strict_file_policy="route_zdr",
-            openweight_zdr_enabled=False,
+            mask_third_party_details=False,
             reconciler_review_mode="off",
             sandbox_allow_edits=True,
             mirror_auto_onboard_projects=False,
@@ -668,16 +801,14 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
         by_id = {r["id"]: r for r in recs}
 
         expected_ids = {
-            "strict_route_zdr_disabled",
+            "re_enable_direct_pii_masking",
             "enable_local_review_checker",
             "enable_auto_masked_mirrors",
             "enable_readonly_subagents",
             "add_custom_strip_terms",
         }
         self.assertTrue(expected_ids.issubset(by_id.keys()), by_id.keys())
-        self.assertNotIn("prefer_typed_token_mode", by_id)
 
-        # Check backward-compatible keys, Now -> With this upgrade format, stage hint, valid patches, zero jargon
         required_keys = {"id", "severity", "category", "title", "detail", "impact", "action_label", "patch", "stage"}
         for rec in recs:
             self.assertTrue(required_keys.issubset(rec.keys()), rec)
@@ -688,39 +819,16 @@ class CanonicalControlCenterSettingsTests(unittest.TestCase):
                 if val:
                     self.assertNotRegex(val, retired_re, f"{rec['id']}.{txt_key} matched retired jargon: {val}")
             if rec["patch"] is not None:
-                patched = s_needs_upgrades.apply_patch(rec["patch"])
+                patched = s_needs_upgrades.apply_patch(rec["patch"], strict=True)
                 self.assertIsInstance(patched, ControlCenterSettings)
 
-        self.assertEqual(by_id["strict_route_zdr_disabled"]["patch"], {"strict_file_policy": "auto_local"})
+        self.assertEqual(by_id["re_enable_direct_pii_masking"]["patch"], {"mask_third_party_details": True})
         self.assertEqual(by_id["enable_local_review_checker"]["patch"], {"reconciler_review_mode": "auto"})
         self.assertEqual(by_id["enable_auto_masked_mirrors"]["patch"], {"mirror_auto_onboard_projects": True})
         self.assertEqual(by_id["enable_readonly_subagents"]["patch"], {"sandbox_allow_subagents": True})
 
-        # 3. Private Files blocked completely -> suggests Local LLM (0 cloud bytes)
-        s_block_strict = ControlCenterSettings(
-            strict_file_policy="block_and_notify",
-            custom_strip_terms=("ProjectKestrel",),
-        )
-        recs_block = compute_recommendations({}, s_block_strict)
-        by_id_block = {r["id"]: r for r in recs_block}
-        self.assertIn("strict_files_use_local_llm", by_id_block)
-        self.assertEqual(by_id_block["strict_files_use_local_llm"]["patch"], {"strict_file_policy": "auto_local"})
-        self.assertIn("Local LLM (0 cloud bytes)", by_id_block["strict_files_use_local_llm"]["detail"])
-
-        # 3b. When local_chat_url is empty, strict_files_use_local_llm sets patch=None (opens config instead of blind switch)
-        s_block_strict_no_local = ControlCenterSettings(
-            strict_file_policy="block_and_notify",
-            local_chat_url="",
-            custom_strip_terms=("ProjectKestrel",),
-        )
-        recs_block_no_local = compute_recommendations({}, s_block_strict_no_local)
-        by_id_block_no_local = {r["id"]: r for r in recs_block_no_local}
-        self.assertIn("strict_files_use_local_llm", by_id_block_no_local)
-        self.assertIsNone(by_id_block_no_local["strict_files_use_local_llm"]["patch"])
-        self.assertIn("connect a Local LLM (0 cloud bytes)", by_id_block_no_local["strict_files_use_local_llm"]["detail"])
-
-        # 4. Lockdown does NOT suggest turning on Auto Masked Mirrors or Subagents
-        s_lockdown = ControlCenterSettings.default_for_posture("lockdown")
+        # 3. Lockdown does NOT suggest turning on Auto Masked Mirrors or Subagents
+        s_lockdown = ControlCenterSettings.default_for_lockdown()
         recs_lock = compute_recommendations({}, s_lockdown)
         lock_ids = {r["id"] for r in recs_lock}
         self.assertNotIn("enable_auto_masked_mirrors", lock_ids)
@@ -928,13 +1036,13 @@ class LocalShieldEventLogTests(unittest.TestCase):
         )
         self.assertFalse(patched.gliner_auto_learn_enabled)
 
-        # Round-trip through to_dict/from_dict and posture change preservation
+        # Round-trip through to_dict/from_dict and lockdown preservation
         rebuilt = ControlCenterSettings.from_dict(patched.to_dict())
         self.assertEqual(rebuilt.mirror_strict_additions, patched.mirror_strict_additions)
         self.assertFalse(rebuilt.gliner_auto_learn_enabled)
-        strict_posture = ControlCenterSettings.default_for_posture("strict", base=patched)
-        self.assertEqual(strict_posture.mirror_strict_additions, patched.mirror_strict_additions)
-        self.assertFalse(strict_posture.gliner_auto_learn_enabled)
+        lockdown_s = ControlCenterSettings.default_for_lockdown(base=patched)
+        self.assertEqual(lockdown_s.mirror_strict_additions, patched.mirror_strict_additions)
+        self.assertFalse(lockdown_s.gliner_auto_learn_enabled)
 
         # Validation rejects unsafe patterns and non-bool gliner_auto_learn_enabled
         for bad_pat in (
@@ -981,7 +1089,7 @@ class LocalShieldEventLogTests(unittest.TestCase):
     def test_pseudonym_encryption_settings_persistence_and_factual_advisor(self) -> None:
         from gateway.core.control_center import (  # noqa: PLC0415
             DEFAULT_ADVISOR_BENCHMARKS,
-            THREE_OPTION_TIERS,
+            DEFAULT_ENGINE_OPTIONS,
             run_ab_comparison,
         )
 
@@ -995,15 +1103,9 @@ class LocalShieldEventLogTests(unittest.TestCase):
         rebuilt = ControlCenterSettings.from_dict(patched.to_dict())
         self.assertTrue(rebuilt.encrypt_pseudonym_maps)
 
-        # Posture switches preserve encrypt_pseudonym_maps
-        strict_s = ControlCenterSettings.default_for_posture("strict", base=patched)
-        self.assertTrue(strict_s.encrypt_pseudonym_maps)
-
-        lockdown_s = ControlCenterSettings.default_for_posture("lockdown", base=patched)
+        # Lockdown preserves encrypt_pseudonym_maps
+        lockdown_s = ControlCenterSettings.default_for_lockdown(base=patched)
         self.assertTrue(lockdown_s.encrypt_pseudonym_maps)
-
-        fast_s = ControlCenterSettings.default_for_posture("fast", base=strict_s)
-        self.assertTrue(fast_s.encrypt_pseudonym_maps)
 
         # Strict validation rejects non-bools
         for bad_bool in ("true", "false", 0, 1, None, []):
@@ -1027,25 +1129,26 @@ class LocalShieldEventLogTests(unittest.TestCase):
 
             # P1 #1: reset() and rollback() preserve encrypt_pseudonym_maps atomically
             # without creating extra history drift or desyncing on-disk .enc/.json stores.
-            store.update({"sandbox_max_turns": 10, "posture": "fast"})
+            store.update({"sandbox_max_turns": 10, "default_engine": "tee_or_zdr"})
             self.assertTrue(store.get().encrypt_pseudonym_maps)
             self.assertEqual(store.get().sandbox_max_turns, 10)
-            self.assertEqual(store.get().posture, "fast")
+            self.assertEqual(store.get().default_engine, "tee_or_zdr")
 
             rolled1 = store.rollback()
             self.assertTrue(rolled1.encrypt_pseudonym_maps)
-            self.assertEqual(rolled1.posture, "balanced")
+            self.assertEqual(rolled1.default_engine, "frontier_masked")
 
             # Rolling back across the snapshot where encrypt_pseudonym_maps was False STILL keeps True
             rolled2 = store.rollback()
             self.assertTrue(rolled2.encrypt_pseudonym_maps)
 
             # Reset restores defaults while preserving encrypt_pseudonym_maps=True (no extra history entry)
-            store.update({"posture": "lockdown"})
+            store.update({"lockdown": True})
             hist_before_reset = store.history_count()
             after_reset = store.reset()
             self.assertTrue(after_reset.encrypt_pseudonym_maps)
-            self.assertEqual(after_reset.posture, "balanced")
+            self.assertFalse(after_reset.lockdown)
+            self.assertEqual(after_reset.default_engine, "frontier_masked")
             self.assertEqual(store.history_count(), min(hist_before_reset + 1, 10))
             self.assertTrue(ControlCenterStore(path=cfg_path).get().encrypt_pseudonym_maps)
 
@@ -1055,15 +1158,15 @@ class LocalShieldEventLogTests(unittest.TestCase):
             after_rb_false = store.rollback()
             self.assertFalse(after_rb_false.encrypt_pseudonym_maps)
 
-        # Factual privacy labels only (zero synthetic X/10 privacy scores or star ratings)
-        for card in THREE_OPTION_TIERS:
+        # Factual privacy labels only (zero synthetic X/10 privacy scores or star ratings, zero "0 bytes out")
+        for card in DEFAULT_ENGINE_OPTIONS:
             self.assertNotIn("privacy_grade", card)
             self.assertIn("privacy_label", card)
-            self.assertNotRegex(card["privacy_label"], r"/10|[★☆]")
+            self.assertNotRegex(card["privacy_label"], r"/10|[★☆]|0 bytes out|0 cloud bytes")
         for row in DEFAULT_ADVISOR_BENCHMARKS:
-            for col in ("local", "openweight_zdr", "masked_frontier"):
-                self.assertNotRegex(row[col], r"/10|[★☆]")
-        ab = run_ab_comparison(base, ControlCenterSettings.default_for_posture("lockdown"))
+            for col in ("local", "tee_or_zdr", "frontier_masked"):
+                self.assertNotRegex(row[col], r"/10|[★☆]|0 bytes out|0 cloud bytes")
+        ab = run_ab_comparison(base, ControlCenterSettings.default_for_lockdown())
         for side in (ab["a"], ab["b"]):
             self.assertNotIn("privacy_score", side)
             self.assertNotIn("utility_score", side)

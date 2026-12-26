@@ -261,14 +261,20 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         handlers = PrivacyMcpHandlers(settings_provider=lambda: state["settings"])
 
         bal_names = {t["name"] for t in handlers.list_tools()}
+        # Optional Local Add-ons (browser & desktop) are off by default!
         self.assertEqual(
             bal_names,
-            set(PRIVACY_MCP_TOOL_NAMES) - {"desktop_act"},
+            set(PRIVACY_MCP_TOOL_NAMES) - {"web_browse", "desktop_act"},
         )
 
-        # Enable desktop inspect mode -> desktop_act appears with inspect-only enum
-        state["settings"] = ControlCenterSettings(desktop_control_mode="inspect")
+        # Enable browser + desktop inspect mode in Lane 2 (local_hands) -> both appear cleanly
+        state["settings"] = ControlCenterSettings(
+            execution_lane="local_hands",
+            browser_interaction_mode="read_only",
+            desktop_control_mode="inspect",
+        )
         desk_tools = {t["name"]: t for t in handlers.list_tools()}
+        self.assertIn("web_browse", desk_tools)
         self.assertIn("desktop_act", desk_tools)
         self.assertEqual(desk_tools["desktop_act"]["inputSchema"]["properties"]["action"]["enum"], ["inspect"])
 
@@ -278,7 +284,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertEqual(work_only_tools["search_comms"]["inputSchema"]["properties"]["scope"]["enum"], ["work"])
 
         # Lockdown hides ALL cloud-exposed MCP tools (including search_comms, analyze_table, propose_action, read_image)
-        state["settings"] = ControlCenterSettings.default_for_preset("maximum_privacy")
+        state["settings"] = ControlCenterSettings.default_for_lockdown()
         lock_tools = {t["name"]: t for t in handlers.list_tools()}
         for hidden in (
             "search_comms",
@@ -823,9 +829,9 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             "requires_confirmation",
         )
 
-        # 2. sandbox_git_mode="off" disables git actions fail-closed
+        # 2. sandbox_git_mode="disabled" disables git actions fail-closed
         h_git_off = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(sandbox_action_approval="auto_safe", sandbox_git_mode="off"),
+            settings=ControlCenterSettings(sandbox_action_approval="auto_safe", sandbox_git_mode="disabled"),
             action_executor_fn=fake_exec,
         )
         self.assertEqual(
@@ -833,16 +839,17 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             "disabled_by_policy",
         )
 
-        # 3. sandbox_git_mode="auto_commit_and_push" allows non-force push, STILL blocks --force!
-        h_git_push = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(sandbox_action_approval="auto_safe", sandbox_git_mode="auto_commit_and_push"),
+        # 3. sandbox_git_mode="ask" ALWAYS requires confirmation for both normal and force git_push!
+        h_git_ask = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(sandbox_action_approval="auto_safe", sandbox_git_mode="ask"),
             action_executor_fn=fake_exec,
         )
-        self.assertTrue(
-            h_git_push.call_tool("propose_action", {"kind": "git_push", "title": "Push main", "command_preview": "git push origin main"}).ok
+        self.assertEqual(
+            h_git_ask.call_tool("propose_action", {"kind": "git_push", "title": "Push main", "command_preview": "git push origin main"}).error_code,
+            "requires_confirmation",
         )
         self.assertEqual(
-            h_git_push.call_tool("propose_action", {"kind": "git_push", "title": "Force push", "command_preview": "git push --force"}).error_code,
+            h_git_ask.call_tool("propose_action", {"kind": "git_push", "title": "Force push", "command_preview": "git push --force"}).error_code,
             "requires_confirmation",
         )
 
@@ -906,7 +913,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             )
             # Non-allowlisted STRICT IBAN OCR text fails closed (0 text and 0 pixels sent)!
             handlers_default = PrivacyMcpHandlers(
-                settings=ControlCenterSettings(image_policy_mode="balanced"),
+                settings=ControlCenterSettings(image_policy_mode="ask"),
                 workspaces=[cfg],
                 vision_reader=v_reader,
             )
@@ -923,7 +930,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             # Explicitly allowlisted non-secret receipt masks PII, strips IBAN, and sends 0 raw pixels!
             handlers = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(
-                    image_policy_mode="balanced",
+                    image_policy_mode="ask",
                     mirror_strict_allowlist=("assets/receipt_*.png",),
                 ),
                 workspaces=[cfg],
@@ -960,9 +967,8 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 VisionReaderConfig(policy_mode="strict", endpoints=(), enable_ocr_fallback=False)
             )
             for mode, expected_code in (
-                ("strict", "disabled_by_policy"),
-                ("balanced", "requires_confirmation"),
-                ("permissive", "disabled_by_policy"),
+                ("local_only", "disabled_by_policy"),
+                ("ask", "requires_confirmation"),
             ):
                 h_m = PrivacyMcpHandlers(
                     settings=ControlCenterSettings(image_policy_mode=mode),
@@ -1165,7 +1171,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         cal_calls: list[Any] = []
         thr_calls: list[Any] = []
         h_lock = PrivacyMcpHandlers(
-            settings=ControlCenterSettings.default_for_preset("maximum_privacy"),
+            settings=ControlCenterSettings.default_for_lockdown(),
             calendar_fn=lambda days=7, query="": cal_calls.append((days, query)) or [],
             thread_search_fn=lambda q, k: thr_calls.append((q, k)) or [],
         )
@@ -1269,10 +1275,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         self.assertEqual(r_dis.error_code, "disabled_by_policy")
         self.assertEqual(exec_calls, [])
 
-        # 2. Local-only lockdown (maximum_privacy AND default_preset='local' even if sandbox_allow_exec=True)
+        # 2. Local-only lockdown (default_for_lockdown AND default_engine='local_only' even if sandbox_allow_exec=True)
         for lock_settings in (
-            ControlCenterSettings.default_for_preset("maximum_privacy"),
-            ControlCenterSettings(default_preset="local", sandbox_allow_exec=True, sandbox_edit_approval="ask"),
+            ControlCenterSettings.default_for_lockdown(),
+            ControlCenterSettings(default_engine="local_only", sandbox_allow_exec=True, sandbox_allow_edits=True),
         ):
             h_lock = PrivacyMcpHandlers(settings=lock_settings, sandbox_exec_fn=fake_exec)
             self.assertNotIn("sandbox_exec", {t["name"] for t in h_lock.list_tools()})
@@ -1281,9 +1287,9 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             self.assertEqual(r_lock.error_code, "disabled_by_policy")
         self.assertEqual(exec_calls, [])
 
-        # 3. sandbox_edit_approval="read_only" hides tool and refuses with read_only_mode
+        # 3. sandbox_allow_edits=False hides tool and refuses with read_only_mode
         h_ro_setting = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_edit_approval="read_only"),
+            settings=ControlCenterSettings(sandbox_allow_exec=True, sandbox_allow_edits=False),
             sandbox_exec_fn=fake_exec,
         )
         self.assertNotIn("sandbox_exec", {t["name"] for t in h_ro_setting.list_tools()})
@@ -2177,7 +2183,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             # Even with aggressive mirror_strict_allowlist trying to unlock Secrets/*, hard-locked secrets stay blocked!
             handlers = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(
-                    image_policy_mode="balanced",
+                    image_policy_mode="ask",
                     mirror_strict_allowlist=("Secrets/*",),
                 ),
                 workspaces=[cfg],
@@ -2385,7 +2391,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                     post_fn=_post,
                 )
                 handlers_nl = PrivacyMcpHandlers(
-                    settings=ControlCenterSettings(image_policy_mode="balanced"),
+                    settings=ControlCenterSettings(image_policy_mode="ask"),
                     workspaces=[cfg],
                     vision_reader=vr,
                 )
@@ -3211,7 +3217,7 @@ class PrivacyMcpSpawnSubagentTests(unittest.TestCase):
 
         # 3. Lockdown / maximum_privacy preset -> hidden from tools/list
         h_lock = PrivacyMcpHandlers(
-            settings=ControlCenterSettings.default_for_preset("maximum_privacy"),
+            settings=ControlCenterSettings.default_for_lockdown(),
             spawn_subagent_fn=fake_spawn,
         )
         self.assertNotIn("spawn_subagent", {t["name"] for t in h_lock.list_tools()})
@@ -4118,7 +4124,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         v_reader = self._make_vision_reader("Whiteboard notes")
         # 1. Listed when hide_unconfigured_tools=True, no workspaces, only comms_attachment_fetcher_fn
         h_fetcher_only = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             comms_attachment_fetcher_fn=lambda att_id: (_TINY_PNG_BYTES, "photo.png"),
             hide_unconfigured_tools=True,
         )
@@ -4136,7 +4142,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
 
         # 2. Listed when hide_unconfigured_tools=True, no workspaces, only vision_reader
         h_vr_only = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             vision_reader=v_reader,
             hide_unconfigured_tools=True,
         )
@@ -4153,7 +4159,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         self.assertNotIn("read_image", {t["name"] for t in h_off.list_tools()})
 
         # 4. Under local_lockdown: read_image is hidden completely (for both fetcher-only and workspace/vision_reader).
-        lockdown_settings = ControlCenterSettings.default_for_preset("maximum_privacy")
+        lockdown_settings = ControlCenterSettings.default_for_lockdown()
         h_lock_fetcher_only = PrivacyMcpHandlers(
             settings=lockdown_settings,
             comms_attachment_fetcher_fn=lambda att_id: (_TINY_PNG_BYTES, "photo.png"),
@@ -4197,7 +4203,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             return {"ok": False, "error_code": "not_found", "message": "Missing"}
 
         handlers = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             airlock_session=shared_session,
             comms_search_fn=lambda q, k, scope="work": [
                 {
@@ -4263,7 +4269,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
     def test_read_image_attachment_validation_and_mutual_exclusion(self) -> None:
         fetch_calls: list[str] = []
         handlers = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             comms_attachment_fetcher_fn=lambda att_id: fetch_calls.append(att_id) or (_TINY_PNG_BYTES, "a.png"),
             vision_reader=self._make_vision_reader("Clean text"),
         )
@@ -4327,7 +4333,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
 
         # 1. local_lockdown blocks attachment_id without calling fetcher
         h_lock = PrivacyMcpHandlers(
-            settings=ControlCenterSettings.default_for_preset("maximum_privacy"),
+            settings=ControlCenterSettings.default_for_lockdown(),
             comms_attachment_fetcher_fn=recording_fetcher,
             vision_reader=v_reader,
         )
@@ -4351,7 +4357,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
 
         # 3. Missing comms_attachment_fetcher_fn -> disabled_by_policy
         h_missing = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             vision_reader=v_reader,
         )
         r_missing = h_missing.call_tool("read_image", {"attachment_id": "comms_att_1"})
@@ -4412,7 +4418,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
 
         shield_log = LocalShieldEventLog(max_events=50)
         h_script = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             comms_attachment_fetcher_fn=scripted_fetcher,
             vision_reader=v_reader,
             shield_event_log=shield_log,
@@ -4487,7 +4493,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
         # 5. STRICT OCR content inside a comms attachment fails closed with 0 text leaked
         strict_reader = self._make_vision_reader("Patient: Nora Lindqvist. HbA1c 6.7%, Ferritin 22 ng/mL.")
         h_strict_ocr = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(image_policy_mode="balanced"),
+            settings=ControlCenterSettings(image_policy_mode="ask"),
             comms_attachment_fetcher_fn=lambda att_id: (_TINY_PNG_BYTES, "photo.png"),
             vision_reader=strict_reader,
         )
@@ -4656,11 +4662,13 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             shield_log = LocalShieldEventLog(max_events=50)
             session = AirlockSession("sess_telemetry_test_01")
             settings = ControlCenterSettings(
+                execution_lane="local_hands",
                 comms_personal_mode="off",
                 sandbox_allow_exec=True,
                 sandbox_allow_subagents=True,
                 browser_interaction_mode="read_only",
                 desktop_control_mode="inspect",
+                desktop_allowed_apps=("Calculator",),
                 local_vision_model="local-vlm-4b",
             )
 
@@ -4713,7 +4721,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             self.assertTrue(r5.ok, r5.text)
             r6 = handlers.call_tool("web_browse", {"url": "https://docs.example/guide", "goal": "Read"})
             self.assertTrue(r6.ok, r6.text)
-            r7 = handlers.call_tool("desktop_act", {"action": "inspect", "app": "Terminal"})
+            r7 = handlers.call_tool("desktop_act", {"action": "inspect", "app": "Calculator"})
             self.assertTrue(r7.ok, r7.text)
             r8 = handlers.call_tool(
                 "analyze_table",
@@ -4941,8 +4949,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             #    Exact reports/tie.png in both lists -> BLOCKED (fail-closed)!
             h_sens_wins = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(
-                    image_policy_mode="balanced",
-                    mirror_exclude_strict=True,
+                    image_policy_mode="ask",
                     mirror_strict_allowlist=("reports/**", "reports/tie.png"),
                     mirror_strict_additions=("reports/2026-12-06.png", "reports/tie.png"),
                 ),
@@ -4961,8 +4968,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             # 2. Broad reports/** in additions + exact reports/public.png in allowlist -> ALLOWED!
             h_norm_wins = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(
-                    image_policy_mode="balanced",
-                    mirror_exclude_strict=True,
+                    image_policy_mode="ask",
                     mirror_strict_allowlist=("reports/public.png",),
                     mirror_strict_additions=("reports/**",),
                 ),
@@ -4992,22 +4998,18 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
             "desktop_control_mode": "inspect",
             "sandbox_prefer_deterministic_tables": True,
             "sandbox_action_approval": "auto_safe",
-            "image_policy_mode": "balanced",
+            "image_policy_mode": "ask",
             "web_search_policy_mode": "auto_minimize",
             "browser_interaction_mode": "read_only",
             "sandbox_allow_exec": True,
-            "sandbox_edit_approval": "ask",
+            "sandbox_allow_edits": True,
             "sandbox_allow_subagents": True,
         }
 
         for lock_label, lock_settings in (
-            ("posture_lockdown", ControlCenterSettings(posture="lockdown", **all_enabled_kwargs)),
-            ("maximum_privacy", ControlCenterSettings.default_for_preset("maximum_privacy")),
-            ("local_preset_all_enabled", ControlCenterSettings(default_preset="local", **all_enabled_kwargs)),
-            (
-                "preferred_local_only_all_enabled",
-                ControlCenterSettings(preferred_privacy_option="local_only", **all_enabled_kwargs),
-            ),
+            ("lockdown_flag", ControlCenterSettings(lockdown=True, **all_enabled_kwargs)),
+            ("default_for_lockdown", ControlCenterSettings.default_for_lockdown()),
+            ("default_engine_local_only", ControlCenterSettings(default_engine="local_only", **all_enabled_kwargs)),
         ):
             with self.subTest(lock_label=lock_label):
                 handlers = PrivacyMcpHandlers(
@@ -5132,6 +5134,114 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
         self.assertFalse(res_c.is_error)
         self.assertEqual(res_c.text, url_masked_secret)
         handlers.verify_outbound_json(json.dumps({"text": res_c.text}))
+
+    def test_stream_b_execution_lanes_and_schema_exec_alias_columns_toggle(self) -> None:
+        """Stream B: Lane 1 blocks browser/desktop with handoff; Lane 3 enforces isolation & sensitive-app blocklist; Decision #3 column aliasing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+            (src / "sales_summary.csv").write_text(
+                "employee_salary_eur,department_code\n"
+                "4200,ENG\n"
+                "5100,OPS\n",
+                encoding="utf-8",
+            )
+            ws_cfg = ProjectMirrorConfig(project_id="ws", source_root=src, mirror_root=mir, state_dir=st)
+            sync_project_mirror(ws_cfg)
+
+            # 1. Lane 1 (masked_mirror) hard-blocks web_browse and desktop_act when a mirror is mounted,
+            #    returning a structured read-only propose_action handoff.
+            browse_hits: list[Any] = []
+            desk_hits: list[Any] = []
+            h_l1 = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="masked_mirror",
+                    browser_interaction_mode="read_only",
+                    desktop_control_mode="inspect",
+                ),
+                workspaces=[ws_cfg],
+                web_browse_fn=lambda *a, **kw: browse_hits.append(a) or {"ok": True, "text": "x"},
+                desktop_act_fn=lambda req: desk_hits.append(req) or {"ok": True},
+                resolve_public_dns=False,
+            )
+            r_wb = h_l1.call_tool("web_browse", {"url": "https://example.org", "goal": "read"})
+            self.assertTrue(r_wb.is_error)
+            wb_json = json.loads(r_wb.text)
+            self.assertEqual(wb_json["reason_code"], "lane_1_blocks_browser_desktop")
+            self.assertEqual(wb_json["handoff_tool"], "propose_action")
+            self.assertEqual(browse_hits, [])
+
+            r_dk = h_l1.call_tool("desktop_act", {"action": "inspect", "app": "Calculator"})
+            self.assertTrue(r_dk.is_error)
+            dk_json = json.loads(r_dk.text)
+            self.assertEqual(dk_json["reason_code"], "lane_1_blocks_browser_desktop")
+            self.assertEqual(dk_json["handoff_tool"], "propose_action")
+            self.assertEqual(desk_hits, [])
+
+            # 2. Lane 3 (single_target_cloud) rejects mounted mirrors, requires allowlist,
+            #    and hard-blocks Terminal / Bitwarden even if in desktop_allowed_apps!
+            h_l3_mirror = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="single_target_cloud",
+                    browser_interaction_mode="read_only",
+                    browser_allowed_domains=("example.org",),
+                ),
+                workspaces=[ws_cfg],
+                web_browse_fn=lambda *a, **kw: browse_hits.append(a) or {"ok": True, "text": "x"},
+                resolve_public_dns=False,
+            )
+            r_l3_m = h_l3_mirror.call_tool("web_browse", {"url": "https://example.org", "goal": "read"})
+            self.assertTrue(r_l3_m.is_error)
+            self.assertIn("lane_3_forbids_mirror_mount", r_l3_m.text)
+
+            h_l3_nomirror = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="single_target_cloud",
+                    desktop_control_mode="interactive_confirm",
+                    desktop_allowed_apps=("Terminal", "Bitwarden.app", "Calculator"),
+                ),
+                workspaces=[],
+                desktop_act_fn=lambda req: desk_hits.append(req) or {"ok": True, "outline": "Calc"},
+            )
+            r_term = h_l3_nomirror.call_tool("desktop_act", {"action": "inspect", "app": "Terminal.app"})
+            self.assertTrue(r_term.is_error)
+            self.assertIn("lane_3_sensitive_app_blocked", r_term.text)
+            r_bw = h_l3_nomirror.call_tool("desktop_act", {"action": "inspect", "app": "Bitwarden"})
+            self.assertTrue(r_bw.is_error)
+            self.assertIn("lane_3_sensitive_app_blocked", r_bw.text)
+            self.assertEqual(desk_hits, [])
+
+            # Non-sensitive allowlisted app works in Lane 3 without mounted mirror
+            r_calc = h_l3_nomirror.call_tool("desktop_act", {"action": "inspect", "app": "Calculator"})
+            self.assertTrue(r_calc.ok, r_calc.text)
+            self.assertEqual(len(desk_hits), 1)
+
+            # 3. Decision #3: schema_exec_alias_columns=True (default) emits col_1/col_2; False keeps real headers
+            h_alias_on = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(schema_exec_alias_columns=True),
+                workspaces=[ws_cfg],
+            )
+            r_t_on = h_alias_on.call_tool(
+                "analyze_table",
+                {"workspace": "ws", "path": "sales_summary.csv", "question": "schema only"},
+            )
+            self.assertTrue(r_t_on.ok, r_t_on.text)
+            self.assertIn("col_1", r_t_on.text)
+            self.assertNotIn("employee_salary_eur", r_t_on.text)
+
+            h_alias_off = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(schema_exec_alias_columns=False),
+                workspaces=[ws_cfg],
+            )
+            r_t_off = h_alias_off.call_tool(
+                "analyze_table",
+                {"workspace": "ws", "path": "sales_summary.csv", "question": "schema only"},
+            )
+            self.assertTrue(r_t_off.ok, r_t_off.text)
+            self.assertIn("employee_salary_eur", r_t_off.text)
 
 
 if __name__ == "__main__":

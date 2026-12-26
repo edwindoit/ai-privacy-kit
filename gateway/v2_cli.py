@@ -60,32 +60,31 @@ from .core.control_center import (
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
     MAX_CUSTOM_STRIP_TERMS,
+    MAX_DESKTOP_ALLOWED_APPS,
     MAX_EXTRA_SYSTEM_PROMPT_CHARS,
     MAX_MIRROR_STRICT_ALLOWLIST,
     MAX_SANDBOX_MAX_WALL_SECONDS,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
     MIN_SANDBOX_MAX_WALL_SECONDS,
     MIN_SANDBOX_SUBAGENT_MAX_PARALLEL,
-    NORMIE_PRESETS,
-    PRESET_POSTURE_ALIASES,
     TUNABLE_ENTITY_LABELS,
     VALID_BROWSER_INTERACTION_MODES,
     VALID_COMMS_PERSONAL_MODES,
+    VALID_DEFAULT_ENGINES,
     VALID_DESKTOP_CONTROL_MODES,
     VALID_ENTITY_ACTIONS,
+    VALID_EXECUTION_LANES,
     VALID_IMAGE_POLICY_MODES,
     VALID_MIRROR_MODES,
-    VALID_NORMIE_PRESETS,
-    VALID_POSTURES,
-    VALID_PRIVACY_OPTIONS,
+    VALID_PRIVATE_FILES_MODES,
     VALID_RECONCILER_REVIEW_MODES,
     VALID_SANDBOX_ACTION_APPROVALS,
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
-    VALID_STRICT_FILE_POLICIES,
     VALID_WEB_SEARCH_BACKENDS,
     VALID_WEB_SEARCH_POLICY_MODES,
 )
@@ -1369,6 +1368,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     )
     se.add_argument("--sql", default=None, help="Optional read-only SQLite SELECT query to run locally.")
     se.add_argument("--max-rows", type=int, default=100, help="Maximum result rows (default: 100).")
+    se.add_argument(
+        "--no-alias-columns",
+        action="store_true",
+        help="Disable col_M column name aliasing (overrides schema_exec_alias_columns).",
+    )
+    se.add_argument(
+        "--settings-path",
+        default=None,
+        help="Optional Control Center JSON path to read schema_exec_alias_columns from.",
+    )
     se.add_argument("--json", action="store_true", help="Output JSON instead of plain text.")
 
     sv = sub.add_parser(
@@ -1594,10 +1603,16 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
     ini.add_argument("--non-interactive", action="store_true", help="Skip interactive TTY prompts and use flags/defaults.")
     ini.add_argument("--yes", "-y", action="store_true", help="Accept detected defaults without interactive prompts.")
     ini.add_argument(
-        "--preset",
-        choices=VALID_NORMIE_PRESETS,
+        "--engine",
+        choices=VALID_DEFAULT_ENGINES,
         default=None,
-        help="Privacy preset to apply (balanced, full_assistant, maximum_privacy; default: balanced).",
+        help="Default AI engine (frontier_masked, tee_or_zdr, local_only; default: frontier_masked).",
+    )
+    ini.add_argument(
+        "--preset",
+        choices=("balanced", "maximum_privacy", "lockdown"),
+        default=None,
+        help="Legacy shortcut (balanced or maximum_privacy/lockdown).",
     )
     ini.add_argument("--local-llm-url", default=None, help="Explicit loopback/Tailscale local OpenAI-compatible LLM base URL.")
     ini.add_argument("--local-model", default=None, help="Explicit local chat model ID.")
@@ -1733,7 +1748,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Read a local image via local Vision LLM or offline OCR and Airlock-mask extracted text.",
     )
     vis.add_argument("image_path", help="Local image path (.png/.jpg/.webp/.gif/.heic).")
-    vis.add_argument("--policy", choices=("strict", "balanced", "permissive"), default="balanced")
+    vis.add_argument("--policy", choices=("local_only", "ask", "strict", "balanced", "permissive"), default="ask")
     vis.add_argument("--vision-url", default=None, help="Optional local OpenAI-compatible vision base URL.")
     vis.add_argument("--vision-model", default="local-vision", help="Local vision model ID.")
     vis.add_argument("--no-ocr", action="store_true", help="Disable offline tesseract OCR fallback.")
@@ -1827,7 +1842,7 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     cfg_set = cfg_sub.add_parser(
         "set",
-        help="Atomically update one or more settings via KEY=VALUE (supports entity_policies.<LABEL>=<action>).",
+        help="Atomically update one or more settings via KEY=VALUE (e.g. default_engine=local_only, private_files_mode=tee_or_zdr, mask_third_party_details=true, execution_lane=masked_mirror).",
     )
     cfg_set.add_argument(
         "assignments",
@@ -2029,7 +2044,16 @@ def _run_restore(args: argparse.Namespace) -> int:
 
 def _run_schema_exec(args: argparse.Namespace) -> int:
     tables = _load_tabular_data(Path(args.data))
-    sanitized = extract_sanitized_schema(tables, args.task)
+    alias_columns = True
+    settings_arg = getattr(args, "settings_path", None)
+    if settings_arg is not None:
+        settings_p = resolve_control_settings_path(settings_arg)
+        persisted = _load_persisted_control_settings(settings_p)
+        if persisted is not None:
+            alias_columns = bool(persisted.schema_exec_alias_columns)
+    if bool(getattr(args, "no_alias_columns", False)):
+        alias_columns = False
+    sanitized = extract_sanitized_schema(tables, args.task, alias_columns=alias_columns)
     outbound = sanitized.outbound_payload()
 
     exec_payload: dict[str, Any] | None = None
@@ -2882,7 +2906,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
 
         staged_proposal: StagedProposal | None = None
         review_res: Any = None
-        auto_applied_results: dict[str, Any] | None = None
         eff_edit_approval = agent_cfg.edit_approval_mode or ("ask" if agent_cfg.allow_edits else "read_only")
 
         with create_cow_mirror_clone(cfg.mirror_root) as clone_dir:
@@ -2894,7 +2917,7 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 web_search_client=ws_client,
             )
             res = agent.run(args.prompt)
-            if res.status == "ok" and eff_edit_approval in ("ask", "auto_apply"):
+            if res.status == "ok" and agent_cfg.allow_edits and eff_edit_approval == "ask":
                 pstore = StagedProposalStore(proposals_dir)
                 staged_proposal = stage_mirror_diff_as_proposal(
                     {clone_cfg.project_id: clone_cfg},
@@ -2907,16 +2930,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
                         settings=eff_settings,
                         rt_cfg=rt_cfg,
                     )
-                    if eff_edit_approval == "auto_apply" and not _is_review_blocked(review_res):
-                        applied_map = apply_staged_proposal(
-                            staged_proposal,
-                            {cfg.project_id: cfg},
-                            force_conflicts=False,
-                        )
-                        auto_applied_results = {k: v.to_dict() for k, v in applied_map.items()}
-                        if _is_clean_apply(applied_map):
-                            pstore.delete(staged_proposal.proposal_id)
-                            staged_proposal = None
 
         if args.json:
             payload = dict(res.to_audit_dict())
@@ -2929,8 +2942,6 @@ def _run_mirror(args: argparse.Namespace) -> int:
                 payload["apply_command"] = f"privacy-gateway-v2 proposals apply {staged_proposal.proposal_id}"
             if review_res is not None:
                 payload["review"] = review_res.to_dict()
-            if auto_applied_results is not None:
-                payload["auto_applied"] = auto_applied_results
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(res.final_answer or f"[status={res.status}] {res.error}")
@@ -3401,6 +3412,9 @@ def _run_init(args: argparse.Namespace) -> int:
     browser_info = discover_local_browser_driver()
 
     chosen_preset = args.preset or "balanced"
+    chosen_engine = getattr(args, "engine", None)
+    if chosen_engine is None:
+        chosen_engine = "local_only" if chosen_preset in ("maximum_privacy", "lockdown") else "frontier_masked"
     chosen_llm_url = (args.local_llm_url or "").strip()
     chosen_model = (args.local_model or "").strip()
     onboard_dirs: list[str] = list(args.onboard or ())
@@ -3424,13 +3438,13 @@ def _run_init(args: argparse.Namespace) -> int:
             print("  - None detected on 127.0.0.1:8080, :11434, or :1234.", file=prompt_out)
         print(f"Local browser driver: {browser_info.driver_kind} ({browser_info.summary})", file=prompt_out)
         try:
-            raw_p = input(f"Privacy preset [{'/'.join(VALID_NORMIE_PRESETS)}] (default: {chosen_preset}): ").strip().lower()
-            if raw_p:
-                if raw_p not in VALID_NORMIE_PRESETS:
+            raw_e = input(f"Default engine [{'/'.join(VALID_DEFAULT_ENGINES)}] (default: {chosen_engine}): ").strip().lower()
+            if raw_e:
+                if raw_e not in VALID_DEFAULT_ENGINES:
                     raise ContractValidationError(
-                        f"Unsupported preset {raw_p!r}; choose from {', '.join(VALID_NORMIE_PRESETS)}."
+                        f"Unsupported default_engine {raw_e!r}; choose from {', '.join(VALID_DEFAULT_ENGINES)}."
                     )
-                chosen_preset = raw_p
+                chosen_engine = raw_e
             url_default = chosen_llm_url or "http://127.0.0.1:8080"
             raw_u = input(f"Local LLM base URL (default: {url_default}): ").strip()
             chosen_llm_url = raw_u or url_default
@@ -3444,9 +3458,9 @@ def _run_init(args: argparse.Namespace) -> int:
         except EOFError:
             pass
 
-    if chosen_preset not in VALID_NORMIE_PRESETS:
+    if chosen_engine not in VALID_DEFAULT_ENGINES:
         raise ContractValidationError(
-            f"Unsupported preset {chosen_preset!r}; choose from {', '.join(VALID_NORMIE_PRESETS)}."
+            f"Unsupported default_engine {chosen_engine!r}; choose from {', '.join(VALID_DEFAULT_ENGINES)}."
         )
 
     settings_path = resolve_control_settings_path(args.settings_path)
@@ -3473,7 +3487,13 @@ def _run_init(args: argparse.Namespace) -> int:
         effective_settings = store.get()
         settings_action = "kept_existing"
     else:
-        patch: dict[str, Any] = dict(NORMIE_PRESETS[chosen_preset]["patch"])
+        is_lock = chosen_preset in ("maximum_privacy", "lockdown")
+        patch: dict[str, Any] = {
+            "default_engine": "local_only" if is_lock else chosen_engine,
+            "private_files_mode": "local_only",
+            "mask_third_party_details": True,
+            "lockdown": is_lock,
+        }
         if chosen_llm_url:
             patch["local_chat_url"] = chosen_llm_url
         if chosen_model:
@@ -3535,6 +3555,9 @@ def _run_init(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {
         "status": "ok",
         "preset": chosen_preset,
+        "default_engine": effective_settings.default_engine,
+        "private_files_mode": effective_settings.private_files_mode,
+        "mask_third_party_details": effective_settings.mask_third_party_details,
         "settings_path": str(settings_path),
         "settings_action": settings_action,
         "mirrors_root": str(mirrors_root),
@@ -4021,30 +4044,38 @@ def _run_search(args: argparse.Namespace) -> int:
 def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
     """Return authoritative schema metadata for every editable `ControlCenterSettings` key."""
     specs: dict[str, dict[str, Any]] = {
-        "posture": {
+        "default_engine": {
             "type": "string",
-            "allowed": list(VALID_POSTURES),
-            "aliases": sorted(k for k in PRESET_POSTURE_ALIASES if k not in VALID_POSTURES),
-            "description": "High-level privacy posture preset.",
+            "allowed": list(VALID_DEFAULT_ENGINES),
+            "description": "Core setting 1: Default AI engine (Local AI, Private Cloud AI (TEE), or Frontier AI (Masked)).",
         },
-        "default_preset": {
+        "private_files_mode": {
             "type": "string",
-            "allowed": list(VALID_PRESETS),
-            "description": "Default routing preset for inference requests.",
+            "allowed": list(VALID_PRIVATE_FILES_MODES),
+            "description": "Core setting 2: Where Private Files are handled (Local AI only or Private Cloud AI (TEE)).",
         },
-        "entity_policies": {
-            "type": "object",
-            "allowed_values": sorted(VALID_ENTITY_ACTIONS),
-            "hard_locked": list(HARD_LOCKED_STRIP_ENTITIES),
-            "tunable": list(TUNABLE_ENTITY_LABELS),
-            "dotted_shortcuts": [f"entity_policies.{lbl}" for lbl in ALL_ENTITY_LABELS],
-            "description": "Per-entity masking policy (`strip`, `mask`, or `allow`); hard-locked categories stay `strip`.",
+        "mask_third_party_details": {
+            "type": "boolean",
+            "description": "Core setting 3: Mask PERSON, ORG, EMAIL, PHONE, LOC as typed tokens (DATE & AMOUNT stay plain; Hard Safety Floor always stays ON).",
+        },
+        "schema_exec_alias_columns": {
+            "type": "boolean",
+            "description": "Alias tabular column headers to col_M in Local Math / schema-exec (default True).",
+        },
+        "execution_lane": {
+            "type": "string",
+            "allowed": list(VALID_EXECUTION_LANES),
+            "description": "Execution lane: masked_mirror (default), local_hands (optional local add-on), or single_target_cloud (isolated single-target opt-in).",
+        },
+        "lockdown": {
+            "type": "boolean",
+            "description": "Emergency Lockdown kill-switch forcing Local AI only, masking ON, and browser/desktop/web off.",
         },
         "custom_strip_terms": {
             "type": "array",
             "items_type": "string",
             "max_items": MAX_CUSTOM_STRIP_TERMS,
-            "description": "Custom Never-Send words permanently stripped before cloud egress.",
+            "description": "People & Clients block list permanently removed before cloud handoff.",
         },
         "extra_system_prompt": {
             "type": "string",
@@ -4071,14 +4102,14 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "string",
             "description": "Default Airlock cloud target model ID (or empty).",
         },
+        "openweight_zdr_model": {
+            "type": "string",
+            "description": "Model ID for opt-in Private Cloud AI (TEE) / Policy ZDR inference (or empty).",
+        },
         "mirror_mode": {
             "type": "string",
             "allowed": list(VALID_MIRROR_MODES),
             "description": "Masked mirror persistence mode.",
-        },
-        "mirror_exclude_strict": {
-            "type": "boolean",
-            "description": "Exclude STRICT personal/health/finance files from masked mirrors.",
         },
         "mirror_auto_onboard_projects": {
             "type": "boolean",
@@ -4088,22 +4119,17 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "array",
             "items_type": "string",
             "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
-            "description": "Relative path / fnmatch patterns exempted from STRICT mirror exclusion.",
+            "description": "Relative path / fnmatch patterns marked Normal (applies only to soft-detected Private files; Hard-Floor secrets remain blocked).",
         },
         "mirror_strict_additions": {
             "type": "array",
             "items_type": "string",
             "max_items": MAX_MIRROR_STRICT_ALLOWLIST,
-            "description": "Relative path / fnmatch patterns manually marked Sensitive (STRICT) for mirror exclusion.",
+            "description": "Relative path / fnmatch patterns manually marked Private (STRICT) for mirror exclusion.",
         },
         "encrypt_pseudonym_maps": {
             "type": "boolean",
             "description": "Encrypt mirror pseudonym maps at rest with AES-256-GCM (NIST PQ Level 5) and separated OS Keychain/Keystore.",
-        },
-        "strict_file_policy": {
-            "type": "string",
-            "allowed": list(VALID_STRICT_FILE_POLICIES),
-            "description": "Handling policy when a query touches STRICT files.",
         },
         "reconciler_review_mode": {
             "type": "string",
@@ -4112,12 +4138,12 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         },
         "sandbox_allow_edits": {
             "type": "boolean",
-            "description": "Permit sandboxed mirror file edits.",
+            "description": "Permit sandboxed mirror file edits (always staged for Review & Apply).",
         },
         "sandbox_edit_approval": {
             "type": "string",
             "allowed": list(VALID_SANDBOX_EDIT_APPROVALS),
-            "description": "Approval policy for applying sandbox mirror edits.",
+            "description": "Approval policy for applying sandbox mirror edits (always 'ask').",
         },
         "sandbox_allow_exec": {
             "type": "boolean",
@@ -4140,7 +4166,7 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "sandbox_git_mode": {
             "type": "string",
             "allowed": list(VALID_SANDBOX_GIT_MODES),
-            "description": "Git commit/push policy for reconciled edits.",
+            "description": "Git commit/push policy for reconciled edits ('ask' or 'disabled').",
         },
         "sandbox_action_approval": {
             "type": "string",
@@ -4180,7 +4206,7 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "image_policy_mode": {
             "type": "string",
             "allowed": list(VALID_IMAGE_POLICY_MODES),
-            "description": "Local vision/OCR vs cloud image handling policy.",
+            "description": "Images & Screenshots policy ('local_only' or 'ask').",
         },
         "enable_ocr_fallback": {
             "type": "boolean",
@@ -4189,7 +4215,7 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "web_search_policy_mode": {
             "type": "string",
             "allowed": list(VALID_WEB_SEARCH_POLICY_MODES),
-            "description": "Privacy-minimized web search execution policy.",
+            "description": "Privacy-minimized logged-out public web search policy.",
         },
         "web_search_backend": {
             "type": "string",
@@ -4203,31 +4229,24 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
         "browser_interaction_mode": {
             "type": "string",
             "allowed": list(VALID_BROWSER_INTERACTION_MODES),
-            "description": "Local browser automation interaction policy.",
+            "description": "Optional Local Add-on browser automation mode (default 'off').",
         },
         "browser_allowed_domains": {
             "type": "array",
             "items_type": "string",
             "max_items": 100,
-            "description": "Allowlisted domains for local browser automation.",
+            "description": "Allowlisted domains for browser automation (required for Lane 3).",
         },
         "desktop_control_mode": {
             "type": "string",
             "allowed": list(VALID_DESKTOP_CONTROL_MODES),
-            "description": "Local desktop UI control mode.",
+            "description": "Optional Local Add-on desktop UI control mode (default 'off').",
         },
-        "preferred_privacy_option": {
-            "type": "string",
-            "allowed": list(VALID_PRIVACY_OPTIONS),
-            "description": "Preferred three-option privacy architecture tier.",
-        },
-        "openweight_zdr_enabled": {
-            "type": "boolean",
-            "description": "Enable opt-in Zero-Data-Retention open-weight inference.",
-        },
-        "openweight_zdr_model": {
-            "type": "string",
-            "description": "Model ID for opt-in ZDR / Private AI (TEE) open-weight inference (or empty).",
+        "desktop_allowed_apps": {
+            "type": "array",
+            "items_type": "string",
+            "max_items": MAX_DESKTOP_ALLOWED_APPS,
+            "description": "Allowlisted non-sensitive desktop apps (sensitive system apps are permanently blocked).",
         },
         "gliner_auto_learn_enabled": {
             "type": "boolean",
@@ -4399,7 +4418,10 @@ def _run_config(args: argparse.Namespace) -> int:
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings_path": path_label,
             "persisted": persisted,
-            "normie_preset": current.normie_preset,
+            "default_engine": current.default_engine,
+            "private_files_mode": current.private_files_mode,
+            "mask_third_party_details": current.mask_third_party_details,
+            "execution_lane": current.execution_lane,
             "settings": current.to_dict(),
         }
         if as_json:
@@ -4407,7 +4429,12 @@ def _run_config(args: argparse.Namespace) -> int:
         else:
             print(f"Control Center settings ({CONTROL_CENTER_SCHEMA_VERSION})")
             print(f"  Path: {path_label} ({'persisted' if persisted else 'defaults'})")
-            print(f"  Preset: {current.normie_preset} (posture={current.posture})")
+            print(
+                f"  Core settings: default_engine={current.default_engine}, "
+                f"private_files_mode={current.private_files_mode}, "
+                f"mask_third_party_details={current.mask_third_party_details}, "
+                f"execution_lane={current.execution_lane}"
+            )
             for k, v in current.to_dict().items():
                 if k == "schema_version":
                     continue
@@ -4422,7 +4449,9 @@ def _run_config(args: argparse.Namespace) -> int:
         payload = {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings_path": path_label,
-            "presets": list(VALID_NORMIE_PRESETS),
+            "default_engines": list(VALID_DEFAULT_ENGINES),
+            "private_files_modes": list(VALID_PRIVATE_FILES_MODES),
+            "execution_lanes": list(EXECUTION_LANES),
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "fields": fields_schema,
@@ -4432,7 +4461,9 @@ def _run_config(args: argparse.Namespace) -> int:
         else:
             print(f"Control Center settings schema ({CONTROL_CENTER_SCHEMA_VERSION})")
             print(f"  Path: {path_label}")
-            print(f"  Presets (via `config set preset=<name>`): {', '.join(VALID_NORMIE_PRESETS)}")
+            print(f"  Default engines: {', '.join(VALID_DEFAULT_ENGINES)}")
+            print(f"  Private files modes: {', '.join(VALID_PRIVATE_FILES_MODES)}")
+            print(f"  Execution lanes: {', '.join(EXECUTION_LANES)}")
             for name, spec in fields_schema.items():
                 constraints: list[str] = []
                 if "allowed" in spec:
@@ -4491,13 +4522,22 @@ def _run_config(args: argparse.Namespace) -> int:
                 updated_keys.append(f"entity_policies.{entity_label}")
                 continue
 
-            if key in ("preset", "normie_preset"):
+            if key in ("preset", "normie_preset", "posture"):
                 preset_val = raw_val.strip().lower()
-                if not preset_val:
-                    raise ControlCenterValidationError(f"{key!r} must be a non-empty preset name.")
-                patch[key] = preset_val
-                updated_keys.append(key)
-                continue
+                if preset_val in ("lockdown", "maximum_privacy"):
+                    patch["lockdown"] = True
+                    updated_keys.append("lockdown")
+                    continue
+                if preset_val == "balanced":
+                    patch["lockdown"] = False
+                    patch["default_engine"] = "frontier_masked"
+                    patch["private_files_mode"] = "local_only"
+                    patch["mask_third_party_details"] = True
+                    updated_keys.extend(["lockdown", "default_engine", "private_files_mode", "mask_third_party_details"])
+                    continue
+                raise ControlCenterValidationError(
+                    f"Legacy preset/posture {preset_val!r} is retired; set default_engine, private_files_mode, mask_third_party_details, or lockdown."
+                )
 
             if key not in fields_schema:
                 raise ControlCenterValidationError(
@@ -4505,15 +4545,10 @@ def _run_config(args: argparse.Namespace) -> int:
                 )
 
             parsed_val = _parse_config_cli_value(key, raw_val, fields_schema[key])
-            if key == "entity_policies" and isinstance(patch.get("entity_policies"), dict):
-                merged_ep = dict(parsed_val)
-                merged_ep.update(patch["entity_policies"])
-                patch["entity_policies"] = merged_ep
-            else:
-                patch[key] = parsed_val
+            patch[key] = parsed_val
             updated_keys.append(key)
 
-        updated = store.update(patch)
+        updated = store.update(patch, strict=True)
         payload = {
             "ok": True,
             "settings_path": str(target_path),

@@ -1936,6 +1936,7 @@ def build_staged_schema_package(
     custom_strip_terms: Sequence[str] = (),
     known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
     airlock_mode: AirlockMode = "typed_token",
+    alias_columns: bool = True,
 ) -> StagedAirlockPackage:
     """Build a RAM-only Schema-Only Table Mode `StagedAirlockPackage` (0 real rows outbound)."""
     started = time.monotonic()
@@ -2016,6 +2017,7 @@ def build_staged_schema_package(
             dummy_row_count=3,
             sensitive_terms=norm_terms,
             extra_leak_check_terms=source_leak_terms,
+            alias_columns=alias_columns,
         )
     except SchemaLeakError as exc:
         raise OutboundLeakBlockedError(
@@ -2971,6 +2973,7 @@ class VaultAirlockGate:
         airlock_config: AirlockConfig | None = None,
         default_custom_strip_terms: Sequence[str] = (),
         schema_title_prefix: str = "Airlock",
+        schema_exec_alias_columns: bool = True,
     ) -> None:
         if not isinstance(default_target_model, str) or not default_target_model.strip():
             raise ContractValidationError("default_target_model must be a non-empty string.")
@@ -2989,6 +2992,7 @@ class VaultAirlockGate:
             if isinstance(schema_title_prefix, str) and schema_title_prefix.strip()
             else "Airlock"
         )
+        self.schema_exec_alias_columns: bool = bool(schema_exec_alias_columns)
 
     def _distiller_accepts_prior_turns(self, distiller: LocalDistiller) -> bool:
         try:
@@ -3171,6 +3175,7 @@ class VaultAirlockGate:
         target_model: str | None = None,
         custom_strip_terms: Sequence[str] = (),
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        alias_columns: bool | None = None,
     ) -> tuple[StagedAirlockPackage, str]:
         """Stage tabular files in Schema-Only Table Mode (0 real rows outbound)."""
         cleaned_request = strip_harness_wrappers(user_request) if isinstance(user_request, str) else ""
@@ -3187,6 +3192,9 @@ class VaultAirlockGate:
         eff_terms = normalize_custom_strip_terms(
             (*self.default_custom_strip_terms, *custom_strip_terms)
         )
+        eff_alias_columns = (
+            self.schema_exec_alias_columns if alias_columns is None else bool(alias_columns)
+        )
         package = build_staged_schema_package(
             approval_id=approval_id,
             created_monotonic=now,
@@ -3198,6 +3206,7 @@ class VaultAirlockGate:
             custom_strip_terms=eff_terms,
             known_entities=known_entities,
             airlock_mode=self.airlock_mode,
+            alias_columns=eff_alias_columns,
         )
         self.store.stage(package)
         manifest = render_departure_manifest(

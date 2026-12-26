@@ -72,6 +72,8 @@ from .control_center import (
     VALID_BROWSER_INTERACTION_MODES,
     apply_settings_custom_strip,
     is_local_only_lockdown,
+    is_sensitive_system_app,
+    validate_execution_lane,
 )
 from .desktop_agent import (
     DesktopAction,
@@ -131,6 +133,7 @@ from .vision_reader import (
     VisionSecurityError,
     extract_image_markdown_context,
     load_image_bytes_safe,
+    parse_image_policy_mode,
 )
 from .web_search import (
     PrivacyWebSearchClient,
@@ -2838,6 +2841,9 @@ class PrivacyMcpHandlers:
             not local_lockdown
             and s.web_search_policy_mode != "off"
             and s.browser_interaction_mode != "off"
+            and validate_execution_lane(
+                s, tool="web_browse", has_mounted_mirror=bool(self._workspaces)
+            ).allowed
             and (not self._hide_unconfigured_tools or self._web_browse_fn is not None)
         ):
             tools.append(
@@ -2869,11 +2875,18 @@ class PrivacyMcpHandlers:
                 }
             )
 
-        # 7. desktop_act (gated by desktop_control_mode & lockdown)
-        if not local_lockdown and s.desktop_control_mode != "off" and (
-            not self._hide_unconfigured_tools
-            or self._desktop_controller is not None
-            or self._desktop_act_fn is not None
+        # 7. desktop_act (gated by desktop_control_mode, execution_lane & lockdown)
+        if (
+            not local_lockdown
+            and s.desktop_control_mode != "off"
+            and validate_execution_lane(
+                s, tool="desktop_act", has_mounted_mirror=bool(self._workspaces)
+            ).allowed
+            and (
+                not self._hide_unconfigured_tools
+                or self._desktop_controller is not None
+                or self._desktop_act_fn is not None
+            )
         ):
             desktop_actions = (
                 ["inspect"]
@@ -2972,7 +2985,7 @@ class PrivacyMcpHandlers:
             )
 
         # 10. read_image (gated by image_policy_mode & lockdown)
-        raw_img_mode = str(getattr(s, "image_policy_mode", "balanced") or "balanced").strip().lower()
+        raw_img_mode = str(getattr(s, "image_policy_mode", "ask") or "ask").strip().lower()
         if not local_lockdown and raw_img_mode != "off" and (
             not self._hide_unconfigured_tools
             or bool(self._workspaces)
@@ -3023,8 +3036,8 @@ class PrivacyMcpHandlers:
         if (
             not local_lockdown
             and s.sandbox_allow_exec
+            and s.sandbox_allow_edits
             and not eff_read_only
-            and s.sandbox_edit_approval != "read_only"
             and (
                 not self._hide_unconfigured_tools
                 or bool(self._workspaces)
@@ -4096,6 +4109,16 @@ class PrivacyMcpHandlers:
                         should_fallback = False
 
                 if should_fallback:
+                    lane_fb = validate_execution_lane(
+                        settings,
+                        tool="web_browse",
+                        has_mounted_mirror=bool(self._workspaces),
+                        target_domain=clean_url,
+                    )
+                    if not lane_fb.allowed:
+                        should_fallback = False
+
+                if should_fallback:
                     mode_param = _inspect_callback_param_mode(
                         self._web_browse_fn, "interaction_mode", 3
                     )
@@ -4215,10 +4238,40 @@ class PrivacyMcpHandlers:
         if is_local_only_lockdown(settings):
             return self._safe_policy_error(
                 "web_browse", "connector", "disabled_by_policy",
-                "web_browse is disabled under local-only / Maximum Privacy lockdown (0 bytes sent).",
-                "Disable Maximum Privacy lockdown in Privacy Control Center to enable web_browse.",
+                "web_browse is disabled under Local only / Lockdown policy.",
+                "Disable Lockdown in Privacy Control Center to enable web_browse.",
                 settings=settings, collector=collector,
                 extra={"reason_code": "local_only_policy"},
+            )
+
+        lane_pre = validate_execution_lane(
+            settings,
+            tool="web_browse",
+            has_mounted_mirror=bool(self._workspaces),
+        )
+        if not lane_pre.allowed:
+            extra_lane: dict[str, Any] = {
+                "reason_code": lane_pre.reason_code,
+                "execution_lane": lane_pre.lane,
+            }
+            if lane_pre.handoff_tool:
+                extra_lane["handoff_tool"] = lane_pre.handoff_tool
+                extra_lane["proposed_handoff"] = {
+                    "tool": lane_pre.handoff_tool,
+                    "kind": "browser_handoff",
+                    "read_only": True,
+                    "reason_code": lane_pre.reason_code,
+                }
+            return self._safe_policy_error(
+                "web_browse", "connector", "disabled_by_policy",
+                lane_pre.message,
+                (
+                    "Use propose_action to request a human-approved browser handoff, or switch to an isolated local_hands or single_target_cloud session."
+                    if lane_pre.handoff_tool
+                    else "Review execution_lane and browser_allowed_domains in Privacy Control Center."
+                ),
+                settings=settings, collector=collector,
+                extra=extra_lane,
             )
 
         raw_url = args.get("url")
@@ -4312,6 +4365,21 @@ class PrivacyMcpHandlers:
                     "Add the domain to browser_allowed_domains in Privacy Control Center.",
                     settings=settings, collector=collector,
                 )
+
+        lane_dom = validate_execution_lane(
+            settings,
+            tool="web_browse",
+            has_mounted_mirror=bool(self._workspaces),
+            target_domain=clean_url,
+        )
+        if not lane_dom.allowed:
+            return self._safe_policy_error(
+                "web_browse", "connector", "disabled_by_policy",
+                lane_dom.message,
+                "Ensure the target domain is allowlisted for the active execution lane.",
+                settings=settings, collector=collector,
+                extra={"reason_code": lane_dom.reason_code, "execution_lane": lane_dom.lane},
+            )
 
         if settings.custom_strip_terms and _has_surviving_custom_term(clean_url, settings.custom_strip_terms):
             return self._safe_policy_error(
@@ -4424,10 +4492,40 @@ class PrivacyMcpHandlers:
         if is_local_only_lockdown(settings):
             return self._safe_policy_error(
                 "desktop_act", "connector", "disabled_by_policy",
-                "Desktop control via MCP is disabled under local-only / Maximum Privacy lockdown.",
-                "Disable Maximum Privacy lockdown in Privacy Control Center to enable desktop_act.",
+                "Desktop control via MCP is disabled under Local only / Lockdown policy.",
+                "Disable Lockdown in Privacy Control Center to enable desktop_act.",
                 settings=settings, collector=collector,
                 extra={"reason_code": "local_only_policy"},
+            )
+
+        lane_desk_pre = validate_execution_lane(
+            settings,
+            tool="desktop_act",
+            has_mounted_mirror=bool(self._workspaces),
+        )
+        if not lane_desk_pre.allowed:
+            extra_dl: dict[str, Any] = {
+                "reason_code": lane_desk_pre.reason_code,
+                "execution_lane": lane_desk_pre.lane,
+            }
+            if lane_desk_pre.handoff_tool:
+                extra_dl["handoff_tool"] = lane_desk_pre.handoff_tool
+                extra_dl["proposed_handoff"] = {
+                    "tool": lane_desk_pre.handoff_tool,
+                    "kind": "desktop_handoff",
+                    "read_only": True,
+                    "reason_code": lane_desk_pre.reason_code,
+                }
+            return self._safe_policy_error(
+                "desktop_act", "connector", "disabled_by_policy",
+                lane_desk_pre.message,
+                (
+                    "Use propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session."
+                    if lane_desk_pre.handoff_tool
+                    else "Review execution_lane and desktop_allowed_apps in Privacy Control Center."
+                ),
+                settings=settings, collector=collector,
+                extra=extra_dl,
             )
 
         # Unconditionally strip & ignore ANY LLM-supplied confirmation/approval/signature-like keys!
@@ -4507,11 +4605,18 @@ class PrivacyMcpHandlers:
             if act_kind in ("click_ref", "double_click_ref", "type_ref")
             else None
         )
-        app_val = (
-            str(sanitized_args["app_name"]).strip()
-            if sanitized_args.get("app_name") is not None and str(sanitized_args["app_name"]).strip()
-            else (target_str if act_kind == "focus_app" else None)
-        )
+        raw_app_name = sanitized_args.get("app_name")
+        raw_app_alias = sanitized_args.get("app")
+        app_name_str = str(raw_app_name).strip() if raw_app_name is not None and str(raw_app_name).strip() else None
+        app_alias_str = str(raw_app_alias).strip() if raw_app_alias is not None and str(raw_app_alias).strip() else None
+        if app_name_str and app_alias_str and app_name_str.lower() != app_alias_str.lower():
+            return self._safe_policy_error(
+                "desktop_act", "connector", "invalid_params",
+                "desktop_act received conflicting 'app_name' and 'app' values.",
+                "Provide only 'app_name' (or ensure 'app_name' and 'app' match).",
+                settings=settings, collector=collector,
+            )
+        app_val = app_name_str or app_alias_str or (target_str if act_kind == "focus_app" else None)
         raw_key = sanitized_args.get("key")
         if act_kind == "press_key":
             if raw_key is not None:
@@ -4566,9 +4671,28 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
+        lane_desk_app = validate_execution_lane(
+            settings,
+            tool="desktop_act",
+            has_mounted_mirror=bool(self._workspaces),
+            target_app=app_val,
+        )
+        if not lane_desk_app.allowed:
+            return self._safe_policy_error(
+                "desktop_act", "connector", "disabled_by_policy",
+                lane_desk_app.message,
+                "Choose an approved non-sensitive app for the active execution lane.",
+                settings=settings, collector=collector, strip_signatures=True,
+                extra={"reason_code": lane_desk_app.reason_code, "execution_lane": lane_desk_app.lane},
+            )
+
         sess = self._get_airlock_session(settings)
+        safe_desktop_apps = tuple(
+            a for a in settings.desktop_allowed_apps if not is_sensitive_system_app(a)
+        )
         d_cfg = DesktopAgentConfig(
             mode=settings.desktop_control_mode,  # type: ignore[arg-type]
+            allowed_apps=safe_desktop_apps,
             custom_strip_terms=settings.custom_strip_terms,
         )
 
@@ -4587,6 +4711,21 @@ class PrivacyMcpHandlers:
                         "Verify local desktop bridge availability.",
                         settings=settings, collector=collector,
                     )
+                if pre_snap is not None and pre_snap.app_name:
+                    lane_snap = validate_execution_lane(
+                        settings,
+                        tool="desktop_act",
+                        has_mounted_mirror=bool(self._workspaces),
+                        target_app=pre_snap.app_name,
+                    )
+                    if not lane_snap.allowed:
+                        return self._safe_policy_error(
+                            "desktop_act", "connector", "disabled_by_policy",
+                            lane_snap.message,
+                            "Sensitive or unallowlisted desktop apps are blocked by policy.",
+                            settings=settings, collector=collector, strip_signatures=True,
+                            extra={"reason_code": lane_snap.reason_code, "execution_lane": lane_snap.lane},
+                        )
 
         claimed_sig: str | None = None
         effective_safety: Any = None
@@ -5116,6 +5255,7 @@ class PrivacyMcpHandlers:
                 tables,
                 question,
                 sensitive_terms=settings.custom_strip_terms,
+                alias_columns=settings.schema_exec_alias_columns,
             )
             for s_lbl, s_cnt in sanitized_schema.scrubbed_entities_count.items():
                 if isinstance(s_cnt, int) and s_cnt > 0:
@@ -5300,51 +5440,21 @@ class PrivacyMcpHandlers:
         is_irrev, is_git_commit, is_git_push = _is_irreversible_proposed_action(
             kind_p, title_p, cmd_preview, act_args
         )
-        if (is_git_commit or is_git_push) and settings.sandbox_git_mode == "off":
+        if (is_git_commit or is_git_push) and settings.sandbox_git_mode in ("disabled", "off"):
             return self._safe_policy_error(
                 "propose_action", "sandbox", "disabled_by_policy",
-                f"Git action '{kind_p}' is disabled by policy (sandbox_git_mode='off').",
-                "Change sandbox_git_mode in Privacy Control Center.",
+                f"Git action '{kind_p}' is disabled by policy (sandbox_git_mode='{settings.sandbox_git_mode}').",
+                "Change sandbox_git_mode to 'ask' in Privacy Control Center.",
                 settings=settings, collector=collector,
             )
 
-        force_flag = bool(
-            re.search(r"(?:force[-_ ]?push|--force\b|-f\b)", f"{kind_p} {cmd_preview}", re.IGNORECASE)
-        )
         kind_low = kind_p.lower()
 
-        # Fail-closed 4-item auto_safe allowlist + explicit git_mode gating.
+        # Fail-closed 4-item auto_safe allowlist; git commits/pushes and irreversible writes ALWAYS require confirmation.
         if settings.sandbox_action_approval != "auto_safe" or requested_confirm:
             effective_confirm = True
-        elif is_git_push:
-            non_git_irrev = bool(
-                _IRREVERSIBLE_ACTION_RE.search(
-                    "\n".join(
-                        p
-                        for p in (
-                            title_p,
-                            cmd_preview,
-                            json.dumps(act_args, ensure_ascii=False, default=str)[:500] if act_args else "",
-                        )
-                        if p
-                    )
-                )
-            )
-            auto_allowed = (
-                kind_low == "git_push"
-                and settings.sandbox_git_mode == "auto_commit_and_push"
-                and not force_flag
-                and not non_git_irrev
-            )
-            effective_confirm = not auto_allowed
-        elif is_irrev:
+        elif is_git_push or is_git_commit or is_irrev:
             effective_confirm = True
-        elif is_git_commit:
-            auto_allowed = (
-                kind_low == "git_commit"
-                and settings.sandbox_git_mode in ("auto_commit", "auto_commit_and_push")
-            )
-            effective_confirm = not auto_allowed
         elif kind_low in AUTO_SAFE_ACTION_KINDS:
             effective_confirm = False
         else:
@@ -5496,7 +5606,7 @@ class PrivacyMcpHandlers:
                 )
             )
         cfg = VisionReaderConfig(
-            policy_mode=settings.image_policy_mode,  # type: ignore[arg-type]
+            policy_mode=parse_image_policy_mode(settings.image_policy_mode),
             endpoints=tuple(endpoints),
             enable_ocr_fallback=settings.enable_ocr_fallback,
         )
@@ -5530,7 +5640,7 @@ class PrivacyMcpHandlers:
                 extra={"reason_code": "local_only_policy", "raw_pixels_sent": 0},
             )
 
-        raw_img_mode = str(getattr(settings, "image_policy_mode", "balanced") or "balanced").strip().lower()
+        raw_img_mode = str(getattr(settings, "image_policy_mode", "ask") or "ask").strip().lower()
         if raw_img_mode == "off":
             return self._safe_policy_error(
                 "read_image", "connector", "disabled_by_policy",
@@ -5626,7 +5736,7 @@ class PrivacyMcpHandlers:
 
         safe_name = _sanitize_comms_attachment_display_name(raw_display_name)
         sess = self._get_airlock_session(settings)
-        eff_policy = settings.image_policy_mode
+        eff_policy = parse_image_policy_mode(settings.image_policy_mode)
 
         try:
             reader = self._get_vision_reader(settings)
@@ -5721,7 +5831,7 @@ class PrivacyMcpHandlers:
                 args.get("attachment_id"), question, settings, collector
             )
 
-        raw_img_mode = str(getattr(settings, "image_policy_mode", "balanced") or "balanced").strip().lower()
+        raw_img_mode = str(getattr(settings, "image_policy_mode", "ask") or "ask").strip().lower()
         if raw_img_mode == "off":
             return self._safe_policy_error(
                 "read_image", "sandbox", "disabled_by_policy",
@@ -5747,7 +5857,7 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        eff_policy = settings.image_policy_mode
+        eff_policy = parse_image_policy_mode(settings.image_policy_mode)
 
         ws: _WorkspaceEntry | None = None
         target_path: Path | None = None
@@ -6142,11 +6252,11 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
                 extra={"reason_code": "sandbox_exec_disabled"},
             )
-        if read_only or settings.sandbox_edit_approval == "read_only":
+        if read_only or not settings.sandbox_allow_edits:
             return self._safe_policy_error(
                 "sandbox_exec", "sandbox", "read_only_mode",
                 "sandbox_exec is refused in read-only mode so sandboxed commands cannot mutate mirror files.",
-                "Switch sandbox_edit_approval out of 'read_only' (and disable server read_only) to enable sandbox_exec.",
+                "Enable sandbox_allow_edits (and disable server read_only) to enable sandbox_exec.",
                 settings=settings, collector=collector,
                 extra={"reason_code": "read_only_mode"},
             )

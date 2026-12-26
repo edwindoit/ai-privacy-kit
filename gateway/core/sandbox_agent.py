@@ -60,6 +60,12 @@ from .contracts import (
     SensitivityLevel,
     SqlPolicyViolationError,
 )
+from .control_center import (
+    EXECUTION_LANES,
+    ExecutionLane,
+    is_sensitive_system_app,
+    validate_execution_lane,
+)
 from .desktop_agent import (
     DESKTOP_SNAPSHOT_OPEN_TAG,
     DesktopAction,
@@ -123,17 +129,17 @@ from .web_search import (
 )
 
 SandboxStatus = Literal["ok", "blocked_policy", "blocked_leak", "max_turns", "error"]
-SandboxEditApprovalMode = Literal["ask", "auto_apply", "read_only"]
-SandboxGitMode = Literal["off", "ask", "auto_commit", "auto_commit_and_push"]
+SandboxEditApprovalMode = Literal["ask", "read_only"]
+SandboxGitMode = Literal["disabled", "ask"]
 SandboxActionApprovalMode = Literal["auto_safe", "ask_always", "off"]
 CommsPersonalMode = Literal["off", "on_demand", "ask_first"]
 BrowserInteractionMode = Literal["off", "read_only", "interactive_confirm", "interactive_auto"]
 StrictFilePolicy = Literal[
     "auto_local",
     "block_and_notify",
+    "tee_zdr",
     "route_zdr",
     "ask_case_by_case",
-    "allow_masked",
 ]
 LlmTurnFn = Callable[[str, Sequence[Mapping[str, str]]], str]
 LocalStrictFallbackFn = Callable[[str, Sequence[str]], Mapping[str, Any] | str]
@@ -219,8 +225,8 @@ _GIT_COMMIT_CMD_RE = re.compile(r"\bgit\s+commit\b", re.IGNORECASE)
 
 _VALID_TEST_RUNNERS = frozenset({"python_unittest", "python_compile", "node_test"})
 _VALID_GIT_ACTIONS = frozenset({"log", "show", "branches", "pr_list", "pr_diff"})
-_VALID_EDIT_APPROVAL_MODES = frozenset({"ask", "auto_apply", "read_only"})
-_VALID_GIT_MODES = frozenset({"off", "ask", "auto_commit", "auto_commit_and_push"})
+_VALID_EDIT_APPROVAL_MODES = frozenset({"ask", "read_only"})
+_VALID_GIT_MODES = frozenset({"disabled", "ask"})
 _VALID_ACTION_APPROVAL_MODES = frozenset({"auto_safe", "ask_always", "off"})
 _VALID_COMMS_PERSONAL_MODES = frozenset({"off", "on_demand", "ask_first"})
 _VALID_COMMS_SCOPES = frozenset({"work", "personal", "all"})
@@ -228,10 +234,11 @@ _VALID_BROWSER_INTERACTION_MODES = frozenset({"off", "read_only", "interactive_c
 _VALID_STRICT_FILE_POLICIES = frozenset({
     "auto_local",
     "block_and_notify",
+    "tee_zdr",
     "route_zdr",
     "ask_case_by_case",
-    "allow_masked",
 })
+_VALID_EXECUTION_LANES = frozenset(EXECUTION_LANES)
 _BROWSER_INTERACTION_RANK: dict[str, int] = {
     "off": 0,
     "read_only": 1,
@@ -428,11 +435,15 @@ class SandboxAgentConfig:
     allow_exec: bool | None = None
     allow_tests: bool | None = None
     prefer_deterministic_tables: bool = True
+    schema_exec_alias_columns: bool = True
+    execution_lane: ExecutionLane = "masked_mirror"
     git_mode: SandboxGitMode = "ask"
     action_approval_mode: SandboxActionApprovalMode = "auto_safe"
     comms_personal_mode: CommsPersonalMode = "on_demand"
     browser_interaction_mode: BrowserInteractionMode | None = None
+    browser_allowed_domains: tuple[str, ...] = ()
     desktop_control_mode: DesktopControlMode = "off"
+    desktop_allowed_apps: tuple[str, ...] = ()
     allow_web_search: bool = True
     preset: Preset = Preset.SAFE_FRONTIER
     local_only_lockdown: bool = False
@@ -449,6 +460,7 @@ class SandboxAgentConfig:
     def __post_init__(self) -> None:
         for bfield in (
             "prefer_deterministic_tables",
+            "schema_exec_alias_columns",
             "allow_web_search",
             "local_only_lockdown",
             "allow_unsandboxed_fallback",
@@ -514,6 +526,7 @@ class SandboxAgentConfig:
             object.__setattr__(self, "browser_interaction_mode", "read_only")
 
         for field_name, valid_set in (
+            ("execution_lane", _VALID_EXECUTION_LANES),
             ("git_mode", _VALID_GIT_MODES),
             ("action_approval_mode", _VALID_ACTION_APPROVAL_MODES),
             ("comms_personal_mode", _VALID_COMMS_PERSONAL_MODES),
@@ -527,6 +540,17 @@ class SandboxAgentConfig:
                     f"Invalid {field_name} {raw_v!r}; expected one of {sorted(valid_set)}."
                 )
             object.__setattr__(self, field_name, raw_v.strip().lower())
+
+        object.__setattr__(
+            self,
+            "browser_allowed_domains",
+            tuple(dict.fromkeys(str(d).strip().lower() for d in (self.browser_allowed_domains or ()) if str(d).strip())),
+        )
+        object.__setattr__(
+            self,
+            "desktop_allowed_apps",
+            tuple(dict.fromkeys(str(a).strip() for a in (self.desktop_allowed_apps or ()) if str(a).strip())),
+        )
 
         if not isinstance(self.approved_desktop_signatures, (tuple, list)):
             raise ContractValidationError("approved_desktop_signatures must be a tuple or list of strings.")
@@ -606,30 +630,42 @@ class SandboxAgentConfig:
         raw_sf_policy = str(getattr(settings, "strict_file_policy", "auto_local") or "auto_local").strip().lower()
         zdr_enabled = bool(getattr(settings, "openweight_zdr_enabled", False))
         zdr_model = str(getattr(settings, "openweight_zdr_model", "") or "").strip()
-        if raw_sf_policy == "route_zdr" and not (
+        if raw_sf_policy in ("route_zdr", "tee_zdr") and not (
             not locked_local and zdr_enabled and zdr_model and zdr_upstream_configured
         ):
             eff_sf_policy = "block_and_notify"
-        elif locked_local and raw_sf_policy in ("allow_masked", "route_zdr", "ask_case_by_case"):
+        elif locked_local and raw_sf_policy in ("route_zdr", "tee_zdr", "ask_case_by_case"):
+            eff_sf_policy = "block_and_notify"
+        elif raw_sf_policy not in _VALID_STRICT_FILE_POLICIES:
             eff_sf_policy = "block_and_notify"
         else:
             eff_sf_policy = raw_sf_policy
+        allow_edits_s = bool(getattr(settings, "sandbox_allow_edits", True))
+        raw_git = str(getattr(settings, "sandbox_git_mode", "ask") or "ask").strip().lower()
+        eff_git = "disabled" if raw_git in ("disabled", "off") else "ask"
         kwargs: dict[str, Any] = {
             "max_turns": int(getattr(settings, "sandbox_max_turns", DEFAULT_MAX_TURNS)),
             "max_wall_seconds": float(
                 getattr(settings, "sandbox_max_wall_seconds", DEFAULT_MAX_WALL_SECONDS)
             ),
             "strict_file_policy": eff_sf_policy,
-            "edit_approval_mode": getattr(settings, "sandbox_edit_approval", "ask"),
+            "allow_edits": allow_edits_s,
+            "edit_approval_mode": "ask" if allow_edits_s else "read_only",
             "allow_exec": bool(getattr(settings, "sandbox_allow_exec", True)),
             "prefer_deterministic_tables": bool(
                 getattr(settings, "sandbox_prefer_deterministic_tables", True)
             ),
-            "git_mode": getattr(settings, "sandbox_git_mode", "ask"),
+            "schema_exec_alias_columns": bool(
+                getattr(settings, "schema_exec_alias_columns", True)
+            ),
+            "execution_lane": str(getattr(settings, "execution_lane", "masked_mirror") or "masked_mirror"),
+            "git_mode": eff_git,
             "action_approval_mode": getattr(settings, "sandbox_action_approval", "auto_safe"),
             "comms_personal_mode": getattr(settings, "comms_personal_mode", "on_demand"),
-            "browser_interaction_mode": getattr(settings, "browser_interaction_mode", "read_only"),
+            "browser_interaction_mode": getattr(settings, "browser_interaction_mode", "off"),
+            "browser_allowed_domains": tuple(getattr(settings, "browser_allowed_domains", ()) or ()),
             "desktop_control_mode": getattr(settings, "desktop_control_mode", "off"),
+            "desktop_allowed_apps": tuple(getattr(settings, "desktop_allowed_apps", ()) or ()),
             "allow_web_search": (
                 False
                 if locked_local
@@ -2209,6 +2245,10 @@ class MaskedSandboxAgent:
         self._ws_by_name = ws_map
         self._llm_fn = llm_fn
         self.config = config if config is not None else SandboxAgentConfig()
+        if self.config.execution_lane == "single_target_cloud" and self._workspaces:
+            raise ContractValidationError(
+                "single_target_cloud (lane 3) forbids mounting any Masked Mirror or local filesystem workspace."
+            )
         self._local_only_lockdown = bool(self.config.local_only_lockdown) or _is_control_settings_local_only(
             control_settings
         )
@@ -2600,8 +2640,7 @@ class MaskedSandboxAgent:
                 SandboxAgentResult(
                     status="blocked_policy",
                     final_answer=(
-                        "Cloud frontier invocation refused because local-only lockdown / "
-                        "Maximum Privacy policy is active (0 cloud bytes sent)."
+                        "Cloud frontier invocation refused because Local only / Lockdown policy is active."
                     ),
                     masked_final_answer="",
                     turns_used=0,
@@ -2613,6 +2652,32 @@ class MaskedSandboxAgent:
                     error="local_only_lockdown",
                 )
             )
+
+        if self.config.execution_lane == "single_target_cloud":
+            lane_start = validate_execution_lane(
+                self.config.execution_lane,
+                has_mounted_mirror=bool(self._workspaces),
+                has_filesystem_access=bool(self._workspaces),
+                browser_allowed_domains=self.config.browser_allowed_domains,
+                desktop_allowed_apps=self.config.desktop_allowed_apps,
+                lockdown=self._local_only_lockdown,
+            )
+            if not lane_start.allowed:
+                _record_limit(lane_start.reason_code)
+                return _finalize(
+                    SandboxAgentResult(
+                        status="blocked_policy",
+                        final_answer=lane_start.message,
+                        masked_final_answer="",
+                        turns_used=0,
+                        bytes_outbound=0,
+                        warnings=(lane_start.message,),
+                        limits_hit=tuple(limits_hit),
+                        strict_hits=tuple(strict_hits),
+                        elapsed_ms=(time.monotonic() - started) * 1000.0,
+                        error=lane_start.reason_code,
+                    )
+                )
 
         try:
             stores, sessions = self._load_stores_and_sessions()
@@ -2764,11 +2829,11 @@ class MaskedSandboxAgent:
                     strict_list_txt = (
                         ", ".join(ranked_strict_pre[:5]) if ranked_strict_pre else f"{strict_pre} STRICT file(s)"
                     )
-                    if self.config.strict_file_policy == "route_zdr":
+                    if self.config.strict_file_policy in ("route_zdr", "tee_zdr"):
                         policy_msg = (
-                            f"Matching note(s) are marked STRICT ({strict_list_txt}), and 'route_zdr' requires an "
-                            "enabled and configured Zero-Data-Retention upstream. Refusing frontier cloud fallback "
-                            "(0 cloud bytes sent)."
+                            f"Matching note(s) are marked STRICT ({strict_list_txt}), and Private Cloud (TEE) "
+                            "routing requires an enabled and configured Private Cloud (TEE) upstream. "
+                            "Refusing frontier cloud fallback."
                         )
                     elif self.config.strict_file_policy == "ask_case_by_case":
                         policy_msg = (
@@ -3827,6 +3892,7 @@ class MaskedSandboxAgent:
                             tables,
                             task_s,
                             sensitive_terms=self.config.custom_strip_terms,
+                            alias_columns=self.config.schema_exec_alias_columns,
                         )
                         for s_lbl, s_cnt in sanitized_schema.scrubbed_entities_count.items():
                             if isinstance(s_cnt, int) and s_cnt > 0:
@@ -4011,11 +4077,11 @@ class MaskedSandboxAgent:
                     is_irrev, is_git_commit, is_git_push = _is_irreversible_proposed_action(
                         kind_p, title_p, cmd_preview, act_args
                     )
-                    if (is_git_commit or is_git_push) and self.config.git_mode == "off":
+                    if (is_git_commit or is_git_push) and self.config.git_mode == "disabled":
                         msg = _structured_tool_error(
                             "disabled_by_policy",
-                            f"Git action `{kind_p}` is disabled by policy (git_mode='off').",
-                            "Set sandbox_git_mode to 'ask', 'auto_commit', or 'auto_commit_and_push'.",
+                            f"Git action `{kind_p}` is disabled by policy (git_mode='disabled').",
+                            "Set sandbox_git_mode to 'ask' to review and approve git actions.",
                         )
                         outputs_by_idx[c_idx] = (
                             msg,
@@ -4032,45 +4098,14 @@ class MaskedSandboxAgent:
                         )
                         continue
 
-                    force_flag = bool(re.search(r"(?:force[-_ ]?push|--force\b|-f\b)", f"{kind_p} {cmd_preview}", re.IGNORECASE))
                     kind_low = kind_p.strip().lower()
                     # Fail-closed explicit allowlist for auto_safe: ONLY explicitly allowlisted safe
-                    # local kinds (or explicitly policy-enabled non-force git_commit / git_push) may
-                    # auto-execute. Every unrecognized kind (submit, send, pay, delete, shell, etc.)
-                    # MUST require explicit human confirmation!
+                    # local kinds may auto-execute. Git commits/pushes and every irreversible or
+                    # unrecognized kind ALWAYS require explicit human confirmation!
                     if self.config.action_approval_mode != "auto_safe" or requested_confirm:
                         effective_confirm = True
-                    elif is_git_push:
-                        non_git_irrev = bool(
-                            _IRREVERSIBLE_ACTION_RE.search(
-                                "\n".join(
-                                    p
-                                    for p in (
-                                        title_p,
-                                        cmd_preview,
-                                        json.dumps(dict(act_args), ensure_ascii=False, default=str)[:500]
-                                        if act_args
-                                        else "",
-                                    )
-                                    if p
-                                )
-                            )
-                        )
-                        auto_allowed = (
-                            kind_low == "git_push"
-                            and self.config.git_mode == "auto_commit_and_push"
-                            and not force_flag
-                            and not non_git_irrev
-                        )
-                        effective_confirm = not auto_allowed
-                    elif is_irrev:
+                    elif is_git_push or is_git_commit or is_irrev:
                         effective_confirm = True
-                    elif is_git_commit:
-                        auto_allowed = (
-                            kind_low == "git_commit"
-                            and self.config.git_mode in ("auto_commit", "auto_commit_and_push")
-                        )
-                        effective_confirm = not auto_allowed
                     elif kind_low in _AUTO_SAFE_LOCAL_ACTION_KINDS:
                         effective_confirm = False
                     else:
@@ -4197,6 +4232,56 @@ class MaskedSandboxAgent:
                     t_da = time.monotonic()
                     act_kind = str(args.get("action") or args.get("kind") or "inspect").strip()
                     app_name_d = args.get("app_name")
+                    lane_da = validate_execution_lane(
+                        self.config.execution_lane,
+                        tool="desktop_act",
+                        has_mounted_mirror=bool(self._workspaces),
+                        has_filesystem_access=bool(self._workspaces),
+                        browser_allowed_domains=self.config.browser_allowed_domains,
+                        desktop_allowed_apps=self.config.desktop_allowed_apps,
+                        target_app=str(app_name_d).strip() if isinstance(app_name_d, str) and app_name_d.strip() else None,
+                        lockdown=self._local_only_lockdown,
+                    )
+                    if not lane_da.allowed:
+                        if lane_da.handoff_tool:
+                            msg = json.dumps(
+                                {
+                                    "ok": False,
+                                    "error_code": "disabled_by_policy",
+                                    "reason_code": lane_da.reason_code,
+                                    "execution_lane": lane_da.lane,
+                                    "handoff_tool": lane_da.handoff_tool,
+                                    "proposed_handoff": {
+                                        "tool": lane_da.handoff_tool,
+                                        "kind": "desktop_handoff",
+                                        "read_only": True,
+                                        "reason_code": lane_da.reason_code,
+                                    },
+                                    "message": lane_da.message,
+                                    "remediation": "Call propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session.",
+                                },
+                                ensure_ascii=False,
+                            )
+                        else:
+                            msg = _structured_tool_error(
+                                "disabled_by_policy",
+                                lane_da.message,
+                                "Review execution_lane and desktop_allowed_apps in Control Center.",
+                            )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "desktop_act",
+                                "desktop",
+                                False,
+                                0.0,
+                                len(msg),
+                                detail=lane_da.reason_code,
+                                error_code="disabled_by_policy",
+                            ),
+                        )
+                        continue
                     if self.config.desktop_control_mode == "off":
                         msg = _structured_tool_error(
                             "disabled_by_policy",
@@ -4301,8 +4386,12 @@ class MaskedSandboxAgent:
                     # and NEVER leak raw confirmation signatures back to the LLM!
                     # Trusted human approvals enter ONLY via `SandboxAgentConfig.approved_desktop_signatures`.
                     primary_sess = _get_desktop_mask_session()
+                    safe_desk_apps = tuple(
+                        a for a in self.config.desktop_allowed_apps if not is_sensitive_system_app(a)
+                    )
                     d_cfg = DesktopAgentConfig(
                         mode=self.config.desktop_control_mode,
+                        allowed_apps=safe_desk_apps,
                         custom_strip_terms=self.config.custom_strip_terms,
                     )
                     trusted_sigs_tuple = tuple(sorted(remaining_approved_desktop_sigs))
@@ -5253,6 +5342,55 @@ class MaskedSandboxAgent:
                     url_raw = str(args.get("url") or "").strip()
                     goal_raw = str(args.get("goal") or "Read the main visible content on this page.").strip()[:500]
                     req_mode_raw = args.get("interaction_mode")
+                    lane_wb_pre = validate_execution_lane(
+                        self.config.execution_lane,
+                        tool="web_browse",
+                        has_mounted_mirror=bool(self._workspaces),
+                        has_filesystem_access=bool(self._workspaces),
+                        browser_allowed_domains=self.config.browser_allowed_domains,
+                        desktop_allowed_apps=self.config.desktop_allowed_apps,
+                        lockdown=self._local_only_lockdown,
+                    )
+                    if not lane_wb_pre.allowed:
+                        if lane_wb_pre.handoff_tool:
+                            msg = json.dumps(
+                                {
+                                    "ok": False,
+                                    "error_code": "disabled_by_policy",
+                                    "reason_code": lane_wb_pre.reason_code,
+                                    "execution_lane": lane_wb_pre.lane,
+                                    "handoff_tool": lane_wb_pre.handoff_tool,
+                                    "proposed_handoff": {
+                                        "tool": lane_wb_pre.handoff_tool,
+                                        "kind": "browser_handoff",
+                                        "read_only": True,
+                                        "reason_code": lane_wb_pre.reason_code,
+                                    },
+                                    "message": lane_wb_pre.message,
+                                    "remediation": "Call propose_action to request a human-approved browser handoff, or switch to an isolated local_hands or single_target_cloud session.",
+                                },
+                                ensure_ascii=False,
+                            )
+                        else:
+                            msg = _structured_tool_error(
+                                "disabled_by_policy",
+                                lane_wb_pre.message,
+                                "Review execution_lane and browser_allowed_domains in Control Center.",
+                            )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "web_browse",
+                                "web",
+                                False,
+                                0.0,
+                                len(msg),
+                                detail=lane_wb_pre.reason_code,
+                                error_code="disabled_by_policy",
+                            ),
+                        )
+                        continue
                     req_mode = (
                         str(req_mode_raw).strip().lower()
                         if isinstance(req_mode_raw, str) and req_mode_raw.strip()
@@ -5346,6 +5484,36 @@ class MaskedSandboxAgent:
                         outputs_by_idx[c_idx] = (
                             msg,
                             SandboxToolStep(turn_idx, "web_browse", "web", False, 0.0, len(msg), detail=url_err),
+                        )
+                        continue
+                    lane_wb_dom = validate_execution_lane(
+                        self.config.execution_lane,
+                        tool="web_browse",
+                        has_mounted_mirror=bool(self._workspaces),
+                        has_filesystem_access=bool(self._workspaces),
+                        browser_allowed_domains=self.config.browser_allowed_domains,
+                        desktop_allowed_apps=self.config.desktop_allowed_apps,
+                        target_domain=clean_url,
+                        lockdown=self._local_only_lockdown,
+                    )
+                    if not lane_wb_dom.allowed:
+                        msg = _structured_tool_error(
+                            "disabled_by_policy",
+                            lane_wb_dom.message,
+                            "Ensure the target domain is in browser_allowed_domains for the active execution lane.",
+                        )
+                        outputs_by_idx[c_idx] = (
+                            msg,
+                            SandboxToolStep(
+                                turn_idx,
+                                "web_browse",
+                                "web",
+                                False,
+                                0.0,
+                                len(msg),
+                                detail=lane_wb_dom.reason_code,
+                                error_code="disabled_by_policy",
+                            ),
                         )
                         continue
                     if self.config.custom_strip_terms:
@@ -5560,7 +5728,7 @@ class MaskedSandboxAgent:
                     tracker.record_tokens_in_text(safe_out, stores, sessions, extra_rehydrate_sessions)
                     if not ok_f and w_err_code:
                         remed = (
-                            "Enable sandbox edits (edit_approval_mode='ask' or 'auto_apply') or provide a patch suggestion."
+                            "Enable sandbox edits (edit_approval_mode='ask') or provide a patch suggestion."
                             if w_err_code == "read_only_mode"
                             else (
                                 "Use list_dir or find_files to confirm the path."

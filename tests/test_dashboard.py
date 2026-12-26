@@ -275,15 +275,17 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         "web_search_policy_mode": {"off", "auto_minimize", "confirm_first", "always_ask"},
         "browser_interaction_mode": {"off", "read_only", "interactive_confirm", "interactive_auto"},
         "desktop_control_mode": {"off", "inspect", "interactive_confirm"},
-        "image_policy_mode": {"strict", "local_only", "balanced", "redact_before_cloud", "permissive"},
-        "sandbox_edit_approval": {"ask", "auto_apply", "read_only"},
-        "sandbox_git_mode": {"off", "ask", "auto_commit", "auto_commit_and_push"},
+        "image_policy_mode": {"strict", "local_only", "ask"},
+        "execution_lane": {"masked_mirror", "local_hands", "single_target_cloud"},
+        "sandbox_allow_edits": {True, False},
+        "sandbox_git_mode": {"ask", "disabled"},
         "sandbox_action_approval": {"auto_safe", "ask_always", "off"},
         "sandbox_harness_mode": {"portable", "native_antigravity", "auto"},
         "reconciler_review_mode": {"auto", "always", "off"},
     }
     EXPECTED_SWITCHES = {
         "sandbox_prefer_deterministic_tables",
+        "schema_exec_alias_columns",
         "mirror_auto_onboard_projects",
         "sandbox_allow_exec",
         "sandbox_inherit_workspace_rules",
@@ -318,8 +320,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(
             re.findall(r'\{ short: "([^"]+)"', stages),
             [
-                "Entity Masker", "Masked Folders & Sensitive Files", "Masked Mirror & Sandbox", "Safe Tools",
-                "Privacy Shield: final checks", "Agents & Subagents", "Review & Apply",
+                "Masking & Always Blocked", "Masked Folders & Private Files", "Masked Mirror & Sandbox", "Safe Tools",
+                "Routing & Private Files", "Agents, Tools & Optional Local Add-ons", "Review & Apply",
             ],
         )
         loop = _js_block("function drawLoop() {", "function markLoop() {")
@@ -349,12 +351,14 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
         for text in [visible, *spoken]:
             self.assertNotRegex(text, retired)
-        for term in ("Privacy Shield", "Masked Mirror", "Sandbox", "Safe Tools", "Review & Apply", "Entity Masker", "Always Blocked", "Sensitive Files", "Masked folders"):
+        for term in ("Privacy Shield", "Masked Mirror", "Sandbox", "Safe Tools", "Review & Apply", "Masking & Always Blocked", "Private Files", "Masked folders"):
             self.assertIn(term, visible)
-        # One term for these files, and one name for the enclave model, in every text on the page.
-        old = re.compile(r"private files?\b|extra sensitive|protected folders?|zero-data-retention|\bZDR API\b|nightly name learning|STRICT\)", re.I)
+        # Edwin's locked Stream B vocabulary: plain labels, zero "0 bytes out" / "0 cloud bytes", zero "X/10" scores.
+        for label in ("Local AI", "Private Cloud AI (TEE)", "Frontier AI (Masked)", "People & Clients", "Optional Local Add-ons", "Not AI-reviewed"):
+            self.assertIn(label, _DASHBOARD_JS)
+        banned = re.compile(r"0 bytes out|0 cloud bytes|extra sensitive|protected folders?|zero-data-retention|\bZDR API\b|nightly name learning|STRICT\)|out of 10|\bTEE or ZDR\b", re.I)
         for text in [visible, *spoken]:
-            self.assertNotRegex(text, old)
+            self.assertNotRegex(text, banned)
 
     def test_stage_buttons_wrap_so_none_is_cut_off(self) -> None:
         rules = re.findall(r"\.stage-nav \{([^}]*)\}", self.demo)
@@ -373,56 +377,51 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertTrue(needed in ids or needed in built_by_script, needed)
 
     def test_presets_exist_only_in_the_danger_zone_and_ask_first(self) -> None:
-        block = _js_block("var PRESETS = [", "var ICONS = {")
-        self.assertEqual(re.findall(r'title: "([^"]+)"', block), ["Lockdown", "Strict", "Balanced", "Full Assistant"])
-        presets = dict(re.findall(r'id: "([a-z_]+)", title: "[^"]+", posture: "([a-z]+)"', block))
-        self.assertEqual(
-            presets,
-            {"maximum_privacy": "lockdown", "balanced": "balanced", "full_assistant": "fast", "strict": "strict"},
-        )
-        for name, posture in presets.items():
-            self.assertIn(posture, control_center.POSTURE_PRESETS)
-            self.assertTrue(name in control_center.NORMIE_PRESETS or name in control_center.POSTURE_PRESETS, name)
-
+        # Overlapping presets are gone; Safety & Lockdown holds only the Lockdown kill-switch and Reset defaults.
+        self.assertNotIn("var PRESETS = [", _DASHBOARD_JS)
         self.assertNotIn("How private should your AI be?", self.demo)
         overview = self.demo[self.demo.index('id="panel-overview"'): self.demo.index('id="panel-activity"')]
         self.assertNotIn("preset", overview.lower())
         self.assertGreater(self.demo.index('id="danger-root"'), self.demo.index('id="panel-advanced"'))
 
-        # Both actions run only from the confirm panel, and the reset has one single call.
+        # Both actions run only from the confirm panel, and reset has one single call.
         danger = _js_block("function buildDanger() {", "function openAdvanced(")
         self.assertIn('"Yes, reset all settings", resetDefaults, reset)', danger)
-        self.assertIn("function () { choosePreset(p); }, b)", danger)
-        self.assertEqual(_DASHBOARD_JS.count("choosePreset("), 2)
+        self.assertIn("save({ lockdown: turningOn }", danger)
         self.assertEqual(_DASHBOARD_JS.count("resetDefaults"), 2)
         self.assertEqual(_DASHBOARD_JS.count('"/config/reset"'), 1)
         self.assertIn('text: "Reset defaults"', danger)
+        self.assertIn('id: "lockdown-btn"', danger)
         self.assertNotRegex(_DASHBOARD_JS, r"\b(?:confirm|alert|prompt)\(")
 
     def test_tips_never_change_a_protection_level_or_replace_a_list(self) -> None:
         tips = _js_block("// ---- To do ----", "// ---- Protection level in the top bar ----")
         unsafe = set(re.findall(r'"(\w+)"', tips[tips.index("var UNSAFE_TIP_KEYS"): tips.index("];")]))
         self.assertLessEqual(
-            {"posture", "default_preset", "preset", "custom_strip_terms", "mirror_strict_allowlist", "mirror_strict_additions", "extra_system_prompt"},
+            {
+                "lockdown", "default_engine", "private_files_mode", "execution_lane",
+                "posture", "default_preset", "preset", "custom_strip_terms",
+                "mirror_strict_allowlist", "mirror_strict_additions", "extra_system_prompt",
+                "browser_allowed_domains", "desktop_allowed_apps",
+            },
             unsafe,
         )
         self.assertNotIn("/recommendations/apply", _DASHBOARD_JS)
-        # The patch is made at the click, so an old tip cannot bring back old masking choices.
         self.assertIn("save(safePatch(rec.patch)", tips)
-        self.assertIn("Object.assign({}, ctrl.settings.entity_policies, out.entity_policies)", tips)
-        for text in ('" waiting", "Preview"', '" your review", "Review"', '" needs a sync"', '"Local LLM is offline"', '"Desktop Control needs permission"'):
+        for text in ('" waiting", "Preview"', '" your review", "Review"', '" needs a sync"', '"Local AI is offline"', '"Desktop Control needs permission"'):
             self.assertIn(text, tips)
 
     def test_each_choice_explains_itself_without_dot_meters(self) -> None:
-        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         options = re.findall(r"\{ values: \[.*?\}(?=,?\n)", cards)
-        self.assertGreater(len(options), 30)
+        self.assertGreaterEqual(len(options), 28)
         for option in options:
             self.assertRegex(option, r'trade: "[^"]{10,}"')
             self.assertNotRegex(option, r"\b[pc]: \d")
         for key in (
-            "sandbox_edit_approval", "sandbox_action_approval", "comms_personal_mode",
-            "web_search_policy_mode", "browser_interaction_mode", "desktop_control_mode", "reconciler_review_mode",
+            "sandbox_action_approval", "comms_personal_mode",
+            "web_search_policy_mode", "browser_interaction_mode", "desktop_control_mode",
+            "reconciler_review_mode", "execution_lane",
         ):
             chunk = cards[cards.index(f'key: "{key}"'):]
             self.assertGreaterEqual(len(re.findall(r"\{ values: ", chunk[: chunk.index("] }")])), 3, key)
@@ -434,18 +433,21 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             self.assertIn(f'"{name}"', cards)
 
     def test_one_amber_line_shows_only_for_a_choice_that_can_send_or_change_more(self) -> None:
-        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         risky = {v: text for v, text in re.findall(r'\{ values: \["(\w+)"[^\]]*\][^\n]*?risk: "([^"]+)"', cards)}
-        self.assertEqual(set(risky), {"auto_apply", "interactive_auto", "permissive", "auto_commit_and_push"})
+        self.assertEqual(set(risky), {"interactive_auto", "single_target_cloud"})
+        # Removed unsafe values must never reappear in CARDS.
+        for removed in ("auto_apply", "auto_commit", "auto_commit_and_push", "permissive", "allow_masked"):
+            self.assertNotIn(f'"{removed}"', cards)
         # Each choice that you start with is quiet.
         self.assertFalse(set(risky) & {str(v) for v in control_center.ControlCenterSettings().to_dict().values()})
         self.assertIn("if (risk) risk.set(!on && !reason && c.offRisk ? c.offRisk : \"\");", _DASHBOARD_JS)
         self.assertEqual(re.findall(r'type: "switch", label: "([^"]+)", offRisk:', cards), ["Local Math"])
 
     def test_connector_and_sandbox_controls_match_the_settings_contract(self) -> None:
-        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         chunks = re.split(r'\{ key: "', cards)[1:]
-        segments: dict[str, set[str]] = {}
+        segments: dict[str, set[object]] = {}
         switches: set[str] = set()
         for chunk in chunks:
             key = chunk[: chunk.index('"')]
@@ -454,8 +456,13 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             else:
                 vals: set[object] = set()
                 for group in re.findall(r"values: \[(.*?)\]", chunk):
-                    for tok in re.findall(r'"(\w+)"|(\d+)', group):
-                        vals.add(tok[0] if tok[0] else int(tok[1]))
+                    for tok in re.findall(r'"(\w+)"|(\d+)|\b(true|false)\b', group):
+                        if tok[0]:
+                            vals.add(tok[0])
+                        elif tok[1]:
+                            vals.add(int(tok[1]))
+                        elif tok[2]:
+                            vals.add(tok[2] == "true")
                 segments[key] = vals
         self.assertEqual(segments, self.EXPECTED_SEGMENTS)
         self.assertEqual(switches, self.EXPECTED_SWITCHES)
@@ -466,112 +473,99 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             key = chunk[: chunk.index('"')]
             if key not in base.to_dict() or key in switches:
                 continue
-            for m_opt in re.finditer(r'\{ values: \[(?:"(\w+)"|(\d+))', chunk):
-                option: object = m_opt.group(1) if m_opt.group(1) else int(m_opt.group(2))
-                if option == "redact_before_cloud":  # shown only when a gateway reports it
-                    continue
+            for m_opt in re.finditer(r'\{ values: \[(?:"(\w+)"|(\d+)|(true|false))', chunk):
+                if m_opt.group(1):
+                    option: object = m_opt.group(1)
+                elif m_opt.group(2):
+                    option = int(m_opt.group(2))
+                else:
+                    option = m_opt.group(3) == "true"
                 self.assertEqual(base.apply_patch({key: option}).to_dict()[key], option)
 
     def test_original_image_is_never_described_as_masked(self) -> None:
-        option = _js_block('values: ["permissive"]', "}")
-        self.assertIn('risk: "The original picture can leave this computer without a question."', option)
-        self.assertIn("original picture is sent", option)
-        self.assertIn('"Raw pixels are the original picture. Names in it are not masked."', _DASHBOARD_JS)
-
-    # What each choice of the Stage 5 policy saves.
-    STRICT_POLICY = {
-        "block_and_notify": {"mirror_exclude_strict": True, "strict_file_policy": "block_and_notify"},
-        "auto_local": {"mirror_exclude_strict": True, "strict_file_policy": "auto_local"},
-        "route_zdr": {"mirror_exclude_strict": True, "strict_file_policy": "route_zdr"},
-        "ask_case_by_case": {"mirror_exclude_strict": True, "strict_file_policy": "ask_case_by_case"},
-        "auto_send": {"mirror_exclude_strict": False},
-    }
+        img_card = _js_block('title: "Images & Screenshots"', "    addons: [")
+        # Locked Decision #4: ONLY local_only and ask exist (no balanced auto-fallback, no permissive).
+        self.assertIn('values: ["local_only", "strict"], label: "Local only"', img_card)
+        self.assertIn('values: ["ask"], label: "Local first, ask before cloud"', img_card)
+        self.assertNotIn('"balanced"', img_card)
+        self.assertNotIn('"permissive"', img_card)
+        self.assertIn("Raw pixels are never auto-forwarded to the cloud.", img_card)
 
     def test_sensitive_files_policy_has_four_choices_from_strict_to_open(self) -> None:
-        choices = _js_block("var STRICT_CHOICES = [", "\n  ];")
+        # Stage 5 holds Default Engine (3 plain choices) and Private Files (2 choices: Local AI only vs Private Cloud AI (TEE), NO allow_masked).
+        eng = _js_block("var DEFAULT_ENGINE_CHOICES = [", "\n  ];")
         self.assertEqual(
-            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", text: "([^"]+)"', choices),
+            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", badge: "([^"]+)"', eng),
             [
-                ("block_and_notify", "Block", "Never sent to any AI"),
-                ("auto_local", "Local LLM", "Answered on this computer only"),
-                ("route_zdr", "Private AI Model (TEE)", "Encrypted in the cloud"),
-                ("frontier", "Frontier AI (masked)", "Names become stand-ins"),
+                ("local_only", "Local AI", "Local only"),
+                ("tee_or_zdr", "Private Cloud AI (TEE)", "Private Cloud (TEE)"),
+                ("frontier_masked", "Frontier AI (Masked)", "Frontier (Masked)"),
             ],
         )
-        ways = _js_block("var FRONTIER_CHOICES = [", "\n  ];")
+        priv = _js_block("var PRIVATE_FILES_CHOICES = [", "\n  ];")
         self.assertEqual(
-            re.findall(r'\{ id: "(\w+)", label: "([^"]+)"', ways), [("ask_case_by_case", "Ask each time"), ("auto_send", "Auto-send")]
+            re.findall(r'\{ id: "(\w+)", label: "([^"]+)", badge: "([^"]+)"', priv),
+            [
+                ("local_only", "Local AI only", "Local only"),
+                ("tee_or_zdr", "Private Cloud AI (TEE)", "Private Cloud (TEE)"),
+            ],
         )
-        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
-        for text in (
-            "Sensitive Files are never sent to any AI.", "Pauses and asks before a masked copy is sent.", "Secrets are blocked in each choice.",
-            "Masked copies of Sensitive Files leave this computer without a question.",
-        ):
-            self.assertIn(text, card)
+        self.assertNotIn("allow_masked", priv)
+        self.assertNotIn("auto_send", priv)
+        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6:")
+        self.assertIn('info("Private Cloud AI (TEE)", TEE_INFO)', card)
+        self.assertIn("Hardware TEE vs Policy ZDR", _DASHBOARD_JS)
+        self.assertIn("Python does not verify cryptographic remote attestation quotes.", _DASHBOARD_JS)
 
     def test_extra_sensitive_policy_saves_both_settings_in_one_request(self) -> None:
-        rows = _js_block("var STRICT_CHOICES = [", "\n  ];") + _js_block("var FRONTIER_CHOICES = [", "\n  ];")
-        saved = {
-            name: json.loads(re.sub(r"(\w+):", r'"\1":', patch))
-            for name, patch in re.findall(r'\{ id: "(\w+)"[^\n]*patch: (\{[^}]*\})', rows)
-        }
-        self.assertEqual(saved, self.STRICT_POLICY)
-        # The gateway accepts each patch as it is, also right after each other choice.
-        for first in self.STRICT_POLICY.values():
-            for patch in self.STRICT_POLICY.values():
-                after = control_center.ControlCenterSettings().apply_patch(first).apply_patch(patch).to_dict()
-                self.assertEqual({k: after[k] for k in patch}, patch)
-        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
-        self.assertEqual(card.count("save("), 1)
-        self.assertIn("save(supportedPatch(c.patch)", card)
-        # Frontier AI starts with the question, never with Auto-send.
-        self.assertIn("else if (!isFrontier()) choose(FRONTIER_CHOICES[0]);", card)
-        self.assertIn(
-            'return ctrl.settings.mirror_exclude_strict === false ? "auto_send" : (ctrl.settings.strict_file_policy || "auto_local");',
-            _js_block("function strictRoute() {", "\n"),
-        )
-        # A tip for this policy may not leave the two settings in conflict.
-        self.assertIn('if (out.strict_file_policy && supports("mirror_exclude_strict")) out.mirror_exclude_strict = true;', _DASHBOARD_JS)
+        # Each Stage 5 setting saves cleanly and validates directly against ControlCenterSettings.
+        for eng_val in ("local_only", "tee_or_zdr", "frontier_masked"):
+            for priv_val in ("local_only", "tee_or_zdr"):
+                after = control_center.ControlCenterSettings().apply_patch(
+                    {"default_engine": eng_val, "private_files_mode": priv_val}
+                ).to_dict()
+                self.assertEqual(after["default_engine"], eng_val)
+                self.assertEqual(after["private_files_mode"], priv_val)
+        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6:")
+        self.assertIn("save({ default_engine: c.id }", card)
+        self.assertIn("save({ private_files_mode: c.id }", card)
 
     def test_extra_sensitive_policy_locks_every_cloud_choice_in_maximum_privacy(self) -> None:
         locks = _js_block("var LOCKED_IN_LOCKDOWN = {", "};")
-        self.assertIn('strict_file_policy: ["route_zdr", "ask_case_by_case", "allow_masked"], mirror_exclude_strict: [false],', locks)
-        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
-        self.assertIn("valueLocked(k, c.patch[k])", card)
-        self.assertIn("b.disabled = locked(c.patch ? c : FRONTIER_CHOICES[0]);", card)
-        self.assertIn("b.disabled = locked(FRONTIER_CHOICES[i]);", card)
-        self.assertIn("Lockdown locks some of these choices.", card)
+        self.assertIn("default_engine: true, private_files_mode: true, mask_third_party_details: true, execution_lane: true,", locks)
+        card = _js_block("function buildStrictPolicy() {", "// ---- Stage 6:")
+        self.assertIn('lockReason("default_engine")', card)
+        self.assertIn('lockReason("private_files_mode")', card)
+        self.assertIn("b.disabled = engLocked;", card)
+        self.assertIn("b.disabled = privLocked;", card)
 
     def test_sensitive_files_policy_is_in_stage_5_and_links_to_the_labels(self) -> None:
         stage_5 = self.demo[self.demo.index('data-stage="5" aria-labelledby'): self.demo.index('data-stage="6" aria-labelledby')]
         self.assertLess(stage_5.index('id="strict-policy-root"'), stage_5.index('id="gate-cards"'))
-        self.assertIn('title: "What to do with Sensitive Files", id: "strict-policy-title"', _DASHBOARD_JS)
-        policy = _js_block("function buildStrictPolicy() {", "// ---- Stage 6: Agents ----")
-        # Each choice shows its own engine at the end of its row.
-        self.assertIn('var ends = [null, enginePill("chat"), enginePill("tee"), el("div", { class: "seg seg-s", id: "frontier-ways"', policy)
+        self.assertIn('title: "Default Engine", id: "default-engine-title"', _DASHBOARD_JS)
+        self.assertIn('title: "Private Files", id: "strict-policy-title"', _DASHBOARD_JS)
+        policy = _js_block("function buildStrictPolicy() {", "// ---- Stage 6:")
         self.assertIn('button("Label files in Stage 2", "link-btn", function () { goTo(2, "strict-title"); })', policy)
-        self.assertNotIn("private-route-title", _DASHBOARD_JS)
-        # Sync state still follows the setting, because Auto-send changes what the Masked Mirror holds.
-        self.assertIn("s.mirror_exclude_strict,", _js_block("function maskingChoices() {", "function choicesChanged("))
+        self.assertIn("privateFilesMode()", _js_block("function maskingChoices() {", "function choicesChanged("))
         loop = _js_block("function drawLoop() {", "function markLoop() {")
-        self.assertIn('pill(L.rule, "Sensitive Files", r[1]', loop)
-        self.assertIn('"Sensitive File", "Sensitive Files"', _js_block("function loopFacts(", "function drawLoop() {"))
-        self.assertIn("auto_send:", _js_block("var ROUTES = {", "};"))
+        self.assertIn('pill(L.rule, "Private Files", r[1]', loop)
+        self.assertIn('pill(L.pill, "Default Engine", last[0]', loop)
+        self.assertIn('"Private File", "Private Files"', _js_block("function loopFacts(", "function drawLoop() {"))
 
     def test_zero_retention_model_settings(self) -> None:
         self.assertIn('modelList("openweight_zdr_model", teeOptions, {', _DASHBOARD_JS)
         self.assertIn("onChange(key, name);", _js_block("function modelList(key, options, add) {", "// Lists the models that your model app reports"))
-        self.assertIn('key: "openweight_zdr_enabled"', _DASHBOARD_JS)
-        self.assertIn('["openweight_zdr", "Private AI Model (TEE)"], ["masked_frontier"', _DASHBOARD_JS)
+        self.assertIn('function teeActive() { return defaultEngine() === "tee_or_zdr" || privateFilesMode() === "tee_or_zdr"; }', _DASHBOARD_JS)
+        self.assertIn("Private Cloud AI (TEE)", _DASHBOARD_JS)
 
     def test_advanced_tab_keeps_every_technical_setting(self) -> None:
         advanced = _js_block("// ---- Advanced settings ----", "// ---- Demo data ----")
         services = _js_block("var SERVICES = [", "];")
         for key in (
-            "posture", "default_preset", "preferred_privacy_option",
+            "lockdown",
             "extra_system_prompt",
             "sandbox_max_turns", "sandbox_max_wall_seconds", "sandbox_subagent_max_parallel", "mirror_mode", "default_cloud_target",
-            "browser_allowed_domains",
+            "browser_allowed_domains", "desktop_allowed_apps",
             "encrypt_pseudonym_maps",
         ):
             self.assertIn(f'"{key}"', advanced)
@@ -584,8 +578,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         search = _js_block("function searchParts() {", "function browserParts() {")
         for key in ("web_search_backend", "searxng_url"):
             self.assertIn(f'"{key}"', search)
-        # Stage 5 is the only place for this policy, because it always saves two settings together.
-        self.assertNotIn('"strict_file_policy"', advanced)
         for key in ("local_chat", "local_vision"):
             self.assertIn(f'"{key}_url"', services)
             self.assertIn(f'"{key}_model"', services)
@@ -598,7 +590,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         # The lock list and the safety lists only name settings. They are not controls, so they do not count here.
         code = _DASHBOARD_JS.replace(_js_block("var LOCKED_IN_LOCKDOWN = {", "};"), "")
         code = code.replace(_js_block("var UNSAFE_TIP_KEYS = [", "];"), "")
-        code = code.replace(_js_block("function previewPreset(", "function resetDefaults() {"), "")
         for key in control_center.ControlCenterSettings().to_dict():
             if key in ("schema_version", "updated_at"):
                 continue
@@ -688,10 +679,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     def test_each_stage_holds_its_own_settings(self) -> None:
         masker = _js_block("function buildMasking() {", "// ---- Models ----")
         self.assertIn('setting: "custom_strip_terms"', masker)
-        self.assertIn('setting: "entity_policies"', masker)
-        self.assertIn('[["mask", "Mask"], ["strip", "Strip"], ["allow", "Allow"]]', _DASHBOARD_JS)
+        self.assertIn('setting: "mask_third_party_details"', masker)
+        self.assertIn("Plain: Dates, Amounts", masker)
         self.assertNotIn('el("select"', masker)
-        self.assertIn("save({ entity_policies: next }", masker)
         self.assertIn("save({ custom_strip_terms: list }", masker)
         for client in ("Claude Code", "Codex", "OpenCode", "T3 Code"):
             self.assertIn(f'name: "{client}"', _DASHBOARD_JS)
@@ -703,7 +693,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for number, roots in enumerate(
             (
                 ("masking-root",), ("folders-root", "folder-cards", "strict-allowlist-root"), ("mirror-cards",),
-                ("connector-cards", "surface-cards", "tool-cards"), ("strict-policy-root", "gate-cards"), ("apps-root",),
+                ("connector-cards", "tool-cards"), ("strict-policy-root", "gate-cards"), ("apps-root",),
                 ("pending-root", "review-cards"),
             )
         ):
@@ -766,7 +756,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertEqual(live_payload["live_api_path"], "/v1/audit/recent")
         self.assertEqual(live_payload["control_api_base"], "/v1/control")
         self.assertEqual(live_payload["control_token"], "t" * 32)
-        self.assertIn("questions about Sensitive Files stop", _js_block("function healthHelp(service) {", "function chatSetup() {"))
+        self.assertIn("Private Files stay blocked on this computer", _js_block("function healthHelp(service) {", "function chatSetup() {"))
 
     def test_activity_uses_the_gateway_threads_or_groups_its_own_log(self) -> None:
         threads = _js_block("// ---- Activity: threads ----", "// ---- Activity: numbers")
@@ -797,10 +787,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertNotIn("demo_lists", _page_payload(live))
 
     def test_agents_stage_has_no_apps_and_no_subagent_number(self) -> None:
-        self.assertIn('{ short: "Agents & Subagents", chip: "Agents"', _DASHBOARD_JS)
-        self.assertIn(">Agents &amp; Subagents</h2>", self.demo)
+        self.assertIn('{ short: "Agents, Tools & Optional Local Add-ons", chip: "Agents"', _DASHBOARD_JS)
+        self.assertIn(">Agents, Tools &amp; Optional Local Add-ons</h2>", self.demo)
         self.assertNotIn("AI Apps", self.demo)
-        agents = _js_block("    apps: [", "    review: [")
+        agents = _js_block("    apps: [", "    addons: [")
         self.assertNotIn("sandbox_subagent_max_parallel", agents)
         self.assertIn('label: "Allow subagents"', agents)
         for client in ("claude", "codex", "opencode", "t3"):
@@ -810,26 +800,26 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn('liveRange("Max parallel subagents", "sandbox_subagent_max_parallel", 1, 5, 1', advanced)
 
     def test_work_limits_are_only_in_advanced(self) -> None:
-        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         for key in ("sandbox_max_wall_seconds", "sandbox_max_turns", "Work limits"):
             self.assertNotIn(key, cards)
         self.assertIn('{ key: "sandbox_allow_exec", type: "switch", label: "Let your AI run code and tests" }', cards)
 
     def test_masker_uses_two_columns_and_one_on_a_phone(self) -> None:
-        rules = re.findall(r"\.mask-grid \{ ([^}]*)\}", self.demo)
-        self.assertIn("repeat(2, minmax(0, 1fr))", rules[0])
-        self.assertIn("grid-template-columns: minmax(0, 1fr)", rules[1])
-        # The result of each choice shows next to it, on every screen.
-        self.assertNotRegex(self.demo, r"\.tok[^{]*\{[^}]*display: none")
-        self.assertIn('{ mask: ["tok", lbl + "_1"], strip: ["tok gone", "Removed"], allow: ["tok real", "Real value"] }', _DASHBOARD_JS)
+        # Stage 1 collapsed per-entity matrix into Locked Always Blocked + single mask_third_party_details switch (Dates & Amounts plain).
+        masker = _js_block("function buildMasking() {", "// Optional local model")
+        self.assertIn('title: "Always Blocked"', masker)
+        self.assertIn('title: "Third-party names, contacts & places"', masker)
+        self.assertIn('title: "People & Clients"', masker)
+        self.assertIn("Plain: Dates, Amounts", masker)
 
     def test_sensitive_files_only_get_a_label_in_stage_2(self) -> None:
         block = _js_block("function buildStrictAllowlist() {", "// ---- Note preview ----")
-        # The label is not a route: Stage 2 neither shows nor changes the Stage 5 policy.
         self.assertNotIn("save({ mirror_exclude_strict", _DASHBOARD_JS)
         self.assertNotIn("mirror_exclude_strict", block)
         self.assertIn('[["strict", "Sensitive"], ["allow", "Normal"]]', _js_block("function labelToggle(", "function whyLabel("))
-        self.assertIn("Label which files are Sensitive. You decide what Privacy Shield does with Sensitive Files in ", block)
+        self.assertIn("Label soft-detected Private Files. Choose where Private Files run in ", block)
+        self.assertIn("Mark Normal applies only to soft-detected notes", block)
         self.assertIn('text: "Stage 5", onclick: function () { goTo(5, "strict-policy-title"); }', block)
         # One save holds both lists, so a file is never in the two of them halfway.
         self.assertIn(
@@ -918,22 +908,20 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         panel = self.demo[self.demo.index('id="panel-models"'): self.demo.index('id="panel-activity"')]
         self.assertIn('id="models-root"', panel)
         self.assertIn('id="models-tools"', panel)
-        build = _js_block("function buildModels() {", "// ---- Stage 5: Sensitive Files policy ----")
+        build = _js_block("function buildModels() {", "// ---- Stage 5:")
         self.assertEqual(
             re.findall(r'role: "(\w+)", id: "[\w-]+", icon: "\w+", title: ("[^"]+"|LEARNER_TITLE \+ " \(GLiNER\)"), pills: \[([^\]]+)\]', build),
             [
                 ("local_vision_ocr", '"Local Vision & OCR"', '"vision"'),
-                ("local_browser_desktop", '"Local Browser & Desktop"', '"holo", "browse", "desktop"'),
-                ("local_chat_sensitive", '"Local Chat LLM"', '"chat"'),
+                ("local_browser_desktop", '"Optional Local Browser & Desktop"', '"holo", "browse", "desktop"'),
+                ("local_chat_sensitive", '"Local AI Chat"', '"chat"'),
                 ("auto_improve_entity_masker", 'LEARNER_TITLE + " (GLiNER)"', '"gliner"'),
-                ("private_ai_tee", '"Private AI Model (TEE)"', '"tee"'),
+                ("private_ai_tee", '"Private Cloud AI (TEE)"', '"tee"'),
             ],
         )
         self.assertIn('ocr = "enable_ocr_fallback"', build)
-        # The card about cloud agents is gone. Those choices are in Stage 6 and in Advanced.
         for old in ("Frontier AI)", "frontier_agents_subagents", "agentControls", "modelLine(", "modelPicker("):
             self.assertNotIn(old, _DASHBOARD_JS)
-        # The set-up controls exist once, in the window of the pill.
         for control in ('modelParts("local_chat"', 'modelParts("local_vision"', 'modelList("openweight_zdr_model"', 'liveText("Address", service + "_url"'):
             self.assertEqual(_DASHBOARD_JS.count(control), 1, control)
         self.assertIn("models|activity|advanced", _DASHBOARD_JS)
@@ -942,7 +930,6 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         models = _js_block("var TEE_MODELS = [", "\n  ];")
         ids = re.findall(r'\{ id: "([^"]+)"', models)
         self.assertEqual(ids, ["google/gemma-4-31b-it:tee", "deepseek/deepseek-v4.1-flash-1214:tee"])
-        # Models with a promise only, and no enclave, are no longer in the page.
         for old in ("deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "moonshotai/kimi-k3.1-pro", "Zero retention by policy only"):
             self.assertNotIn(old, _DASHBOARD_JS)
         options = _js_block("function teeOptions(saved) {", "function teeControls() {")
@@ -952,27 +939,24 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         controls = _js_block("function teeControls() {", "// One row for each job")
         self.assertIn('text: "Use custom model\\u2026"', controls)
         self.assertIn("function inTee(id) { return /:tee$/i.test(", _DASHBOARD_JS)
-        self.assertIn(
-            '"Runs inside hardware-encrypted enclaves (TEE) with zero data retention. Strongly recommended when local models are not strong enough."', _DASHBOARD_JS
-        )
-        # The kit reads the ending of the ID, so the page says that and does not claim more.
-        self.assertIn("It does not check the hardware proof of the provider itself.", _DASHBOARD_JS)
+        # Factual Hardware TEE vs Policy ZDR tooltip — never claims cryptographic attestation verification.
+        self.assertIn("Provider-declared confidential hardware enclave (Hardware TEE, e.g. :tee models) or contractual zero data retention (Policy ZDR).", _DASHBOARD_JS)
+        self.assertIn("Python does not verify cryptographic remote attestation quotes.", _DASHBOARD_JS)
 
     def test_stage_4_holds_safe_tools_and_stage_5_the_final_gate(self) -> None:
-        cards = _js_block("var CARDS = {", "// What to do with Sensitive Files")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         tools = cards[cards.index("    tools: ["): cards.index("    gate: [")]
         self.assertEqual(
             re.findall(r'^        title: "([^"]+)"', tools, re.M),
-            ["Images & Screenshots", "Personal Chats", "Built-in actions", "Local Math"],
+            ["Personal Chats", "Built-in actions", "Local Math", "Alias table column names (col_1, col_2)"],
         )
         gate = cards[cards.index("    gate: ["): cards.index("    apps: [")]
         self.assertIn('label: "Ask before the Sandbox starts"', gate)
-        # The leak guard has no switch, because no setting can turn it off.
         guard = _js_block('title: "Outbound Leak Guard"', "}));")
         self.assertIn('text: "Always on"', guard)
         self.assertNotIn("buildSwitch", guard)
         self.assertIn(
-            '"Local first, ask before cloud"', _js_block('title: "Images & Screenshots"', 'title: "Personal Chats"')
+            '"Local first, ask before cloud"', _js_block('title: "Images & Screenshots"', "    addons: [")
         )
         self.assertNotIn("strict_file_policy", cards)
 
@@ -983,12 +967,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
 
     def test_desktop_control_copy_matches_what_the_safety_gate_asks(self) -> None:
-        card = _js_block('title: "Desktop Control"', "    tools: [")
+        card = _js_block('title: "Desktop Control (Optional Add-on)"', "    review: [")
         self.assertIn('label: "Use, with approval"', card)
-        self.assertIn("Password managers, the terminal and system settings are always blocked.", card)
-        # The gate asks for risky steps only, so the page must not promise an OK for every click.
+        self.assertIn("Terminal, Finder, password managers, Keychain, System Settings, Obsidian, Activity Monitor, Disk Utility, and Console are always blocked.", card)
         self.assertFalse(DesktopAgentConfig().confirm_all_mutations)
-        self.assertIn("You also approve risky steps, such as send, pay, delete, passwords and the Enter key.", card)
+        self.assertIn("always asks before pay, send, submit, delete, or upload", card)
         self.assertNotIn("every click", card)
 
     def test_desktop_driver_window_has_two_steps_and_a_live_check(self) -> None:
@@ -1023,11 +1006,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_private_ai_model_setup_steps(self) -> None:
         guide = _js_block("function teeControls() {", "// One row for each job")
-        for part in ("OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Allow this model", "Restart Privacy Shield", "Stage 5"):
+        for part in ("OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Restart Privacy Shield", "Stage 5"):
             self.assertIn(part, guide)
         self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", _DASHBOARD_JS)
-        # The kit does not call a provider itself, the same as the setup page says.
-        self.assertIn("your host setup makes the call with this key", guide)
+        self.assertIn("your host calls the provider using this key", guide)
 
     def test_kept_local_threads_say_what_stayed(self) -> None:
         threads = _js_block("// ---- What stayed on this computer ----", "function narrow() {")
@@ -1047,7 +1029,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         tips = _js_block("// ---- To do ----", "// ---- Protection level in the top bar ----")
         for part in ('[["Now", tip.now], ["With this change", tip.then]]', "With this upgrade", "tighten_strict_pruning", "leak_guard_stopped", "leak guard stopped"):
             self.assertIn(part, tips)
-        for label in ("Preview", "Review", "Sync now", "Fix", "Turn on", "Set up", "Show"):
+        for label in ("Preview", "Review", "Sync now", "Fix", "Check", "Set up", "Show"):
             self.assertIn(f'"{label}"', tips)
         recs = control_center.compute_recommendations(
             {
@@ -1173,33 +1155,39 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             [
                 ("off", "Off", "No web search."),
                 ("confirm_first", "Ask each time", "You see the cleaned query and approve it first."),
-                ("auto_minimize", "Auto", "Names and private details leave the query first. Then it searches without cookies."),
+                ("auto_minimize", "Auto", "Names and private details leave the query first. Searches without cookies."),
             ],
         )
 
     def test_v22_browser_goes_from_strict_to_open(self) -> None:
         self.assertEqual(
             [(value, label) for value, label, _ in self._options("browser_interaction_mode")],
-            [("off", "Off"), ("read_only", "Read only"), ("interactive_confirm", "Click, ask first"), ("interactive_auto", "Click, auto")],
+            [("off", "Off"), ("read_only", "Read only"), ("interactive_confirm", "Click, ask writes"), ("interactive_auto", "Click, auto")],
         )
 
     def test_v22_browser_and_desktop_share_one_block_with_their_engines(self) -> None:
-        self.assertIn('<strong id="surface-title">Browser &amp; Desktop run 100% locally:</strong> <span id="surface-engines"></span>', self.demo)
-        self.assertIn("Cookies, signed-in pages and their screenshots never reach a cloud model.", self.demo)
-        self.assertIn('fill(byId("surface-engines"), [enginePill("browse", true), " + ", enginePill("vision", true), alsoHolo]);', _DASHBOARD_JS)
-        surfaces = _js_block("    surfaces: [", "    tools: [")
-        self.assertEqual(re.findall(r'title: "([^"]+)"', surfaces), ["Private Web Browser", "Desktop Control"])
+        # Browser, Desktop, and Lane 3 live in the collapsed off-by-default Optional Local Add-ons section in Stage 6.
+        apps_fn = _js_block("function buildApps() {", "var AGENT_COMMANDS = [")
+        self.assertIn('id: "optional-addons"', apps_fn)
+        self.assertIn("Zero Screen Recording or Accessibility permissions needed during core setup", apps_fn)
+        self.assertIn('text: "Off by default"', apps_fn)
+        addons = _js_block("    addons: [", "    review: [")
+        self.assertEqual(
+            re.findall(r'title: "([^"]+)"', addons),
+            ["Execution Lane", "Private Web Browser (Optional Add-on)", "Desktop Control (Optional Add-on)"],
+        )
         self.assertNotIn("browser_canvas_handoff_mode", _DASHBOARD_JS)
 
     def test_v22_each_tool_shows_its_engine_and_setup_and_care_is_gone(self) -> None:
         self.assertNotIn("Setup and care", self.demo)
         self.assertNotIn("careNote", _DASHBOARD_JS)
-        cards = _js_block("var CARDS = {", "var PRESETS = [")
+        cards = _js_block("var CARDS = {", "var TEE_WORDS = ")
         self.assertEqual(
             re.findall(r'title: "([^"]+)"[^\n]*pills: \[([^\]]+)\]', cards),
             [
-                ("Web Search", '"search"'), ("Private Web Browser", '"browse", "holo"'), ("Desktop Control", '"desktop"'),
-                ("Images & Screenshots", '"vision"'), ("Local Review Agent", '"chat"'),
+                ("Web Search (Logged-Out Public)", '"search"'), ("Images & Screenshots", '"vision"'),
+                ("Private Web Browser (Optional Add-on)", '"browse", "holo"'), ("Desktop Control (Optional Add-on)", '"desktop"'),
+                ("Local Review Agent", '"chat"'),
             ],
         )
         engines = _js_block("// ---- Engine pills", "// ---- Desktop driver")
@@ -1211,7 +1199,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_local_math_and_auto_improve_entity_masker_cards(self) -> None:
         self.assertIn('title: "Local Math", icon: "table"', _DASHBOARD_JS)
-        self.assertIn("using only column names and fake sample rows", _DASHBOARD_JS)
+        self.assertIn("using only schema metadata and fake sample rows", _DASHBOARD_JS)
+        self.assertIn('title: "Alias table column names (col_1, col_2)"', _DASHBOARD_JS)
         self.assertNotIn("Spreadsheets & Data", _DASHBOARD_JS)
         card = _js_block("var LEARNER_TITLE =", "// ---- Models ----")
         for part in (
@@ -1478,28 +1467,27 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         icons = dict(re.findall(r'^    (\w+): "([^"]+)"', _js_block("var ICONS = {", "\n  };"), re.M))
         self.assertEqual(len({icons[n] for n in ("filelock", "folder", "note", "lock")}), 4)
         block = _js_block("function buildStrictAllowlist() {", "// ---- Note preview ----")
-        self.assertIn('title: "Sensitive Files", id: "strict-title", icon: "filelock"', block)
-        # The old box and the filler text are gone. Stage 1 already says what is Always Blocked.
+        self.assertIn('title: "Private Files", id: "strict-title", icon: "filelock"', block)
         self.assertNotIn("Normal files go into the Masked Mirror", _DASHBOARD_JS)
         self.assertNotIn('floor: "values"', block)
-        # Browse is inside the path field.
         self.assertIn('el("div", { class: "with-btn grow" }, [patInput, browse])', block)
         self.assertIn('id: "browse-files", "aria-haspopup": "dialog", onclick: function () { openBrowse(patInput.value.trim()); }', block)
         window_js = _js_block("function openBrowse(text) {", "function buildStrictAllowlist() {")
         self.assertIn('title: "Browse Folders & Files"', window_js)
         self.assertIn("explorer.sync(folder);", window_js)
         self.assertIn('request(controlApiBase + "/mirrors/files?project=" + encodeURIComponent(ex.folder)', _js_block("function buildExplorer(input) {", "// The folder names of a masked copy"))
-        # Labels in the window and in Stage 2 use the same function, so one save holds both lists.
         self.assertEqual(_DASHBOARD_JS.count("mirror_strict_additions: extra })"), 1)
 
     def test_protection_level_is_in_the_top_bar_and_opens_safety_and_posture(self) -> None:
         self.assertLess(self.demo.index('id="level-chip"'), self.demo.index('role="tablist"'))
         level = _js_block("function syncLevel() {", "// ---- Activity: threads ----")
-        self.assertIn("return x.posture === ctrl.settings.posture;", level)
-        self.assertIn('p ? p.title : "Custom"', level)
+        self.assertIn('ctrl.settings.lockdown === true', level)
+        self.assertIn('"Local AI"', level)
+        self.assertIn('"Private Cloud (TEE)"', level)
+        self.assertIn('"Frontier (Masked)"', level)
         self.assertNotIn("save(", level)
         self.assertIn('byId("level-chip").addEventListener("click", function () { openAdvanced("danger"); });', _DASHBOARD_JS)
-        self.assertRegex(self.demo, r'<h[23] id="danger-title"[^>]*>Safety &amp; Posture</h[23]>')
+        self.assertRegex(self.demo, r'<h[23] id="danger-title"[^>]*>Safety &amp; Lockdown</h[23]>')
 
     def test_todo_strip_is_empty_until_something_waits(self) -> None:
         self.assertIn('<section id="todo" class="todo" aria-label="To do" hidden></section>', self.demo)
@@ -1517,9 +1505,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_only_a_simple_edit_that_shows_in_full_counts_as_safe(self) -> None:
         self._node(
+            _js_block("function proposalReviewState(p) {", "  function renderEdit("),
             _js_block("function safeEdit(p) {", "// Shows the changes of the safe edits"),
             'const f = (more) => Object.assign({ relpath: "a.md", action: "modified", file_mode: 0o644, has_conflict: false, unified_diff: "+one" }, more);',
-            "const safe = (...files) => safeEdit({ files: files });",
+            'const cleanRev = { ai_reviewed: true, not_ai_reviewed: false, diff_risk: { flag_count: 0, flags: [] }, review_summary: { verdict: "clean", ai_reviewed: true } };',
+            "const safe = (...files) => safeEdit(Object.assign({ files: files }, cleanRev));",
             "assert.strictEqual(safe(f()), true);",
             'assert.strictEqual(safe(f(), f({ action: "added" })), true);',
             "assert.strictEqual(safe(f(), f({ has_conflict: true })), false);",
@@ -1534,6 +1524,9 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.strictEqual(safe(null), false);",
             "assert.strictEqual(safeEdit({ files: [] }), false);",
             "assert.strictEqual(safeEdit({}), false);",
+            # Layer 1 risk flags or missing AI review MUST disqualify 1-click safe apply.
+            "assert.strictEqual(safeEdit(Object.assign({ files: [f()] }, cleanRev, { diff_risk: { flag_count: 1, flags: [{ severity: 'high' }] } })), false);",
+            "assert.strictEqual(safeEdit({ files: [f()], ai_reviewed: false, not_ai_reviewed: true, diff_risk: { flag_count: 0, flags: [] } }), false);",
         )
         self.assertEqual(proxy_module.DEFAULT_MAX_PROPOSAL_DIFF_CHARS, 16384)
 
@@ -1793,7 +1786,9 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 st, _, body = _http_call(srv, "GET", "/v1/control/state")
                 self.assertEqual(st, 200)
                 state_data = json.loads(body.decode("utf-8"))
-                self.assertEqual(state_data["settings"]["posture"], "balanced")
+                self.assertEqual(state_data["settings"]["default_engine"], "frontier_masked")
+                self.assertEqual(state_data["settings"]["private_files_mode"], "local_only")
+                self.assertTrue(state_data["settings"]["mask_third_party_details"])
                 self.assertIn("SECRET", state_data["hard_locked_entities"])
                 self.assertGreaterEqual(len(state_data["locked_invariants"]), 4)
 
@@ -1829,6 +1824,21 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     )
                     self.assertEqual(st_fl, 400, f"Safety floor allowed weakening {locked_cat}")
 
+                for bad_unsafe in (
+                    {"sandbox_edit_approval": "auto_apply"},
+                    {"sandbox_git_mode": "auto_commit"},
+                    {"sandbox_git_mode": "auto_commit_and_push"},
+                    {"image_policy_mode": "balanced"},
+                    {"image_policy_mode": "permissive"},
+                    {"private_files_mode": "allow_masked"},
+                ):
+                    st_u, _, _ = _http_call(
+                        srv, "POST", "/v1/control/config",
+                        headers=good_hdrs,
+                        body=json.dumps(bad_unsafe).encode("utf-8"),
+                    )
+                    self.assertEqual(st_u, 400, f"Unsafe setting {bad_unsafe} must fail with 400")
+
                 bad_url = json.dumps({"local_chat_url": "https://public.evil.example/v1"}).encode("utf-8")
                 st_ssrf, _, _ = _http_call(
                     srv, "POST", "/v1/control/config", headers=good_hdrs, body=bad_url
@@ -1836,7 +1846,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(st_ssrf, 400)
 
                 valid_patch = json.dumps({
-                    "posture": "strict",
+                    "default_engine": "tee_or_zdr",
+                    "private_files_mode": "tee_or_zdr",
                     "custom_strip_terms": ["KestrelNine", "Northstar"],
                     "extra_system_prompt": "Keep health and legal notes strictly local.",
                     "sandbox_max_turns": 6,
@@ -1846,7 +1857,8 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 )
                 self.assertEqual(st_ok, 200)
                 saved = json.loads(body_ok.decode("utf-8"))
-                self.assertEqual(saved["settings"]["posture"], "strict")
+                self.assertEqual(saved["settings"]["default_engine"], "tee_or_zdr")
+                self.assertEqual(saved["settings"]["private_files_mode"], "tee_or_zdr")
                 self.assertEqual(saved["settings"]["sandbox_max_turns"], 6)
                 self.assertIn("KestrelNine", saved["settings"]["custom_strip_terms"])
                 self.assertTrue(ctrl_path.exists())
@@ -1888,33 +1900,32 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(ab["a"]["hard_secrets_blocked_pct"], 100.0)
                 self.assertEqual(ab["b"]["hard_secrets_blocked_pct"], 100.0)
 
-                rec_apply = json.dumps({"patch": {"posture": "balanced"}}).encode("utf-8")
+                rec_apply = json.dumps({"patch": {"default_engine": "frontier_masked"}}).encode("utf-8")
                 st_ra, _, body_ra = _http_call(
                     srv, "POST", "/v1/control/recommendations/apply", headers=good_hdrs, body=rec_apply
                 )
                 self.assertEqual(st_ra, 200)
-                self.assertEqual(json.loads(body_ra.decode("utf-8"))["settings"]["posture"], "balanced")
+                self.assertEqual(json.loads(body_ra.decode("utf-8"))["settings"]["default_engine"], "frontier_masked")
 
                 st_rb, _, body_rb = _http_call(
                     srv, "POST", "/v1/control/config/rollback", headers=good_hdrs, body=b"{}"
                 )
                 self.assertEqual(st_rb, 200)
-                self.assertEqual(json.loads(body_rb.decode("utf-8"))["settings"]["posture"], "strict")
+                self.assertEqual(json.loads(body_rb.decode("utf-8"))["settings"]["default_engine"], "tee_or_zdr")
 
                 st_rs, _, body_rs = _http_call(
                     srv, "POST", "/v1/control/config/reset", headers=good_hdrs, body=b"{}"
                 )
                 self.assertEqual(st_rs, 200)
-                self.assertEqual(json.loads(body_rs.decode("utf-8"))["settings"]["posture"], "balanced")
+                self.assertEqual(json.loads(body_rs.decode("utf-8"))["settings"]["default_engine"], "frontier_masked")
 
                 lockdown_payload = json.dumps(
                     {
-                        "posture": "lockdown",
-                        "default_preset": "safe-frontier",
+                        "lockdown": True,
+                        "default_engine": "frontier_masked",
                         "web_search_policy_mode": "auto_minimize",
-                        "image_policy_mode": "permissive",
-                        "preferred_privacy_option": "openweight_zdr",
-                        "openweight_zdr_enabled": True,
+                        "image_policy_mode": "ask",
+                        "private_files_mode": "tee_or_zdr",
                     }
                 ).encode("utf-8")
                 st_lk, _, body_lk = _http_call(
@@ -1923,12 +1934,14 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 self.assertEqual(st_lk, 200)
                 lk_data = json.loads(body_lk.decode("utf-8"))
                 lk = lk_data["settings"]
-                self.assertEqual(lk["posture"], "lockdown")
-                self.assertEqual(lk["default_preset"], "local")
+                self.assertTrue(lk["lockdown"])
+                self.assertEqual(lk["default_engine"], "local_only")
+                self.assertEqual(lk["private_files_mode"], "local_only")
                 self.assertEqual(lk["web_search_policy_mode"], "off")
-                self.assertEqual(lk["image_policy_mode"], "strict")
-                self.assertEqual(lk["preferred_privacy_option"], "local_only")
-                self.assertFalse(lk["openweight_zdr_enabled"])
+                self.assertEqual(lk["image_policy_mode"], "local_only")
+                self.assertEqual(lk["browser_interaction_mode"], "off")
+                self.assertEqual(lk["desktop_control_mode"], "off")
+                self.assertTrue(lk["mask_third_party_details"])
                 self.assertEqual(lk_data["advisor"]["active_option"], "local_only")
                 self.assertEqual(len(lk_data["advisor"]["options"]), 3)
                 self.assertGreaterEqual(len(lk_data["advisor"]["benchmarks"]), 6)
@@ -2016,16 +2029,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     "X-Privacy-Control-Token": tok,
                 }
 
-                # 1. /v1/control/state returns shield_events + all 9 new settings keys.
+                # 1. /v1/control/state returns shield_events + all 9 settings keys + 3 core settings.
                 st, _, body = _http_call(srv, "GET", "/v1/control/state")
                 self.assertEqual(st, 200)
                 state_data = json.loads(body.decode("utf-8"))
                 self.assertEqual(state_data["shield_events"], [])
-                self.assertEqual(
-                    set(state_data["normie_presets"].keys()),
-                    {"maximum_privacy", "balanced", "full_assistant"},
-                )
-                for key in new_nine_keys:
+                self.assertNotIn("normie_presets", state_data)
+                for key in ("default_engine", "private_files_mode", "mask_third_party_details", "schema_exec_alias_columns", "execution_lane", *new_nine_keys):
                     self.assertIn(key, state_data["settings"], f"Missing setting {key} in /v1/control/state")
 
                 # 2. Live Airlock-masked request populates local shield_events while audit.jsonl stays zero-PII.
@@ -2138,7 +2148,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 for forbidden in (raw_name, raw_email, raw_secret, "Clara Vance", "hidden_items"):
                     self.assertNotIn(forbidden, raw_audit_final)
 
-                # 4. Applying maximum_privacy, balanced, full_assistant (+ strict, convenience) presets.
+                # 4. Applying lockdown/maximum_privacy, balanced/frontier_masked, local_only, tee_or_zdr cleanly.
                 st_p_no_tok, _, _ = _http_call(
                     srv, "POST", "/v1/control/presets", body=json.dumps({"preset": "maximum_privacy"}).encode("utf-8")
                 )
@@ -2153,20 +2163,19 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 )
                 self.assertEqual(st_p_max, 200)
                 s_max = json.loads(body_p_max.decode("utf-8"))["settings"]
-                self.assertEqual(s_max["posture"], "lockdown")
-                self.assertEqual(s_max["default_preset"], "local")
+                self.assertTrue(s_max["lockdown"])
+                self.assertEqual(s_max["default_engine"], "local_only")
+                self.assertEqual(s_max["private_files_mode"], "local_only")
                 self.assertFalse(s_max["sandbox_allow_exec"])
                 self.assertFalse(s_max["sandbox_allow_edits"])
-                self.assertEqual(s_max["sandbox_edit_approval"], "read_only")
-                self.assertEqual(s_max["sandbox_git_mode"], "off")
+                self.assertEqual(s_max["sandbox_edit_approval"], "ask")
+                self.assertEqual(s_max["sandbox_git_mode"], "disabled")
                 self.assertEqual(s_max["sandbox_action_approval"], "ask_always")
-                self.assertFalse(s_max["mirror_auto_onboard_projects"])
                 self.assertEqual(s_max["comms_personal_mode"], "off")
                 self.assertEqual(s_max["browser_interaction_mode"], "off")
                 self.assertEqual(s_max["desktop_control_mode"], "off")
                 self.assertEqual(s_max["web_search_policy_mode"], "off")
-                self.assertEqual(s_max["image_policy_mode"], "strict")
-                self.assertEqual(s_max["preferred_privacy_option"], "local_only")
+                self.assertEqual(s_max["image_policy_mode"], "local_only")
 
                 st_p_bal, _, body_p_bal = _http_call(
                     srv,
@@ -2177,75 +2186,38 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 )
                 self.assertEqual(st_p_bal, 200)
                 s_bal = json.loads(body_p_bal.decode("utf-8"))["settings"]
-                self.assertEqual(s_bal["posture"], "balanced")
-                self.assertEqual(s_bal["default_preset"], "safe-frontier")
+                self.assertFalse(s_bal["lockdown"])
+                self.assertEqual(s_bal["default_engine"], "frontier_masked")
+                self.assertEqual(s_bal["private_files_mode"], "local_only")
+                self.assertTrue(s_bal["mask_third_party_details"])
                 self.assertTrue(s_bal["sandbox_prefer_deterministic_tables"])
-                self.assertTrue(s_bal["sandbox_allow_exec"])
                 self.assertEqual(s_bal["sandbox_edit_approval"], "ask")
-                self.assertEqual(s_bal["sandbox_git_mode"], "ask")
-                self.assertEqual(s_bal["sandbox_action_approval"], "auto_safe")
-                self.assertTrue(s_bal["mirror_auto_onboard_projects"])
-                self.assertEqual(s_bal["comms_personal_mode"], "on_demand")
-                self.assertEqual(s_bal["browser_interaction_mode"], "read_only")
+                self.assertEqual(s_bal["browser_interaction_mode"], "off")
                 self.assertEqual(s_bal["desktop_control_mode"], "off")
-                self.assertEqual(s_bal["web_search_policy_mode"], "auto_minimize")
-                self.assertEqual(s_bal["image_policy_mode"], "balanced")
-                self.assertEqual(s_bal["preferred_privacy_option"], "masked_frontier")
 
-                st_p_full, _, body_p_full = _http_call(
-                    srv,
-                    "POST",
-                    "/v1/control/presets",
-                    headers=good_hdrs,
-                    body=json.dumps({"preset": "full_assistant"}).encode("utf-8"),
-                )
-                self.assertEqual(st_p_full, 200)
-                s_full = json.loads(body_p_full.decode("utf-8"))["settings"]
-                self.assertEqual(s_full["posture"], "fast")
-                self.assertEqual(s_full["default_preset"], "auto")
-                self.assertTrue(s_full["sandbox_allow_exec"])
-                self.assertEqual(s_full["sandbox_edit_approval"], "auto_apply")
-                self.assertEqual(s_full["sandbox_git_mode"], "auto_commit")
-                self.assertEqual(s_full["sandbox_action_approval"], "auto_safe")
-                self.assertTrue(s_full["mirror_auto_onboard_projects"])
-                self.assertEqual(s_full["comms_personal_mode"], "on_demand")
-                self.assertEqual(s_full["browser_interaction_mode"], "interactive_confirm")
-                self.assertEqual(s_full["desktop_control_mode"], "interactive_confirm")
-
-                # Legacy aliases (strict, convenience) and /v1/control/settings round-trip cleanly.
-                st_strict, _, body_strict = _http_call(
-                    srv,
-                    "POST",
-                    "/v1/control/posture",
-                    headers=good_hdrs,
-                    body=json.dumps({"posture": "strict"}).encode("utf-8"),
-                )
-                self.assertEqual(st_strict, 200)
-                s_strict = json.loads(body_strict.decode("utf-8"))["settings"]
-                self.assertEqual(s_strict["posture"], "strict")
-                self.assertEqual(s_strict["comms_personal_mode"], "ask_first")
-                self.assertFalse(s_strict["sandbox_allow_exec"])
-
-                st_conv, _, body_conv = _http_call(
-                    srv,
-                    "POST",
-                    "/v1/control/preset",
-                    headers=good_hdrs,
-                    body=json.dumps({"preset": "convenience"}).encode("utf-8"),
-                )
-                self.assertEqual(st_conv, 200)
-                self.assertEqual(json.loads(body_conv.decode("utf-8"))["settings"]["posture"], "fast")
+                # Removed legacy unsafe presets fail closed with 400.
+                for removed_preset in ("full_assistant", "convenience", "fast", "nonexistent_preset"):
+                    st_bad_p, _, _ = _http_call(
+                        srv,
+                        "POST",
+                        "/v1/control/presets",
+                        headers=good_hdrs,
+                        body=json.dumps({"preset": removed_preset}).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bad_p, 400, f"Removed preset {removed_preset!r} must fail with 400")
 
                 settings_patch = {
                     "sandbox_prefer_deterministic_tables": False,
                     "sandbox_allow_exec": False,
                     "sandbox_edit_approval": "ask",
-                    "sandbox_git_mode": "auto_commit_and_push",
+                    "sandbox_git_mode": "disabled",
                     "sandbox_action_approval": "off",
                     "mirror_auto_onboard_projects": False,
                     "comms_personal_mode": "ask_first",
                     "browser_interaction_mode": "interactive_auto",
                     "desktop_control_mode": "inspect",
+                    "schema_exec_alias_columns": False,
+                    "execution_lane": "local_hands",
                 }
                 st_set, _, body_set = _http_call(
                     srv,
@@ -2258,16 +2230,6 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 s_after = json.loads(body_set.decode("utf-8"))["settings"]
                 for key, expected in settings_patch.items():
                     self.assertEqual(s_after[key], expected, key)
-
-                # Invalid preset fails closed with 400.
-                st_bad_p, _, _ = _http_call(
-                    srv,
-                    "POST",
-                    "/v1/control/presets",
-                    headers=good_hdrs,
-                    body=json.dumps({"preset": "nonexistent_preset"}).encode("utf-8"),
-                )
-                self.assertEqual(st_bad_p, 400)
             finally:
                 srv.shutdown()
 
@@ -2384,13 +2346,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     self.assertEqual(st_blk, 403)
                     self.assertEqual(json.loads(body_blk.decode("utf-8"))["error"]["code"], "local_only_lockdown")
 
-                # preferred_privacy_option='local_only' under strict/balanced ALSO blocks cloud overrides!
+                # default_engine='local_only' without lockdown ALSO blocks cloud overrides!
                 st_pref, _, _ = _http_call(
                     srv,
                     "POST",
                     "/v1/control/config",
                     headers=auth_hdrs,
-                    body=json.dumps({"posture": "strict", "preferred_privacy_option": "local_only"}).encode("utf-8"),
+                    body=json.dumps({"lockdown": False, "default_engine": "local_only"}).encode("utf-8"),
                 )
                 self.assertEqual(st_pref, 200)
                 st_blk2, _, body_blk2 = _http_call(
@@ -2568,7 +2530,11 @@ class PrivacyControlCenterTests(unittest.TestCase):
         demo_payload = _page_payload(demo_html)
         self.assertGreaterEqual(len(demo_payload["control_state"]["strict_excluded_files"]), 2)
         self.assertIn("health/annual-blood-panel.md", demo_payload["control_state"]["strict_excluded_files"])
-        self.assertEqual(demo_payload["control_state"]["settings"]["strict_file_policy"], "auto_local")
+        self.assertEqual(demo_payload["control_state"]["settings"]["default_engine"], "frontier_masked")
+        self.assertEqual(demo_payload["control_state"]["settings"]["private_files_mode"], "local_only")
+        self.assertTrue(demo_payload["control_state"]["settings"]["mask_third_party_details"])
+        self.assertTrue(demo_payload["control_state"]["settings"]["schema_exec_alias_columns"])
+        self.assertEqual(demo_payload["control_state"]["settings"]["execution_lane"], "masked_mirror")
         self.assertEqual(demo_payload["control_state"]["settings"]["reconciler_review_mode"], "auto")
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_max_wall_seconds"], 900)
         self.assertEqual(demo_payload["control_state"]["settings"]["sandbox_harness_mode"], "portable")
@@ -2577,15 +2543,13 @@ class PrivacyControlCenterTests(unittest.TestCase):
             "Agent Engine",
             "Portable Loop",
             "Native Antigravity",
-            "What to do with Sensitive Files",
-            "Never sent to any AI",
-            "Private AI Model (TEE)",
-            "Frontier AI (masked)",
-            "Ask each time",
-            "Auto-send",
+            "Default Engine",
+            "Private Files",
+            "Local AI",
+            "Private Cloud AI (TEE)",
+            "Frontier AI (Masked)",
             "Review & Apply",
             "Local Review Agent",
-            "Sensitive Files",
             "Always Blocked",
             "Sensitive",
             "Normal",
@@ -2596,7 +2560,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
             self.assertIn(label, _DASHBOARD_JS, f"Missing Sandbox UI control label: {label}")
 
         # 2. Live PrivacyProxyServer supports strict_excluded_files_provider (sanitizing unsafe paths)
-        #    and persists strict_file_policy, mirror_strict_allowlist, and sandbox_max_wall_seconds.
+        #    and persists private_files_mode, mirror_strict_allowlist, and sandbox_max_wall_seconds.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             srv = PrivacyProxyServer(
@@ -2630,7 +2594,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                     "X-Privacy-Control-Token": srv.control_token,
                 }
                 patch = {
-                    "strict_file_policy": "block_and_notify",
+                    "private_files_mode": "tee_or_zdr",
                     "mirror_strict_allowlist": ["health/annual-labs.md", "journal/*.md"],
                     "sandbox_max_wall_seconds": 300,
                     "sandbox_harness_mode": "native_antigravity",
@@ -2644,7 +2608,7 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 )
                 self.assertEqual(st_upd, 200)
                 upd_settings = json.loads(body_upd.decode("utf-8"))["settings"]
-                self.assertEqual(upd_settings["strict_file_policy"], "block_and_notify")
+                self.assertEqual(upd_settings["private_files_mode"], "tee_or_zdr")
                 self.assertEqual(
                     upd_settings["mirror_strict_allowlist"],
                     ["health/annual-labs.md", "journal/*.md"],
@@ -2692,17 +2656,22 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertEqual(re.findall(r"\bfetch\(([^,]+),", script), ['"/v1/control/" + path'])
         for forbidden in ("localStorage", "sessionStorage", "document.cookie", "insertAdjacentHTML", "eval("):
             self.assertNotIn(forbidden, script)
-        # MCP tool reference reflects all 12 tools including spawn_subagent.
-        self.assertIn("22 modules, 12 tools", html_doc)
+        # MCP tool reference reflects all 23 modules & 12 tools including diff_risk.py and spawn_subagent.
+        self.assertIn("23 modules, 12 tools", html_doc)
         self.assertIn("12 Local Privacy MCP tools", script)
         self.assertIn('"spawn_subagent"', script)
-        # The choices map 1:1 to the settings schema.
-        for policy in ("auto_local", "route_zdr", "ask_case_by_case", "block_and_notify"):
-            self.assertIn(f'strict_file_policy: "{policy}"', script)
+        self.assertIn('"diff_risk.py"', script)
+        # Stream B 3 Core Settings, 3 Execution Lanes, and locked vocabulary.
+        for key in ("default_engine", "private_files_mode", "mask_third_party_details", "execution_lane", "schema_exec_alias_columns"):
+            self.assertIn(key, script)
+        for engine_val in ("local_only", "tee_or_zdr", "frontier_masked"):
+            self.assertIn(f'default_engine: "{engine_val}"', script)
+        for lane_val in ("masked_mirror", "local_hands", "single_target_cloud"):
+            self.assertIn(f'"{lane_val}"', script)
         for review_mode in ("auto", "always", "off"):
             self.assertIn(f'reconciler_review_mode: "{review_mode}"', script)
-        for preset_id in ("maximum_privacy", "balanced", "full_assistant"):
-            self.assertIn(f'id: "{preset_id}"', script)
+        # Zero banned "0 bytes out" / "0 cloud bytes" copy anywhere in /setup.
+        self.assertIsNone(re.search(r"0 bytes out|0 cloud bytes", html_doc, re.IGNORECASE))
 
     def test_architecture_guide_endpoints_csp_and_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2943,6 +2912,82 @@ class PrivacyControlCenterTests(unittest.TestCase):
                 tf.flush()
                 chk = subprocess.run(["node", "--check", tf.name], capture_output=True, text=True, check=False)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_stream_b_compact_inline_stages_3_layer_review_fingerprints_and_zero_banned_copy(self) -> None:
+        # 1. Zero "0 bytes out" or "0 cloud bytes" across dashboard.py, docs/dashboard.html, and both architecture guides.
+        banned_re = re.compile(r"0 bytes out|0 cloud bytes", re.IGNORECASE)
+        for rel in (
+            "gateway/core/dashboard.py",
+            "docs/dashboard.html",
+            "docs/architecture-guide.html",
+            "gateway/assets/architecture-guide.html",
+        ):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIsNone(banned_re.search(text), f"Banned phrase found in {rel}")
+
+        # 2. Compact v2.4 Overview has NO stacked duplicate 3-settings summary card above Stage 1.
+        demo_html = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
+        overview_head = demo_html[demo_html.index('id="stages"'): demo_html.index('data-stage="1"')]
+        self.assertNotIn("default-engine-title", overview_head)
+        self.assertNotIn("strict-policy-title", overview_head)
+        self.assertNotIn("mask-third-party-title", overview_head)
+
+        # 3. Demo proposals showcase all 3 Layer-1/2/3 Review & Apply states (clean, flagged, not_ai_reviewed).
+        demo_props = _page_payload(demo_html)["demo_lists"]["proposals"]
+        by_id = {p["proposal_id"]: p for p in demo_props}
+        self.assertEqual(set(by_id.keys()), {"prop_demo0001", "prop_demo0002", "prop_demo0003"})
+        self.assertTrue(by_id["prop_demo0001"]["ai_reviewed"])
+        self.assertEqual(by_id["prop_demo0001"]["diff_risk"]["flag_count"], 0)
+        self.assertGreaterEqual(by_id["prop_demo0002"]["diff_risk"]["flag_count"], 1)
+        demo_flag = by_id["prop_demo0002"]["diff_risk"]["flags"][0]
+        for canonical_key in ("code", "severity", "path", "line", "title", "detail"):
+            self.assertIn(canonical_key, demo_flag)
+        self.assertGreaterEqual(len(by_id["prop_demo0002"]["spotlight_bullets"]), 1)
+        self.assertTrue(by_id["prop_demo0003"]["not_ai_reviewed"])
+        self.assertFalse(by_id["prop_demo0003"]["ai_reviewed"])
+        render_edit_js = _js_block("function renderEdit(p) {", "  function renderPending() {")
+        self.assertIn("fl.title || fl.message || fl.code", render_edit_js)
+        self.assertIn("fl.detail", render_edit_js)
+
+        # 4. Runtime Node check: proposalReviewState + swapRow fingerprint protection (never exposes raw secrets even when revealed=true).
+        if shutil.which("node"):
+            script = "\n".join([
+                'const assert = require("assert");',
+                "function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key); }",
+                "function words(l) { return String(l); }",
+                "function el(tag, attrs, kids) { return { tag, attrs: attrs || {}, kids: kids || [] }; }",
+                "var revealed = true;",
+                _js_block("function proposalReviewState(p) {", "  function renderEdit("),
+                _js_block("var HARD_FLOOR_LABELS = Object.assign(", "  function uniqueItems("),
+                # Clean AI-reviewed card
+                f"var r1 = proposalReviewState({json.dumps(by_id['prop_demo0001'])});",
+                "assert.strictEqual(r1.clean, true); assert.strictEqual(r1.flagged, false); assert.strictEqual(r1.notAiReviewed, false);",
+                # Flagged card with spotlight bullets
+                f"var r2 = proposalReviewState({json.dumps(by_id['prop_demo0002'])});",
+                "assert.strictEqual(r2.clean, false); assert.strictEqual(r2.flagged, true); assert.strictEqual(r2.bullets.length, 1);",
+                # Offline/disabled reviewer -> honest Not AI-reviewed (never silently clean!)
+                f"var r3 = proposalReviewState({json.dumps(by_id['prop_demo0003'])});",
+                "assert.strictEqual(r3.clean, false); assert.strictEqual(r3.notAiReviewed, true);",
+                # Hard-floor secret row ALWAYS shows masked fingerprint + 'blocked', NEVER raw secret even with revealed=true
+                'var s1 = swapRow({ label: "SECRET", original: "sk-proj-RAWSECRET1234569f2a", placeholder: "[SECRET_REDACTED]", action: "stripped" });',
+                'assert.strictEqual(s1.kids[0].attrs.text, "API Key");',
+                'assert.strictEqual(s1.kids[1].attrs.text.includes("RAWSECRET"), false);',
+                'assert.strictEqual(s1.kids[1].attrs.text.endsWith("9f2a"), true);',
+                'assert.strictEqual(s1.kids[2].attrs.text, "blocked");',
+                # Pre-fingerprinted IBAN passes through intact
+                'var s2 = swapRow({ label: "IBAN", original: "NL91\\u2022\\u2022\\u2022\\u20224300", placeholder: "[IBAN_REDACTED]", action: "stripped" });',
+                'assert.strictEqual(s2.kids[0].attrs.text, "IBAN");',
+                'assert.strictEqual(s2.kids[1].attrs.text, "NL91\\u2022\\u2022\\u2022\\u20224300");',
+                'assert.strictEqual(s2.kids[2].attrs.text, "blocked");',
+            ])
+            res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 5. Quality tab has zero star ratings or X/10 scores.
+        quality_fn = _js_block("function renderQuality() {", "function simulatorView() {")
+        self.assertNotIn("out of 10", quality_fn)
+        self.assertNotIn("/10", quality_fn)
+        self.assertNotIn("\u2605", _DASHBOARD_JS)
 
 
 if __name__ == "__main__":

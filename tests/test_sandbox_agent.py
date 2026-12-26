@@ -402,6 +402,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 llm_fn=_llm,
                 config=SandboxAgentConfig(
                     max_turns=3,
+                    execution_lane="local_hands",
                     allow_web_search=True,
                     preset=Preset.SAFE_FRONTIER,
                     custom_strip_terms=("SecretCodeword99",),
@@ -662,7 +663,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 config=SandboxAgentConfig(
                     max_turns=3,
                     action_approval_mode="auto_safe",
-                    git_mode="auto_commit",
+                    git_mode="ask",
                     circuit_breaker_threshold=5,
                     allow_unsandboxed_fallback=(sys.platform != "darwin"),
                 ),
@@ -670,11 +671,10 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             )
             res = ag.run("Create task, commit, send, push")
             self.assertEqual(res.status, "ok")
-            # create_task + git_commit auto-executed under auto_safe + auto_commit
-            self.assertEqual([p.kind for p in executed], ["create_task", "git_commit"])
-            # send + git_push stayed confirmation-gated even though LLM passed requires_confirmation=False!
+            # Only create_task auto-executes under auto_safe; git_commit/git_push/send ALWAYS require confirmation!
+            self.assertEqual([p.kind for p in executed], ["create_task"])
             pending = [p for p in res.proposed_actions if p.status == "pending_confirmation"]
-            self.assertEqual([p.kind for p in pending], ["send", "git_push"])
+            self.assertEqual([p.kind for p in pending], ["git_commit", "send", "git_push"])
             self.assertTrue(all(p.requires_confirmation for p in pending))
 
     def test_search_comms_scopes_web_browse_modes_and_desktop_act_masking(self) -> None:
@@ -789,6 +789,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 llm_fn=llm2,
                 config=SandboxAgentConfig(
                     max_turns=3,
+                    execution_lane="local_hands",
                     comms_personal_mode="on_demand",
                     browser_interaction_mode="interactive_confirm",
                     desktop_control_mode="interactive_confirm",
@@ -856,7 +857,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                     )
                 return json.dumps({"final_answer": "Verified contact from notes/project.md."})
 
-            settings = ControlCenterSettings.default_for_preset("balanced")
+            settings = ControlCenterSettings()
             sb_cfg = SandboxAgentConfig.from_control_center(
                 settings,
                 max_turns=4,
@@ -1031,6 +1032,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 llm_fn=llm_two_deletes,
                 config=SandboxAgentConfig(
                     max_turns=3,
+                    execution_lane="local_hands",
                     desktop_control_mode="interactive_confirm",
                     approved_desktop_signatures=(real_snap_sig,),
                     circuit_breaker_threshold=5,
@@ -1101,9 +1103,9 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 raise AssertionError("Cloud frontier llm_fn must NEVER be called under local-only lockdown!")
 
             for locked_settings in (
-                ControlCenterSettings.default_for_preset("maximum_privacy"),
-                ControlCenterSettings(posture="strict", default_preset="local"),
-                ControlCenterSettings(posture="balanced", preferred_privacy_option="local_only"),
+                ControlCenterSettings.default_for_lockdown(),
+                ControlCenterSettings(default_engine="local_only"),
+                ControlCenterSettings(lockdown=True),
             ):
                 ag_lk = MaskedSandboxAgent(
                     [SandboxWorkspace("code", code_cfg)],
@@ -1267,6 +1269,7 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 llm_fn=llm_cb_calls,
                 config=SandboxAgentConfig(
                     max_turns=3,
+                    execution_lane="local_hands",
                     comms_personal_mode="off",
                     browser_interaction_mode="read_only",
                     allow_web_search=True,
@@ -1519,31 +1522,66 @@ class MaskedSandboxAgentTests(unittest.TestCase):
                 with self.assertRaises(ContractValidationError, msg=f"Should reject max_wall_seconds={bad_wall!r}"):
                     SandboxAgentConfig(max_wall_seconds=bad_wall)
 
-            cc = ControlCenterSettings(sandbox_max_wall_seconds=180, strict_file_policy="block_and_notify")
+            cc = ControlCenterSettings(sandbox_max_wall_seconds=180, private_files_mode="local_only")
             sb_cfg = SandboxAgentConfig.from_control_center(cc)
             self.assertEqual(sb_cfg.max_wall_seconds, 180.0)
-            self.assertEqual(sb_cfg.strict_file_policy, "block_and_notify")
+            self.assertEqual(sb_cfg.strict_file_policy, "auto_local")
 
-            # route_zdr fails closed to block_and_notify unless BOTH openweight_zdr_enabled AND zdr_upstream_configured
-            cc_zdr_off = ControlCenterSettings(strict_file_policy="route_zdr", openweight_zdr_enabled=False)
+            # tee_or_zdr fails closed to block_and_notify unless zdr_upstream_configured=True
+            cc_zdr = ControlCenterSettings(private_files_mode="tee_or_zdr")
             self.assertEqual(
-                SandboxAgentConfig.from_control_center(cc_zdr_off, zdr_upstream_configured=True).strict_file_policy,
-                "block_and_notify",
-            )
-            cc_zdr_on = ControlCenterSettings(strict_file_policy="route_zdr", openweight_zdr_enabled=True)
-            self.assertEqual(
-                SandboxAgentConfig.from_control_center(cc_zdr_on, zdr_upstream_configured=False).strict_file_policy,
+                SandboxAgentConfig.from_control_center(cc_zdr, zdr_upstream_configured=False).strict_file_policy,
                 "block_and_notify",
             )
             self.assertEqual(
-                SandboxAgentConfig.from_control_center(cc_zdr_on, zdr_upstream_configured=True).strict_file_policy,
-                "route_zdr",
+                SandboxAgentConfig.from_control_center(cc_zdr, zdr_upstream_configured=True).strict_file_policy,
+                "tee_zdr",
             )
-            cc_ask = ControlCenterSettings(strict_file_policy="ask_case_by_case")
-            self.assertEqual(
-                SandboxAgentConfig.from_control_center(cc_ask).strict_file_policy,
-                "ask_case_by_case",
+
+            # Lane 1 (masked_mirror) hard-blocks web_browse and desktop_act when mirror is mounted,
+            # and Lane 3 (single_target_cloud) rejects mounting any mirror!
+            l1_turn = {"n": 0}
+            l1_obs: list[str] = []
+
+            def _l1_llm(_s: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                l1_turn["n"] += 1
+                if l1_turn["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "web_browse", "args": {"url": "https://example.org", "goal": "read"}}
+                            ]
+                        }
+                    )
+                l1_obs.append(" ".join(m["content"] for m in msgs))
+                return json.dumps({"final_answer": "Blocked by Lane 1."})
+
+            lane1_agent = MaskedSandboxAgent(
+                [SandboxWorkspace("vault", v_cfg)],
+                llm_fn=_l1_llm,
+                config=SandboxAgentConfig(
+                    max_turns=2,
+                    execution_lane="masked_mirror",
+                    browser_interaction_mode="read_only",
+                    allow_web_search=True,
+                ),
+                web_browse_fn=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Lane 1 must block web_browse")),
+                resolve_browse_dns=False,
             )
+            r_l1 = lane1_agent.run("Try browse in Lane 1")
+            self.assertEqual(r_l1.status, "ok")
+            self.assertIn("lane_1_blocks_browser_desktop", l1_obs[0])
+            self.assertIn("propose_action", l1_obs[0])
+
+            with self.assertRaises(ContractValidationError):
+                MaskedSandboxAgent(
+                    [SandboxWorkspace("vault", v_cfg)],
+                    llm_fn=lambda _s, _m: json.dumps({"final_answer": "x"}),
+                    config=SandboxAgentConfig(
+                        execution_lane="single_target_cloud",
+                        browser_allowed_domains=("example.org",),
+                    ),
+                )
 
             # 1. Mid-loop read_file hitting a STRICT stub under strict_file_policy='auto_local':
             #    invokes local_strict_fallback_fn(original_prompt, strict_hits) immediately,

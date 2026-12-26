@@ -103,11 +103,11 @@ from .control_center import (
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
     LOCKED_SAFETY_INVARIANTS,
-    NORMIE_PRESETS,
-    POSTURE_PRESETS,
     RECOMMENDED_TEE_MODEL,
+    SENSITIVE_SYSTEM_APPS_BLOCKLIST,
     TUNABLE_ENTITY_LABELS,
     apply_settings_custom_strip,
     build_privacy_advisor_payload,
@@ -116,12 +116,14 @@ from .control_center import (
     probe_local_endpoints,
     run_ab_comparison,
     run_privacy_sandbox,
+    validate_execution_lane,
 )
 from .dashboard import (
     compute_dashboard_analytics,
     dashboard_csp_header,
     render_dashboard_html,
 )
+from .diff_risk import scan_diff_risks
 from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
 from .keystore import (
     KeyStoreError,
@@ -168,9 +170,11 @@ from .telemetry import (
     LocalShieldEventLog,
     MAX_HIDDEN_ITEMS_PER_EVENT,
     MAX_RECENT_LIMIT,
+    SENSITIVE_FINGERPRINT_LABELS,
     build_audit_record,
     format_leaves_machine_summary,
     generate_trace_id,
+    mask_sensitive_fingerprint,
     open_parent_dir_nofollow,
     reject_symlinks,
     sanitize_audit_text,
@@ -5638,14 +5642,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             health_status=self._state.last_model_health or None,
             shadow_summary=shadow_summary,
         )
+        has_live_mirrors = bool((mirror_status or {}).get("project_count"))
+        lane_status = validate_execution_lane(
+            settings,
+            has_mounted_mirror=has_live_mirrors,
+        ).to_dict()
         payload: dict[str, Any] = {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
-            "posture_presets": POSTURE_PRESETS,
-            "normie_presets": NORMIE_PRESETS,
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "locked_invariants": list(LOCKED_SAFETY_INVARIANTS),
+            "execution_lanes": list(EXECUTION_LANES),
+            "execution_lane_status": lane_status,
+            "sensitive_system_apps_blocklist": sorted(SENSITIVE_SYSTEM_APPS_BLOCKLIST),
             "advisor": build_privacy_advisor_payload(settings),
             "recommendations": recs,
             "models_catalog": dict(self._state.models_catalog),
@@ -7713,6 +7723,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     "unified_diff": diff_text,
                 }
             )
+        diff_risk_report = scan_diff_risks(proposal.files)
+        review_summary = self._state.proposal_reviews.get(proposal.proposal_id)
+        if isinstance(review_summary, Mapping):
+            ai_reviewed = bool(
+                review_summary.get("ai_reviewed", review_summary.get("status") == "ok")
+            )
+            review_status = str(
+                review_summary.get("status") or ("ok" if ai_reviewed else "not_ai_reviewed")
+            )
+            spotlight_bullets = list(review_summary.get("spotlight_bullets") or ())
+        else:
+            ai_reviewed = False
+            review_status = "not_ai_reviewed"
+            spotlight_bullets = []
         return {
             "proposal_id": proposal.proposal_id,
             "project_id": proposal.project_ids[0] if proposal.project_ids else "",
@@ -7721,7 +7745,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "expires_at": expires_at,
             "file_count": len(files_out),
             "files": files_out,
-            "review_summary": self._state.proposal_reviews.get(proposal.proposal_id),
+            "diff_risk": diff_risk_report.to_dict(),
+            "review_summary": review_summary,
+            "review_status": review_status,
+            "ai_reviewed": ai_reviewed,
+            "not_ai_reviewed": not ai_reviewed,
+            "spotlight_bullets": spotlight_bullets,
         }
 
     def _handle_get_proposals(self) -> None:
@@ -7812,6 +7841,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "model": ctrl_settings.local_chat_model or "",
                 "endpoint_label": "local_chat_url",
                 "findings": [],
+                "spotlight_bullets": [],
+                "ai_reviewed": False,
+                "not_ai_reviewed": True,
                 "conflict_resolutions": [],
                 "summary": summary,
                 "elapsed_ms": 0.0,
@@ -7824,6 +7856,9 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "verdict": "skipped",
                 "summary": summary,
                 "findings_count": 0,
+                "spotlight_bullets": [],
+                "ai_reviewed": False,
+                "not_ai_reviewed": True,
                 "bytes_sent_to_cloud": 0,
             }
             return err_dict
@@ -7847,8 +7882,13 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             except (ContractValidationError, ValueError):
                 return None
 
+        diff_risk_report = scan_diff_risks(proposal.files)
         try:
-            rev_res = reviewer.review(review_inputs, mode=review_mode)
+            rev_res = reviewer.review(
+                review_inputs,
+                mode=review_mode,
+                diff_risk=diff_risk_report,
+            )
         except EgressBlockedError as exc:
             return _fail_closed_error_review(
                 "Local review request blocked by local-only egress policy.",
@@ -7857,11 +7897,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         rev_dict = rev_res.to_dict()
         # Enforce strict 0-cloud-bytes invariant in returned payload.
         rev_dict["bytes_sent_to_cloud"] = 0
+        rev_dict["not_ai_reviewed"] = not bool(rev_res.ai_reviewed)
+        rev_dict["diff_risk"] = diff_risk_report.to_dict()
         self._state.proposal_reviews[proposal.proposal_id] = {
             "status": rev_res.status,
             "verdict": rev_res.verdict,
             "summary": rev_res.summary,
             "findings_count": len(rev_res.findings),
+            "findings": [f.to_dict() for f in rev_res.findings],
+            "spotlight_bullets": list(rev_res.spotlight_bullets),
+            "ai_reviewed": bool(rev_res.ai_reviewed),
+            "not_ai_reviewed": not bool(rev_res.ai_reviewed),
             "bytes_sent_to_cloud": 0,
         }
         return rev_dict
@@ -8261,6 +8307,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         200,
                         {
                             "status": "ok",
+                            "service": "ai-privacy-kit",
                             "bind_mode": self._state.bind_mode,
                             "presets": list(VALID_PRESETS),
                             "default_preset": self._state.active_default_preset.value,
@@ -8447,7 +8494,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     body_consumed = True
                     self._reject_direct_encrypt_pseudonym_maps_change(payload)
                     try:
-                        self._state.control_store.update(payload)
+                        self._state.control_store.update(payload, strict=True)
                         self._sync_runtime_from_control_store()
                     except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
                         raise _HttpRequestError(
@@ -8465,7 +8512,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._enforce_control_write_guard()
                     payload = self._read_bounded_json_body()
                     body_consumed = True
-                    allowed_preset_keys = {"preset", "normie_preset", "posture"}
+                    allowed_preset_keys = {"preset", "normie_preset", "posture", "default_engine"}
                     unknown_keys = [k for k in payload.keys() if k not in allowed_preset_keys]
                     if unknown_keys:
                         raise _HttpRequestError(
@@ -8475,7 +8522,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             f"Unexpected field(s) in preset request: {', '.join(unknown_keys)}.",
                         )
                     chosen_values: list[str] = []
-                    for key in ("preset", "normie_preset", "posture"):
+                    for key in ("preset", "normie_preset", "posture", "default_engine"):
                         if key in payload and payload[key] is not None:
                             val = payload[key]
                             if not isinstance(val, str) or not val.strip():
@@ -8491,7 +8538,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             400,
                             "invalid_request_error",
                             "invalid_control_preset",
-                            "Field 'preset' (or 'posture') must be a non-empty string.",
+                            "Field 'preset' (or 'posture' / 'default_engine') must be a non-empty string.",
                         )
                     if len(set(chosen_values)) > 1:
                         raise _HttpRequestError(
@@ -8500,8 +8547,29 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             "invalid_control_preset",
                             "Conflicting preset/posture selectors in request body.",
                         )
+                    choice = chosen_values[0]
+                    if choice in ("lockdown", "maximum_privacy"):
+                        preset_patch: dict[str, Any] = {"lockdown": True}
+                    elif choice == "local_only":
+                        preset_patch = {"lockdown": False, "default_engine": "local_only", "private_files_mode": "local_only"}
+                    elif choice == "tee_or_zdr":
+                        preset_patch = {"lockdown": False, "default_engine": "tee_or_zdr"}
+                    elif choice in ("frontier_masked", "balanced"):
+                        preset_patch = {
+                            "lockdown": False,
+                            "default_engine": "frontier_masked",
+                            "private_files_mode": "local_only",
+                            "mask_third_party_details": True,
+                        }
+                    else:
+                        raise _HttpRequestError(
+                            400,
+                            "invalid_request_error",
+                            "invalid_control_preset",
+                            f"Unsupported preset {choice!r}; use lockdown, local_only, tee_or_zdr, frontier_masked, or balanced.",
+                        )
                     try:
-                        self._state.control_store.update({"preset": chosen_values[0]})
+                        self._state.control_store.update(preset_patch, strict=True)
                         self._sync_runtime_from_control_store()
                     except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
                         raise _HttpRequestError(
@@ -8579,15 +8647,32 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             default_label_b = "Candidate Patch (B)"
                         elif isinstance(payload.get("candidate_posture"), str) and payload["candidate_posture"].strip():
                             posture_name = payload["candidate_posture"].strip().lower()
-                            cand_settings = ControlCenterSettings.default_for_posture(
-                                posture_name, base=cur_settings
-                            )
-                            default_label_b = f"{posture_name.title()} Posture (B)"
+                            if posture_name in ("lockdown", "maximum_privacy", "local_only"):
+                                cand_settings = ControlCenterSettings.default_for_lockdown(base=cur_settings)
+                                default_label_b = "Local AI (Lockdown) (B)"
+                            elif posture_name in ("tee_or_zdr", "private_cloud"):
+                                cand_settings = cur_settings.apply_patch(
+                                    {"lockdown": False, "default_engine": "tee_or_zdr"}, strict=True
+                                )
+                                default_label_b = "Private Cloud AI (TEE) (B)"
+                            elif posture_name in ("frontier_masked", "balanced", "strict"):
+                                cand_settings = cur_settings.apply_patch(
+                                    {
+                                        "lockdown": False,
+                                        "default_engine": "frontier_masked",
+                                        "private_files_mode": "local_only",
+                                        "mask_third_party_details": True,
+                                    },
+                                    strict=True,
+                                )
+                                default_label_b = "Frontier AI (Masked) (B)"
+                            else:
+                                raise ControlCenterValidationError(
+                                    f"Unsupported candidate_posture {posture_name!r}; expected lockdown, local_only, tee_or_zdr, or frontier_masked."
+                                )
                         else:
-                            cand_settings = ControlCenterSettings.default_for_posture(
-                                "strict", base=cur_settings
-                            )
-                            default_label_b = "Strict Posture (B)"
+                            cand_settings = ControlCenterSettings.default_for_lockdown(base=cur_settings)
+                            default_label_b = "Local AI (Lockdown) (B)"
                         label_b = (
                             str(payload.get("label_b") or default_label_b).strip()
                             or default_label_b
@@ -8595,7 +8680,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         ab_res = run_ab_comparison(
                             cur_settings,
                             cand_settings,
-                            label_a=f"Current ({cur_settings.posture})",
+                            label_a=f"Current ({cur_settings.default_engine})",
                             label_b=label_b,
                         )
                     except (ControlCenterValidationError, ContractValidationError, ValueError) as exc:
@@ -8836,11 +8921,44 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         shield_hidden_items: Sequence[LocalHiddenItem],
         tool_decisions_audit: Sequence[Mapping[str, Any]],
         images_processed_local: int,
+        rehydration_oracle_blocked_count: int = 0,
     ) -> None:
-        if not shield_hidden_items and not tool_decisions_audit and images_processed_local <= 0:
+        if (
+            not shield_hidden_items
+            and not tool_decisions_audit
+            and images_processed_local <= 0
+            and rehydration_oracle_blocked_count <= 0
+        ):
             return
-        if shield_hidden_items:
-            summary = f"Protected {len(shield_hidden_items)} private item(s) before cloud send"
+        # Defense-in-depth: fingerprint Hard-Floor secrets/IBANs/IDs/cards BEFORE LocalShieldEventLog.record().
+        fingerprinted_items: list[LocalHiddenItem] = []
+        for item in shield_hidden_items:
+            norm_lbl = str(item.label or "").strip().upper()
+            if norm_lbl in SENSITIVE_FINGERPRINT_LABELS:
+                fp_val = mask_sensitive_fingerprint(norm_lbl, item.original)
+                fingerprinted_items.append(
+                    LocalHiddenItem(
+                        label=item.label,
+                        original=fp_val,
+                        placeholder=item.placeholder,
+                        action=item.action,
+                    )
+                )
+            else:
+                fingerprinted_items.append(item)
+
+        if rehydration_oracle_blocked_count > 0:
+            oracle_note = (
+                f"Blocked {rehydration_oracle_blocked_count} unsafe rehydration sink(s)"
+            )
+            if fingerprinted_items:
+                summary = (
+                    f"Protected {len(fingerprinted_items)} private item(s); {oracle_note}"
+                )
+            else:
+                summary = oracle_note
+        elif fingerprinted_items:
+            summary = f"Protected {len(fingerprinted_items)} private item(s) before cloud send"
         elif images_processed_local > 0 and tool_decisions_audit:
             summary = (
                 f"Processed {images_processed_local} image(s) locally and "
@@ -8855,7 +8973,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             summary=summary,
             model=model,
             bytes_outbound=bytes_outbound,
-            hidden_items=tuple(shield_hidden_items),
+            hidden_items=tuple(fingerprinted_items),
             event_id=trace_id,
             tool_decisions=tuple(tool_decisions_audit),
             images_processed_local=images_processed_local,
@@ -9089,8 +9207,44 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 403,
                 "privacy_policy_error",
                 "local_only_lockdown",
-                "Cloud routing is forbidden while local-only lockdown / Maximum Privacy is active.",
+                "Cloud routing is forbidden while Local only / Lockdown policy is active.",
             )
+
+        # Fail-closed Execution Lane validation before outbound dispatch.
+        if ctrl_settings.execution_lane == "single_target_cloud" or (
+            ctrl_settings.execution_lane == "local_hands" and decision.tier != Tier.TIER_1_LOCAL
+        ):
+            mounted_hdr = str(self.headers.get("X-Privacy-Mounted-Mirror") or "").strip().lower()
+            has_mounted_mirror_req = mounted_hdr in ("1", "true", "yes")
+            lane_req = validate_execution_lane(
+                ctrl_settings,
+                has_mounted_mirror=has_mounted_mirror_req,
+                has_filesystem_access=has_mounted_mirror_req,
+                is_tee_fallback=(
+                    ctrl_settings.execution_lane == "local_hands"
+                    and decision.tier != Tier.TIER_1_LOCAL
+                ),
+                spend_guard=self._state.availability.spend_guard,
+            )
+            if not lane_req.allowed:
+                if isinstance(decision.reservation, Reservation) and decision.reservation.status == "reserved":
+                    decision.reservation.release()
+                self._record_routing_failure(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    preset=preset,
+                    sensitivity=decision.detected_sensitivity,
+                    outcome="blocked_policy",
+                    error_code=lane_req.reason_code,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    session_id=session_id,
+                )
+                raise _HttpRequestError(
+                    403,
+                    "privacy_policy_error",
+                    lane_req.reason_code,
+                    lane_req.message,
+                )
 
         reservation: Reservation | None = (
             decision.reservation if isinstance(decision.reservation, Reservation) else None
@@ -9331,15 +9485,21 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         for sp in all_spans:
                             if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
                                 break
+                            norm_sp_lbl = str(sp.label or "").strip().upper()
+                            safe_orig = (
+                                mask_sensitive_fingerprint(norm_sp_lbl, sp.text)
+                                if norm_sp_lbl in SENSITIVE_FINGERPRINT_LABELS
+                                else sp.text
+                            )
                             if sp.label == "SECRET" and airlock_session.config.hard_redact_secrets:
-                                item_key = ("SECRET", sp.text, "[SECRET_REDACTED]", "stripped")
+                                item_key = ("SECRET", safe_orig, "[SECRET_REDACTED]", "stripped")
                             elif sp.label in perm_labels:
-                                item_key = (sp.label, sp.text, f"[{sp.label}_REDACTED]", "stripped")
+                                item_key = (sp.label, safe_orig, f"[{sp.label}_REDACTED]", "stripped")
                             else:
                                 mapped_ph = r2m.get(sp.text)
                                 if not mapped_ph:
                                     continue
-                                item_key = (sp.label, sp.text, mapped_ph, "masked")
+                                item_key = (sp.label, safe_orig, mapped_ph, "masked")
                             if item_key not in seen_hidden:
                                 seen_hidden.add(item_key)
                                 try:
@@ -9361,14 +9521,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                     break
                                 if ph and ph in img_res.masked_text:
                                     lbl = airlock_session.vault.real_to_label.get(real_val, "ENTITY")
-                                    item_key = (lbl, real_val, ph, "masked")
+                                    norm_lbl = str(lbl or "").strip().upper()
+                                    safe_img_orig = (
+                                        mask_sensitive_fingerprint(norm_lbl, real_val)
+                                        if norm_lbl in SENSITIVE_FINGERPRINT_LABELS
+                                        else real_val
+                                    )
+                                    item_key = (lbl, safe_img_orig, ph, "masked")
                                     if item_key not in seen_hidden:
                                         seen_hidden.add(item_key)
                                         try:
                                             shield_hidden_items.append(
                                                 LocalHiddenItem(
                                                     label=lbl,
-                                                    original=real_val,
+                                                    original=safe_img_orig,
                                                     placeholder=ph,
                                                     action="masked",
                                                 )
@@ -9683,6 +9849,11 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             if custom_strip_hits_total > 0:
                 extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
 
+            oracle_before = (
+                airlock_session.rehydration_oracle_blocked_count
+                if airlock_session is not None
+                else 0
+            )
             if stream:
                 # Keep `pin_active_turn()` held across the ENTIRE streaming & tool-call
                 # restoration lifecycle; `turn_pin_stack` exits cleanly after streaming completes.
@@ -9704,6 +9875,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         shield_hidden_items=tuple(shield_hidden_items),
                         images_processed_local=images_processed_local,
                         on_stream_finally=turn_pin_stack.close,
+                        oracle_before=oracle_before,
                     )
                 else:
                     self._stream_anthropic_response(
@@ -9723,6 +9895,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                         shield_hidden_items=tuple(shield_hidden_items),
                         images_processed_local=images_processed_local,
                         on_stream_finally=turn_pin_stack.close,
+                        oracle_before=oracle_before,
                     )
                 return
 
@@ -9856,6 +10029,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             tc_audit_dicts,
         ) = _summarize_tool_decisions(nonstream_decisions)
 
+        oracle_blocked_delta = (
+            max(0, airlock_session.rehydration_oracle_blocked_count - oracle_before)
+            if airlock_session is not None
+            else 0
+        )
+        if oracle_blocked_delta > 0:
+            extra_audit_meta["rehydration_oracle_blocked_count"] = oracle_blocked_delta
+            if "rehydration_oracle_blocked" not in warnings:
+                warnings.append("rehydration_oracle_blocked")
+            privacy_headers = {
+                **privacy_headers,
+                "X-Privacy-Rehydration-Oracle-Blocked": str(oracle_blocked_delta),
+            }
+
         self._record_shield_turn_event(
             trace_id=trace_id,
             model=upstream_res.model or effective_model,
@@ -9863,6 +10050,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             shield_hidden_items=shield_hidden_items,
             tool_decisions_audit=tc_audit_dicts,
             images_processed_local=images_processed_local,
+            rehydration_oracle_blocked_count=oracle_blocked_delta,
         )
 
         actual_cost = _resolve_settled_cost(
@@ -10064,6 +10252,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         tool_decisions: Sequence[ToolRestoreDecision] = (),
         shield_hidden_items: Sequence[LocalHiddenItem] = (),
         images_processed_local: int = 0,
+        airlock_session: AirlockSession | None = None,
+        oracle_before: int = 0,
     ) -> None:
         (
             tc_total,
@@ -10072,6 +10262,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             tc_sink_counts,
             tc_audit_dicts,
         ) = _summarize_tool_decisions(tool_decisions)
+        oracle_blocked_delta = (
+            max(0, airlock_session.rehydration_oracle_blocked_count - oracle_before)
+            if airlock_session is not None
+            else 0
+        )
+        eff_warnings = list(warnings)
+        eff_extra_meta: dict[str, Any] | None = dict(extra_call_meta) if extra_call_meta else None
+        if oracle_blocked_delta > 0:
+            if eff_extra_meta is None:
+                eff_extra_meta = {}
+            eff_extra_meta["rehydration_oracle_blocked_count"] = oracle_blocked_delta
+            if "rehydration_oracle_blocked" not in eff_warnings:
+                eff_warnings.append("rehydration_oracle_blocked")
+
         self._record_shield_turn_event(
             trace_id=trace_id,
             model=upstream_res.model or decision.selected_model or "default",
@@ -10079,6 +10283,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             shield_hidden_items=shield_hidden_items,
             tool_decisions_audit=tc_audit_dicts,
             images_processed_local=images_processed_local,
+            rehydration_oracle_blocked_count=oracle_blocked_delta,
         )
 
         failed = outcome != "ok"
@@ -10128,10 +10333,10 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             latency_ms=(time.monotonic() - started) * 1000.0,
             entities_masked_counts=entities_masked_counts,
             provider_ids=_resolve_result_provider_ids(upstream_res),
-            warnings=warnings,
+            warnings=eff_warnings,
             leak_guard_passed=True,
             error_code=final_error_code,
-            extra_call_meta=extra_call_meta,
+            extra_call_meta=eff_extra_meta,
             tool_calls_total=tc_total,
             tool_calls_restored=tc_restored,
             tool_calls_kept_masked=tc_kept_masked,
@@ -10159,6 +10364,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         shield_hidden_items: Sequence[LocalHiddenItem] = (),
         images_processed_local: int = 0,
         on_stream_finally: Callable[[], None] | None = None,
+        oracle_before: int = 0,
     ) -> None:
         created = int(time.time())
         cmpl_id = f"chatcmpl-{request_id}"
@@ -10407,6 +10613,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_decisions=tool_buffer.decisions if tool_buffer is not None else (),
                 shield_hidden_items=shield_hidden_items,
                 images_processed_local=images_processed_local,
+                airlock_session=airlock_session,
+                oracle_before=oracle_before,
             )
 
     def _stream_anthropic_response(
@@ -10429,6 +10637,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         shield_hidden_items: Sequence[LocalHiddenItem] = (),
         images_processed_local: int = 0,
         on_stream_finally: Callable[[], None] | None = None,
+        oracle_before: int = 0,
     ) -> None:
         msg_id = f"msg_{request_id}"
         model_name = upstream_res.model or decision.selected_model or "default"
@@ -10744,6 +10953,8 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_decisions=tool_buffer.decisions if tool_buffer is not None else (),
                 shield_hidden_items=shield_hidden_items,
                 images_processed_local=images_processed_local,
+                airlock_session=airlock_session,
+                oracle_before=oracle_before,
             )
 
 
@@ -10870,8 +11081,11 @@ class PrivacyProxyServer:
             resolved_ledger = AuditLedger(Path(self._temp_audit_dir.name) / "audit.jsonl")
 
         resolved_avail = availability or TierAvailability()
+        default_engine_from_cfg = (
+            "local_only" if cfg.default_preset.value == "local" else "frontier_masked"
+        )
         default_ctrl = ControlCenterSettings(
-            default_preset=cfg.default_preset.value,
+            default_engine=default_engine_from_cfg,
             local_chat_model=resolved_avail.local_model or "local-reader",
             default_cloud_target=resolved_avail.airlock_model or "frontier-airlock",
         )

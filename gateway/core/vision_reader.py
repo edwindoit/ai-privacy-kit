@@ -289,7 +289,7 @@ def parse_image_policy_mode(
     *,
     default: ImagePolicyMode = "balanced",
 ) -> ImagePolicyMode:
-    """Parse and validate an image privacy policy mode (`strict`, `balanced`, `permissive`)."""
+    """Parse and validate an image privacy policy mode (`local_only`/`strict`, `ask`/`balanced`, `permissive`)."""
     if default not in VALID_IMAGE_POLICY_MODES:
         raise ContractValidationError(
             f"Invalid default image policy mode {default!r}; expected one of {VALID_IMAGE_POLICY_MODES}."
@@ -303,14 +303,14 @@ def parse_image_policy_mode(
     cleaned = raw.strip().lower()
     if not cleaned:
         return default
-    if cleaned == "strict":
+    if cleaned in ("strict", "local_only"):
         return "strict"
-    if cleaned == "balanced":
+    if cleaned in ("balanced", "ask"):
         return "balanced"
     if cleaned == "permissive":
         return "permissive"
     raise ContractValidationError(
-        f"Invalid image policy mode {raw!r}; expected one of {', '.join(VALID_IMAGE_POLICY_MODES)}."
+        f"Invalid image policy mode {raw!r}; expected one of local_only, ask, {', '.join(VALID_IMAGE_POLICY_MODES)}."
     )
 
 
