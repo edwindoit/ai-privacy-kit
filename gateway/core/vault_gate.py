@@ -60,12 +60,15 @@ from .airlock import (
     _PROVIDER_SECRET_RE,
     _SSN_RE,
     _URL_RE,
+    _detect_labeled_secret_spans,
     _has_nested_sensitive_url_secret,
     _has_unescaped_userinfo,
     _is_clinical_or_measurement_adjacent,
     _is_sensitive_query_param,
+    _looks_like_secret_token,
     _trim_balanced_url,
     _unquote_deep,
+    is_non_secret_code_expr,
     is_valid_bsn,
     is_valid_iban,
     is_valid_luhn,
@@ -1009,12 +1012,32 @@ def hard_redact_irreversible(text: str) -> tuple[str, dict[str, int]]:
     def _repl_labeled(m: re.Match[str]) -> str:
         quote = m.group(1) or ""
         val = m.group(2) if quote else m.group(4)
+        start = m.start(2) if quote else m.start(4)
+        end = m.end(2) if quote else m.end(4)
+        if not quote and val:
+            while val:
+                if val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    val = val[:-1]
+                    end -= 1
+                else:
+                    break
+        if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
+            return m.group(0)
         if not quote:
-            val = val.rstrip(".,;:")
-        if not val or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
-            return m.group(0)
-        if not quote and len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
-            return m.group(0)
+            key_name = out[m.start() : start].rstrip(" \t:=\"'")
+            trailing_char = out[end] if end < len(out) else ""
+            if is_non_secret_code_expr(
+                key_name,
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=False,
+            ):
+                return m.group(0)
+            if len(val) < 8 and not _looks_like_secret_token(val):
+                return m.group(0)
         _bump("SECRET")
         return "[SECRET_REDACTED]"
 
@@ -1270,7 +1293,7 @@ def _classify_airlock_security_reason(exc: Exception, outbound_text: str = "") -
         or _PEM_COMPLETE_RE.search(outbound_text)
         or _PEM_TRUNCATED_RE.search(outbound_text)
         or _AUTH_HEADER_RE.search(outbound_text)
-        or _LABELED_SECRET_RE.search(outbound_text)
+        or bool(_detect_labeled_secret_spans(outbound_text, preserve_code_syntax=False))
     ):
         return "secret"
     return "entity_leak"

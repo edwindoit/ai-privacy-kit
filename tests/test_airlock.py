@@ -3042,9 +3042,37 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
             ("DB_PASSWORD", "myPass[word]", ""),
             ("DB_PASSWORD", "dict[123456]", ""),
             ("DB_PASSWORD", "foo(2026)", ""),
+            # Round-1 P1-1: dotted invalid roots & provider secrets under code roots
+            ("api_key", "settings.a.123", "\n"),
+            ("api_key", "settings.a..b", "\n"),
+            ("api_key", "settings.a..b(", '"'),
+            ("api_key", "config." + "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz", "\n"),
+            ("api_key", "config." + "sk_live_" + "1234567890abcdefghijklmnop", "\n"),
+            ("api_key", "os." + "sk_live_" + "1234567890abcdefghijklmnop", "\n"),
+            # Round-1 P1-2: mixed-case/CamelCase tokens, empty private calls, unclosed EOF/EOL, nested tuple kwargs
+            ("password", "my.Pass(word)", "\n"),
+            ("password", "foo.bar(MyRealSecretPassword)", "\n"),
+            ("password", "_mySecret(val)", "\n"),
+            ("password", "_myPass()", "\n"),
+            ("password", "_secret()", "\n"),
+            ("password", "_secret(", '"'),
+            ("password", "str(MyRealSecretPassword123)", "\n"),
+            ("password", "func(a=MyRealSecretPassword123)", "\n"),
+            ("password", "my.Pass(RealPass123", ""),
+            ("password", "my.Pass(RealPass123", "\n"),
+            ("password", "_secret(MyRealSecret99", ""),
+            ("password", "_secret(MyRealSecret99", "\n"),
+            ("password", "a.b(c=MyRealSecret99", ""),
+            ("password", "a.b(c=MyRealSecret99", "\n"),
+            ("password", "a.b(c=my_real_secret_99", ""),
+            ("password", "a.b(c=my_real_secret_99", "\n"),
+            ("password", "{SuperSecret99", "}"),
+            ("password", "dict[MyRealSecretPassword123]", "\n"),
+            ("password", "(a.MyRealSecretPassword123", ","),
+            ("password", "foo((a=b))", "\n"),
         ]
         for key_name, val, trailing in adversarial_exprs:
-            with self.subTest(adversarial=val):
+            with self.subTest(adversarial=val, trailing=trailing):
                 self.assertFalse(
                     is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=True),
                     f"Adversarial value must NOT be classified as non-secret code expr: {key_name}={val!r}",
@@ -3073,7 +3101,7 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
             "    api_key = config.resolve_api_key()\n"
             "    api_key = load_secret_key(api_key_file=key_file)\n"
             "    api_key = load_secret_key(api_key_file=Path(raw_kf).expanduser())\n"
-            "    api_key = raw_key.strip()\n"
+            "    api_key = raw_key.strip()  # strip trailing whitespace\n"
             "    api_key = _resolve_key(self._api_key, self._api_key_file)\n"
             "    matte_key = hashlib.sha256((root / 'a').read_bytes())\n"
             "    ctx_token = _BRIDGE_LOCAL_TEE_CTX.set(_bridge_local_tee_dispatch)\n"
@@ -3097,7 +3125,8 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
             "    invoke(api_key=api_key, bearer_token=bearer_token, refresh_token=refresh_token)\n"
             '    body = {"client_secret": client_secret}\n'
             '    note = f"debug password={_SYNTH_PASSWORD} ok"\n'
-            "    return body, note, old_tid, other_val, cache, bearer_token_opt\n"
+            '    marker = "a#b"; api_key = raw_key.strip()\n'
+            "    return body, note, old_tid, other_val, cache, bearer_token_opt, marker\n"
         )
         sess_code = AirlockSession(
             "code-expr-ok",
@@ -3113,21 +3142,53 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
         self.assertEqual(res_code.masked_text, py_sample)
         ast.parse(res_code.masked_text)
 
-        # 3. Quoted secrets, provider secrets in calls, and adversarial unquoted secrets MUST STILL
-        #    be redacted even when preserve_code_syntax=True!
+        # 3. Quoted secrets, provider secrets in calls, comment-line bypasses, and adversarial
+        #    unquoted secrets MUST STILL be redacted even when preserve_code_syntax=True!
+        fake_ghp = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        fake_stripe = "sk_live_" + "1234567890abcdefghijklmnop"
         must_redact_in_code = [
             ('api_key = "my_real_secret_123"', "my_real_secret_123"),
+            ('password = "RealSecret123!"', "RealSecret123!"),
             ('password = "config.resolve_api_key()"', "config.resolve_api_key()"),
             ('DB_PASSWORD = "api_key"', '"api_key"'),
             (f'api_key = os.getenv("{fake_sk}")', fake_sk),
+            (f'password = String("{fake_sk}")', fake_sk),
+            (f"api_key = config.{fake_ghp}", fake_ghp),
+            (f"api_key = config.{fake_stripe}", fake_stripe),
+            (f"api_key = os.{fake_stripe}", fake_stripe),
+            ("api_key = settings.a.123", "settings.a.123"),
+            ("api_key = settings.a..b", "settings.a..b"),
+            ('api_key = settings.a..b("x")', "settings.a..b("),
             ("DB_PASSWORD=myPass(123456", "myPass(123456"),
             ("password=my_obj.get_pw(SuperSecret99!)", "my_obj.get_pw(SuperSecret99!)"),
+            ("password = my.Pass(word)", "my.Pass(word)"),
+            ("password = foo.bar(MyRealSecretPassword)", "MyRealSecretPassword"),
+            ("password = _mySecret(val)", "_mySecret(val)"),
+            ("password = _myPass()", "_myPass()"),
+            ("password = _secret()", "_secret()"),
+            ("password = str(MyRealSecretPassword123)", "MyRealSecretPassword123"),
+            ("password = func(a=MyRealSecretPassword123)", "MyRealSecretPassword123"),
+            ("password = my.Pass(RealPass123", "RealPass123"),
+            ("password = my.Pass(RealPass123\n", "RealPass123"),
+            ("password = _secret(MyRealSecret99", "MyRealSecret99"),
+            ("password = _secret(MyRealSecret99\n", "MyRealSecret99"),
+            ("password = a.b(c=MyRealSecret99", "MyRealSecret99"),
+            ("password = a.b(c=MyRealSecret99\n", "MyRealSecret99"),
+            ("password = a.b(c=my_real_secret_99", "my_real_secret_99"),
+            ("password = a.b(c=my_real_secret_99\n", "my_real_secret_99"),
+            ("password={SuperSecret99}", "SuperSecret99"),
+            ("password = dict[MyRealSecretPassword123]", "MyRealSecretPassword123"),
+            ("password = (a.MyRealSecretPassword123, b)", "MyRealSecretPassword123"),
+            ("password = foo((a=b))", "foo((a=b))"),
             ("DB_PASSWORD=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
             ("password={SuperSecret99!}", "SuperSecret99!"),
             ("password=password", "password=password"),
-            ('password=String("RealSecret123!")', "String("),
+            ("password=AbCdEf", "AbCdEf"),
             ("DB_PASSWORD = secret_val(abc)", "secret_val(abc)"),
             ("DB_PASSWORD = myPass()", "myPass()"),
+            ("# api_key = obj.get(my_secret)", "obj.get(my_secret)"),
+            ("// api_key = obj.get(my_secret)", "obj.get(my_secret)"),
+            ("x = 1  # api_key = obj.get(my_secret)", "obj.get(my_secret)"),
         ]
         for idx, (sample, forbidden_substr) in enumerate(must_redact_in_code):
             with self.subTest(must_redact=sample):
@@ -3145,6 +3206,91 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 self.assertNotIn(forbidden_substr, r_adv.masked_text)
                 with self.assertRaises(AirlockSecurityError):
                     s_adv.verify_no_outbound_leaks(sample)
+
+        # 4. P1-1 & P2-1 cross-module parity across AirlockSession(strict), hard_redact_mirror_text,
+        #    vault_gate, vision_reader, web_search, encoded_scanner, and redactor!
+        import base64
+        from gateway.core.encoded_scanner import scan_encoded_secrets
+        from gateway.core.masked_mirror import hard_redact_mirror_text
+        from gateway.core.vault_gate import _classify_airlock_security_reason, hard_redact_irreversible
+        from gateway.core.vision_reader import hard_scrub_extracted_text
+        from gateway.core.web_search import minimize_search_query
+        from gateway.redactor import redact_pii_and_secrets
+
+        p1_1_samples = [
+            (f"api_key = config.{fake_ghp}", fake_ghp),
+            (f"api_key = config.{fake_stripe}", fake_stripe),
+            (f"api_key = os.{fake_stripe}", fake_stripe),
+            ("api_key = settings.a.123", "settings.a.123"),
+            ("api_key = settings.a..b", "settings.a..b"),
+            ('api_key = settings.a..b("x")', "settings.a..b("),
+            ("password = AbCdEf", "AbCdEf"),
+        ]
+        for idx, (sample, raw_frag) in enumerate(p1_1_samples):
+            with self.subTest(cross_module_redact=sample):
+                s_strict = AirlockSession(
+                    f"p1-1-strict-{idx}",
+                    config=AirlockConfig(
+                        mode="typed_token",
+                        hard_redact_secrets=True,
+                        strict_outbound_leak_check=True,
+                    ),
+                )
+                r_strict = s_strict.mask(sample)
+                self.assertIn("[SECRET_REDACTED]", r_strict.masked_text)
+                self.assertNotIn(raw_frag, r_strict.masked_text)
+
+                mir_out, _ = hard_redact_mirror_text(sample, preserve_code_syntax=False)
+                self.assertIn("[SECRET_REDACTED]", mir_out)
+                self.assertNotIn(raw_frag, mir_out)
+
+                red_out = redact_pii_and_secrets(sample, preserve_code_syntax=False)
+                self.assertIn("[SECRET_REDACTED]", red_out)
+                self.assertNotIn(raw_frag, red_out)
+
+                vg_out, vg_cnt = hard_redact_irreversible(sample)
+                self.assertNotIn(raw_frag, vg_out)
+                self.assertGreaterEqual(vg_cnt.get("SECRET", 0), 1)
+                self.assertEqual(
+                    _classify_airlock_security_reason(AirlockSecurityError("generic"), sample),
+                    "secret",
+                )
+
+                vr_out, vr_cnt = hard_scrub_extracted_text(sample)
+                self.assertNotIn(raw_frag, vr_out)
+                self.assertGreaterEqual(vr_cnt.get("SECRET", 0), 1)
+
+                ws_res = minimize_search_query(f"debug {sample} error")
+                self.assertNotIn(raw_frag, ws_res.minimized_query)
+                self.assertGreaterEqual(ws_res.stripped_categories.get("SECRET", 0), 1)
+
+                b64_payload = base64.b64encode(sample.encode("utf-8")).decode("ascii")
+                self.assertTrue(
+                    scan_encoded_secrets(f"blob={b64_payload}"),
+                    f"encoded_scanner missed base64-encoded {sample!r}",
+                )
+
+        # Safe non-secret code expressions in non-code mode stay preserved across all modules!
+        for safe_sample in (
+            "{DB_PASSWORD: ${DB_PASSWORD}}",
+            'DB_PASSWORD = os.environ.get("DB_PASSWORD")',
+            "DB_PASSWORD = settings.db_password",
+        ):
+            with self.subTest(cross_module_safe=safe_sample):
+                vg_safe, vg_cnt = hard_redact_irreversible(safe_sample)
+                self.assertEqual(vg_safe, safe_sample)
+                self.assertEqual(vg_cnt.get("SECRET", 0), 0)
+                self.assertEqual(
+                    _classify_airlock_security_reason(AirlockSecurityError("generic"), safe_sample),
+                    "entity_leak",
+                )
+                vr_safe, vr_cnt = hard_scrub_extracted_text(safe_sample)
+                self.assertEqual(vr_safe, safe_sample)
+                self.assertEqual(vr_cnt.get("SECRET", 0), 0)
+                ws_safe_r = minimize_search_query(f"example {safe_sample} template")
+                self.assertEqual(ws_safe_r.stripped_categories.get("SECRET", 0), 0)
+                b64_safe = base64.b64encode(safe_sample.encode("utf-8")).decode("ascii")
+                self.assertEqual(scan_encoded_secrets(f"blob={b64_safe}"), [])
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ import urllib.parse
 
 from .router import (
     has_provider_secret,
+    is_non_secret_code_expr,
     is_valid_iban as _router_is_valid_iban,
     is_valid_luhn as _is_valid_luhn,
     is_valid_nl_bsn as _is_valid_nl_bsn,
@@ -75,17 +76,6 @@ _REDACTED_PLACEHOLDER_RE = re.compile(
     r"^(?:\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]|<<[A-Z0-9_]+_[0-9a-f]{6,16}(?:_[1-9]\d{0,4})?>>)$"
 )
 _PURE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_CODE_EXPR_ROOTS_PAT = (
-    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
-)
-_CODE_EXPR_VALUE_RE = re.compile(
-    r"^(?:"
-    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
-    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
-    r")$"
-)
 _NON_SECRET_WORDS = frozenset({
     "none", "null", "true", "false", "empty", "missing", "redacted", "required", "optional",
     "set", "unset", "changed", "reset", "expired", "unknown", "invalid", "rotated", "enabled",
@@ -380,18 +370,35 @@ def _has_labeled_secret(text: str) -> bool:
     for m in _LABELED_SECRET_RE.finditer(text):
         quote = m.group(1) or ""
         val = m.group(2) if m.group(2) is not None else m.group(4)
+        start = m.start(2) if m.group(2) is not None else m.start(4)
+        end = m.end(2) if m.group(2) is not None else m.end(4)
         if not val:
             continue
         if not quote:
-            val = val.rstrip(".,;:")
-            if val.endswith(")") and val.count(")") > val.count("("):
-                val = val[:-1]
+            while val:
+                if val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    val = val[:-1]
+                    end -= 1
+                else:
+                    break
         if len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val):
             continue
         if val.lower() in _NON_SECRET_WORDS:
             continue
         if not quote:
-            if _PURE_NUMERIC_RE.fullmatch(val) or _CODE_EXPR_VALUE_RE.fullmatch(val):
+            if _PURE_NUMERIC_RE.fullmatch(val):
+                continue
+            key_name = text[m.start() : start].rstrip(" \t:=\"'")
+            trailing_char = text[end] if end < len(text) else ""
+            if is_non_secret_code_expr(
+                key_name,
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=False,
+            ):
                 continue
             if len(val) < 8 and not _looks_like_secret_token(val):
                 continue

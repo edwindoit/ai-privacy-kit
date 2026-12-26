@@ -70,7 +70,6 @@ from .airlock import (
     OptionalDependencyError,
     SessionVault,
     TYPED_TOKEN_RE,
-    _LABELED_SECRET_RE,
     _OTP_FORWARD_RE,
     _OTP_REVERSE_RE,
     _PROVIDER_SECRET_RE,
@@ -665,11 +664,14 @@ _SOURCE_CODE_SYNTAX_EXTENSIONS: frozenset[str] = frozenset({
 })
 
 
-def _is_source_code_syntax_path(relpath: str | None) -> bool:
+def is_source_code_syntax_path(relpath: str | None) -> bool:
     """Return True only for actual source-code file extensions (never `.env`, `.ini`, `.yaml`, `.md`, etc.)."""
     if not relpath:
         return False
     return Path(relpath).suffix.lower() in _SOURCE_CODE_SYNTAX_EXTENSIONS
+
+
+_is_source_code_syntax_path = is_source_code_syntax_path
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
 _URL_USERINFO_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
@@ -1282,7 +1284,7 @@ def _is_hard_locked_secret_file(
             return True
         if (
             _CREDENTIAL_ASSIGNMENT_RE.search(raw_text)
-            or _LABELED_SECRET_RE.search(raw_text)
+            or bool(_detect_labeled_secret_spans(raw_text, preserve_code_syntax=False))
             or _has_provider_secret(raw_text)
             or _has_hard_strict_content(raw_text, rel_path=norm_rel)
         ):

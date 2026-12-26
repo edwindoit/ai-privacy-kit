@@ -3107,6 +3107,92 @@ class MaskedSandboxAgentTests(unittest.TestCase):
             self.assertEqual(len(l2_wb), 1)
             self.assertEqual(len(l2_dk), 1)
 
+    def test_run_tests_and_read_file_preserve_code_syntax_gating(self) -> None:
+        """P1-2 regression: run_tests stdout/stderr and non-source read_file stay strictly preserve_code_syntax=False."""
+        from unittest import mock
+        from gateway.core import sandbox_agent
+
+        with tempfile.TemporaryDirectory(prefix="apk-sbx-code-gate-") as td:
+            tmp = Path(td)
+            code_cfg = _init_synthetic_mirror(
+                tmp,
+                project_id="code-gate-ws",
+                profile="code",
+                files={
+                    "app.py": "def f(raw_key):\n    api_key = raw_key.strip()\n    return api_key\n",
+                    "notes.txt": "placeholder\n",
+                    "tests/test_ok.py": "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                },
+            )
+            # Simulate a non-source mirror file containing a code-like unquoted secret expression
+            # to verify the defense-in-depth scrub on read_file gates preserve_code_syntax by extension.
+            (code_cfg.mirror_root / "notes.txt").write_text(
+                "api_key = obj.get(my_secret)\npassword = {_SYNTH_PASSWORD}\n",
+                encoding="utf-8",
+            )
+
+            seen_obs: list[str] = []
+            turn = {"n": 0}
+            real_run_sb = sandbox_agent.run_in_masked_sandbox
+
+            def fake_run_tests_sb(argv: Sequence[str], *args: Any, **kwargs: Any) -> Any:
+                if "unittest" in argv:
+                    return type(
+                        "_Res",
+                        (),
+                        {
+                            "returncode": 1,
+                            "stdout": "FAIL: api_key = obj.get(my_secret)\npassword = {_SYNTH_PASSWORD}\n",
+                            "stderr": "trace: api_key = raw_key.strip()\n",
+                            "timed_out": False,
+                        },
+                    )()
+                return real_run_sb(argv, *args, **kwargs)
+
+            def llm_fn(_sys: str, msgs: Sequence[Mapping[str, str]]) -> str:
+                turn["n"] += 1
+                if turn["n"] == 1:
+                    return json.dumps(
+                        {
+                            "tool_calls": [
+                                {"tool": "read_file", "args": {"workspace": "code", "path": "app.py"}},
+                                {"tool": "read_file", "args": {"workspace": "code", "path": "notes.txt"}},
+                                {
+                                    "tool": "run_tests",
+                                    "args": {
+                                        "workspace": "code",
+                                        "runner": "python_unittest",
+                                        "target": "tests/test_ok.py",
+                                    },
+                                },
+                            ]
+                        }
+                    )
+                seen_obs.append(msgs[-1]["content"])
+                return json.dumps({"final_answer": "Done."})
+
+            with mock.patch.object(sandbox_agent.sys, "platform", "darwin"):
+                with mock.patch("gateway.core.sandbox_agent.shutil.which", return_value="/usr/bin/sandbox-exec"):
+                    with mock.patch(
+                        "gateway.core.sandbox_agent.run_in_masked_sandbox",
+                        side_effect=fake_run_tests_sb,
+                    ):
+                        ag = MaskedSandboxAgent(
+                            [SandboxWorkspace("code", code_cfg)],
+                            llm_fn=llm_fn,
+                            config=SandboxAgentConfig(max_turns=3, allow_exec=True),
+                        )
+                        res = ag.run("Inspect app.py, notes.txt, and run tests")
+            self.assertEqual(res.status, "ok", res.error)
+            self.assertEqual(len(seen_obs), 1)
+            obs = seen_obs[0]
+            # 1. Source file app.py preserves legitimate code expression `api_key = raw_key.strip()`.
+            self.assertIn("api_key = raw_key.strip()", obs)
+            # 2. Non-source file notes.txt AND run_tests stdout/stderr MUST scrub unquoted code-like expressions!
+            self.assertNotIn("obj.get(my_secret)", obs)
+            self.assertNotIn("{_SYNTH_PASSWORD}", obs)
+            self.assertIn("trace: api_key = [SECRET_REDACTED]", obs)
+
 
 if __name__ == "__main__":
     unittest.main()

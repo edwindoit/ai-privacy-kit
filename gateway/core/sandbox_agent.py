@@ -102,6 +102,7 @@ from .masked_mirror import (
     cleanup_mirror_symlinks,
     hard_redact_mirror_text,
     inspect_mirror_diff,
+    is_source_code_syntax_path,
     list_mirror_symlinks,
     run_in_masked_sandbox,
     validate_sandbox_exec_argv,
@@ -5816,7 +5817,13 @@ class MaskedSandboxAgent:
                             continue
 
                     # Defense-in-depth scrub before sending tool output to frontier LLM.
-                    safe_out, perm_w = hard_redact_mirror_text(out_s, preserve_code_syntax=(ws.config.profile == "code"))
+                    read_rel = str(res_obj.get("file_read") or "")
+                    preserve_code_out = (
+                        ws.config.profile == "code"
+                        and tool_nm == "read_file"
+                        and is_source_code_syntax_path(read_rel)
+                    )
+                    safe_out, perm_w = hard_redact_mirror_text(out_s, preserve_code_syntax=preserve_code_out)
                     tracker.record_hard_redactions(out_s, safe_out, perm_w)
                     tracker.record_tokens_in_text(safe_out, stores, sessions, extra_rehydrate_sessions)
                     if not ok_f and w_err_code:
@@ -6339,7 +6346,7 @@ class MaskedSandboxAgent:
                     )
                     continue
                 combined_t = f"exit_code={rc_t} timed_out={to_t}\n--- stdout ---\n{(out_t or '')[-2500:]}\n--- stderr ---\n{(err_t or '')[-2500:]}"
-                safe_t, perm_t = hard_redact_mirror_text(combined_t, preserve_code_syntax=True)
+                safe_t, perm_t = hard_redact_mirror_text(combined_t, preserve_code_syntax=False)
                 tracker.record_hard_redactions(combined_t, safe_t, perm_t)
                 tracker.record_tokens_in_text(safe_t, stores, sessions, extra_rehydrate_sessions)
                 dt_ms = (time.monotonic() - t_rt) * 1000.0

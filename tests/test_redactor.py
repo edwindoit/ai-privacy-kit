@@ -231,18 +231,36 @@ class RedactorTests(unittest.TestCase):
 
         # Quoted secrets, provider secrets in calls, and adversarial unquoted secrets stay redacted even in code mode!
         fake_sk = "sk" + "-proj-RedactorCodeSecret1234567890"
+        fake_ghp = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
         for sample, raw_frag in (
             ('api_key = "my_real_secret_123"', "my_real_secret_123"),
             ('password = "config.resolve_api_key()"', "config.resolve_api_key()"),
             ('api_key = "api_key"', '"api_key"'),
             (f'api_key = os.getenv("{fake_sk}")', fake_sk),
+            (f"api_key = config.{fake_ghp}", fake_ghp),
+            ("api_key = settings.a.123", "settings.a.123"),
+            ("api_key = settings.a..b", "settings.a..b"),
             ("password=myPass(123456", "myPass(123456"),
             ("password=my_obj.get_pw(SuperSecret99!)", "SuperSecret99!"),
+            ("password=my.Pass(word)", "my.Pass(word)"),
+            ("password=foo.bar(MyRealSecretPassword)", "MyRealSecretPassword"),
+            ("password=_mySecret(val)", "_mySecret(val)"),
+            ("password=_secret()", "_secret()"),
+            ("password=my.Pass(RealPass123", "RealPass123"),
+            ("password=a.b(c=MyRealSecret99\n", "MyRealSecret99"),
+            ("password={SuperSecret99}", "SuperSecret99"),
+            ("password=dict[MyRealSecretPassword123]", "MyRealSecretPassword123"),
+            ("password=(a.MyRealSecretPassword123, b)", "MyRealSecretPassword123"),
+            ("password=foo((a=b))", "foo((a=b))"),
             ("password=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
             ("password={SuperSecret99!}", "SuperSecret99!"),
             ("password=password", "password=password"),
+            ("password=AbCdEf", "AbCdEf"),
+            ("api_key=MyPass", "MyPass"),
             ("password = secret_val(abc)", "secret_val(abc)"),
             ("password = myPass()", "myPass()"),
+            ("# api_key = obj.get(my_secret)", "obj.get(my_secret)"),
+            ("// api_key = obj.get(my_secret)", "obj.get(my_secret)"),
         ):
             with self.subTest(adversarial=sample):
                 red = redact_pii_and_secrets(sample, preserve_code_syntax=True)

@@ -62,6 +62,7 @@ from .encoded_scanner import (
 from .person_scorer import MultiLangPersonScorer, compute_code_mask
 from .router import (
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    find_line_comment_start,
     has_provider_secret as _has_provider_secret,
     is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
@@ -470,19 +471,6 @@ _REDACTED_OR_MASK_PLACEHOLDER_PAT = (
 _REDACTED_OR_MASK_PLACEHOLDER_RE = re.compile(rf"^{_REDACTED_OR_MASK_PLACEHOLDER_PAT}$")
 _PURE_NUMERIC_VALUE_PAT = r"[+-]?\d+(?:\.\d+)?"
 _PURE_NUMERIC_VALUE_RE = re.compile(rf"^{_PURE_NUMERIC_VALUE_PAT}$")
-_CODE_EXPR_ROOTS_PAT = (
-    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
-)
-_CODE_EXPR_VALUE_PAT = (
-    r"(?:"
-    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
-    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
-    r")"
-)
-_CODE_EXPR_VALUE_RE = re.compile(rf"^{_CODE_EXPR_VALUE_PAT}$")
-_UNQUOTED_VALUE_BOUNDARY_PAT = r"(?=$|[\s\"'`,;}])"
 _UNQUOTED_TRAIL_BOUNDARY_PAT = r"(?=[.:)]*(?:$|[\s\"'`,;)}]))"
 # Preserves capture groups 1..4 (quote, quoted_val, empty, unquoted_val) for cross-module callers.
 _LABELED_SECRET_RE = re.compile(
@@ -510,7 +498,6 @@ _LABELED_SECRET_RE = re.compile(
     rf"([\"'])(?!{_REDACTED_OR_MASK_PLACEHOLDER_PAT}\1)([^\"'\r\n]{{6,}})\1"
     r"|()"
     rf"(?!{_REDACTED_OR_MASK_PLACEHOLDER_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT}"
-    rf"|{_CODE_EXPR_VALUE_PAT}{_UNQUOTED_VALUE_BOUNDARY_PAT}"
     rf"|{_PURE_NUMERIC_VALUE_PAT}{_UNQUOTED_TRAIL_BOUNDARY_PAT})"
     r"([^\s\"'`,;}]{6,})"
     r")",
@@ -1067,6 +1054,8 @@ def _detect_labeled_secret_spans(
     """Detect labeled secret assignments with tight false-positive guards (shared by mask + leak guard)."""
     spans: list[EntitySpan] = []
     url_bounds: list[tuple[int, int]] | None = None
+    cached_line_start = -1
+    cached_comment_pos = -1
     for m in _LABELED_SECRET_RE.finditer(text):
         quote = m.group(1)
         val = m.group(2) if quote else m.group(4)
@@ -1112,13 +1101,24 @@ def _detect_labeled_secret_spans(
         if not quote:
             if _PURE_NUMERIC_VALUE_RE.fullmatch(val):
                 continue
+            eff_preserve = preserve_code_syntax
+            if eff_preserve:
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                if line_start != cached_line_start:
+                    line_end = text.find("\n", line_start)
+                    if line_end == -1:
+                        line_end = len(text)
+                    cached_line_start = line_start
+                    cached_comment_pos = find_line_comment_start(text, line_start, line_end)
+                if cached_comment_pos != -1 and cached_comment_pos < m.start():
+                    eff_preserve = False
             key_name = text[m.start() : start].rstrip(" \t:=\"'")
             trailing_char = text[end] if end < len(text) else ""
             if is_non_secret_code_expr(
                 key_name,
                 val,
                 trailing_char=trailing_char,
-                preserve_code_syntax=preserve_code_syntax,
+                preserve_code_syntax=eff_preserve,
             ):
                 continue
             if len(val) < 8 and not _looks_like_secret_token(val):

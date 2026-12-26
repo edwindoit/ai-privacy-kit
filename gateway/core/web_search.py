@@ -71,7 +71,9 @@ from .airlock import (
     _SSN_RE,
     _detect_url_secret_spans,
     _iter_url_spans,
+    _looks_like_secret_token,
     _unquote_deep,
+    is_non_secret_code_expr,
     is_valid_bsn,
     is_valid_iban,
     is_valid_luhn,
@@ -1122,9 +1124,35 @@ def _strip_hard_safety_floor(
     for m in _AUTH_HEADER_RE.finditer(cur):
         secret_spans.append((m.start(), m.end(), "SECRET"))
     for m in _LABELED_SECRET_RE.finditer(cur):
-        val = m.group(2) if m.group(1) else m.group(4)
-        if val and val.lower() not in _NON_SECRET_WORDS:
-            secret_spans.append((m.start(), m.end(), "SECRET"))
+        quote = m.group(1) or ""
+        val = m.group(2) if quote else m.group(4)
+        start = m.start(2) if quote else m.start(4)
+        end = m.end(2) if quote else m.end(4)
+        if not quote and val:
+            while val:
+                if val[-1] in ".,;:":
+                    val = val[:-1]
+                    end -= 1
+                elif val[-1] == ")" and val.count(")") > val.count("("):
+                    val = val[:-1]
+                    end -= 1
+                else:
+                    break
+        if not val or len(val) < 6 or val.lower() in _NON_SECRET_WORDS:
+            continue
+        if not quote:
+            key_name = cur[m.start() : start].rstrip(" \t:=\"'")
+            trailing_char = cur[end] if end < len(cur) else ""
+            if is_non_secret_code_expr(
+                key_name,
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=False,
+            ):
+                continue
+            if len(val) < 8 and not _looks_like_secret_token(val):
+                continue
+        secret_spans.append((m.start(), m.end(), "SECRET"))
     for m in _PCT_TOKEN_RE.finditer(cur):
         raw_tok = m.group(0).rstrip(".,;:!?")
         if raw_tok and not raw_tok.lower().startswith(("http://", "https://")):

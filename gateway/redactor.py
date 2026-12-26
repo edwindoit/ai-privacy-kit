@@ -102,17 +102,6 @@ _AUTH_HEADER_RE = re.compile(
 )
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
 _PURE_NUMERIC_VALUE_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_CODE_EXPR_ROOTS_PAT = (
-    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
-    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
-)
-_CODE_EXPR_VALUE_RE = re.compile(
-    r"^(?:"
-    r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
-    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_.]*)?[\(\[]"
-    rf"|{_CODE_EXPR_ROOTS_PAT}\.[A-Za-z_][A-Za-z0-9_.]*"
-    r")$"
-)
 _LABELED_SECRET_RE = re.compile(
     r"\b(api[_-]?key|api[_-]?secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
     r"auth[_-]?token|secret[_-]?key|private[_-]?key|password|passphrase)"
@@ -424,6 +413,14 @@ def _looks_like_auth_token(tok: str) -> bool:
     return has_digit or has_sym or has_mixed
 
 
+def _looks_like_secret_token(tok: str) -> bool:
+    """Parity check for 6-7 char unquoted labeled secrets (matches `airlock._looks_like_secret_token`)."""
+    has_digit = any(c.isdigit() for c in tok)
+    has_sym = any(c in "._~+/=-!@#$%^&*" for c in tok)
+    has_mixed = any(c.isupper() for c in tok) and any(c.islower() for c in tok)
+    return has_digit or has_sym or has_mixed
+
+
 def redact_pii_and_secrets(
     text: str,
     *,
@@ -486,7 +483,11 @@ def redact_pii_and_secrets(
 
     out = _AUTH_HEADER_RE.sub(repl_auth_header, out)
 
+    cached_line_start = -1
+    cached_comment_pos = -1
+
     def repl_labeled_secret(m: re.Match[str]) -> str:
+        nonlocal cached_line_start, cached_comment_pos
         quote = m.group(3) if m.group(3) is not None else ""
         raw_val = m.group(4) if m.group(4) is not None else m.group(6)
         trailing = ""
@@ -522,16 +523,27 @@ def redact_pii_and_secrets(
         if not quote:
             if _PURE_NUMERIC_VALUE_RE.fullmatch(val):
                 return m.group(0)
+            eff_preserve = preserve_code_syntax
+            if eff_preserve:
+                line_start = out.rfind("\n", 0, m.start()) + 1
+                if line_start != cached_line_start:
+                    line_end = out.find("\n", line_start)
+                    if line_end == -1:
+                        line_end = len(out)
+                    cached_line_start = line_start
+                    cached_comment_pos = find_line_comment_start(out, line_start, line_end)
+                if cached_comment_pos != -1 and cached_comment_pos < m.start():
+                    eff_preserve = False
             val_end = m.end() - len(trailing)
             trailing_char = out[val_end] if val_end < len(out) else ""
             if is_non_secret_code_expr(
                 m.group(1),
                 val,
                 trailing_char=trailing_char,
-                preserve_code_syntax=preserve_code_syntax,
+                preserve_code_syntax=eff_preserve,
             ):
                 return m.group(0)
-            if len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
+            if len(val) < 8 and not _looks_like_secret_token(val):
                 return m.group(0)
         return f"{m.group(1)}{m.group(2)}{quote}[SECRET_REDACTED]{quote}{trailing}"
 
@@ -686,6 +698,7 @@ from gateway.core.encoded_scanner import (  # noqa: E402
 )
 from gateway.core.router import (  # noqa: E402
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    find_line_comment_start,
     is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
     is_valid_luhn as _router_is_valid_luhn,
