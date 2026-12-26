@@ -73,7 +73,6 @@ from .airlock import (
     matches_secret_when_unquoted as _matches_secret_when_unquoted,
     redact_hard_floor_financial_and_ids,
     redact_local_paths,
-    redact_unquoted_local_paths as _redact_unquoted_local_paths,
 )
 from .contracts import (
     ContractValidationError,

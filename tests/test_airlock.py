@@ -3292,6 +3292,72 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 b64_safe = base64.b64encode(safe_sample.encode("utf-8")).decode("ascii")
                 self.assertEqual(scan_encoded_secrets(f"blob={b64_safe}"), [])
 
+    def test_unspaced_lowercase_ibans_masked_and_lowercase_hex_hashes_ignored(self) -> None:
+        from gateway.core import airlock as airlock_mod
+        from gateway.core.router import is_valid_iban
+
+        # Verify shared hard-floor helpers are exported in airlock.__all__.
+        for sym in (
+            "has_local_path",
+            "matches_secret_when_unquoted",
+            "redact_hard_floor_financial_and_ids",
+            "redact_local_paths",
+            "redact_unquoted_local_paths",
+        ):
+            self.assertIn(sym, airlock_mod.__all__)
+
+        lowercase_ibans = (
+            "de89370400440532013000",
+            "be68539007547034",
+            "ee382200221020145685",
+            "ae070331234567890123456",
+            "ba391290079401028494",
+            "ad1200012030200359100100",
+        )
+        for idx, iban in enumerate(lowercase_ibans):
+            with self.subTest(lowercase_iban=iban):
+                self.assertTrue(is_valid_iban(iban))
+                sess = AirlockSession(
+                    f"lc-iban-tok-{idx}",
+                    config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True),
+                )
+                res = sess.mask(f"Transfer to {iban} immediately.")
+                self.assertNotIn(iban, res.masked_text)
+                self.assertEqual(res.entity_counts.get("IBAN"), 1)
+                self.assertEqual({sp.text: sp.label for sp in res.spans}.get(iban), "IBAN")
+
+                sess_strip = AirlockSession(
+                    f"lc-iban-strip-{idx}",
+                    config=AirlockConfig(
+                        mode="typed_token",
+                        permanent_strip_labels=("IBAN",),
+                        strict_outbound_leak_check=True,
+                    ),
+                )
+                res_strip = sess_strip.mask(f"Transfer to {iban} immediately.")
+                self.assertEqual(res_strip.masked_text, "Transfer to [IBAN_REDACTED] immediately.")
+
+                counts: dict[str, int] = {}
+                hf_out = airlock_mod.redact_hard_floor_financial_and_ids(f"Pay {iban}.", counts)
+                self.assertEqual(hf_out, "Pay [IBAN_REDACTED].")
+                self.assertEqual(counts.get("IBAN"), 1)
+
+        hex_hashes = (
+            "de89deadbeef1234567890",
+            "de92deadbeef1234567890",
+        )
+        for idx, digest in enumerate(hex_hashes):
+            with self.subTest(hex_hash=digest):
+                self.assertFalse(is_valid_iban(digest))
+                sess = AirlockSession(
+                    f"hex-hash-{idx}",
+                    config=AirlockConfig(mode="typed_token", strict_outbound_leak_check=True),
+                )
+                raw = f"Commit hash {digest} verified."
+                res = sess.mask(raw)
+                self.assertEqual(res.masked_text, raw)
+                self.assertEqual(res.entity_counts.get("IBAN", 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

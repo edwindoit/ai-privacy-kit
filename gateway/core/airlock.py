@@ -4910,7 +4910,12 @@ __all__ = [
     "encrypt_aead_payload",
     "format_encoded_secret_fingerprint",
     "format_encoded_span_fingerprint",
+    "has_local_path",
+    "matches_secret_when_unquoted",
     "redact_encoded_secrets",
+    "redact_hard_floor_financial_and_ids",
+    "redact_local_paths",
     "redact_pii_and_secrets",
+    "redact_unquoted_local_paths",
     "scan_encoded_secrets",
 ]

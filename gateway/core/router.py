@@ -139,8 +139,14 @@ def is_valid_iban(candidate: str) -> bool:
     """Validate an ISO 13616 IBAN using exact country-code length and MOD-97 checksum."""
     raw = candidate or ""
     compact = re.sub(r"[ \t\u00a0-]+", "", raw)
-    # Never match unseparated all-lowercase hex digests; allow spaced/hyphenated lowercase IBANs.
-    if compact == raw and compact.islower() and re.fullmatch(r"[0-9a-f]+", compact):
+    # Never match unseparated all-lowercase hex digests whose BBAN contains hex letters a-f;
+    # allow spaced/hyphenated lowercase IBANs and numeric-BBAN lowercase IBANs (e.g. de89..., be68...).
+    if (
+        compact == raw
+        and compact.islower()
+        and any("a" <= ch <= "f" for ch in compact[4:])
+        and re.fullmatch(r"[0-9a-f]+", compact)
+    ):
         return False
     cleaned = compact.upper()
     if len(cleaned) < 15 or len(cleaned) > 34 or not cleaned.isascii() or not cleaned.isalnum():

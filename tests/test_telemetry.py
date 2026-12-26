@@ -345,5 +345,34 @@ class VerifyLocalModelFileTests(unittest.TestCase):
                     )
 
 
+class AtomicWriteNofollowTests(unittest.TestCase):
+    """Tests for `atomic_write_nofollow` dir_mode sanitization and BaseException cleanup."""
+
+    def test_dir_mode_is_sanitized_and_temp_file_cleaned_on_base_exception(self) -> None:
+        import stat
+        from unittest import mock
+
+        from gateway.core.telemetry import atomic_write_nofollow
+
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "strict_dir"
+            target = sub / "state.json"
+            atomic_write_nofollow(target, b"{}", file_mode=0o600, dir_mode=0o4777)
+            dir_perm = stat.S_IMODE(os.stat(sub).st_mode)
+            self.assertEqual(dir_perm & 0o7022, 0, f"Unsafe dir bits survived: {oct(dir_perm)}")
+            self.assertEqual(dir_perm, 0o755)
+
+            # BaseException (e.g. KeyboardInterrupt) during os.replace/os.rename must unlink temp file.
+            target2 = sub / "state2.json"
+            with (
+                mock.patch("gateway.core.telemetry.os.replace", side_effect=KeyboardInterrupt("abort")),
+                mock.patch("gateway.core.telemetry.os.rename", side_effect=KeyboardInterrupt("abort")),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    atomic_write_nofollow(target2, b"payload")
+            leftover = [p.name for p in sub.iterdir() if p.name.startswith(".tmp.")]
+            self.assertEqual(leftover, [], f"Temp files leaked after KeyboardInterrupt: {leftover}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -625,7 +625,7 @@ def atomic_write_nofollow(
     )
     try:
         if dir_mode is not None:
-            os.fchmod(parent_fd, dir_mode)
+            os.fchmod(parent_fd, _sanitize_nofollow_file_mode(dir_mode, default=0o700))
 
         try:
             dst_st = os.lstat(leaf_name, dir_fd=parent_fd)
@@ -695,7 +695,7 @@ def atomic_write_nofollow(
             else:
                 reject_symlinks(target, error_cls=error_cls, label=label)
                 os.replace(target.parent / tmp_name, target)
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_name, dir_fd=parent_fd)
             except OSError:

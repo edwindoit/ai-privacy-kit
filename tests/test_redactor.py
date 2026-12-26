@@ -24,10 +24,36 @@ class RedactorTests(unittest.TestCase):
         self.assertTrue(is_valid_iban("NL91 ABNA 0417 1643 00"))
         self.assertFalse(is_valid_iban("NL00ABNA0417164300"))
         self.assertFalse(is_valid_iban("de89deadbeef1234567890"))  # lowercase hex digest
+        self.assertFalse(is_valid_iban("de92deadbeef1234567890"))  # MOD-97 lowercase hex digest
 
         text = "Transfer to NL91 ABNA 0417 1643 00 before Friday please."
         out = redact_pii_and_secrets(text)
         self.assertEqual(out, "Transfer to [IBAN_REDACTED] before Friday please.")
+
+    def test_unspaced_lowercase_ibans_redacted_while_hex_hashes_stay_intact(self) -> None:
+        lowercase_ibans = (
+            "de89370400440532013000",
+            "be68539007547034",
+            "ee382200221020145685",
+            "ae070331234567890123456",
+            "ba391290079401028494",
+            "ad1200012030200359100100",
+        )
+        for iban in lowercase_ibans:
+            with self.subTest(lowercase_iban=iban):
+                self.assertTrue(is_valid_iban(iban))
+                out = redact_pii_and_secrets(f"Pay {iban} today.")
+                self.assertEqual(out, "Pay [IBAN_REDACTED] today.")
+
+        hex_hashes = (
+            "de89deadbeef1234567890",
+            "de92deadbeef1234567890",
+        )
+        for digest in hex_hashes:
+            with self.subTest(hex_hash=digest):
+                self.assertFalse(is_valid_iban(digest))
+                text = f"Digest {digest} verified."
+                self.assertEqual(redact_pii_and_secrets(text), text)
 
     def test_luhn_cards_and_non_pii_business_ids(self) -> None:
         self.assertTrue(is_valid_luhn("4111 1111 1111 1111"))
