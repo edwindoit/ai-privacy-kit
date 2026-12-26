@@ -2207,7 +2207,7 @@ _DASHBOARD_JS = r"""
     var mode = privMode(), off = held("private_files_mode") ? " disabled" : "";
     return '<div class="routes gap" role="radiogroup" aria-label="Private file handling">' + [
       ["local", "Local AI only", "Private files stay " + ON_HOST + ".", "chat"],
-      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : "This Mac encrypts private files for " + TEES[teeId()].box + ". Stronger answers, no heavy local RAM.", "tee"]
+      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : (REMOTE ? "The host Mac" : "This Mac") + " encrypts private files for " + TEES[teeId()].box + ". Stronger answers, no heavy local RAM.", "tee"]
     ].map(function (r) {
       var on = mode === r[0];
       return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b><span>" + escHtml(r[2]) + "</span></span></button>" + pill(r[3], where) + guide(r[3], where) + "</div>";
@@ -2376,7 +2376,7 @@ _DASHBOARD_JS = r"""
       finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Built-in rules work now. A name detector also catches names without a label." : "Auto-detect is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
     step(2, "Folders &amp; Private File Handling", folders.items.length ? badge("tee", "Private " + totalPrivate().toLocaleString("en-US")) : "", two,
-      "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**This Mac encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Keep them " + ON_HOST + " with Local AI, or use a verified enclave when you want stronger answers."),
+      "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Keep them " + ON_HOST + " with Local AI, or use a verified enclave when you want stronger answers."),
       ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by " + THIS_MAC + ". Pick Tinfoil or Maple." : PRIV_BLOCKED],
       '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits " + ON_HOST) : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, ""), "v") : hop("chip", "Local AI " + ON_HOST)) + hop("close", "Never regular cloud AI", "no") + "</div>") +
     step(3, "Safe Tools", U.skip && !recommended() ? badge("off", "Skipped") : "", three,

@@ -1950,8 +1950,36 @@ class GlinerSpanDetector:
         return _resolve_overlapping_spans(spans)
 
 
+_GATEWAY_REDACTED_MARKER_LABELS: tuple[str, ...] = (
+    "SECRET",
+    "AUTH",
+    "KEY",
+    "IBAN",
+    "NATIONAL_ID",
+    "SSN",
+    "BSN",
+    "ID",
+    "CARD",
+    "EMAIL",
+    "PHONE",
+    "PERSON",
+    "ORG",
+    "LOC",
+    "DATE",
+    "AMOUNT",
+    "LOCAL_PATH",
+    "LOCAL_HOST",
+    "PRIVATE_HOST",
+    "HOST",
+    "USER",
+    "TAILSCALE_IP",
+    "PRIVATE_IP",
+    "CUSTOM",
+    "LABEL",
+)
+
 _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE = re.compile(
-    r"<<[A-Z][A-Z_]*_[0-9a-f]{4,16}(?:_[0-9]+)?>>|\[[A-Z][A-Z0-9_]*_REDACTED(?:_\d+)?\]"
+    rf"(?:{TYPED_TOKEN_RE.pattern})|\[(?:{'|'.join(_GATEWAY_REDACTED_MARKER_LABELS)})_REDACTED(?:_\d+)?\]"
 )
 
 _NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS: frozenset[str] = frozenset({
@@ -1972,7 +2000,16 @@ _NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS: frozenset[str] = frozenset({
     "upgrade", "download", "upload", "export", "import", "parse", "format",
     "render", "print", "log", "debug", "trace", "profile", "verify",
     "validate", "scan", "clean", "scrub", "redact", "strip", "encrypt",
-    "decrypt", "sign", "hash", "encode", "decode",
+    "decrypt", "sign", "hash", "encode", "decode", "analyze", "analyse",
+    "summarize", "summarise", "explain", "describe", "compare", "translate",
+    "refactor", "fix", "generate", "extract", "classify", "detect", "filter",
+    "sort", "count", "compute", "calculate", "convert", "transform",
+    "prepare", "process", "handle", "manage", "configure", "enable",
+    "disable", "toggle", "launch", "connect", "disconnect", "monitor",
+    "watch", "track", "report", "display", "output", "return", "resolve",
+    "match", "split", "join", "lint", "compile", "deploy", "publish",
+    "release", "archive", "backup", "migrate", "refresh", "reload",
+    "restart", "pause", "resume", "abort", "terminate", "exit", "quit",
 })
 
 _NEWMEAN_NON_PERSON_SINGLE_WORDS: frozenset[str] = (
@@ -1984,12 +2021,28 @@ _NEWMEAN_NON_PERSON_SINGLE_WORDS: frozenset[str] = (
 
 _NEWMEAN_JSON_TOOL_NAME_BEFORE_RE = re.compile(r'"name"\s*:\s*"$')
 _NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE = re.compile(
-    r'^"\s*,\s*"(?:description|input_schema|parameters|type)"\s*:'
+    r'^"\s*,\s*(?:[^{}]{0,240},\s*)?(?:"(?:input_schema|parameters)"\s*:|"type"\s*:\s*"(?:function|tool)")'
 )
-_NEWMEAN_IMPERATIVE_AFTER_RE = re.compile(
-    r"^[ \t]+(?:a|an|the|this|that|these|those|all|any|your|my|our|local|remote)\b",
-    re.IGNORECASE,
+
+_PREFIXED_CAMEL_SURNAME_PREFIXES: tuple[str, ...] = (
+    "VanDer", "VanDen", "VanDe", "VanHet", "DeLa", "DeLos", "DeLas", "DeLe",
+    "Del", "Des", "Dos", "Das", "Den", "Der", "Van", "Von", "Mac", "Mc",
+    "De", "Di", "Da", "Du", "La", "Le", "Lo",
 )
+
+
+def _is_prefixed_camel_surname(word: str) -> bool:
+    """Return True for joined prefixed surnames like ``DeVries``, ``VanDerBerg``, ``DiCaprio``, ``LaRoche``, ``LeBlanc``."""
+    for pref in _PREFIXED_CAMEL_SURNAME_PREFIXES:
+        if word.startswith(pref) and len(word) >= len(pref) + 2:
+            rest = word[len(pref):]
+            if (
+                rest[0].isupper()
+                and rest[1:].islower()
+                and rest.casefold() not in _NEWMEAN_NON_PERSON_SINGLE_WORDS
+            ):
+                return True
+    return False
 
 
 def _is_newmean_single_word_person_fp(
@@ -2007,19 +2060,15 @@ def _is_newmean_single_word_person_fp(
         return True
     if any(ch in "_/:.\\" or ch.isdigit() for ch in stripped):
         return True
-    if stripped.isupper() and len(stripped) >= 2:
-        return True
-    if _is_person_camel_case(stripped):
-        return True
     if low in _UNAMB_GIVEN_NAMES or low in _UNAMB_SURNAMES:
         return False
-    before = text[max(0, start - 24) : start]
-    after = text[end : min(len(text), end + 40)]
-    if _NEWMEAN_JSON_TOOL_NAME_BEFORE_RE.search(before) and _NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE.match(after):
+    if stripped.isupper() and len(stripped) >= 2:
         return True
-    before_trimmed = before.rstrip(" \t")
-    at_phrase_start = (not before_trimmed) or before_trimmed[-1] in '"\'`([{:\n.!?;'
-    if at_phrase_start and stripped[0].isupper() and _NEWMEAN_IMPERATIVE_AFTER_RE.match(after):
+    if _is_person_camel_case(stripped) and not _is_prefixed_camel_surname(stripped):
+        return True
+    before = text[max(0, start - 24) : start]
+    after = text[end : min(len(text), end + 280)]
+    if _NEWMEAN_JSON_TOOL_NAME_BEFORE_RE.search(before) and _NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE.match(after):
         return True
     return False
 
@@ -2185,8 +2234,8 @@ class NewmeanPiiSpanDetector:
             if start < 0 or end <= start or end > text_len:
                 continue
             if protected_ranges:
-                idx = bisect.bisect_left(protected_starts, end) - 1
-                if idx >= 0 and protected_ranges[idx][1] > start:
+                idx = bisect.bisect_right(protected_starts, start) - 1
+                if idx >= 0 and protected_ranges[idx][1] >= end:
                     continue
             if not self.include_level2 and raw_label.endswith("_L2"):
                 continue

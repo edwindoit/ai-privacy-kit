@@ -2621,6 +2621,14 @@ def _is_path_inside_dir(path_str: str, base_dir: str) -> bool:
         return False
 
 
+_TRUSTED_SANDBOX_PROBE_PYTHONS: tuple[str, ...] = (
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    "/usr/bin/python3",
+)
+
+
 def _resolve_sandbox_probe_python(
     python_executable: str | None = None,
     *,
@@ -2631,7 +2639,8 @@ def _resolve_sandbox_probe_python(
     Virtualenvs under ``$HOME`` (``uv tool``, ``pipx``, ``~/.local/venvs/...``) point
     ``sys.executable`` inside ``$HOME``, which macOS Seatbelt ``(deny default)`` rightly
     denies (exit 71 / ``EX_OSERR``). Probes only run stdlib snippets, so resolve the real
-    interpreter binary outside ``$HOME`` without weakening the Seatbelt profile.
+    interpreter binary outside ``$HOME`` without weakening the Seatbelt profile or trusting
+    ``PATH``.
     """
     try:
         eff_home = os.path.realpath(str(home_dir if home_dir is not None else Path.home()))
@@ -2646,10 +2655,7 @@ def _resolve_sandbox_probe_python(
         candidates.append(str(base_exec))
     if sys.executable:
         candidates.append(str(sys.executable))
-    candidates.extend(("/opt/homebrew/bin/python3", "/usr/bin/python3"))
-    which_py = shutil.which("python3")
-    if which_py:
-        candidates.append(which_py)
+    candidates.extend(_TRUSTED_SANDBOX_PROBE_PYTHONS)
 
     seen: set[str] = set()
     for cand in candidates:
@@ -2667,6 +2673,8 @@ def _resolve_sandbox_probe_python(
         try:
             st = os.lstat(real)
         except OSError:
+            continue
+        if (st.st_mode & 0o002) != 0:
             continue
         if stat.S_ISREG(st.st_mode) and os.access(real, os.X_OK):
             return real

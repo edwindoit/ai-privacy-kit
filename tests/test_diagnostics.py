@@ -946,6 +946,32 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
             self.assertFalse(fallback.startswith(os.path.realpath(str(fake_home)) + os.sep))
             self.assertTrue(os.path.isfile(fallback) and os.access(fallback, os.X_OK))
 
+            # 3. P2: Hijacked PATH entry outside $HOME MUST be ignored (no shutil.which fallback)
+            hijack_bin = root / "hijack_path"
+            hijack_bin.mkdir(parents=True, mode=0o700)
+            hijacked_py = hijack_bin / "python3"
+            _write_mode(hijacked_py, "#!/bin/sh\necho HIJACKED\n", 0o755)
+            hijacked_path = f"{hijack_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": hijacked_path}),
+                mock.patch.object(sys, "executable", str(home_owned_py)),
+                mock.patch.object(sys, "_base_executable", str(home_owned_py), create=True),
+            ):
+                resolved_under_hijack = _resolve_sandbox_probe_python(str(home_owned_py), home_dir=fake_home)
+            self.assertNotEqual(os.path.realpath(resolved_under_hijack), os.path.realpath(str(hijacked_py)))
+            self.assertFalse(resolved_under_hijack.startswith(os.path.realpath(str(hijack_bin)) + os.sep))
+
+            # 4. World-writable executable outside $HOME MUST be rejected
+            world_writable_py = outside_bin / "python3-ww"
+            _write_mode(world_writable_py, "#!/bin/sh\nexit 0\n", 0o777)
+            with (
+                mock.patch.object(sys, "executable", str(home_owned_py)),
+                mock.patch.object(sys, "_base_executable", str(home_owned_py), create=True),
+            ):
+                resolved_no_ww = _resolve_sandbox_probe_python(str(world_writable_py), home_dir=fake_home)
+            self.assertNotEqual(os.path.realpath(resolved_no_ww), os.path.realpath(str(world_writable_py)))
+            self.assertEqual(os.lstat(resolved_no_ww).st_mode & 0o002, 0)
+
     def test_selftest_passes_with_simulated_newmean_pii_placeholder_and_tool_fps(self) -> None:
         class _SimulatedNewmean173:
             def detect(self, text: str) -> list[dict[str, Any]]:

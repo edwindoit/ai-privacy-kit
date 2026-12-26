@@ -470,9 +470,13 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 "assert.ok(s1.includes('on this Mac'), 'local stage1 should say on this Mac');",
                 "assert.ok(!s1.includes('on the host Mac'), 'local stage1 must not say on the host Mac');",
                 "assert.ok(!s1.includes('Run on the host Mac running Privacy Shield'));",
+                "C.settings.private_files_mode = 'tee_or_zdr'; C.settings.tee_provider = 'tinfoil'; U.tee = 'ok|' + teeKey();",
+                "const localS2 = stage2(); const localSetup = setupRows();",
+                "assert.ok(localS2.includes('This Mac encrypts private files'), 'local stage2 TEE should say This Mac');",
+                "assert.ok(localSetup.includes('This Mac encrypts them first'), 'local setup TEE should say This Mac');",
             )
 
-        # Remote Tailscale view: says "on the host Mac" + "Run on the host Mac running Privacy Shield"
+        # Remote Tailscale view: says "on the host Mac" + "Run on the host Mac running Privacy Shield" + "The host Mac encrypts"
         self._node(
             'const location = { hostname: "host.tailnet.example" };',
             f"const PAYLOAD = {payload_json};",
@@ -483,8 +487,11 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.ok(s1.includes('on the host Mac'), 'remote stage1 should say on the host Mac');",
             "assert.ok(s1.includes('Run on the host Mac running Privacy Shield'), 'remote guide should clarify host execution');",
             "assert.ok(!s1.includes('on this Mac'), 'remote stage1 should not say on this Mac');",
-            "const setupHtml = setupRows();",
+            "C.settings.private_files_mode = 'tee_or_zdr'; C.settings.tee_provider = 'tinfoil'; U.tee = 'ok|' + teeKey();",
+            "const remoteS2 = stage2(); const setupHtml = setupRows();",
             "assert.ok(setupHtml.includes('on the host Mac') && !setupHtml.includes('on this Mac'));",
+            "assert.ok(remoteS2.includes('The host Mac encrypts private files') && !remoteS2.includes('This Mac encrypts'), 'remote stage2 TEE should say The host Mac');",
+            "assert.ok(setupHtml.includes('The host Mac encrypts them first') && !setupHtml.includes('This Mac encrypts'), 'remote setup TEE should say The host Mac');",
         )
 
     def test_a_checkout_without_metadata_gets_general_install_text(self) -> None:

@@ -1168,10 +1168,140 @@ class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
 
         # 4. End-to-end AirlockSession + leak guard passes cleanly on Anthropic tool JSON
         sess = AirlockSession("sess-tool-no-fp", detector=CompositeEntityDetector([HeuristicEntityDetector(), det]))
-        tool_json = '{"name": "Read", "description": "Read a local file"}'
+        tool_json = '{"name": "Read", "description": "Read a local file", "input_schema": {"type": "object"}}'
         res = sess.mask(tool_json)
         self.assertEqual(res.masked_text, tool_json)
         sess.verify_no_outbound_leaks(res.masked_text, res.spans)
+
+    def test_newmean_strict_placeholder_allowlist_containment_and_person_preservation(self) -> None:
+        from gateway.core.airlock import NewmeanPiiSpanDetector
+
+        class _TargetedNewmeanRedactor:
+            def __init__(self, needles: Sequence[tuple[str, str]]) -> None:
+                self._needles = tuple(needles)
+
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                hits: list[dict[str, Any]] = []
+                for needle, label in self._needles:
+                    pos = 0
+                    while True:
+                        idx = text.find(needle, pos)
+                        if idx < 0:
+                            break
+                        hits.append({"start": idx, "end": idx + len(needle), "label": label, "score": 1.0})
+                        pos = idx + len(needle)
+                return hits
+
+        # P1 #1: Non-allowlisted <<...>> / [..._REDACTED] and partial-overlap real secrets MUST still be detected
+        secret_det = NewmeanPiiSpanDetector(
+            redactor=_TargetedNewmeanRedactor((
+                ("<<MYKEY_deadbeef12345678>>", "SECRET"),
+                ("deadbeef12345678", "SECRET"),
+                ("[SUPERSECRETTOKEN99887766_REDACTED]", "SECRET"),
+                ("SUPERSECRETTOKEN99887766", "SECRET"),
+                ("[SECRET_REDACTED]real-secret-123", "SECRET"),
+                ("<<PERSON_59d9c9_72364>>real-secret", "SECRET"),
+                ("PERSON_59d9c9_72364", "SECRET"),
+                ("SECRET_REDACTED", "SECRET"),
+            ))
+        )
+
+        # Allowlisted placeholder/marker strictly containing the span is skipped
+        self.assertEqual(secret_det.detect("Only <<PERSON_59d9c9_72364>> and [SECRET_REDACTED]."), [])
+
+        # Non-allowlisted <<MYKEY_...>> MUST NOT be skipped
+        mykey_spans = secret_det.detect("Token <<MYKEY_deadbeef12345678>> leaked.")
+        self.assertTrue(any(sp.label == "SECRET" and "deadbeef12345678" in sp.text for sp in mykey_spans))
+
+        # Non-allowlisted [SUPERSECRETTOKEN..._REDACTED] MUST NOT be skipped
+        super_spans = secret_det.detect("Token [SUPERSECRETTOKEN99887766_REDACTED] leaked.")
+        self.assertTrue(any(sp.label == "SECRET" and "SUPERSECRETTOKEN99887766" in sp.text for sp in super_spans))
+
+        # Partial-overlap adjacent real secret MUST NOT be skipped (strict containment only)
+        adj_redacted = secret_det.detect("Value: [SECRET_REDACTED]real-secret-123")
+        self.assertTrue(any(sp.label == "SECRET" and "real-secret-123" in sp.text for sp in adj_redacted))
+        adj_placeholder = secret_det.detect("Value: <<PERSON_59d9c9_72364>>real-secret")
+        self.assertTrue(any(sp.label == "SECRET" and "real-secret" in sp.text for sp in adj_placeholder))
+
+        # P1 #2: ALL-CAPS known names, prefixed surnames, non-Western names in JSON & prose MUST be detected
+        person_det = NewmeanPiiSpanDetector(
+            redactor=_TargetedNewmeanRedactor((
+                ("MARIA", "PERSON"),
+                ("SARAH", "PERSON"),
+                ("JANSEN", "PERSON"),
+                ("VERMEER", "PERSON"),
+                ("HENRIK", "PERSON"),
+                ("DeVries", "PERSON"),
+                ("VanDerBerg", "PERSON"),
+                ("DiCaprio", "PERSON"),
+                ("LaRoche", "PERSON"),
+                ("LeBlanc", "PERSON"),
+                ("Kwame", "PERSON"),
+                ("Zeynep", "PERSON"),
+                ("Ximena", "PERSON"),
+                ("Read", "PERSON"),
+                ("Write", "PERSON"),
+                ("Edit", "PERSON"),
+                ("Bash", "PERSON"),
+                ("Grep", "PERSON"),
+                ("Analyze", "PERSON"),
+                ("Inspect", "PERSON"),
+                ("Review", "PERSON"),
+                ("Search", "PERSON"),
+                ("Fetch", "PERSON"),
+                ("CustomTool", "PERSON"),
+                ("Foobar", "PERSON"),
+            ))
+        )
+
+        all_caps_1 = [sp.text for sp in person_det.detect("Contact MARIA about the invoice from SARAH.")]
+        self.assertEqual(all_caps_1, ["MARIA", "SARAH"])
+
+        all_caps_2 = [sp.text for sp in person_det.detect("JANSEN and VERMEER signed with HENRIK.")]
+        self.assertEqual(all_caps_2, ["JANSEN", "VERMEER", "HENRIK"])
+
+        prefixed = [
+            sp.text
+            for sp in person_det.detect("Meet DeVries, VanDerBerg, DiCaprio, LaRoche, and LeBlanc.")
+        ]
+        self.assertEqual(prefixed, ["DeVries", "VanDerBerg", "DiCaprio", "LaRoche", "LeBlanc"])
+
+        self.assertEqual(
+            [sp.text for sp in person_det.detect('{"name": "Kwame", "type": "patient"}')],
+            ["Kwame"],
+        )
+        self.assertEqual(
+            [sp.text for sp in person_det.detect('{"name": "Zeynep", "description": "Primary client contact"}')],
+            ["Zeynep"],
+        )
+        self.assertEqual(
+            [sp.text for sp in person_det.detect("Zeynep my colleague sent the file.")],
+            ["Zeynep"],
+        )
+        self.assertEqual(
+            [sp.text for sp in person_det.detect("Ximena a friend from Madrid called.")],
+            ["Ximena"],
+        )
+
+        # Tool schemas and imperative/tool verbs MUST stay filtered
+        for tool_text in (
+            '{"name": "Read", "description": "Read a local file", "input_schema": {"type": "object"}}',
+            '{"name": "Foobar", "description": "Inspect files", "input_schema": {"type": "object"}}',
+            '{"name": "Foobar", "parameters": {"type": "object"}}',
+            '{"name": "Foobar", "type": "function"}',
+            '{"name": "CustomTool", "description": "Run check", "type": "tool"}',
+            "Read",
+            "Write",
+            "Edit",
+            "Bash",
+            "Grep",
+            "Analyze",
+            "Inspect",
+            "Review",
+            "Search",
+            "Fetch",
+        ):
+            self.assertEqual(person_det.detect(tool_text), [], f"Unexpected FP on: {tool_text}")
 
 
 class HygieneAndLazyImportTests(unittest.TestCase):
