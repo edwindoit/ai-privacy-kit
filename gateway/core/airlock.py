@@ -913,9 +913,33 @@ def _iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[s
         pos = end + 1
 
 
-def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
+def _detect_url_secret_spans(
+    text: str,
+    *,
+    enable_encoded_scanner: bool = False,
+    known_pii_values: Mapping[str, str] | Sequence[tuple[str, str]] | Iterable[str] | None = None,
+) -> list[EntitySpan]:
     """Detect userinfo, query/fragment auth params, and percent-encoded secrets inside URLs."""
     spans: list[EntitySpan] = []
+
+    def _scan_percent_encoded_component(raw_comp: str, *, allow_plus_as_space: bool) -> EncodedSecretHit | None:
+        if not enable_encoded_scanner or "%" not in raw_comp:
+            return None
+        dec_keep_plus = _unquote_deep(raw_comp)
+        if dec_keep_plus != raw_comp:
+            hits = scan_encoded_secrets(dec_keep_plus, known_pii_values=known_pii_values)
+            if hits:
+                hard = [h for h in hits if h.is_hard_secret]
+                return hard[0] if hard else hits[0]
+        if allow_plus_as_space and "+" in raw_comp:
+            dec_plus = _unquote_deep(urllib.parse.unquote_plus(raw_comp))
+            if dec_plus != raw_comp and dec_plus != dec_keep_plus:
+                hits = scan_encoded_secrets(dec_plus, known_pii_values=known_pii_values)
+                if hits:
+                    hard = [h for h in hits if h.is_hard_secret]
+                    return hard[0] if hard else hits[0]
+        return None
+
     for url_start, _url_end, url_str in _iter_url_spans(text):
 
         # 1. URL userinfo credentials (`https://user:pass@host/...`).
@@ -944,6 +968,15 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
                     s = url_start + v_start
                     e = url_start + v_end
                     spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+                else:
+                    enc_hit = _scan_percent_encoded_component(raw_v, allow_plus_as_space=True)
+                    if enc_hit is not None:
+                        s = url_start + v_start
+                        e = url_start + v_end
+                        lbl = "SECRET" if enc_hit.is_hard_secret else enc_hit.label
+                        spans.append(
+                            EntitySpan(s, e, lbl, text[s:e], source=f"encoded_scanner:{enc_hit.encoding}")
+                        )
 
         # 3. Raw fragment parameters (direct `#token=...` and SPA `#/reset?token=...`).
         if frag_str:
@@ -952,6 +985,7 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
             sub_q = frag_str.find("?")
             if sub_q != -1:
                 sub_blobs.append((frag_str[sub_q + 1 :], frag_offset + sub_q + 1))
+            frag_param_hit = False
             for sub_blob, sub_off in sub_blobs:
                 if "=" in sub_blob:
                     for raw_k, raw_v, v_start, v_end in _iter_raw_query_param_spans(sub_blob, sub_off):
@@ -963,13 +997,33 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
                             s = url_start + v_start
                             e = url_start + v_end
                             spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
-            # Also check whole fragment if percent-decoded reveals a provider secret.
+                            frag_param_hit = True
+                        else:
+                            enc_hit = _scan_percent_encoded_component(raw_v, allow_plus_as_space=True)
+                            if enc_hit is not None:
+                                s = url_start + v_start
+                                e = url_start + v_end
+                                lbl = "SECRET" if enc_hit.is_hard_secret else enc_hit.label
+                                spans.append(
+                                    EntitySpan(s, e, lbl, text[s:e], source=f"encoded_scanner:{enc_hit.encoding}")
+                                )
+                                frag_param_hit = True
+            # Also check whole fragment if percent-decoded reveals a provider or encoded secret.
             if _has_provider_secret(_unquote_deep(frag_str)):
                 s = url_start + frag_offset
                 e = url_start + len(url_str)
                 spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+            elif not frag_param_hit:
+                enc_hit = _scan_percent_encoded_component(frag_str, allow_plus_as_space=True)
+                if enc_hit is not None:
+                    s = url_start + frag_offset
+                    e = url_start + len(url_str)
+                    lbl = "SECRET" if enc_hit.is_hard_secret else enc_hit.label
+                    spans.append(
+                        EntitySpan(s, e, lbl, text[s:e], source=f"encoded_scanner:{enc_hit.encoding}")
+                    )
 
-        # 4. Path segments containing percent-encoded provider secrets (e.g., `/api/sk%2Dproj%2D...`).
+        # 4. Path segments containing percent-encoded provider or encoded secrets (e.g., `/api/sk%2Dproj%2D...`).
         scheme_end = base_str.find("://")
         path_start = base_str.find("/", scheme_end + 3) if scheme_end != -1 else -1
         if path_start != -1:
@@ -984,6 +1038,15 @@ def _detect_url_secret_spans(text: str) -> list[EntitySpan]:
                         s = url_start + seg_pos
                         e = url_start + seg_end
                         spans.append(EntitySpan(s, e, "SECRET", text[s:e], source="redactor"))
+                    else:
+                        enc_hit = _scan_percent_encoded_component(raw_seg, allow_plus_as_space=False)
+                        if enc_hit is not None:
+                            s = url_start + seg_pos
+                            e = url_start + seg_end
+                            lbl = "SECRET" if enc_hit.is_hard_secret else enc_hit.label
+                            spans.append(
+                                EntitySpan(s, e, lbl, text[s:e], source=f"encoded_scanner:{enc_hit.encoding}")
+                            )
                 seg_pos = seg_end + 1
     return spans
 
@@ -1774,16 +1837,16 @@ class NewmeanPiiSpanDetector:
             "size": self.size,
             "sensitivity": self.sensitivity,
         }
-        if not self.include_level2:
-            try:
-                sig = inspect.signature(create_fn)
-                params = sig.parameters
-            except (TypeError, ValueError):
-                params = {}
+        try:
+            sig = inspect.signature(create_fn)
+            params = sig.parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "include_level2" in params:
+            kwargs["include_level2"] = self.include_level2
+        elif not self.include_level2:
             level1_labels = getattr(newmean_pii, "LEVEL1_LABELS", None)
-            if "include_level2" in params:
-                kwargs["include_level2"] = False
-            elif level1_labels is not None and "labels" in params:
+            if level1_labels is not None and "labels" in params:
                 kwargs["labels"] = level1_labels
         self._redactor = create_fn(**kwargs)
         return self._redactor
@@ -1873,6 +1936,12 @@ class NewmeanPiiSpanDetector:
                 elif is_valid_luhn(span_text):
                     mapped = "CARD"
                 else:
+                    continue
+            elif mapped == "IBAN":
+                if not is_valid_iban(span_text):
+                    continue
+            elif mapped == "CARD":
+                if not is_valid_luhn(span_text):
                     continue
 
             if mapped not in _ENTITY_PRIORITY:
@@ -4260,8 +4329,12 @@ class AirlockSession:
             raise AirlockSecurityError(
                 "Outbound leak check failed: surviving labeled secret assignment detected in outbound payload."
             )
+        enc_known_audit = (
+            self._collect_encoded_known_pii(extra_spans=masked_spans)
+            if self.config.enable_encoded_scanner
+            else []
+        )
         if self.config.enable_encoded_scanner:
-            enc_known_audit = self._collect_encoded_known_pii(extra_spans=masked_spans)
             if scan_encoded_secrets(audit_text, known_pii_values=enc_known_audit or None):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: encoded secret or protected entity survived masking."
@@ -4269,11 +4342,16 @@ class AirlockSession:
 
         # 3. Independent percent-decoded URL and encoded-token secret scan (balanced-paren aware).
         for _u_start, _u_end, url_str in _iter_url_spans(audit_text):
-            if _detect_url_secret_spans(url_str):
+            if _detect_url_secret_spans(
+                url_str,
+                enable_encoded_scanner=self.config.enable_encoded_scanner,
+                known_pii_values=enc_known_audit or None,
+            ):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: surviving sensitive URL credential or query token detected."
                 )
             decoded_url = _unquote_deep(urllib.parse.unquote_plus(url_str))
+            decoded_url_keep_plus = _unquote_deep(url_str)
             if (
                 _has_provider_secret(decoded_url)
                 or _PEM_RE.search(decoded_url)
@@ -4292,6 +4370,19 @@ class AirlockSession:
             ):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: percent-decoded URL contains surviving secret or PII."
+                )
+            if self.config.enable_encoded_scanner and (
+                scan_encoded_secrets(decoded_url, known_pii_values=enc_known_audit or None)
+                or (
+                    decoded_url_keep_plus != decoded_url
+                    and scan_encoded_secrets(
+                        decoded_url_keep_plus,
+                        known_pii_values=enc_known_audit or None,
+                    )
+                )
+            ):
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: percent-decoded URL contains surviving encoded secret or protected entity."
                 )
 
         for m in _PCT_TOKEN_RE.finditer(audit_text):

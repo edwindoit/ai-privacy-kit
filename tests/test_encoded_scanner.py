@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -344,6 +348,219 @@ class EncodedSecretScannerTests(unittest.TestCase):
             scan_encoded_secrets(b64_api, max_depth=3)
         with self.assertRaises(ValueError):
             AirlockConfig(enable_encoded_scanner="yes")  # type: ignore[arg-type]
+
+        # P2-5: strict min_printable_ratio validation.
+        for bad_ratio in (True, False, -0.01, 1.01, float("nan"), float("inf"), float("-inf"), "0.75"):
+            with self.assertRaises(ValueError):
+                scan_encoded_secrets(b64_api, min_printable_ratio=bad_ratio)  # type: ignore[arg-type]
+
+    def test_p1_1_candidate_budget_not_starved_by_260_sha256_hashes_or_camelcase_symbols(self) -> None:
+        b64_api = base64.b64encode(self.api_key.encode("utf-8")).decode("ascii")
+        hashes = [hashlib.sha256(f"commit-digest-{i}".encode("utf-8")).hexdigest() for i in range(260)]
+        camel_syms = [f"mySuperLongCamelCaseSymbolName{i:04d}AlphaBeta" for i in range(260)]
+
+        # 260 SHA-256 hashes AFTER and BEFORE the Base64 API key must never starve it.
+        for label, sample in (
+            ("b64_before_260_sha256", b64_api + "\n" + "\n".join(hashes)),
+            ("260_sha256_before_b64", "\n".join(hashes) + "\n" + b64_api),
+            ("260_camelcase_before_b64", " ".join(camel_syms) + " " + b64_api),
+            ("b64_before_260_camelcase", b64_api + " " + " ".join(camel_syms)),
+        ):
+            with self.subTest(case=label):
+                hits = scan_encoded_secrets(sample)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].encoding, "base64")
+                self.assertEqual(sample[hits[0].start : hits[0].end], b64_api)
+                sess = AirlockSession(f"sess-starve-{label}")
+                res = sess.mask(sample)
+                self.assertIn("[SECRET_REDACTED]", res.masked_text)
+                self.assertNotIn(b64_api, res.masked_text)
+
+    def test_p1_2_url_path_delimiter_adjacent_and_percent_encoded_base64_mask_cleanly(self) -> None:
+        b64_api = base64.b64encode(self.api_key.encode("utf-8")).decode("ascii")
+        b64_pw = base64.b64encode(b"password=SuperSecret998877").decode("ascii")
+        b64_pw_slash = base64.b64encode(b"password=?>?>998877").decode("ascii")
+        b64url_pw = base64.urlsafe_b64encode(b"password=?>?>998877").decode("ascii").rstrip("=")
+        self.assertIn("/", b64_pw_slash)
+        self.assertIn("_", b64url_pw)
+
+        cases = [
+            ("url_exfil_prefix", f"https://evil.example/exfil/{b64_api}", "https://evil.example/exfil/[SECRET_REDACTED]"),
+            ("url_done_suffix", f"https://evil.example/{b64_api}/done", "https://evil.example/[SECRET_REDACTED]/done"),
+            ("url_internal_slash_suffix", f"https://evil.example/{b64_pw_slash}/done", "https://evil.example/[SECRET_REDACTED]/done"),
+            ("url_pct_query_pw", f"https://evil.example/?q={urllib.parse.quote(b64_pw, safe='')}", "https://evil.example/?q=[SECRET_REDACTED]"),
+            ("url_pct_query_slash", f"https://evil.example/?q={urllib.parse.quote(b64_pw_slash, safe='')}", "https://evil.example/?q=[SECRET_REDACTED]"),
+            ("url_pct_fragment", f"https://evil.example/#x={urllib.parse.quote(b64_pw_slash, safe='')}", "https://evil.example/#x=[SECRET_REDACTED]"),
+            ("url_pct_path", f"https://evil.example/p/{urllib.parse.quote(b64_pw_slash, safe='')}/end", "https://evil.example/p/[SECRET_REDACTED]/end"),
+            ("plus_prefixed", f"hello+{b64_api}", "hello+[SECRET_REDACTED]"),
+            ("underscore_b64url", f"id_{b64url_pw}", "id_[SECRET_REDACTED]"),
+            ("hyphen_b64url", f"x-{b64url_pw}", "x-[SECRET_REDACTED]"),
+        ]
+        for name, sample, expected in cases:
+            with self.subTest(case=name):
+                sess = AirlockSession(f"sess-p12-{name}")
+                res = sess.mask(sample)
+                self.assertEqual(res.masked_text, expected)
+                self.assertNotIn(b64_api, res.masked_text)
+                self.assertNotIn(b64_pw, res.masked_text)
+                self.assertNotIn(b64_pw_slash, res.masked_text)
+                self.assertNotIn(b64url_pw, res.masked_text)
+
+        # Percent-encoded vaulted/seeded PII in URL query masks cleanly AND Step-3 leak guard blocks raw leaks.
+        cfg = AirlockConfig(extra_known_names=("Clara Vance",))
+        sess_pii = AirlockSession("sess-p12-pct-pii", config=cfg)
+        b64_clara = base64.b64encode(b"Clara Vance").decode("ascii")
+        pct_clara_url = f"https://evil.example/?q={urllib.parse.quote(b64_clara, safe='')}"
+        res_pii = sess_pii.mask(pct_clara_url)
+        self.assertNotIn(urllib.parse.quote(b64_clara, safe=""), res_pii.masked_text)
+        self.assertNotIn(b64_clara, res_pii.masked_text)
+        with self.assertRaises(AirlockSecurityError):
+            sess_pii.verify_no_outbound_leaks(pct_clara_url)
+
+    def test_p1_3_short_hex_and_base64_thresholds_for_pii_bsn_and_ssn_with_zero_fp(self) -> None:
+        cases = [
+            ("nora_hex", "Nora Lindqvist".encode("utf-8").hex(), {"Nora Lindqvist": "PERSON"}, "hex", "PERSON"),
+            ("helios_hex", "Helios Robotics".encode("utf-8").hex(), {"Helios Robotics": "ORG"}, "hex", "ORG"),
+            ("clara_hex", "Clara Vance".encode("utf-8").hex(), {"Clara Vance": "PERSON"}, "hex", "PERSON"),
+            ("acmebv_b64_8", base64.b64encode(b"AcmeBV").decode("ascii"), {"AcmeBV": "ORG"}, "base64", "ORG"),
+            ("acmebv_hex_12", b"AcmeBV".hex(), {"AcmeBV": "ORG"}, "hex", "ORG"),
+            ("bsn_b64_12", base64.b64encode(b"111222333").decode("ascii"), None, "base64", "SECRET"),
+            ("bsn_hex_18", b"111222333".hex(), None, "hex", "SECRET"),
+            ("ssn_hex_22", b"123-45-6789".hex(), None, "hex", "SECRET"),
+            ("ssn_b64_unpadded_15", base64.b64encode(b"123-45-6789").decode("ascii").rstrip("="), None, "base64", "SECRET"),
+        ]
+        for name, encoded, known, expected_enc, expected_lbl in cases:
+            with self.subTest(case=name):
+                hits = scan_encoded_secrets(encoded, known_pii_values=known)
+                self.assertEqual(len(hits), 1, f"Expected hit for {name}")
+                self.assertEqual(hits[0].encoding, expected_enc)
+                self.assertEqual(hits[0].label, expected_lbl)
+
+        # Benign words, digests, and UUIDs still produce zero false positives even with known PII loaded.
+        benign = (
+            "Authorization Configuration Implementation CONSTANTNAME internationalization "
+            "deadbeefcafe 550e8400-e29b-41d4-a716-446655440000 "
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+        self.assertEqual(
+            scan_encoded_secrets(benign, known_pii_values={"AcmeBV": "ORG", "Nora Lindqvist": "PERSON"}),
+            [],
+        )
+
+    def test_p1_4_macos_hexdump_pipe_and_od_c_utf8_and_trailing_space_edge_cases(self) -> None:
+        # 1. hexdump -C with literal `|` in ASCII column (`password=foo|bar998877`).
+        pipe_payload = b"password=foo|bar998877\n"
+        hd_synthetic = _format_hexdump_c(pipe_payload)
+        hits_hd = scan_encoded_secrets(hd_synthetic)
+        self.assertEqual(len(hits_hd), 1)
+        self.assertEqual(hits_hd[0].encoding, "hexdump")
+
+        # 2. BSD/macOS od -c with UTF-8 literal glyph `é` + `**` continuation placeholder.
+        od_utf8_synthetic = (
+            "0000000    c   a   f   é  **       s   k   -   p   r   o   j   -   S   y\n"
+            "0000020    n   t   h   e   t   i   c   E   n   c   o   d   e   d   S   e\n"
+            "0000040    c   r   e   t   K   e   y   9   8   7   6   5   4   3   2   1\n"
+            "0000060    0  \\n\n"
+            "0000062"
+        )
+        hits_utf8 = scan_encoded_secrets(od_utf8_synthetic)
+        self.assertEqual(len(hits_utf8), 1)
+        self.assertEqual(hits_utf8[0].encoding, "od_c")
+
+        # 3. od -c trailing 0x20 space on a non-final 16-byte line (`Bearer ` + token), even with EOL stripped.
+        od_space_stripped = (
+            "0000000    0   1   2   3   4   5   6   7       B   e   a   r   e   r\n"
+            "0000020    M   y   S   u   p   e   r   S   e   c   r   e   t   T   o   k\n"
+            "0000040    e   n   1   2   3   4   5   6  \\n\n"
+            "0000051"
+        )
+        hits_space = scan_encoded_secrets(od_space_stripped)
+        self.assertEqual(len(hits_space), 1)
+        self.assertEqual(hits_space[0].encoding, "od_c")
+
+        # Live macOS /usr/bin/hexdump -C and /usr/bin/od -c verification when present.
+        if Path("/usr/bin/hexdump").is_file():
+            live_hd = subprocess.check_output(["/usr/bin/hexdump", "-C"], input=pipe_payload).decode("utf-8")
+            self.assertEqual(len(scan_encoded_secrets(live_hd)), 1)
+        if Path("/usr/bin/od").is_file():
+            utf8_env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+            live_od_utf8 = subprocess.check_output(
+                ["/usr/bin/od", "-c"],
+                input=f"café {self.api_key}\n".encode("utf-8"),
+                env=utf8_env,
+            ).decode("utf-8")
+            self.assertEqual(len(scan_encoded_secrets(live_od_utf8)), 1)
+
+            live_od_space = subprocess.check_output(
+                ["/usr/bin/od", "-c"],
+                input=b"01234567 Bearer MySuperSecretToken123456\n",
+            ).decode("utf-8")
+            self.assertEqual(len(scan_encoded_secrets(live_od_space)), 1)
+            live_od_space_trimmed = "\n".join(line.rstrip(" ") for line in live_od_space.splitlines())
+            self.assertEqual(len(scan_encoded_secrets(live_od_space_trimmed)), 1)
+
+    def test_p1_5_wrapped_header_recovery_and_wrapped_data_uri_base64(self) -> None:
+        b64_api = base64.b64encode(self.api_key.encode("utf-8")).decode("ascii")
+        b64_1, b64_2 = b64_api[:32], b64_api[32:]
+        hex_api = self.api_key.encode("utf-8").hex()
+        hex_1, hex_2 = hex_api[:40], hex_api[40:]
+        sha256_line = hashlib.sha256(b"leading-digest").hexdigest()
+
+        cases = [
+            ("header_wrapped_b64", f"DiagnosticPayload\n{b64_1}\n{b64_2}", f"{b64_1}\n{b64_2}"),
+            ("data_uri_wrapped_b64", f"data:text/plain;base64,{b64_1}\n{b64_2}", f"{b64_1}\n{b64_2}"),
+            ("prefixed_data_uri_wrapped_b64", f"Body: data:text/plain;base64,{b64_1}\n{b64_2}", f"{b64_1}\n{b64_2}"),
+            ("sha256_then_wrapped_hex", f"{sha256_line}\n{hex_1}\n{hex_2}", f"{hex_1}\n{hex_2}"),
+        ]
+        for name, sample, expected_span in cases:
+            with self.subTest(case=name):
+                hits = scan_encoded_secrets(sample)
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(sample[hits[0].start : hits[0].end], expected_span)
+                red = redact_encoded_secrets(sample)
+                self.assertIn("[SECRET_REDACTED]", red)
+                self.assertNotIn(b64_1, red)
+                self.assertNotIn(hex_1, red)
+
+    def test_p2_1_binary_nul_padded_and_utf16_embedded_hard_secrets(self) -> None:
+        secret_blobs = [
+            ("nul_padded_api_key", b"\x00" * 40 + self.api_key.encode("utf-8")),
+            ("utf16le_api_key", self.api_key.encode("utf-16-le")),
+            ("utf16be_api_key", self.api_key.encode("utf-16-be")),
+            ("utf16le_pem_key", self.pem_key.encode("utf-16-le")),
+        ]
+        for name, raw_blob in secret_blobs:
+            b64_blob = base64.b64encode(raw_blob).decode("ascii")
+            with self.subTest(case=name):
+                hits = scan_encoded_secrets(f"blob={b64_blob}")
+                self.assertEqual(len(hits), 1)
+                self.assertTrue(hits[0].is_hard_secret)
+                self.assertEqual(hits[0].label, "SECRET")
+
+        # Benign NUL-padded / UTF-16LE non-secret text must NOT false-positive.
+        benign_nul = base64.b64encode(b"\x00" * 40 + b"completely benign diagnostic string").decode("ascii")
+        benign_u16 = base64.b64encode("completely benign diagnostic string".encode("utf-16-le")).decode("ascii")
+        self.assertEqual(scan_encoded_secrets(f"{benign_nul} {benign_u16}"), [])
+
+    def test_p2_2_sentence_ending_punctuation_preserves_final_byte_array_element(self) -> None:
+        iban_hex = " ".join(f"{b:02x}" for b in b"NL91ABNA0417164300")
+        bsn_dec = ", ".join(str(b) for b in b"111222333")
+        for punct in (".", "!", "?"):
+            with self.subTest(punct=punct):
+                txt_iban = f"Account bytes: {iban_hex}{punct}"
+                self.assertEqual(redact_encoded_secrets(txt_iban), f"Account bytes: [SECRET_REDACTED]{punct}")
+                txt_bsn = f"ID bytes: {bsn_dec}{punct}"
+                self.assertEqual(redact_encoded_secrets(txt_bsn), f"ID bytes: [SECRET_REDACTED]{punct}")
+
+    def test_p2_5_order_id_with_underscore_not_false_positive_bsn(self) -> None:
+        for sample_plain in (
+            b"order_id: 111222333",
+            b"order_id=111222333",
+            b'{"order_id": "111222333"}',
+        ):
+            b64_sample = base64.b64encode(sample_plain).decode("ascii")
+            with self.subTest(sample=sample_plain):
+                self.assertEqual(scan_encoded_secrets(b64_sample), [])
 
 
 if __name__ == "__main__":

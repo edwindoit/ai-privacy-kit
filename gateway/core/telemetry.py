@@ -1744,6 +1744,10 @@ def verify_local_model_file(
             or expected_size_bytes < 0
         ):
             raise ValueError("expected_size_bytes must be a non-negative integer or None.")
+    if isinstance(path, str) and path.endswith(("/", "\\")):
+        raise TelemetrySecurityError(
+            "Local model path must not end with a directory separator (not a regular file)."
+        )
 
     expected_hex = expected_sha256.lower()
     target = Path(path).expanduser()

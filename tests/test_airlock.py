@@ -969,6 +969,72 @@ class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
         self.assertEqual(by_text["Xanthe Kouris"].label, "PERSON")
         self.assertEqual(by_text["Xanthe Kouris"].source, "newmean_pii")
 
+    def test_newmean_direct_iban_card_checksum_guards_and_include_level2_passthrough(self) -> None:
+        import types
+        from gateway.core import NewmeanPiiSpanDetector
+
+        # 1. Direct custom label_map entries for IBAN and CARD enforce MOD-97 and Luhn checksums.
+        sample = (
+            "IBANs NL91ABNA0417164300 and NL00ABNA0417164300; "
+            "cards 4111 1111 1111 1111 and 4111 1111 1111 1112."
+        )
+
+        class _DirectLabelRedactor:
+            def detect(self, text: str) -> list[dict]:
+                targets = [
+                    ("NL91ABNA0417164300", "DIRECT_IBAN"),
+                    ("NL00ABNA0417164300", "DIRECT_IBAN"),
+                    ("4111 1111 1111 1111", "DIRECT_CARD"),
+                    ("4111 1111 1111 1112", "DIRECT_CARD"),
+                ]
+                return [
+                    {"start": text.index(t), "end": text.index(t) + len(t), "label": lbl, "score": 0.95}
+                    for t, lbl in targets
+                ]
+
+        det_direct = NewmeanPiiSpanDetector(
+            label_map={"DIRECT_IBAN": "IBAN", "DIRECT_CARD": "CARD"},
+            redactor=_DirectLabelRedactor(),
+        )
+        by_text = {sp.text: sp.label for sp in det_direct.detect(sample)}
+        self.assertEqual(by_text.get("NL91ABNA0417164300"), "IBAN")
+        self.assertNotIn("NL00ABNA0417164300", by_text)
+        self.assertEqual(by_text.get("4111 1111 1111 1111"), "CARD")
+        self.assertNotIn("4111 1111 1111 1112", by_text)
+
+        # 2. _ensure_redactor passes include_level2=self.include_level2 (both True and False) when accepted.
+        recorded_calls: list[dict] = []
+        fake_mod = types.ModuleType("newmean_pii")
+
+        class _StubRedactor:
+            def detect(self, text: str) -> list[dict]:
+                return []
+
+        def _fake_create_redactor(
+            size: str = "medium",
+            sensitivity: float = 0.0,
+            include_level2: bool = False,
+        ) -> _StubRedactor:
+            recorded_calls.append({
+                "size": size,
+                "sensitivity": sensitivity,
+                "include_level2": include_level2,
+            })
+            return _StubRedactor()
+
+        fake_mod.create_redactor = _fake_create_redactor  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+            NewmeanPiiSpanDetector(size="small", sensitivity=0.1, include_level2=True).detect("hello")
+            NewmeanPiiSpanDetector(size="nano", sensitivity=-0.2, include_level2=False).detect("hello")
+
+        self.assertEqual(
+            recorded_calls,
+            [
+                {"size": "small", "sensitivity": 0.1, "include_level2": True},
+                {"size": "nano", "sensitivity": -0.2, "include_level2": False},
+            ],
+        )
+
 
 class PrivacyBenchIntegrationTests(unittest.TestCase):
     """End-to-end privacy_bench A/B benchmark and live-client integration tests."""

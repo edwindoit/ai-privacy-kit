@@ -5,7 +5,8 @@ keys, auth headers, labeled secrets, checksum-validated IBANs, Dutch BSNs,
 US SSNs, Luhn payment cards, sensitive auth URLs), and already-vaulted / seeded
 known PII smuggled inside common encodings:
 
-1. Base64 / Base64URL (continuous or line-wrapped, standard or unpadded)
+1. Base64 / Base64URL (continuous, line-wrapped, `data:<mime>;base64,`, URL-path/
+   delimiter-adjacent, percent-encoded URL components, standard or unpadded)
 2. Plain hex (`xxd -p`, continuous or line-wrapped, optional `0x` prefix)
 3. Formatted hex/octal/char dumps (`xxd`, `hexdump -C`, `od -t x1`, `od -t o1`, `od -c`)
 4. Delimited byte arrays (`>= 8` space/comma-separated hex, `0x`-hex, `\\xNN`, or
@@ -14,11 +15,14 @@ known PII smuggled inside common encodings:
 Security & Wall-2 no-honeypot invariants:
 - Python 3 standard library + `.router` only (strictly acyclic).
 - Enforces strict per-block decoded byte cap (default 64 KiB), total decoded byte
-  cap per call (default 512 KiB), candidate block count cap, and recursion depth
-  cap (`max_depth=2`, catching double-encoded payloads like `base64(base64(secret))`
-  and `hex(base64(secret))`).
+  cap per call (default 512 KiB), candidate block count cap, cheap token inspection
+  cap (preventing budget starvation from benign hashes or camelCase identifiers),
+  and recursion depth cap (`max_depth=2`, catching double-encoded payloads like
+  `base64(base64(secret))` and `hex(base64(secret))`).
 - Rejects non-printable binary blobs, PNG fragments, and random hex/UUID digests
-  before scanning so false positives stay near zero.
+  before charging candidate budget while scanning embedded printable ASCII and
+  UTF-16LE/UTF-16BE runs (`len >= 16`) against ultra-low-FP Hard-Floor patterns
+  (PEM private keys and provider tokens).
 - NEVER stores, logs, or echoes decoded plaintext in `EncodedSecretHit`, `repr()`,
   fingerprints, or exceptions — exposes ONLY masked metadata fingerprints such as
   `encoded_secret:base64(len=64)`.
@@ -29,19 +33,25 @@ from __future__ import annotations
 import base64
 import binascii
 from dataclasses import dataclass
+import math
 import re
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 import urllib.parse
 
 from .router import (
     has_provider_secret,
     is_valid_iban as _router_is_valid_iban,
+    is_valid_luhn as _is_valid_luhn,
+    is_valid_nl_bsn as _is_valid_nl_bsn,
+    is_valid_us_ssn as _is_valid_us_ssn,
     iter_valid_iban_spans,
 )
 
 DEFAULT_MAX_BLOCK_DECODED_BYTES = 64 * 1024  # 64 KiB per encoded block
 DEFAULT_MAX_TOTAL_DECODED_BYTES = 512 * 1024  # 512 KiB per top-level scan
 DEFAULT_MAX_CANDIDATE_BLOCKS = 256
+DEFAULT_MAX_TOKEN_INSPECTIONS = 4096
+DEFAULT_MAX_TOTAL_INSPECTED_BYTES = 4 * 1024 * 1024  # 4 MiB cheap pre-filter ceiling
 DEFAULT_MAX_RECURSION_DEPTH = 2
 DEFAULT_MIN_PRINTABLE_RATIO = 0.75
 MIN_KNOWN_PII_MATCH_LEN = 6
@@ -92,6 +102,8 @@ _LABELED_SECRET_RE = re.compile(
 )
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
+_URL_START_RE = re.compile(r"https?://", re.IGNORECASE)
+_URL_STOP_CHARS = frozenset("<>\"'`|")
 _URL_USERINFO_RE = re.compile(r"^https?://([^/?#]+)@", re.IGNORECASE)
 _SENSITIVE_URL_EXACT_PARAMS = frozenset({
     "token", "code", "key", "sig", "signature", "auth", "secret", "password", "passwd", "pwd",
@@ -129,9 +141,14 @@ _NON_PII_ID_PREFIX_RE = re.compile(
     r"\b(?:order|bestelling|bestel|invoice|factuur|klant|ticket|issue|pr|pull|commit|"
     r"ref|reference|referentie|dossier|polis|contract|project|tracking|track|parcel|pakket|"
     r"kvk|agb|ura|btw|vat|ein|port|pid|cve|inbox)"
-    r"(?:[ \t-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[ \t]*[:#-])?[ \t]*$",
+    r"(?:[ \t_-]*(?:number|nummer|nr\.?|no\.?|id))?(?:[\"']?[ \t]*[:=#-])?[ \t]*[\"']?[ \t]*$",
     re.IGNORECASE,
 )
+
+# Binary-embedded Hard-Floor ASCII & UTF-16LE/BE secret run extractors (len >= 16 chars).
+_PRINTABLE_ASCII_RUN_RE = re.compile(rb"[\t\n\r\x20-\x7e]{16,}")
+_UTF16LE_ASCII_RUN_RE = re.compile(rb"(?:[\t\n\r\x20-\x7e]\x00){16,}")
+_UTF16BE_ASCII_RUN_RE = re.compile(rb"(?:\x00[\t\n\r\x20-\x7e]){16,}")
 
 # ---------------------------------------------------------------------------
 # Encoded format extraction regexes (all linear-time, no nested quantifiers)
@@ -145,7 +162,7 @@ _XXD_HEX_COLS_RE = re.compile(
 )
 _HEXDUMP_LINE_RE = re.compile(
     r"^[ \t]*([0-9a-fA-F]{6,16})[ \t]{2,}([0-9a-fA-F]{2}(?:[ \t]{1,2}[0-9a-fA-F]{2})*)"
-    r"[ \t]{2,}\|([^|\r\n]*)\|[ \t]*$"
+    r"[ \t]{2,}\|([^\r\n]*)\|[ \t]*$"
 )
 _OD_OFFSET_LINE_RE = re.compile(r"^[ \t]*([0-9a-fA-F]{6,16})([ \t]+.+)$")
 _OD_X1_BODY_RE = re.compile(r"^[ \t]*[0-9a-fA-F]{2}(?:[ \t]+[0-9a-fA-F]{2})*[ \t]*$")
@@ -169,21 +186,33 @@ _OD_C_ESCAPES: Mapping[str, int] = {
 _OD_C_OCTAL_RE = re.compile(r"^[0-3][0-7]{2}$")
 _NON_WS_TOKEN_RE = re.compile(r"\S+")
 
-_INLINE_HEX_RE = re.compile(r"(?<![0-9A-Za-z_])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9A-Za-z_])")
+_INLINE_HEX_RE = re.compile(r"(?<![0-9A-Za-z_])(?:0[xX])?[0-9a-fA-F]{12,}(?![0-9A-Za-z_])")
 _ESCAPED_HEX_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
-_HEX_LINE_RE = re.compile(r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{16,}[ \t]*$")
+_HEX_LINE_RE = re.compile(r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{12,}[ \t]*$")
 _HEX_CONT_LINE_RE = re.compile(r"^[ \t]*[0-9a-fA-F]{2,}[ \t]*$")
 
+_DATA_URI_B64_PREFIX_RE = re.compile(
+    r"(?:^|[\s(\"'`=:;])data:(?:[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+)?(?:;[A-Za-z0-9._=-]+)*;base64,",
+    re.IGNORECASE,
+)
 _B64_STD_LINE_RE = re.compile(r"^[ \t]*[A-Za-z0-9+/]{16,}={0,2}[ \t]*$")
 _B64_STD_CONT_RE = re.compile(r"^[ \t]*[A-Za-z0-9+/]{1,}={0,2}[ \t]*$")
 _B64_URL_LINE_RE = re.compile(r"^[ \t]*[A-Za-z0-9_-]{16,}={0,2}[ \t]*$")
 _B64_URL_CONT_RE = re.compile(r"^[ \t]*[A-Za-z0-9_-]{1,}={0,2}[ \t]*$")
 _PLAIN_PROSE_WORD_RE = re.compile(r"^(?:[A-Z][a-z]{1,15}|[a-z]{2,15})$")
 
-_INLINE_B64_STD_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9+/=])")
-_INLINE_B64_URL_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{12,}={0,2}(?![A-Za-z0-9_=-])")
+# Allow trailing `/` or `+` (or `-`/`_`) immediately after explicit `={1,2}` padding
+# so URL paths (`https://evil.example/{b64}/done`) and `+`/`-`/`_`-delimited tokens match.
+_INLINE_B64_STD_RE = re.compile(
+    r"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{6,}={1,2}(?![A-Za-z0-9=])|[A-Za-z0-9+/]{8,}(?![A-Za-z0-9+/=]))"
+)
+_INLINE_B64_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{6,}={1,2}(?![A-Za-z0-9=])|[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_=-]))"
+)
 
-_ARRAY_TOKEN_RE = re.compile(r"[^\s,\[\](){};=:\"'`]+")
+# Exclude sentence-ending `.`, `!`, `?` from array tokens while keeping `_VALID_ARRAY_GAP_RE`
+# unchanged so trailing punctuation never truncates the final byte of an IBAN/BSN byte list.
+_ARRAY_TOKEN_RE = re.compile(r"[^\s,\[\](){};=:\"'`.!?]+")
 _HEX_0X_BYTE_RE = re.compile(r"^0[xX][0-9a-fA-F]{1,2}$")
 _HEX_2_BYTE_RE = re.compile(r"^[0-9a-fA-F]{2}$")
 _DEC_BYTE_RE = re.compile(r"^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
@@ -249,13 +278,33 @@ class _ScanBudget:
     max_candidate_blocks: int
     max_depth: int
     min_printable_ratio: float
+    max_token_inspections: int = DEFAULT_MAX_TOKEN_INSPECTIONS
+    max_total_inspected_bytes: int = DEFAULT_MAX_TOTAL_INSPECTED_BYTES
     total_decoded_bytes: int = 0
     candidates_evaluated: int = 0
+    tokens_inspected: int = 0
+    total_inspected_bytes: int = 0
 
     def can_evaluate(self) -> bool:
         return (
             self.candidates_evaluated < self.max_candidate_blocks
             and self.total_decoded_bytes < self.max_total_decoded_bytes
+        )
+
+    def can_inspect(self) -> bool:
+        return (
+            self.tokens_inspected < self.max_token_inspections
+            and self.total_inspected_bytes < self.max_total_inspected_bytes
+            and self.can_evaluate()
+        )
+
+    def record_inspection(self, byte_count: int = 0) -> bool:
+        self.tokens_inspected += 1
+        if byte_count > 0:
+            self.total_inspected_bytes += byte_count
+        return (
+            self.tokens_inspected <= self.max_token_inspections
+            and self.total_inspected_bytes <= self.max_total_inspected_bytes
         )
 
     def remaining_bytes(self) -> int:
@@ -272,65 +321,8 @@ class _ScanBudget:
 
 
 # ---------------------------------------------------------------------------
-# Pure-stdlib checksum & Hard Safety Floor payload checks
+# Pure-stdlib Hard Safety Floor payload checks
 # ---------------------------------------------------------------------------
-
-
-def _is_valid_nl_bsn(raw: str) -> bool:
-    digits = re.sub(r"[ .\-]", "", raw or "")
-    if len(digits) != 9 or not digits.isdigit() or len(set(digits)) == 1:
-        return False
-    weights = (9, 8, 7, 6, 5, 4, 3, 2, -1)
-    total = sum(w * int(d) for w, d in zip(weights, digits))
-    return total > 0 and total % 11 == 0
-
-
-def _is_valid_us_ssn(raw: str) -> bool:
-    m = re.fullmatch(r"(\d{3})-(\d{2})-(\d{4})", (raw or "").strip())
-    if not m:
-        return False
-    area, group, serial = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if area in (0, 666) or area >= 900:
-        return False
-    return group != 0 and serial != 0
-
-
-def _has_card_iin(digits: str) -> bool:
-    if digits.startswith("4"):
-        return len(digits) in (13, 16, 19)
-    p2 = int(digits[:2])
-    p3 = int(digits[:3])
-    p4 = int(digits[:4])
-    if (51 <= p2 <= 55 or 2221 <= p4 <= 2720) and len(digits) == 16:
-        return True
-    if p2 in (34, 37) and len(digits) == 15:
-        return True
-    if (p4 == 6011 or 644 <= p3 <= 649 or p2 == 65) and len(digits) in (16, 19):
-        return True
-    if (300 <= p3 <= 305 or p2 in (36, 38, 39)) and len(digits) in (14, 16, 19):
-        return True
-    if 3528 <= p4 <= 3589 and 16 <= len(digits) <= 19:
-        return True
-    if (p2 == 50 or 56 <= p2 <= 69) and 13 <= len(digits) <= 19:
-        return True
-    return False
-
-
-def _is_valid_luhn(raw: str) -> bool:
-    digits = re.sub(r"[ \t\u00a0-]+", "", raw or "")
-    if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
-        return False
-    if not _has_card_iin(digits):
-        return False
-    total = 0
-    for idx, ch in enumerate(reversed(digits)):
-        d = int(ch)
-        if idx % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
 
 
 def _looks_like_secret_token(tok: str) -> bool:
@@ -533,6 +525,31 @@ def _inspect_decoded_plaintext(
     return None
 
 
+def _inspect_binary_embedded_hard_secrets(raw_bytes: bytes) -> tuple[str, str, bool] | None:
+    """Scan binary blobs failing `min_printable_ratio` for ASCII / UTF-16LE / UTF-16BE hard secrets.
+
+    Uses only ultra-low-FP Hard-Floor patterns (PEM private keys and provider tokens) on
+    extracted `>= 16`-char runs so benign binary blobs (PNG/ZIP/random hashes) stay zero-FP.
+    """
+    if not raw_bytes or len(raw_bytes) < 16:
+        return None
+    for m in _PRINTABLE_ASCII_RUN_RE.finditer(raw_bytes):
+        run_text = m.group(0).decode("ascii")
+        if _PEM_PRIVATE_KEY_RE.search(run_text):
+            return ("pem_key", "SECRET", True)
+        if has_provider_secret(run_text):
+            return ("provider_secret", "SECRET", True)
+    if b"\x00" in raw_bytes and len(raw_bytes) >= 32:
+        for pat, offset in ((_UTF16LE_ASCII_RUN_RE, 0), (_UTF16BE_ASCII_RUN_RE, 1)):
+            for m in pat.finditer(raw_bytes):
+                run_text = m.group(0)[offset::2].decode("ascii")
+                if _PEM_PRIVATE_KEY_RE.search(run_text):
+                    return ("pem_key", "SECRET", True)
+                if has_provider_secret(run_text):
+                    return ("provider_secret", "SECRET", True)
+    return None
+
+
 def _decode_printable_utf8(
     raw_bytes: bytes,
     *,
@@ -557,6 +574,57 @@ def _decode_printable_utf8(
     return decoded
 
 
+def _is_inspectable_payload(
+    raw_bytes: bytes,
+    *,
+    min_printable_ratio: float,
+    ascii_preview: str = "",
+) -> bool:
+    """Return True if `raw_bytes` is printable UTF-8, carries an embedded binary hard secret, or has ASCII preview."""
+    if _decode_printable_utf8(raw_bytes, min_printable_ratio=min_printable_ratio) is not None:
+        return True
+    if _inspect_binary_embedded_hard_secrets(raw_bytes) is not None:
+        return True
+    if ascii_preview and len(ascii_preview) >= 6:
+        return True
+    return False
+
+
+def _has_nonprintable_edge_bytes(raw_bytes: bytes, edge_chars: int = 6) -> bool:
+    """Return True if decoded leading or trailing text edges contain invalid/non-printable chars."""
+    if not raw_bytes:
+        return False
+    replaced = raw_bytes.decode("utf-8", errors="replace")
+    head = replaced[:edge_chars]
+    tail = replaced[-edge_chars:]
+    for ch in head + tail:
+        if ch == "\ufffd":
+            return True
+        if ch not in ("\n", "\r", "\t") and not (ord(ch) >= 0x20 and ch.isprintable()):
+            return True
+    return False
+
+
+def _looks_like_text_or_utf16_prefix(raw_bytes: bytes) -> bool:
+    """Quick O(1) prefix filter distinguishing text/UTF-16/NUL-padded lines from random hashes."""
+    if not raw_bytes:
+        return False
+    n = len(raw_bytes)
+    printable = sum(1 for b in raw_bytes if b in (9, 10, 13) or 0x20 <= b <= 0x7E)
+    nul_count = raw_bytes.count(0)
+    # Printable ASCII, UTF-16LE/BE (~50% ASCII + ~50% NUL), or NUL-padded binary prefix (P2-1).
+    if (printable + nul_count) / n >= 0.85:
+        return True
+    # Valid multi-byte UTF-8 text (allow at most 3 trailing incomplete-sequence bytes at wrap).
+    replaced = raw_bytes.decode("utf-8", errors="replace")
+    valid_printable = sum(
+        len(ch.encode("utf-8"))
+        for ch in replaced
+        if ch != "\ufffd" and (ch in ("\n", "\r", "\t") or (ord(ch) >= 0x20 and ch.isprintable()))
+    )
+    return (valid_printable / n) >= 0.80 and (n - valid_printable) <= 3
+
+
 # ---------------------------------------------------------------------------
 # Format-specific candidate extraction (linear-time, bounded)
 # ---------------------------------------------------------------------------
@@ -571,8 +639,13 @@ class _CandidateBlock:
     ascii_preview: str = ""
 
 
-def _parse_od_c_line(rest: str, *, require_min_tokens: bool) -> bytes | None:
-    """Parse one `od -c` body (preserving spaces via 4-char column spacing)."""
+def _parse_od_c_line(rest: str, *, require_min_tokens: bool) -> tuple[bytes, int] | None:
+    """Parse one `od -c` body, returning `(decoded_bytes, cells_covered)` or `None`.
+
+    Handles BSD/macOS UTF-8 literal non-ASCII glyphs (emitting UTF-8 bytes), `**`
+    continuation placeholders (0 extra bytes, 1 cell), octal escapes, C escapes, and
+    4-column space preservation.
+    """
     matches = list(_NON_WS_TOKEN_RE.finditer(rest))
     if not matches:
         return None
@@ -580,23 +653,30 @@ def _parse_od_c_line(rest: str, *, require_min_tokens: bool) -> bytes | None:
         # Single token on a standalone line is too ambiguous unless part of a multi-line dump.
         return None
 
-    parsed_tokens: list[tuple[int, int, int]] = []
+    parsed_tokens: list[tuple[int, int, bytes]] = []
     for m in matches:
         tok = m.group(0)
-        if len(tok) == 1:
+        if tok == "**":
+            # BSD/macOS UTF-8 multi-byte continuation cell (UTF-8 bytes already emitted by glyph).
+            tok_bytes = b""
+        elif len(tok) == 1:
             code = ord(tok)
-            if not (0x21 <= code <= 0x7E):
+            if 0x21 <= code <= 0x7E:
+                tok_bytes = bytes((code,))
+            elif code >= 0x80 and tok.isprintable():
+                tok_bytes = tok.encode("utf-8")
+            else:
                 return None
-            byte_val = code
         elif tok in _OD_C_ESCAPES:
-            byte_val = _OD_C_ESCAPES[tok]
+            tok_bytes = bytes((_OD_C_ESCAPES[tok],))
         elif _OD_C_OCTAL_RE.fullmatch(tok):
             byte_val = int(tok, 8)
             if byte_val > 255:
                 return None
+            tok_bytes = bytes((byte_val,))
         else:
             return None
-        parsed_tokens.append((m.start(), m.end(), byte_val))
+        parsed_tokens.append((m.start(), m.end(), tok_bytes))
 
     # Avoid false triggers on ordinary lines like `1234567 a b`: require >= 4 tokens
     # OR clear multi-space column spacing typical of `od -c`.
@@ -609,33 +689,42 @@ def _parse_od_c_line(rest: str, *, require_min_tokens: bool) -> bytes | None:
             return None
 
     out = bytearray()
+    cells_covered = 0
     first_end = parsed_tokens[0][1]
     # On BSD/macOS (`   a` -> end=5) and GNU (`  a` -> end=4), leading spaces represent 0x20 bytes.
     if first_end >= 8:
         leading_spaces = (first_end - 4) // 4
         if leading_spaces > 0:
             out.extend(b" " * leading_spaces)
+            cells_covered += leading_spaces
 
-    for idx, (tok_s, tok_e, bval) in enumerate(parsed_tokens):
+    for idx, (tok_s, tok_e, tok_bytes) in enumerate(parsed_tokens):
         if idx > 0:
             prev_e = parsed_tokens[idx - 1][1]
             delta = tok_e - prev_e
+            gap_spaces = 0
             if delta > 4 and delta % 4 == 0:
-                out.extend(b" " * ((delta // 4) - 1))
+                gap_spaces = (delta // 4) - 1
             elif (tok_s - prev_e) >= 5:
-                out.extend(b" " * ((tok_s - prev_e) // 4))
-        out.append(bval)
-    return bytes(out)
+                gap_spaces = (tok_s - prev_e) // 4
+            if gap_spaces > 0:
+                out.extend(b" " * gap_spaces)
+                cells_covered += gap_spaces
+        if tok_bytes:
+            out.extend(tok_bytes)
+        cells_covered += 1
+
+    return (bytes(out), cells_covered)
 
 
 def _classify_dump_line(
     content: str,
     *,
     active_kind: str | None,
-) -> tuple[str, str, bytes, str] | None:
+) -> tuple[str, str, bytes, str, int] | None:
     """Classify a single line as `xxd`, `hexdump`, `od_x1`, `od_o1`, or `od_c`.
 
-    Returns `(kind, offset_str, line_bytes, ascii_preview)` or `None`.
+    Returns `(kind, offset_str, line_bytes, ascii_preview, od_c_cells)` or `None`.
     """
     # 1. `xxd` (`00000000: 736b 2d70 ...  ascii`)
     m_xxd = _XXD_LINE_RE.match(content)
@@ -645,9 +734,9 @@ def _classify_dump_line(
         m_cols = _XXD_HEX_COLS_RE.match(body)
         if m_cols:
             hex_str = m_cols.group(1).replace(" ", "")
-            ascii_col = (m_cols.group(2) or "")
+            ascii_col = m_cols.group(2) or ""
             try:
-                return ("xxd", offset_str, bytes.fromhex(hex_str), ascii_col)
+                return ("xxd", offset_str, bytes.fromhex(hex_str), ascii_col, 0)
             except ValueError:
                 pass
         else:
@@ -666,7 +755,7 @@ def _classify_dump_line(
                 try:
                     raw = bytes.fromhex("".join(hex_parts))
                     ascii_col = " ".join(parts[idx:]).lstrip()
-                    return ("xxd", offset_str, raw, ascii_col)
+                    return ("xxd", offset_str, raw, ascii_col, 0)
                 except ValueError:
                     pass
 
@@ -677,7 +766,7 @@ def _classify_dump_line(
         hex_str = re.sub(r"[ \t]+", "", m_hd.group(2))
         ascii_col = m_hd.group(3)
         try:
-            return ("hexdump", offset_str, bytes.fromhex(hex_str), ascii_col)
+            return ("hexdump", offset_str, bytes.fromhex(hex_str), ascii_col, 0)
         except ValueError:
             pass
 
@@ -690,7 +779,7 @@ def _classify_dump_line(
             toks = rest.split()
             if active_kind == "od_x1" or len(toks) >= 2:
                 try:
-                    return ("od_x1", offset_str, bytes.fromhex("".join(toks)), "")
+                    return ("od_x1", offset_str, bytes.fromhex("".join(toks)), "", 0)
                 except ValueError:
                     pass
         if _OD_O1_BODY_RE.fullmatch(rest):
@@ -698,22 +787,23 @@ def _classify_dump_line(
             if active_kind == "od_o1" or len(toks) >= 2:
                 vals = [int(t, 8) for t in toks]
                 if all(0 <= v <= 255 for v in vals):
-                    return ("od_o1", offset_str, bytes(vals), "")
-        od_c_bytes = _parse_od_c_line(rest, require_min_tokens=(active_kind != "od_c"))
-        if od_c_bytes is not None:
-            return ("od_c", offset_str, od_c_bytes, "")
+                    return ("od_o1", offset_str, bytes(vals), "", 0)
+        od_c_parsed = _parse_od_c_line(rest, require_min_tokens=(active_kind != "od_c"))
+        if od_c_parsed is not None:
+            od_c_bytes, od_c_cells = od_c_parsed
+            return ("od_c", offset_str, od_c_bytes, "", od_c_cells)
 
     return None
 
 
 def _extract_formatted_dump_blocks(
-    text: str,
+    lines: Sequence[tuple[int, int, str]],
     *,
     max_block_bytes: int,
     max_candidates: int,
+    budget: _ScanBudget,
 ) -> list[_CandidateBlock]:
     """Extract consecutive `xxd` / `hexdump -C` / `od -t x1` / `od -t o1` / `od -c` blocks."""
-    lines = [(m.start(), m.start() + len(m.group(0).rstrip("\r\n")), m.group(0).rstrip("\r\n")) for m in _LINE_SPAN_RE.finditer(text)]
     blocks: list[_CandidateBlock] = []
 
     active_kind: str | None = None
@@ -723,19 +813,38 @@ def _extract_formatted_dump_blocks(
     buf = bytearray()
     ascii_parts: list[str] = []
     last_line_bytes: bytes = b""
+    pending_od_c_trailing_spaces: int = 0
+
+    def _flush_pending_od_c_spaces() -> None:
+        nonlocal pending_od_c_trailing_spaces, last_line_bytes
+        if active_kind == "od_c" and pending_od_c_trailing_spaces > 0:
+            pad = b" " * pending_od_c_trailing_spaces
+            if len(buf) < max_block_bytes:
+                buf.extend(pad[: max_block_bytes - len(buf)])
+            last_line_bytes = last_line_bytes + pad
+            pending_od_c_trailing_spaces = 0
 
     def _flush() -> None:
-        nonlocal active_kind, active_start, active_end, active_offset_len, last_line_bytes
-        if active_kind is not None and len(buf) >= 6:
-            blocks.append(
-                _CandidateBlock(
-                    start=active_start,
-                    end=active_end,
-                    encoding=active_kind,
-                    decoded_bytes=bytes(buf[:max_block_bytes]),
-                    ascii_preview="".join(ascii_parts)[:max_block_bytes],
+        nonlocal active_kind, active_start, active_end, active_offset_len
+        nonlocal last_line_bytes, pending_od_c_trailing_spaces
+        if active_kind is not None and len(buf) >= 6 and len(blocks) < max_candidates and budget.can_inspect():
+            raw_bytes = bytes(buf[:max_block_bytes])
+            ascii_joined = "".join(ascii_parts)[:max_block_bytes]
+            budget.record_inspection(len(raw_bytes))
+            if _is_inspectable_payload(
+                raw_bytes,
+                min_printable_ratio=budget.min_printable_ratio,
+                ascii_preview=ascii_joined,
+            ):
+                blocks.append(
+                    _CandidateBlock(
+                        start=active_start,
+                        end=active_end,
+                        encoding=active_kind,
+                        decoded_bytes=raw_bytes,
+                        ascii_preview=ascii_joined,
+                    )
                 )
-            )
         active_kind = None
         active_start = 0
         active_end = 0
@@ -743,9 +852,11 @@ def _extract_formatted_dump_blocks(
         buf.clear()
         ascii_parts.clear()
         last_line_bytes = b""
+        pending_od_c_trailing_spaces = 0
 
-    for line_start, line_end, content in lines:
-        if len(blocks) >= max_candidates:
+    num_lines = len(lines)
+    for line_idx, (line_start, line_end, content) in enumerate(lines):
+        if len(blocks) >= max_candidates or not budget.can_inspect():
             break
         if not content.strip():
             _flush()
@@ -753,24 +864,64 @@ def _extract_formatted_dump_blocks(
 
         if active_kind is not None:
             if _REPEAT_STAR_LINE_RE.fullmatch(content) and last_line_bytes:
+                _flush_pending_od_c_spaces()
                 active_end = line_end
                 if len(buf) < max_block_bytes:
                     buf.extend(last_line_bytes[: max_block_bytes - len(buf)])
                 continue
             m_bare = _BARE_OFFSET_LINE_RE.fullmatch(content)
             if m_bare and active_kind in ("hexdump", "od_x1", "od_o1", "od_c") and len(m_bare.group(1)) == active_offset_len:
+                # An intermediate 16-space `od -c` line has >= 16 trailing spaces and is followed by another `od -c` line.
+                if (
+                    active_kind == "od_c"
+                    and (len(content) - len(content.rstrip(" "))) >= 16
+                    and line_idx + 1 < num_lines
+                ):
+                    nxt_parsed = _classify_dump_line(lines[line_idx + 1][2], active_kind="od_c")
+                    if nxt_parsed is not None and nxt_parsed[0] == "od_c" and set(nxt_parsed[1]) != {"0"}:
+                        _flush_pending_od_c_spaces()
+                        space_line = b" " * 16
+                        active_end = line_end
+                        last_line_bytes = space_line
+                        if len(buf) < max_block_bytes:
+                            buf.extend(space_line[: max_block_bytes - len(buf)])
+                        continue
                 active_end = line_end
                 _flush()
                 continue
+
+        # Support starting an `od -c` block on an all-space line followed immediately by an `od -c` line.
+        if active_kind is None:
+            m_bare_start = _BARE_OFFSET_LINE_RE.fullmatch(content)
+            if (
+                m_bare_start
+                and (len(content) - len(content.rstrip(" "))) >= 16
+                and line_idx + 1 < num_lines
+            ):
+                nxt_parsed = _classify_dump_line(lines[line_idx + 1][2], active_kind="od_c")
+                if nxt_parsed is not None and nxt_parsed[0] == "od_c" and set(nxt_parsed[1]) != {"0"}:
+                    active_kind = "od_c"
+                    active_start = line_start
+                    active_end = line_end
+                    active_offset_len = len(m_bare_start.group(1))
+                    space_line = b" " * 16
+                    last_line_bytes = space_line
+                    buf.extend(space_line[:max_block_bytes])
+                    pending_od_c_trailing_spaces = 0
+                    continue
 
         parsed = _classify_dump_line(content, active_kind=active_kind)
         if parsed is None:
             _flush()
             continue
 
-        kind, offset_str, line_bytes, ascii_col = parsed
+        kind, offset_str, line_bytes, ascii_col, od_c_cells = parsed
         if active_kind is not None and kind != active_kind:
             _flush()
+
+        if active_kind == "od_c":
+            # Previous `od -c` line is confirmed non-final; restore any trailing 0x20 cells up to 16.
+            _flush_pending_od_c_spaces()
 
         if active_kind is None:
             active_kind = kind
@@ -782,6 +933,10 @@ def _extract_formatted_dump_blocks(
             buf.extend(line_bytes[: max_block_bytes - len(buf)])
         if ascii_col:
             ascii_parts.append(ascii_col)
+        if kind == "od_c":
+            pending_od_c_trailing_spaces = max(0, 16 - od_c_cells) if 0 < od_c_cells < 16 else 0
+        else:
+            pending_od_c_trailing_spaces = 0
 
     _flush()
     return blocks[:max_candidates]
@@ -792,13 +947,14 @@ def _extract_delimited_byte_array_blocks(
     *,
     max_block_bytes: int,
     max_candidates: int,
+    budget: _ScanBudget,
 ) -> list[_CandidateBlock]:
-    """O(N) extraction of `>= 8` hex (`47 49 ...`, `0x47, ...`), `\\xNN`, and decimal (`0..255`) arrays."""
+    """Single-pass streaming O(N) extraction of `>= 8` hex, `0x`-hex, `\\xNN`, and decimal byte arrays."""
     blocks: list[_CandidateBlock] = []
 
     # 1. Contiguous `\xNN` escaped byte runs (`>= 8` bytes).
     for m in _ESCAPED_HEX_RUN_RE.finditer(text):
-        if len(blocks) >= max_candidates:
+        if len(blocks) >= max_candidates or not budget.can_inspect():
             return blocks
         raw = m.group(0)
         hex_digits = raw.replace("\\x", "")[: max_block_bytes * 2]
@@ -809,82 +965,93 @@ def _extract_delimited_byte_array_blocks(
         except ValueError:
             continue
         if len(decoded) >= 8:
-            blocks.append(_CandidateBlock(m.start(), m.end(), "hex_bytes", decoded))
+            budget.record_inspection(len(decoded))
+            if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                blocks.append(_CandidateBlock(m.start(), m.end(), "hex_bytes", decoded))
 
-    # 2. Single O(N) pass over whitespace/comma-separated tokens.
-    tokens = list(_ARRAY_TOKEN_RE.finditer(text))
-    n = len(tokens)
-    if n < 8:
-        return blocks
+    # 2. Single streaming pass tracking `hex_0x`, `hex_plain`, and `decimal` runs concurrently.
+    #    Each entry stores `[start, end, count, bytearray]`.
+    run_starts = [0, 0, 0]
+    run_ends = [0, 0, 0]
+    run_counts = [0, 0, 0]
+    run_bufs = [bytearray(), bytearray(), bytearray()]
+    run_encodings = ("hex_bytes", "hex_bytes", "decimal_bytes")
 
-    def _scan_runs(kind: str) -> None:
-        i = 0
-        while i < n and len(blocks) < max_candidates:
-            tok_s = tokens[i].group(0)
-            if kind == "hex_0x":
-                ok = bool(_HEX_0X_BYTE_RE.fullmatch(tok_s))
-            elif kind == "hex_plain":
-                ok = bool(_HEX_2_BYTE_RE.fullmatch(tok_s))
-            else:
-                ok = bool(_DEC_BYTE_RE.fullmatch(tok_s))
-            if not ok:
-                i += 1
-                continue
+    def _flush_run(kind_idx: int) -> None:
+        if run_counts[kind_idx] >= 8 and len(blocks) < max_candidates and budget.can_inspect():
+            decoded = bytes(run_bufs[kind_idx])
+            budget.record_inspection(len(decoded))
+            if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                blocks.append(
+                    _CandidateBlock(
+                        run_starts[kind_idx],
+                        run_ends[kind_idx],
+                        run_encodings[kind_idx],
+                        decoded,
+                    )
+                )
+        run_counts[kind_idx] = 0
+        run_bufs[kind_idx].clear()
 
-            j = i + 1
-            while j < n:
-                gap = text[tokens[j - 1].end() : tokens[j].start()]
-                if not _VALID_ARRAY_GAP_RE.fullmatch(gap):
-                    break
-                nxt = tokens[j].group(0)
-                if kind == "hex_0x":
-                    nxt_ok = bool(_HEX_0X_BYTE_RE.fullmatch(nxt))
-                elif kind == "hex_plain":
-                    nxt_ok = bool(_HEX_2_BYTE_RE.fullmatch(nxt))
-                else:
-                    nxt_ok = bool(_DEC_BYTE_RE.fullmatch(nxt))
-                if not nxt_ok:
-                    break
-                j += 1
+    prev_end: int | None = None
+    for m in _ARRAY_TOKEN_RE.finditer(text):
+        if len(blocks) >= max_candidates or not budget.can_inspect():
+            break
+        tok_s = m.group(0)
+        tok_start = m.start()
+        tok_end = m.end()
 
-            run_len = j - i
-            if run_len >= 8:
-                start_pos = tokens[i].start()
-                end_pos = tokens[j - 1].end()
-                limit = min(run_len, max_block_bytes)
-                if kind == "hex_0x":
-                    decoded = bytes(int(tokens[k].group(0)[2:], 16) for k in range(i, i + limit))
-                    enc = "hex_bytes"
-                elif kind == "hex_plain":
-                    decoded = bytes(int(tokens[k].group(0), 16) for k in range(i, i + limit))
-                    enc = "hex_bytes"
-                else:
-                    decoded = bytes(int(tokens[k].group(0), 10) for k in range(i, i + limit))
-                    enc = "decimal_bytes"
-                blocks.append(_CandidateBlock(start_pos, end_pos, enc, decoded))
-            i = j
+        if prev_end is not None:
+            gap = text[prev_end:tok_start]
+            if not _VALID_ARRAY_GAP_RE.fullmatch(gap):
+                _flush_run(0)
+                _flush_run(1)
+                _flush_run(2)
 
-    _scan_runs("hex_0x")
-    _scan_runs("hex_plain")
-    _scan_runs("decimal")
+        # Classify token for all 3 byte-array representations in one pass.
+        vals: tuple[int | None, int | None, int | None] = (
+            int(tok_s[2:], 16) if _HEX_0X_BYTE_RE.fullmatch(tok_s) else None,
+            int(tok_s, 16) if _HEX_2_BYTE_RE.fullmatch(tok_s) else None,
+            int(tok_s, 10) if _DEC_BYTE_RE.fullmatch(tok_s) else None,
+        )
+        for kind_idx, byte_val in enumerate(vals):
+            if byte_val is not None:
+                if run_counts[kind_idx] == 0:
+                    run_starts[kind_idx] = tok_start
+                run_ends[kind_idx] = tok_end
+                run_counts[kind_idx] += 1
+                if len(run_bufs[kind_idx]) < max_block_bytes:
+                    run_bufs[kind_idx].append(byte_val)
+            elif run_counts[kind_idx] > 0:
+                _flush_run(kind_idx)
+
+        prev_end = tok_end
+
+    _flush_run(0)
+    _flush_run(1)
+    _flush_run(2)
     return blocks[:max_candidates]
 
 
 def _extract_plain_hex_blocks(
     text: str,
     *,
+    lines: Sequence[tuple[int, int, str]],
+    has_known_pii: bool,
     max_block_bytes: int,
     max_candidates: int,
-) -> list[_CandidateBlock]:
-    """Extract continuous and line-wrapped plain hex runs (`>= 32` even hex digits, optional `0x`)."""
+    budget: _ScanBudget,
+) -> tuple[list[_CandidateBlock], set[tuple[int, int]]]:
+    """Extract continuous & line-wrapped plain hex runs (`>= 12` with known PII, `>= 18` always)."""
     blocks: list[_CandidateBlock] = []
     seen_spans: set[tuple[int, int]] = set()
+    plain_hex_spans: set[tuple[int, int]] = set()
+    min_hex_chars = 12 if has_known_pii else 18
 
     # 1. Line-wrapped hex (`xxd -p` wraps at 60 hex chars/line).
-    lines = [(m.start(), m.start() + len(m.group(0).rstrip("\r\n")), m.group(0).rstrip("\r\n")) for m in _LINE_SPAN_RE.finditer(text)]
     idx = 0
     num_lines = len(lines)
-    while idx < num_lines and len(blocks) < max_candidates:
+    while idx < num_lines and len(blocks) < max_candidates and budget.can_inspect():
         s0, e0, c0 = lines[idx]
         if not _HEX_LINE_RE.fullmatch(c0):
             idx += 1
@@ -894,46 +1061,74 @@ def _extract_plain_hex_blocks(
         trail_ws = len(c0) - len(c0.rstrip(" \t"))
         has_0x = stripped0.startswith(("0x", "0X"))
         hex0 = stripped0[2:] if has_0x else stripped0
-        first_width = len(hex0)
+        line0_span = (s0 + lead_ws, e0 - trail_ws)
+        if len(hex0) >= min_hex_chars and len(hex0) % 2 == 0:
+            plain_hex_spans.add(line0_span)
 
+        # Reject random binary digest lines (e.g. SHA-256) in O(1) before greedy multi-line merge.
+        if len(hex0) >= 16 and len(hex0) % 2 == 0:
+            try:
+                raw0 = bytes.fromhex(hex0[: max_block_bytes * 2])
+            except ValueError:
+                idx += 1
+                continue
+            budget.record_inspection(len(raw0))
+            if not _looks_like_text_or_utf16_prefix(raw0):
+                if _inspect_binary_embedded_hard_secrets(raw0) is None:
+                    seen_spans.add(line0_span)
+                idx += 1
+                continue
+
+        first_width = len(hex0)
         parts = [hex0]
-        block_start = s0 + lead_ws
-        block_end = e0 - trail_ws
+        total_hex_chars = len(hex0)
+        block_start = line0_span[0]
+        block_end = line0_span[1]
         j = idx + 1
-        while j < num_lines:
+        while j < num_lines and total_hex_chars < max_block_bytes * 2:
             _sj, ej, cj = lines[j]
             if not _HEX_CONT_LINE_RE.fullmatch(cj):
                 break
             st_j = cj.strip()
             parts.append(st_j)
+            total_hex_chars += len(st_j)
             block_end = ej - (len(cj) - len(cj.rstrip(" \t")))
             j += 1
             if len(st_j) < first_width:
                 break
 
+        accepted = False
+        advance_one_anyway = False
         if len(parts) >= 2:
             joined = "".join(parts)
-            if len(joined) >= 32 and len(joined) % 2 == 0:
+            if len(joined) >= min_hex_chars and len(joined) % 2 == 0:
                 capped = joined[: max_block_bytes * 2]
                 try:
                     decoded = bytes.fromhex(capped)
                 except ValueError:
                     decoded = b""
                 if decoded:
-                    seen_spans.add((block_start, block_end))
-                    blocks.append(_CandidateBlock(block_start, block_end, "hex", decoded))
-        idx = j
+                    budget.record_inspection(len(decoded))
+                    if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                        seen_spans.add((block_start, block_end))
+                        plain_hex_spans.add((block_start, block_end))
+                        blocks.append(_CandidateBlock(block_start, block_end, "hex", decoded))
+                        accepted = True
+                        if len(parts[0]) != len(parts[1]) and _has_nonprintable_edge_bytes(decoded):
+                            advance_one_anyway = True
+        idx = (idx + 1) if (not accepted or advance_one_anyway) else j
 
-    # 2. Single-line contiguous hex runs (`>= 32` even hex digits, optional `0x`).
+    # 2. Single-line contiguous hex runs (`>= 12` with known PII, `>= 18` always; optional `0x`).
     for m in _INLINE_HEX_RE.finditer(text):
-        if len(blocks) >= max_candidates:
+        if len(blocks) >= max_candidates or not budget.can_inspect():
             break
-        span = (m.start(), m.end())
-        if span in seen_spans:
-            continue
         raw = m.group(0)
         hex_str = raw[2:] if raw.startswith(("0x", "0X")) else raw
-        if len(hex_str) < 32 or len(hex_str) % 2 != 0:
+        if len(hex_str) < min_hex_chars or len(hex_str) % 2 != 0:
+            continue
+        span = (m.start(), m.end())
+        plain_hex_spans.add(span)
+        if span in seen_spans:
             continue
         capped = hex_str[: max_block_bytes * 2]
         try:
@@ -941,10 +1136,12 @@ def _extract_plain_hex_blocks(
         except ValueError:
             continue
         if decoded:
-            seen_spans.add(span)
-            blocks.append(_CandidateBlock(span[0], span[1], "hex", decoded))
+            budget.record_inspection(len(decoded))
+            if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                seen_spans.add(span)
+                blocks.append(_CandidateBlock(span[0], span[1], "hex", decoded))
 
-    return blocks[:max_candidates]
+    return blocks[:max_candidates], plain_hex_spans
 
 
 def _decode_base64_str(raw: str, *, urlsafe: bool, max_block_bytes: int) -> bytes | None:
@@ -968,19 +1165,102 @@ def _decode_base64_str(raw: str, *, urlsafe: bool, max_block_bytes: int) -> byte
     return decoded[:max_block_bytes] if decoded else None
 
 
+def _is_plausible_b64_token(raw: str, *, is_url: bool, has_known_pii: bool) -> bool:
+    """Fast length, alphabet, and single-case alpha-word guard before Base64 decoding."""
+    min_len = 8 if has_known_pii else 12
+    if len(raw) < min_len:
+        return False
+    if is_url and ("-" not in raw and "_" not in raw):
+        return False
+    # Reject pure single-case or Title-case English/Dutch words when unpadded.
+    if not raw.endswith("=") and raw.isalpha() and (raw.islower() or raw.isupper() or raw.istitle()):
+        return False
+    if len(raw.rstrip("=")) % 4 == 1:
+        return False
+    return True
+
+
+def _iter_delimited_b64_subspans(
+    raw: str,
+    base_start: int,
+    *,
+    is_url: bool,
+    has_known_pii: bool,
+) -> Iterator[tuple[int, int, str]]:
+    """Yield delimiter-aligned `(abs_start, abs_end, sub_raw)` slices for URL/delimiter-prefixed Base64.
+
+    Handles URL paths (`exfil/<b64>`, `<b64>/done`, `exfil/<b64_with_slash>/done`),
+    `+`-prefixed/suffixed tokens (`hello+<b64>`), and Base64URL identifier prefixes
+    (`id_<b64url>`, `x-<b64url>`), preserving exact 4-char Base64 alignment.
+    """
+    delims = ("-", "_") if is_url else ("/", "+")
+    delim_positions = [i for i, ch in enumerate(raw) if ch in delims]
+    if not delim_positions:
+        return
+
+    raw_len = len(raw)
+    seen: set[tuple[int, int]] = {(0, raw_len)}
+
+    def _emit(s: int, e: int) -> tuple[int, int, str] | None:
+        if (s, e) in seen or e <= s:
+            return None
+        seen.add((s, e))
+        sub = raw[s:e]
+        if not _is_plausible_b64_token(sub, is_url=is_url, has_known_pii=has_known_pii):
+            return None
+        return (base_start + s, base_start + e, sub)
+
+    # 1. Individual segments between consecutive delimiters (fast path for `/<b64>/done`, `hello+<b64>`).
+    prev = 0
+    for pos in delim_positions[:64]:
+        item = _emit(prev, pos)
+        if item is not None:
+            yield item
+        prev = pos + 1
+    if len(delim_positions) <= 64:
+        item = _emit(prev, raw_len)
+        if item is not None:
+            yield item
+
+    # 2. Delimiter-bounded multi-segment slices (catches `<b64>` containing internal `/` or `+`
+    #    or `<b64url>` containing internal `-` or `_`, e.g. `id_<b64url>`, `exfil/<b64_with_slash>`).
+    if len(delim_positions) <= 16:
+        starts = [0] + [p + 1 for p in delim_positions]
+        ends = list(delim_positions) + [raw_len]
+        for s in starts:
+            for e in ends:
+                if e > s:
+                    item = _emit(s, e)
+                    if item is not None:
+                        yield item
+    else:
+        for p in delim_positions[:8]:
+            item = _emit(p + 1, raw_len)
+            if item is not None:
+                yield item
+        for p in delim_positions[-8:]:
+            item = _emit(0, p)
+            if item is not None:
+                yield item
+
+
 def _extract_base64_blocks(
     text: str,
     *,
+    lines: Sequence[tuple[int, int, str]],
     has_known_pii: bool,
     max_block_bytes: int,
     max_candidates: int,
+    budget: _ScanBudget,
+    skip_spans: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset(),
 ) -> list[_CandidateBlock]:
     """Extract line-wrapped and inline Base64 / Base64URL candidate blocks."""
     blocks: list[_CandidateBlock] = []
     seen_spans: set[tuple[int, int]] = set()
+    max_enc_chars = ((max_block_bytes + 2) // 3) * 4 + 4
+    min_wrapped_chars = 12 if has_known_pii else 16
 
-    # 1. Line-wrapped Base64 / Base64URL (e.g., 64- or 76-char PEM/CLI wrapped blocks).
-    lines = [(m.start(), m.start() + len(m.group(0).rstrip("\r\n")), m.group(0).rstrip("\r\n")) for m in _LINE_SPAN_RE.finditer(text)]
+    # 1. Line-wrapped Base64 / Base64URL (including optional `data:<mime>;base64,` on line 0).
     num_lines = len(lines)
 
     def _scan_wrapped(is_url: bool) -> None:
@@ -988,25 +1268,56 @@ def _extract_base64_blocks(
         cont_re = _B64_URL_CONT_RE if is_url else _B64_STD_CONT_RE
         enc_name = "base64url" if is_url else "base64"
         idx = 0
-        while idx < num_lines and len(blocks) < max_candidates:
+        while idx < num_lines and len(blocks) < max_candidates and budget.can_inspect():
             s0, e0, c0 = lines[idx]
-            if not line_re.fullmatch(c0):
-                idx += 1
-                continue
-            st0 = c0.strip()
-            if st0.endswith("="):
-                idx += 1
-                continue
+            has_data_prefix = False
+            st0 = ""
+            block_start = s0
+            block_end = e0
+            if not is_url:
+                m_data = _DATA_URI_B64_PREFIX_RE.search(c0)
+                if m_data:
+                    rest0 = c0[m_data.end() :]
+                    if rest0 and _B64_STD_CONT_RE.fullmatch(rest0):
+                        st0 = rest0.strip()
+                        if st0 and not st0.endswith("="):
+                            has_data_prefix = True
+                            lead_after = len(rest0) - len(rest0.lstrip(" \t"))
+                            trail_ws = len(rest0) - len(rest0.rstrip(" \t"))
+                            block_start = s0 + m_data.end() + lead_after
+                            block_end = e0 - trail_ws
+            if not has_data_prefix:
+                if not line_re.fullmatch(c0):
+                    idx += 1
+                    continue
+                st0 = c0.strip()
+                if st0.endswith("="):
+                    idx += 1
+                    continue
+                lead_ws = len(c0) - len(c0.lstrip(" \t"))
+                trail_ws = len(c0) - len(c0.rstrip(" \t"))
+                block_start = s0 + lead_ws
+                block_end = e0 - trail_ws
+                if (block_start, block_end) in skip_spans:
+                    idx += 1
+                    continue
+                # Fast O(1) prefix rejection for 4-char-aligned random binary/header lines.
+                if len(st0) % 4 == 0:
+                    dec0 = _decode_base64_str(st0, urlsafe=is_url, max_block_bytes=max_block_bytes)
+                    if dec0 is None:
+                        idx += 1
+                        continue
+                    budget.record_inspection(len(dec0))
+                    if not _looks_like_text_or_utf16_prefix(dec0):
+                        idx += 1
+                        continue
+
             first_width = len(st0)
-            lead_ws = len(c0) - len(c0.lstrip(" \t"))
-            trail_ws = len(c0) - len(c0.rstrip(" \t"))
-            block_start = s0 + lead_ws
-            block_end = e0 - trail_ws
             parts = [st0]
-            line_ends = [block_end]
+            total_chars = len(st0)
 
             j = idx + 1
-            while j < num_lines:
+            while j < num_lines and total_chars < max_enc_chars:
                 _sj, ej, cj = lines[j]
                 if not cont_re.fullmatch(cj):
                     break
@@ -1015,66 +1326,303 @@ def _extract_base64_blocks(
                 if (
                     _PLAIN_PROSE_WORD_RE.fullmatch(st_j)
                     and len(st_j) < first_width
-                    and (sum(len(p) for p in parts) % 4 == 0)
+                    and (total_chars % 4 == 0)
                 ):
                     break
+                if has_data_prefix and len(parts) == 1 and len(st_j) > first_width:
+                    # `data:<mime>;base64,` wrapped at fixed column width leaves line 0 shorter than line 1.
+                    first_width = len(st_j)
                 parts.append(st_j)
-                cur_end = ej - (len(cj) - len(cj.rstrip(" \t")))
-                line_ends.append(cur_end)
-                block_end = cur_end
+                total_chars += len(st_j)
+                block_end = ej - (len(cj) - len(cj.rstrip(" \t")))
                 j += 1
                 if st_j.endswith("=") or len(st_j) < first_width:
                     break
 
+            accepted = False
+            advance_one_anyway = False
             if len(parts) >= 2:
                 joined = "".join(parts)
-                if len(joined) >= 20:
-                    # Only treat as base64url if it actually uses `-` or `_`; otherwise standard base64 covers it.
-                    if not is_url or ("-" in joined or "_" in joined):
-                        decoded = _decode_base64_str(
-                            joined,
-                            urlsafe=is_url,
-                            max_block_bytes=max_block_bytes,
-                        )
-                        if decoded and (block_start, block_end) not in seen_spans:
-                            seen_spans.add((block_start, block_end))
-                            blocks.append(_CandidateBlock(block_start, block_end, enc_name, decoded))
-            idx = j
+                if len(joined) >= min_wrapped_chars and (not is_url or ("-" in joined or "_" in joined)):
+                    decoded = _decode_base64_str(
+                        joined,
+                        urlsafe=is_url,
+                        max_block_bytes=max_block_bytes,
+                    )
+                    if decoded:
+                        budget.record_inspection(len(decoded))
+                        if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                            if (block_start, block_end) not in seen_spans:
+                                seen_spans.add((block_start, block_end))
+                                blocks.append(_CandidateBlock(block_start, block_end, enc_name, decoded))
+                            accepted = True
+                            if (
+                                not has_data_prefix
+                                and len(parts) >= 3
+                                and len(parts[0]) != len(parts[1])
+                                and _has_nonprintable_edge_bytes(decoded)
+                            ):
+                                advance_one_anyway = True
+            idx = (idx + 1) if (not accepted or advance_one_anyway) else j
 
     _scan_wrapped(is_url=False)
     _scan_wrapped(is_url=True)
 
-    # 2. Inline single-line Base64 / Base64URL tokens.
+    # 2. Inline single-line Base64 / Base64URL tokens (with delimiter sub-segment retry).
     def _scan_inline(is_url: bool) -> None:
         pat = _INLINE_B64_URL_RE if is_url else _INLINE_B64_STD_RE
+        enc_name = "base64url" if is_url else "base64"
+        delims = ("-", "_") if is_url else ("/", "+")
+
+        def _emit_delimited_subsegments(raw_tok: str, base_start: int) -> None:
+            for sub_s, sub_e, sub_raw in _iter_delimited_b64_subspans(
+                raw_tok,
+                base_start,
+                is_url=is_url,
+                has_known_pii=has_known_pii,
+            ):
+                if len(blocks) >= max_candidates or not budget.can_inspect():
+                    break
+                sub_span = (sub_s, sub_e)
+                if sub_span in seen_spans or sub_span in skip_spans:
+                    continue
+                sub_dec = _decode_base64_str(
+                    sub_raw,
+                    urlsafe=is_url,
+                    max_block_bytes=max_block_bytes,
+                )
+                if not sub_dec:
+                    continue
+                budget.record_inspection(len(sub_dec))
+                if _is_inspectable_payload(sub_dec, min_printable_ratio=budget.min_printable_ratio):
+                    seen_spans.add(sub_span)
+                    blocks.append(_CandidateBlock(sub_s, sub_e, enc_name, sub_dec))
+
         for m in pat.finditer(text):
-            if len(blocks) >= max_candidates:
+            if len(blocks) >= max_candidates or not budget.can_inspect():
                 break
             raw = m.group(0)
             span = (m.start(), m.end())
-            if span in seen_spans:
+            if span in seen_spans or span in skip_spans:
                 continue
-            if is_url and ("-" not in raw and "_" not in raw):
-                continue
-            if len(raw) < 20:
-                if not raw.endswith("="):
-                    if not has_known_pii:
+            has_delims = any(d in raw for d in delims)
+            if _is_plausible_b64_token(raw, is_url=is_url, has_known_pii=has_known_pii):
+                decoded = _decode_base64_str(raw, urlsafe=is_url, max_block_bytes=max_block_bytes)
+                if decoded:
+                    budget.record_inspection(len(decoded))
+                    if _is_inspectable_payload(decoded, min_printable_ratio=budget.min_printable_ratio):
+                        seen_spans.add(span)
+                        blocks.append(_CandidateBlock(span[0], span[1], enc_name, decoded))
+                        if has_delims and _has_nonprintable_edge_bytes(decoded):
+                            _emit_delimited_subsegments(raw, span[0])
                         continue
-                    if raw.isalpha() and (raw.islower() or raw.isupper() or raw.istitle()):
-                        continue
-            # Skip obvious single-case pure alphabetic English words/identifiers when unpadded.
-            if not raw.endswith("=") and raw.isalpha() and (raw.islower() or raw.isupper()):
-                continue
-            decoded = _decode_base64_str(raw, urlsafe=is_url, max_block_bytes=max_block_bytes)
-            if decoded:
-                enc_name = "base64url" if is_url else "base64"
-                seen_spans.add(span)
-                blocks.append(_CandidateBlock(span[0], span[1], enc_name, decoded))
+            if has_delims:
+                _emit_delimited_subsegments(raw, span[0])
 
     _scan_inline(is_url=False)
     _scan_inline(is_url=True)
 
     return blocks[:max_candidates]
+
+
+# ---------------------------------------------------------------------------
+# Percent-encoded URL component scanning (balanced-paren aware, exact spans)
+# ---------------------------------------------------------------------------
+
+
+def _iter_balanced_url_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    """Yield `(start, end, url_str)` with balanced `()` / `[]` tracking for Markdown links."""
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _URL_START_RE.search(text, pos)
+        if not m:
+            break
+        start = m.start()
+        i = m.end()
+        paren_depth = 0
+        bracket_depth = 0
+        while i < n:
+            ch = text[i]
+            if ch.isspace() or ch in _URL_STOP_CHARS:
+                break
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                if bracket_depth == 0:
+                    break
+                bracket_depth -= 1
+            i += 1
+        end = i
+        while end > m.end() and text[end - 1] in ".,;:!?":
+            end -= 1
+        if end > m.end():
+            yield start, end, text[start:end]
+        pos = max(end, m.end())
+
+
+def _iter_raw_query_param_spans(blob: str, blob_offset: int) -> Iterator[tuple[str, str, int, int]]:
+    """Yield `(raw_key, raw_val, val_start, val_end)` preserving exact offsets in raw URL text."""
+    pos = 0
+    n = len(blob)
+    while pos < n:
+        amp = blob.find("&", pos)
+        semi = blob.find(";", pos)
+        if amp == -1 and semi == -1:
+            end = n
+        elif amp == -1:
+            end = semi
+        elif semi == -1:
+            end = amp
+        else:
+            end = min(amp, semi)
+        seg = blob[pos:end]
+        eq = seg.find("=")
+        if eq != -1:
+            raw_k = seg[:eq]
+            raw_v = seg[eq + 1 :]
+            if raw_v:
+                yield raw_k, raw_v, blob_offset + pos + eq + 1, blob_offset + end
+        pos = end + 1
+
+
+def _unquote_deep(value: str, *, passes: int = 2) -> str:
+    cur = value
+    for _ in range(passes):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _scan_percent_encoded_urls(
+    text: str,
+    *,
+    depth: int,
+    budget: _ScanBudget,
+    validators: frozenset[str],
+    compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+) -> list[EncodedSecretHit]:
+    """Inspect percent-decoded URL query, fragment, and path segments for encoded secrets."""
+    hits: list[EncodedSecretHit] = []
+
+    def _scan_component(
+        raw_comp: str,
+        abs_start: int,
+        abs_end: int,
+        *,
+        allow_plus_as_space: bool,
+    ) -> bool:
+        if "%" not in raw_comp or not budget.can_evaluate():
+            return False
+        variants: list[str] = []
+        dec_keep_plus = _unquote_deep(raw_comp)
+        if dec_keep_plus != raw_comp:
+            variants.append(dec_keep_plus)
+        if allow_plus_as_space and "+" in raw_comp:
+            dec_plus = _unquote_deep(urllib.parse.unquote_plus(raw_comp))
+            if dec_plus != raw_comp and dec_plus not in variants:
+                variants.append(dec_plus)
+        for dec_val in variants:
+            sub_hits = _scan_recursive(
+                dec_val,
+                depth=depth,
+                budget=budget,
+                validators=validators,
+                compiled_known_pii=compiled_known_pii,
+                allow_url_unquote=False,
+            )
+            if sub_hits:
+                hard = [h for h in sub_hits if h.is_hard_secret]
+                chosen = hard[0] if hard else sub_hits[0]
+                hits.append(
+                    EncodedSecretHit(
+                        start=abs_start,
+                        end=abs_end,
+                        encoding=chosen.encoding,
+                        encoded_length=(abs_end - abs_start),
+                        decoded_length=chosen.decoded_length,
+                        depth=chosen.depth,
+                        matched_category=chosen.matched_category,
+                        label="SECRET" if chosen.is_hard_secret else chosen.label,
+                        is_hard_secret=chosen.is_hard_secret,
+                    )
+                )
+                return True
+        return False
+
+    for url_start, _url_end, url_str in _iter_balanced_url_spans(text):
+        if "%" not in url_str or not budget.can_evaluate():
+            continue
+        hash_idx = url_str.find("#")
+        before_frag = url_str if hash_idx == -1 else url_str[:hash_idx]
+        frag_str = "" if hash_idx == -1 else url_str[hash_idx + 1 :]
+        q_idx = before_frag.find("?")
+        base_str = before_frag if q_idx == -1 else before_frag[:q_idx]
+        query_str = "" if q_idx == -1 else before_frag[q_idx + 1 :]
+
+        # 1. Query parameter values (`?q=<percent-encoded-b64>`).
+        if query_str and "%" in query_str:
+            for _raw_k, raw_v, v_start, v_end in _iter_raw_query_param_spans(query_str, q_idx + 1):
+                _scan_component(
+                    raw_v,
+                    url_start + v_start,
+                    url_start + v_end,
+                    allow_plus_as_space=True,
+                )
+
+        # 2. Fragment parameters and whole fragment (`#q=...`, `#/route?q=...`, `#<blob>`).
+        if frag_str and "%" in frag_str:
+            frag_offset = hash_idx + 1
+            sub_blobs: list[tuple[str, int]] = [(frag_str, frag_offset)]
+            sub_q = frag_str.find("?")
+            if sub_q != -1:
+                sub_blobs.append((frag_str[sub_q + 1 :], frag_offset + sub_q + 1))
+            frag_param_hit = False
+            for sub_blob, sub_off in sub_blobs:
+                if "=" in sub_blob and "%" in sub_blob:
+                    for _raw_k, raw_v, v_start, v_end in _iter_raw_query_param_spans(sub_blob, sub_off):
+                        if _scan_component(
+                            raw_v,
+                            url_start + v_start,
+                            url_start + v_end,
+                            allow_plus_as_space=True,
+                        ):
+                            frag_param_hit = True
+            if not frag_param_hit:
+                _scan_component(
+                    frag_str,
+                    url_start + frag_offset,
+                    url_start + len(url_str),
+                    allow_plus_as_space=True,
+                )
+
+        # 3. Path segments (`/exfil/<percent-encoded-b64>/done`).
+        scheme_end = base_str.find("://")
+        path_start = base_str.find("/", scheme_end + 3) if scheme_end != -1 else -1
+        if path_start != -1 and "%" in base_str[path_start:]:
+            seg_pos = path_start + 1
+            while seg_pos < len(base_str):
+                next_slash = base_str.find("/", seg_pos)
+                seg_end = len(base_str) if next_slash == -1 else next_slash
+                raw_seg = base_str[seg_pos:seg_end]
+                if raw_seg and "%" in raw_seg:
+                    _scan_component(
+                        raw_seg,
+                        url_start + seg_pos,
+                        url_start + seg_end,
+                        allow_plus_as_space=False,
+                    )
+                seg_pos = seg_end + 1
+
+    return hits
 
 
 # ---------------------------------------------------------------------------
@@ -1121,6 +1669,12 @@ def _evaluate_candidate_payload(
                 hard_nested = [h for h in nested if h.is_hard_secret]
                 chosen = hard_nested[0] if hard_nested else nested[0]
                 return (chosen.matched_category, chosen.label, chosen.is_hard_secret, chosen.depth)
+    else:
+        # P2-1: Binary blob failed `min_printable_ratio` — scan printable ASCII & UTF-16LE/BE
+        # runs (`len >= 16`) against ultra-low-FP Hard-Floor PEM/provider-token patterns only.
+        bin_hit = _inspect_binary_embedded_hard_secrets(raw_bytes)
+        if bin_hit is not None:
+            return (bin_hit[0], bin_hit[1], bin_hit[2], depth)
 
     # Fallback: if a formatted dump included a stripped ASCII preview column that wasn't
     # already caught via the hex bytes (e.g. partial dump lines), inspect stitched ASCII safely.
@@ -1164,20 +1718,30 @@ def _scan_recursive(
     budget: _ScanBudget,
     validators: frozenset[str],
     compiled_known_pii: Sequence[tuple[str, str, str, re.Pattern[str]]],
+    allow_url_unquote: bool = True,
 ) -> list[EncodedSecretHit]:
-    if not text or len(text) < 12 or not budget.can_evaluate():
+    has_known_pii = bool(compiled_known_pii)
+    min_text_len = 8 if has_known_pii else 12
+    if not text or len(text) < min_text_len or not budget.can_evaluate():
         return []
 
-    has_known_pii = bool(compiled_known_pii)
     remaining_cands = max(1, budget.max_candidate_blocks - budget.candidates_evaluated)
     per_extractor_cap = remaining_cands
+
+    # S3: Precompute line spans once per `_scan_recursive` invocation.
+    lines: list[tuple[int, int, str]] = [
+        (m.start(), m.start() + len(raw_line), raw_line)
+        for m in _LINE_SPAN_RE.finditer(text)
+        for raw_line in (m.group(0).rstrip("\r\n"),)
+    ]
 
     candidates: list[_CandidateBlock] = []
     candidates.extend(
         _extract_formatted_dump_blocks(
-            text,
+            lines,
             max_block_bytes=budget.max_block_decoded_bytes,
             max_candidates=per_extractor_cap,
+            budget=budget,
         )
     )
     candidates.extend(
@@ -1185,81 +1749,192 @@ def _scan_recursive(
             text,
             max_block_bytes=budget.max_block_decoded_bytes,
             max_candidates=per_extractor_cap,
+            budget=budget,
         )
     )
-    candidates.extend(
-        _extract_plain_hex_blocks(
-            text,
-            max_block_bytes=budget.max_block_decoded_bytes,
-            max_candidates=per_extractor_cap,
-        )
+    hex_blocks, plain_hex_spans = _extract_plain_hex_blocks(
+        text,
+        lines=lines,
+        has_known_pii=has_known_pii,
+        max_block_bytes=budget.max_block_decoded_bytes,
+        max_candidates=per_extractor_cap,
+        budget=budget,
     )
+    candidates.extend(hex_blocks)
     candidates.extend(
         _extract_base64_blocks(
             text,
+            lines=lines,
             has_known_pii=has_known_pii,
             max_block_bytes=budget.max_block_decoded_bytes,
             max_candidates=per_extractor_cap,
+            budget=budget,
+            skip_spans=plain_hex_spans,
         )
     )
 
-    if not candidates:
-        return []
-
-    # Sort longest blocks first so full multi-line dumps/wrapped blocks are evaluated
-    # and accepted before any shorter inner line fragments.
-    candidates.sort(key=lambda c: (-(c.end - c.start), c.start))
-
     hits: list[EncodedSecretHit] = []
-    accepted_hard_ranges: list[tuple[int, int]] = []
-    seen_eval: set[tuple[int, int, str]] = set()
 
-    for cand in candidates:
-        if not budget.can_evaluate():
-            break
-        key = (cand.start, cand.end, cand.encoding)
-        if key in seen_eval:
-            continue
-        seen_eval.add(key)
+    if candidates:
+        # Sort longest blocks first so full multi-line dumps/wrapped blocks are evaluated
+        # and accepted before any shorter inner line fragments.
+        candidates.sort(key=lambda c: (-(c.end - c.start), c.start))
 
-        # Skip smaller candidates completely inside an already-confirmed Hard-Floor hit.
-        if any(a <= cand.start and cand.end <= b for a, b in accepted_hard_ranges):
-            continue
+        accepted_hard_ranges: list[tuple[int, int]] = []
+        seen_eval: set[tuple[int, int, str]] = set()
 
-        byte_len = len(cand.decoded_bytes)
-        if byte_len < 6 or byte_len > budget.max_block_decoded_bytes:
-            continue
-        if byte_len > budget.remaining_bytes():
-            continue
-        if not budget.charge(byte_len):
-            continue
+        for cand in candidates:
+            if not budget.can_evaluate():
+                break
+            key = (cand.start, cand.end, cand.encoding)
+            if key in seen_eval:
+                continue
+            seen_eval.add(key)
 
-        verdict = _evaluate_candidate_payload(
-            cand.decoded_bytes,
-            ascii_preview=cand.ascii_preview,
-            depth=depth,
-            budget=budget,
-            validators=validators,
-            compiled_known_pii=compiled_known_pii,
-        )
-        if verdict is None:
-            continue
+            # Skip smaller candidates completely inside an already-confirmed Hard-Floor hit.
+            if any(a <= cand.start and cand.end <= b for a, b in accepted_hard_ranges):
+                continue
 
-        matched_category, entity_label, is_hard_secret, hit_depth = verdict
-        hit = EncodedSecretHit(
-            start=cand.start,
-            end=cand.end,
-            encoding=cand.encoding,
-            encoded_length=(cand.end - cand.start),
-            decoded_length=byte_len,
-            depth=hit_depth,
-            matched_category=matched_category,
-            label="SECRET" if is_hard_secret else entity_label,
-            is_hard_secret=is_hard_secret,
-        )
-        hits.append(hit)
-        if is_hard_secret:
-            accepted_hard_ranges.append((cand.start, cand.end))
+            byte_len = len(cand.decoded_bytes)
+            if byte_len < 6 or byte_len > budget.max_block_decoded_bytes:
+                continue
+            if byte_len > budget.remaining_bytes():
+                continue
+            if not budget.charge(byte_len):
+                continue
+
+            verdict = _evaluate_candidate_payload(
+                cand.decoded_bytes,
+                ascii_preview=cand.ascii_preview,
+                depth=depth,
+                budget=budget,
+                validators=validators,
+                compiled_known_pii=compiled_known_pii,
+            )
+            if verdict is None:
+                # P1-2: If a delimiter-containing Base64/Base64URL token passed printability
+                # but missed a match (e.g. prefix broke word boundary), retry delimited sub-segments.
+                if cand.encoding in ("base64", "base64url"):
+                    is_url = cand.encoding == "base64url"
+                    raw_tok = text[cand.start : cand.end]
+                    for sub_s, sub_e, sub_raw in _iter_delimited_b64_subspans(
+                        raw_tok,
+                        cand.start,
+                        is_url=is_url,
+                        has_known_pii=has_known_pii,
+                    ):
+                        if not budget.can_evaluate():
+                            break
+                        sub_key = (sub_s, sub_e, cand.encoding)
+                        if sub_key in seen_eval:
+                            continue
+                        seen_eval.add(sub_key)
+                        sub_dec = _decode_base64_str(
+                            sub_raw,
+                            urlsafe=is_url,
+                            max_block_bytes=budget.max_block_decoded_bytes,
+                        )
+                        if not sub_dec or len(sub_dec) < 6 or len(sub_dec) > budget.remaining_bytes():
+                            continue
+                        if not _is_inspectable_payload(sub_dec, min_printable_ratio=budget.min_printable_ratio):
+                            continue
+                        if not budget.charge(len(sub_dec)):
+                            break
+                        sub_verdict = _evaluate_candidate_payload(
+                            sub_dec,
+                            ascii_preview="",
+                            depth=depth,
+                            budget=budget,
+                            validators=validators,
+                            compiled_known_pii=compiled_known_pii,
+                        )
+                        if sub_verdict is not None:
+                            matched_category, entity_label, is_hard_secret, hit_depth = sub_verdict
+                            hits.append(
+                                EncodedSecretHit(
+                                    start=sub_s,
+                                    end=sub_e,
+                                    encoding=cand.encoding,
+                                    encoded_length=(sub_e - sub_s),
+                                    decoded_length=len(sub_dec),
+                                    depth=hit_depth,
+                                    matched_category=matched_category,
+                                    label="SECRET" if is_hard_secret else entity_label,
+                                    is_hard_secret=is_hard_secret,
+                                )
+                            )
+                            if is_hard_secret:
+                                accepted_hard_ranges.append((sub_s, sub_e))
+                continue
+
+            hit_start, hit_end, hit_byte_len = cand.start, cand.end, byte_len
+            matched_category, entity_label, is_hard_secret, hit_depth = verdict
+
+            # P1-2: If a URL-path/delimiter-joined Base64 hit (`example/{b64}`) has non-printable
+            # edge bytes, tighten the hit span to the cleanest matching delimited sub-segment (`{b64}`).
+            if cand.encoding in ("base64", "base64url") and _has_nonprintable_edge_bytes(cand.decoded_bytes):
+                is_url = cand.encoding == "base64url"
+                raw_tok = text[cand.start : cand.end]
+                best_tight: tuple[int, int, int, tuple[str, str, bool, int]] | None = None
+                for sub_s, sub_e, sub_raw in _iter_delimited_b64_subspans(
+                    raw_tok,
+                    cand.start,
+                    is_url=is_url,
+                    has_known_pii=has_known_pii,
+                ):
+                    sub_dec = _decode_base64_str(
+                        sub_raw,
+                        urlsafe=is_url,
+                        max_block_bytes=budget.max_block_decoded_bytes,
+                    )
+                    if not sub_dec or len(sub_dec) < 6 or _has_nonprintable_edge_bytes(sub_dec):
+                        continue
+                    sub_verdict = _evaluate_candidate_payload(
+                        sub_dec,
+                        ascii_preview="",
+                        depth=depth,
+                        budget=budget,
+                        validators=validators,
+                        compiled_known_pii=compiled_known_pii,
+                    )
+                    if sub_verdict is None:
+                        continue
+                    if is_hard_secret and not sub_verdict[2]:
+                        continue
+                    if best_tight is None or (sub_e - sub_s) > (best_tight[1] - best_tight[0]):
+                        best_tight = (sub_s, sub_e, len(sub_dec), sub_verdict)
+                if best_tight is not None:
+                    hit_start, hit_end, hit_byte_len, tight_verdict = best_tight
+                    matched_category, entity_label, is_hard_secret, hit_depth = tight_verdict
+
+            hit = EncodedSecretHit(
+                start=hit_start,
+                end=hit_end,
+                encoding=cand.encoding,
+                encoded_length=(hit_end - hit_start),
+                decoded_length=hit_byte_len,
+                depth=hit_depth,
+                matched_category=matched_category,
+                label="SECRET" if is_hard_secret else entity_label,
+                is_hard_secret=is_hard_secret,
+            )
+            hits.append(hit)
+            if is_hard_secret:
+                accepted_hard_ranges.append((hit_start, hit_end))
+
+    # P1-2: Inspect percent-decoded URL query/fragment/path values for encoded secrets.
+    if allow_url_unquote and "%" in text and budget.can_evaluate():
+        low = text.lower()
+        if "http://" in low or "https://" in low:
+            hits.extend(
+                _scan_percent_encoded_urls(
+                    text,
+                    depth=depth,
+                    budget=budget,
+                    validators=validators,
+                    compiled_known_pii=compiled_known_pii,
+                )
+            )
 
     return _resolve_hit_overlaps(hits)
 
@@ -1290,6 +1965,13 @@ def scan_encoded_secrets(
         raise ValueError("max_total_decoded_bytes must be >= max_block_decoded_bytes.")
     if isinstance(max_candidate_blocks, bool) or not isinstance(max_candidate_blocks, int) or max_candidate_blocks < 1:
         raise ValueError("max_candidate_blocks must be an integer >= 1.")
+    if (
+        isinstance(min_printable_ratio, bool)
+        or not isinstance(min_printable_ratio, (int, float))
+        or not math.isfinite(float(min_printable_ratio))
+        or not (0.0 <= float(min_printable_ratio) <= 1.0)
+    ):
+        raise ValueError("min_printable_ratio must be a finite float in [0.0, 1.0].")
 
     validators = frozenset(v.strip().lower() for v in national_id_validators if isinstance(v, str) and v.strip())
     compiled_known = _normalize_known_pii_entries(known_pii_values)
@@ -1299,6 +1981,8 @@ def scan_encoded_secrets(
         max_candidate_blocks=max_candidate_blocks,
         max_depth=max_depth,
         min_printable_ratio=float(min_printable_ratio),
+        max_token_inspections=max(DEFAULT_MAX_TOKEN_INSPECTIONS, max_candidate_blocks * 16),
+        max_total_inspected_bytes=max(DEFAULT_MAX_TOTAL_INSPECTED_BYTES, max_total_decoded_bytes * 8),
     )
     return _scan_recursive(
         text,
@@ -1342,6 +2026,7 @@ __all__ = [
     "DEFAULT_MAX_BLOCK_DECODED_BYTES",
     "DEFAULT_MAX_CANDIDATE_BLOCKS",
     "DEFAULT_MAX_RECURSION_DEPTH",
+    "DEFAULT_MAX_TOKEN_INSPECTIONS",
     "DEFAULT_MAX_TOTAL_DECODED_BYTES",
     "DEFAULT_MIN_PRINTABLE_RATIO",
     "EncodedSecretHit",

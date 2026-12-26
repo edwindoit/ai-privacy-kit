@@ -315,6 +315,12 @@ class VerifyLocalModelFileTests(unittest.TestCase):
             with self.assertRaises(TelemetrySecurityError):
                 verify_local_model_file(real_sub, expected_sha256=good_hash)
 
+            # Trailing directory separator on str path (POSIX ENOTDIR) -> TelemetrySecurityError.
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(f"{model_path}/", expected_sha256=good_hash)
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(f"{model_path}\\", expected_sha256=good_hash)
+
             # Missing file -> TelemetrySecurityError.
             with self.assertRaises(TelemetrySecurityError):
                 verify_local_model_file(root / "missing.bin", expected_sha256=good_hash)

@@ -210,6 +210,66 @@ def has_valid_iban(text: str) -> bool:
     return bool(iter_valid_iban_spans(text))
 
 
+def is_valid_nl_bsn(raw: str) -> bool:
+    """Validate a 9-digit Dutch BSN using the official 11-proef (9..2, -1 weights)."""
+    digits = re.sub(r"[ .\-]", "", raw or "")
+    if len(digits) != 9 or not digits.isdigit() or len(set(digits)) == 1:
+        return False
+    weights = (9, 8, 7, 6, 5, 4, 3, 2, -1)
+    total = sum(w * int(d) for w, d in zip(weights, digits))
+    return total > 0 and total % 11 == 0
+
+
+def is_valid_us_ssn(raw: str) -> bool:
+    """Validate dashed US SSN format (AAA-GG-SSSS) excluding invalid SSA prefixes/groups."""
+    m = re.fullmatch(r"(\d{3})-(\d{2})-(\d{4})", (raw or "").strip())
+    if not m:
+        return False
+    area, group, serial = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if area in (0, 666) or area >= 900:
+        return False
+    return group != 0 and serial != 0
+
+
+def _has_card_iin(digits: str) -> bool:
+    if digits.startswith("4"):  # Visa
+        return len(digits) in (13, 16, 19)
+    p2 = int(digits[:2])
+    p3 = int(digits[:3])
+    p4 = int(digits[:4])
+    if (51 <= p2 <= 55 or 2221 <= p4 <= 2720) and len(digits) == 16:  # Mastercard
+        return True
+    if p2 in (34, 37) and len(digits) == 15:  # Amex
+        return True
+    if (p4 == 6011 or 644 <= p3 <= 649 or p2 == 65) and len(digits) in (16, 19):  # Discover
+        return True
+    if (300 <= p3 <= 305 or p2 in (36, 38, 39)) and len(digits) in (14, 16, 19):  # Diners
+        return True
+    if 3528 <= p4 <= 3589 and 16 <= len(digits) <= 19:  # JCB
+        return True
+    if (p2 == 50 or 56 <= p2 <= 69) and 13 <= len(digits) <= 19:  # Maestro / UnionPay
+        return True
+    return False
+
+
+def is_valid_luhn(raw: str) -> bool:
+    """Validate payment card IIN prefix + Luhn checksum."""
+    digits = re.sub(r"[ \t\u00a0-]+", "", raw or "")
+    if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
+        return False
+    if not _has_card_iin(digits):
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
 def is_probable_unprefixed_sk_key(body: str) -> bool:
     """Return True if unprefixed `sk-<body>` looks like an API key rather than a lowercase URL slug."""
     if not body or len(body) < 16:

@@ -180,6 +180,25 @@ class RedactorTests(unittest.TestCase):
         self.assertIn(sample_uuid, once)
         self.assertIn(benign_b64, once)
 
+    def test_full_jwt_with_secret_claim_redacted_whole_before_encoded_scanner(self) -> None:
+        import base64
+
+        header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii").rstrip("=")
+        payload = (
+            base64.urlsafe_b64encode(
+                b'{"sub":"usr-42","password":"JwtInnerSecretValue9988","bsn":"111222333"}'
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        sig = "SyntheticSignaturePart1234567890"
+        jwt_tok = f"{header}.{payload}.{sig}"
+        out = redact_pii_and_secrets(f"Token: {jwt_tok} done.")
+        self.assertEqual(out, "Token: [SECRET_REDACTED] done.")
+        self.assertNotIn(header, out)
+        self.assertNotIn(payload, out)
+        self.assertNotIn(sig, out)
+
     def test_fail_closed_leak_guard(self) -> None:
         assert_no_leaks('{"ok": true}', "Clean work digest", ["wa:priv-family-01"], ["Aunt Clara"])
         with self.assertRaises(PrivacyLeakError) as ctx:
