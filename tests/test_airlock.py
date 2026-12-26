@@ -2959,6 +2959,193 @@ class RehydrationOracleAndDefaultHardRedactTests(unittest.TestCase):
                 self.assertEqual("".join(pieces), expected_out)
                 self.assertEqual(r1.rehydration_oracle_blocked_count, expected_blocks)
 
+    def test_code_expression_non_secret_classifier_and_airlock_parity(self) -> None:
+        """Shadow A/B regression: unquoted source-code expressions stay intact without weakening secret guards."""
+        import ast
+        import time
+        from gateway.core.router import is_non_secret_code_expr
+
+        # 1. Direct helper checks (strict preserve_code_syntax=False vs source-code preserve_code_syntax=True).
+        code_only_exprs = [
+            ("api_key", "os.environ.get(cfg.frontier_api_key_env)", "\n"),
+            ("api_key", "config.resolve_api_key()", "\n"),
+            ("api_key", "load_secret_key(api_key_file=key_file)", "\n"),
+            ("api_key", "load_secret_key(api_key_file=Path(raw_kf).expanduser())", "\n"),
+            ("api_key", "raw_key.strip()", "\n"),
+            ("api_key", "_resolve_key(self._api_key", ","),
+            ("matte_key", "hashlib.sha256((root", " "),
+            ("ctx_token", "_BRIDGE_LOCAL_TEE_CTX.set(_bridge_local_tee_dispatch)", "\n"),
+            ("cand_key", "str(cand_dir)", "\n"),
+            ("roll_key", "str(roll.get(", '"'),
+            ("raw_key", "plan.get(", '"'),
+            ("raw_key", "ep.get(", '"'),
+            ("client_secret", "installed.get(", '"'),
+            ("refresh_token", "value.get(", '"'),
+            ("refresh_token", "_exchange(", "\n"),
+            ("alias_token", "token_map[", '"'),
+            ("_by_key", "dict[tuple[str", ","),
+            ("_by_key", "list[str]", " "),
+            ("dir_key", "(st_dir.st_dev", ","),
+            ("evicted_key", "(evicted_entry.msg_id", ","),
+            ("api_key", "api_key", ")"),
+            ("bearer_token", "bearer_token", ","),
+            ('"client_secret"', "client_secret", "}"),
+            ("refresh_token", "refresh_token", ","),
+            ("password", "{_SYNTH_PASSWORD", "}"),
+        ]
+        for key_name, val, trailing in code_only_exprs:
+            with self.subTest(expr=val, preserve=True):
+                self.assertTrue(
+                    is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=True),
+                    f"Expected code expr allowed in code mode: {key_name}={val!r} (trail={trailing!r})",
+                )
+            with self.subTest(expr=val, preserve=False):
+                self.assertFalse(
+                    is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=False),
+                    f"Expected code expr rejected in strict non-code mode: {key_name}={val!r}",
+                )
+
+        # Known code-root lookups & shell env interpolations remain allowed in BOTH modes.
+        for key_name, val, trailing in (
+            ("DB_PASSWORD", "os.environ.get(", '"'),
+            ("DB_PASSWORD", "settings.db_password", "\n"),
+            ("DB_PASSWORD", "config[", '"'),
+            ("DB_PASSWORD", "$DB_PASSWORD", "\n"),
+            ("DB_PASSWORD", "${DB_PASSWORD}", "\n"),
+            ("DB_PASSWORD", "${DB_PASSWORD", "}"),
+        ):
+            self.assertTrue(is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=False))
+            self.assertTrue(is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=True))
+
+        # Adversarial bypasses MUST stay False even when preserve_code_syntax=True!
+        fake_sk = "sk" + "-proj-SyntheticSecretValue1234567890"
+        adversarial_exprs = [
+            ("api_key", fake_sk, ""),
+            ("api_key", f"os.environ.get({fake_sk})", ""),
+            ("password", "password", ""),
+            ("_password", "_password", ""),
+            ("password", "str(", '"'),
+            ("password", "String(", '"'),
+            ("password", "Buffer(", '"'),
+            ("password", "my_obj.get_pw(SuperSecret99!)", ""),
+            ("DB_PASSWORD", "myPass(123456", ""),
+            ("API_TOKEN", "secretTok(987654", ""),
+            ("DB_PASSWORD", "myPass(word)123", ""),
+            ("DB_PASSWORD", "Tr0ub4dor&a=3!Synth", ""),
+            ("DB_PASSWORD", "abc12&x=999", ""),
+            ("DB_PASSWORD", "secret_val(abc)", ""),
+            ("DB_PASSWORD", "myPass()", ""),
+            ("password", "{SuperSecret99!}", "}"),
+            ("password", "{SuperSecret99!", "}"),
+            ("password", "{_SYNTH_PASSWORD", ""),
+            ("dir_key", "(st_dir.st_dev", ""),
+            ("DB_PASSWORD", "myPass[word]", ""),
+            ("DB_PASSWORD", "dict[123456]", ""),
+            ("DB_PASSWORD", "foo(2026)", ""),
+        ]
+        for key_name, val, trailing in adversarial_exprs:
+            with self.subTest(adversarial=val):
+                self.assertFalse(
+                    is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=True),
+                    f"Adversarial value must NOT be classified as non-secret code expr: {key_name}={val!r}",
+                )
+                self.assertFalse(
+                    is_non_secret_code_expr(key_name, val, trailing_char=trailing, preserve_code_syntax=False),
+                )
+
+        # Linear O(N) runtime check (zero ReDoS on pathological inputs).
+        for big in (
+            "a." * 4000 + "b(",
+            "dict[" * 3000 + "str",
+            "foo(" + "a," * 3000 + "!",
+        ):
+            t0 = time.perf_counter()
+            is_non_secret_code_expr("api_key", big, trailing_char=",", preserve_code_syntax=True)
+            self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
+
+        # 2. Full AirlockSession.mask(..., preserve_code_syntax=True) preserves all 14+ Python patterns
+        #    without triggering same_turn_propagation corruption across unrelated lines.
+        py_sample = (
+            "def resolve_all(cfg, config, key_file, raw_kf, raw_key, self, root, cand_dir, "
+            "roll, plan, ep, installed, value, token_map, st_dir, evicted_entry, "
+            "api_key, bearer_token, client_secret, refresh_token, _SYNTH_PASSWORD):\n"
+            "    api_key = os.environ.get(cfg.frontier_api_key_env)\n"
+            "    api_key = config.resolve_api_key()\n"
+            "    api_key = load_secret_key(api_key_file=key_file)\n"
+            "    api_key = load_secret_key(api_key_file=Path(raw_kf).expanduser())\n"
+            "    api_key = raw_key.strip()\n"
+            "    api_key = _resolve_key(self._api_key, self._api_key_file)\n"
+            "    matte_key = hashlib.sha256((root / 'a').read_bytes())\n"
+            "    ctx_token = _BRIDGE_LOCAL_TEE_CTX.set(_bridge_local_tee_dispatch)\n"
+            "    cand_key = str(cand_dir)\n"
+            '    roll_key = str(roll.get("id") or "")\n'
+            '    old_tid = str(roll.get("oldThreadId") or "")\n'
+            '    raw_key = plan.get("key")\n'
+            '    raw_key = ep.get("api_key")\n'
+            '    client_secret = installed.get("client_secret")\n'
+            '    refresh_token = value.get("refresh_token")\n'
+            '    other_val = value.get("status")\n'
+            "    refresh_token = _exchange(\n"
+            "        client_secret\n"
+            "    )\n"
+            '    alias_token = token_map["Alice"]\n'
+            "    self._by_key: dict[tuple[str, str, int | None], str] = {}\n"
+            "    cache: dict[tuple[str, str], str] = {}\n"
+            "    dir_key = (st_dir.st_dev, st_dir.st_ino)\n"
+            "    evicted_key = (evicted_entry.msg_id, evicted_entry.ts)\n"
+            "    bearer_token_opt: str | None = None\n"
+            "    invoke(api_key=api_key, bearer_token=bearer_token, refresh_token=refresh_token)\n"
+            '    body = {"client_secret": client_secret}\n'
+            '    note = f"debug password={_SYNTH_PASSWORD} ok"\n'
+            "    return body, note, old_tid, other_val, cache, bearer_token_opt\n"
+        )
+        sess_code = AirlockSession(
+            "code-expr-ok",
+            config=AirlockConfig(
+                mode="typed_token",
+                hard_redact_secrets=True,
+                strict_outbound_leak_check=True,
+                disabled_mask_labels=("PERSON", "ORG", "LOC", "DATE", "AMOUNT"),
+            ),
+        )
+        res_code = sess_code.mask(py_sample, preserve_code_syntax=True)
+        self.assertEqual(res_code.entity_counts.get("SECRET", 0), 0)
+        self.assertEqual(res_code.masked_text, py_sample)
+        ast.parse(res_code.masked_text)
+
+        # 3. Quoted secrets, provider secrets in calls, and adversarial unquoted secrets MUST STILL
+        #    be redacted even when preserve_code_syntax=True!
+        must_redact_in_code = [
+            ('api_key = "my_real_secret_123"', "my_real_secret_123"),
+            ('password = "config.resolve_api_key()"', "config.resolve_api_key()"),
+            ('DB_PASSWORD = "api_key"', '"api_key"'),
+            (f'api_key = os.getenv("{fake_sk}")', fake_sk),
+            ("DB_PASSWORD=myPass(123456", "myPass(123456"),
+            ("password=my_obj.get_pw(SuperSecret99!)", "my_obj.get_pw(SuperSecret99!)"),
+            ("DB_PASSWORD=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
+            ("password={SuperSecret99!}", "SuperSecret99!"),
+            ("password=password", "password=password"),
+            ('password=String("RealSecret123!")', "String("),
+            ("DB_PASSWORD = secret_val(abc)", "secret_val(abc)"),
+            ("DB_PASSWORD = myPass()", "myPass()"),
+        ]
+        for idx, (sample, forbidden_substr) in enumerate(must_redact_in_code):
+            with self.subTest(must_redact=sample):
+                s_adv = AirlockSession(
+                    f"code-adv-{idx}",
+                    config=AirlockConfig(
+                        mode="typed_token",
+                        hard_redact_secrets=True,
+                        preserve_code_syntax=True,
+                        strict_outbound_leak_check=True,
+                    ),
+                )
+                r_adv = s_adv.mask(sample)
+                self.assertIn("[SECRET_REDACTED]", r_adv.masked_text)
+                self.assertNotIn(forbidden_substr, r_adv.masked_text)
+                with self.assertRaises(AirlockSecurityError):
+                    s_adv.verify_no_outbound_leaks(sample)
+
 
 if __name__ == "__main__":
     unittest.main()

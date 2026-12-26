@@ -451,6 +451,7 @@ from .router import (
     PrivacyRouter,
     TierAvailability,
     classify_sensitivity,
+    is_non_secret_code_expr,
 )
 from .sandbox_agent import (
     DEFAULT_MAX_WALL_SECONDS,
@@ -757,6 +758,7 @@ __all__ = [
     "format_prior_conversation",
     "hard_redact_irreversible",
     "hash_source_path",
+    "is_non_secret_code_expr",
     "load_ledger_dashboard_entries",
     "load_tabular_bytes",
     "merge_known_entities",

@@ -365,6 +365,337 @@ _is_probable_unprefixed_sk_key = is_probable_unprefixed_sk_key
 _has_sk_secret_token = has_sk_secret_token
 
 
+# ---------------------------------------------------------------------------
+# Canonical Non-Secret Code Expression Classifier (Linear O(N), Zero ReDoS)
+# ---------------------------------------------------------------------------
+
+_CODE_EXPR_ROOTS: frozenset[str] = frozenset({
+    "os",
+    "sys",
+    "env",
+    "getenv",
+    "process",
+    "settings",
+    "config",
+    "cfg",
+    "self",
+    "cls",
+    "this",
+    "app",
+    "ctx",
+    "req",
+    "request",
+    "args",
+    "kwargs",
+    "params",
+    "options",
+    "opts",
+    "secrets",
+    "vault",
+    "creds",
+    "credentials",
+})
+_CODE_EXPR_ROOTS_PAT = (
+    r"(?-i:os|sys|env|getenv|process|settings|config|cfg|self|cls|this|app|ctx|req|request|"
+    r"args|kwargs|params|options|opts|secrets|vault|creds|credentials)"
+)
+_ENV_VAR_INTERP_RE = re.compile(
+    r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$"
+)
+_KNOWN_CODE_ROOT_EXPR_RE = re.compile(
+    rf"^(?:{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_]*)*[\(\[]"
+    rf"|{_CODE_EXPR_ROOTS_PAT}(?:\.[A-Za-z_][A-Za-z0-9_]*)+)$"
+)
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_TUPLE_ATTR_START_RE = re.compile(
+    r"^\(+[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$"
+)
+_KNOWN_BUILTIN_CALLS: frozenset[str] = frozenset({
+    "str",
+    "bytes",
+    "int",
+    "float",
+    "bool",
+    "dict",
+    "list",
+    "tuple",
+    "set",
+    "Path",
+    "getattr",
+    "getenv",
+    "open",
+    "String",
+    "Number",
+    "Object",
+    "Buffer",
+})
+_KNOWN_GENERIC_TYPES: frozenset[str] = frozenset({
+    "dict",
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "Sequence",
+    "Mapping",
+    "MutableMapping",
+    "Iterable",
+    "Callable",
+    "Optional",
+    "Union",
+    "Annotated",
+    "ClassVar",
+    "Final",
+    "Literal",
+    "Record",
+    "Array",
+    "Map",
+    "Set",
+    "Promise",
+    "Partial",
+    "type",
+})
+_OPEN_EXPR_TRAILING_CHARS: frozenset[str] = frozenset({'"', "'", ",", " ", "\t", "\n", "\r", ""})
+_TUPLE_TRAILING_CHARS: frozenset[str] = frozenset({",", " ", "\t", "\n", "\r"})
+
+
+def _is_ident_start(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch == "_"
+
+
+def _is_strict_identifier_call(val: str, trailing_char: str) -> bool:
+    """Linear O(N) verifier for strict identifier-only function/method calls."""
+    n = len(val)
+    if n < 2 or "(" not in val or not _is_ident_start(val[0]):
+        return False
+
+    i = 0
+    depth = 0
+    seen_lparen = False
+    has_dot = False
+    has_kwarg_eq = False
+    has_private_callee = False
+    has_arg_ident = False
+    root_callee = ""
+    prev_kind = "START"
+    prev_ident = ""
+    prev_was_bare_arg_ident = False
+
+    while i < n:
+        ch = val[i]
+        if _is_ident_start(ch):
+            if prev_kind not in ("START", "DOT", "LPAREN", "EQ", "COMMA"):
+                return False
+            start = i
+            i += 1
+            while i < n and _is_ident_char(val[i]):
+                i += 1
+            tok = val[start:i]
+            if prev_kind == "START":
+                root_callee = tok
+            if depth > 0:
+                has_arg_ident = True
+            prev_was_bare_arg_ident = depth > 0 and prev_kind in ("LPAREN", "COMMA")
+            prev_ident = tok
+            prev_kind = "IDENT"
+        elif ch == ".":
+            if prev_kind not in ("IDENT", "RPAREN"):
+                return False
+            has_dot = True
+            prev_was_bare_arg_ident = False
+            prev_kind = "DOT"
+            i += 1
+        elif ch == "(":
+            if prev_kind == "IDENT":
+                if prev_ident.startswith("_"):
+                    has_private_callee = True
+            elif prev_kind in ("LPAREN", "EQ", "COMMA"):
+                if depth == 0:
+                    return False
+            else:
+                return False
+            depth += 1
+            seen_lparen = True
+            prev_was_bare_arg_ident = False
+            prev_kind = "LPAREN"
+            i += 1
+        elif ch == ")":
+            if depth <= 0 or prev_kind not in ("IDENT", "LPAREN", "RPAREN"):
+                return False
+            depth -= 1
+            prev_was_bare_arg_ident = False
+            prev_kind = "RPAREN"
+            i += 1
+        elif ch == "=":
+            if depth <= 0 or prev_kind != "IDENT" or not prev_was_bare_arg_ident:
+                return False
+            has_kwarg_eq = True
+            prev_was_bare_arg_ident = False
+            prev_kind = "EQ"
+            i += 1
+        elif ch == ",":
+            if depth <= 0 or prev_kind not in ("IDENT", "RPAREN"):
+                return False
+            prev_was_bare_arg_ident = False
+            prev_kind = "COMMA"
+            i += 1
+        else:
+            return False
+
+    if not seen_lparen or prev_kind in ("DOT", "COMMA"):
+        return False
+    if prev_kind == "EQ" and (depth <= 0 or trailing_char not in ('"', "'")):
+        return False
+    if depth > 0 and trailing_char not in _OPEN_EXPR_TRAILING_CHARS:
+        return False
+
+    return (
+        has_dot
+        or has_kwarg_eq
+        or has_private_callee
+        or (root_callee in _CODE_EXPR_ROOTS)
+        or (root_callee in _KNOWN_BUILTIN_CALLS and has_arg_ident)
+    )
+
+
+def _is_strict_subscript_expr(val: str, trailing_char: str) -> bool:
+    """Linear O(N) verifier for strict identifier-only subscript & generic type expressions."""
+    n = len(val)
+    if n < 2 or "[" not in val or not _is_ident_start(val[0]):
+        return False
+
+    i = 0
+    depth = 0
+    seen_lbrack = False
+    root_ident = ""
+    prev_kind = "START"
+
+    while i < n:
+        ch = val[i]
+        if _is_ident_start(ch):
+            if prev_kind not in ("START", "DOT", "LBRACK", "COMMA"):
+                return False
+            start = i
+            i += 1
+            while i < n and _is_ident_char(val[i]):
+                i += 1
+            if prev_kind == "START":
+                root_ident = val[start:i]
+            prev_kind = "IDENT"
+        elif ch == ".":
+            if prev_kind not in ("IDENT", "RBRACK"):
+                return False
+            prev_kind = "DOT"
+            i += 1
+        elif ch == "[":
+            if prev_kind not in ("IDENT", "RBRACK", "LBRACK", "COMMA"):
+                return False
+            if prev_kind in ("LBRACK", "COMMA") and depth == 0:
+                return False
+            depth += 1
+            seen_lbrack = True
+            prev_kind = "LBRACK"
+            i += 1
+        elif ch == "]":
+            if depth <= 0 or prev_kind not in ("IDENT", "RBRACK"):
+                return False
+            depth -= 1
+            prev_kind = "RBRACK"
+            i += 1
+        elif ch == ",":
+            if depth <= 0 or prev_kind not in ("IDENT", "RBRACK"):
+                return False
+            prev_kind = "COMMA"
+            i += 1
+        else:
+            return False
+
+    if not seen_lbrack or prev_kind in ("DOT", "COMMA"):
+        return False
+    if depth > 0 and trailing_char not in _OPEN_EXPR_TRAILING_CHARS:
+        return False
+
+    return (
+        (prev_kind == "LBRACK" and trailing_char in ('"', "'"))
+        or (root_ident in _KNOWN_GENERIC_TYPES)
+        or (root_ident in _CODE_EXPR_ROOTS)
+    )
+
+
+def is_non_secret_code_expr(
+    key_name: str,
+    val: str,
+    *,
+    trailing_char: str = "",
+    preserve_code_syntax: bool = False,
+) -> bool:
+    """Return True if an UNQUOTED labeled value is a provably non-secret code expression.
+
+    Security invariants:
+    - Callers MUST only invoke this for unquoted values (quoted secrets are always redacted).
+    - Always returns False immediately if `val` contains any canonical provider secret token.
+    - When `preserve_code_syntax=False` (default for chat, Markdown, vault notes, `.env`,
+      `.ini`, `.yaml`, `.toml`, `.json`, `.txt`), allows ONLY `$VAR` / `${VAR}` shell
+      interpolations and known code-root expressions (`os.environ.get(`, `settings.x`, `config[`).
+    - When `preserve_code_syntax=True` (strictly real source-code files such as `.py`, `.ts`,
+      `.js`, `.go`, `.rs`), additionally allows strict identifier-only calls, subscripts /
+      generic type annotations, dotted tuple elements, f-string `{IDENT}` interpolations,
+      and self-referential compound identifier echoes (`api_key=api_key`), while rejecting
+      all password symbols and digit-leading literals in O(N) linear time.
+    """
+    if not val or has_provider_secret(val):
+        return False
+
+    # (a-1) Shell variable interpolations: `$VAR`, `${VAR}` (including `${VAR` before `}`).
+    if val[0] == "$":
+        if _ENV_VAR_INTERP_RE.fullmatch(val):
+            return True
+        if val.startswith("${") and trailing_char == "}" and _ENV_VAR_INTERP_RE.fullmatch(val + "}"):
+            return True
+        return False
+
+    # (c-1) Known code-root expressions (`os.environ.get(`, `settings.db_password`, `config[`).
+    if _KNOWN_CODE_ROOT_EXPR_RE.fullmatch(val):
+        return True
+
+    if not preserve_code_syntax:
+        return False
+
+    # (a-2) Source-code f-string/format identifier interpolations: `{IDENT}` / `{IDENT.ATTR}`
+    # ONLY when immediately closed by `}`.
+    if val[0] == "{":
+        return trailing_char == "}" and bool(_DOTTED_IDENT_RE.fullmatch(val[1:]))
+
+    # (f) Tuple element starting with `(`: `(st_dir.st_dev, st_dir.st_ino)`.
+    if val[0] == "(":
+        return trailing_char in _TUPLE_TRAILING_CHARS and bool(_TUPLE_ATTR_START_RE.fullmatch(val))
+
+    # (b) Self-referential compound identifier echo (`api_key=api_key`, `"client_secret": client_secret`).
+    # Requires `_` or `-` in the normalized key name so bare `password=password` stays redacted.
+    if _IDENT_RE.fullmatch(val):
+        raw_key = key_name.strip().strip("\"'")
+        norm_key = raw_key.lstrip("_").replace("-", "_").lower()
+        if "_" in norm_key:
+            val_low = val.lower()
+            if val_low == norm_key or val_low == raw_key.replace("-", "_").lower():
+                return True
+        return False
+
+    # (d) Strict identifier-only function/method calls (`callee(args)`).
+    if "(" in val:
+        return _is_strict_identifier_call(val, trailing_char)
+
+    # (e) Subscript / generic type expressions (`token_map["..."]`, `dict[tuple[str`, `list[str]`).
+    if "[" in val:
+        return _is_strict_subscript_expr(val, trailing_char)
+
+    return False
+
+
 def _has_hard_strict_secrets(text: str) -> bool:
     return bool(
         _PEM_RE.search(text)

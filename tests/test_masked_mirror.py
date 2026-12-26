@@ -5252,6 +5252,154 @@ class MirrorAutoEntitySeedingTests(unittest.TestCase):
             self.assertNotIn(synth_key, json.dumps(rep_dict))
             self.assertNotIn(synth_key, json.dumps(report.diff_risk.to_dict()))
 
+    def test_code_mirror_preserves_python_expressions_and_keeps_non_source_files_strict(self) -> None:
+        """Shadow A/B regression: code mirrors keep valid Python AST while staying strict on non-source files."""
+        import ast
+
+        with tempfile.TemporaryDirectory(prefix="mir-code-expr-") as td:
+            root = Path(td).resolve()
+            src = root / "src"
+            mir = root / "mir"
+            st = root / "state"
+            src.mkdir()
+
+            fake_sk = "sk" + "-proj-MirrorCodeExprSecret1234567890"
+            py_source = (
+                "from pathlib import Path\n"
+                "import hashlib\n"
+                "import os\n\n"
+                "_PDF_TEXT_CACHE: dict[tuple[str, str], str] = {}\n\n"
+                "class DemoService:\n"
+                "    def __init__(self, api_key: str, bearer_token: str | None = None) -> None:\n"
+                "        self._by_key: dict[tuple[str, str, int | None], str] = {}\n"
+                "        self._api_key = api_key\n"
+                "        self._api_key_file = None\n"
+                "        self._bearer_token = bearer_token\n\n"
+                "    def run(self, cfg, config, key_file, raw_kf, raw_key, root_dir, cand_dir, "
+                "roll, plan, ep, installed, value, token_map, st_dir, evicted_entry, _SYNTH_PASSWORD):\n"
+                "        api_key = os.environ.get(cfg.frontier_api_key_env)\n"
+                "        api_key = config.resolve_api_key()\n"
+                "        api_key = load_secret_key(api_key_file=key_file)\n"
+                "        api_key = load_secret_key(api_key_file=Path(raw_kf).expanduser())\n"
+                "        api_key = raw_key.strip()\n"
+                "        api_key = _resolve_key(self._api_key, self._api_key_file)\n"
+                "        matte_key = hashlib.sha256((root_dir / 'a').read_bytes())\n"
+                "        ctx_token = _BRIDGE_LOCAL_TEE_CTX.set(_bridge_local_tee_dispatch)\n"
+                "        cand_key = str(cand_dir)\n"
+                '        roll_key = str(roll.get("id") or "")\n'
+                '        old_tid = str(roll.get("oldThreadId") or "")\n'
+                '        raw_key = plan.get("key")\n'
+                '        raw_key = ep.get("api_key")\n'
+                '        client_secret = installed.get("client_secret")\n'
+                '        refresh_token = value.get("refresh_token")\n'
+                '        other_item = value.get("status")\n'
+                "        refresh_token = _exchange(\n"
+                "            client_secret\n"
+                "        )\n"
+                '        alias_token = token_map["Alice"]\n'
+                "        dir_key = (st_dir.st_dev, st_dir.st_ino)\n"
+                "        evicted_key = (evicted_entry.msg_id, evicted_entry.ts)\n"
+                "        dispatch(api_key=api_key, bearer_token=self._bearer_token, refresh_token=refresh_token)\n"
+                '        payload = {"client_secret": client_secret}\n'
+                '        log_line = f"password={_SYNTH_PASSWORD}"\n'
+                '        hardcoded_api_key = "my_real_secret_123"\n'
+                '        quoted_code_secret = "config.resolve_api_key()"\n'
+                '        DB_PASSWORD = "api_key"\n'
+                f'        provider_in_call = os.getenv("{fake_sk}")\n'
+                "        return (api_key, matte_key, ctx_token, cand_key, roll_key, old_tid, "
+                "raw_key, other_item, alias_token, dir_key, evicted_key, payload, log_line, "
+                "hardcoded_api_key, quoted_code_secret, DB_PASSWORD, provider_in_call)\n"
+            )
+            (src / "service.py").write_text(py_source, encoding="utf-8")
+
+            # Non-source files inside a `code` profile project MUST stay strictly preserve_code_syntax=False!
+            (src / "settings.ini").write_text(
+                "[auth]\nDB_PASSWORD = my.Pass(word)\napi_key = api_key\npassword = {_SYNTH_PASSWORD}\n",
+                encoding="utf-8",
+            )
+            (src / "config.yaml").write_text(
+                'refresh_token: value.get("refresh_token")\npassword: my_obj.get_pw(SuperSecret99!)\n',
+                encoding="utf-8",
+            )
+            (src / "README.md").write_text(
+                "Example config:\nDB_PASSWORD=my.Pass(word)\npassword={_SYNTH_PASSWORD}\n",
+                encoding="utf-8",
+            )
+            (src / "notes.txt").write_text(
+                "client_secret = installed.get(\"client_secret\")\n",
+                encoding="utf-8",
+            )
+
+            cfg = ProjectMirrorConfig(
+                project_id="code-expr-mirror",
+                source_root=src,
+                mirror_root=mir,
+                state_dir=st,
+                profile="code",
+            )
+            res = sync_project_mirror(cfg)
+            self.assertEqual(res.blocked_files, ())
+
+            mirrored_py = (mir / "service.py").read_text(encoding="utf-8")
+            # 1. Mirrored Python file parses cleanly with zero SyntaxError!
+            ast.parse(mirrored_py)
+            # 2. All legitimate code expressions and repeated lines survive intact!
+            for preserved in (
+                "api_key = os.environ.get(cfg.frontier_api_key_env)",
+                "api_key = config.resolve_api_key()",
+                "api_key = load_secret_key(api_key_file=key_file)",
+                "api_key = load_secret_key(api_key_file=Path(raw_kf).expanduser())",
+                "api_key = raw_key.strip()",
+                "api_key = _resolve_key(self._api_key, self._api_key_file)",
+                "matte_key = hashlib.sha256((root_dir / 'a').read_bytes())",
+                "ctx_token = _BRIDGE_LOCAL_TEE_CTX.set(_bridge_local_tee_dispatch)",
+                "cand_key = str(cand_dir)",
+                'roll_key = str(roll.get("id") or "")',
+                'old_tid = str(roll.get("oldThreadId") or "")',
+                'raw_key = plan.get("key")',
+                'raw_key = ep.get("api_key")',
+                'client_secret = installed.get("client_secret")',
+                'refresh_token = value.get("refresh_token")',
+                'other_item = value.get("status")',
+                "refresh_token = _exchange(",
+                'alias_token = token_map["Alice"]',
+                "self._by_key: dict[tuple[str, str, int | None], str] = {}",
+                "_PDF_TEXT_CACHE: dict[tuple[str, str], str] = {}",
+                "dir_key = (st_dir.st_dev, st_dir.st_ino)",
+                "evicted_key = (evicted_entry.msg_id, evicted_entry.ts)",
+                "dispatch(api_key=api_key, bearer_token=self._bearer_token, refresh_token=refresh_token)",
+                'payload = {"client_secret": client_secret}',
+                'log_line = f"password={_SYNTH_PASSWORD}"',
+                "bearer_token: str | None = None",
+            ):
+                self.assertIn(preserved, mirrored_py, f"Falsely redacted in service.py: {preserved}")
+
+            # 3. Quoted secrets and provider secrets in calls ARE redacted!
+            self.assertNotIn("my_real_secret_123", mirrored_py)
+            self.assertIn('hardcoded_api_key = "[SECRET_REDACTED]"', mirrored_py)
+            self.assertNotIn('"config.resolve_api_key()"', mirrored_py)
+            self.assertNotIn('DB_PASSWORD = "api_key"', mirrored_py)
+            self.assertNotIn(fake_sk, mirrored_py)
+            self.assertIn('provider_in_call = os.getenv("[SECRET_REDACTED]")', mirrored_py)
+
+            # 4. Non-source files inside the code project stay strictly preserve_code_syntax=False!
+            ini_m = (mir / "settings.ini").read_text(encoding="utf-8")
+            self.assertNotIn("my.Pass(word)", ini_m)
+            self.assertNotIn("api_key = api_key", ini_m)
+            self.assertNotIn("{_SYNTH_PASSWORD}", ini_m)
+            self.assertIn("[SECRET_REDACTED]", ini_m)
+
+            yaml_m = (mir / "config.yaml").read_text(encoding="utf-8")
+            self.assertNotIn("value.get(", yaml_m)
+            self.assertNotIn("SuperSecret99!", yaml_m)
+
+            md_m = (mir / "README.md").read_text(encoding="utf-8")
+            self.assertNotIn("my.Pass(word)", md_m)
+            self.assertNotIn("{_SYNTH_PASSWORD}", md_m)
+
+            txt_m = (mir / "notes.txt").read_text(encoding="utf-8")
+            self.assertNotIn("installed.get(", txt_m)
+
 
 if __name__ == "__main__":
     unittest.main()

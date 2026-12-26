@@ -206,6 +206,49 @@ class RedactorTests(unittest.TestCase):
         # Error text must report counts only, never echo private markers!
         self.assertNotIn("Aunt Clara", str(ctx.exception))
 
+    def test_preserve_code_syntax_parity_and_adversarial_secret_redaction(self) -> None:
+        code_lines = [
+            "api_key = os.environ.get(cfg.frontier_api_key_env)",
+            "api_key = config.resolve_api_key()",
+            "api_key = load_secret_key(api_key_file=key_file)",
+            "api_key = load_secret_key(api_key_file=Path(raw_kf).expanduser())",
+            "api_key = raw_key.strip()",
+            "api_key = _resolve_key(self._api_key, self._api_key_file)",
+            'client_secret = installed.get("client_secret")',
+            'refresh_token = value.get("refresh_token")',
+            "refresh_token = _exchange(\n    tok)",
+            "call(api_key=api_key, refresh_token=refresh_token)",
+            'f"password={_SYNTH_PASSWORD}"',
+        ]
+        for line in code_lines:
+            with self.subTest(code_line=line):
+                self.assertEqual(redact_pii_and_secrets(line, preserve_code_syntax=True), line)
+
+        # Default preserve_code_syntax=False stays strict on non-code text!
+        self.assertIn("[SECRET_REDACTED]", redact_pii_and_secrets("password=my.Pass(word)"))
+        self.assertIn("[SECRET_REDACTED]", redact_pii_and_secrets('f"password={_SYNTH_PASSWORD}"'))
+        self.assertIn("[SECRET_REDACTED]", redact_pii_and_secrets("api_key=api_key"))
+
+        # Quoted secrets, provider secrets in calls, and adversarial unquoted secrets stay redacted even in code mode!
+        fake_sk = "sk" + "-proj-RedactorCodeSecret1234567890"
+        for sample, raw_frag in (
+            ('api_key = "my_real_secret_123"', "my_real_secret_123"),
+            ('password = "config.resolve_api_key()"', "config.resolve_api_key()"),
+            ('api_key = "api_key"', '"api_key"'),
+            (f'api_key = os.getenv("{fake_sk}")', fake_sk),
+            ("password=myPass(123456", "myPass(123456"),
+            ("password=my_obj.get_pw(SuperSecret99!)", "SuperSecret99!"),
+            ("password=Tr0ub4dor&a=3!Synth", "Tr0ub4dor&a=3!Synth"),
+            ("password={SuperSecret99!}", "SuperSecret99!"),
+            ("password=password", "password=password"),
+            ("password = secret_val(abc)", "secret_val(abc)"),
+            ("password = myPass()", "myPass()"),
+        ):
+            with self.subTest(adversarial=sample):
+                red = redact_pii_and_secrets(sample, preserve_code_syntax=True)
+                self.assertIn("[SECRET_REDACTED]", red)
+                self.assertNotIn(raw_frag, red)
+
 
 if __name__ == "__main__":
     unittest.main()

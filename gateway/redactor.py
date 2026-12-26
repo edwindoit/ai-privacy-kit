@@ -430,6 +430,7 @@ def redact_pii_and_secrets(
     preserve_emails: frozenset[str] = frozenset(),
     national_id_validators: tuple[str, ...] = ("nl_bsn", "us_ssn"),
     enable_encoded_scanner: bool = True,
+    preserve_code_syntax: bool = False,
 ) -> str:
     """Deterministic redaction of structured PII and secrets without pseudonymizing people/orgs.
 
@@ -491,10 +492,6 @@ def redact_pii_and_secrets(
         trailing = ""
         val = raw_val
         if not quote:
-            # Skip `${VAR}` / `$VAR` env interpolations (where `}` immediately follows `${VAR`).
-            if val.startswith("${") and m.end() < len(out) and out[m.end()] == "}":
-                if _CODE_EXPR_VALUE_RE.fullmatch(val + "}"):
-                    return m.group(0)
             # Split query/fragment tails ONLY inside URL contexts (`?`/`&`/`#` prefix or `://`/`?` in the same URL token).
             prev_ch = out[m.start() - 1] if m.start() > 0 else ""
             in_url = prev_ch in {"?", "&", "#"}
@@ -523,7 +520,16 @@ def redact_pii_and_secrets(
         if not val or len(val) < 6 or _REDACTED_PLACEHOLDER_RE.fullmatch(val) or val.lower() in _NON_SECRET_WORDS:
             return m.group(0)
         if not quote:
-            if _PURE_NUMERIC_VALUE_RE.fullmatch(val) or _CODE_EXPR_VALUE_RE.fullmatch(val):
+            if _PURE_NUMERIC_VALUE_RE.fullmatch(val):
+                return m.group(0)
+            val_end = m.end() - len(trailing)
+            trailing_char = out[val_end] if val_end < len(out) else ""
+            if is_non_secret_code_expr(
+                m.group(1),
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=preserve_code_syntax,
+            ):
                 return m.group(0)
             if len(val) < 8 and not re.search(r"[\d!@#$%^&*_+=-]", val):
                 return m.group(0)
@@ -680,6 +686,7 @@ from gateway.core.encoded_scanner import (  # noqa: E402
 )
 from gateway.core.router import (  # noqa: E402
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
+    is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
     is_valid_luhn as _router_is_valid_luhn,
     is_valid_nl_bsn as _router_is_valid_nl_bsn,

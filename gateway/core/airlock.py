@@ -63,6 +63,7 @@ from .person_scorer import MultiLangPersonScorer, compute_code_mask
 from .router import (
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
     has_provider_secret as _has_provider_secret,
+    is_non_secret_code_expr,
     is_probable_unprefixed_sk_key,
     iter_provider_secret_spans as _router_iter_provider_secret_spans,
     redact_provider_secrets,
@@ -1058,7 +1059,11 @@ def _looks_like_secret_token(tok: str) -> bool:
     return has_digit or has_sym or has_mixed
 
 
-def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
+def _detect_labeled_secret_spans(
+    text: str,
+    *,
+    preserve_code_syntax: bool = False,
+) -> list[EntitySpan]:
     """Detect labeled secret assignments with tight false-positive guards (shared by mask + leak guard)."""
     spans: list[EntitySpan] = []
     url_bounds: list[tuple[int, int]] | None = None
@@ -1107,7 +1112,14 @@ def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
         if not quote:
             if _PURE_NUMERIC_VALUE_RE.fullmatch(val):
                 continue
-            if _CODE_EXPR_VALUE_RE.fullmatch(val):
+            key_name = text[m.start() : start].rstrip(" \t:=\"'")
+            trailing_char = text[end] if end < len(text) else ""
+            if is_non_secret_code_expr(
+                key_name,
+                val,
+                trailing_char=trailing_char,
+                preserve_code_syntax=preserve_code_syntax,
+            ):
                 continue
             if len(val) < 8 and not _looks_like_secret_token(val):
                 continue
@@ -1360,7 +1372,7 @@ class HeuristicEntityDetector:
                 end -= 1
             if len(tok) >= 12 and _looks_like_secret_token(tok):
                 spans.append(EntitySpan(m.start(1), end, "SECRET", tok, source="redactor"))
-        spans.extend(_detect_labeled_secret_spans(text))
+        spans.extend(_detect_labeled_secret_spans(text, preserve_code_syntax=preserve_code_syntax))
 
         for m in _OTP_FORWARD_RE.finditer(text):
             spans.append(EntitySpan(m.start(1), m.end(1), "SECRET", m.group(1), source="redactor"))
@@ -3977,9 +3989,11 @@ class AirlockSession:
         *,
         known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
         domain: str | None = None,
+        preserve_code_syntax: bool | None = None,
     ) -> MaskResult:
         """Mask outbound text into session-scoped typed tokens."""
         del domain
+        eff_code = self.config.preserve_code_syntax if preserve_code_syntax is None else bool(preserve_code_syntax)
         disabled_labels = set(self.config.disabled_mask_labels)
         allow_dates = "DATE" not in disabled_labels
         allow_amounts = "AMOUNT" not in disabled_labels
@@ -3990,7 +4004,7 @@ class AirlockSession:
                 known_entities=known_entities,
                 enable_date_detection=allow_dates,
                 enable_amount_detection=allow_amounts,
-                preserve_code_syntax=self.config.preserve_code_syntax,
+                preserve_code_syntax=eff_code,
                 enable_person_detection=("PERSON" not in disabled_labels),
                 extra_known_names=self.config.extra_known_names,
                 extra_known_orgs=self.config.extra_known_orgs,
@@ -4009,7 +4023,7 @@ class AirlockSession:
         # Propagate newly detected entities across all occurrences within the same text
         # so an entity detected once via context (e.g. "from Utrecht") is also masked
         # in later unanchored mentions (e.g. "Utrecht apartment").
-        code_mask = compute_code_mask(text) if self.config.preserve_code_syntax else None
+        code_mask = compute_code_mask(text) if eff_code else None
         seeded_org_code_mask: bytearray | None = None
         propagated: list[EntitySpan] = []
         seen_prop: set[tuple[str, str]] = set()
@@ -4134,7 +4148,10 @@ class AirlockSession:
 
             # Defense-in-depth: independent redactor + percent-decoded URL secret leak guard.
             if self.config.strict_outbound_leak_check:
-                self.verify_no_outbound_leaks(masked_text, filtered)
+                if eff_code == self.config.preserve_code_syntax:
+                    self.verify_no_outbound_leaks(masked_text, filtered)
+                else:
+                    self.verify_no_outbound_leaks(masked_text, filtered, preserve_code_syntax=eff_code)
 
         return MaskResult(
             masked_text=masked_text,
@@ -4237,15 +4254,18 @@ class AirlockSession:
         self,
         masked_text: str,
         masked_spans: Sequence[EntitySpan] = (),
+        *,
+        preserve_code_syntax: bool | None = None,
     ) -> None:
         """Fail closed if ANY raw secret, auth URL, percent-encoded token, or structured PII survived."""
+        eff_code = self.config.preserve_code_syntax if preserve_code_syntax is None else bool(preserve_code_syntax)
         disabled_labels = set(self.config.disabled_mask_labels)
         # 1. Confirm no already-detected non-DATE/non-AMOUNT entity literal survived verbatim.
         #    Hard-floor secrets/IDs/emails use strict raw substring checks; natural-language
         #    word-bounded entities (PERSON/ORG/LOC and bare digit-only PHONE) use word boundaries
         #    matching `mask()` propagation so `"Part"` inside `"Partner"` or `"0123456789"` inside
         #    `"0123456789abcdef"` does not false-trigger while any standalone survival blocks fail-closed.
-        code_mask = compute_code_mask(masked_text) if self.config.preserve_code_syntax else None
+        code_mask = compute_code_mask(masked_text) if eff_code else None
         seeded_org_code_mask: bytearray | None = None
         checked_literals: set[tuple[str, str]] = set()
         for sp in masked_spans:
@@ -4319,13 +4339,14 @@ class AirlockSession:
             audit_for_redactor,
             preserve_emails=frozenset(),
             enable_encoded_scanner=self.config.enable_encoded_scanner,
+            preserve_code_syntax=eff_code,
         )
         if redacted != audit_for_redactor:
             raise AirlockSecurityError(
                 "Outbound leak check failed: independent redactor detected surviving structured PII, "
                 "auth URL, or secret in outbound payload."
             )
-        if _detect_labeled_secret_spans(audit_text):
+        if _detect_labeled_secret_spans(audit_text, preserve_code_syntax=eff_code):
             raise AirlockSecurityError(
                 "Outbound leak check failed: surviving labeled secret assignment detected in outbound payload."
             )

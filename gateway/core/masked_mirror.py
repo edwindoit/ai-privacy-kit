@@ -140,6 +140,7 @@ MIRROR_MANIFEST_SCHEMA_VERSION = "masked_mirror_manifest.v1"
 MIRROR_REGISTRY_SCHEMA_VERSION = "masked_mirror_registry.v1"
 STAGED_PROPOSAL_SCHEMA_VERSION = "staged_proposal.v1"
 MIRROR_POLICY_FINGERPRINT_VERSION = 2
+MIRROR_CODE_SYNTAX_POLICY_VERSION = 2
 MIRROR_BRANCH_NAME = "mirror-base"
 MIRROR_GIT_USER_NAME = "Airlock Mirror"
 MIRROR_GIT_USER_EMAIL = "airlock-mirror@localhost.invalid"
@@ -639,18 +640,36 @@ _NON_SECRET_WORDS: frozenset[str] = frozenset({
     "enabled",
     "disabled",
 })
-_CODE_EXPR_PREFIXES: tuple[str, ...] = (
-    "os.environ",
-    "os.getenv",
-    "process.env",
-    "env.",
-    "config.",
-    "settings.",
-    "self.",
-    "cls.",
-    "kwargs.",
-    "args.",
-)
+_SOURCE_CODE_SYNTAX_EXTENSIONS: frozenset[str] = frozenset({
+    ".py",
+    ".pyi",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".swift",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".rb",
+    ".php",
+    ".cs",
+})
+
+
+def _is_source_code_syntax_path(relpath: str | None) -> bool:
+    """Return True only for actual source-code file extensions (never `.env`, `.ini`, `.yaml`, `.md`, etc.)."""
+    if not relpath:
+        return False
+    return Path(relpath).suffix.lower() in _SOURCE_CODE_SYNTAX_EXTENSIONS
 _REDACTED_PLACEHOLDER_RE = re.compile(r"^\[[A-Z0-9_]+_REDACTED(?:_\d+)?\]$")
 _URL_RE = re.compile(r"https?://[^\s<>\"'`|]+", re.IGNORECASE)
 _URL_USERINFO_RE = re.compile(r"^(https?://)([^/?#@]+)@", re.IGNORECASE)
@@ -2266,19 +2285,13 @@ def hard_redact_mirror_text(
     out = _AUTH_HEADER_RE.sub(_repl_auth, out)
 
     # 6. Labeled secrets via canonical Airlock detector (env vars, JSON keys, passwd:, etc.).
-    labeled_spans = _detect_labeled_secret_spans(out)
+    labeled_spans = _detect_labeled_secret_spans(out, preserve_code_syntax=preserve_code_syntax)
     if labeled_spans:
         lbl_parts: list[str] = []
         lbl_pos = 0
         for sp in sorted(labeled_spans, key=lambda item: item.start):
             if sp.start < lbl_pos:
                 continue
-            val = sp.text
-            is_quoted = sp.start > 0 and out[sp.start - 1] in ("'", '"')
-            if preserve_code_syntax and not is_quoted:
-                low_val = val.lower()
-                if any(low_val.startswith(p) for p in _CODE_EXPR_PREFIXES) or val.endswith(("(", "[")):
-                    continue
             lbl_parts.append(out[lbl_pos : sp.start])
             lbl_parts.append("[SECRET_REDACTED]")
             _bump("SECRET")
@@ -3895,6 +3908,8 @@ def _compute_policy_fingerprint(
         "permanent_strip_labels": sorted(config.permanent_strip_labels),
         "extra_exclude_globs": sorted(config.extra_exclude_globs),
     }
+    if config.profile == "code":
+        payload["code_syntax_version"] = MIRROR_CODE_SYNTAX_POLICY_VERSION
     if config.strict_additions:
         payload["strict_additions"] = sorted(config.strict_additions)
     if not eff_seed:
@@ -4492,12 +4507,14 @@ def _mask_content_for_mirror(
     session: AirlockSession,
     store: ProjectPseudonymStore,
     known_entities: Sequence[tuple[str, str]],
+    relpath: str | None = None,
 ) -> tuple[str, dict[str, int], dict[str, int]]:
     """Mask one file's text and enforce fail-closed outbound leak verification before write."""
     is_code = config.profile == "code"
+    is_source_code = is_code and _is_source_code_syntax_path(relpath)
 
     # 1. Hard Safety Floor irreversible redaction (secrets, IBAN, BSN/SSN, cards, local paths).
-    stage1, perm_counts = hard_redact_mirror_text(raw_text, preserve_code_syntax=is_code)
+    stage1, perm_counts = hard_redact_mirror_text(raw_text, preserve_code_syntax=is_source_code)
 
     # 2. Custom user strip terms.
     stage2, custom_hits = _apply_custom_strip_terms(stage1, config.custom_strip_terms)
@@ -4525,6 +4542,7 @@ def _mask_content_for_mirror(
     mask_res = session.mask(
         stage3_safe,
         known_entities=known_entities if not is_code else None,
+        preserve_code_syntax=is_source_code,
     )
     masked_text = mask_res.masked_text
 
@@ -4564,7 +4582,14 @@ def _mask_content_for_mirror(
             masked_text = masked_text.replace(sentinel, safe_rebuilt, 1)
 
     # 6. Final fail-closed outbound leak verification on the EXACT bytes about to hit mirror_root.
-    session.verify_no_outbound_leaks(masked_text, mask_res.spans)
+    if is_source_code == session.config.preserve_code_syntax:
+        session.verify_no_outbound_leaks(masked_text, mask_res.spans)
+    else:
+        session.verify_no_outbound_leaks(
+            masked_text,
+            mask_res.spans,
+            preserve_code_syntax=is_source_code,
+        )
 
     if _has_surviving_local_path(masked_text):
         raise AirlockSecurityError("Outbound leak check failed: surviving local filesystem path detected.")
@@ -4999,6 +5024,7 @@ def sync_project_mirror(
                 session=session,
                 store=store,
                 known_entities=known_entities,
+                relpath=rel,
             )
         except AirlockSecurityError as exc:
             blocked_files.append(rel)
@@ -5067,6 +5093,7 @@ def sync_project_mirror(
                     session=session,
                     store=store,
                     known_entities=known_entities,
+                    relpath=norm_live,
                 )
             except AirlockSecurityError as exc:
                 blocked_files.append(norm_live)
@@ -5785,6 +5812,7 @@ def apply_mirror_diff(
                         session=session,
                         store=store,
                         known_entities=(),
+                        relpath=real_rel,
                     )
                     _atomic_write_nofollow(
                         config.mirror_root / mir_rel,
