@@ -125,7 +125,6 @@ from .core.launcher import (
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
-    MAX_CONTROL_CORS_ORIGINS,
     MultiTierDispatcher,
     PrivacyProxyServer,
     ProxyConfig,
@@ -133,7 +132,7 @@ from .core.proxy import (
     UpstreamEndpoint,
     UpstreamRequest,
     UpstreamResult,
-    validate_cors_origin,
+    normalize_control_cors_origins,
 )
 from .core.router import PrivacyRouter, TierAvailability
 from .core.schema_exec import execute_restricted_sqlite, extract_sanitized_schema, load_tabular_bytes
@@ -561,24 +560,11 @@ class V2RuntimeConfig:
             object.__setattr__(self, "mirrors_root", Path(self.mirrors_root))
         if self.token_file is not None and not isinstance(self.token_file, Path):
             object.__setattr__(self, "token_file", Path(self.token_file))
-        if isinstance(self.control_cors_allowed_origins, (str, bytes)) or not isinstance(
-            self.control_cors_allowed_origins, (tuple, list)
-        ):
-            raise ContractValidationError(
-                "control_cors_allowed_origins must be a tuple or list of origin strings."
-            )
-        deduped_cors: list[str] = []
-        seen_cors: set[str] = set()
-        for raw_origin in self.control_cors_allowed_origins:
-            norm_origin = validate_cors_origin(raw_origin)
-            if norm_origin not in seen_cors:
-                seen_cors.add(norm_origin)
-                deduped_cors.append(norm_origin)
-                if len(deduped_cors) > MAX_CONTROL_CORS_ORIGINS:
-                    raise ContractValidationError(
-                        f"control_cors_allowed_origins supports at most {MAX_CONTROL_CORS_ORIGINS} entries."
-                    )
-        object.__setattr__(self, "control_cors_allowed_origins", tuple(deduped_cors))
+        object.__setattr__(
+            self,
+            "control_cors_allowed_origins",
+            normalize_control_cors_origins(self.control_cors_allowed_origins),
+        )
 
 
 def load_runtime_config(

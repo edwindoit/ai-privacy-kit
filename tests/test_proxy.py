@@ -59,6 +59,7 @@ from gateway.core.proxy import (  # noqa: E402
     _SessionStore,
     _lookup_header_ci,
     load_bearer_token,
+    normalize_control_cors_origins,
     parse_strict_json,
     resolve_preset_and_model,
     validate_bind_host,
@@ -12275,6 +12276,8 @@ class ControlCenterCorsTests(unittest.TestCase):
         valid_cases = {
             "t3code://app": "t3code://app",
             "T3CODE://APP": "t3code://app",
+            "tauri://localhost": "tauri://localhost",
+            "app://desktop": "app://desktop",
             "app+v2://desktop.local": "app+v2://desktop.local",
             "t3code://app:8443": "t3code://app:8443",
             "http://127.0.0.1:5173": "http://127.0.0.1:5173",
@@ -12286,6 +12289,7 @@ class ControlCenterCorsTests(unittest.TestCase):
             "http://[::1]:5173": "http://[::1]:5173",
             "https://[::1]:5173": "https://[::1]:5173",
             "http://[::1]": "http://[::1]",
+            "http://[0:0:0:0:0:0:0:1]:5173": "http://[::1]:5173",
         }
         for raw, expected in valid_cases.items():
             self.assertEqual(validate_cors_origin(raw), expected, raw)
@@ -12311,6 +12315,14 @@ class ControlCenterCorsTests(unittest.TestCase):
             "http://192.168.1.10:8080",
             "http://0.0.0.0:8080",
             "http://127.0.0.2:8080",
+            "http://0177.0.0.1:5173",
+            "http://127.000.000.001:5173",
+            "http://2130706433:5173",
+            "http://0x7f000001:5173",
+            "http://127.1:5173",
+            "http://[::ffff:127.0.0.1]:5173",
+            "https://[::ffff:127.0.0.1]:5173",
+            "http://[::ffff:7f00:1]:5173",
             "http://localhost.evil.com:5173",
             "http://127.0.0.1.evil.com:5173",
             "http://[fe80::1]:5173",
@@ -12324,6 +12336,15 @@ class ControlCenterCorsTests(unittest.TestCase):
             "about://blank",
             "ws://localhost:8080",
             "wss://localhost:8080",
+            "ftp://localhost:21",
+            "ftps://localhost:990",
+            "gopher://localhost:70",
+            "filesystem://app",
+            "view-source://app",
+            "chrome://settings",
+            "chrome-untrusted://app",
+            "edge://settings",
+            "devtools://devtools",
             "t3code://app/path",
             "t3code://app/",
             "t3code://user:pass@app",
@@ -12350,7 +12371,11 @@ class ControlCenterCorsTests(unittest.TestCase):
             with self.assertRaises(ContractValidationError, msg=f"Should reject {bad!r}"):
                 validate_cors_origin(bad)
 
-        # Deduplication, lowercase normalization, type guard, and 16-entry cap on ProxyConfig
+        # Exported normalize_control_cors_origins + ProxyConfig deduplication, normalization, type guard, and 16-entry cap
+        self.assertEqual(
+            normalize_control_cors_origins(["T3CODE://APP", "t3code://app", "TAURI://LOCALHOST"]),
+            ("t3code://app", "tauri://localhost"),
+        )
         cfg_norm = ProxyConfig(
             control_cors_allowed_origins=("T3CODE://APP", "t3code://app", "http://LOCALHOST:5173"),
         )
@@ -12729,6 +12754,181 @@ class ControlCenterCorsTests(unittest.TestCase):
                 self._assert_no_cors_headers(h2, "keep-alive follow-up non-CORS GET")
             finally:
                 conn.close()
+
+            # 11. /v1/control/state?slim=1 is explicitly ALLOWED for T3 slim polling (OPTIONS + GET)
+            st_slim_opt, hdrs_slim_opt, raw_slim_opt = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "OPTIONS",
+                "/v1/control/state?slim=1",
+                headers={"Origin": "t3code://app", "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(st_slim_opt, 204, raw_slim_opt)
+            self.assertEqual(hdrs_slim_opt.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_slim_opt.get("access-control-allow-methods"), "GET, OPTIONS")
+            self.assertNotIn("access-control-allow-credentials", hdrs_slim_opt)
+
+            st_slim_get, hdrs_slim_get, raw_slim_get = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "GET",
+                "/v1/control/state?slim=1",
+                headers={
+                    "Origin": "t3code://app",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Privacy-Control-Token": srv.control_token,
+                },
+            )
+            self.assertEqual(st_slim_get, 200, raw_slim_get.decode("utf-8"))
+            self.assertEqual(hdrs_slim_get.get("access-control-allow-origin"), "t3code://app")
+            self.assertEqual(hdrs_slim_get.get("vary"), "Origin")
+            self.assertNotIn("access-control-allow-credentials", hdrs_slim_get)
+            slim_body = json.loads(raw_slim_get.decode("utf-8"))
+            self.assertIn("settings", slim_body)
+            self.assertNotIn("analytics", slim_body)
+            self.assertNotIn("shield_events", slim_body)
+
+            # 12. Path-traversal and protocol-relative variants MUST all be rejected with ZERO CORS headers
+            for bad_target in (
+                "/v1/control/state/..",
+                "/v1/control/state/",
+                "/v1/control/state%2f..",
+                "//evil.com/v1/control/state",
+            ):
+                for bad_method in ("OPTIONS", "GET"):
+                    raw_req = (
+                        f"{bad_method} {bad_target} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"Origin: t3code://app\r\n"
+                        f"Sec-Fetch-Site: cross-site\r\n"
+                        f"X-Privacy-Control-Token: {srv.control_token}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    raw_resp = _raw_socket_exchange("127.0.0.1", srv.port, raw_req).decode(
+                        "utf-8", errors="replace"
+                    )
+                    status_line = raw_resp.splitlines()[0] if raw_resp else ""
+                    self.assertTrue(
+                        status_line.startswith(("HTTP/1.1 400 ", "HTTP/1.1 403 ", "HTTP/1.1 404 ", "HTTP/1.1 405 ")),
+                        f"Expected 4xx for {bad_method} {bad_target}, got: {status_line!r}",
+                    )
+                    self.assertNotIn(
+                        "access-control-allow-",
+                        raw_resp.lower(),
+                        f"Unexpected CORS header on {bad_method} {bad_target}: {raw_resp[:400]!r}",
+                    )
+
+            # 13. Strict Sec-Fetch-Site allowlist: spoofed, comma-folded, and duplicate Sec-Fetch-Site
+            #     MUST fail closed with 403 cross_site_blocked and ZERO CORS headers on OPTIONS, GET, POST
+            #     (both CORS-matched and non-CORS control requests).
+            for bad_sfs in (
+                "evil",
+                "same-origin, cross-site",
+                "cross-site, same-origin",
+                "cross-site, none",
+                "same-origin; cross-site",
+            ):
+                # 13a. OPTIONS preflight with allowlisted Origin + spoofed Sec-Fetch-Site
+                st_o, hdrs_o, raw_o = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "OPTIONS",
+                    "/v1/control/state",
+                    headers={"Origin": "t3code://app", "Sec-Fetch-Site": bad_sfs},
+                )
+                self.assertEqual(st_o, 403, f"OPTIONS bad SFS {bad_sfs!r}")
+                self.assertEqual(json.loads(raw_o.decode("utf-8"))["error"]["code"], "cross_site_blocked")
+                self._assert_no_cors_headers(hdrs_o, f"OPTIONS bad SFS {bad_sfs!r}")
+
+                # 13b. CORS GET /v1/control/state + POST /v1/control/settings with spoofed Sec-Fetch-Site
+                st_g, hdrs_g, raw_g = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state",
+                    headers={
+                        "Origin": "t3code://app",
+                        "Sec-Fetch-Site": bad_sfs,
+                        "X-Privacy-Control-Token": srv.control_token,
+                    },
+                )
+                self.assertEqual(st_g, 403, f"CORS GET bad SFS {bad_sfs!r}")
+                self.assertEqual(json.loads(raw_g.decode("utf-8"))["error"]["code"], "cross_site_blocked")
+                self._assert_no_cors_headers(hdrs_g, f"CORS GET bad SFS {bad_sfs!r}")
+
+                st_p, hdrs_p, raw_p = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "Origin": "t3code://app",
+                        "Sec-Fetch-Site": bad_sfs,
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_p, 403, f"CORS POST bad SFS {bad_sfs!r}")
+                self.assertEqual(json.loads(raw_p.decode("utf-8"))["error"]["code"], "cross_site_blocked")
+                self._assert_no_cors_headers(hdrs_p, f"CORS POST bad SFS {bad_sfs!r}")
+
+                # 13c. Non-CORS loopback GET /v1/control/state and POST /v1/control/settings with spoofed Sec-Fetch-Site
+                st_ng, hdrs_ng, raw_ng = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "GET",
+                    "/v1/control/state",
+                    headers={"Sec-Fetch-Site": bad_sfs},
+                )
+                self.assertEqual(st_ng, 403, f"Non-CORS GET bad SFS {bad_sfs!r}")
+                self.assertEqual(json.loads(raw_ng.decode("utf-8"))["error"]["code"], "cross_site_blocked")
+                self._assert_no_cors_headers(hdrs_ng, f"Non-CORS GET bad SFS {bad_sfs!r}")
+
+                st_np, hdrs_np, raw_np = _http_raw_request(
+                    "127.0.0.1",
+                    srv.port,
+                    "POST",
+                    "/v1/control/settings",
+                    headers={
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                        "Sec-Fetch-Site": bad_sfs,
+                        "X-Privacy-Control-Token": srv.control_token,
+                        "Content-Type": "application/json",
+                    },
+                    body=json.dumps({"lockdown": False}).encode("utf-8"),
+                )
+                self.assertEqual(st_np, 403, f"Non-CORS POST bad SFS {bad_sfs!r}")
+                self.assertEqual(json.loads(raw_np.decode("utf-8"))["error"]["code"], "cross_site_blocked")
+                self._assert_no_cors_headers(hdrs_np, f"Non-CORS POST bad SFS {bad_sfs!r}")
+
+            # 13d. Duplicate Sec-Fetch-Site headers fail closed with 403 cross_site_blocked on OPTIONS, GET, and POST
+            for dup_method, dup_path, dup_body in (
+                ("OPTIONS", "/v1/control/state", b""),
+                ("GET", "/v1/control/state", b""),
+                ("POST", "/v1/control/settings", json.dumps({"lockdown": False}).encode("utf-8")),
+            ):
+                extra_ct = (
+                    f"Content-Type: application/json\r\nContent-Length: {len(dup_body)}\r\n"
+                    if dup_body
+                    else ""
+                )
+                raw_req = (
+                    f"{dup_method} {dup_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{srv.port}\r\n"
+                    f"Origin: t3code://app\r\n"
+                    f"Sec-Fetch-Site: same-origin\r\n"
+                    f"Sec-Fetch-Site: cross-site\r\n"
+                    f"X-Privacy-Control-Token: {srv.control_token}\r\n"
+                    f"{extra_ct}"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + dup_body
+                raw_resp = _raw_socket_exchange("127.0.0.1", srv.port, raw_req).decode(
+                    "utf-8", errors="replace"
+                )
+                self.assertTrue(raw_resp.startswith("HTTP/1.1 403 "), raw_resp[:200])
+                self.assertIn("cross_site_blocked", raw_resp)
+                self.assertNotIn("access-control-allow-", raw_resp.lower())
 
 
 if __name__ == "__main__":

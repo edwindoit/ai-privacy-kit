@@ -2145,6 +2145,15 @@ _FORBIDDEN_CORS_SCHEMES: frozenset[str] = frozenset({
     "about",
     "ws",
     "wss",
+    "ftp",
+    "ftps",
+    "gopher",
+    "filesystem",
+    "view-source",
+    "chrome",
+    "chrome-untrusted",
+    "edge",
+    "devtools",
 })
 
 
@@ -2153,8 +2162,8 @@ def validate_cors_origin(raw: str) -> str:
 
     Allows ONLY exact ``scheme://host[:port]`` origins:
     - Custom desktop app schemes matching ``^[a-z][a-z0-9+.-]{1,31}$`` (excluding
-      ``javascript``, ``data``, ``vbscript``, ``file``, ``blob``, ``about``, ``ws``, ``wss``)
-      with a valid lowercase host (e.g., ``t3code://app``), OR
+      forbidden script, legacy, and browser-internal schemes in ``_FORBIDDEN_CORS_SCHEMES``)
+      with a valid lowercase host (e.g., ``t3code://app``, ``tauri://localhost``, ``app://desktop``), OR
     - Loopback ``http(s)://127.0.0.1[:port]``, ``http(s)://localhost[:port]``, or
       ``http(s)://[::1][:port]``.
 
@@ -2262,7 +2271,7 @@ def validate_cors_origin(raw: str) -> str:
     return f"{scheme}://{host_rendered}"
 
 
-def _normalize_control_cors_origins(raw_origins: Sequence[str]) -> tuple[str, ...]:
+def normalize_control_cors_origins(raw_origins: Sequence[str]) -> tuple[str, ...]:
     """Validate, lowercase-normalize, deduplicate, and bound ``control_cors_allowed_origins``."""
     if isinstance(raw_origins, (str, bytes)) or not isinstance(raw_origins, (tuple, list)):
         raise ContractValidationError(
@@ -3566,7 +3575,7 @@ class ProxyConfig:
         object.__setattr__(
             self,
             "control_cors_allowed_origins",
-            _normalize_control_cors_origins(self.control_cors_allowed_origins),
+            normalize_control_cors_origins(self.control_cors_allowed_origins),
         )
         if not isinstance(self.expose_local_shield_originals, bool):
             raise ContractValidationError("expose_local_shield_originals must be a bool.")
@@ -5157,12 +5166,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             return matched_cors_origin
 
-        if sec_fetch == "cross-site":
+        if sec_fetch not in ("", "same-origin", "same-site", "none"):
             raise _HttpRequestError(
                 403,
                 "forbidden",
                 "cross_site_blocked",
-                "Cross-site requests to Control Center endpoints are forbidden.",
+                "Cross-site or invalid Sec-Fetch-Site requests to Control Center endpoints are forbidden.",
                 close_connection=True,
             )
 
@@ -5209,7 +5218,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 close_connection=True,
             )
 
-        matched_origin = self._match_allowed_cors_origin(route_path)
+        matched_origin = self._enforce_control_origin_and_fetch_metadata(route_path)
         if matched_origin is None:
             raise _HttpRequestError(
                 403,
@@ -5324,7 +5333,14 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _enforce_control_write_guard(self) -> None:
         """Enforce trusted control access (loopback or private tailnet) + CSRF/control-token guard."""
-        self._enforce_loopback_only()
+        if not self._is_trusted_control_request():
+            raise _HttpRequestError(
+                403,
+                "forbidden",
+                "loopback_only",
+                "This Privacy Shield endpoint is restricted to local loopback or private Tailscale tailnet requests.",
+                close_connection=True,
+            )
         self._enforce_control_token_guard()
 
     def _reject_direct_encrypt_pseudonym_maps_change(self, patch: Mapping[str, Any]) -> None:
@@ -5349,8 +5365,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         require_content_type_when_empty: bool = True,
     ) -> dict[str, Any]:
         """Enforce loopback + control-token + JSON Content-Type guards and read bounded JSON body."""
-        self._enforce_loopback_only()
-        self._enforce_control_token_guard()
+        self._enforce_control_write_guard()
         has_body = self._has_request_body_headers()
         if allow_empty and not has_body:
             if require_content_type_when_empty:
@@ -9146,10 +9161,26 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         self._active_cors_origin: str | None = None
         self._current_route_path: str = ""
         try:
+            self._enforce_host_header()
+            if not self.path.startswith("/") or self.path.startswith("//"):
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_request_target",
+                    "Request target must be a single-slash origin-form path.",
+                    close_connection=True,
+                )
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.scheme or parsed.netloc:
+                raise _HttpRequestError(
+                    400,
+                    "invalid_request_error",
+                    "invalid_request_target",
+                    "Request target must be a single-slash origin-form path.",
+                    close_connection=True,
+                )
             route_path = parsed.path
             self._current_route_path = route_path
-            self._enforce_host_header()
             self._enforce_bearer_auth(method, route_path)
 
             if method == "OPTIONS":
@@ -12320,6 +12351,7 @@ __all__ = [
     "dispatch_local_tee_proxy_chat",
     "load_bearer_token",
     "load_tee_provider_api_key",
+    "normalize_control_cors_origins",
     "parse_strict_json",
     "register_default_diagnostics_runners",
     "resolve_preset_and_model",
