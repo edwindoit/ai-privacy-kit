@@ -59,7 +59,17 @@ from .encoded_scanner import (
     redact_encoded_secrets,
     scan_encoded_secrets,
 )
-from .person_scorer import MultiLangPersonScorer, compute_code_mask
+from .person_scorer import (
+    AMBIGUOUS_GIVEN_NAMES as _AMB_GIVEN_NAMES,
+    MultiLangPersonScorer,
+    UNAMBIGUOUS_GIVEN_NAMES as _UNAMB_GIVEN_NAMES,
+    UNAMBIGUOUS_SURNAMES as _UNAMB_SURNAMES,
+    _COMMON_WORDS as _PERSON_COMMON_WORDS,
+    _MONTHS_AND_DAYS as _PERSON_MONTHS_AND_DAYS,
+    _TECH_PLACE_ORG_ANTI as _PERSON_TECH_PLACE_ORG_ANTI,
+    _is_camel_case as _is_person_camel_case,
+    compute_code_mask,
+)
 from .router import (
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
     find_line_comment_start,
@@ -1940,6 +1950,129 @@ class GlinerSpanDetector:
         return _resolve_overlapping_spans(spans)
 
 
+_GATEWAY_REDACTED_MARKER_LABELS: tuple[str, ...] = (
+    "SECRET",
+    "AUTH",
+    "KEY",
+    "IBAN",
+    "NATIONAL_ID",
+    "SSN",
+    "BSN",
+    "ID",
+    "CARD",
+    "EMAIL",
+    "PHONE",
+    "PERSON",
+    "ORG",
+    "LOC",
+    "DATE",
+    "AMOUNT",
+    "LOCAL_PATH",
+    "LOCAL_HOST",
+    "PRIVATE_HOST",
+    "HOST",
+    "USER",
+    "TAILSCALE_IP",
+    "PRIVATE_IP",
+    "CUSTOM",
+    "LABEL",
+)
+
+_AIRLOCK_PLACEHOLDER_OR_REDACTED_RE = re.compile(
+    rf"(?:{TYPED_TOKEN_RE.pattern})|\[(?:{'|'.join(_GATEWAY_REDACTED_MARKER_LABELS)})_REDACTED(?:_\d+)?\]"
+)
+
+_NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS: frozenset[str] = frozenset({
+    "read", "write", "edit", "bash", "grep", "glob", "search", "fetch",
+    "list", "create", "update", "delete", "run", "check", "open", "close",
+    "send", "post", "get", "set", "show", "find", "help", "start", "stop",
+    "build", "test", "save", "load", "copy", "paste", "move", "plan", "ask",
+    "allow", "block", "mask", "note", "file", "folder", "code", "tool",
+    "agent", "local", "cloud", "config", "setup", "doctor", "status",
+    "webfetch", "websearch", "multiedit", "notebookedit", "todowrite",
+    "todoread", "apply", "patch", "diff", "shell", "exec", "eval", "query",
+    "browse", "click", "type", "scroll", "screenshot", "inspect", "view",
+    "sync", "resync", "audit", "route", "serve", "restore", "reset",
+    "clear", "remove", "add", "append", "insert", "replace", "select",
+    "submit", "cancel", "retry", "wait", "sleep", "kill", "spawn",
+    "delegate", "review", "approve", "reject", "commit", "push", "pull",
+    "merge", "branch", "checkout", "clone", "init", "install", "uninstall",
+    "upgrade", "download", "upload", "export", "import", "parse", "format",
+    "render", "print", "log", "debug", "trace", "profile", "verify",
+    "validate", "scan", "clean", "scrub", "redact", "strip", "encrypt",
+    "decrypt", "sign", "hash", "encode", "decode", "analyze", "analyse",
+    "summarize", "summarise", "explain", "describe", "compare", "translate",
+    "refactor", "fix", "generate", "extract", "classify", "detect", "filter",
+    "sort", "count", "compute", "calculate", "convert", "transform",
+    "prepare", "process", "handle", "manage", "configure", "enable",
+    "disable", "toggle", "launch", "connect", "disconnect", "monitor",
+    "watch", "track", "report", "display", "output", "return", "resolve",
+    "match", "split", "join", "lint", "compile", "deploy", "publish",
+    "release", "archive", "backup", "migrate", "refresh", "reload",
+    "restart", "pause", "resume", "abort", "terminate", "exit", "quit",
+})
+
+_NEWMEAN_NON_PERSON_SINGLE_WORDS: frozenset[str] = (
+    _PERSON_COMMON_WORDS
+    | _PERSON_TECH_PLACE_ORG_ANTI
+    | (_PERSON_MONTHS_AND_DAYS - _AMB_GIVEN_NAMES)
+    | _NEWMEAN_NON_PERSON_IMPERATIVES_AND_TOOLS
+)
+
+_NEWMEAN_JSON_TOOL_NAME_BEFORE_RE = re.compile(r'"name"\s*:\s*"$')
+_NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE = re.compile(
+    r'^"\s*,\s*(?:[^{}]{0,240},\s*)?(?:"(?:input_schema|parameters)"\s*:|"type"\s*:\s*"(?:function|tool)")'
+)
+
+_PREFIXED_CAMEL_SURNAME_PREFIXES: tuple[str, ...] = (
+    "VanDer", "VanDen", "VanDe", "VanHet", "DeLa", "DeLos", "DeLas", "DeLe",
+    "Del", "Des", "Dos", "Das", "Den", "Der", "Van", "Von", "Mac", "Mc",
+    "De", "Di", "Da", "Du", "La", "Le", "Lo",
+)
+
+
+def _is_prefixed_camel_surname(word: str) -> bool:
+    """Return True for joined prefixed surnames like ``DeVries``, ``VanDerBerg``, ``DiCaprio``, ``LaRoche``, ``LeBlanc``."""
+    for pref in _PREFIXED_CAMEL_SURNAME_PREFIXES:
+        if word.startswith(pref) and len(word) >= len(pref) + 2:
+            rest = word[len(pref):]
+            if (
+                rest[0].isupper()
+                and rest[1:].islower()
+                and rest.casefold() not in _NEWMEAN_NON_PERSON_SINGLE_WORDS
+            ):
+                return True
+    return False
+
+
+def _is_newmean_single_word_person_fp(
+    text: str,
+    start: int,
+    end: int,
+    span_text: str,
+) -> bool:
+    """Return True when a single-word ``PERSON`` span from ``newmean_pii`` is a non-person FP."""
+    stripped = span_text.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    low = stripped.casefold()
+    if low in _NEWMEAN_NON_PERSON_SINGLE_WORDS:
+        return True
+    if any(ch in "_/:.\\" or ch.isdigit() for ch in stripped):
+        return True
+    if low in _UNAMB_GIVEN_NAMES or low in _UNAMB_SURNAMES:
+        return False
+    if stripped.isupper() and len(stripped) >= 2:
+        return True
+    if _is_person_camel_case(stripped) and not _is_prefixed_camel_surname(stripped):
+        return True
+    before = text[max(0, start - 24) : start]
+    after = text[end : min(len(text), end + 280)]
+    if _NEWMEAN_JSON_TOOL_NAME_BEFORE_RE.search(before) and _NEWMEAN_JSON_TOOL_SCHEMA_AFTER_RE.match(after):
+        return True
+    return False
+
+
 class NewmeanPiiSpanDetector:
     """Optional lazy-imported ``newmean_pii`` span detector implementing ``EntityDetector``.
 
@@ -2088,6 +2221,10 @@ class NewmeanPiiSpanDetector:
             raw_items = raw_out
 
         text_len = len(text)
+        protected_ranges = [
+            (m.start(), m.end()) for m in _AIRLOCK_PLACEHOLDER_OR_REDACTED_RE.finditer(text)
+        ]
+        protected_starts = [r[0] for r in protected_ranges]
         spans: list[EntitySpan] = []
         for raw_item in raw_items or ():
             fields = self._extract_span_fields(raw_item)
@@ -2096,6 +2233,10 @@ class NewmeanPiiSpanDetector:
             start, end, raw_label, conf = fields
             if start < 0 or end <= start or end > text_len:
                 continue
+            if protected_ranges:
+                idx = bisect.bisect_right(protected_starts, start) - 1
+                if idx >= 0 and protected_ranges[idx][1] >= end:
+                    continue
             if not self.include_level2 and raw_label.endswith("_L2"):
                 continue
 
@@ -2108,6 +2249,8 @@ class NewmeanPiiSpanDetector:
                 continue
 
             span_text = text[start:end]
+            if mapped == "PERSON" and _is_newmean_single_word_person_fp(text, start, end, span_text):
+                continue
             if mapped == "NATIONAL_ID":
                 if _is_clinical_or_measurement_adjacent(text, start, end):
                     continue

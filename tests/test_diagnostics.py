@@ -914,6 +914,91 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
             ):
                 self.assertEqual(by_id[fs_pid].status, "fail", f"{fs_pid} scored false-green unsandboxed")
 
+    def test_resolve_sandbox_probe_python_escapes_home_venv_and_home_binary(self) -> None:
+        from gateway.core.diagnostics import _resolve_sandbox_probe_python
+
+        with tempfile.TemporaryDirectory(prefix="doc-venv-py-") as td:
+            root = Path(os.path.realpath(td))
+            fake_home = root / "fake_home"
+            venv_bin = fake_home / ".local" / "venvs" / "ai-privacy-kit" / "bin"
+            outside_bin = root / "outside" / "bin"
+            venv_bin.mkdir(parents=True, mode=0o700)
+            outside_bin.mkdir(parents=True, mode=0o700)
+
+            real_outside_py = outside_bin / "python3"
+            _write_mode(real_outside_py, "#!/bin/sh\nexit 0\n", 0o755)
+
+            # 1. $HOME venv symlink pointing outside $HOME resolves to the real outside interpreter
+            venv_symlink = venv_bin / "python3"
+            venv_symlink.symlink_to(real_outside_py)
+            resolved = _resolve_sandbox_probe_python(str(venv_symlink), home_dir=fake_home)
+            self.assertEqual(resolved, os.path.realpath(str(real_outside_py)))
+            self.assertFalse(resolved.startswith(os.path.realpath(str(fake_home)) + os.sep))
+
+            # 2. Real executable living inside $HOME (e.g. pyenv/uv-managed python) falls back outside $HOME
+            home_owned_py = venv_bin / "python3-home"
+            _write_mode(home_owned_py, "#!/bin/sh\nexit 0\n", 0o755)
+            with (
+                mock.patch.object(sys, "executable", str(home_owned_py)),
+                mock.patch.object(sys, "_base_executable", str(home_owned_py), create=True),
+            ):
+                fallback = _resolve_sandbox_probe_python(str(home_owned_py), home_dir=fake_home)
+            self.assertFalse(fallback.startswith(os.path.realpath(str(fake_home)) + os.sep))
+            self.assertTrue(os.path.isfile(fallback) and os.access(fallback, os.X_OK))
+
+            # 3. P2: Hijacked PATH entry outside $HOME MUST be ignored (no shutil.which fallback)
+            hijack_bin = root / "hijack_path"
+            hijack_bin.mkdir(parents=True, mode=0o700)
+            hijacked_py = hijack_bin / "python3"
+            _write_mode(hijacked_py, "#!/bin/sh\necho HIJACKED\n", 0o755)
+            hijacked_path = f"{hijack_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+            with (
+                mock.patch.dict(os.environ, {"PATH": hijacked_path}),
+                mock.patch.object(sys, "executable", str(home_owned_py)),
+                mock.patch.object(sys, "_base_executable", str(home_owned_py), create=True),
+            ):
+                resolved_under_hijack = _resolve_sandbox_probe_python(str(home_owned_py), home_dir=fake_home)
+            self.assertNotEqual(os.path.realpath(resolved_under_hijack), os.path.realpath(str(hijacked_py)))
+            self.assertFalse(resolved_under_hijack.startswith(os.path.realpath(str(hijack_bin)) + os.sep))
+
+            # 4. World-writable executable outside $HOME MUST be rejected
+            world_writable_py = outside_bin / "python3-ww"
+            _write_mode(world_writable_py, "#!/bin/sh\nexit 0\n", 0o777)
+            with (
+                mock.patch.object(sys, "executable", str(home_owned_py)),
+                mock.patch.object(sys, "_base_executable", str(home_owned_py), create=True),
+            ):
+                resolved_no_ww = _resolve_sandbox_probe_python(str(world_writable_py), home_dir=fake_home)
+            self.assertNotEqual(os.path.realpath(resolved_no_ww), os.path.realpath(str(world_writable_py)))
+            self.assertEqual(os.lstat(resolved_no_ww).st_mode & 0o002, 0)
+
+    def test_selftest_passes_with_simulated_newmean_pii_placeholder_and_tool_fps(self) -> None:
+        class _SimulatedNewmean173:
+            def detect(self, text: str) -> list[dict[str, Any]]:
+                out: list[dict[str, Any]] = []
+                for m in re.finditer(r"PERSON_[0-9a-f]{6}_[0-9]+", text):
+                    out.append({"start": m.start(), "end": m.end(), "label": "SECRET", "score": 1.0})
+                for tool_name in ("Read", "Edit", "Write", "Bash", "Grep", "Search", "Fetch"):
+                    pos = 0
+                    while True:
+                        idx = text.find(tool_name, pos)
+                        if idx < 0:
+                            break
+                        out.append({"start": idx, "end": idx + len(tool_name), "label": "PERSON", "score": 1.0})
+                        pos = idx + len(tool_name)
+                return out
+
+        def _fake_create_redactor(**kwargs: Any) -> _SimulatedNewmean173:
+            return _SimulatedNewmean173()
+
+        fake_mod = type(sys)("newmean_pii")
+        fake_mod.create_redactor = _fake_create_redactor  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"newmean_pii": fake_mod}):
+            rep = run_proxy_selftest()
+        self.assertTrue(rep.ok, format_selftest_report(rep))
+        self.assertEqual(rep.failed_count, 0)
+        self.assertEqual(len(rep.checks), 8)
+
     def test_doctor_fs_deny_probes_require_eperm_marker_and_missing_home_skips(self) -> None:
         """P1 #2: FileNotFoundError/unexpected exit without BLOCKED_EPERM fails; missing home_dir skips."""
 

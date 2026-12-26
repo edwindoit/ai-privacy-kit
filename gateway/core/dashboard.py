@@ -29,6 +29,7 @@ import json
 import os
 import re
 import stat
+import tomllib
 import urllib.parse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -1486,12 +1487,59 @@ _THREAD_URL_RE = re.compile(r"(?:https?|t3-thread)://[^\s\x00-\x1f\x7f-\x9f\"'<>
 _REPO_URL_RE = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?(?:/[A-Za-z0-9._~-]+)*/?")
 
 
+_PYPROJECT_FALLBACK_PATH = Path(__file__).resolve().parents[2] / "pyproject.toml"
+_MAX_PYPROJECT_BYTES = 64 * 1024
+
+
+def _resolve_repo_url_from_pyproject(pyproject_path: Path | None = None) -> str:
+    """Read validated Repository/Homepage URL from a local checkout's `pyproject.toml`."""
+    target = pyproject_path if pyproject_path is not None else _PYPROJECT_FALLBACK_PATH
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_PYPROJECT_BYTES:
+            return ""
+        raw = os.read(fd, _MAX_PYPROJECT_BYTES + 1)
+        if len(raw) > _MAX_PYPROJECT_BYTES:
+            return ""
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except Exception:
+        return ""
+    project = parsed.get("project")
+    if not isinstance(project, Mapping):
+        return ""
+    urls = project.get("urls")
+    if not isinstance(urls, Mapping):
+        return ""
+    found: dict[str, str] = {}
+    for key, val in urls.items():
+        if isinstance(key, str) and isinstance(val, str):
+            found.setdefault(key.strip().lower(), val.strip())
+    for label in ("repository", "homepage"):
+        url = found.get(label, "")
+        if _REPO_URL_RE.fullmatch(url):
+            return url.rstrip("/")
+    return ""
+
+
 def _resolve_repo_url() -> str:
-    """Return the project page from the installed package metadata, or `""` for a checkout that is not installed."""
+    """Return the project page from installed package metadata, falling back to local `pyproject.toml`."""
     try:
         entries = importlib.metadata.metadata("ai-privacy-kit").get_all("Project-URL") or ()
     except Exception:
-        return ""
+        return _resolve_repo_url_from_pyproject()
     found: dict[str, str] = {}
     for entry in entries:
         label, _, url = str(entry).partition(",")
@@ -1894,6 +1942,11 @@ _DASHBOARD_JS = r"""
   // The project page comes from the installed package. A checkout that is not installed has none, so the text then stays general.
   var REPO = /^https:/.test(safeUrl(D.repo_url)) ? safeUrl(D.repo_url).replace(/\/$/, "") : "";
   var AGENT_PROMPT = "Read `" + (REPO ? REPO + "/blob/main/llms-install.md` first" : "llms-install.md` in the `ai-privacy-kit` folder first") + " and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from " + (REPO ? "`" + REPO + "`" : "that folder") + ", run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and stop for my approval before onboarding folders, installing the background service, or editing any agent config.";
+  var HOSTNAME = (typeof location !== "undefined" && location && typeof location.hostname === "string") ? location.hostname.toLowerCase() : "";
+  var REMOTE = Boolean(HOSTNAME && HOSTNAME !== "127.0.0.1" && HOSTNAME !== "localhost" && HOSTNAME !== "::1" && HOSTNAME !== "[::1]");
+  var THIS_MAC = REMOTE ? "the host Mac" : "this Mac";
+  var ON_HOST = "on " + THIS_MAC;
+  var RUN_ON_HOST = REMOTE ? " Run on the host Mac running Privacy Shield." : "";
 
   function cfg(key) { return C.settings[key]; }
   function terms(key) { return list(C.settings[key]).filter(function (x) { return typeof x === "string"; }); }
@@ -1978,9 +2031,9 @@ _DASHBOARD_JS = r"""
     return ["ask", s === "blocked" ? "Address not allowed" : "Not running"];
   }
   var TEES = {
-    tinfoil: { name: "Tinfoil", box: "a Tinfoil enclave", d: "Pay as you go. Your Mac checks the enclave and encrypts prompts before they leave. Save your API key in `~/.config/tinfoil/api-key`.", cmds: ["curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh", "chmod 600 ~/.config/tinfoil/api-key", "tinfoil-proxy"] },
-    maple: { name: "Maple", box: "a Maple enclave", d: "The same check on your Mac. A good choice if you already use Maple. Save your API key in `~/.config/maple/api-key`.", cmds: ["chmod 600 ~/.config/maple/api-key", "maple-proxy"] },
-    custom_tee_proxy: { name: "Custom proxy", box: "your own enclave", d: "Your own encrypting proxy, on this Mac or on your private Tailscale network.", cmds: [] },
+    tinfoil: { name: "Tinfoil", box: "a Tinfoil enclave", d: "Pay as you go. Your Mac checks the enclave and encrypts prompts before they leave. Save your API key in `~/.config/tinfoil/api-key`." + RUN_ON_HOST, cmds: ["curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh", "chmod 600 ~/.config/tinfoil/api-key", "tinfoil-proxy"] },
+    maple: { name: "Maple", box: "a Maple enclave", d: "The same check on your Mac. A good choice if you already use Maple. Save your API key in `~/.config/maple/api-key`." + RUN_ON_HOST, cmds: ["chmod 600 ~/.config/maple/api-key", "maple-proxy"] },
+    custom_tee_proxy: { name: "Custom proxy", box: "your own enclave", d: "Your own encrypting proxy, " + ON_HOST + " or on your private Tailscale network.", cmds: [] },
     openrouter_tee: { name: "OpenRouter", box: "OpenRouter", d: "", cmds: [] }
   };
   function teeId() { return has(TEES, cfg("tee_provider")) ? cfg("tee_provider") : "tinfoil"; }
@@ -2024,22 +2077,22 @@ _DASHBOARD_JS = r"""
   // ---- Guided setup: one short step for every part that can be missing ----
   // Without a project page, the command installs your local copy. It never falls back to a package with the same name on a public index.
   function installCmd(tool, extras) { return tool + (REPO ? ' "ai-privacy-kit[' + extras + "] @ git+" + REPO + '.git"' : ' "./ai-privacy-kit[' + extras + ']"'); }
-  var INSTALL_AT = REPO ? "" : " Run it in the folder that holds `ai-privacy-kit`.";
+  var INSTALL_AT = (REPO ? "" : " Run it in the folder that holds `ai-privacy-kit`.") + RUN_ON_HOST;
   var LOCAL_APPS = [["Ollama", "http://127.0.0.1:11434"], ["LM Studio", "http://127.0.0.1:1234"], ["llama-server / MLX", "http://127.0.0.1:8080"]];
   function field(name, label, value, ph, cls) { return "<label" + (cls ? ' class="' + cls + '"' : "") + ">" + escHtml(label) + '<input class="line-in" type="text" name="' + name + '" value="' + escHtml(value || "") + '" placeholder="' + escHtml(ph || "") + '" autocomplete="off" spellcheck="false"></label>'; }
   function endpointForm(kind) {
     var h = obj(C.model_health["local_" + kind]), found = list(h.models).slice(0, 8), key = "local_" + kind;
-    return '<form class="full" data-form="endpoint:' + kind + '"><div class="cmds">' + cmdBox("ollama pull gemma4:12b") + '<span class="d">or use a model you already run.</span></div><div class="cmds gap"><span class="d">Fill in for:</span>' + LOCAL_APPS.map(function (a) { return '<button type="button" class="btn sm"' + act("fill:" + kind, a[1]) + ">" + a[0] + "</button>"; }).join("") + '</div><div class="fields gap">' +
-      field("url", "Address on this Mac", cfg(key + "_url"), "http://127.0.0.1:11434") + field("model", "Model name", cfg(key + "_model"), "gemma4:12b") + "</div>" + (found.length ? '<div class="cmds gap"><span class="d">Found:</span>' + found.map(function (m) { return '<button type="button" class="btn sm"' + act("pickmodel:" + kind, m) + ">" + escHtml(m) + "</button>"; }).join("") + "</div>" : "") +
+    return '<form class="full" data-form="endpoint:' + kind + '"><div class="cmds">' + cmdBox("ollama pull gemma4:12b") + '<span class="d">or use a model you already run.' + escHtml(RUN_ON_HOST) + '</span></div><div class="cmds gap"><span class="d">Fill in for:</span>' + LOCAL_APPS.map(function (a) { return '<button type="button" class="btn sm"' + act("fill:" + kind, a[1]) + ">" + a[0] + "</button>"; }).join("") + '</div><div class="fields gap">' +
+      field("url", "Address " + ON_HOST, cfg(key + "_url"), "http://127.0.0.1:11434") + field("model", "Model name", cfg(key + "_model"), "gemma4:12b") + "</div>" + (found.length ? '<div class="cmds gap"><span class="d">Found:</span>' + found.map(function (m) { return '<button type="button" class="btn sm"' + act("pickmodel:" + kind, m) + ">" + escHtml(m) + "</button>"; }).join("") + "</div>" : "") +
       errorOf(key) + '<div class="guide-r gap"><span class="st ' + health(kind)[0] + '" role="status"><span class="dot"></span>' + escHtml(health(kind)[1]) + '</span><button type="submit" class="btn-primary end"' + (U.busy.probe ? " disabled" : "") + ">Save and check</button></div></form>";
   }
   function recheck(id, label) { return '<button type="button" class="btn-primary end"' + act("recheck", id) + (U.busy.caps ? " disabled" : "") + ">" + (U.busy.caps ? "Checking\u2026" : label || "Check again") + "</button>"; }
   var GUIDES = {
-    newmean: function () { return ["Install newmean-pii", "One small download (11 MB). It runs on this Mac. Use one of these commands, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended")) + cmdBox(installCmd("pip install", "recommended")) + recheck("newmean")]; },
-    gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, on this Mac. Run this, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended,gliner")) + recheck("gliner")]; },
-    chat: function () { return ["Local AI model", "Reads private files on this Mac, and scans edits before you apply them.", endpointForm("chat")]; },
-    vision: function () { return ["Local vision model", "Looks at images, screenshots, websites, and apps on this Mac.", endpointForm("vision")]; },
-    browser: function () { return ["Browser driver", "Opens websites in a separate browser on this Mac. Run this, then check again.", cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
+    newmean: function () { return ["Install newmean-pii", "One small download (11 MB). It runs " + ON_HOST + ". Use one of these commands, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended")) + cmdBox(installCmd("pip install", "recommended")) + recheck("newmean")]; },
+    gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, " + ON_HOST + ". Run this, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended,gliner")) + recheck("gliner")]; },
+    chat: function () { return ["Local AI model", "Reads private files " + ON_HOST + ", and scans edits before you apply them.", endpointForm("chat")]; },
+    vision: function () { return ["Local vision model", "Looks at images, screenshots, websites, and apps " + ON_HOST + ".", endpointForm("vision")]; },
+    browser: function () { return ["Browser driver", "Opens websites in a separate browser " + ON_HOST + ". Run this, then check again." + RUN_ON_HOST, cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
     perm: function () {
       var d = cap("desktop_driver"), target = d.grant_target_name || "Privacy Shield";
       return ["Allow Desktop Control in macOS", "In System Settings \u203a Privacy & Security, turn on **" + target + "** for both.", '<div class="full steps">' + [["screen_recording", "Screen Recording"], ["accessibility", "Accessibility"]].map(function (p) {
@@ -2073,7 +2126,7 @@ _DASHBOARD_JS = r"""
   }
   function detRow(id, where) {
     var nm = id === "newmean", name = nm ? "newmean-pii" : "GLiNER", g = nm ? null : gliner();
-    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + (nm ? badge("good", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 finds names without a label \u00b7 runs on this Mac" : escHtml(g.text)) + "</span></div></div>" +
+    return '<div class="route static' + (runs(id) ? "" : " off") + '" data-item="' + id + '"><div class="route-s"><span class="tile">' + ic(nm ? "user" : "gliner") + '</span><div class="route-t"><b' + (nm ? ' class="m"' : "") + ">" + name + "</b>" + (nm ? badge("good", "Recommended") : badge("off", "Optional")) + "<span>" + (nm ? "11 MB \u00b7 finds names without a label \u00b7 runs " + ON_HOST : escHtml(g.text)) + "</span></div></div>" +
       (ready(id) ? seg(name, "det:" + id, detOn(id) ? "on" : "off", ONOFF, "sm") : '<span class="need-s">' + badge("ask", "Not installed") + goBtn(id, where, nm ? "Install 11 MB" : "Install ~1 GB") + "</span>") +
       (g && ready(id) && g.run ? '<div class="full"><button type="button" class="btn sm"' + act("gliner") + (g.busy ? " disabled" : "") + ">" + (g.busy ? "Learning names\u2026" : "Run now") + "</button>" + errorOf("gliner") + "</div>" : "") + guide(id, where) + "</div>";
   }
@@ -2086,7 +2139,7 @@ _DASHBOARD_JS = r"""
     return row({ ico: "lock", t: "Secrets", ctl: badge("good", "Always blocked", "lock"), full: '<div class="tags">' + tags(["Passwords", "API keys", "Encoded secrets", "IBANs", "National IDs", "Cards"], "perm") + "</div>" }) +
       row({ ico: "user", t: "Auto-detect names, companies & contacts", ctl: sw("Auto-detect names, companies and contacts", "mask_third_party_details", autoMask()), full: '<div class="tags">' + tags(["Masked: " + kinds[0]], "rev") + tags(["Plain: " + kinds[1]], "") + "</div>" }) +
       row({ ico: "stop", t: "Personal blocklist", b: badge("off", plural(terms("custom_strip_terms").length, "entry", "entries")), d: "Always masked everywhere\u2014great for nicknames, clients, or project codenames auto-detection might miss.", full: '<div class="gap">' + blocklist("Add a nickname, client, or codename") + "</div>" }) +
-      row({ ico: "sparkle", t: "Name detector", d: autoMask() ? "Runs on this Mac. Use one, or both together." : "Auto-detect is off, so `newmean-pii` and `GLiNER` do not run.", full: '<div class="routes gap">' + builtIn() + detRow("newmean", "s1") + detRow("gliner", "s1") + "</div>" });
+      row({ ico: "sparkle", t: "Name detector", d: autoMask() ? "Runs " + ON_HOST + ". Use one, or both together." : "Auto-detect is off, so `newmean-pii` and `GLiNER` do not run.", full: '<div class="routes gap">' + builtIn() + detRow("newmean", "s1") + detRow("gliner", "s1") + "</div>" });
   }
 
   // ---- Folders and the live file explorer ----
@@ -2153,12 +2206,12 @@ _DASHBOARD_JS = r"""
   function privList(where) {
     var mode = privMode(), off = held("private_files_mode") ? " disabled" : "";
     return '<div class="routes gap" role="radiogroup" aria-label="Private file handling">' + [
-      ["local", "Local AI only", "Private files stay on this Mac.", "chat"],
-      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : "This Mac encrypts private files for " + TEES[teeId()].box + ". Stronger answers, no heavy local RAM.", "tee"]
+      ["local", "Local AI only", "Private files stay " + ON_HOST + ".", "chat"],
+      ["tee", "Private Cloud AI (TEE)", legacyTee() ? "OpenRouter can read the text first. Pick Tinfoil or Maple." : (REMOTE ? "The host Mac" : "This Mac") + " encrypts private files for " + TEES[teeId()].box + ". Stronger answers, no heavy local RAM.", "tee"]
     ].map(function (r) {
       var on = mode === r[0];
       return '<div class="route' + (on ? " on" : "") + '"><button type="button" class="route-b" role="radio" aria-checked="' + on + '"' + act("priv:" + where, r[0]) + off + '><span class="radio"></span><span class="route-t"><b>' + r[1] + "</b><span>" + escHtml(r[2]) + "</span></span></button>" + pill(r[3], where) + guide(r[3], where) + "</div>";
-    }).join("") + "</div>" + (legacyTee() && mode === "tee" ? note("ask", "warn", "**Not verified E2EE.** OpenRouter only declares its enclave; this Mac cannot check it. Pick Tinfoil or Maple.") : "");
+    }).join("") + "</div>" + (legacyTee() && mode === "tee" ? note("ask", "warn", "**Not verified E2EE.** OpenRouter only declares its enclave; " + THIS_MAC + " cannot check it. Pick Tinfoil or Maple.") : "");
   }
   function stage2() {
     return '<div class="row"><div><div class="ttl">' + ic("folder") + '<h3>Synced folders</h3></div><div class="d">Your AI works on a masked copy. Select a folder to see its files.</div></div>' + (U.adding === "dash" ? "" : addFolder("dash")) + (U.adding === "dash" ? '<div class="full">' + addFolder("dash") + "</div>" : "") + (U.modal ? "" : '<div class="full">' + errorOf("folder") + "</div>") + "</div>" +
@@ -2182,8 +2235,8 @@ _DASHBOARD_JS = r"""
     var now = toolNow(t);
     if (t.k === "web") return "Searches and reads public pages logged-out, with no cookies or accounts. " + (now === "off" ? "Now off." : now === "confirm_first" ? "You see each cleaned query and approve it first." : "Private details leave each query first, then the search runs.");
     // The switch is only for offline text recognition (OCR). The vision model has its own status and setup next to it.
-    if (t.k === "image") return "Reads images and screenshots on this Mac, before anything reaches cloud AI. " + (now === "on" ? ready("vision") ? "The vision model reads them, and offline text recognition (OCR) is the backup." : "Offline text recognition (OCR) works now. The vision model also understands pictures." : "Offline text recognition (OCR) is off. " + (ready("vision") ? "The vision model still reads images." : "Images are read only when the vision model runs."));
-    if (t.k === "sheets") return "Runs SQL on this Mac for CSV, Excel, and tables. Cloud AI sees only column structure and synthetic sample rows.";
+    if (t.k === "image") return "Reads images and screenshots " + ON_HOST + ", before anything reaches cloud AI. " + (now === "on" ? ready("vision") ? "The vision model reads them, and offline text recognition (OCR) is the backup." : "Offline text recognition (OCR) works now. The vision model also understands pictures." : "Offline text recognition (OCR) is off. " + (ready("vision") ? "The vision model still reads images." : "Images are read only when the vision model runs."));
+    if (t.k === "sheets") return "Runs SQL " + ON_HOST + " for CSV, Excel, and tables. Cloud AI sees only column structure and synthetic sample rows.";
     if (t.k === "browser") return "Lets your local model view or click websites.";
     return "Lets your local model view or use the Mac apps you allow.";
   }
@@ -2214,20 +2267,20 @@ _DASHBOARD_JS = r"""
       return '<div class="ag"><span class="tool-i">' + ic(a.ico) + "</span><div><h4>" + escHtml(a.t) + '</h4><div class="d">' + escHtml(a.d) + "</div></div>" + badge("good", "Full Sandbox", "shield") + '<div class="cmds">' + a.cmds.map(cmdBox).join("") + "</div></div>";
     }).join("") + "</div>" }) +
     row({ ico: "box", t: "Offline macOS sandbox", d: "Seatbelt, the sandbox built into macOS, closes off the internet and all your other files.", ctl: badge("good", "Always on", "lock") }) +
-    row({ ico: "shield", t: "Final Outbound Guard", d: "The last local check before anything leaves this Mac. It blocks any surviving secret, IBAN, national ID, or encoded token.", ctl: badge("good", "Always on", "lock") });
+    row({ ico: "shield", t: "Final Outbound Guard", d: "The last local check before anything leaves " + THIS_MAC + ". It blocks any surviving secret, IBAN, national ID, or encoded token.", ctl: badge("good", "Always on", "lock") });
   }
   function scanOn() { return cfg("reconciler_review_mode") !== "off"; }
   function scanModel() { return ready("chat") ? "Instant local risk rules and `" + modelName("chat") + "` check each edit." : "Instant local risk rules work now. The model scan joins when Local AI runs."; }
   function stage5() {
     return row({ ico: "loop", t: "Review & Apply", ctl: cfg("sandbox_allow_edits") === false ? badge("ask", "Paused: no edits") : badge("good", "Always on", "lock"), d: "Your AI edits a safe copy first. You approve before real files change\u2014edits are never auto-applied." }) +
-      row({ ico: "check", cls: "stackable", t: "Safety scan before you apply", ctl: seg("Safety scan before you apply", "scan", scanOn() ? "on" : "off", [["off", "Off", "off"], ["on", "On (Recommended)"]]), full: '<div class="d">Before you approve edits, this Mac automatically scans for hidden prompt injections\u2014such as secret grabs, unexpected uploads, or edits outside your request. Instant local risk rules always run, even if no local model is running.</div><div class="tool-p gap">' + pill("chat", "s5") + "</div>" + guide("chat", "s5") + (scanOn() ? "" : note("ask", "warn", "The model scan is off. Only the instant risk rules check your edits.")) });
+      row({ ico: "check", cls: "stackable", t: "Safety scan before you apply", ctl: seg("Safety scan before you apply", "scan", scanOn() ? "on" : "off", [["off", "Off", "off"], ["on", "On (Recommended)"]]), full: '<div class="d">Before you approve edits, ' + THIS_MAC + ' automatically scans for hidden prompt injections\u2014such as secret grabs, unexpected uploads, or edits outside your request. Instant local risk rules always run, even if no local model is running.</div><div class="tool-p gap">' + pill("chat", "s5") + "</div>" + guide("chat", "s5") + (scanOn() ? "" : note("ask", "warn", "The model scan is off. Only the instant risk rules check your edits.")) });
   }
 
   // ---- The flow map ----
   var STAGES = [null,
-    { short: "Masking", title: "Masking", info: "Stand-ins look like `PERSON_1`. Your real names come back on this Mac when the answer returns." },
+    { short: "Masking", title: "Masking", info: "Stand-ins look like `PERSON_1`. Your real names come back " + ON_HOST + " when the answer returns." },
     { short: "Folders", title: "Folders & Private Files", info: "Your AI works on a masked copy of each folder. Private and blocked files are never in that copy." },
-    { short: "Safe Tools", title: "Safe Tools", info: "Each tool runs on this Mac or logged-out. Results are masked before cloud AI sees them." },
+    { short: "Safe Tools", title: "Safe Tools", info: "Each tool runs " + ON_HOST + " or logged-out. Results are masked before cloud AI sees them." },
     { short: "Agents & Guard", title: "Agents & Final Guard", info: "Every agent works in the same offline sandbox. The Final Outbound Guard checks each request one last time." },
     { short: "Review & Apply", title: "Review & Apply", info: "Edits are made in the safe copy. Real names are restored only when you approve." }
   ];
@@ -2251,24 +2304,24 @@ _DASHBOARD_JS = r"""
     var on = folders.items.map(function (m) { return m.project_id; }), dirs = !on.length ? "no folders yet" : on.length > 2 ? on[0] + ", + " + (on.length - 1) + " more" : on.join(", ");
     var ok = privReady(), tee = privMode() === "tee" && ok, lane = route(), words = terms("custom_strip_terms").length, edits = cfg("sandbox_allow_edits") !== false;
     var modes = { off: "off", read_only: "view only", inspect: "view only", interactive_confirm: "ask first", interactive_auto: "automatic" }, web = lookup({ off: "off", confirm_first: "ask each time", auto_minimize: "auto" }, toolNow(TOOLS[0]), "off");
-    var where = !ok ? "Wait on this Mac" : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
+    var where = !ok ? "Wait " + ON_HOST : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
     function hand(i) { var m = missing(TOOLS[i])[0]; return !m ? lookup(modes, toolNow(TOOLS[i]), "off") : m === "perm" ? "needs OK" : "needs setup"; }
     var waiting = toolsOn().filter(function (t) { return missing(t).length; }).length, count = toolsOn().length;
     var P = [29, 128, 186, 42], small = [20, 598, 186, 54], right = [214, 598, 186, 54], wide = [20, 598, 380, 54], out, wires = "", head = "Secrets blocked \u00b7 " + masked + " \u00b7 " + words + " on list";
-    if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay on this Mac"], 0, "dim");
-    else if (lane === "tee") out = B(wide, "tee", "Private Cloud AI (TEE)", [ready("tee") ? "all prompts, encrypted on this Mac" : legacyTee() ? "all prompts, not verified by this Mac" : "not checked yet"], 0);
+    if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay " + ON_HOST], 0, "dim");
+    else if (lane === "tee") out = B(wide, "tee", "Private Cloud AI (TEE)", [ready("tee") ? "all prompts, encrypted " + ON_HOST : legacyTee() ? "all prompts, not verified by " + THIS_MAC : "not checked yet"], 0);
     else out = B(tee ? right : wide, "cloud", "Frontier (Masked)", ["sees stand-ins only"], 0);
     if (tee && lane !== "tee") { out += B(small, "tee", "Private Cloud (TEE)", ["private files, encrypted"], 0); wires += wire("enclave", "M190 544V595", [181, 575, "private files", "end"], null, 1); }
     if (lane !== "local") wires += wire("cloud", "M300 544V595", [311, 575, lane === "tee" ? "masked" : "stand-ins only"], null, 1);
     return '<svg class="arch" viewBox="0 0 420 660" role="group" aria-label="Privacy Shield flow with five stages"><defs>' + ["dim", "now"].map(function (k) { return '<marker id="mk-' + k + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="mk-' + k + '" d="M0 0L10 5L0 10z"></path></marker>'; }).join("") + "</defs>" +
-      node(1, "Secrets always blocked, " + words + " on your blocklist", R([11, 11, 398, 508], "frame", 14) + G("shield", 26, 19, 18, "m") + T(50, 33, "h", "Privacy Shield \u00b7 on this Mac") + R([24, 41, 34 + head.length * 6.15, 23], "tag", 11) + G("lock", 31, 45, 14, "m") + T(50, 57, "s", head) + N(1, [11, 11])) +
+      node(1, "Secrets always blocked, " + words + " on your blocklist", R([11, 11, 398, 508], "frame", 14) + G("shield", 26, 19, 18, "m") + T(50, 33, "h", "Privacy Shield \u00b7 " + ON_HOST) + R([24, 41, 34 + head.length * 6.15, 23], "tag", 11) + G("lock", 31, 45, 14, "m") + T(50, 57, "s", head) + N(1, [11, 11])) +
       node(2, dirs + ". Private files: " + where, B([20, 74, 204, 104], "folder", "Your folders", [clip(dirs, 29)], 2) + '<g class="' + (tee ? "v" : "") + '">' + R(P, "sp", 10) + G(tee ? "tee" : ok ? "chip" : "lock", 38, 141, 16, tee ? "v" : "m") + T(61, 145, "s", "Private files") + T(61, 162, "h", where) + "</g>") +
       node(4, "Your AI agent in an offline sandbox, then the Final Outbound Guard",
         R([20, 306, 380, 110], "jail", 12) + G("box", 54, 313, 16, "b") + T(75, 326, "j", "Full Sandbox, offline") + T(236, 326, "x", "\u2715 internet") + B([30, 338, 196, 66], "term", "Your AI agent", ["works on a masked copy", cfg("sandbox_allow_subagents") !== false ? "subagents allowed" : "no subagents"], 0) + N(4, [20, 306]) +
-        B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check on this Mac", "blocks any surviving secret", "always on"], 0) + out) +
+        B([20, 456, 96, 56], "user", "You", ["your prompt"], 0) + B([164, 456, 236, 84], "gate", "Final Outbound Guard", ["last check " + ON_HOST, "blocks any surviving secret", "always on"], 0) + out) +
       node(3, count + " of 5 on", B([238, 74, 162, 104], "plug", "Safe Tools", [], 3) + T(390, 96, "s", waiting ? count - waiting + " ready" : count + " on", "end") + TOOLS.map(function (t, i) { return G(t.ico, 250 + i * 29, 103, 18, toolNow(t) === "off" || missing(t).length ? "o" : "m"); }).join("") + T(250, 139, "s", "Web: " + web) + T(250, 154, "s", "Browser: " + hand(3)) + T(250, 169, "s", "Desktop: " + hand(4)) + B([236, 338, 154, 66], "plug", "Tool results", ["local or logged-out,", "then masked"], 0)) +
       node(5, "Safety scan " + (scanOn() ? "on" : "off"), B([20, 208, 170, 70], "loop", "Review & Apply", edits ? ["you approve first", "safety scan: " + (scanOn() ? "On" : "Off")] : ["read-only mode", "no edits"], 5)) +
-      T(20, 539, "s", "Outside this Mac") +
+      T(20, 539, "s", "Outside " + THIS_MAC) +
       wire("copy", "M208 178V335", [224, 232, "masked copy"], [208, 228, "shield"]) + wire("conn", "M350 178V335", [334, 264, "masked", "end"], [350, 260, "shield"]) +
       (edits ? wire("ret", "M46 338V281", [55, 297, "edits"]) + wire("home", "M46 208V181", [55, 198, "real names back"]) : "") +
       wire("ask", "M116 476H161", [138, 448, "prompt", "middle"], [137, 476, "shield"]) + wire("reply", "M164 503H119", null, [144, 503, "loop"]) +
@@ -2313,25 +2366,25 @@ _DASHBOARD_JS = r"""
       '<div class="mini"><b>Who may read private files?</b><span>Medical, legal, and tax files are found for you.</span></div>' + privList("setup");
     var gaps = toolGaps(), on = toolsOn(), clicks = cfg("browser_interaction_mode") === "interactive_confirm" || cfg("desktop_control_mode") === "interactive_confirm", hands = toolNow(TOOLS[3]) !== "off" || toolNow(TOOLS[4]) !== "off";
     var keeps = on.filter(function (t) { return t.keeps; }).map(function (t) { return t.keeps; }).concat(hands ? [clicks ? "local viewing and clicking" : "local viewing"] : []);
-    var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read on this Mac"], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
+    var three = '<p class="lead">The sandbox cuts off your regular internet and MCP tools, so they cannot leak your files. These five safe replacements take their place:</p><ul class="tl">' + [["find", "Web search, logged-out"], ["image", "Images, read " + ON_HOST], ["table", "Spreadsheets, local SQL"], ["web", "Websites, view only"], ["desk", "Mac apps, view only"]].map(function (t) { return "<li>" + ic(t[0]) + "<span>" + t[1] + "</span></li>"; }).join("") + "</ul>" +
       (recommended() ? '<div class="do">' + badge("good", "Recommended Safe Tools are on", "check") + (gaps.length && !U.tools ? '<button type="button" class="btn-primary cta"' + act("safetools") + ">Finish local setup (" + gaps.length + ")</button>" : "") + "</div>" : '<div class="do"><button type="button" class="btn-primary cta"' + act("safetools") + (cfg("lockdown") === true ? " disabled" : "") + ">Set up recommended Safe Tools (download local models)</button>" + (U.skip ? "" : '<button type="button" class="btn-quiet"' + act("skiptools") + ">Skip for now</button>") + "</div>") +
       (U.tools ? gaps.length ? gaps.map(function (g) { return guideBox(g, false); }).join("") : note("good", "check", "All local parts are ready.") : "");
-    var four = '<div class="do">' + (scanOn() ? badge("good", "On, automatic", "check") : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI on this Mac, so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
-    var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings.") + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>";
+    var four = '<div class="do">' + (scanOn() ? badge("good", "On, automatic", "check") : badge("ask", "Model scan off") + '<button type="button" class="btn-primary cta"' + act("scan", "on") + ">Turn on</button>") + '</div><div class="d">' + rich(tee ? "Nothing to choose here. Instant local risk rules always run. The model scan uses only Local AI " + ON_HOST + ", so your edits never go to the enclave." : "Nothing to choose here. It uses the Local AI from Step 2, and instant local risk rules always run.") + "</div>";
+    var a = AGENTS[U.agent], five = seg("Connect your agent", "agent", U.agent, [["t3", "T3 Code"], ["term", "Terminal / MCP agents"]], "sm") + '<div class="d gap">' + (U.agent === "t3" ? "Add this command once as an MCP server in T3 Code. The Private Airlock then masks what your agent reads and sends." : "Run the line for your agent. For OpenCode or Antigravity, add the last one to the MCP settings." + RUN_ON_HOST) + '</div><div class="cmds gap">' + a.cmds.map(cmdBox).join("") + "</div>";
     return step(1, "Smart Name Masking", "", one + '<div class="mini"><b>Personal blocklist</b><span>Optional. Always masked, everywhere.</span></div>' + blocklist("Add a name, client, or codename"),
-      "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, emails, and " + names + " are blocked or swapped for safe stand-ins before anything leaves this Mac.",
-      finds() ? ["", "Names are found on this Mac, also without a label."] : ["ask", autoMask() ? "Built-in rules work now. A name detector also catches names without a label." : "Auto-detect is off, so only secrets and your blocklist are masked."],
+      "Full-strength AI, without your real details", "Your agent keeps its full strength. Passwords, API keys, IBANs, emails, and " + names + " are blocked or swapped for safe stand-ins before anything leaves " + THIS_MAC + ".",
+      finds() ? ["", "Names are found " + ON_HOST + ", also without a label."] : ["ask", autoMask() ? "Built-in rules work now. A name detector also catches names without a label." : "Auto-detect is off, so only secrets and your blocklist are masked."],
       '<dl class="ex"><dt>You write</dt><dd>' + ex.map(function (p) { return p[0]; }).join("") + "</dd><dt>Cloud AI sees</dt><dd>" + ex.map(function (p) { return p[1]; }).join("") + "</dd></dl>") +
     step(2, "Folders &amp; Private File Handling", folders.items.length ? badge("tee", "Private " + totalPrivate().toLocaleString("en-US")) : "", two,
-      "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**This Mac encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them on this Mac.**" : "Keep them on this Mac with Local AI, or use a verified enclave when you want stronger answers."),
-      ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by this Mac. Pick Tinfoil or Maple." : PRIV_BLOCKED],
-      '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits on this Mac") : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, ""), "v") : hop("chip", "Local AI on this Mac")) + hop("close", "Never regular cloud AI", "no") + "</div>") +
+      "Private files never reach regular cloud AI", "Medical, legal, tax, and credential files never go to regular cloud AI\u2014not even masked. " + (tee && ok ? "**" + (REMOTE ? "The host Mac" : "This Mac") + " encrypts them first, and only " + TEES[teeId()].box + " can read them.**" : ok ? "**Local AI reads them " + ON_HOST + ".**" : "Keep them " + ON_HOST + " with Local AI, or use a verified enclave when you want stronger answers."),
+      ok ? null : ["ask", legacyTee() && tee ? "OpenRouter is not verified by " + THIS_MAC + ". Pick Tinfoil or Maple." : PRIV_BLOCKED],
+      '<div class="hop">' + hop("note", "tax.md") + arrow + (!ok ? hop("lock", "Waits " + ON_HOST) : tee ? hop("lock", "Encrypted") + arrow + hop("tee", TEES[teeId()].box.replace(/^an? /, ""), "v") : hop("chip", "Local AI " + ON_HOST)) + hop("close", "Never regular cloud AI", "no") + "</div>") +
     step(3, "Safe Tools", U.skip && !recommended() ? badge("off", "Skipped") : "", three,
       "Useful tools, no way into your files", keeps.length ? "Your AI keeps " + listing(keeps) + ". No website, cookie, or third-party MCP gets access to your real folders." : "All Safe Tools are off. Your AI works only with your prompts and the masked copy of your folders.",
       hands && gaps.length ? ["ask", "Browser and desktop viewing start after the local setup."] : null,
       '<div class="hop">' + (hands ? hop("web", "Browser or desktop in use") + arrow + hop("lock", "Folders disconnect") : hop("find", "Public pages only") + arrow + hop("lock", "No cookies, no accounts")) + "</div>") +
     step(4, "Safety Checks", "", four,
-      "You approve before real files change", "Your AI edits a safe copy first. " + (scanOn() ? "Before you approve, this Mac automatically scans for hidden prompt injections\u2014like secret grabs, unexpected uploads, or edits outside your request." : "Instant local risk rules still check each edit before you approve it."),
+      "You approve before real files change", "Your AI edits a safe copy first. " + (scanOn() ? "Before you approve, " + THIS_MAC + " automatically scans for hidden prompt injections\u2014like secret grabs, unexpected uploads, or edits outside your request." : "Instant local risk rules still check each edit before you approve it."),
       scanOn() ? ["", scanModel()] : ["ask", "The model scan is off. Hidden prompt injections are harder to spot."],
       '<div class="hop">' + hop("check", "No secret grabs") + hop("check", "No surprise uploads") + hop("check", "Only what you asked for") + "</div>") +
     step(5, "Connect your agent", done[4] ? badge("good", "Last active " + ago(lastSeen()), "check") : "", five,
@@ -2341,8 +2394,8 @@ _DASHBOARD_JS = r"""
 
   // ---- Activity: what was protected, per thread ----
   var KINDS = Object.assign(Object.create(null), { SECRET: ["secret", "secrets"], IBAN: ["IBAN", "IBANs"], NATIONAL_ID: ["national ID", "national IDs"], CARD: ["card number", "card numbers"], LOCAL_PATH: ["local path", "local paths"], CUSTOM_REDACTED: ["blocklist entry", "blocklist entries"], PERSON: ["name", "names"], ORG: ["company", "companies"], EMAIL: ["email", "emails"], PHONE: ["phone number", "phone numbers"], LOC: ["place", "places"], DATE: ["date", "dates"], AMOUNT: ["amount", "amounts"] });
-  var TOOL_NAMES = Object.assign(Object.create(null), { read_image: "Image read on this Mac", analyze_table: "Table calculated on this Mac", search_comms: "Messages searched on this Mac", web_search: "Web search cleaned first", web_browse: "Website viewed locally", desktop_act: "App viewed locally", spawn_subagent: "Helper ran in the sandbox", sandbox_exec: "Code ran in the sandbox" });
-  var APPS = Object.assign(Object.create(null), { sandbox: "Sandbox", vault_airlock: "Private Airlock", private_connector: "Safe Tools", connector: "Safe Tools", safe_tool: "Safe Tools", schema_sql: "Safe Spreadsheets", private_ops: "On this Mac", ops: "On this Mac" });
+  var TOOL_NAMES = Object.assign(Object.create(null), { read_image: "Image read " + ON_HOST, analyze_table: "Table calculated " + ON_HOST, search_comms: "Messages searched " + ON_HOST, web_search: "Web search cleaned first", web_browse: "Website viewed locally", desktop_act: "App viewed locally", spawn_subagent: "Helper ran in the sandbox", sandbox_exec: "Code ran in the sandbox" });
+  var APPS = Object.assign(Object.create(null), { sandbox: "Sandbox", vault_airlock: "Private Airlock", private_connector: "Safe Tools", connector: "Safe Tools", safe_tool: "Safe Tools", schema_sql: "Safe Spreadsheets", private_ops: REMOTE ? "On the host Mac" : "On this Mac", ops: REMOTE ? "On the host Mac" : "On this Mac" });
   function sum(map) { return Object.keys(obj(map)).reduce(function (n, k) { return n + num(map[k]); }, 0); }
   function kinds(map) {
     var keys = Object.keys(obj(map)).filter(function (k) { return num(map[k]); }).sort(function (a, b) { return num(map[b]) - num(map[a]); }), top = keys.slice(0, 3).map(function (k) { var w = KINDS[k] || ["other detail", "other details"]; return plural(num(map[k]), w[0], w[1]); });
@@ -2369,10 +2422,10 @@ _DASHBOARD_JS = r"""
     var perm = sum(t.permanently_removed), rev = sum(t.reversibly_masked), calls = list(t.tool_calls), outs = [], bad = num(t.blocked_turns) + calls.filter(function (c) { return c.blocked; }).length;
     if (perm) outs.push(["lock", kinds(t.permanently_removed) + " blocked"]);
     if (rev) outs.push(["user", kinds(t.reversibly_masked) + " masked"]);
-    if (num(t.blocked_turns)) outs.push(["stop", plural(num(t.blocked_turns), "request", "requests") + " stopped on this Mac", 1]);
-    if (num(t.kept_local_turns)) outs.push(["chip", plural(num(t.kept_local_turns), "answer", "answers") + " made on this Mac"]);
-    if (num(t.images_processed_local)) outs.push(["image", plural(num(t.images_processed_local), "image", "images") + " read on this Mac"]);
-    if (num(t.table_rows_kept_local)) outs.push(["table", plural(num(t.table_rows_kept_local), "table row", "table rows") + " kept on this Mac"]);
+    if (num(t.blocked_turns)) outs.push(["stop", plural(num(t.blocked_turns), "request", "requests") + " stopped " + ON_HOST, 1]);
+    if (num(t.kept_local_turns)) outs.push(["chip", plural(num(t.kept_local_turns), "answer", "answers") + " made " + ON_HOST]);
+    if (num(t.images_processed_local)) outs.push(["image", plural(num(t.images_processed_local), "image", "images") + " read " + ON_HOST]);
+    if (num(t.table_rows_kept_local)) outs.push(["table", plural(num(t.table_rows_kept_local), "table row", "table rows") + " kept " + ON_HOST]);
     if (num(t.private_messages_filtered)) outs.push(["chat", plural(num(t.private_messages_filtered), "private message", "private messages") + " left out"]);
     var seen = Object.create(null);
     calls.forEach(function (c) { var name = String(c.tool_name || ""), text = c.blocked ? "Blocked: " + (plain(c.kept_local_summary) || name) : TOOL_NAMES[name]; if (text && !seen[text]) { seen[text] = true; outs.push([c.blocked ? "stop" : "plug", text, c.blocked]); } });
@@ -2408,7 +2461,7 @@ _DASHBOARD_JS = r"""
     var BADGES = { blocked: ["warn", "Blocked"], local: ["good", "Kept local"], masked: ["info", "Masked"], checked: ["off", "Checked"] };
     function stat(n, text, cls) { return '<span class="' + (n ? cls : "none") + '"><b>' + n.toLocaleString("en-US") + "</b>" + text + "</span>"; }
     return '<div class="reading"><div class="view-h"><h2 tabindex="-1">Protected today</h2><span class="end"><button type="button" class="btn sm"' + act("reload-activity") + (U.busy.activity || !LIVE ? " disabled" : "") + ">" + (U.busy.activity ? "Loading\u2026" : "Refresh") + "</button></span></div>" +
-      '<div class="stats" aria-label="Summary of today">' + stat(t.threads, t.threads === 1 ? "protected thread" : "protected threads", "") + stat(t.items, "details masked or removed", "") + stat(t.local, "kept on this Mac", "") + stat(t.blocked, t.blocked === 1 ? "leak blocked" : "leaks blocked", "blocked") + "</div>" +
+      '<div class="stats" aria-label="Summary of today">' + stat(t.threads, t.threads === 1 ? "protected thread" : "protected threads", "") + stat(t.items, "details masked or removed", "") + stat(t.local, "kept " + ON_HOST, "") + stat(t.blocked, t.blocked === 1 ? "leak blocked" : "leaks blocked", "blocked") + "</div>" +
       (feed.state === "error" ? note("ask", "warn", feed.error) : "") +
       (!rows.length ? '<div class="card"><div class="empty">' + ic("shield") + "<b>" + (feed.state === "loading" ? "Loading your activity\u2026" : "Nothing to show yet") + "</b><span>Start a chat in your agent. Everything Privacy Shield protects shows up here.</span></div></div>" :
       '<div class="act-bar"><div class="filters" role="group" aria-label="Filter activity">' + [["all", "All"], ["blocked", "Blocked"], ["masked", "Masked"], ["local", "Kept local"]].map(function (f) { return '<button type="button"' + act("filter", f[0]) + ' aria-pressed="' + (U.filter === f[0]) + '">' + f[1] + "</button>"; }).join("") + '</div><span class="d">Secrets are never written to this log.</span></div><div class="card"><ul class="feed">' + (shown.length ? shown.map(function (r) {
@@ -2451,7 +2504,7 @@ _DASHBOARD_JS = r"""
   }
   function choose(name, label, value, opts) { return "<label>" + label + '<select class="line-in" name="' + name + '">' + opts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === value ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") + "</select></label>"; }
   function endpointsCard() {
-    return '<details class="card more-card" id="adv-endpoints"><summary>' + ic("right", "ch") + 'Custom model endpoints <span class="d">Addresses and model names</span></summary><form data-form="endpoints"><div class="d">' + info("endpoints", "Custom model endpoints", ["Points Privacy Shield to your own local models, enclave proxy, and search service. Local addresses must be on this Mac or on your private Tailscale network.", "A wrong address stops that part until you correct it. Private files then wait on this Mac."]) + ' Local addresses only: this Mac or your Tailscale network.</div><div class="fields gap">' +
+    return '<details class="card more-card" id="adv-endpoints"><summary>' + ic("right", "ch") + 'Custom model endpoints <span class="d">Addresses and model names</span></summary><form data-form="endpoints"><div class="d">' + info("endpoints", "Custom model endpoints", ["Points Privacy Shield to your own local models, enclave proxy, and search service. Local addresses must be " + ON_HOST + " or on your private Tailscale network.", "A wrong address stops that part until you correct it. Private files then wait " + ON_HOST + "."]) + ' Local addresses only: ' + THIS_MAC + ' or your Tailscale network.</div><div class="fields gap">' +
       field("local_chat_url", "Local chat address", cfg("local_chat_url")) + field("local_chat_model", "Local chat model", cfg("local_chat_model")) + field("local_vision_url", "Local vision address", cfg("local_vision_url")) + field("local_vision_model", "Local vision model", cfg("local_vision_model")) +
       choose("tee_provider", "Private Cloud AI provider", teeId(), [["tinfoil", "Tinfoil"], ["maple", "Maple"], ["custom_tee_proxy", "Custom proxy"], ["openrouter_tee", "OpenRouter :tee (not verified E2EE)"]]) + field("tee_proxy_url", "Private Cloud AI proxy address", cfg("tee_proxy_url")) + field("openweight_zdr_model", "Private Cloud AI model", cfg("openweight_zdr_model")) +
       choose("web_search_backend", "Web search service", cfg("web_search_backend"), [["duckduckgo", "DuckDuckGo"], ["searxng", "SearXNG"], ["brave", "Brave"]]) + field("searxng_url", "SearXNG address", cfg("searxng_url"), "", "wide") + "</div>" + errorOf("endpoints") + '<div class="guide-r gap"><button type="submit" class="btn-primary end">Save endpoints</button></div></form></details>';
@@ -2474,7 +2527,7 @@ _DASHBOARD_JS = r"""
       '<h3 class="sub-head">Agents and prompts</h3><div class="card">' +
       flip({ k: "sandbox_allow_subagents", ico: "user", t: "Allow subagents", d: "Your agent can start helpers in the same offline sandbox.", tip: ["Helpers work at the same time, on the same masked copy, with the same limits.", "Faster on large tasks, but it uses more of your AI plan."], full: cfg("sandbox_allow_subagents") !== false ? '<div class="tool-p"><span class="d">Max at the same time</span>' + seg("Max parallel subagents", "num:sandbox_subagent_max_parallel", String(cfg("sandbox_subagent_max_parallel")), [["1", "1"], ["2", "2"], ["3", "3"], ["4", "4"], ["5", "5"]], "sm") + "</div>" : "" }) +
       flip({ k: "sandbox_allow_edits", not: true, ico: "lock", t: "Read-only mode", d: "Your AI can read the masked copy, but it cannot prepare file edits.", tip: ["Your AI only answers. Review & Apply has nothing to show.", "Safest, but you make every change yourself."] }) +
-      row({ id: "adv-lockdown", ico: "gate", t: "Lock all prompts to Local AI / TEE", tip: ["Sends every prompt to Local AI on this Mac. Cloud AI, web search, browser, desktop, code, edits, and subagents all stop. For Private Cloud AI (TEE) instead, run `privacy-kit config set default_engine=tee_or_zdr`.", "Nothing reaches cloud AI, but answers are less strong, and nothing works until Local AI runs."], d: lock ? "On. All prompts stay on this Mac." : engine === "local_only" ? "Your default engine is already Local AI." : engine === "tee_or_zdr" ? "Your default engine is Private Cloud AI (TEE)." : "Off. Prompts go to Frontier AI with stand-ins.", ctl: sw("Lock all prompts to Local AI", "lockdown", lock, "lock"), full: (lock && !ready("chat") ? note("ask", "warn", "Local AI is not running, so prompts wait.") + '<div class="tool-p">' + pill("chat", "adv") + "</div>" + guide("chat", "adv") : "") + errorOf("lockdown") }) + "</div>" +
+      row({ id: "adv-lockdown", ico: "gate", t: "Lock all prompts to Local AI / TEE", tip: ["Sends every prompt to Local AI " + ON_HOST + ". Cloud AI, web search, browser, desktop, code, edits, and subagents all stop. For Private Cloud AI (TEE) instead, run `privacy-kit config set default_engine=tee_or_zdr`.", "Nothing reaches cloud AI, but answers are less strong, and nothing works until Local AI runs."], d: lock ? "On. All prompts stay " + ON_HOST + "." : engine === "local_only" ? "Your default engine is already Local AI." : engine === "tee_or_zdr" ? "Your default engine is Private Cloud AI (TEE)." : "Off. Prompts go to Frontier AI with stand-ins.", ctl: sw("Lock all prompts to Local AI", "lockdown", lock, "lock"), full: (lock && !ready("chat") ? note("ask", "warn", "Local AI is not running, so prompts wait.") + '<div class="tool-p">' + pill("chat", "adv") + "</div>" + guide("chat", "adv") : "") + errorOf("lockdown") }) + "</div>" +
       '<h3 class="sub-head">Folders and files</h3><div class="card">' +
       flip({ k: "mirror_auto_onboard_projects", ico: "mirror", t: "Auto-mirror new folders", d: "Makes a masked copy when you start a chat in a new project folder.", tip: ["You do not have to add each project folder yourself.", "Less setup, but you do not pick each folder first."] }) +
       row({ id: "adv-patterns", ico: "filelock", t: "Mark files by pattern", b: badge("tee", plural(adds.length, "entry", "entries")), tip: ["Files that match are always handled as Private, in every folder. `*` matches any text, for example `**/taxes/**` or `*medical*.md`.", "A wide pattern also hides normal files from your AI."], d: "Matching files are always Private, in every folder. Files you mark as Sensitive in Folders are listed here too.", full: '<div class="gap">' + tokens(adds, "mirror_strict_additions", "Add a pattern, like **/contracts/**", "Add a file pattern", "pat") + "</div>" }) + "</div>" +
@@ -2483,8 +2536,8 @@ _DASHBOARD_JS = r"""
       pick({ k: "sandbox_action_approval", ico: "check", t: "Built-in actions", d: "Running tests and checks, and creating or updating tasks.", tip: ["`Auto` runs these safe actions without a question. Commits, pushes, and other actions you cannot undo always ask.", "`Ask each time` gives more control, but it stops your AI more often."], opts: [["off", "Off", "off"], ["ask_always", "Ask each time", "ask"], ["auto_safe", "Auto"]] }) +
       pick({ k: "sandbox_git_mode", ico: "branch", t: "Git inside sandbox", d: cfg("sandbox_git_mode") === "disabled" ? "Your AI cannot propose commits or pushes." : "Your AI can propose a commit or push. It happens only after your OK.", tip: ["A commit or push never happens without your approval.", "`Off` is the strictest, but you do all Git work yourself."], opts: [["disabled", "Off", "off"], ["ask", "Ask each time", "ask"]] }) + "</div>" +
       '<h3 class="sub-head">Tools and saved data</h3><div class="card">' +
-      pick({ k: "image_policy_mode", ico: "image", t: "Image cloud fallback", d: cfg("image_policy_mode") === "ask" ? "If this Mac cannot read an image, you decide for that one image." : "If this Mac cannot read an image, it stops there.", tip: ["Images are always read on this Mac first. `Ask` lets you approve one image for cloud AI when that fails.", "An image that you approve goes to cloud AI as it is, without masking."], opts: [["local_only", "Local only"], ["ask", "Ask before cloud", "ask"]] }) +
-      (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: lookup({ off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked on this Mac first.", on_demand: "It searches when needed. Names are masked on this Mac first." }, cfg("comms_personal_mode"), ""), tip: ["Needs a local chat connector on this Mac. Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
+      pick({ k: "image_policy_mode", ico: "image", t: "Image cloud fallback", d: cfg("image_policy_mode") === "ask" ? "If " + THIS_MAC + " cannot read an image, you decide for that one image." : "If " + THIS_MAC + " cannot read an image, it stops there.", tip: ["Images are always read " + ON_HOST + " first. `Ask` lets you approve one image for cloud AI when that fails.", "An image that you approve goes to cloud AI as it is, without masking."], opts: [["local_only", "Local only"], ["ask", "Ask before cloud", "ask"]] }) +
+      (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: lookup({ off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked " + ON_HOST + " first.", on_demand: "It searches when needed. Names are masked " + ON_HOST + " first." }, cfg("comms_personal_mode"), ""), tip: ["Needs a local chat connector " + ON_HOST + ". Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
       flip({ k: "schema_exec_alias_columns", ico: "table", t: "Safe Spreadsheets column aliasing", d: "Cloud AI sees `col_1`, `col_2` instead of your real column names.", tip: ["Hides column names that say too much, such as a diagnosis or a client name.", "Your AI understands the table less well, so an answer can need a second try."] }) +
       encryptRow() + "</div>" + '<div class="gap">' + endpointsCard() + "</div>" +
       note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>") +
@@ -2740,7 +2793,7 @@ _DASHBOARD_JS = r"""
   // ---- Actions: every button names one of these in `data-act` ----
   var ACTS = {
     setup: openSetup, close: closeSetup,
-    start: function () { closeSetup(); set({ tab: "config" }); toast(privReady() ? "Privacy Shield is ready" : "Privacy Shield is ready. Private files wait on this Mac until you connect a model."); },
+    start: function () { closeSetup(); set({ tab: "config" }); toast(privReady() ? "Privacy Shield is ready" : "Privacy Shield is ready. Private files wait " + ON_HOST + " until you connect a model."); },
     customize: function () { closeSetup(); showStage(1, "auto"); focusOn("#stage-t-1"); },
     theme: function () { var v = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"; setTheme(v); kept("theme", v); render(); },
     agentprompt: function () { copyText(AGENT_PROMPT); },
@@ -2763,7 +2816,7 @@ _DASHBOARD_JS = r"""
     unflip: function (k, x, node) { var patch = {}; patch[k] = node.getAttribute("aria-checked") === "true"; save(patch, "", k); },
     lock: function () {
       if (cfg("lockdown") === true) { save({ lockdown: false }, "Unlocked. Browser and Desktop Control stay off until you turn them on.", "lockdown"); return; }
-      ask("Lock all prompts to this Mac?", "Cloud AI, web search, Browser and Desktop Control, code, edits, and subagents stop now. When you unlock, these settings go back to their defaults.", "Lock all prompts", function () { save({ lockdown: true }, "Locked. All prompts stay on this Mac.", "lockdown"); });
+      ask("Lock all prompts to " + THIS_MAC + "?", "Cloud AI, web search, Browser and Desktop Control, code, edits, and subagents stop now. When you unlock, these settings go back to their defaults.", "Lock all prompts", function () { save({ lockdown: true }, "Locked. All prompts stay " + ON_HOST + ".", "lockdown"); });
     },
     det: function (v, k) {
       var patch = {}; patch[k === "newmean" ? "newmean_pii_enabled" : "gliner_auto_learn_enabled"] = v === "on";
@@ -2824,7 +2877,7 @@ _DASHBOARD_JS = r"""
           loadFolders();
         });
       }
-      if (v === "on") go(); else ask("Turn off encryption?", "The maps then hold your real names as plain text on this Mac.", "Turn off", go);
+      if (v === "on") go(); else ask("Turn off encryption?", "The maps then hold your real names as plain text " + ON_HOST + ".", "Turn off", go);
     },
     diag: function (id) { diagnose(id); },
     bug: function () {
