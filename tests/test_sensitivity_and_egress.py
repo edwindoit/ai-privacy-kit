@@ -50,7 +50,14 @@ from gateway.core import (  # noqa: E402
 from gateway.core.airlock import AirlockSecurityError, AirlockSession, _classify_airlock_security_reason  # noqa: E402
 from gateway.core.contracts import ContractValidationError  # noqa: E402
 from gateway.core.keystore import KeyStoreError  # noqa: E402
-from gateway.core.masked_mirror import ProjectMirrorConfig, ProjectPseudonymStore, sync_project_mirror  # noqa: E402
+from gateway.core.masked_mirror import (  # noqa: E402
+    ProjectMirrorConfig,
+    ProjectPseudonymStore,
+    classify_note_sensitivity_with_reason,
+    sync_project_mirror,
+)
+from gateway.core.proxy import _group_strict_paths  # noqa: E402
+from gateway.core.router import _detect_hard_strict_reason  # noqa: E402
 
 
 class FrontmatterAndSensitivityTests(unittest.TestCase):
@@ -128,6 +135,222 @@ class FrontmatterAndSensitivityTests(unittest.TestCase):
             classify_text_sensitivity(b2b_medium, rel_path="initiatives/fhir-roadmap.md"),
             SensitivityLevel.MEDIUM,
         )
+
+    def test_health_it_b2b_and_general_reading_false_positive_calibration(self) -> None:
+        # 1. B2B health-IT interoperability/standards notes with soft UI/governance phrases
+        #    and the bare word "burgerservicenummer" (no 9-digit BSN) must NOT be STRICT.
+        b2b_standards_note = (
+            "# FHIR & HL7 Interoperability Governance (NEN 7510 / PZP)\n"
+            "Mijn zorg bij deze architectuur is de koppeling met de informatiestandaard.\n"
+            "UI walkthrough notes: user clicks 'mijn arts', opens my patient portal, "
+            "views lab results, checks my appointment / mijn afspraak.\n"
+            "Compliance section: usage of the burgerservicenummer (BSN) concept under "
+            "interoperability standards without any actual citizen numbers.\n"
+        )
+        self.assertIsNone(_detect_hard_strict_reason(b2b_standards_note, rel_path="projects/nen-fhir-spec.md"))
+        self.assertNotEqual(
+            classify_text_sensitivity(b2b_standards_note, rel_path="projects/nen-fhir-spec.md"),
+            SensitivityLevel.STRICT,
+        )
+        lvl, reason = classify_note_sensitivity_with_reason("projects/nen-fhir-spec.md", b2b_standards_note)
+        self.assertNotEqual(lvl, SensitivityLevel.STRICT)
+        self.assertEqual(reason, "")
+
+        # 2. General tech, scheduling, nutrition, supplement, and air-quality reading -> NOT STRICT.
+        non_strict_general_notes = (
+            ("notes/tooling.md", "I tested a new markdown plugin with a local assistant today."),
+            ("notes/schedule.md", "My appointment with the contractor is at 14:00; mijn afspraak staat vast."),
+            ("notes/governance.md", "Mijn zorg is dat de planning voor het project uitloopt."),
+            ("notes/policy.md", "In the Netherlands, the burgerservicenummer is a statutory identifier."),
+            (
+                "reading/supplements.md",
+                "Daily nutrition notes: 400 mg magnesium glycinate, 2000 IU vitamin D3, "
+                "and 250 mcg B12. Discusses insulin sensitivity and fiber intake.",
+            ),
+            ("reading/air-quality.md", "Indoor sensor baseline: PM2.5 averaged 10 ug/m3 and 12 µg/m3."),
+        )
+        for rel_path, body in non_strict_general_notes:
+            with self.subTest(rel_path=rel_path):
+                self.assertIsNone(_detect_hard_strict_reason(body, rel_path=rel_path))
+                self.assertNotEqual(classify_text_sensitivity(body, rel_path=rel_path), SensitivityLevel.STRICT)
+                lvl_g, reason_g = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertNotEqual(lvl_g, SensitivityLevel.STRICT)
+                self.assertEqual(reason_g, "")
+
+    def test_real_clinical_bsn_and_strict_folder_invariants_remain_strict(self) -> None:
+        strict_clinical_and_id_cases = (
+            ("notes/labs.md", "Recent bloodwork: ferritin 18 ng/ml, creatinine 82, eGFR 91 ml/min.", "blood_dosage"),
+            ("notes/hba1c.md", "Follow-up summary: HbA1c 38 mmol/mol and glucose 5.1 mmol/L.", "blood_dosage"),
+            ("notes/serum.md", "Fasting lipid panel showed LDL 95 mg/dL.", "blood_dosage"),
+            ("notes/blood-nl.md", "Uitslag van mijn bloedonderzoek ontvangen.", "blood_dosage"),
+            ("notes/personal-dose.md", "My dose was adjusted to 50 mg daily after review.", "blood_dosage"),
+            ("notes/personal-dose-nl.md", "Mijn dosering is verhoogd naar 20 mg per dag.", "blood_dosage"),
+            ("notes/insulin-en-pre.md", "12 units insulin before dinner.", "blood_dosage"),
+            ("notes/insulin-nl-ie.md", "mijn insuline 12 IE voor de maaltijd.", "blood_dosage"),
+            ("notes/insulin-nl-eenheden.md", "insuline 14 eenheden voor het slapen.", "blood_dosage"),
+            ("notes/insulin-my.md", "Need to pick up my insulin from the pharmacy.", "clinical_terms"),
+            ("notes/insulin-mijn.md", "Vergeet mijn insuline niet mee te nemen.", "clinical_terms"),
+            ("notes/diag-nl.md", "Samenvatting van mijn diagnose en mijn behandeling.", "clinical_terms"),
+            ("notes/gp-nl.md", "Afspraak bij de huisarts gepland; bel mijn huisarts morgen.", "clinical_terms"),
+            ("notes/pzp-personal-nl.md", "Overleg met ziekenhuis over PZP en behandelwensen.", "clinical_terms"),
+            ("notes/epd-personal-nl.md", "Overleg met huisarts over het EPD en recept.", "clinical_terms"),
+            ("notes/epd-pgo-personal-nl.md", "In het EPD en PGO staat de diagnose astma en recept voor medicatie.", "clinical_terms"),
+            ("notes/doc-appt.md", "Reminder for my doctor's appointment next Thursday.", "clinical_terms"),
+            ("notes/test-res.md", "I tested positive for strep throat this morning.", "clinical_terms"),
+            ("notes/portal-personal.md", "Logged into my patient portal and checked mijn arts notes.", "clinical_terms"),
+            ("notes/bsn-plain.md", "Formulier bevat BSN 123456782 ter verificatie.", "national_id"),
+            ("notes/bsn-grouped.md", "Burgerservicenummer: 1234.56.782 op aanvraagformulier.", "national_id"),
+            ("raw/health/2026-panel.md", "Annual summary notes.", "strict_folder"),
+        )
+        for rel_path, body, expected_reason in strict_clinical_and_id_cases:
+            with self.subTest(rel_path=rel_path):
+                self.assertEqual(
+                    classify_text_sensitivity(body, rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, expected_reason)
+
+    def test_pzp_epd_pgo_acronyms_alone_cannot_bypass_strict_while_b2b_health_it_stays_non_strict(self) -> None:
+        strict_cases = (
+            ("notes/afstemming-epd-pgo.md", "Afstemming met mijn arts over het EPD en PGO.", "clinical_terms"),
+            ("notes/overleg-epd-pgo-pzp.md", "Overleg met mijn arts over het EPD, PGO en PZP.", "clinical_terms"),
+            ("notes/pgo-epd-pzp-labs.md", "PGO en EPD tonen de labuitslagen na PZP: 50 mg.", "blood_dosage"),
+            ("notes/pzp-epd-pgo.md", "Mijn arts belde vanochtend.", "clinical_terms"),
+        )
+        for rel_path, body, expected_reason in strict_cases:
+            with self.subTest(strict_case=rel_path):
+                self.assertEqual(_detect_hard_strict_reason(body, rel_path=rel_path), expected_reason)
+                self.assertEqual(
+                    classify_text_sensitivity(body, rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, expected_reason)
+
+        b2b_health_it_cases = (
+            (
+                "projects/fhir-pgo-epd-arch.md",
+                "FHIR interoperabiliteit architectuur voor EPD- en PGO-koppeling "
+                "volgens de informatiestandaard; UX walkthrough van mijn arts en labuitslagen: 50 mg voorbeeldwaarde.",
+            ),
+            (
+                "projects/pzp-informatiestandaard.md",
+                "Architectuur en koppeling voor PZP gegevensuitwisseling op basis van FHIR, "
+                "interoperabiliteit en de informatiestandaard voor patient portal integratie.",
+            ),
+        )
+        for rel_path, body in b2b_health_it_cases:
+            with self.subTest(b2b_case=rel_path):
+                self.assertIsNone(_detect_hard_strict_reason(body, rel_path=rel_path))
+                self.assertNotEqual(
+                    classify_text_sensitivity(body, rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertNotEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, "")
+
+    def test_tax_and_finance_calibration_and_macro_negatives(self) -> None:
+        # 1. Real EN + NL personal & company tax/finance notes -> STRICT (`tax_finance`).
+        tax_finance_cases = (
+            ("notes/overview.md", "Financial overview and forecast (BV, holding, personal) for Q4."),
+            ("notes/tax-check.md", "Action item: check double payment Belastingdienst for Q2."),
+            ("notes/vat-nl.md", "Concept BTW-aangifte Q3 klaarzetten voor de boekhouder."),
+            ("notes/annual-nl.md", "Definitieve jaarrekening 2026 ontvangen ter ondertekening."),
+            ("notes/vpb-nl.md", "Voorlopige aanslag vennootschapsbelasting en omzetbelasting."),
+            ("notes/bank.md", "Monthly bank statement reconciled against ledger."),
+            ("notes/return.md", "Draft 2026 tax return and VAT return summary."),
+            ("notes/claims-nl.md", "Declaratieoverzicht Q3 en loonheffing gecontroleerd."),
+            ("notes/pnl.md", "Q3 profit and loss and income statement for holding LLC."),
+            ("notes/us-forms.md", "Uploaded W-2 tax form and 1099-NEC tax form for filing."),
+            ("notes/net-worth.md", "Personal net worth snapshot across savings and investments."),
+            ("notes/my-income-macro.md", "My income statement for 2026 (adjusted for inflation)."),
+            ("notes/our-balance-macro.md", "Our balance sheet impact from inflation and GDP slowdown."),
+            ("notes/mijn-pnl-macro.md", "Mijn profit and loss overzicht gecorrigeerd voor ECB rente en inflation."),
+            ("notes/Financial overview and forecast (BV, holding, personal).md", "Q1: 12k, Q2: 14k."),
+            ("notes/financial-overview-bv-holding.md", "Q1: 12k, Q2: 14k."),
+            ("notes/bank-statement-2026.md", "Monthly reconciliation notes."),
+            ("notes/income-statement-q3.md", "Quarterly summary table."),
+            ("notes/btw-aangifte-q3.md", "Kwartaaloverzicht voorbereiding."),
+        )
+        for rel_path, body in tax_finance_cases:
+            with self.subTest(rel_path=rel_path):
+                self.assertEqual(_detect_hard_strict_reason(body, rel_path=rel_path), "tax_finance")
+                self.assertEqual(classify_text_sensitivity(body, rel_path=rel_path), SensitivityLevel.STRICT)
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, "tax_finance")
+
+        # 2. Strict finance folders -> STRICT (`strict_folder`) and grouped into `tax_payroll`.
+        finance_folder_paths = (
+            "finances/q4.md",
+            "finance/summary.md",
+            "financial/2026-plan.md",
+            "accounting/ledger.md",
+            "bookkeeping/q3.md",
+            "boekhouding/2026.md",
+            "belasting/notes.md",
+            "banking/checking.md",
+            "invoices/2026-01.md",
+            "facturen/2026-q2.md",
+        )
+        strict_reasons: dict[str, str] = {}
+        for rel_path in finance_folder_paths:
+            with self.subTest(folder_path=rel_path):
+                self.assertEqual(
+                    classify_text_sensitivity("Quarterly notes.", rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, "Quarterly notes.")
+                self.assertEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, "strict_folder")
+                strict_reasons[rel_path] = reason
+
+        # 3. Verify strict_groups maps tax_finance, iban, payment_card, and finance folders to tax_payroll.
+        grouped = _group_strict_paths(
+            list(finance_folder_paths)
+            + ["notes/return.md", "notes/wire.md", "notes/card.md", "notes/bsn.md", "notes/labs.md"],
+            reasons={
+                **strict_reasons,
+                "notes/return.md": "tax_finance",
+                "notes/wire.md": "iban",
+                "notes/card.md": "payment_card",
+                "notes/bsn.md": "national_id",
+                "notes/labs.md": "blood_dosage",
+            },
+        )
+        for path in list(finance_folder_paths) + ["notes/return.md", "notes/wire.md", "notes/card.md"]:
+            self.assertIn(path, grouped.get("tax_payroll", []))
+        self.assertIn("notes/bsn.md", grouped.get("legal_hr", []))
+        self.assertIn("notes/labs.md", grouped.get("health", []))
+
+        # 4. General macroeconomics / public-policy essays -> NOT STRICT.
+        macro_essays = (
+            (
+                "reading/macro-eu.md",
+                "Public finances and sovereign bond spread analysis: OAT spread widened "
+                "amid fiscal deficit and inflation debate.",
+            ),
+            (
+                "reading/monetary.md",
+                "Money supply and buying power: how central bank balance sheet expansion "
+                "and monetary policy shape treasury yield curves.",
+            ),
+            (
+                "reading/budgeting.md",
+                "General thoughts on money, budget habits, and cost optimization.",
+            ),
+        )
+        for rel_path, body in macro_essays:
+            with self.subTest(macro=rel_path):
+                self.assertIsNone(_detect_hard_strict_reason(body, rel_path=rel_path))
+                self.assertNotEqual(classify_text_sensitivity(body, rel_path=rel_path), SensitivityLevel.STRICT)
+                lvl_m, reason_m = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertNotEqual(lvl_m, SensitivityLevel.STRICT)
+                self.assertEqual(reason_m, "")
 
 
 class LocalEgressAndKeyHelpersTests(unittest.TestCase):

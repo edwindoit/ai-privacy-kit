@@ -66,7 +66,11 @@ _SK_UNPREFIXED_AGGRESSIVE_RE = re.compile(
     r"(?<![A-Za-z0-9])sk-([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_-])"
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_BSN_LABELED_RE = re.compile(r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,10}\d{9}\b", re.IGNORECASE)
+_BSN_LABELED_RE = re.compile(
+    r"\b(?:bsn|burgerservicenummer)\b(?:[ \t-]+(?:nummer|nr\.?|number))?"
+    r"[^0-9]{0,12}(?:\d{9}|\d{4}[ .-]\d{2}[ .-]\d{3})\b",
+    re.IGNORECASE,
+)
 
 # ISO 13616 IBAN country lengths for strict MOD-97 validation.
 _IBAN_COUNTRY_LENGTHS: Mapping[str, int] = {
@@ -89,7 +93,7 @@ _PHONE_RE = re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4
 _STRICT_DOMAIN_RE = re.compile(
     r"\b(?:ferritin|hba1c|creatinine|egfr|anti-dsdna|diagnosis|prescription|dosage|medication|"
     r"blood\s+panel|lab\s+results?|medical\s+record|biopsy|pathology|oncology|psychiatric|"
-    r"tax\s+return|tax\s+filing|social\s+security|bsn|burgerservicenummer|"
+    r"tax\s+return|tax\s+filing|social\s+security|"
     r"bloedonderzoek|huisarts|ziekenhuis|belastingaangifte|salarisstrook|fiscaal|"
     r"diagnose|medisch|gezondheid|recept|pati[eë]nt|zorgverzekering)\b",
     re.IGNORECASE,
@@ -1453,6 +1457,8 @@ class PrivacyRouter:
 _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "health", "medical", "clinical", "therapy", "diary", "journal",
     "private", "hr", "payroll", "tax", "taxes", "secrets", "secret", "credentials",
+    "finance", "finances", "financial", "accounting", "bookkeeping", "boekhouding",
+    "belasting", "banking", "invoices", "facturen",
 })
 _PATH_SPLIT_RE = re.compile(r"[^0-9a-z]+")
 
@@ -1471,20 +1477,33 @@ _HARD_STRICT_KEY_OR_TOKEN_RE = re.compile(
     r")"
 )
 _HARD_STRICT_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_HARD_STRICT_BSN_RE = re.compile(
-    r"\b(?:bsn|burgerservicenummer)\b[^0-9]{0,12}\d{9}\b",
-    re.IGNORECASE,
-)
+_HARD_STRICT_BSN_RE = _BSN_LABELED_RE
 _CARD_CANDIDATE_SIMPLE_RE = re.compile(
     r"(?<![A-Za-z0-9._/#-])((?:\d[ -]?){13,18}\d)(?![A-Za-z0-9_/-])"
 )
 _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE = re.compile(
     r"(?:"
-    r"\b(?:ferritin|hba1c|a1c|creatinine|egfr|anti-dsdna|insulin|"
-    r"blood\s+panel|biopsy)\b"
-    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol|mg|mcg|µg|ug|iu/ml|iu/l|"
-    r"iu|u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
+    r"\b(?:ferritin|hba1c|a1c|creatinine|egfr|anti-dsdna|"
+    r"blood\s+panel|blood\s*work|bloedonderzoek|biopsy)\b"
+    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol/mol|iu/ml|iu/l|"
+    r"u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
+    r"|\bspo2[ \t:=]{1,4}\d{2,3}%?"
+    r"|\binsuline?\b[^.\n]{0,20}\b\d+(?:[.,]\d+)?[ \t]*(?:u|units?|ie|eenheden)\b"
+    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:u|units?|ie|eenheden)\b[^.\n]{0,20}\binsuline?\b"
     r")",
+    re.IGNORECASE,
+)
+_BARE_DOSAGE_AMOUNT_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?[ \t]*(?:mg|mcg|µg|ug|iu|mmol)\b(?![ \t]*/)",
+    re.IGNORECASE,
+)
+_PERSONAL_DOSING_CONTEXT_RE = re.compile(
+    r"\b(?:my\s+(?:dose|dosage|prescription|medication|meds|blood\s*work|lab\s+results?)|"
+    r"mijn\s+(?:dosering|dosis|recept|medicatie|bloedonderzoek|labuitslag(?:en)?|insuline))\b",
+    re.IGNORECASE,
+)
+_LAB_RESULTS_CONTEXT_RE = re.compile(
+    r"\b(?:lab\s+results?|labuitslag(?:en)?)\b",
     re.IGNORECASE,
 )
 _CLINICAL_DOMAIN_TERM_RE = re.compile(
@@ -1492,25 +1511,27 @@ _CLINICAL_DOMAIN_TERM_RE = re.compile(
     re.IGNORECASE,
 )
 _B2B_HEALTH_IT_STRONG_RE = re.compile(
-    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|specificatie|"
+    r"\b(?:fhir|hl7|opentelemetry|api|endpoint|adapter|protocol|specification|specificatie(?:s)?|"
     r"schema|gateway|connector|platform|governance|architecture|architectuur|workflow|"
-    r"standard|standards|integration|interoperability|infrastructure|deployment|"
+    r"standard|standards|integration|interoperability|interoperabiliteit|infrastructure|deployment|"
     r"benchmark|dataset|pipeline|use\s+cases?|user\s+testing|system\s+boundary|"
     r"home\s+monitoring|interaction\s+patterns?|"
     r"afstemming|werkgroep(?:en)?|migratie|convergentie|"
     r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
-    r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard|richtlijn|"
+    r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard(?:en)?|richtlijn(?:en)?|"
+    r"snomed|loinc|ehds|ihe|zibs?|bgz|wegiz|"
     r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
     re.IGNORECASE,
 )
 # Unambiguously personal/private Dutch body indicators (ALWAYS STRICT).
 _STRICT_DUTCH_HARD_BODY_RE = re.compile(
     r"(?:"
-    r"\b(?:bloedonderzoek|belastingaangifte|salarisstrook|loonstrook|"
-    r"dagboek|paspoort|burgerservicenummer)\b"
+    r"\b(?:bloedonderzoek|belastingaangifte|belastingdienst|salarisstrook|loonstrook|"
+    r"dagboek|paspoort)\b"
     r"|\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|bloedonderzoek|"
-    r"uitslag(?:en)?|medicatie|therapie|belasting|salaris)\b"
+    r"gezondheidsdossier|medisch\s+dossier|behandeling|labuitslag(?:en)?|"
+    r"uitslag(?:en)?|medicatie|therapie|belasting(?:en)?|salaris|boekhouding)\b"
     r")",
     re.IGNORECASE,
 )
@@ -1519,36 +1540,100 @@ _STRICT_DUTCH_BLOOD_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_DUTCH_CLINICAL_RE = re.compile(
-    r"\bmijn\s+(?:huisarts|ziekenhuis|diagnose|recept|uitslag(?:en)?|medicatie|therapie)\b",
+    r"(?:"
+    r"\bmijn\s+(?:gezondheidsdossier|medisch\s+dossier|behandeling|diagnose|"
+    r"huisarts|ziekenhuis|recept|medicatie|therapie|labuitslag(?:en)?|uitslag(?:en)?|insuline)\b"
+    r"|\bafspraak\s+(?:bij\s+de\s+huisarts|in\s+het\s+ziekenhuis)\b"
+    r")",
     re.IGNORECASE,
 )
 _STRICT_DUTCH_TAX_RE = re.compile(
-    r"(?:\b(?:belastingaangifte|salarisstrook|loonstrook)\b|\bmijn\s+(?:belasting|salaris)\b)",
+    r"(?:"
+    r"\b(?:belastingaangifte|belastingdienst|btw[\s-]+aangifte|"
+    r"omzetbelasting|inkomstenbelasting|vennootschapsbelasting|"
+    r"loonheffing(?:en)?|loonstrook(?:je)?|salarisstrook(?:je)?|"
+    r"jaarrekening(?:en)?|bankafschrift(?:en)?|declaratieoverzicht(?:en)?|"
+    r"voorlopige\s+aanslag|definitieve\s+aanslag|aanslag\s+inkomstenbelasting|"
+    r"vpb[\s-]+aangifte|ib[\s-]+aangifte|fiscaal\s+jaaroverzicht|"
+    r"vermogensbelasting|dividendbelasting|jaaropga(?:ve|af))\b"
+    r"|\bmijn\s+(?:belasting(?:en)?|salaris|boekhouding|facturen|inkomen)\b"
+    r")",
     re.IGNORECASE,
 )
-_STRICT_DUTCH_NATIONAL_ID_RE = re.compile(r"\bburgerservicenummer\b", re.IGNORECASE)
+_STRICT_ENGLISH_TAX_FINANCE_RE = re.compile(
+    r"(?:"
+    r"\b(?:tax\s+returns?|tax\s+filings?|vat\s+returns?|tax\s+assessments?|"
+    r"pay\s*stubs?|pay\s*slips?|payroll\s+registers?|bank\s+statements?)\b"
+    r"|\bform\s+(?:w-?2|1099(?:-[a-z]{1,4})?)\b"
+    r"|\b(?:w-?2|1099(?:-[a-z]{1,4})?)\s+(?:tax\s+)?forms?\b"
+    r"|\b(?:tax\s+forms?|irs\s+form)\s+(?:w-?2|1099(?:-[a-z]{1,4})?)\b"
+    r"|\b(?:my|our)\s+(?:w-?2|1099(?:-[a-z]{1,4})?)\b"
+    r")",
+    re.IGNORECASE,
+)
+_FINANCE_OVERVIEW_PHRASE_RE = re.compile(
+    r"\bfinancial\s+(?:overview|forecast)\b",
+    re.IGNORECASE,
+)
+_FINANCE_STATEMENT_PHRASE_RE = re.compile(
+    r"\b(?:income\s+statements?|balance\s+sheets?|profit\s+and\s+loss|net\s+worth)\b",
+    re.IGNORECASE,
+)
+_FINANCE_PERSONAL_COMPANY_CTX_RE = re.compile(
+    r"(?:"
+    r"\b(?:holding|bv|llc|inc|personal|net\s+worth|tax|taxes|vat|btw|"
+    r"revenue|expenses?|invoices?|facturen|dividend|payroll|salary|salaris|"
+    r"bookkeeping|boekhouding|accountant|cash\s*flow|profit|margin|bank\s+account)\b"
+    r"|\b(?:b\.v\.|inc\.)(?![A-Za-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_FINANCE_STATEMENT_OWNER_CTX_RE = re.compile(
+    r"(?:"
+    r"\b(?:holding|bv|llc|inc|personal|tax|taxes|vat|btw|"
+    r"revenue|expenses?|invoices?|facturen|dividend|payroll|salary|salaris|"
+    r"bookkeeping|boekhouding|accountant|bank\s+account)\b"
+    r"|\b(?:my|our|mijn|onze)\s+(?:income\s+statements?|balance\s+sheets?|profit\s+and\s+loss|net\s+worth)\b"
+    r"|\b(?:b\.v\.|inc\.)(?![A-Za-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+_MACRO_PUBLIC_FINANCE_CTX_RE = re.compile(
+    r"\b(?:federal\s+reserve|central\s+bank|ecb|monetary\s+policy|money\s+supply|"
+    r"sovereign\s+(?:debt|bond)|public\s+finances?|fiscal\s+deficit|gdp|inflation|"
+    r"treasury\s+yield|bond\s+spread|oat\s+spread|macroeconomic)\b",
+    re.IGNORECASE,
+)
 _STRICT_DUTCH_LEGAL_RE = re.compile(r"\bpaspoort\b", re.IGNORECASE)
 _STRICT_DUTCH_PERSONAL_RE = re.compile(r"\bdagboek\b", re.IGNORECASE)
 _PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
     r"(?:"
     r"\b(?:positive\s+for|negative\s+for|tested\s+(?:positive|negative)|"
-    r"hepatitis|hiv|mijn\s+zorg|positief\s+getest|"
-    r"i\s+(?:was\s+diagnosed|have\s+been\s+diagnosed|tested|saw\s+(?:the|my)\s+lab\s+results?))\b"
-    r"|\b(?:checked|logged\s+into|visited|opened|saw\s+(?:in|on)|from)\s+(?:the\s+|my\s+)?patient\s+portal\b"
-    r"|\b(?:my|mijn)\s+(?:patient\s+portal|lab\s+results?|labuitslag(?:en)?|pathology|oncology|"
-    r"psychiatric|biopsy|blood\s+(?:test|panel|work)|doctor|gp|physician|"
-    r"huisarts|arts|diagnosis|diagnose|treatment|behandeling|medication|medicatie|"
-    r"prescription|recept|appointment|afspraak|uitslag(?:en)?|symptoms?)\b"
+    r"hepatitis|hiv|positief\s+getest|"
+    r"i\s+(?:was\s+diagnosed|have\s+been\s+diagnosed|"
+    r"tested\s+(?:positive|negative)|saw\s+(?:the|my)\s+lab\s+results?))\b"
+    r"|\bmy\s+(?:doctor'?s|medical)\s+appointment\b"
+    r"|\bmy\s+(?:pathology|oncology|psychiatric|biopsy|"
+    r"blood\s+(?:test|panel|work)|doctor|gp|physician|"
+    r"diagnosis|treatment|medication|prescription|symptoms?|insulin)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SOFT_PERSONAL_CLINICAL_RE = re.compile(
+    r"(?:"
+    r"\b(?:checked|logged\s+into|visited|opened|saw\s+(?:in|on)|from)\s+(?:the\s+|my\s+)?patient\s+portal\b"
+    r"|\b(?:my|mijn)\s+(?:patient\s+portal|lab\s+results?|arts)\b"
     r")",
     re.IGNORECASE,
 )
 _WORK_GOVERNANCE_STRONG_CUE_RE = re.compile(
     r"\b(?:governance|architecture|architectuur|roadmap|sprint|"
-    r"poc|adapter|protocol|specification|specificatie|spec|platform|"
-    r"integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"poc|adapter|protocol|specification|specificatie(?:s)?|spec|platform|"
+    r"integration|interoperability|interoperabiliteit|infrastructure|deployment|pipeline|benchmark|dataset|"
     r"api|endpoint|milestone|stakeholder|backlog|initiative|deliverable|"
     r"vendor|onboarding|compliance|audit|schema|workflow|gateway|connector|"
-    r"standard|standards|standaard|richtlijn|fhir|hl7|opentelemetry|"
+    r"standard|standards|standaard(?:en)?|richtlijn(?:en)?|fhir|hl7|opentelemetry|"
+    r"snomed|loinc|ehds|ihe|zibs?|bgz|wegiz|"
     r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
     r"werkgroep(?:en)?|migratie|convergentie|pilots?|beproeving(?:en)?|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
@@ -1557,12 +1642,13 @@ _WORK_GOVERNANCE_STRONG_CUE_RE = re.compile(
 )
 _WORK_GOVERNANCE_CUE_RE = re.compile(
     r"\b(?:planning|governance|architecture|architectuur|roadmap|budget|sprint|meeting|"
-    r"proposal|poc|adapter|protocol|specification|specificatie|spec|contract|platform|"
-    r"portal|integration|interoperability|infrastructure|deployment|pipeline|benchmark|dataset|"
+    r"proposal|poc|adapter|protocol|specification|specificatie(?:s)?|spec|contract|platform|"
+    r"portal|integration|interoperability|interoperabiliteit|infrastructure|deployment|pipeline|benchmark|dataset|"
     r"api|endpoint|milestone|stakeholder|backlog|"
     r"initiative|deliverable|vendor|onboarding|compliance|audit|schema|"
-    r"workflow|gateway|connector|standard|standards|norm|standaard|"
-    r"richtlijn|fhir|hl7|opentelemetry|nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
+    r"workflow|gateway|connector|standard|standards|norm|standaard(?:en)?|"
+    r"richtlijn(?:en)?|fhir|hl7|opentelemetry|snomed|loinc|ehds|ihe|zibs?|pzp|epd|pgo|bgz|wegiz|"
+    r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
     r"afstemming|werkgroep(?:en)?|overleg(?:gen)?|migratie|convergentie|"
     r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|voorstel(?:len)?|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
@@ -1763,6 +1849,18 @@ def _has_strong_b2b_work_context(text: str) -> bool:
     return len(cues) >= 2
 
 
+def _has_tax_finance_content(text: str) -> bool:
+    """Return True if `text` contains calibrated EN/NL personal or company tax/finance indicators."""
+    if _STRICT_DUTCH_TAX_RE.search(text) or _STRICT_ENGLISH_TAX_FINANCE_RE.search(text):
+        return True
+    if _FINANCE_OVERVIEW_PHRASE_RE.search(text) and _FINANCE_PERSONAL_COMPANY_CTX_RE.search(text):
+        return True
+    if _FINANCE_STATEMENT_PHRASE_RE.search(text):
+        if _FINANCE_STATEMENT_OWNER_CTX_RE.search(text) or not _MACRO_PUBLIC_FINANCE_CTX_RE.search(text):
+            return True
+    return False
+
+
 def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
     """Return a canonical metadata-only reason code if `text` has hard strict content, else None.
 
@@ -1778,12 +1876,36 @@ def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
         return "national_id"
     if _has_luhn_card_number(text):
         return "payment_card"
-    if _STRICT_DUTCH_NATIONAL_ID_RE.search(text):
-        return "national_id"
+
+    probe = f"{rel_path}\n{text}" if rel_path else text
+    b2b_cues: set[str] | None = None
+
+    def _b2b_cue_count() -> int:
+        nonlocal b2b_cues
+        if b2b_cues is None:
+            b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
+        return len(b2b_cues)
+
     if _STRICT_DUTCH_BLOOD_RE.search(text) or _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE.search(text):
         return "blood_dosage"
-    if _STRICT_DUTCH_TAX_RE.search(text):
+    if _BARE_DOSAGE_AMOUNT_RE.search(text):
+        if _PERSONAL_DOSING_CONTEXT_RE.search(text) or (
+            _LAB_RESULTS_CONTEXT_RE.search(text) and _b2b_cue_count() < 3
+        ):
+            return "blood_dosage"
+
+    tax_probe = text
+    if rel_path:
+        stem = Path(rel_path).stem.replace("_", " ")
+        if stem:
+            stem_spaced = stem.replace("-", " ")
+            if stem_spaced != stem:
+                tax_probe = f"{stem}\n{stem_spaced}\n{text}"
+            else:
+                tax_probe = f"{stem}\n{text}"
+    if _has_tax_finance_content(tax_probe):
         return "tax_finance"
+
     if _STRICT_DUTCH_LEGAL_RE.search(text):
         return "legal_hr"
     if _STRICT_DUTCH_PERSONAL_RE.search(text):
@@ -1792,10 +1914,8 @@ def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
         return "clinical_terms"
     if _STRICT_DUTCH_HARD_BODY_RE.search(text):
         return "sensitive_content"
-    if _CLINICAL_DOMAIN_TERM_RE.search(text):
-        probe = f"{rel_path}\n{text}" if rel_path else text
-        b2b_cues = {m.group(0).lower() for m in _B2B_HEALTH_IT_STRONG_RE.finditer(probe)}
-        if len(b2b_cues) < 3:
+    if _SOFT_PERSONAL_CLINICAL_RE.search(text) or _CLINICAL_DOMAIN_TERM_RE.search(text):
+        if _b2b_cue_count() < 3:
             return "clinical_terms"
     return None
 
