@@ -5335,6 +5335,67 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
         self.assertEqual(len(l2_wb_hits), 1)
         self.assertEqual(len(l2_dk_hits), 1)
 
+    def test_p1_desktop_allowed_apps_path_smuggling_rejected_and_valid_notes_allowed(self) -> None:
+        """P1 regression: MCP desktop_act blocks allowlist path-segment/'..'/multi-.app smuggling and allows valid Notes paths."""
+        rejected_targets = (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/../../../Mail.app",
+            "/tmp/Notes/Safari.app",
+            "Notes/Google Chrome.app",
+            "/Applications/Notes.app/Contents/Mail.app",
+            "/Applications/Notes.app/./Contents/MacOS/Notes",
+            "Notes\x00",
+        )
+        allowed_targets = (
+            "Notes",
+            "/Applications/Notes.app/",
+            "/Applications/Notes.app/Contents/MacOS/Notes",
+            "/Applications/Notes.app/Contents/MacOS/Electron",
+        )
+
+        for lane in ("local_hands", "single_target_cloud"):
+            desk_calls: list[dict[str, Any]] = []
+            handlers = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane=lane,  # type: ignore[arg-type]
+                    desktop_control_mode="interactive_confirm",
+                    desktop_allowed_apps=("Notes",),
+                ),
+                workspaces=[],
+                desktop_act_fn=lambda req: desk_calls.append(dict(req)) or {"ok": True, "text": "Notes window"},
+            )
+            for bad_app in rejected_targets:
+                res_bad = handlers.call_tool("desktop_act", {"action": "inspect", "app_name": bad_app})
+                self.assertTrue(res_bad.is_error, f"Lane {lane} must reject {bad_app!r}")
+                self.assertIn(res_bad.error_code, ("invalid_params", "disabled_by_policy"), (lane, bad_app))
+            self.assertEqual(desk_calls, [], f"Lane {lane} must never invoke desktop_act_fn on smuggled paths")
+
+            for good_app in allowed_targets:
+                res_ok = handlers.call_tool("desktop_act", {"action": "inspect", "app_name": good_app})
+                self.assertTrue(res_ok.ok, f"Lane {lane} must allow {good_app!r}: {res_ok.text}")
+            self.assertEqual(len(desk_calls), len(allowed_targets))
+
+        # Bonus: inflections ("submitting", "deleting") also trigger confirmation on interactive web_browse
+        wb_hits: list[Any] = []
+        h_wb = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="single_target_cloud",
+                browser_interaction_mode="interactive_confirm",
+                browser_allowed_domains=("example.org",),
+            ),
+            workspaces=[],
+            web_browse_fn=lambda *a, **kw: wb_hits.append(a) or {"ok": True, "text": "ok"},
+            resolve_public_dns=False,
+        )
+        for goal in ("Submitting invoice form", "Deleting old draft"):
+            r_inf = h_wb.call_tool(
+                "web_browse",
+                {"url": "https://example.org/app", "goal": goal, "interaction_mode": "interactive_confirm"},
+            )
+            self.assertTrue(r_inf.is_error, goal)
+            self.assertEqual(r_inf.error_code, "requires_confirmation", goal)
+        self.assertEqual(wb_hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

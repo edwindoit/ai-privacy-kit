@@ -1506,6 +1506,73 @@ class LocalShieldEventLogTests(unittest.TestCase):
             )
         )
 
+    def test_p1_desktop_allowlist_path_smuggling_and_irreversible_inflections(self) -> None:
+        """P1 regression: _app_matches_allowlist & validate_execution_lane reject path-segment / '..' smuggling; inflections."""
+        from gateway.core.control_center import _app_matches_allowlist  # noqa: PLC0415
+
+        rejected_paths = (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/../../../Mail.app",
+            "/Applications/Notes.app/./Contents/MacOS/Notes",
+            "/tmp/Notes/Safari.app",
+            "Notes/Google Chrome.app",
+            "/Applications/Notes.app/Contents/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/Mail.exe",
+            "Notes\x00",
+            "/Applications/Notes.app\n",
+        )
+        allowed_paths = (
+            "Notes",
+            "/Applications/Notes.app/",
+            "/Applications/Notes.app/Contents/MacOS/Notes",
+            "/Applications/Notes.app/Contents/MacOS/Electron",
+        )
+
+        for bad in rejected_paths:
+            self.assertFalse(_app_matches_allowlist(bad, ("Notes",)), f"_app_matches_allowlist must reject {bad!r}")
+        for good in allowed_paths:
+            self.assertTrue(_app_matches_allowlist(good, ("Notes",)), f"_app_matches_allowlist must allow {good!r}")
+
+        for lane in ("local_hands", "single_target_cloud"):
+            settings = ControlCenterSettings(
+                execution_lane=lane,  # type: ignore[arg-type]
+                desktop_control_mode="interactive_confirm",
+                desktop_allowed_apps=("Notes",),
+            )
+            for bad in rejected_paths:
+                dec_bad = validate_execution_lane(
+                    settings, tool="desktop_act", has_mounted_mirror=False, target_app=bad
+                )
+                self.assertFalse(dec_bad.allowed, f"Lane {lane} must reject {bad!r}")
+            for good in allowed_paths:
+                dec_good = validate_execution_lane(
+                    settings, tool="desktop_act", has_mounted_mirror=False, target_app=good
+                )
+                self.assertTrue(dec_good.allowed, f"Lane {lane} must allow {good!r}: {dec_good.message}")
+
+        # strict=True rejects traversal/nested-.app entries in desktop_allowed_apps
+        for bad_cfg in (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/Mail.app",
+            "Notes\x00",
+        ):
+            with self.assertRaises(ControlCenterValidationError, msg=f"strict=True must reject {bad_cfg!r}"):
+                ControlCenterSettings.from_dict({"desktop_allowed_apps": [bad_cfg]}, strict=True)
+
+        # English inflections in _IRREVERSIBLE_WRITE_RE trigger confirmation
+        for inflected in (
+            "submitting",
+            "submitted",
+            "deleting",
+            "deleted",
+            "Submitting tax return",
+            "Form already submitted",
+            "Deleting draft record",
+            "Project deleted",
+        ):
+            self.assertTrue(is_irreversible_write_action(inflected), inflected)
+        self.assertFalse(is_irreversible_write_action("displaying notes"))
+
 
 if __name__ == "__main__":
     unittest.main()

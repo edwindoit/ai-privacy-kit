@@ -66,8 +66,8 @@ from .contracts import (
 )
 from .desktop_agent import (
     SENSITIVE_SYSTEM_APPS_BLOCKLIST,
-    _extract_app_name_candidates,
-    _normalize_single_app_name,
+    _desktop_app_path_syntax_error,
+    extract_desktop_app_target_identity,
     is_sensitive_system_app,
 )
 from .egress import build_safe_opener, validate_egress_url
@@ -154,9 +154,9 @@ IRREVERSIBLE_WRITE_ACTIONS: frozenset[str] = frozenset({
     "upload",
 })
 _IRREVERSIBLE_WRITE_RE = re.compile(
-    r"(?<![A-Za-z0-9])("
+    r"(?<![A-Za-z0-9])(?:(?:"
     + "|".join(sorted(IRREVERSIBLE_WRITE_ACTIONS))
-    + r")(?:s|ed|ing|ment|ments)?(?![A-Za-z0-9])",
+    + r")(?:s|ed|ing|ment|ments)?|submitting|submitted|deleting|deleted)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 
@@ -435,16 +435,20 @@ def _domain_matches_allowlist(domain: str, allowlist: Sequence[str]) -> bool:
 
 
 def _app_matches_allowlist(app_name: str, allowlist: Sequence[str]) -> bool:
-    target, target_candidates = _extract_app_name_candidates(app_name)
-    if not target:
+    target_identities = extract_desktop_app_target_identity(app_name)
+    if not target_identities:
         return False
-    target_set = set(target_candidates)
-    target_compacts = {re.sub(r"[\s._-]+", "", c) for c in target_candidates}
+    target_set = set(target_identities)
+    target_compacts = {
+        compact for c in target_identities if (compact := re.sub(r"[\s._-]+", "", c))
+    }
     for item in allowlist:
-        cand = _normalize_single_app_name(item)
-        if not cand:
+        allow_identities = extract_desktop_app_target_identity(item)
+        if not allow_identities:
             continue
-        if cand in target_set or re.sub(r"[\s._-]+", "", cand) in target_compacts:
+        cand = allow_identities[0]
+        cand_compact = re.sub(r"[\s._-]+", "", cand)
+        if cand in target_set or (cand_compact and cand_compact in target_compacts):
             return True
     return False
 
@@ -556,6 +560,18 @@ def validate_execution_lane(
             ),
         )
 
+    # Reject path traversal segments ('.' / '..') and NUL/control characters unconditionally.
+    if target_app and _desktop_app_path_syntax_error(target_app) is not None:
+        return ExecutionLaneDecision(
+            allowed=False,
+            lane=lane,
+            reason_code="invalid_target_app",
+            message=(
+                f"App {sanitize_audit_text(target_app, max_length=64)!r} contains forbidden "
+                "path traversal segments or control characters."
+            ),
+        )
+
     # ------------------------------------------------------------------
     # Lane 1: masked_mirror (default cloud agent)
     # ------------------------------------------------------------------
@@ -658,7 +674,11 @@ def validate_execution_lane(
         )
 
     blocked_configured_apps = [a for a in eff_apps if is_sensitive_system_app(a)]
-    safe_configured_apps = [a for a in eff_apps if not is_sensitive_system_app(a)]
+    safe_configured_apps = [
+        a
+        for a in eff_apps
+        if not is_sensitive_system_app(a) and bool(extract_desktop_app_target_identity(a))
+    ]
 
     if not eff_domains and not safe_configured_apps:
         if blocked_configured_apps:
@@ -966,6 +986,13 @@ def _validate_desktop_allowed_apps(raw: Any, *, strict: bool = False) -> tuple[s
             if strict:
                 raise ControlCenterValidationError(
                     f"Sensitive system app {app!r} is permanently blocked and cannot be added to desktop_allowed_apps."
+                )
+            continue
+        if not extract_desktop_app_target_identity(app):
+            if strict:
+                raise ControlCenterValidationError(
+                    f"Invalid desktop_allowed_apps entry {app!r}: path traversal segments, "
+                    "control characters, or nested .app bundles are not allowed."
                 )
             continue
         key = app.lower()

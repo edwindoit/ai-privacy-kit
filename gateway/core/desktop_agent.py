@@ -384,20 +384,113 @@ def _require_int(
     return value
 
 
+_UNSAFE_APP_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_DRIVE_TRAVERSAL_SEG_RE = re.compile(r"^[A-Za-z]:\.{1,2}$")
+
+
+def _strip_single_app_suffix(norm_seg: str) -> str:
+    """Strip a single trailing `.app` or `.exe` suffix from a lowercased segment."""
+    if norm_seg.endswith(".app"):
+        return norm_seg[:-4].strip()
+    if norm_seg.endswith(".exe"):
+        return norm_seg[:-4].strip()
+    return norm_seg
+
+
+def _desktop_app_path_syntax_error(value: str) -> str | None:
+    """Return a short error tag if `value` contains NUL/control chars or `.`/`..` traversal segments."""
+    if not isinstance(value, str):
+        return "invalid_type"
+    if _UNSAFE_APP_CONTROL_RE.search(value):
+        return "control_characters"
+    cleaned = value.strip()
+    if not cleaned:
+        return "empty"
+    if "/" in cleaned or "\\" in cleaned:
+        segments = [seg.strip() for seg in re.split(r"[/\\]+", cleaned) if seg.strip()]
+        if not segments:
+            return "empty"
+        for seg in segments:
+            if seg in (".", "..") or _DRIVE_TRAVERSAL_SEG_RE.fullmatch(seg):
+                return "path_traversal"
+        return None
+    if cleaned in (".", "..") or _DRIVE_TRAVERSAL_SEG_RE.fullmatch(cleaned):
+        return "path_traversal"
+    return None
+
+
+def extract_desktop_app_target_identity(value: str) -> tuple[str, ...]:
+    """Return ONLY the resolved target app identity tuple for allowlist matching (fail-closed).
+
+    - Rejects non-strings, empty strings, NUL/control characters, and `.`/`..` traversal segments
+      by returning `()`.
+    - When no path separators are present: returns the normalized display name or bundle ID
+      with a single trailing `.app`/`.exe` suffix stripped.
+    - When path separators are present (with zero `.`/`..` segments):
+      - Rejects paths containing multiple `.app` segments (e.g. `/Applications/Notes.app/Contents/Mail.app`)
+        by returning `()`.
+      - Returns ONLY the normalized final segment (`.app`/`.exe` stripped), PLUS — if and only if
+        the path matches a canonical single `<Name>.app/Contents/...` subpath with NO later `.app`
+        or `.exe` segment after `<Name>.app` — that single `<Name>` bundle name (ordered first).
+      - Never extracts arbitrary ancestor folders (e.g. `/tmp/Notes/Safari.app` -> `('safari',)`).
+    """
+    if _desktop_app_path_syntax_error(value) is not None:
+        return ()
+
+    cleaned = value.strip()
+    if "/" not in cleaned and "\\" not in cleaned:
+        norm = " ".join(cleaned.lower().split())
+        stripped = _strip_single_app_suffix(norm)
+        if not stripped or stripped in (".", ".."):
+            return ()
+        return (stripped,)
+
+    segments = [seg.strip() for seg in re.split(r"[/\\]+", cleaned) if seg.strip()]
+    if not segments:
+        return ()
+    seg_lows = [" ".join(seg.lower().split()) for seg in segments]
+
+    app_bundle_indices = [i for i, seg in enumerate(seg_lows) if seg.endswith(".app")]
+    if len(app_bundle_indices) > 1:
+        return ()
+
+    final_norm = _strip_single_app_suffix(seg_lows[-1])
+    if not final_norm or final_norm in (".", ".."):
+        return ()
+
+    identities: list[str] = []
+    if len(app_bundle_indices) == 1:
+        bundle_idx = app_bundle_indices[0]
+        bundle_base = seg_lows[bundle_idx][:-4].strip()
+        if not bundle_base or bundle_base in (".", ".."):
+            return ()
+        if bundle_idx < len(seg_lows) - 1:
+            tail = seg_lows[bundle_idx + 1 :]
+            if (
+                len(tail) >= 2
+                and tail[0] == "contents"
+                and not any(s.endswith(".app") or s.endswith(".exe") for s in tail)
+            ):
+                identities.append(bundle_base)
+
+    if final_norm not in identities:
+        identities.append(final_norm)
+    return tuple(identities)
+
+
 def _normalize_single_app_name(app_name: str) -> str:
     """Normalize an app name, bundle path, or bundle ID to a canonical lowercase base name."""
     cleaned = app_name.strip().rstrip("/\\").strip()
     if "/" in cleaned or "\\" in cleaned:
         cleaned = re.split(r"[/\\]+", cleaned)[-1].strip()
     norm = " ".join(cleaned.lower().split())
-    for suffix in (".app", ".exe"):
-        if norm.endswith(suffix):
-            norm = norm[: -len(suffix)].strip()
-    return norm
+    return _strip_single_app_suffix(norm)
 
 
 def _extract_app_name_candidates(app_name: str) -> tuple[str, tuple[str, ...]]:
-    """Return `(primary_norm, all_candidate_norms)` inspecting every path segment and `.app` bundle."""
+    """Return `(primary_norm, all_candidate_norms)` inspecting every path segment for denylists."""
     primary = _normalize_single_app_name(app_name)
     candidates: list[str] = []
     cleaned = app_name.strip().rstrip("/\\").strip()
@@ -493,9 +586,17 @@ def _normalize_app_names(raw: Sequence[str], field_name: str) -> tuple[str, ...]
     for item in raw:
         if not isinstance(item, str) or not item.strip():
             raise ContractValidationError(f"{field_name} entries must be non-empty strings.")
-        norm = _normalize_single_app_name(item)
-        if not norm:
-            raise ContractValidationError(f"{field_name} entries must be non-empty app names.")
+        if field_name == "allowed_apps":
+            identities = extract_desktop_app_target_identity(item)
+            if not identities:
+                raise ContractValidationError(
+                    f"{field_name} entry {item!r} is not a valid desktop application identifier."
+                )
+            norm = identities[0]
+        else:
+            norm = _normalize_single_app_name(item)
+            if not norm:
+                raise ContractValidationError(f"{field_name} entries must be non-empty app names.")
         if norm not in seen:
             seen.add(norm)
             out.append(norm)
@@ -1296,15 +1397,23 @@ def validate_desktop_app(app_name: str, config: DesktopAgentConfig) -> str:
         raise DesktopPolicyError(
             f"Desktop application {app_name!r} is permanently blocked by the sensitive system apps blocklist."
         )
+    path_err = _desktop_app_path_syntax_error(app_name)
+    if path_err is not None:
+        raise DesktopPolicyError(
+            f"Desktop application {app_name!r} rejected ({path_err}): "
+            "path traversal segments and control characters are forbidden."
+        )
     norm, candidates = _extract_app_name_candidates(app_name)
     if not norm:
         raise DesktopPolicyError("Desktop app_name must be a non-empty string.")
     if any(cand in config.blocked_apps for cand in candidates):
         raise DesktopPolicyError(f"Desktop application {app_name!r} is blocked by policy.blocked_apps.")
-    if config.allowed_apps and not any(cand in config.allowed_apps for cand in candidates):
-        raise DesktopPolicyError(
-            f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
-        )
+    if config.allowed_apps:
+        target_identities = extract_desktop_app_target_identity(app_name)
+        if not target_identities or not any(ident in config.allowed_apps for ident in target_identities):
+            raise DesktopPolicyError(
+                f"Desktop application {app_name!r} is not in policy.allowed_apps ({config.allowed_apps})."
+            )
     return app_name.strip()
 
 
@@ -1408,6 +1517,7 @@ def parse_and_validate_desktop_act_args(
         )
 
     # Type-check and extract EVERY app-identifying key up front (before any allow decision).
+    raw_app_key_values: dict[str, str | None] = {}
     app_key_values: dict[str, str | None] = {}
     for app_key in ("app_name", "app", "bundle_id", "target", "target_label"):
         raw_val = sanitized_args.get(app_key)
@@ -1419,6 +1529,7 @@ def parse_and_validate_desktop_act_args(
                 message=f"desktop_act '{app_key}' must be a string if provided.",
                 remediation=f"Pass a string value for '{app_key}'.",
             )
+        raw_app_key_values[app_key] = raw_val
         cleaned_val = raw_val.strip() if isinstance(raw_val, str) and raw_val.strip() else None
         app_key_values[app_key] = cleaned_val
 
@@ -1464,6 +1575,49 @@ def parse_and_validate_desktop_act_args(
             remediation="Use action='inspect' or switch desktop_control_mode to 'interactive_confirm'.",
         )
 
+    # Reject NUL/control characters and `.`/`..` traversal segments fail-closed on app identifiers.
+    path_checked_keys: tuple[str, ...] = (
+        ("app_name", "app", "bundle_id", "target")
+        if act_kind in ("focus_app", "inspect")
+        else ("app_name", "app", "bundle_id")
+    )
+    for key_name in path_checked_keys:
+        raw_candidate = raw_app_key_values[key_name]
+        if raw_candidate is None:
+            continue
+        if _UNSAFE_APP_CONTROL_RE.search(raw_candidate):
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="invalid_params",
+                reason_code="invalid_app_path",
+                message=f"desktop_act '{key_name}' contains forbidden control characters.",
+                remediation="Provide a clean application name or bundle path without control characters.",
+            )
+        cleaned_candidate = app_key_values[key_name]
+        if cleaned_candidate is not None:
+            syntax_err = _desktop_app_path_syntax_error(cleaned_candidate)
+            if syntax_err is not None:
+                return DesktopActArgsValidationResult(
+                    ok=False,
+                    error_code="invalid_params",
+                    reason_code="invalid_app_path",
+                    message=(
+                        f"desktop_act '{key_name}' rejected ({syntax_err}): "
+                        "path traversal segments ('.' or '..') and control characters are forbidden."
+                    ),
+                    remediation="Provide a clean application name or bundle path without '.' or '..' segments.",
+                )
+    for key_name in ("target", "target_label"):
+        raw_candidate = raw_app_key_values[key_name]
+        if raw_candidate is not None and "\x00" in raw_candidate:
+            return DesktopActArgsValidationResult(
+                ok=False,
+                error_code="invalid_params",
+                reason_code="invalid_app_path",
+                message=f"desktop_act '{key_name}' contains forbidden NUL characters.",
+                remediation="Provide clean text without NUL characters.",
+            )
+
     # Fail closed if multiple explicit app-identifying keys conflict.
     explicit_app_pairs: list[tuple[str, str]] = []
     if app_name_str:
@@ -1475,10 +1629,8 @@ def parse_and_validate_desktop_act_args(
     if act_kind == "focus_app" and target_str:
         explicit_app_pairs.append(("target", target_str))
     if len(explicit_app_pairs) > 1:
-        norm_identities = {
-            _normalize_single_app_name(val) for _k, val in explicit_app_pairs
-        }
-        if len(norm_identities) > 1:
+        ident_tuples = [extract_desktop_app_target_identity(val) for _k, val in explicit_app_pairs]
+        if any(not idents for idents in ident_tuples) or len({idents[0] for idents in ident_tuples}) > 1:
             keys_str = ", ".join(f"'{k}'" for k, _v in explicit_app_pairs)
             return DesktopActArgsValidationResult(
                 ok=False,
@@ -1614,14 +1766,23 @@ def parse_and_validate_desktop_act_args(
     raw_allow_entries = tuple(
         str(a).strip() for a in (desktop_allowed_apps or ()) if isinstance(a, str) and str(a).strip()
     )
-    safe_allowed = tuple(a for a in raw_allow_entries if not is_sensitive_system_app(a))
-    if raw_allow_entries and not safe_allowed:
+    non_sensitive_allowed = tuple(a for a in raw_allow_entries if not is_sensitive_system_app(a))
+    if raw_allow_entries and not non_sensitive_allowed:
         return DesktopActArgsValidationResult(
             ok=False,
             error_code="disabled_by_policy",
             reason_code="sensitive_system_app_blocked",
             message="Every configured app in desktop_allowed_apps is blocked by the sensitive system apps blocklist.",
             remediation="Configure at least one non-sensitive app in desktop_allowed_apps.",
+        )
+    safe_allowed = tuple(a for a in non_sensitive_allowed if extract_desktop_app_target_identity(a))
+    if raw_allow_entries and not safe_allowed:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="disabled_by_policy",
+            reason_code="app_policy",
+            message="Every configured app in desktop_allowed_apps is invalid or disallowed.",
+            remediation="Configure at least one valid non-sensitive app in desktop_allowed_apps.",
         )
     if app_val is not None:
         d_cfg_check = DesktopAgentConfig(
@@ -2181,6 +2342,7 @@ __all__ = [
     "VALID_DESKTOP_RUN_STATUSES",
     "check_desktop_action_safety",
     "desktop_action_signature",
+    "extract_desktop_app_target_identity",
     "is_sensitive_system_app",
     "mask_desktop_snapshot",
     "parse_and_validate_desktop_act_args",

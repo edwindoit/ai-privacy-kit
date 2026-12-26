@@ -31,6 +31,7 @@ from gateway.core.desktop_agent import (  # noqa: E402
     DesktopSnapshot,
     check_desktop_action_safety,
     desktop_action_signature,
+    extract_desktop_app_target_identity,
     is_sensitive_system_app,
     mask_desktop_snapshot,
     parse_and_validate_desktop_act_args,
@@ -583,6 +584,105 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
         self.assertNotIn("app", r_ok.canonical_args)
         self.assertNotIn("extra_untrusted_field", r_ok.canonical_args)
         self.assertNotIn("approved_action_signature", r_ok.canonical_args)
+
+    def test_p1_allowlist_path_segment_and_traversal_smuggling_rejected(self) -> None:
+        """P1 regression: allowlist checks ONLY canonical resolved target identity; denylist still checks ALL segments."""
+        # Direct unit checks on extract_desktop_app_target_identity()
+        self.assertEqual(extract_desktop_app_target_identity("Notes"), ("notes",))
+        self.assertEqual(extract_desktop_app_target_identity("Notes.app"), ("notes",))
+        self.assertEqual(extract_desktop_app_target_identity("/Applications/Notes.app/"), ("notes",))
+        self.assertEqual(
+            extract_desktop_app_target_identity("/Applications/Notes.app/Contents/MacOS/Notes"),
+            ("notes",),
+        )
+        self.assertEqual(
+            extract_desktop_app_target_identity("/Applications/Notes.app/Contents/MacOS/Electron"),
+            ("notes", "electron"),
+        )
+        self.assertEqual(extract_desktop_app_target_identity("/tmp/Notes/Safari.app"), ("safari",))
+        self.assertEqual(extract_desktop_app_target_identity("Notes/Google Chrome.app"), ("google chrome",))
+        self.assertEqual(extract_desktop_app_target_identity("/Applications/Notes.app/Contents/MacOS/Mail.exe"), ("mail",))
+        self.assertEqual(extract_desktop_app_target_identity("/Applications/Notes.app/OtherDir/Mail"), ("mail",))
+
+        # Traversal, control chars, and multiple .app segments fail closed -> ()
+        for empty_target in (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/../../../Mail.app",
+            "/Applications/Notes.app/./Contents/MacOS/Notes",
+            "/Applications/Notes.app/Contents/Mail.app",
+            "Notes\x00",
+            "/Applications/Notes.app\n",
+            "/Applications/Notes.app/Contents/MacOS/Notes\r",
+            "..",
+            ".",
+        ):
+            self.assertEqual(extract_desktop_app_target_identity(empty_target), (), empty_target)
+
+        cfg_notes = DesktopAgentConfig(mode="inspect", allowed_apps=("Notes",))
+        cfg_open = DesktopAgentConfig(mode="inspect", allowed_apps=())
+
+        rejected_smuggling = (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/../../../Mail.app",
+            "/Applications/Notes.app/./Contents/MacOS/Notes",
+            "/tmp/Notes/Safari.app",
+            "Notes/Google Chrome.app",
+            "/Applications/Notes.app/Contents/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/Mail.exe",
+            "/Applications/Notes.app/OtherDir/Mail",
+            "Notes\x00",
+            "/Applications/Notes.app\n",
+        )
+        for bad_target in rejected_smuggling:
+            with self.assertRaises(DesktopPolicyError, msg=f"validate_desktop_app must reject {bad_target!r}"):
+                validate_desktop_app(bad_target, cfg_notes)
+            res = parse_and_validate_desktop_act_args(
+                {"action": "inspect", "app_name": bad_target},
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=("Notes",),
+            )
+            self.assertFalse(res.ok, f"parse_and_validate_desktop_act_args must reject {bad_target!r}")
+
+        # Traversal & control chars fail closed EVEN when allowed_apps is empty!
+        for syntax_bad in (
+            "/Applications/Notes.app/../../Applications/Mail.app",
+            "/Applications/Notes.app/Contents/MacOS/../../../Mail.app",
+            "/Applications/Notes.app/./Mail.app",
+            "Notes\x00",
+            "Notes\t",
+            "Notes\n",
+        ):
+            with self.assertRaises(DesktopPolicyError, msg=f"Must reject syntax even without allowlist: {syntax_bad!r}"):
+                validate_desktop_app(syntax_bad, cfg_open)
+            res_open = parse_and_validate_desktop_act_args(
+                {"action": "inspect", "app": syntax_bad},
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=(),
+            )
+            self.assertFalse(res_open.ok, syntax_bad)
+            self.assertEqual(res_open.error_code, "invalid_params", syntax_bad)
+
+        # Legitimate Notes targets are ALLOWED when desktop_allowed_apps=("Notes",)
+        allowed_targets = (
+            "Notes",
+            "/Applications/Notes.app/",
+            "/Applications/Notes.app/Contents/MacOS/Notes",
+            "/Applications/Notes.app/Contents/MacOS/Electron",
+        )
+        for good_target in allowed_targets:
+            self.assertEqual(validate_desktop_app(good_target, cfg_notes), good_target)
+            res_ok = parse_and_validate_desktop_act_args(
+                {"action": "inspect", "app_name": good_target},
+                desktop_control_mode="inspect",
+                desktop_allowed_apps=("Notes",),
+            )
+            self.assertTrue(res_ok.ok, f"Expected allowed for {good_target!r}: {res_ok.message}")
+
+        # Denylist (is_sensitive_system_app + config.blocked_apps) STILL checks ALL path segments!
+        self.assertTrue(is_sensitive_system_app("/tmp/Bitwarden/Safari.app"))
+        cfg_blocked = DesktopAgentConfig(mode="inspect", blocked_apps=("MyPrivate",))
+        with self.assertRaises(DesktopPolicyError):
+            validate_desktop_app("/tmp/MyPrivate/Safari.app", cfg_blocked)
 
 
 if __name__ == "__main__":
