@@ -1488,7 +1488,8 @@ _HARD_CLINICAL_BIOMARKER_OR_DOSAGE_RE = re.compile(
     r"|\b\d+(?:[.,]\d+)?[ \t]*(?:mg/dl|mmol/l|mmol/mol|iu/ml|iu/l|"
     r"u/l|ng/ml|pg/ml|g/dl|ml/min|meq/l|mmhg|spo2)\b"
     r"|\bspo2[ \t:=]{1,4}\d{2,3}%?"
-    r"|\binsulin\b[^.\n]{0,20}\b\d+(?:[.,]\d+)?[ \t]*(?:u|units?|ie|eenheden)\b"
+    r"|\binsuline?\b[^.\n]{0,20}\b\d+(?:[.,]\d+)?[ \t]*(?:u|units?|ie|eenheden)\b"
+    r"|\b\d+(?:[.,]\d+)?[ \t]*(?:u|units?|ie|eenheden)\b[^.\n]{0,20}\binsuline?\b"
     r")",
     re.IGNORECASE,
 )
@@ -1541,7 +1542,7 @@ _STRICT_DUTCH_BLOOD_RE = re.compile(
 _STRICT_DUTCH_CLINICAL_RE = re.compile(
     r"(?:"
     r"\bmijn\s+(?:gezondheidsdossier|medisch\s+dossier|behandeling|diagnose|"
-    r"huisarts|ziekenhuis|recept|medicatie|therapie|labuitslag(?:en)?|uitslag(?:en)?)\b"
+    r"huisarts|ziekenhuis|recept|medicatie|therapie|labuitslag(?:en)?|uitslag(?:en)?|insuline)\b"
     r"|\bafspraak\s+(?:bij\s+de\s+huisarts|in\s+het\s+ziekenhuis)\b"
     r")",
     re.IGNORECASE,
@@ -1591,7 +1592,8 @@ _FINANCE_STATEMENT_OWNER_CTX_RE = re.compile(
     r"(?:"
     r"\b(?:holding|bv|llc|inc|personal|tax|taxes|vat|btw|"
     r"revenue|expenses?|invoices?|facturen|dividend|payroll|salary|salaris|"
-    r"bookkeeping|boekhouding|accountant|bank\s+account|my\s+net\s+worth|our\s+net\s+worth)\b"
+    r"bookkeeping|boekhouding|accountant|bank\s+account)\b"
+    r"|\b(?:my|our|mijn|onze)\s+(?:income\s+statements?|balance\s+sheets?|profit\s+and\s+loss|net\s+worth)\b"
     r"|\b(?:b\.v\.|inc\.)(?![A-Za-z0-9])"
     r")",
     re.IGNORECASE,
@@ -1613,7 +1615,7 @@ _PERSONAL_CLINICAL_OUTCOME_RE = re.compile(
     r"|\bmy\s+(?:doctor'?s|medical)\s+appointment\b"
     r"|\bmy\s+(?:pathology|oncology|psychiatric|biopsy|"
     r"blood\s+(?:test|panel|work)|doctor|gp|physician|"
-    r"diagnosis|treatment|medication|prescription|symptoms?)\b"
+    r"diagnosis|treatment|medication|prescription|symptoms?|insulin)\b"
     r")",
     re.IGNORECASE,
 )
@@ -1631,7 +1633,7 @@ _WORK_GOVERNANCE_STRONG_CUE_RE = re.compile(
     r"api|endpoint|milestone|stakeholder|backlog|initiative|deliverable|"
     r"vendor|onboarding|compliance|audit|schema|workflow|gateway|connector|"
     r"standard|standards|standaard(?:en)?|richtlijn(?:en)?|fhir|hl7|opentelemetry|"
-    r"snomed|loinc|ehds|ihe|zibs?|pzp|epd|pgo|bgz|wegiz|"
+    r"snomed|loinc|ehds|ihe|zibs?|bgz|wegiz|"
     r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5}|"
     r"werkgroep(?:en)?|migratie|convergentie|pilots?|beproeving(?:en)?|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
@@ -1896,7 +1898,11 @@ def _detect_hard_strict_reason(text: str, *, rel_path: str = "") -> str | None:
     if rel_path:
         stem = Path(rel_path).stem.replace("_", " ")
         if stem:
-            tax_probe = f"{stem}\n{text}"
+            stem_spaced = stem.replace("-", " ")
+            if stem_spaced != stem:
+                tax_probe = f"{stem}\n{stem_spaced}\n{text}"
+            else:
+                tax_probe = f"{stem}\n{text}"
     if _has_tax_finance_content(tax_probe):
         return "tax_finance"
 

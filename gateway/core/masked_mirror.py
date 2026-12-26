@@ -143,7 +143,6 @@ from .telemetry import (
     utc_now_iso,
 )
 from .router import (
-    _STRICT_DUTCH_HARD_BODY_RE,
     _STRICT_FOLDER_TOKENS as _ROUTER_STRICT_FOLDER_TOKENS,
     _WORK_GOVERNANCE_CUE_RE,
     _detect_hard_strict_reason,
