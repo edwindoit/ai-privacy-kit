@@ -66,6 +66,7 @@ from .contracts import CoreGatewayError, ModelPricing, Preset, SpendBudget
 from .control_center import (
     ControlCenterSettings,
     ControlCenterStore,
+    LOCAL_TEE_PROXY_PROVIDERS,
 )
 from .egress import SpendGuard, build_safe_opener
 from .entity_seeder import SEED_STATE_ENC_FILENAME, SEED_STATE_JSON_FILENAME
@@ -100,6 +101,7 @@ BLOCKED_EPERM_MARKER = "BLOCKED_EPERM"
 ENV_CANARY_KEY = "APK_DOCTOR_CANARY_SECRET"
 DEFAULT_SANDBOX_PROBE_TIMEOUT_S = 3.0
 DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S = 0.5
+DEFAULT_TEE_PROXY_PROBE_TIMEOUT_S = 2.0
 DEFAULT_LOCAL_CHAT_URL = "http://127.0.0.1:8080"
 _MAX_STATE_SCAN_FILES = 2000
 _MAX_STATE_SCAN_DEPTH = 6
@@ -1939,11 +1941,119 @@ def _probe_local_llm_readonly(url: str, *, timeout_s: float) -> tuple[Diagnostic
                 if 200 <= code < 300:
                     return "info", f"Local LLM reachable at {root}{path} (HTTP {code})."
         except urllib.error.HTTPError as http_err:
-            if http_err.code == 503:
+            code = http_err.code
+            try:
+                http_err.close()
+            except Exception:
+                pass
+            if code == 503:
                 return "info", f"Local LLM at {root}{path} is loading (HTTP 503)."
         except Exception:
             continue
     return "info", f"Local LLM offline or unreachable at {root} (optional when using masked frontier)."
+
+
+def _tee_proxy_start_hint(tee_provider: str, base_url: str) -> str:
+    prov = str(tee_provider or "").strip().lower()
+    if prov == "tinfoil":
+        return f"Start tinfoil-proxy on {base_url} (run `tinfoil-proxy`)."
+    if prov == "maple":
+        return f"Start maple-proxy on {base_url} (run `maple-proxy`)."
+    return f"Start your local E2EE TEE proxy on {base_url}."
+
+
+def _probe_local_tee_proxy_readonly(
+    tee_provider: str,
+    tee_proxy_url: str,
+    *,
+    timeout_s: float = DEFAULT_TEE_PROXY_PROBE_TIMEOUT_S,
+) -> tuple[DiagnosticStatus, str, str]:
+    """Read-only loopback/Tailscale probe of `GET <tee_proxy_url>/models` for local E2EE TEE proxies."""
+    prov = str(tee_provider or "").strip().lower()
+    cleaned = (tee_proxy_url or "").strip()
+    if not cleaned:
+        return (
+            "warn",
+            f"Local E2EE TEE proxy ({prov}) URL is not configured.",
+            "Configure a loopback or Tailscale tee_proxy_url.",
+        )
+    try:
+        validated = validate_local_endpoint_url(cleaned, allow_tailscale=True)
+    except Exception as exc:
+        return (
+            "warn",
+            f"Configured local TEE proxy URL ({prov}) rejected by loopback/Tailscale guard.",
+            sanitize_audit_text(str(exc), max_length=160),
+        )
+
+    trimmed = validated.rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        base_url = trimmed[: -len("/chat/completions")]
+        models_url = f"{base_url}/models"
+    elif trimmed.endswith("/models"):
+        models_url = trimmed
+        base_url = trimmed[: -len("/models")]
+    elif trimmed.endswith("/v1"):
+        base_url = trimmed
+        models_url = f"{trimmed}/models"
+    else:
+        base_url = f"{trimmed}/v1"
+        models_url = f"{trimmed}/v1/models"
+
+    try:
+        models_url = validate_local_endpoint_url(models_url, allow_tailscale=True)
+    except Exception as exc:
+        return (
+            "warn",
+            f"Configured local TEE proxy URL ({prov}) rejected by loopback/Tailscale guard.",
+            sanitize_audit_text(str(exc), max_length=160),
+        )
+
+    start_hint = _tee_proxy_start_hint(prov, base_url)
+    opener = build_safe_opener()
+    req = urllib.request.Request(
+        models_url,
+        method="GET",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            resp.read(_MAX_LLM_PROBE_BYTES)
+            code = int(getattr(resp, "status", 200))
+            if 200 <= code < 300:
+                return (
+                    "pass",
+                    f"Local E2EE TEE proxy ({prov}) reachable at {models_url} (HTTP {code}).",
+                    "",
+                )
+            return (
+                "warn",
+                f"Local E2EE TEE proxy ({prov}) returned HTTP {code} at {models_url}.",
+                start_hint,
+            )
+    except urllib.error.HTTPError as http_err:
+        code = int(http_err.code)
+        try:
+            http_err.close()
+        except Exception:
+            pass
+        if code in (401, 403):
+            return (
+                "pass",
+                f"Local E2EE TEE proxy ({prov}) listening at {models_url} (HTTP {code}; API key required).",
+                "",
+            )
+        return (
+            "warn",
+            f"Local E2EE TEE proxy ({prov}) returned HTTP {code} at {models_url}.",
+            start_hint,
+        )
+    except (http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError):
+        return (
+            "warn",
+            f"Local E2EE TEE proxy ({prov}) is not running at {models_url}.",
+            start_hint,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1958,6 +2068,7 @@ def run_environment_doctor(
     sandbox_runner: SandboxRunnerFn | None = None,
     probe_timeout_s: float = DEFAULT_SANDBOX_PROBE_TIMEOUT_S,
     local_llm_timeout_s: float = DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S,
+    tee_proxy_timeout_s: float = DEFAULT_TEE_PROXY_PROBE_TIMEOUT_S,
     home_dir: Path | str | None = None,
     platform_name: str | None = None,
     sandbox_exec_path: str | None = None,
@@ -1983,6 +2094,13 @@ def run_environment_doctor(
         or float(local_llm_timeout_s) <= 0.0
     ):
         raise DiagnosticsError("local_llm_timeout_s must be a finite positive number.")
+    if (
+        isinstance(tee_proxy_timeout_s, bool)
+        or not isinstance(tee_proxy_timeout_s, (int, float))
+        or not math.isfinite(float(tee_proxy_timeout_s))
+        or float(tee_proxy_timeout_s) <= 0.0
+    ):
+        raise DiagnosticsError("tee_proxy_timeout_s must be a finite positive number.")
 
     started_all = time.monotonic()
     eff_platform = platform_name if platform_name is not None else sys.platform
@@ -2391,6 +2509,32 @@ def run_environment_doctor(
             duration_ms=(time.monotonic() - t0) * 1000.0,
         )
     )
+
+    if (
+        loaded_settings is not None
+        and (
+            loaded_settings.openweight_zdr_enabled
+            or loaded_settings.default_engine == "tee_or_zdr"
+            or loaded_settings.private_files_mode == "tee_or_zdr"
+        )
+        and loaded_settings.tee_provider in LOCAL_TEE_PROXY_PROVIDERS
+    ):
+        t0 = time.monotonic()
+        tee_status, tee_summary, tee_detail = _probe_local_tee_proxy_readonly(
+            loaded_settings.tee_provider,
+            loaded_settings.tee_proxy_url,
+            timeout_s=float(tee_proxy_timeout_s),
+        )
+        checks.append(
+            DiagnosticCheck(
+                id="tee-proxy-reachability",
+                status=tee_status,
+                category="capabilities",
+                summary=tee_summary,
+                detail=tee_detail,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        )
 
     # ------------------------------------------------------------------
     # 5. Live Wall 3 Sandbox Escape Probes (2 controls + 12 blocked)
@@ -3132,6 +3276,7 @@ __all__ = [
     "CANARY_REACHED_MARKER",
     "DEFAULT_LOCAL_LLM_PROBE_TIMEOUT_S",
     "DEFAULT_SANDBOX_PROBE_TIMEOUT_S",
+    "DEFAULT_TEE_PROXY_PROBE_TIMEOUT_S",
     "DOCTOR_BLOCKED_PROBE_IDS",
     "DOCTOR_CONTROL_PROBE_IDS",
     "DOCTOR_SCHEMA_VERSION",

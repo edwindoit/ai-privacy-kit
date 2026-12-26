@@ -33,6 +33,7 @@ import errno
 import hashlib
 import hmac
 import html
+import http.client
 import http.server
 import importlib.resources
 import importlib.util
@@ -100,18 +101,23 @@ from .contracts import (
 )
 from .control_center import (
     CONTROL_CENTER_SCHEMA_VERSION,
+    CURATED_TEE_PROVIDERS,
     CURATED_ZDR_TEE_MODELS,
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
+    DEFAULT_TEE_PROXY_URLS,
     EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
+    LOCAL_TEE_PROXY_PROVIDERS,
     LOCKED_SAFETY_INVARIANTS,
     RECOMMENDED_TEE_MODEL,
     SENSITIVE_SYSTEM_APPS_BLOCKLIST,
     TUNABLE_ENTITY_LABELS,
+    VALID_TEE_PROVIDERS,
     apply_settings_custom_strip,
     build_privacy_advisor_payload,
+    classify_tee_trust_level,
     compute_recommendations,
     is_local_only_lockdown,
     probe_local_endpoints,
@@ -125,7 +131,13 @@ from .dashboard import (
     render_dashboard_html,
 )
 from .diff_risk import scan_diff_risks
-from .egress import Reservation, SpendGuard, build_safe_opener, validate_egress_url
+from .egress import (
+    Reservation,
+    SpendGuard,
+    build_safe_opener,
+    validate_egress_url,
+    validate_local_endpoint_url,
+)
 from .keystore import (
     DEFAULT_PSEUDONYM_CIPHER,
     DEFAULT_PSEUDONYM_PQ_LEVEL,
@@ -133,6 +145,7 @@ from .keystore import (
     MirrorKeyStore,
     VALID_KEYSTORE_BACKENDS,
     detect_pseudonym_encryption_capability,
+    load_secret_key,
     resolve_default_keystore,
 )
 from .masked_mirror import (
@@ -895,6 +908,35 @@ def _safe_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
         return 0
     return val
+
+
+def _scrub_tee_proxy_url(raw: Any) -> str:
+    """Return scheme://host[:port][/path] with zero userinfo, query, fragment, or keys."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    base = f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+    path = (parsed.path or "").rstrip("/")
+    if path and not path.startswith("/"):
+        path = "/" + path
+    return sanitize_audit_text(f"{base}{path}", max_length=160)
 
 
 def _scrub_local_model_url(raw: Any) -> str:
@@ -2142,6 +2184,7 @@ class UpstreamRequest:
     tool_choice: Any = None
     parallel_tool_calls: bool | None = None
     raw_system: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -2554,8 +2597,13 @@ class HttpUpstreamDispatcher:
         except EgressBlockedError:
             raise
         except urllib.error.HTTPError as exc:
-            raise UpstreamDispatchError(f"Upstream HTTP error {exc.code} from {endpoint.provider_id}.") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:
+                pass
+            raise UpstreamDispatchError(f"Upstream HTTP error {code} from {endpoint.provider_id}.") from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             raise UpstreamUnavailableError(f"Upstream {endpoint.provider_id} unreachable: {exc}") from exc
 
         if request.stream:
@@ -2658,6 +2706,259 @@ class HttpUpstreamDispatcher:
             output_tokens=_safe_nonneg_int(usage.get("completion_tokens")),
             finish_reason=finish_reason,
         )
+
+    def dispatch_local_tee_proxy(
+        self,
+        request: UpstreamRequest,
+        *,
+        tee_provider: str,
+        tee_proxy_url: str,
+        model: str | None = None,
+        api_key_file: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
+        home_dir: Path | str | None = None,
+        timeout_s: float = 120.0,
+        allow_tailscale: bool = True,
+    ) -> UpstreamResult:
+        """Dispatch an OpenAI-compatible chat request to a local verified E2EE TEE proxy (fail-closed)."""
+        return dispatch_local_tee_proxy_chat(
+            request,
+            tee_provider=tee_provider,
+            tee_proxy_url=tee_proxy_url,
+            model=model,
+            api_key_file=api_key_file,
+            env=env,
+            home_dir=home_dir,
+            timeout_s=timeout_s,
+            opener=self._opener,
+            allow_tailscale=allow_tailscale,
+        )
+
+
+TEE_PROVIDER_KEY_ENV_VARS: dict[str, str] = {
+    "tinfoil": "TINFOIL_API_KEY",
+    "maple": "MAPLE_API_KEY",
+    "custom_tee_proxy": "CUSTOM_TEE_PROXY_API_KEY",
+}
+
+
+def default_tee_api_key_path(
+    tee_provider: str,
+    *,
+    home_dir: Path | str | None = None,
+) -> Path | None:
+    """Return the canonical `0600` API-key file path for a local TEE proxy provider."""
+    prov = str(tee_provider or "").strip().lower()
+    base_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    if prov == "tinfoil":
+        return base_home / ".config" / "tinfoil" / "api-key"
+    if prov == "maple":
+        return base_home / ".config" / "maple" / "api-key"
+    return None
+
+
+def _scrub_secret_from_message(message: str, secret: str | None) -> str:
+    cleaned = str(message or "")
+    if secret and secret in cleaned:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    return sanitize_audit_text(cleaned, max_length=240)
+
+
+def _tee_proxy_startup_hint(tee_provider: str, base_url: str) -> str:
+    prov = str(tee_provider or "").strip().lower()
+    if prov == "tinfoil":
+        return f"Start tinfoil-proxy on {base_url}"
+    if prov == "maple":
+        return f"Start maple-proxy on {base_url}"
+    return f"Start your local E2EE TEE proxy on {base_url}"
+
+
+def _normalize_local_tee_chat_url(
+    tee_proxy_url: str,
+    *,
+    allow_tailscale: bool = True,
+) -> tuple[str, str]:
+    """Validate a local/Tailscale TEE proxy URL and return `(base_url, chat_completions_url)`."""
+    if not isinstance(tee_proxy_url, str) or not tee_proxy_url.strip():
+        raise EgressBlockedError("Local TEE proxy URL must be a non-empty loopback or Tailscale URL.")
+    validated = validate_local_endpoint_url(tee_proxy_url.strip(), allow_tailscale=allow_tailscale)
+    trimmed = validated.rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        chat_url = trimmed
+        base_url = trimmed[: -len("/chat/completions")]
+    elif trimmed.endswith("/v1"):
+        base_url = trimmed
+        chat_url = f"{trimmed}/chat/completions"
+    else:
+        base_url = f"{trimmed}/v1"
+        chat_url = f"{trimmed}/v1/chat/completions"
+    chat_url = validate_local_endpoint_url(chat_url, allow_tailscale=allow_tailscale)
+    return base_url, chat_url
+
+
+def load_tee_provider_api_key(
+    tee_provider: str,
+    *,
+    api_key_file: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+) -> str | None:
+    """Load an optional local TEE proxy API key strictly via `load_secret_key()` (0600, no symlinks).
+
+    Resolution order:
+    1. Explicit `api_key_file` (must exist, regular file, 0600, non-symlink; fails closed).
+    2. Default provider file (`~/.config/tinfoil/api-key` or `~/.config/maple/api-key`) when present
+       (any symlink or loose-mode file fails closed immediately — never falls back to env var).
+    3. Explicit environment variable (`TINFOIL_API_KEY`, `MAPLE_API_KEY`, or `CUSTOM_TEE_PROXY_API_KEY`).
+    Raw key material is NEVER logged, echoed in exceptions, or persisted.
+    """
+    prov = str(tee_provider or "").strip().lower()
+    if prov not in LOCAL_TEE_PROXY_PROVIDERS:
+        raise ContractValidationError(
+            f"Local TEE proxy API key loading only supports {', '.join(sorted(LOCAL_TEE_PROXY_PROVIDERS))}; got {tee_provider!r}."
+        )
+
+    if api_key_file is not None:
+        try:
+            return load_secret_key(
+                api_key_file=Path(api_key_file).expanduser(),
+                error_cls=ProxyAuthError,
+            )
+        except (KeyStoreError, ProxyAuthError, ContractValidationError, OSError) as exc:
+            raise ProxyAuthError(
+                f"Failed to load {prov} API key securely from configured 0600 file: {sanitize_audit_text(str(exc), max_length=180)}"
+            ) from exc
+
+    default_path = default_tee_api_key_path(prov, home_dir=home_dir)
+    if default_path is not None:
+        file_present = False
+        try:
+            parent_fd, leaf_name = open_parent_dir_nofollow(
+                default_path,
+                create_missing=False,
+                error_cls=ProxyAuthError,
+                label=f"{prov} API key file",
+            )
+        except FileNotFoundError:
+            file_present = False
+        else:
+            try:
+                os.lstat(leaf_name, dir_fd=parent_fd)
+                file_present = True
+            except FileNotFoundError:
+                file_present = False
+            except OSError as exc:
+                raise ProxyAuthError(
+                    f"Refusing to inspect {prov} API key file: {sanitize_audit_text(str(exc), max_length=160)}"
+                ) from exc
+            finally:
+                os.close(parent_fd)
+
+        if file_present:
+            try:
+                return load_secret_key(api_key_file=default_path, error_cls=ProxyAuthError)
+            except (KeyStoreError, ProxyAuthError, ContractValidationError, OSError) as exc:
+                raise ProxyAuthError(
+                    f"Refusing insecure or unreadable {prov} API key file: {sanitize_audit_text(str(exc), max_length=180)}"
+                ) from exc
+
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    env_name = TEE_PROVIDER_KEY_ENV_VARS.get(prov, "")
+    raw_env = env_map.get(env_name) if env_name else None
+    if raw_env is not None and raw_env != "":
+        try:
+            return load_secret_key(api_key=raw_env)
+        except ContractValidationError as exc:
+            raise ProxyAuthError(
+                f"Invalid {prov} API key format in environment variable {env_name}."
+            ) from exc
+    return None
+
+
+def dispatch_local_tee_proxy_chat(
+    request: UpstreamRequest,
+    *,
+    tee_provider: str,
+    tee_proxy_url: str,
+    model: str | None = None,
+    api_key_file: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    timeout_s: float = 120.0,
+    opener: urllib.request.OpenerDirector | None = None,
+    allow_tailscale: bool = True,
+) -> UpstreamResult:
+    """Route a TEE chat request to a local verified E2EE TEE proxy (`tinfoil-proxy` / `maple-proxy`).
+
+    Enforces `validate_local_endpoint_url(..., allow_tailscale=allow_tailscale)` and
+    `build_safe_opener()`, loads provider keys strictly via `load_secret_key()`, never echoes
+    raw keys in errors, and fails closed with an actionable startup hint — NEVER silently
+    falling back to OpenRouter or regular cloud.
+    """
+    prov = str(tee_provider or "").strip().lower()
+    if prov not in LOCAL_TEE_PROXY_PROVIDERS:
+        raise ContractValidationError(
+            f"dispatch_local_tee_proxy_chat requires a local TEE proxy provider "
+            f"({', '.join(sorted(LOCAL_TEE_PROXY_PROVIDERS))}); got {tee_provider!r}."
+        )
+
+    base_url, chat_url = _normalize_local_tee_chat_url(
+        tee_proxy_url,
+        allow_tailscale=allow_tailscale,
+    )
+    scrubbed_base = _scrub_tee_proxy_url(base_url)
+    startup_hint = _tee_proxy_startup_hint(prov, scrubbed_base)
+
+    api_key = load_tee_provider_api_key(
+        prov,
+        api_key_file=api_key_file,
+        env=env,
+        home_dir=home_dir,
+    )
+    eff_model = (model or "").strip() or (request.model or "").strip() or str(
+        CURATED_TEE_PROVIDERS.get(prov, {}).get("default_model") or "gemma4-31b"
+    )
+    eff_request = (
+        _dc_replace(request, model=eff_model)
+        if eff_model != request.model
+        else request
+    )
+    endpoint = UpstreamEndpoint(
+        url=chat_url,
+        provider_id=f"{prov}_tee_proxy",
+        protocol="openai",
+        api_key=api_key,
+        allowed_hosts=(),
+        default_model=eff_model,
+        timeout_s=timeout_s,
+    )
+    http_dispatcher = HttpUpstreamDispatcher(
+        {eff_request.decision.tier: endpoint},
+        opener=opener or build_safe_opener(),
+    )
+    try:
+        res = http_dispatcher.dispatch(eff_request)
+    except EgressBlockedError:
+        raise
+    except (
+        UpstreamUnavailableError,
+        UpstreamDispatchError,
+        http.client.HTTPException,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        safe_reason = _scrub_secret_from_message(str(exc), api_key)
+        raise UpstreamUnavailableError(
+            f"Local E2EE TEE proxy ({prov}) unavailable or returned an error at {scrubbed_base}. "
+            f"{startup_hint}. Refusing silent cloud fallback. ({safe_reason})"
+        ) from exc
+
+    res.metadata["tee_provider"] = prov
+    res.metadata["tee_trust_level"] = "verified_e2ee_proxy"
+    res.metadata["tee_verified"] = True
+    res.metadata["tee_proxy_url"] = scrubbed_base
+    return res
 
 
 def _resolve_result_provider_ids(upstream_res: UpstreamResult) -> tuple[str, ...]:
@@ -5212,7 +5513,17 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         vision_url = _scrub_local_model_url(settings.local_vision_url)
         vision_model = self._scrub_activity_field(settings.local_vision_model, max_length=64)
         zdr_model = self._scrub_activity_field(settings.openweight_zdr_model, max_length=128)
-        zdr_tee_verified = zdr_model.lower().endswith(":tee")
+        tee_provider = settings.tee_provider
+        tee_proxy_url = _scrub_tee_proxy_url(settings.tee_proxy_url)
+        tee_trust_level = classify_tee_trust_level(tee_provider, zdr_model)
+        zdr_tee_verified = tee_trust_level == "verified_e2ee_proxy"
+        curated_tee_providers = {
+            pid: {**meta, "models": list(meta["models"])}
+            for pid, meta in CURATED_TEE_PROVIDERS.items()
+        }
+        provider_recommended_model = str(
+            CURATED_TEE_PROVIDERS.get(tee_provider, {}).get("default_model") or RECOMMENDED_TEE_MODEL
+        )
         cloud_model = self._scrub_activity_field(settings.default_cloud_target, max_length=64)
         model_roles = [
             {
@@ -5231,11 +5542,22 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "title": "Private AI Model (TEE)",
                 "scope": "zdr_tee",
                 "enabled": bool(settings.openweight_zdr_enabled),
+                "tee_provider": tee_provider,
+                "tee_proxy_url": tee_proxy_url,
                 "active_model": zdr_model,
-                "recommended_tee_model": RECOMMENDED_TEE_MODEL,
+                "recommended_tee_model": provider_recommended_model,
+                "tee_trust_level": tee_trust_level,
                 "tee_verified": zdr_tee_verified,
                 "zero_cloud_egress": False,
-                "summary": "Hardware-encrypted confidential compute (TEE) and Zero-Data-Retention open-weight inference.",
+                "summary": (
+                    "Local attestation-verifying E2EE TEE proxy (prompts encrypted before leaving your device)."
+                    if zdr_tee_verified
+                    else (
+                        "Provider-declared TEE via OpenRouter :tee (OpenRouter terminates HTTPS before forwarding)."
+                        if tee_trust_level == "provider_declared_tee"
+                        else "Contractual Zero-Data-Retention open-weight inference (Policy ZDR, no hardware enclave)."
+                    )
+                ),
             },
             {
                 "id": "local_vision_ocr",
@@ -5267,7 +5589,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "scope": "masked_cloud",
                 "enabled": (not is_local_only_lockdown(settings)) and (settings.default_engine != "local_only"),
                 "active_model": cloud_model,
-                "tee_verified": cloud_model.lower().endswith(":tee"),
+                "tee_verified": False,
                 "zero_cloud_egress": False,
                 "summary": "Airlock-masked frontier reasoning and OS-sandboxed mirror coding agents.",
             },
@@ -5290,7 +5612,12 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 "vision_url": vision_url,
                 "vision_model": vision_model,
             },
-            "recommended_tee_model": RECOMMENDED_TEE_MODEL,
+            "tee_provider": tee_provider,
+            "tee_proxy_url": tee_proxy_url,
+            "tee_trust_level": tee_trust_level,
+            "tee_verified": zdr_tee_verified,
+            "curated_tee_providers": curated_tee_providers,
+            "recommended_tee_model": provider_recommended_model,
             "tee_models": [dict(m) for m in CURATED_ZDR_TEE_MODELS],
             "model_roles": model_roles,
             "gliner_learner": gliner_learner,
@@ -5637,9 +5964,21 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             settings,
             has_mounted_mirror=has_live_mirrors,
         ).to_dict()
+        tee_trust_level = classify_tee_trust_level(
+            settings.tee_provider, settings.openweight_zdr_model
+        )
+        curated_tee_providers = {
+            pid: {**meta, "models": list(meta["models"])}
+            for pid, meta in CURATED_TEE_PROVIDERS.items()
+        }
         payload: dict[str, Any] = {
             "schema_version": CONTROL_CENTER_SCHEMA_VERSION,
             "settings": settings.to_dict(),
+            "tee_provider": settings.tee_provider,
+            "tee_proxy_url": _scrub_tee_proxy_url(settings.tee_proxy_url),
+            "tee_trust_level": tee_trust_level,
+            "tee_verified": tee_trust_level == "verified_e2ee_proxy",
+            "curated_tee_providers": curated_tee_providers,
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "locked_invariants": list(LOCKED_SAFETY_INVARIANTS),
@@ -9719,6 +10058,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 parallel_tool_calls=parallel_tool_calls,
             )
 
+            req_tee_trust = classify_tee_trust_level(
+                ctrl_settings.tee_provider, ctrl_settings.openweight_zdr_model
+            )
+            req_meta: dict[str, Any] = {}
+            if ctrl_settings.default_engine == "tee_or_zdr" or ctrl_settings.openweight_zdr_enabled:
+                req_meta = {
+                    "tee_provider": ctrl_settings.tee_provider,
+                    "tee_trust_level": req_tee_trust,
+                    "tee_verified": req_tee_trust == "verified_e2ee_proxy",
+                    "tee_proxy_url": _scrub_tee_proxy_url(ctrl_settings.tee_proxy_url),
+                }
+
             upstream_req = UpstreamRequest(
                 protocol=protocol,
                 request_id=request_id,
@@ -9734,6 +10085,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 tool_choice=tool_choice,
                 parallel_tool_calls=parallel_tool_calls,
                 raw_system=outbound_raw_system,
+                metadata=req_meta,
             )
 
             def _settle_and_audit_dispatch_error(
@@ -9794,8 +10146,28 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                     images_processed_local=images_processed_local,
                 )
 
+            use_local_tee_proxy = (
+                ctrl_settings.default_engine == "tee_or_zdr"
+                and ctrl_settings.tee_provider in LOCAL_TEE_PROXY_PROVIDERS
+                and decision.tier != Tier.TIER_1_LOCAL
+            )
             try:
-                upstream_res = self._state.dispatcher.dispatch(upstream_req)
+                if use_local_tee_proxy:
+                    upstream_res = dispatch_local_tee_proxy_chat(
+                        upstream_req,
+                        tee_provider=ctrl_settings.tee_provider,
+                        tee_proxy_url=ctrl_settings.tee_proxy_url,
+                        model=ctrl_settings.openweight_zdr_model or effective_model,
+                    )
+                else:
+                    upstream_res = self._state.dispatcher.dispatch(upstream_req)
+            except ProxyAuthError as exc:
+                _settle_and_audit_dispatch_error(
+                    exc, outcome="unavailable", error_code="tee_proxy_auth_error"
+                )
+                raise _HttpRequestError(
+                    503, "service_unavailable", "tee_proxy_auth_error", str(exc)
+                ) from exc
             except EgressBlockedError as exc:
                 _settle_and_audit_dispatch_error(
                     exc, outcome="blocked_policy", error_code="upstream_egress_blocked"
@@ -9851,6 +10223,18 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                 extra_audit_meta["permanently_removed_counts"] = dict(permanently_removed_counts)
             if custom_strip_hits_total > 0:
                 extra_audit_meta["custom_strip_hits"] = int(custom_strip_hits_total)
+            if ctrl_settings.default_engine == "tee_or_zdr" or upstream_res.metadata.get("tee_trust_level"):
+                eff_tee_prov = str(
+                    upstream_res.metadata.get("tee_provider") or ctrl_settings.tee_provider
+                )
+                eff_tee_trust = str(
+                    upstream_res.metadata.get("tee_trust_level") or req_tee_trust
+                )
+                extra_audit_meta["tee_provider"] = eff_tee_prov
+                extra_audit_meta["tee_trust_level"] = eff_tee_trust
+                extra_audit_meta["tee_verified"] = eff_tee_trust == "verified_e2ee_proxy"
+                privacy_headers["X-Privacy-Tee-Provider"] = eff_tee_prov
+                privacy_headers["X-Privacy-Tee-Trust-Level"] = eff_tee_trust
 
             oracle_before = (
                 airlock_session.rehydration_oracle_blocked_count
@@ -11355,13 +11739,17 @@ __all__ = [
     "ProxyConfig",
     "ProxyError",
     "SECURITY_HEADERS",
+    "TEE_PROVIDER_KEY_ENV_VARS",
     "UpstreamDispatchError",
     "UpstreamDispatcher",
     "UpstreamEndpoint",
     "UpstreamRequest",
     "UpstreamResult",
     "UpstreamUnavailableError",
+    "default_tee_api_key_path",
+    "dispatch_local_tee_proxy_chat",
     "load_bearer_token",
+    "load_tee_provider_api_key",
     "parse_strict_json",
     "resolve_preset_and_model",
     "validate_bearer_token_strength",

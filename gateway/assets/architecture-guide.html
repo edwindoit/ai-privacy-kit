@@ -519,7 +519,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
           <p class="cost" style="margin-bottom:8px">“What did my last blood test say?” matches one of your Private Files. Private Files never go to Frontier AI (Masked):</p>
           <p class="cost" id="llmlock" style="margin-bottom:8px" hidden><b>Local AI</b> keeps all work strictly on this computer.</p>
           <div class="grid" id="llm"></div></fieldset>
-        <div><div id="llmx"></div><div class="gap" id="llm5" hidden></div></div>
+        <div><div id="llmx"></div><div class="gap" id="tee5" hidden></div><div class="gap" id="llm5" hidden></div></div>
       </div>
     </section>
 
@@ -575,7 +575,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     <details><summary><span data-ic="chip"></span>When does Local AI or Private Cloud AI (TEE) take over?</summary><div class="ans">
       <p>When the notes that match your question are all Private Files, Frontier AI (Masked) is skipped. Local AI handles them by default, or Private Cloud AI (TEE) if you explicitly opt in. If no configured engine answers, the request stops rather than falling back to Frontier.</p>
       <p>If only some matches are Private Files, those are left out of the Masked Mirror and the rest is used masked.</p>
-      <p><b>Hardware TEE vs Policy ZDR:</b> Hardware TEE means the provider declares the model runs in a confidential hardware enclave (<code>:tee</code> suffix). Policy ZDR means contractual zero data retention. Python checks model metadata locally and does not verify cryptographic remote attestation quotes.</p></div></details>
+      <p><b>Verified E2EE vs Provider-declared TEE vs Policy ZDR:</b> With <b>Tinfoil</b> (<code>tinfoil-proxy</code>) or <b>Maple</b> (<code>maple-proxy</code>), your Mac verifies the hardware attestation quote and encrypts prompts before they leave. <b>OpenRouter <code>:tee</code></b> is provider-declared TEE (OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave). Models without <code>:tee</code> rely on contractual Policy ZDR only.</p></div></details>
     <details><summary><span data-ic="stop"></span>How does the Leak Guard block a leak?</summary><div class="ans">
       <p>Masking runs first. The guard then scans the final message for keys, IBANs, ID numbers and every real value that should have been replaced. One hit stops the request locally with HTTP 403 before anything leaves. A false alarm also stops it.</p></div></details>
     <details><summary><span data-ic="cloud"></span>What exactly leaves my device?</summary><div class="ans"><ul>
@@ -638,7 +638,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     protected: ["Always Blocked", "One rule, always on. No setting, preset or prompt can turn it off.", "Stripped secrets are gone for good: they are not in the restore map, and Activity shows only masked fingerprints like sk-...9f2a."],
     strict: ["Private Files", "Notes in folders such as health, tax or payroll are locked by default. The Masked Mirror gets an empty stub, so Frontier AI cannot read them.", "Mark Normal applies only to soft-detected notes. Files containing Always Blocked secrets, IBANs, IDs, or cards remain permanently blocked from Frontier."],
     masking: ["Third-party names, contacts & places", "When ON: Names, companies, emails, phones, and places become typed stand-ins (PERSON_1, ORG_1, EMAIL_1, PHONE_1, LOC_1) and restore locally. Dates and amounts stay plain.", "When OFF: those 5 soft labels stay plain, while Always Blocked secrets, IBANs, national IDs, cards, and local paths remain permanently blocked."],
-    tee: ["Private Cloud AI (TEE)", "Hardware TEE means the provider declares the model runs inside a confidential hardware enclave (:tee suffix). Policy ZDR means contractual zero data retention without hardware enclave isolation.", "Verification note: Privacy Shield checks model metadata and :tee suffix locally. Python does not verify cryptographic remote attestation quotes."],
+    tee: ["Private Cloud AI (TEE)", "Verified E2EE (Tinfoil / Maple): your Mac verifies the hardware attestation quote and encrypts prompts locally via tinfoil-proxy or maple-proxy before they leave.", "Provider-declared TEE (OpenRouter :tee): no local proxy needed, but OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple)."],
     lane: ["3 Execution Lanes", "Lane 1 (Masked Mirror, default): offline Seatbelt sandbox + logged-out public web search/fetch. Signed-in browser and desktop control are hard-blocked while a mirror is mounted.", "Lane 2 (Local Hands, optional add-on): local browser/desktop automation (optional TEE fallback only with a SpendGuard per-task cap), confirming before pay, send, submit, delete, or upload.", "Lane 3 (Single-Target Cloud, opt-in): single allowlisted website or non-sensitive app with NO mounted mirror and NO filesystem access. Sensitive system apps (Terminal, Finder, password managers, Keychain, System Settings, Obsidian, Activity Monitor, Disk Utility, Console) are permanently blocked."],
     sync: ["Incremental sync", "The mirror keeps a fingerprint of every file. A new sync skips files that did not change, so it is fast after the first run."],
     map: ["Restore map", "A private file outside the mirror. The agent cannot open it. Review & Apply uses it in step 7 to put real names back."],
@@ -702,11 +702,11 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   var PICK = {
     eng: {
       local: ["chip", "Local AI", "Local only. Runs strictly on this computer.", { default_engine: "local_only", lockdown: false }],
-      tee: ["zdr", "Private Cloud AI (TEE)", "Provider-declared Hardware TEE enclave (:tee) or contractual Policy ZDR.", { default_engine: "tee_or_zdr", lockdown: false }],
+      tee: ["zdr", "Private Cloud AI (TEE)", "Verified E2EE local proxy (Tinfoil / Maple) or OpenRouter :tee fallback.", { default_engine: "tee_or_zdr", lockdown: false }],
       frontier: ["cloud", "Frontier AI (Masked)", "Default. Frontier models see masked stand-ins only; real values restore locally.", { default_engine: "frontier_masked", lockdown: false }] },
     llm: {
       local: ["chip", "Local AI only", "Default. Private Files stay strictly on this computer.", { private_files_mode: "local_only" }],
-      tee: ["zdr", "Private Cloud AI (TEE)", "Opt-in. Sends Private Files to your configured Hardware TEE / Policy ZDR model.", { private_files_mode: "tee_or_zdr" }] },
+      tee: ["zdr", "Private Cloud AI (TEE)", "Opt-in. Prefer Verified E2EE (Tinfoil / Maple) over OpenRouter :tee for unmasked Private Files.", { private_files_mode: "tee_or_zdr" }] },
     imgpol: {
       local: ["chip", "Local only", "Local vision and OCR read images on this computer. Raw pixels never leave.", { image_policy_mode: "local_only" }],
       ask: ["ask", "Local first, ask before cloud", "Default. Local vision reads first; stops and asks you before any cloud vision send.", { image_policy_mode: "ask" }] },
@@ -801,18 +801,52 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     open: ["Add this to opencode.json:", '{\n  "mcp": {\n    "ai-privacy-kit": {\n      "type": "local",\n      "command": ["privacy-gateway-v2", "mcp"],\n      "enabled": true\n    }\n  }\n}'],
     t3: ["Add this to the MCP settings of T3 Code or Antigravity:", STD]
   };
+  /* Direct E2EE TEE providers (Tinfoil / Maple) and OpenRouter :tee fallback */
+  var TEE_PROVS = {
+    tinfoil: {
+      id: "tinfoil", name: "Tinfoil (tinfoil-proxy)", badge: "Recommended · Verified E2EE · Pay-as-you-go",
+      url: "http://127.0.0.1:3301/v1", model: "gemma4-31b",
+      models: ["gemma4-31b", "deepseek-v4-1-flash", "glm-5-3", "kimi-k3-1-pro", "gpt-oss-120b"],
+      why: "Your Mac verifies the hardware attestation quote and encrypts prompts before they leave ($0/mo, pennies per session).",
+      steps: [
+        ["Install tinfoil-proxy (or download the Mac .pkg from GitHub Releases):", "curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh"],
+        ["Start tinfoil-proxy on http://127.0.0.1:3301/v1:", "tinfoil-proxy"],
+        ["Save your Tinfoil API key with 0600 permissions in ~/.config/tinfoil/api-key:", "chmod 600 ~/.config/tinfoil/api-key"]
+      ]
+    },
+    maple: {
+      id: "maple", name: "Maple (maple-proxy)", badge: "Verified E2EE · $20/mo Pro",
+      url: "http://127.0.0.1:8080/v1", model: "deepseek-v4-1-flash",
+      models: ["deepseek-v4-1-flash", "glm-5-3-flash", "gemma4-31b", "kimi-k3-1-pro"],
+      why: "Good if you already use Maple. Local verified E2EE proxy runs on http://127.0.0.1:8080/v1 ($20/mo Pro).",
+      steps: [
+        ["Download maple-proxy from MaplePrivacyLabs/Maple Releases and run it on http://127.0.0.1:8080/v1:", "maple-proxy"],
+        ["Save your Maple API key with 0600 permissions in ~/.config/maple/api-key:", "chmod 600 ~/.config/maple/api-key"]
+      ]
+    },
+    openrouter_tee: {
+      id: "openrouter_tee", name: "OpenRouter :tee", badge: "No local proxy · Provider-declared TEE",
+      url: "", model: "google/gemma-4-31b-it:tee",
+      models: ["google/gemma-4-31b-it:tee", "deepseek/deepseek-v4.1-flash-1214:tee", "z-ai/glm-5.3", "deepseek/deepseek-v4-pro", "moonshotai/kimi-k3.1-pro"],
+      why: "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Fine for masked work; keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple).",
+      warn: true,
+      steps: [
+        ["Save your OpenRouter API key with 0600 permissions in ~/.config/openrouter/api-key:", "chmod 600 ~/.config/openrouter/api-key"]
+      ]
+    }
+  };
   var LAST = 7, step = 1, preset, S = { app: "claude" }, on, maskOn = true, lockdownOn = false, sel, allow, words, chan, bridge, drv, pers, built = false, timer = 0, leak = false;
   /* Live mode. The control token is read once from the injected meta tag and kept in memory only (never in a URL or browser storage). */
   var live = false, token = "", srv = null, base = {}, reset = false, busy = "", stale = false, parked = null;
-  var lc, ram = 16, runner = "ollama", ready = null;
+  var lc, tee = { provider: "tinfoil", url: "http://127.0.0.1:3301/v1", model: "gemma4-31b" }, ram = 16, runner = "ollama", ready = null;
   var rec = function () { return { url: RUN[runner][1], model: RAM[ram][3][runner] }; }, same = function (a, b) { return a.url === b.url && a.model === b.model; };
   var copy = function (o) { return Object.assign({}, o); };
   function apply(name) {
     var b = BASE[name] || BASE.frontier; preset = name in BASE ? name : "frontier"; S = Object.assign({ app: S.app }, b.pick); on = copy(b.on); pers = b.pers; maskOn = b.maskOn; lockdownOn = false;
   }
-  function defaults() { apply("frontier"); lc = rec(); sel = [0]; allow = {}; words = []; bridge = false; chan = { slack: 1, mail: 1, cal: 1, wa: 1, tg: 0 }; drv = { web: "duckduckgo", browser: "opencode", desk: "ax" }; }
-  function snap() { return JSON.stringify([preset, S, on, maskOn, lockdownOn, sel, allow, words, chan, bridge, drv, pers, reset, lc]); }
-  function restore(t) { var a = JSON.parse(t); preset = a[0]; S = a[1]; on = a[2]; maskOn = a[3]; lockdownOn = a[4]; sel = a[5]; allow = a[6]; words = a[7]; chan = a[8]; bridge = a[9]; drv = a[10]; pers = a[11]; reset = a[12]; lc = a[13]; }
+  function defaults() { apply("frontier"); lc = rec(); tee = { provider: "tinfoil", url: TEE_PROVS.tinfoil.url, model: TEE_PROVS.tinfoil.model }; sel = [0]; allow = {}; words = []; bridge = false; chan = { slack: 1, mail: 1, cal: 1, wa: 1, tg: 0 }; drv = { web: "duckduckgo", browser: "opencode", desk: "ax" }; }
+  function snap() { return JSON.stringify([preset, S, on, maskOn, lockdownOn, sel, allow, words, chan, bridge, drv, pers, reset, lc, tee]); }
+  function restore(t) { var a = JSON.parse(t); preset = a[0]; S = a[1]; on = a[2]; maskOn = a[3]; lockdownOn = a[4]; sel = a[5]; allow = a[6]; words = a[7]; chan = a[8]; bridge = a[9]; drv = a[10]; pers = a[11]; reset = a[12]; lc = a[13]; tee = a[14] || { provider: "tinfoil", url: TEE_PROVS.tinfoil.url, model: TEE_PROVS.tinfoil.model }; }
   defaults();
   var is = function (k, v) { return S[k] === v; }, max = function () { return lockdownOn === true; };
   var sum = function (a, k) { return a.reduce(function (n, x) { return n + (+x[k] || 0); }, 0); };
@@ -859,7 +893,12 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     out.comms_personal_mode = live ? pers : on.comms && CHAN.some(function (c) { return c[2] && chan[c[0]]; }) ? "on_demand" : "off";
     ["eng", "llm", "imgpol", "lane", "act", "edit", "review", "git"].forEach(function (k) { var p = PICK[k][S[k]]; if (p) add(p[3]); });
     /* Addresses and models that you set elsewhere stay as they are. */
-    if (live) ["searxng_url", "openweight_zdr_model"].forEach(function (k) { if (out[k] && srv.settings[k]) out[k] = srv.settings[k]; });
+    if (live) ["searxng_url"].forEach(function (k) { if (out[k] && srv.settings[k]) out[k] = srv.settings[k]; });
+    if (live || is("eng", "tee") || is("llm", "tee")) {
+      out.tee_provider = tee.provider;
+      out.tee_proxy_url = tee.provider === "openrouter_tee" ? "" : tee.url;
+      out.openweight_zdr_model = tee.model;
+    }
     if (live || is("llm", "local") || is("eng", "local") || reviewOn()) { out.local_chat_url = lc.url; out.local_chat_model = lc.model; }
     return out;
   }
@@ -884,6 +923,9 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     (s.mirror_strict_allowlist || []).forEach(function (f) { allow[f] = true; });
     drv.web = SEL.web[1].some(function (r) { return r[0] === s.web_search_backend; }) ? s.web_search_backend : "duckduckgo";
     lc = { url: s.local_chat_url || "", model: s.local_chat_model || "" };
+    var tp = s.tee_provider && s.tee_provider in TEE_PROVS ? s.tee_provider : (s.tee_provider === "custom_tee_proxy" ? "custom_tee_proxy" : "tinfoil");
+    var tmeta = TEE_PROVS[tp] || TEE_PROVS.tinfoil;
+    tee = { provider: tp, url: s.tee_proxy_url != null ? String(s.tee_proxy_url) : tmeta.url, model: s.openweight_zdr_model || tmeta.model };
     Object.keys(RUN).forEach(function (r) { Object.keys(RAM).forEach(function (m) { if (lc.url === RUN[r][1] && lc.model === RAM[m][3][r]) { runner = r; ram = +m; } }); });
     base = settings();
   }
@@ -1223,6 +1265,49 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
   function command(host, id, text) {
     var c = host.appendChild(el("div", null, "copy")), p = c.appendChild(el("pre", text, "cmd")), b = c.appendChild(el("button", "Copy", "btn sm")); p.id = id; p.tabIndex = 0; p.setAttribute("aria-label", "Command"); b.type = "button"; b.dataset.copy = id;
   }
+  function drawTee() {
+    var box = $("tee5"), show = step === 5 && (is("eng", "tee") || is("llm", "tee"));
+    box.hidden = !show;
+    if (!show) return;
+    if (!fresh("tee5", [tee.provider, tee.url, tee.model, max()])) return;
+    var wrap = box.appendChild(el("div", null, "own")), head = wrap.appendChild(el("div", null, "sub"));
+    head.appendChild(el("h3", "Private Cloud AI (TEE) Provider"));
+    head.appendChild(el("small", tee.provider === "openrouter_tee" ? "Provider-declared TEE" : "Verified E2EE · Local proxy"));
+    var grid = wrap.appendChild(el("div", null, "grid three"));
+    Object.keys(TEE_PROVS).forEach(function (pid) {
+      var p = TEE_PROVS[pid], btn = grid.appendChild(el("button", null, "pick"));
+      btn.type = "button"; btn.disabled = max(); btn.setAttribute("aria-pressed", String(tee.provider === pid));
+      btn.dataset.teeProv = pid;
+      btn.style.textAlign = "left";
+      if (tee.provider === pid) { btn.style.borderColor = "var(--main)"; btn.style.boxShadow = "inset 0 0 0 1px var(--main)"; }
+      var title = btn.appendChild(el("b", p.name)); title.style.display = "block";
+      var badge = btn.appendChild(el("span", p.badge, "pill " + (p.warn ? "warn" : "on"))); badge.style.margin = "4px 0";
+      btn.appendChild(el("span", p.why, "cost"));
+      btn.addEventListener("click", function () {
+        if (tee.provider === pid) return;
+        tee = { provider: pid, url: p.url, model: p.model };
+        render(false);
+      });
+    });
+    var active = TEE_PROVS[tee.provider] || TEE_PROVS.tinfoil;
+    var note = wrap.appendChild(el("div", null, "fyi" + (active.warn ? " warn" : "")));
+    note.appendChild(icon(active.warn ? "warn" : "shield"));
+    var nd = note.appendChild(el("div"));
+    nd.appendChild(el("b", active.name + " (" + active.badge + "): "));
+    nd.appendChild(document.createTextNode(active.why));
+    var mwrap = wrap.appendChild(el("div", null, "chips"));
+    mwrap.appendChild(el("span", "Model:", "cost"));
+    active.models.forEach(function (mid) {
+      var mb = mwrap.appendChild(button(mid, function () { tee.model = mid; render(false); }, tee.model === mid ? "go" : ""));
+      mb.setAttribute("aria-pressed", String(tee.model === mid));
+    });
+    var ol = wrap.appendChild(el("ol", null, "how"));
+    active.steps.forEach(function (st, idx) {
+      var li = ol.appendChild(el("li")), dv = li.appendChild(el("div"));
+      dv.appendChild(el("p", st[0], "cost"));
+      if (st[1]) command(dv, "teecmd" + idx, st[1]);
+    });
+  }
   function drawLlm() {
     var m = RAM[ram], own = $("llmset"), five = step === 5 && is("llm", "local"), host = $(five ? "llm5" : "llm4"), put = function (id, v) { if ($(id).value !== v) $(id).value = v; };
     if (own.parentNode !== host) host.appendChild(own); $("llm5").hidden = !five;
@@ -1319,7 +1404,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     $("sent").innerHTML = leak ? '<span class="bad">Blocked locally.</span><br>The guard found a key (<code>ghp_…</code>) that masking missed.' : "Dear " + who + ', your refund goes to <span class="cut">IBAN removed</span>';
     $("leak").textContent = leak ? "Clear" : "Simulate a missed API key"; $("leak").setAttribute("aria-pressed", String(leak));
     $("llmx").innerHTML = { local: '<div class="fyi">' + ic("chip") + "<div><b>Local AI only (default).</b> Private Files stay strictly on this computer. The guide below helps you install and connect a Local AI model.</div></div>",
-      tee: '<div class="fyi warn">' + ic("warn") + "<div><b>Private Cloud AI (TEE) opt-in.</b> Sends hard-stripped Private File context to your configured Hardware TEE (:tee provider-declared confidential enclave) or Policy ZDR (contractual zero data retention) model. Python does not verify cryptographic remote attestation quotes.</div></div>" }[S.llm] || "";
+      tee: '<div class="fyi' + (tee.provider === "openrouter_tee" ? " warn" : "") + '">' + ic(tee.provider === "openrouter_tee" ? "warn" : "shield") + "<div><b>Private Cloud AI (TEE) opt-in.</b> " + (tee.provider === "openrouter_tee" ? "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple)." : "Verified E2EE via local proxy (" + (tee.provider === "maple" ? "maple-proxy" : "tinfoil-proxy") + "): your Mac verifies hardware attestation and encrypts prompts before they leave.") + "</div></div>" }[S.llm] || "";
 
     $("mcpt").textContent = MCP[S.app][0]; $("mcp").textContent = MCP[S.app][1]; $("mcps").textContent = "View generated config " + (S.app === "codex" ? "TOML" : "JSON") + " (optional)";
     var li = function (t, d) { return '<li><div><b class="t">' + t + "</b><br>" + d + "</div></li>"; };
@@ -1334,7 +1419,7 @@ privacy-gateway-v2 serve</pre><button class="btn sm" type="button" data-copy="cm
     $("revbox").hidden = read;
     $("revnote").textContent = is("review", "off") ? "Cards show a clear yellow Not AI-reviewed badge." : "Uses your Local AI model (step 4). If offline, cards show a clear yellow Not AI-reviewed badge.";
     $("gitnote").textContent = is("act", "off") && !is("git", "off") ? "Common actions are off in step 4. That also blocks git, so nothing is committed or pushed." : max() ? "Lockdown keeps git disabled." : "";
-    drawJson(todo); drawLlm(); drawReady();
+    drawJson(todo); drawTee(); drawLlm(); drawReady();
     $("cfgt").textContent = live ? "Your live settings" : "Your generated config";
     $("cfgnote").textContent = live ? (n ? plural(n, "unsaved change") : "All saved") : BASE[preset].t + (odd ? ", customized" : "");
     $("save").disabled = !!busy; $("barsave").disabled = $("undo").disabled = $("bardrop").disabled = !n || !!busy; $("undo").hidden = !n;

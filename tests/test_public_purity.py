@@ -38,7 +38,6 @@ _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _RETIRED_MODULE_TERMS: tuple[str, ...] = (
     "tier2_tee",
     "semantic_splitter",
-    "tinfoil",
     "privatemode",
 )
 _REAL_TAILNET_SUFFIX_RE = re.compile(r"\b[a-z0-9-]+\.tail[0-9a-f]{4,}\.ts\.net\b", re.IGNORECASE)

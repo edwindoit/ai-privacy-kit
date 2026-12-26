@@ -70,7 +70,7 @@ from .desktop_agent import (
     extract_desktop_app_target_identity,
     is_sensitive_system_app,
 )
-from .egress import build_safe_opener, validate_egress_url
+from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
 from .keystore import detect_pseudonym_encryption_capability
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
@@ -109,6 +109,8 @@ MAX_PROBE_RESPONSE_BYTES = 256 * 1024
 DefaultEngine = Literal["local_only", "tee_or_zdr", "frontier_masked"]
 PrivateFilesMode = Literal["local_only", "tee_or_zdr"]
 ExecutionLane = Literal["masked_mirror", "local_hands", "single_target_cloud"]
+TeeProvider = Literal["tinfoil", "maple", "openrouter_tee", "custom_tee_proxy"]
+TeeTrustLevel = Literal["verified_e2ee_proxy", "provider_declared_tee", "policy_zdr"]
 
 HARD_LOCKED_STRIP_ENTITIES: tuple[str, ...] = (
     "SECRET",
@@ -146,6 +148,30 @@ VALID_DEFAULT_ENGINES: tuple[str, ...] = ("local_only", "tee_or_zdr", "frontier_
 VALID_PRIVATE_FILES_MODES: tuple[str, ...] = ("local_only", "tee_or_zdr")
 EXECUTION_LANES: tuple[str, ...] = ("masked_mirror", "local_hands", "single_target_cloud")
 VALID_EXECUTION_LANES: tuple[str, ...] = EXECUTION_LANES
+VALID_TEE_PROVIDERS: tuple[str, ...] = (
+    "tinfoil",
+    "maple",
+    "openrouter_tee",
+    "custom_tee_proxy",
+)
+LOCAL_TEE_PROXY_PROVIDERS: frozenset[str] = frozenset({
+    "tinfoil",
+    "maple",
+    "custom_tee_proxy",
+})
+VALID_TEE_TRUST_LEVELS: tuple[str, ...] = (
+    "verified_e2ee_proxy",
+    "provider_declared_tee",
+    "policy_zdr",
+)
+DEFAULT_TEE_PROVIDER: TeeProvider = "tinfoil"
+DEFAULT_TEE_PROXY_URLS: dict[str, str] = {
+    "tinfoil": "http://127.0.0.1:3301/v1",
+    "maple": "http://127.0.0.1:8080/v1",
+    "openrouter_tee": "",
+    "custom_tee_proxy": "http://127.0.0.1:3301/v1",
+}
+DEFAULT_TINFOIL_TEE_MODEL = "gemma4-31b"
 
 IRREVERSIBLE_WRITE_ACTIONS: frozenset[str] = frozenset({
     "pay",
@@ -208,43 +234,163 @@ _SAFE_DOMAIN_RE = re.compile(
 _SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
 RECOMMENDED_TEE_MODEL = "google/gemma-4-31b-it:tee"
+CURATED_TEE_PROVIDERS: dict[str, dict[str, Any]] = {
+    "tinfoil": {
+        "id": "tinfoil",
+        "name": "Tinfoil (tinfoil-proxy)",
+        "badge": "Recommended · Verified E2EE TEE · Pay-as-you-go $0/mo",
+        "trust_level": "verified_e2ee_proxy",
+        "tee_verified": True,
+        "requires_local_proxy": True,
+        "default_proxy_url": "http://127.0.0.1:3301/v1",
+        "default_model": DEFAULT_TINFOIL_TEE_MODEL,
+        "models": (
+            "gemma4-31b",
+            "deepseek-v4-1-flash",
+            "glm-5-3",
+            "kimi-k3-1-pro",
+            "gpt-oss-120b",
+        ),
+        "api_key_file": "~/.config/tinfoil/api-key",
+        "api_key_env": "TINFOIL_API_KEY",
+        "start_command": "tinfoil-proxy",
+        "summary": (
+            "Your Mac verifies the hardware attestation quote and encrypts prompts before they leave "
+            "($0/mo, pay-as-you-go)."
+        ),
+    },
+    "maple": {
+        "id": "maple",
+        "name": "Maple (maple-proxy)",
+        "badge": "Alternative · Verified E2EE TEE · $20/mo Pro plan",
+        "trust_level": "verified_e2ee_proxy",
+        "tee_verified": True,
+        "requires_local_proxy": True,
+        "default_proxy_url": "http://127.0.0.1:8080/v1",
+        "default_model": "deepseek-v4-1-flash",
+        "models": (
+            "deepseek-v4-1-flash",
+            "glm-5-3-flash",
+            "gemma4-31b",
+            "kimi-k3-1-pro",
+        ),
+        "api_key_file": "~/.config/maple/api-key",
+        "api_key_env": "MAPLE_API_KEY",
+        "start_command": "maple-proxy",
+        "summary": (
+            "Local verified E2EE TEE proxy on http://127.0.0.1:8080/v1 ($20/mo Pro plan)."
+        ),
+    },
+    "openrouter_tee": {
+        "id": "openrouter_tee",
+        "name": "OpenRouter :tee",
+        "badge": "Fallback · Provider-declared TEE · Pay-as-you-go",
+        "trust_level": "provider_declared_tee",
+        "tee_verified": False,
+        "requires_local_proxy": False,
+        "default_proxy_url": "",
+        "default_model": RECOMMENDED_TEE_MODEL,
+        "models": (
+            "google/gemma-4-31b-it:tee",
+            "deepseek/deepseek-v4.1-flash-1214:tee",
+            "z-ai/glm-5.3",
+            "deepseek/deepseek-v4-pro",
+            "moonshotai/kimi-k3.1-pro",
+        ),
+        "api_key_file": "~/.config/openrouter/api-key",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "start_command": "",
+        "summary": (
+            "No local proxy needed, but OpenRouter terminates HTTPS and sees plaintext before "
+            "forwarding to the enclave."
+        ),
+    },
+    "custom_tee_proxy": {
+        "id": "custom_tee_proxy",
+        "name": "Custom Local E2EE TEE Proxy",
+        "badge": "Custom local E2EE TEE proxy",
+        "trust_level": "verified_e2ee_proxy",
+        "tee_verified": True,
+        "requires_local_proxy": True,
+        "default_proxy_url": "http://127.0.0.1:3301/v1",
+        "default_model": "",
+        "models": (),
+        "api_key_file": "",
+        "api_key_env": "CUSTOM_TEE_PROXY_API_KEY",
+        "start_command": "",
+        "summary": (
+            "Loopback or Tailscale OpenAI-compatible E2EE TEE proxy URL (SSRF-guarded)."
+        ),
+    },
+}
+
 CURATED_ZDR_TEE_MODELS: tuple[dict[str, Any], ...] = (
     {
         "id": RECOMMENDED_TEE_MODEL,
-        "label": "Gemma 4 31B (Private Cloud · TEE)",
-        "tee_verified": True,
+        "label": "Gemma 4 31B (OpenRouter · Provider-declared TEE)",
+        "tee_verified": False,
+        "tee_trust_level": "provider_declared_tee",
         "recommended": True,
-        "summary": "Provider-declared confidential hardware enclave (Hardware TEE) with contractual zero data retention.",
+        "summary": "Provider-declared confidential hardware enclave (:tee) via OpenRouter; OpenRouter terminates HTTPS before forwarding.",
     },
     {
-        "id": "deepseek/deepseek-v4-pro",
-        "label": "DeepSeek V4 Pro (Policy ZDR)",
+        "id": "deepseek/deepseek-v4.1-flash-1214:tee",
+        "label": "DeepSeek V4.1 Flash (OpenRouter · Provider-declared TEE)",
         "tee_verified": False,
+        "tee_trust_level": "provider_declared_tee",
         "recommended": False,
-        "summary": "Strong reasoning via contractual zero data retention (Policy ZDR, no hardware enclave).",
+        "summary": "Low-latency open-weight model via OpenRouter :tee (provider-declared TEE).",
     },
     {
         "id": "z-ai/glm-5.3",
         "label": "GLM 5.3 (Policy ZDR)",
         "tee_verified": False,
+        "tee_trust_level": "policy_zdr",
         "recommended": False,
-        "summary": "Fast daily balance via contractual zero data retention (Policy ZDR).",
+        "summary": "Fast daily balance via contractual zero data retention (Policy ZDR, no hardware enclave).",
     },
     {
-        "id": "deepseek/deepseek-v4.1-flash-1214",
-        "label": "DeepSeek V4.1 Flash (Policy ZDR)",
+        "id": "deepseek/deepseek-v4-pro",
+        "label": "DeepSeek V4 Pro (Policy ZDR)",
         "tee_verified": False,
+        "tee_trust_level": "policy_zdr",
         "recommended": False,
-        "summary": "Low-latency budget open-weight model with contractual zero data retention.",
+        "summary": "Strong reasoning via contractual zero data retention (Policy ZDR, no hardware enclave).",
     },
     {
         "id": "moonshotai/kimi-k3.1-pro",
         "label": "Kimi K3.1 Pro (Policy ZDR)",
         "tee_verified": False,
+        "tee_trust_level": "policy_zdr",
         "recommended": False,
-        "summary": "Long-context open-weight model with contractual zero data retention.",
+        "summary": "Long-context open-weight model with contractual zero data retention (Policy ZDR).",
     },
 )
+
+
+def classify_tee_trust_level(tee_provider: str, model: str = "") -> TeeTrustLevel:
+    """Classify the factual TEE trust level for a provider + model pair.
+
+    - ``"verified_e2ee_proxy"``: local attestation-verifying E2EE proxy
+      (``tinfoil``, ``maple``, ``custom_tee_proxy``).
+    - ``"provider_declared_tee"``: ``openrouter_tee`` with a ``:tee`` model suffix
+      (OpenRouter terminates HTTPS before forwarding to the enclave).
+    - ``"policy_zdr"``: ``openrouter_tee`` without a ``:tee`` suffix
+      (contractual zero data retention only, no hardware enclave).
+    """
+    if not isinstance(tee_provider, str):
+        raise ControlCenterValidationError("tee_provider must be a string.")
+    prov = tee_provider.strip().lower()
+    if prov in LOCAL_TEE_PROXY_PROVIDERS:
+        return "verified_e2ee_proxy"
+    if prov == "openrouter_tee":
+        model_clean = str(model or "").strip().lower()
+        if model_clean.endswith(":tee"):
+            return "provider_declared_tee"
+        return "policy_zdr"
+    raise ControlCenterValidationError(
+        f"Invalid tee_provider {tee_provider!r}; expected one of: {', '.join(VALID_TEE_PROVIDERS)}."
+    )
 
 DEFAULT_ENGINE_OPTIONS: tuple[dict[str, Any], ...] = (
     {
@@ -274,9 +420,8 @@ DEFAULT_ENGINE_OPTIONS: tuple[dict[str, Any], ...] = (
         "privacy_label": "Private Cloud (TEE)",
         "leaves_machine": (
             "Hard-stripped task context (zero secrets, IBANs, IDs, cards, or local paths) sent to a "
-            "provider-declared confidential hardware enclave (Hardware TEE, e.g. :tee models) or "
-            "contractual zero data retention (Policy ZDR) endpoint. Note: this local gateway checks "
-            "model metadata and does not verify cryptographic remote attestation quotes."
+            "verified local E2EE TEE proxy (tinfoil-proxy / maple-proxy — your Mac verifies attestation "
+            "and encrypts prompts before they leave) or fallback OpenRouter :tee / Policy ZDR endpoint."
         ),
         "best_for": (
             "Fast self-contained writing and editing without placeholder friction",
@@ -799,6 +944,41 @@ def _validate_local_url_or_empty(raw: Any, field_name: str) -> str:
         ) from exc
 
 
+def _validate_tee_proxy_url(raw: Any, tee_provider: str) -> str:
+    """Validate `tee_proxy_url` via `validate_local_endpoint_url(..., allow_tailscale=True)`."""
+    if raw is None:
+        cleaned = ""
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+    else:
+        raise ControlCenterValidationError("tee_proxy_url must be a string.")
+
+    if tee_provider == "openrouter_tee":
+        if not cleaned:
+            return ""
+        try:
+            return validate_local_endpoint_url(cleaned, allow_tailscale=True)
+        except (EgressBlockedError, ContractValidationError, ValueError) as exc:
+            raise ControlCenterValidationError(
+                f"tee_proxy_url must target localhost/127.0.0.1 or a private Tailscale address only: {exc}"
+            ) from exc
+
+    if not cleaned:
+        if tee_provider in ("tinfoil", "maple"):
+            cleaned = DEFAULT_TEE_PROXY_URLS[tee_provider]
+        else:
+            raise ControlCenterValidationError(
+                "tee_proxy_url is required when tee_provider='custom_tee_proxy' and must target localhost/127.0.0.1 or Tailscale."
+            )
+
+    try:
+        return validate_local_endpoint_url(cleaned, allow_tailscale=True)
+    except (EgressBlockedError, ContractValidationError, ValueError) as exc:
+        raise ControlCenterValidationError(
+            f"tee_proxy_url must target localhost/127.0.0.1 or a private Tailscale address only: {exc}"
+        ) from exc
+
+
 def _validate_model_id(raw: Any, field_name: str, *, allow_empty: bool = False) -> str:
     if raw is None:
         return "" if allow_empty else "local-reader"
@@ -1052,7 +1232,9 @@ class ControlCenterSettings:
     local_vision_url: str = "http://127.0.0.1:8788"
     local_vision_model: str = "local-vision"
     default_cloud_target: str = "frontier-airlock"
-    openweight_zdr_model: str = RECOMMENDED_TEE_MODEL
+    openweight_zdr_model: str = DEFAULT_TINFOIL_TEE_MODEL
+    tee_provider: TeeProvider = DEFAULT_TEE_PROVIDER
+    tee_proxy_url: str = ""
 
     # --- Mirrors & Review ---
     mirror_mode: str = "persistent"
@@ -1128,6 +1310,16 @@ class ControlCenterSettings:
     def openweight_zdr_enabled(self) -> bool:
         """Derived legacy shim: True whenever `default_engine` or `private_files_mode` targets `'tee_or_zdr'`."""
         return self.default_engine == "tee_or_zdr" or self.private_files_mode == "tee_or_zdr"
+
+    @property
+    def tee_trust_level(self) -> TeeTrustLevel:
+        """Canonical factual TEE trust level for the configured provider and model."""
+        return classify_tee_trust_level(self.tee_provider, self.openweight_zdr_model)
+
+    @property
+    def tee_verified(self) -> bool:
+        """True ONLY when `tee_trust_level == 'verified_e2ee_proxy'` (NEVER True for `openrouter_tee`)."""
+        return self.tee_trust_level == "verified_e2ee_proxy"
 
     _validate_desktop_allowed_apps = staticmethod(_validate_desktop_allowed_apps)
 
@@ -1376,6 +1568,19 @@ class ControlCenterSettings:
             "openweight_zdr_model",
             _validate_model_id(self.openweight_zdr_model, "openweight_zdr_model", allow_empty=True),
         )
+        if not isinstance(self.tee_provider, str):
+            raise ControlCenterValidationError("tee_provider must be a string.")
+        tee_prov = self.tee_provider.strip().lower()
+        if tee_prov not in VALID_TEE_PROVIDERS:
+            raise ControlCenterValidationError(
+                f"Invalid tee_provider {self.tee_provider!r}; expected one of: {', '.join(VALID_TEE_PROVIDERS)}."
+            )
+        object.__setattr__(self, "tee_provider", tee_prov)
+        object.__setattr__(
+            self,
+            "tee_proxy_url",
+            _validate_tee_proxy_url(self.tee_proxy_url, tee_prov),
+        )
 
         m_mode = str(self.mirror_mode or "persistent").strip().lower()
         if m_mode not in VALID_MIRROR_MODES:
@@ -1472,6 +1677,8 @@ class ControlCenterSettings:
             "local_vision_model": self.local_vision_model,
             "default_cloud_target": self.default_cloud_target,
             "openweight_zdr_model": self.openweight_zdr_model,
+            "tee_provider": self.tee_provider,
+            "tee_proxy_url": self.tee_proxy_url,
             "mirror_mode": self.mirror_mode,
             "mirror_auto_onboard_projects": self.mirror_auto_onboard_projects,
             "mirror_strict_allowlist": list(self.mirror_strict_allowlist),
@@ -1689,6 +1896,46 @@ class ControlCenterSettings:
                 merged["default_engine"] = "frontier_masked"
             if "private_files_mode" not in data and merged.get("private_files_mode") == "tee_or_zdr":
                 merged["private_files_mode"] = "local_only"
+
+        # Backward-compatible migration (strict=False only): existing configs with TEE/ZDR
+        # enabled that omit `tee_provider` migrate cleanly to `openrouter_tee` so existing
+        # OpenRouter setups never break.
+        legacy_zdr_active = (
+            raw_zdr_flag is True
+            or str(data.get("default_engine") or "").strip().lower() == "tee_or_zdr"
+            or str(data.get("private_files_mode") or "").strip().lower() == "tee_or_zdr"
+            or raw_pref_opt == "openweight_zdr"
+            or (raw_sf_policy in ("route_zdr", "tee_zdr", "tee_or_zdr") and raw_zdr_flag is not False)
+        )
+        if not strict and "tee_provider" not in data and legacy_zdr_active:
+            merged["tee_provider"] = "openrouter_tee"
+            if "tee_proxy_url" not in data:
+                merged["tee_proxy_url"] = ""
+            if "openweight_zdr_model" not in data:
+                merged["openweight_zdr_model"] = RECOMMENDED_TEE_MODEL
+
+        # When switching `tee_provider` explicitly without supplying `tee_proxy_url`,
+        # update `tee_proxy_url` to the new provider's default (and swap curated default model
+        # if the previous model belonged to the previous provider's catalog).
+        if "tee_provider" in data and isinstance(data["tee_provider"], str):
+            next_prov = data["tee_provider"].strip().lower()
+            prev_prov = base.tee_provider
+            if next_prov in VALID_TEE_PROVIDERS and next_prov != prev_prov:
+                if "tee_proxy_url" not in data:
+                    if next_prov in ("tinfoil", "maple", "openrouter_tee"):
+                        merged["tee_proxy_url"] = DEFAULT_TEE_PROXY_URLS[next_prov]
+                if "openweight_zdr_model" not in data:
+                    prev_meta = CURATED_TEE_PROVIDERS.get(prev_prov, {})
+                    next_meta = CURATED_TEE_PROVIDERS.get(next_prov, {})
+                    next_default_model = str(next_meta.get("default_model") or "")
+                    cur_model = str(merged.get("openweight_zdr_model") or "")
+                    prev_models = set(prev_meta.get("models") or ())
+                    next_models = set(next_meta.get("models") or ())
+                    if next_default_model and (
+                        cur_model == str(prev_meta.get("default_model") or "")
+                        or (cur_model in prev_models and cur_model not in next_models)
+                    ):
+                        merged["openweight_zdr_model"] = next_default_model
 
         # Derive `mask_third_party_details` from legacy `entity_policies` when not explicitly set.
         if "mask_third_party_details" not in data and legacy_entity_pol is not None:
@@ -2966,6 +3213,7 @@ def build_privacy_advisor_payload(
 __all__ = [
     "ALL_ENTITY_LABELS",
     "CONTROL_CENTER_SCHEMA_VERSION",
+    "CURATED_TEE_PROVIDERS",
     "CURATED_ZDR_TEE_MODELS",
     "ControlCenterError",
     "ControlCenterSettings",
@@ -2976,6 +3224,9 @@ __all__ = [
     "DEFAULT_SANDBOX_MAX_WALL_SECONDS",
     "DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL",
     "DEFAULT_SHIELD_RING_MAX_EVENTS",
+    "DEFAULT_TEE_PROVIDER",
+    "DEFAULT_TEE_PROXY_URLS",
+    "DEFAULT_TINFOIL_TEE_MODEL",
     "DefaultEngine",
     "EXECUTION_LANES",
     "ExecutionLane",
@@ -2983,6 +3234,7 @@ __all__ = [
     "HARD_LOCKED_STRIP_ENTITIES",
     "IRREVERSIBLE_WRITE_ACTIONS",
     "LOCAL_SHIELD_SCHEMA_VERSION",
+    "LOCAL_TEE_PROXY_PROVIDERS",
     "LOCKED_SAFETY_INVARIANTS",
     "LocalHiddenItem",
     "LocalShieldEvent",
@@ -3005,6 +3257,8 @@ __all__ = [
     "SENSITIVE_SYSTEM_APPS_BLOCKLIST",
     "SYNTHETIC_AB_SCENARIOS",
     "TUNABLE_ENTITY_LABELS",
+    "TeeProvider",
+    "TeeTrustLevel",
     "VALID_BROWSER_INTERACTION_MODES",
     "VALID_COMMS_PERSONAL_MODES",
     "VALID_DEFAULT_ENGINES",
@@ -3019,10 +3273,13 @@ __all__ = [
     "VALID_SANDBOX_EDIT_APPROVALS",
     "VALID_SANDBOX_GIT_MODES",
     "VALID_SANDBOX_HARNESS_MODES",
+    "VALID_TEE_PROVIDERS",
+    "VALID_TEE_TRUST_LEVELS",
     "VALID_WEB_SEARCH_BACKENDS",
     "VALID_WEB_SEARCH_POLICY_MODES",
     "apply_settings_custom_strip",
     "build_privacy_advisor_payload",
+    "classify_tee_trust_level",
     "compute_recommendations",
     "is_irreversible_write_action",
     "is_local_only_lockdown",

@@ -26,14 +26,19 @@ from gateway.core.contracts import (  # noqa: E402
     TrustGuarantee,
 )
 from gateway.core.control_center import (  # noqa: E402
+    CURATED_TEE_PROVIDERS,
     CURATED_ZDR_TEE_MODELS,
     ControlCenterSettings,
     ControlCenterStore,
     ControlCenterValidationError,
     DEFAULT_SANDBOX_SUBAGENT_MAX_PARALLEL,
+    DEFAULT_TEE_PROVIDER,
+    DEFAULT_TEE_PROXY_URLS,
+    DEFAULT_TINFOIL_TEE_MODEL,
     EXECUTION_LANES,
     HARD_LOCKED_STRIP_ENTITIES,
     IRREVERSIBLE_WRITE_ACTIONS,
+    LOCAL_TEE_PROXY_PROVIDERS,
     MAX_SANDBOX_SUBAGENT_MAX_PARALLEL,
     RECOMMENDED_TEE_MODEL,
     RETIRED_CONTROL_CENTER_KEYS,
@@ -49,6 +54,9 @@ from gateway.core.control_center import (  # noqa: E402
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
+    VALID_TEE_PROVIDERS,
+    VALID_TEE_TRUST_LEVELS,
+    classify_tee_trust_level,
     compute_recommendations,
     is_irreversible_write_action,
     is_local_only_lockdown,
@@ -1013,11 +1021,19 @@ class LocalShieldEventLogTests(unittest.TestCase):
         base = ControlCenterSettings()
         self.assertEqual(base.mirror_strict_additions, ())
         self.assertTrue(base.gliner_auto_learn_enabled)
+        self.assertEqual(DEFAULT_TEE_PROVIDER, "tinfoil")
+        self.assertEqual(DEFAULT_TINFOIL_TEE_MODEL, "gemma4-31b")
         self.assertEqual(RECOMMENDED_TEE_MODEL, "google/gemma-4-31b-it:tee")
-        self.assertEqual(base.openweight_zdr_model, "google/gemma-4-31b-it:tee")
-        self.assertGreaterEqual(len(CURATED_ZDR_TEE_MODELS), 1)
+        self.assertEqual(base.tee_provider, "tinfoil")
+        self.assertEqual(base.tee_proxy_url, "http://127.0.0.1:3301/v1")
+        self.assertEqual(base.openweight_zdr_model, "gemma4-31b")
+        self.assertEqual(base.tee_trust_level, "verified_e2ee_proxy")
+        self.assertTrue(base.tee_verified)
+        self.assertGreaterEqual(len(CURATED_ZDR_TEE_MODELS), 5)
         self.assertEqual(CURATED_ZDR_TEE_MODELS[0]["id"], "google/gemma-4-31b-it:tee")
-        self.assertTrue(CURATED_ZDR_TEE_MODELS[0]["tee_verified"])
+        # Brief #7 truthful trust level: OpenRouter :tee is NEVER reported as tee_verified=True
+        self.assertFalse(CURATED_ZDR_TEE_MODELS[0]["tee_verified"])
+        self.assertEqual(CURATED_ZDR_TEE_MODELS[0]["tee_trust_level"], "provider_declared_tee")
         self.assertTrue(CURATED_ZDR_TEE_MODELS[0]["recommended"])
 
         # Normalization, deduplication, and 1000-entry cap for mirror_strict_additions
@@ -1577,6 +1593,148 @@ class LocalShieldEventLogTests(unittest.TestCase):
         ):
             self.assertTrue(is_irreversible_write_action(inflected), inflected)
         self.assertFalse(is_irreversible_write_action("displaying notes"))
+
+    def test_brief7_tee_provider_config_ssrf_validation_legacy_migration_and_trust_levels(self) -> None:
+        # 1. Curated catalog & provider constants
+        self.assertEqual(
+            VALID_TEE_PROVIDERS,
+            ("tinfoil", "maple", "openrouter_tee", "custom_tee_proxy"),
+        )
+        self.assertEqual(
+            LOCAL_TEE_PROXY_PROVIDERS,
+            frozenset({"tinfoil", "maple", "custom_tee_proxy"}),
+        )
+        self.assertEqual(
+            VALID_TEE_TRUST_LEVELS,
+            ("verified_e2ee_proxy", "provider_declared_tee", "policy_zdr"),
+        )
+        self.assertEqual(CURATED_TEE_PROVIDERS["tinfoil"]["default_proxy_url"], "http://127.0.0.1:3301/v1")
+        self.assertEqual(CURATED_TEE_PROVIDERS["tinfoil"]["default_model"], "gemma4-31b")
+        self.assertEqual(
+            CURATED_TEE_PROVIDERS["tinfoil"]["models"],
+            ("gemma4-31b", "deepseek-v4-1-flash", "glm-5-3", "kimi-k3-1-pro", "gpt-oss-120b"),
+        )
+        self.assertEqual(CURATED_TEE_PROVIDERS["maple"]["default_proxy_url"], "http://127.0.0.1:8080/v1")
+        self.assertEqual(CURATED_TEE_PROVIDERS["maple"]["default_model"], "deepseek-v4-1-flash")
+        self.assertEqual(
+            CURATED_TEE_PROVIDERS["maple"]["models"],
+            ("deepseek-v4-1-flash", "glm-5-3-flash", "gemma4-31b", "kimi-k3-1-pro"),
+        )
+        self.assertEqual(
+            CURATED_TEE_PROVIDERS["openrouter_tee"]["models"],
+            (
+                "google/gemma-4-31b-it:tee",
+                "deepseek/deepseek-v4.1-flash-1214:tee",
+                "z-ai/glm-5.3",
+                "deepseek/deepseek-v4-pro",
+                "moonshotai/kimi-k3.1-pro",
+            ),
+        )
+        self.assertEqual(DEFAULT_TEE_PROXY_URLS["tinfoil"], "http://127.0.0.1:3301/v1")
+        self.assertEqual(DEFAULT_TEE_PROXY_URLS["maple"], "http://127.0.0.1:8080/v1")
+
+        # 2. Canonical classify_tee_trust_level truth table (NEVER verified for openrouter_tee!)
+        self.assertEqual(classify_tee_trust_level("tinfoil", "gemma4-31b"), "verified_e2ee_proxy")
+        self.assertEqual(classify_tee_trust_level("maple", "deepseek-v4-1-flash"), "verified_e2ee_proxy")
+        self.assertEqual(classify_tee_trust_level("custom_tee_proxy", "any-model"), "verified_e2ee_proxy")
+        self.assertEqual(classify_tee_trust_level("openrouter_tee", "google/gemma-4-31b-it:tee"), "provider_declared_tee")
+        self.assertEqual(classify_tee_trust_level("openrouter_tee", "vendor/model:TEE"), "provider_declared_tee")
+        self.assertEqual(classify_tee_trust_level("openrouter_tee", "z-ai/glm-5.3"), "policy_zdr")
+        self.assertEqual(classify_tee_trust_level("openrouter_tee", ""), "policy_zdr")
+        with self.assertRaises(ControlCenterValidationError):
+            classify_tee_trust_level("invalid_provider", "gemma4-31b")
+
+        # 3. SSRF rejection of public/LAN/credential/non-HTTP URLs; loopback & Tailscale accepted
+        for bad_url in (
+            "https://api.openai.com/v1",
+            "http://192.168.1.20:3301/v1",
+            "http://169.254.169.254/latest/meta-data",
+            "http://user:pass@127.0.0.1:3301/v1",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(ControlCenterValidationError, msg=f"Must reject {bad_url!r}"):
+                ControlCenterSettings(tee_provider="tinfoil", tee_proxy_url=bad_url)
+            with self.assertRaises(ControlCenterValidationError, msg=f"Must reject custom {bad_url!r}"):
+                ControlCenterSettings(tee_provider="custom_tee_proxy", tee_proxy_url=bad_url)
+
+        # custom_tee_proxy requires a non-empty local/Tailscale URL
+        with self.assertRaises(ControlCenterValidationError):
+            ControlCenterSettings(tee_provider="custom_tee_proxy", tee_proxy_url="")
+
+        # Loopback and Tailscale CGNAT/ULA accepted
+        for good_url in (
+            "http://127.0.0.1:3301/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:3301/v1",
+            "http://100.64.10.2:3301/v1",
+            "http://[fd7a:115c:a1e0::1]:8080/v1",
+        ):
+            s_ok = ControlCenterSettings(tee_provider="custom_tee_proxy", tee_proxy_url=good_url)
+            self.assertEqual(s_ok.tee_proxy_url, good_url)
+            self.assertEqual(s_ok.tee_trust_level, "verified_e2ee_proxy")
+            self.assertTrue(s_ok.tee_verified)
+
+        # Switching providers updates default tee_proxy_url & curated default model cleanly
+        s_maple = ControlCenterSettings().apply_patch({"tee_provider": "maple"})
+        self.assertEqual(s_maple.tee_provider, "maple")
+        self.assertEqual(s_maple.tee_proxy_url, "http://127.0.0.1:8080/v1")
+        self.assertEqual(s_maple.openweight_zdr_model, "deepseek-v4-1-flash")
+        self.assertEqual(s_maple.tee_trust_level, "verified_e2ee_proxy")
+        self.assertTrue(s_maple.tee_verified)
+
+        s_or = s_maple.apply_patch({"tee_provider": "openrouter_tee"})
+        self.assertEqual(s_or.tee_provider, "openrouter_tee")
+        self.assertEqual(s_or.tee_proxy_url, "")
+        self.assertEqual(s_or.openweight_zdr_model, "google/gemma-4-31b-it:tee")
+        self.assertEqual(s_or.tee_trust_level, "provider_declared_tee")
+        self.assertFalse(s_or.tee_verified)
+
+        s_zdr = s_or.apply_patch({"openweight_zdr_model": "z-ai/glm-5.3"})
+        self.assertEqual(s_zdr.tee_trust_level, "policy_zdr")
+        self.assertFalse(s_zdr.tee_verified)
+
+        # 4. Backward-compatible migration: existing 0600 control-center.json omitting tee_provider
+        #    with openweight_zdr_enabled=True / default_engine='tee_or_zdr' / private_files_mode='tee_or_zdr'
+        #    migrates cleanly to tee_provider='openrouter_tee'!
+        for legacy_payload in (
+            {"openweight_zdr_enabled": True},
+            {"default_engine": "tee_or_zdr"},
+            {"private_files_mode": "tee_or_zdr"},
+            {"openweight_zdr_enabled": True, "openweight_zdr_model": "deepseek/deepseek-v4.1-flash-1214:tee"},
+        ):
+            migrated = ControlCenterSettings.from_dict(legacy_payload, strict=False)
+            self.assertEqual(migrated.tee_provider, "openrouter_tee", legacy_payload)
+            self.assertEqual(migrated.tee_proxy_url, "", legacy_payload)
+            self.assertFalse(migrated.tee_verified, legacy_payload)
+            self.assertEqual(migrated.tee_trust_level, "provider_declared_tee", legacy_payload)
+
+        # Disk load via ControlCenterStore._load_locked() preserves existing OpenRouter configs!
+        with tempfile.TemporaryDirectory(prefix="cc-tee-migrate-") as td:
+            cfg_path = Path(td) / "control-center.json"
+            fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(
+                    fd,
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "tee_or_zdr",
+                                "openweight_zdr_enabled": True,
+                                "openweight_zdr_model": "google/gemma-4-31b-it:tee",
+                            }
+                        }
+                    ).encode("utf-8"),
+                )
+            finally:
+                os.close(fd)
+            store = ControlCenterStore(cfg_path)
+            loaded = store.load()
+            self.assertEqual(loaded.tee_provider, "openrouter_tee")
+            self.assertEqual(loaded.tee_proxy_url, "")
+            self.assertEqual(loaded.openweight_zdr_model, "google/gemma-4-31b-it:tee")
+            self.assertEqual(loaded.tee_trust_level, "provider_declared_tee")
+            self.assertFalse(loaded.tee_verified)
 
 
 if __name__ == "__main__":

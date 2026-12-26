@@ -84,8 +84,10 @@ from .core.control_center import (
     VALID_SANDBOX_EDIT_APPROVALS,
     VALID_SANDBOX_GIT_MODES,
     VALID_SANDBOX_HARNESS_MODES,
+    VALID_TEE_PROVIDERS,
     VALID_WEB_SEARCH_BACKENDS,
     VALID_WEB_SEARCH_POLICY_MODES,
+    classify_tee_trust_level,
     is_pseudonym_encryption_available,
 )
 from .core.egress import (
@@ -4297,6 +4299,15 @@ def _control_settings_field_specs() -> dict[str, dict[str, Any]]:
             "type": "string",
             "description": "Model ID for opt-in Private Cloud AI (TEE) / Policy ZDR inference (or empty).",
         },
+        "tee_provider": {
+            "type": "string",
+            "allowed": list(VALID_TEE_PROVIDERS),
+            "description": "Private Cloud AI (TEE) provider: tinfoil (verified E2EE proxy), maple (verified E2EE proxy), openrouter_tee (provider-declared TEE fallback), or custom_tee_proxy (local/Tailscale E2EE proxy).",
+        },
+        "tee_proxy_url": {
+            "type": "string",
+            "description": "Local loopback or Tailscale URL for E2EE TEE proxy (http://127.0.0.1:3301/v1 for tinfoil, http://127.0.0.1:8080/v1 for maple; unused for openrouter_tee).",
+        },
         "mirror_mode": {
             "type": "string",
             "allowed": list(VALID_MIRROR_MODES),
@@ -4613,6 +4624,11 @@ def _run_config(args: argparse.Namespace) -> int:
             "private_files_mode": current.private_files_mode,
             "mask_third_party_details": current.mask_third_party_details,
             "execution_lane": current.execution_lane,
+            "tee_provider": current.tee_provider,
+            "tee_proxy_url": current.tee_proxy_url,
+            "tee_trust_level": classify_tee_trust_level(
+                current.tee_provider, current.openweight_zdr_model
+            ),
             "settings": current.to_dict(),
         }
         if as_json:
@@ -4625,6 +4641,11 @@ def _run_config(args: argparse.Namespace) -> int:
                 f"private_files_mode={current.private_files_mode}, "
                 f"mask_third_party_details={current.mask_third_party_details}, "
                 f"execution_lane={current.execution_lane}"
+            )
+            print(
+                f"  TEE provider: {current.tee_provider} "
+                f"(trust_level={payload['tee_trust_level']}, "
+                f"proxy_url={current.tee_proxy_url or 'none'})"
             )
             for k, v in current.to_dict().items():
                 if k == "schema_version":
@@ -4643,6 +4664,7 @@ def _run_config(args: argparse.Namespace) -> int:
             "default_engines": list(VALID_DEFAULT_ENGINES),
             "private_files_modes": list(VALID_PRIVATE_FILES_MODES),
             "execution_lanes": list(EXECUTION_LANES),
+            "tee_providers": list(VALID_TEE_PROVIDERS),
             "hard_locked_entities": list(HARD_LOCKED_STRIP_ENTITIES),
             "tunable_entities": list(TUNABLE_ENTITY_LABELS),
             "fields": fields_schema,

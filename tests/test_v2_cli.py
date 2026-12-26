@@ -3357,6 +3357,81 @@ class TestBrief6LauncherServiceAndT3InitCli(unittest.TestCase):
         self.assertEqual(rc_bad_host, 2)
         self.assertIn("loopback", err_bad_host.lower())
 
+    def test_config_cli_tee_provider_and_proxy_url_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cli-tee-cfg-") as td:
+            settings_path = Path(td) / "control-center.json"
+
+            # 1. `config schema` exposes tee_provider and tee_proxy_url
+            rc_sch, out_sch, err_sch = self._run_cli([
+                "config", "schema", "--settings-path", str(settings_path), "--json"
+            ])
+            self.assertEqual(rc_sch, 0, err_sch)
+            schema = json.loads(out_sch)
+            self.assertEqual(
+                schema["fields"]["tee_provider"]["allowed"],
+                ["tinfoil", "maple", "openrouter_tee", "custom_tee_proxy"],
+            )
+            self.assertIn("tee_proxy_url", schema["fields"])
+
+            # 2. `config set` switches to maple with default proxy URL and verified_e2ee_proxy trust level
+            rc_set, out_set, err_set = self._run_cli([
+                "config", "set",
+                "tee_provider=maple",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            self.assertEqual(rc_set, 0, err_set)
+            set_data = json.loads(out_set)
+            self.assertEqual(set_data["settings"]["tee_provider"], "maple")
+            self.assertEqual(set_data["settings"]["tee_proxy_url"], "http://127.0.0.1:8080/v1")
+
+            # 3. `config show` reports truthful tee_trust_level
+            rc_show, out_show, err_show = self._run_cli([
+                "config", "show", "--settings-path", str(settings_path), "--json"
+            ])
+            self.assertEqual(rc_show, 0, err_show)
+            show_data = json.loads(out_show)
+            self.assertEqual(show_data["tee_provider"], "maple")
+            self.assertEqual(show_data["tee_trust_level"], "verified_e2ee_proxy")
+
+            # 4. Tailscale tee_proxy_url accepted, public/SSRF URL rejected
+            rc_ts, out_ts, err_ts = self._run_cli([
+                "config", "set",
+                "tee_provider=custom_tee_proxy",
+                "tee_proxy_url=http://100.64.10.2:3301/v1",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            self.assertEqual(rc_ts, 0, err_ts)
+            self.assertEqual(
+                json.loads(out_ts)["settings"]["tee_proxy_url"],
+                "http://100.64.10.2:3301/v1",
+            )
+
+            rc_bad, _, err_bad = self._run_cli([
+                "config", "set",
+                "tee_provider=tinfoil",
+                "tee_proxy_url=https://evil.example/v1",
+                "--settings-path", str(settings_path),
+            ])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertTrue(err_bad)
+
+            # 5. openrouter_tee reports provider_declared_tee (never verified_e2ee_proxy)
+            rc_or, _, err_or = self._run_cli([
+                "config", "set",
+                "tee_provider=openrouter_tee",
+                "openweight_zdr_model=google/gemma-4-31b-it:tee",
+                "--settings-path", str(settings_path),
+                "--json",
+            ])
+            self.assertEqual(rc_or, 0, err_or)
+            rc_show2, out_show2, _ = self._run_cli([
+                "config", "show", "--settings-path", str(settings_path), "--json"
+            ])
+            self.assertEqual(rc_show2, 0)
+            self.assertEqual(json.loads(out_show2)["tee_trust_level"], "provider_declared_tee")
+
 
 if __name__ == "__main__":
     unittest.main()

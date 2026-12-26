@@ -51,7 +51,7 @@ from .contracts import (
     SensitivityLevel,
     normalize_sensitivity,
 )
-from .egress import build_safe_opener, validate_egress_url
+from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
 from .router import (
     classify_sensitivity,
     has_sk_secret_token,
@@ -355,35 +355,6 @@ def parse_strict_json(raw: bytes | str) -> Any:
         text,
         object_pairs_hook=_reject_duplicate_json_keys,
         parse_constant=_reject_json_constant,
-    )
-
-
-def validate_local_endpoint_url(url: str, *, allow_tailscale: bool = False) -> str:
-    """Validate that an endpoint URL targets loopback (or opt-in Tailscale only).
-
-    Delegates primary scheme/credential/host validation to `validate_egress_url(url,
-    allowed_hosts=())` so public and LAN hosts are unconditionally refused, then
-    blocks Tailscale hosts unless `allow_tailscale=True`.
-    """
-    if not isinstance(allow_tailscale, bool):
-        raise ContractValidationError("allow_tailscale must be a bool.")
-    cleaned = validate_egress_url(url, allowed_hosts=())
-    parsed = urllib.parse.urlsplit(cleaned)
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if host == "localhost":
-        return cleaned
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError as exc:
-        raise EgressBlockedError(f"Non-local endpoint host {host!r} is blocked.") from exc
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_loopback:
-        return cleaned
-    if allow_tailscale:
-        return cleaned
-    raise EgressBlockedError(
-        f"Tailscale endpoint host {host!r} requires allow_tailscale=True; default policy is loopback-only."
     )
 
 

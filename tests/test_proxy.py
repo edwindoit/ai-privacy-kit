@@ -6297,14 +6297,22 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "loopback_only",
                 )
 
-                # 3. Capabilities: gliner_auto_learn_enabled toggle + TEE-first model_roles metadata.
+                # 3. Capabilities: gliner_auto_learn_enabled toggle + truthful TEE trust levels.
                 st_c1, _, raw_c1 = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/capabilities")
                 self.assertEqual(st_c1, 200)
                 c1 = json.loads(raw_c1.decode("utf-8"))
                 self.assertTrue(c1["gliner_learner"]["enabled"])
-                self.assertEqual(c1["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+                self.assertEqual(c1["tee_provider"], "tinfoil")
+                self.assertEqual(c1["tee_trust_level"], "verified_e2ee_proxy")
+                self.assertTrue(c1["tee_verified"])
+                self.assertEqual(c1["recommended_tee_model"], "gemma4-31b")
                 self.assertEqual(c1["tee_models"][0]["id"], "google/gemma-4-31b-it:tee")
-                self.assertTrue(c1["tee_models"][0]["tee_verified"])
+                # OpenRouter :tee MUST NEVER be reported as tee_verified=True!
+                self.assertFalse(c1["tee_models"][0]["tee_verified"])
+                self.assertEqual(c1["tee_models"][0]["tee_trust_level"], "provider_declared_tee")
+                self.assertIn("tinfoil", c1["curated_tee_providers"])
+                self.assertIn("maple", c1["curated_tee_providers"])
+                self.assertIn("openrouter_tee", c1["curated_tee_providers"])
                 roles_by_id = {r["id"]: r for r in c1["model_roles"]}
                 self.assertEqual(
                     set(roles_by_id.keys()),
@@ -6316,11 +6324,12 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                         "frontier_agents_subagents",
                     },
                 )
-                self.assertEqual(roles_by_id["private_ai_tee"]["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+                self.assertEqual(roles_by_id["private_ai_tee"]["recommended_tee_model"], "gemma4-31b")
+                self.assertEqual(roles_by_id["private_ai_tee"]["tee_trust_level"], "verified_e2ee_proxy")
                 self.assertTrue(roles_by_id["private_ai_tee"]["tee_verified"])
                 self.assertTrue(roles_by_id["auto_improve_entity_masker"]["enabled"])
 
-                # Disable gliner_auto_learn_enabled and switch ZDR model to non-TEE model.
+                # Disable gliner_auto_learn_enabled and switch to openrouter_tee + non-TEE model.
                 st_cfg2, _, _ = _http_raw_request(
                     "127.0.0.1",
                     srv.port,
@@ -6333,6 +6342,7 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     body=json.dumps(
                         {
                             "gliner_auto_learn_enabled": False,
+                            "tee_provider": "openrouter_tee",
                             "openweight_zdr_model": "z-ai/glm-5.3",
                         }
                     ).encode("utf-8"),
@@ -6343,9 +6353,12 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 self.assertEqual(st_c2, 200)
                 c2 = json.loads(raw_c2.decode("utf-8"))
                 self.assertFalse(c2["gliner_learner"]["enabled"])
+                self.assertEqual(c2["tee_trust_level"], "policy_zdr")
+                self.assertFalse(c2["tee_verified"])
                 roles2 = {r["id"]: r for r in c2["model_roles"]}
                 self.assertFalse(roles2["auto_improve_entity_masker"]["enabled"])
                 self.assertFalse(roles2["private_ai_tee"]["tee_verified"])
+                self.assertEqual(roles2["private_ai_tee"]["tee_trust_level"], "policy_zdr")
                 self.assertEqual(roles2["private_ai_tee"]["recommended_tee_model"], "google/gemma-4-31b-it:tee")
 
     def test_v23_override_precedence_lazy_files_and_raw_prefix_validation(self) -> None:
@@ -11452,6 +11465,327 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
             )
             self.assertEqual(st_hdr_blk, 403, raw_hdr_blk.decode("utf-8"))
             self.assertEqual(json.loads(raw_hdr_blk.decode("utf-8"))["error"]["code"], "lane_3_forbids_mirror_mount")
+
+    def test_brief7_direct_e2ee_tee_proxy_dispatch_key_hygiene_and_fail_closed(self) -> None:
+        """Brief #7: local E2EE TEE proxy dispatch, 0600 key loading, honest trust levels, and fail-closed."""
+        import http.server
+        import socket
+        from unittest import mock
+
+        from gateway.core.control_center import ControlCenterSettings, ControlCenterStore
+        from gateway.core.proxy import (
+            ProxyAuthError,
+            UpstreamRequest,
+            UpstreamUnavailableError,
+            dispatch_local_tee_proxy_chat,
+            load_tee_provider_api_key,
+        )
+
+        captured_reqs: list[dict[str, Any]] = []
+        fail_mode = {"status": 200}
+
+        class _MockLocalTeeProxy(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length)
+                captured_reqs.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": json.loads(raw_body.decode("utf-8")),
+                    }
+                )
+                if fail_mode["status"] != 200:
+                    err_body = b'{"error": "enclave unavailable"}'
+                    self.send_response(fail_mode["status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+                resp_obj = {
+                    "id": "chatcmpl-tee-1",
+                    "object": "chat.completion",
+                    "model": "gemma4-31b",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Verified E2EE reply."},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+                }
+                raw_out = json.dumps(resp_obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw_out)))
+                self.end_headers()
+                self.wfile.write(raw_out)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        mock_tee = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockLocalTeeProxy)
+        tee_port = mock_tee.server_address[1]
+        tee_thread = threading.Thread(target=mock_tee.serve_forever, daemon=True)
+        tee_thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="proxy-brief7-") as td:
+                root = Path(td).resolve()
+                fake_home = root / "home"
+                cfg_dir = fake_home / ".config" / "tinfoil"
+                cfg_dir.mkdir(parents=True, mode=0o700)
+                key_path = cfg_dir / "api-key"
+                secret_token = "tinfoil_synthetic_key_value_9988776655"
+
+                def _write_key(path: Path, content: str, mode: int) -> None:
+                    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
+                    try:
+                        os.fchmod(fd, mode)
+                        os.write(fd, content.encode("utf-8"))
+                    finally:
+                        os.close(fd)
+
+                # 1. World-readable (0644) key file MUST be rejected and NEVER echo secret
+                _write_key(key_path, secret_token + "\n", 0o644)
+                with self.assertRaises(ProxyAuthError) as ctx_perm:
+                    load_tee_provider_api_key("tinfoil", home_dir=fake_home, env={"TINFOIL_API_KEY": "should-not-fallback"})
+                self.assertNotIn(secret_token, str(ctx_perm.exception))
+
+                # 2. Symlink key file MUST be rejected
+                real_key = root / "other-key"
+                _write_key(real_key, secret_token + "\n", 0o600)
+                key_path.unlink()
+                key_path.symlink_to(real_key)
+                with self.assertRaises(ProxyAuthError) as ctx_sym:
+                    load_tee_provider_api_key("tinfoil", home_dir=fake_home, env={"TINFOIL_API_KEY": "should-not-fallback"})
+                self.assertNotIn(secret_token, str(ctx_sym.exception))
+                key_path.unlink()
+
+                # 3. Missing key file falls back cleanly to explicit env var
+                self.assertEqual(
+                    load_tee_provider_api_key("maple", home_dir=fake_home, env={"MAPLE_API_KEY": "maple_env_key_123"}),
+                    "maple_env_key_123",
+                )
+                self.assertEqual(
+                    load_tee_provider_api_key("custom_tee_proxy", home_dir=fake_home, env={"CUSTOM_TEE_PROXY_API_KEY": "custom_env_key_456"}),
+                    "custom_env_key_456",
+                )
+
+                # 4. Strict 0600 key file loads cleanly and dispatches to local mock tinfoil-proxy
+                _write_key(key_path, secret_token + "\n", 0o600)
+                self.assertEqual(load_tee_provider_api_key("tinfoil", home_dir=fake_home), secret_token)
+
+                decision = RoutingDecision(
+                    tier=Tier.TIER_3A_AIRLOCK,
+                    preset=Preset.SAFE_FRONTIER,
+                    reason="TEE route",
+                    leaves_machine_summary="Hard-stripped context to local verified E2EE proxy.",
+                    fallback_policy="none",
+                    estimated_max_cost_usd=0.01,
+                    detected_sensitivity=SensitivityLevel.HIGH,
+                    selected_model="gemma4-31b",
+                )
+                ureq = UpstreamRequest(
+                    protocol="openai",
+                    request_id="req-tee-1",
+                    model="gemma4-31b",
+                    messages=({"role": "user", "content": "Hello enclave"},),
+                    system="Be concise.",
+                    stream=False,
+                    max_tokens=128,
+                    decision=decision,
+                )
+                res_ok = dispatch_local_tee_proxy_chat(
+                    ureq,
+                    tee_provider="tinfoil",
+                    tee_proxy_url=f"http://127.0.0.1:{tee_port}/v1",
+                    home_dir=fake_home,
+                )
+                self.assertEqual(res_ok.content, "Verified E2EE reply.")
+                self.assertEqual(res_ok.metadata["tee_provider"], "tinfoil")
+                self.assertEqual(res_ok.metadata["tee_trust_level"], "verified_e2ee_proxy")
+                self.assertTrue(res_ok.metadata["tee_verified"])
+                self.assertEqual(len(captured_reqs), 1)
+                self.assertEqual(captured_reqs[0]["path"], "/v1/chat/completions")
+                self.assertEqual(captured_reqs[0]["auth"], f"Bearer {secret_token}")
+                self.assertEqual(captured_reqs[0]["body"]["model"], "gemma4-31b")
+
+                # 5. Public/SSRF URL rejected fail-closed before any network I/O
+                with self.assertRaises(EgressBlockedError):
+                    dispatch_local_tee_proxy_chat(
+                        ureq,
+                        tee_provider="custom_tee_proxy",
+                        tee_proxy_url="https://public.evil.example/v1",
+                        home_dir=fake_home,
+                    )
+
+                # 6. Local TEE proxy HTTP 500 fails closed with startup hint and NEVER echoes secret
+                fail_mode["status"] = 500
+                with self.assertRaises(UpstreamUnavailableError) as ctx_500:
+                    dispatch_local_tee_proxy_chat(
+                        ureq,
+                        tee_provider="tinfoil",
+                        tee_proxy_url=f"http://127.0.0.1:{tee_port}/v1",
+                        home_dir=fake_home,
+                    )
+                self.assertIn(f"Start tinfoil-proxy on http://127.0.0.1:{tee_port}/v1", str(ctx_500.exception))
+                self.assertNotIn(secret_token, str(ctx_500.exception))
+                fail_mode["status"] = 200
+
+                # 7. End-to-end PrivacyProxyServer:
+                #    - /v1/control/state & /v1/control/capabilities report truthful tee_trust_level
+                #    - POST /v1/control/settings rejects SSRF tee_proxy_url with HTTP 400
+                #    - When default_engine="tee_or_zdr" + tee_provider="tinfoil", routes to local mock proxy
+                #    - When local TEE proxy is down, fails closed (HTTP 503 with startup hint) and NEVER calls fallback cloud dispatcher!
+                cloud_spy = _RecordingDispatcher()
+                ctrl_store = ControlCenterStore(
+                    path=root / "control-center.json",
+                    defaults=ControlCenterSettings(
+                        default_engine="tee_or_zdr",
+                        tee_provider="tinfoil",
+                        tee_proxy_url=f"http://127.0.0.1:{tee_port}/v1",
+                        openweight_zdr_model="gemma4-31b",
+                    ),
+                )
+                pricing = {
+                    "frontier-airlock": ModelPricing(
+                        model="frontier-airlock", input_usd_per_1m=1.0, output_usd_per_1m=2.0
+                    ),
+                    "gemma4-31b": ModelPricing(
+                        model="gemma4-31b", input_usd_per_1m=0.5, output_usd_per_1m=1.0
+                    ),
+                    "deepseek-v4-1-flash": ModelPricing(
+                        model="deepseek-v4-1-flash", input_usd_per_1m=0.3, output_usd_per_1m=0.6
+                    ),
+                }
+                avail = TierAvailability(
+                    local_available=True,
+                    frontier_available=True,
+                    airlock_model="frontier-airlock",
+                    pricing=pricing,
+                )
+                with PrivacyProxyServer(
+                    ProxyConfig(
+                        host="127.0.0.1",
+                        port=0,
+                        default_preset=Preset.SAFE_FRONTIER,
+                        audit_ledger_path=root / "audit.v2.jsonl",
+                    ),
+                    availability=avail,
+                    dispatcher=cloud_spy,
+                    control_store=ctrl_store,
+                ) as srv:
+                    ctrl_hdrs = {
+                        "Content-Type": "application/json",
+                        "X-Privacy-Control-Token": srv.control_token,
+                    }
+                    # Control state exposes tee_provider, tee_proxy_url, tee_trust_level, curated_tee_providers
+                    st_st, _, raw_st = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
+                    self.assertEqual(st_st, 200)
+                    st_json = json.loads(raw_st.decode("utf-8"))
+                    self.assertEqual(st_json["tee_provider"], "tinfoil")
+                    self.assertEqual(st_json["tee_proxy_url"], f"http://127.0.0.1:{tee_port}/v1")
+                    self.assertEqual(st_json["tee_trust_level"], "verified_e2ee_proxy")
+                    self.assertTrue(st_json["tee_verified"])
+                    self.assertIn("tinfoil", st_json["curated_tee_providers"])
+                    self.assertIn("maple", st_json["curated_tee_providers"])
+                    self.assertIn("openrouter_tee", st_json["curated_tee_providers"])
+
+                    # Reject SSRF tee_proxy_url on POST /v1/control/settings and /v1/control/config with HTTP 400
+                    for ep in ("/v1/control/settings", "/v1/control/config"):
+                        st_ssrf, _, _ = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            ep,
+                            headers=ctrl_hdrs,
+                            body=json.dumps(
+                                {"tee_provider": "tinfoil", "tee_proxy_url": "https://public.evil.example/v1"}
+                            ).encode("utf-8"),
+                        )
+                        self.assertEqual(st_ssrf, 400, f"{ep} must reject SSRF tee_proxy_url")
+
+                    # Live chat request routes through local tinfoil-proxy (0 calls to cloud_spy)
+                    with mock.patch("gateway.core.proxy.default_tee_api_key_path", return_value=key_path):
+                        st_chat, hdrs_chat, raw_chat = _http_raw_request(
+                            "127.0.0.1",
+                            srv.port,
+                            "POST",
+                            "/v1/chat/completions",
+                            body=json.dumps(
+                                {
+                                    "model": "privacy:safe-frontier/gemma4-31b",
+                                    "messages": [{"role": "user", "content": "Summarize quarterly plan"}],
+                                    "stream": False,
+                                }
+                            ).encode("utf-8"),
+                        )
+                    self.assertEqual(st_chat, 200, raw_chat.decode("utf-8"))
+                    self.assertEqual(hdrs_chat.get("x-privacy-tee-provider"), "tinfoil")
+                    self.assertEqual(hdrs_chat.get("x-privacy-tee-trust-level"), "verified_e2ee_proxy")
+                    self.assertEqual(len(cloud_spy.requests), 0)
+
+                    # Point tee_proxy_url at closed loopback port -> MUST fail closed (HTTP 503) with startup hint and 0 cloud fallback calls!
+                    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    closed_sock.bind(("127.0.0.1", 0))
+                    closed_port = closed_sock.getsockname()[1]
+                    closed_sock.close()
+
+                    st_upd, _, _ = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/settings",
+                        headers=ctrl_hdrs,
+                        body=json.dumps(
+                            {"tee_provider": "maple", "tee_proxy_url": f"http://127.0.0.1:{closed_port}/v1"}
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_upd, 200)
+
+                    st_down, _, raw_down = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/chat/completions",
+                        body=json.dumps(
+                            {
+                                "model": "privacy:safe-frontier/deepseek-v4-1-flash",
+                                "messages": [{"role": "user", "content": "Summarize quarterly plan"}],
+                                "stream": False,
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_down, 503, raw_down.decode("utf-8"))
+                    down_msg = json.loads(raw_down.decode("utf-8"))["error"]["message"]
+                    self.assertIn(f"Start maple-proxy on http://127.0.0.1:{closed_port}/v1", down_msg)
+                    self.assertEqual(len(cloud_spy.requests), 0, "MUST NEVER silently fall back to cloud dispatcher!")
+
+                    # Switch to openrouter_tee :tee -> tee_verified MUST be False, tee_trust_level == "provider_declared_tee"
+                    st_or_upd, _, raw_or_upd = _http_raw_request(
+                        "127.0.0.1",
+                        srv.port,
+                        "POST",
+                        "/v1/control/settings",
+                        headers=ctrl_hdrs,
+                        body=json.dumps(
+                            {
+                                "tee_provider": "openrouter_tee",
+                                "openweight_zdr_model": "google/gemma-4-31b-it:tee",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    self.assertEqual(st_or_upd, 200)
+                    or_state = json.loads(raw_or_upd.decode("utf-8"))
+                    self.assertEqual(or_state["tee_provider"], "openrouter_tee")
+                    self.assertEqual(or_state["tee_trust_level"], "provider_declared_tee")
+                    self.assertFalse(or_state["tee_verified"])
+        finally:
+            mock_tee.shutdown()
+            mock_tee.server_close()
 
 
 if __name__ == "__main__":

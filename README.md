@@ -145,6 +145,22 @@ privacy-kit mcp
 
 - **T3 Code setup:** Run `privacy-kit init --yes` to print the `privacy-kit mcp` snippet and `t3_code_provider_env_hint`. Inside T3 Code, register `privacy-kit mcp` via T3 Code's `t3_mcp_server_update` tool (never hand-edit T3's `settings.json`). For API-key T3 providers, you can also point `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` or `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` at the proxy (Proxy Hygiene Mode — Wall 2 only); proprietary OAuth/web-login providers ignore `BASE_URL` and should use Masked Mirror + `privacy-kit mcp` (Full 3-Wall Mode). See **[llms-install.md](llms-install.md)** for the full T3 Code guide.
 
+> **Optional Wall-2 bypass lockdown (macOS, zero code):** Proxy Hygiene Mode masks API traffic but cannot stop an agent's Bash tool or OAuth login from dialing the internet directly. Install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to restrict agent binaries to `127.0.0.1:8787` only—or use **Masked Mirror + Sandbox** for full 3-Wall protection.
+
+### Private Cloud AI (TEE)
+
+When local hardware is not strong enough for a task, you can opt into **Private Cloud AI (TEE)** (`default_engine=tee_or_zdr` or `private_files_mode=tee_or_zdr`). Privacy Shield distinguishes clearly between locally verified E2EE proxies and provider-declared TEE:
+
+| Provider (`tee_provider`) | Trust level (`tee_trust_level`) | Pricing | Setup (1 minute) |
+|---|---|---|---|
+| **Tinfoil (`tinfoil`) — Recommended** | **`verified_e2ee_proxy`** (`Verified E2EE` — your Mac verifies the hardware attestation quote and encrypts prompts before they leave) | Pay-as-you-go (`$0/mo`, pennies per session) | Install via `curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh \| sh` (or Mac `.pkg`), run `tinfoil-proxy` (`http://127.0.0.1:3301/v1`), save your key `0600` at `~/.config/tinfoil/api-key` |
+| **Maple (`maple`) — Good if you already use Maple** | **`verified_e2ee_proxy`** (`Verified E2EE`) | `$20/mo` Pro plan | Download `maple-proxy` from `MaplePrivacyLabs/Maple` Releases, run on `http://127.0.0.1:8080/v1`, save your key `0600` at `~/.config/maple/api-key` |
+| **OpenRouter `:tee` (`openrouter_tee`) — No local proxy needed** | **`provider_declared_tee`** (`:tee` models) / **`policy_zdr`** (non-`:tee`) | Pay-as-you-go | Save your OpenRouter key `0600` at `~/.config/openrouter/api-key`. **Honest warning:** OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Fine for masked work; keep unmasked Private (`STRICT`) files on **Local AI** or **Verified E2EE (`Tinfoil` / `Maple`)**. |
+
+If a configured local TEE proxy (`tinfoil-proxy` / `maple-proxy`) is not running, Privacy Shield fails closed (HTTP 503 with the exact startup command) and never silently falls back to OpenRouter or regular cloud. Run `privacy-kit doctor` to probe local TEE proxy reachability.
+
+*Developer note:* For custom host adapters that want a pay-as-you-go E2EE SDK alternative, **NEAR AI Cloud** (`cloud.near.ai`, E2EE v4 SDK) can be integrated as a custom adapter without adding core runtime dependencies.
+
 ### Honest Mode Comparison: Proxy Hygiene Mode vs. Masked Mirror + Sandbox
 
 | Capability | Proxy Hygiene Mode (`privacy-kit claude` / `codex` / `opencode`) | Masked Mirror + Sandbox (`mirror onboard` + `privacy-kit mcp`) |

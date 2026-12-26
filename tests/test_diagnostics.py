@@ -1114,6 +1114,160 @@ class TestEnvironmentDoctorMocked(unittest.TestCase):
         for p in created_tempdirs:
             self.assertFalse(p.exists(), f"Leaked scratch tempdir: {p}")
 
+    def test_doctor_tee_proxy_probe_reachable_unreachable_and_ssrf_guard(self) -> None:
+        """Brief #7: doctor probes GET <tee_proxy_url>/models when local TEE proxy is active."""
+        import http.server
+
+        hit_paths: list[str] = []
+
+        class _MockTeeModelsHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hit_paths.append(self.path)
+                body = json.dumps({"object": "list", "data": [{"id": "gemma4-31b"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockTeeModelsHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="doc-tee-probe-") as td:
+                root = Path(td)
+                # 1. Reachable local tinfoil-proxy -> pass
+                st_ok = root / "st_ok"
+                _mkdir_mode(st_ok, 0o700)
+                _write_mode(
+                    st_ok / "control-center.json",
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "tee_or_zdr",
+                                "tee_provider": "tinfoil",
+                                "tee_proxy_url": f"http://127.0.0.1:{port}/v1",
+                                "openweight_zdr_model": "gemma4-31b",
+                            }
+                        }
+                    ),
+                    0o600,
+                )
+                rep_ok = run_environment_doctor(
+                    state_dir=st_ok,
+                    skip_sandbox=True,
+                    home_dir=root,
+                    local_llm_timeout_s=0.05,
+                    tee_proxy_timeout_s=2.0,
+                )
+                by_ok = {c.id: c for c in rep_ok.checks}
+                self.assertIn("tee-proxy-reachability", by_ok)
+                self.assertEqual(by_ok["tee-proxy-reachability"].status, "pass")
+                self.assertIn("/v1/models", hit_paths)
+
+                # 2. Unreachable maple-proxy -> warn with exact maple-proxy startup hint
+                closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                closed_sock.bind(("127.0.0.1", 0))
+                closed_port = closed_sock.getsockname()[1]
+                closed_sock.close()
+
+                st_down = root / "st_down"
+                _mkdir_mode(st_down, 0o700)
+                _write_mode(
+                    st_down / "control-center.json",
+                    json.dumps(
+                        {
+                            "settings": {
+                                "private_files_mode": "tee_or_zdr",
+                                "tee_provider": "maple",
+                                "tee_proxy_url": f"http://127.0.0.1:{closed_port}/v1",
+                                "openweight_zdr_model": "deepseek-v4-1-flash",
+                            }
+                        }
+                    ),
+                    0o600,
+                )
+                rep_down = run_environment_doctor(
+                    state_dir=st_down,
+                    skip_sandbox=True,
+                    home_dir=root,
+                    local_llm_timeout_s=0.05,
+                    tee_proxy_timeout_s=0.5,
+                )
+                self.assertTrue(rep_down.ok)
+                by_down = {c.id: c for c in rep_down.checks}
+                self.assertIn("tee-proxy-reachability", by_down)
+                self.assertEqual(by_down["tee-proxy-reachability"].status, "warn")
+                self.assertIn("maple-proxy", by_down["tee-proxy-reachability"].detail)
+
+                # 3. Unreachable tinfoil-proxy -> warn with exact tinfoil-proxy startup hint
+                st_tf_down = root / "st_tf_down"
+                _mkdir_mode(st_tf_down, 0o700)
+                _write_mode(
+                    st_tf_down / "control-center.json",
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "tee_or_zdr",
+                                "tee_provider": "tinfoil",
+                                "tee_proxy_url": f"http://127.0.0.1:{closed_port}/v1",
+                            }
+                        }
+                    ),
+                    0o600,
+                )
+                rep_tf = run_environment_doctor(
+                    state_dir=st_tf_down,
+                    skip_sandbox=True,
+                    home_dir=root,
+                    local_llm_timeout_s=0.05,
+                    tee_proxy_timeout_s=0.5,
+                )
+                chk_tf = {c.id: c for c in rep_tf.checks}["tee-proxy-reachability"]
+                self.assertEqual(chk_tf.status, "warn")
+                self.assertIn("tinfoil-proxy", chk_tf.detail)
+
+                # 4. openrouter_tee does NOT probe a local TEE proxy
+                st_or = root / "st_or"
+                _mkdir_mode(st_or, 0o700)
+                _write_mode(
+                    st_or / "control-center.json",
+                    json.dumps(
+                        {
+                            "settings": {
+                                "default_engine": "tee_or_zdr",
+                                "tee_provider": "openrouter_tee",
+                                "openweight_zdr_model": "google/gemma-4-31b-it:tee",
+                            }
+                        }
+                    ),
+                    0o600,
+                )
+                rep_or = run_environment_doctor(
+                    state_dir=st_or,
+                    skip_sandbox=True,
+                    home_dir=root,
+                    local_llm_timeout_s=0.05,
+                )
+                self.assertNotIn("tee-proxy-reachability", {c.id for c in rep_or.checks})
+
+                # 5. SSRF guard in _probe_local_tee_proxy_readonly rejects public URLs
+                st_ssrf, sum_ssrf, det_ssrf = diagnostics_mod._probe_local_tee_proxy_readonly(
+                    "custom_tee_proxy",
+                    "https://public.evil.example/v1",
+                    timeout_s=0.1,
+                )
+                self.assertEqual(st_ssrf, "warn")
+                self.assertIn("rejected", sum_ssrf.lower())
+                self.assertTrue(det_ssrf)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 @unittest.skipUnless(
     sys.platform == "darwin" and os.path.isfile("/usr/bin/sandbox-exec"),

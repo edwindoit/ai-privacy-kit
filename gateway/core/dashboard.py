@@ -1154,18 +1154,81 @@ SYNTHETIC_DEMO_CAPABILITIES: Mapping[str, Any] = {
         "cipher": "AES-256-GCM",
         "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
     },
-    "recommended_tee_model": "google/gemma-4-31b-it:tee",
+    "tee_provider": "tinfoil",
+    "tee_proxy_url": "http://127.0.0.1:3301/v1",
+    "tee_trust_level": "verified_e2ee_proxy",
+    "tee_verified": True,
+    "recommended_tee_model": "gemma4-31b",
+    "curated_tee_providers": {
+        "tinfoil": {
+            "id": "tinfoil",
+            "name": "Tinfoil (tinfoil-proxy)",
+            "badge": "Recommended · Verified E2EE TEE · Pay-as-you-go $0/mo",
+            "trust_level": "verified_e2ee_proxy",
+            "tee_verified": True,
+            "requires_local_proxy": True,
+            "default_proxy_url": "http://127.0.0.1:3301/v1",
+            "default_model": "gemma4-31b",
+            "models": ["gemma4-31b", "deepseek-v4-1-flash", "glm-5-3", "kimi-k3-1-pro", "gpt-oss-120b"],
+        },
+        "maple": {
+            "id": "maple",
+            "name": "Maple (maple-proxy)",
+            "badge": "Alternative · Verified E2EE TEE · $20/mo Pro plan",
+            "trust_level": "verified_e2ee_proxy",
+            "tee_verified": True,
+            "requires_local_proxy": True,
+            "default_proxy_url": "http://127.0.0.1:8080/v1",
+            "default_model": "deepseek-v4-1-flash",
+            "models": ["deepseek-v4-1-flash", "glm-5-3-flash", "gemma4-31b", "kimi-k3-1-pro"],
+        },
+        "openrouter_tee": {
+            "id": "openrouter_tee",
+            "name": "OpenRouter :tee",
+            "badge": "Fallback · Provider-declared TEE · Pay-as-you-go",
+            "trust_level": "provider_declared_tee",
+            "tee_verified": False,
+            "requires_local_proxy": False,
+            "default_proxy_url": "",
+            "default_model": "google/gemma-4-31b-it:tee",
+            "models": [
+                "google/gemma-4-31b-it:tee",
+                "deepseek/deepseek-v4.1-flash-1214:tee",
+                "z-ai/glm-5.3",
+                "deepseek/deepseek-v4-pro",
+                "moonshotai/kimi-k3.1-pro",
+            ],
+        },
+        "custom_tee_proxy": {
+            "id": "custom_tee_proxy",
+            "name": "Custom Local E2EE TEE Proxy",
+            "badge": "Custom local E2EE TEE proxy",
+            "trust_level": "verified_e2ee_proxy",
+            "tee_verified": True,
+            "requires_local_proxy": True,
+            "default_proxy_url": "http://127.0.0.1:3301/v1",
+            "default_model": "",
+            "models": [],
+        },
+    },
     "tee_models": [
         {
             "id": "google/gemma-4-31b-it:tee",
-            "tee_verified": True,
+            "tee_verified": False,
+            "tee_trust_level": "provider_declared_tee",
             "recommended": True,
-            "summary": "Strong daily model in an encrypted enclave",
+            "summary": "Provider-declared TEE via OpenRouter (:tee); OpenRouter terminates HTTPS before the enclave",
         },
-        {"id": "deepseek/deepseek-v4-pro", "tee_verified": False, "recommended": False, "summary": "Strongest reasoning"},
-        {"id": "z-ai/glm-5.3", "tee_verified": False, "recommended": False, "summary": "Fast daily balance"},
-        {"id": "deepseek/deepseek-v4.1-flash-1214", "tee_verified": False, "recommended": False, "summary": "Fastest and lowest cost"},
-        {"id": "moonshotai/kimi-k3.1-pro", "tee_verified": False, "recommended": False, "summary": "Best for long documents"},
+        {
+            "id": "deepseek/deepseek-v4.1-flash-1214:tee",
+            "tee_verified": False,
+            "tee_trust_level": "provider_declared_tee",
+            "recommended": False,
+            "summary": "Fast provider-declared TEE via OpenRouter (:tee)",
+        },
+        {"id": "z-ai/glm-5.3", "tee_verified": False, "tee_trust_level": "policy_zdr", "recommended": False, "summary": "Fast daily balance (Policy ZDR)"},
+        {"id": "deepseek/deepseek-v4-pro", "tee_verified": False, "tee_trust_level": "policy_zdr", "recommended": False, "summary": "Strongest reasoning (Policy ZDR)"},
+        {"id": "moonshotai/kimi-k3.1-pro", "tee_verified": False, "tee_trust_level": "policy_zdr", "recommended": False, "summary": "Best for long documents (Policy ZDR)"},
     ],
 }
 
@@ -1765,6 +1828,13 @@ button.strict-path { padding: 3px 0; border: 0; background: none; color: var(--a
 .card { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 2px 18px; }
 .mrow { position: relative; display: grid; grid-template-columns: 345px minmax(0, 1fr) auto; align-items: center; gap: 6px 18px; min-height: 56px; padding: 9px 0; } .mrow + .mrow { border-top: 1px solid var(--border); }
 .mrow .ctl { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 9px; font-size: 13px; color: var(--muted); }
+.mrow-below { grid-column: 1 / -1; display: grid; gap: 9px; padding-top: 4px; }
+.tee-picks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.tee-pick-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 5px; }
+.tee-warn { display: flex; align-items: flex-start; gap: 8px; padding: 8px 11px; border-radius: var(--r); background: var(--ask-soft); color: var(--ask); font-size: 13px; line-height: 1.45; }
+.tee-warn .i { flex: none; margin-top: 2px; }
+.tee-note { padding: 8px 11px; border-radius: var(--r); background: var(--surface-2); font-size: 13px; line-height: 1.45; color: var(--text); }
+@media (max-width: 720px) { .tee-picks { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---- Activity ---- */
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 12px; border: 1px solid var(--border); border-radius: 12px; }
@@ -2153,26 +2223,37 @@ _DASHBOARD_JS = r"""
     ]
   };
 
-  var TEE_WORDS = "Provider-declared confidential hardware enclave (Hardware TEE, e.g. :tee models) or contractual zero data retention (Policy ZDR).";
+  var TEE_WORDS = "Direct verified E2EE TEE proxy (tinfoil-proxy / maple-proxy) or fallback OpenRouter :tee (provider-declared TEE) / Policy ZDR.";
   var TEE_INFO = [
     TEE_WORDS,
-    ["Hardware TEE vs Policy ZDR", "Hardware TEE means the provider declares the model runs inside confidential GPU/CPU hardware memory (:tee suffix). Policy ZDR means contractual zero data retention without hardware enclave isolation."],
-    ["Verification note", "Privacy Shield checks the model metadata and :tee suffix locally. Python does not verify cryptographic remote attestation quotes."]
+    ["Hardware TEE vs Policy ZDR", "Direct E2EE proxies (Tinfoil / Maple) verify hardware attestation locally on your Mac. OpenRouter :tee is provider-declared TEE (HTTPS terminates at OpenRouter). Models without :tee are contractual Policy ZDR only — Python does not verify cryptographic remote attestation quotes."],
+    ["Verified E2EE (Tinfoil / Maple)", "Your Mac verifies the hardware attestation quote locally and encrypts prompts before they leave via tinfoil-proxy or maple-proxy."],
+    ["Provider-declared TEE (OpenRouter :tee)", "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Fine for masked work; keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple)."],
+    ["Policy ZDR (no :tee)", "Contractual zero data retention without hardware enclave isolation."]
   ];
 
   var DEFAULT_ENGINE_CHOICES = [
     { id: "local_only", label: "Local AI", badge: "Local only", text: "Runs strictly on this computer", pill: "chat" },
-    { id: "tee_or_zdr", label: "Private Cloud AI (TEE)", badge: "Private Cloud (TEE)", text: "Confidential hardware enclave or contractual zero data retention", pill: "tee" },
+    { id: "tee_or_zdr", label: "Private Cloud AI (TEE)", badge: "Private Cloud (TEE)", text: "Verified E2EE TEE proxy (Tinfoil / Maple) or OpenRouter :tee fallback", pill: "tee" },
     { id: "frontier_masked", label: "Frontier AI (Masked)", badge: "Frontier (Masked)", text: "Frontier models see only masked stand-ins; restored locally", pill: null }
   ];
 
   var PRIVATE_FILES_CHOICES = [
     { id: "local_only", label: "Local AI only", badge: "Local only", text: "Default. Private Files stay on this computer only.", pill: "chat" },
-    { id: "tee_or_zdr", label: "Private Cloud AI (TEE)", badge: "Private Cloud (TEE)", text: "Opt-in. Sends Private Files to your Private Cloud AI (TEE) model instead of Frontier.", pill: "tee" }
+    { id: "tee_or_zdr", label: "Private Cloud AI (TEE)", badge: "Private Cloud (TEE)", text: "Opt-in. Prefer Verified E2EE (Tinfoil / Maple) over OpenRouter :tee for unmasked Private Files.", pill: "tee" }
   ];
 
   function privateFilesMode() { return ctrl.settings.private_files_mode === "tee_or_zdr" ? "tee_or_zdr" : "local_only"; }
   function defaultEngine() { return ctrl.settings.lockdown ? "local_only" : (ctrl.settings.default_engine || "frontier_masked"); }
+  function teeProvider() {
+    var p = String(ctrl.settings.tee_provider || "tinfoil").trim().toLowerCase();
+    return (p === "tinfoil" || p === "maple" || p === "openrouter_tee" || p === "custom_tee_proxy") ? p : "tinfoil";
+  }
+  function teeTrustLevel(prov, model) {
+    var p = String(prov !== undefined ? prov : teeProvider()).trim().toLowerCase();
+    if (p === "tinfoil" || p === "maple" || p === "custom_tee_proxy") return "verified_e2ee_proxy";
+    return inTee(model !== undefined ? model : ctrl.settings.openweight_zdr_model) ? "provider_declared_tee" : "policy_zdr";
+  }
 
   var ICONS = {
     shield: "M12 3l7.5 3v5.5c0 4.6-3.2 8-7.5 9.5-4.3-1.5-7.5-4.9-7.5-9.5V6zM8.8 12l2.2 2.2 4.2-4.4",
@@ -2816,10 +2897,16 @@ _DASHBOARD_JS = r"""
       mono: true, look: "w-tee", name: function () { return shortModel(ctrl.settings.openweight_zdr_model) || "No model yet"; }, icon: function () { return brandOf(ctrl.settings.openweight_zdr_model) || "tee"; },
       status: function () {
         if (!teeActive()) return ["Off", "idle"];
-        return inTee(ctrl.settings.openweight_zdr_model) ? ["Ready", "good"] : ["Policy ZDR (no :tee)", "ask"];
+        var lvl = teeTrustLevel();
+        if (lvl === "verified_e2ee_proxy") return ["Verified E2EE", "good"];
+        return lvl === "provider_declared_tee" ? ["Provider-declared TEE", "ask"] : ["Policy ZDR (no :tee)", "ask"];
       },
-      place: function () { return inTee(ctrl.settings.openweight_zdr_model) ? ["Hardware TEE \u00b7 Provider-declared", "b-tee"] : ["Policy ZDR \u00b7 Contractual", "b-ask"]; },
-      one: "A stronger open model in Private Cloud AI (TEE): Hardware TEE (provider-declared confidential hardware enclave) or Policy ZDR (contractual zero data retention).", used: "Default Engine or Private Files, when selected in Stage 5",
+      place: function () {
+        var lvl = teeTrustLevel();
+        if (lvl === "verified_e2ee_proxy") return ["Verified E2EE \u00b7 Local proxy", "b-good"];
+        return lvl === "provider_declared_tee" ? ["Provider-declared TEE \u00b7 OpenRouter", "b-ask"] : ["Policy ZDR \u00b7 Contractual", "b-ask"];
+      },
+      one: "Private Cloud AI (TEE): use a local Verified E2EE proxy (Tinfoil / Maple) where your Mac verifies attestation before prompts leave, or OpenRouter :tee as a no-proxy fallback.", used: "Default Engine or Private Files, when selected in Stage 5",
       parts: teeControls
     },
     desktop: {
@@ -4395,45 +4482,229 @@ _DASHBOARD_JS = r"""
     ])]);
   }
 
-  // The built-in TEE models. A newer gateway sends its own list, and that list comes first.
+  // Direct E2EE TEE providers (Tinfoil / Maple) and OpenRouter :tee fallback with honest trust labels.
+  var TEE_PROVIDERS = [
+    {
+      id: "tinfoil",
+      name: "Tinfoil (tinfoil-proxy)",
+      shortBadge: "Recommended \u00b7 Verified E2EE \u00b7 Pay-as-you-go",
+      badgeLook: "b-good",
+      trustLevel: "verified_e2ee_proxy",
+      defaultUrl: "http://127.0.0.1:3301/v1",
+      defaultModel: "gemma4-31b",
+      models: [
+        { id: "gemma4-31b", summary: "Strong daily model" },
+        { id: "deepseek-v4-1-flash", summary: "Fast and low cost" },
+        { id: "glm-5-3", summary: "Fast daily balance" },
+        { id: "kimi-k3-1-pro", summary: "Long-context reasoning" },
+        { id: "gpt-oss-120b", summary: "Large open-weight model" }
+      ],
+      why: "Your Mac verifies the hardware attestation quote and encrypts prompts before they leave ($0/mo, pennies per session).",
+      installCmd: "curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh | sh",
+      runCmd: "tinfoil-proxy",
+      keyPath: "~/.config/tinfoil/api-key",
+      keyCmd: "chmod 600 ~/.config/tinfoil/api-key"
+    },
+    {
+      id: "maple",
+      name: "Maple (maple-proxy)",
+      shortBadge: "Verified E2EE \u00b7 $20/mo Pro",
+      badgeLook: "b-tee",
+      trustLevel: "verified_e2ee_proxy",
+      defaultUrl: "http://127.0.0.1:8080/v1",
+      defaultModel: "deepseek-v4-1-flash",
+      models: [
+        { id: "deepseek-v4-1-flash", summary: "Fast daily model" },
+        { id: "glm-5-3-flash", summary: "Fast lightweight model" },
+        { id: "gemma4-31b", summary: "Strong general model" },
+        { id: "kimi-k3-1-pro", summary: "Long-context reasoning" }
+      ],
+      why: "Good if you already use Maple. Local verified E2EE proxy runs on http://127.0.0.1:8080/v1 ($20/mo Pro).",
+      installCmd: "",
+      runCmd: "maple-proxy",
+      keyPath: "~/.config/maple/api-key",
+      keyCmd: "chmod 600 ~/.config/maple/api-key"
+    },
+    {
+      id: "openrouter_tee",
+      name: "OpenRouter :tee",
+      shortBadge: "No local proxy \u00b7 Provider-declared TEE",
+      badgeLook: "b-ask",
+      trustLevel: "provider_declared_tee",
+      defaultUrl: "",
+      defaultModel: "google/gemma-4-31b-it:tee",
+      models: [
+        { id: "google/gemma-4-31b-it:tee", summary: "Strong daily model (:tee)" },
+        { id: "deepseek/deepseek-v4.1-flash-1214:tee", summary: "Fast and low cost (:tee)" },
+        { id: "z-ai/glm-5.3", summary: "Policy ZDR (no :tee)" },
+        { id: "deepseek/deepseek-v4-pro", summary: "Policy ZDR (no :tee)" },
+        { id: "moonshotai/kimi-k3.1-pro", summary: "Policy ZDR (no :tee)" }
+      ],
+      why: "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Fine for masked work; keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple).",
+      installCmd: "",
+      runCmd: "",
+      keyPath: "~/.config/openrouter/api-key",
+      keyCmd: "chmod 600 ~/.config/openrouter/api-key"
+    }
+  ];
   var TEE_MODELS = [
     { id: "google/gemma-4-31b-it:tee", summary: "Strong daily model" },
     { id: "deepseek/deepseek-v4.1-flash-1214:tee", summary: "Fast and low cost" }
   ];
-  // Only models that say they run in an enclave. A model that you saved yourself stays in the list, with an honest label.
+  function findTeeProvider(id) {
+    var k = String(id || teeProvider()).trim().toLowerCase();
+    return TEE_PROVIDERS.filter(function (p) { return p.id === k; })[0] || TEE_PROVIDERS[0];
+  }
+  function selectTeeProvider(prov) {
+    var patch = { tee_provider: prov.id, openweight_zdr_model: prov.defaultModel };
+    if (supports("tee_proxy_url") || prov.defaultUrl) patch.tee_proxy_url = prov.defaultUrl;
+    save(supportedPatch(patch), { message: "Private Cloud AI (TEE): " + prov.name });
+  }
   function teeOptions(saved) {
-    var caps = ctrl.capabilities || {}, best = caps.recommended_tee_model || TEE_MODELS[0].id, seen = Object.create(null);
-    var list = (Array.isArray(caps.tee_models) ? caps.tee_models : []).filter(function (m) { return m && typeof m.id === "string" && m.id && (m.tee_verified === true || inTee(m.id)); });
-    return list.concat(TEE_MODELS, saved ? [{ id: saved, summary: "Your own choice" }] : []).filter(function (m) {
-      if (seen[m.id]) return false;
+    var prov = teeProvider(), caps = ctrl.capabilities || {}, seen = Object.create(null);
+    var curated = (caps.curated_tee_providers && caps.curated_tee_providers[prov]) || null;
+    var built = findTeeProvider(prov);
+    var best = (curated && curated.default_model) || (prov === "openrouter_tee" && caps.recommended_tee_model) || built.defaultModel || TEE_MODELS[0].id;
+    var rawList = [];
+    if (curated && Array.isArray(curated.models) && curated.models.length) {
+      rawList = curated.models.map(function (id) {
+        var found = built.models.filter(function (x) { return x.id === id; })[0];
+        return { id: id, summary: found ? found.summary : "" };
+      });
+    } else if (prov === "openrouter_tee" && Array.isArray(caps.tee_models) && caps.tee_models.length) {
+      rawList = caps.tee_models.filter(function (m) { return m && typeof m.id === "string" && m.id; });
+    } else {
+      rawList = built.models.slice();
+    }
+    return rawList.concat(saved ? [{ id: saved, summary: "Your own choice" }] : []).filter(function (m) {
+      if (!m || typeof m.id !== "string" || !m.id || seen[m.id]) return false;
       seen[m.id] = true;
       return true;
     }).map(function (m) {
-      var tee = inTee(m.id) || m.tee_verified === true;
-      return { id: m.id, note: tee ? String(m.summary || m.label || "") : "No :tee ending, so it may run without an enclave", badge: !tee ? "No TEE" : (m.id === best ? "Recommended \u00b7 TEE" : "TEE"), look: tee ? "b-tee" : "b-ask" };
+      var lvl = teeTrustLevel(prov, m.id);
+      if (lvl === "verified_e2ee_proxy") {
+        return { id: m.id, note: String(m.summary || m.label || "Verified E2EE via local attestation proxy"), badge: m.id === best ? "Recommended \u00b7 Verified E2EE" : "Verified E2EE", look: "b-good" };
+      }
+      if (lvl === "provider_declared_tee") {
+        return { id: m.id, note: String(m.summary || m.label || "OpenRouter terminates HTTPS before forwarding to the enclave"), badge: m.id === best ? "Recommended \u00b7 Provider-declared TEE" : "Provider-declared TEE", look: "b-ask" };
+      }
+      return { id: m.id, note: "No :tee ending — contractual Policy ZDR only (no hardware enclave)", badge: "Policy ZDR", look: "b-ask" };
     });
   }
 
   function teeControls() {
-    function code(text) { return el("code", { class: "mono", text: text }); }
-    var statusLine = el("div", { class: "line" });
+    var statusLine = el("div", { class: "line" }), setupBox = el("div"), lastProv = "";
+    var proxyField = liveText("Local TEE proxy URL", "tee_proxy_url", [
+      "Loopback or Tailscale URL only (http://127.0.0.1:3301/v1 for Tinfoil, http://127.0.0.1:8080/v1 for Maple). Public hosts are blocked."
+    ]);
+    var setupDetails = el("details", { class: "care", id: "tee-setup", open: true }, [
+      el("summary", { text: "1-minute setup steps" }),
+      setupBox
+    ]);
     syncers.push(function () {
-      var active = teeActive();
+      var active = teeActive(), prov = teeProvider(), lvl = teeTrustLevel();
       fill(statusLine, [
-        el("span", { class: "badge " + (active ? "b-tee" : "b-off"), text: active ? "Active in Stage 5" : "Not selected in Stage 5" }),
-        el("span", { class: "grow small muted", text: active ? "Used when Private Cloud AI (TEE) is chosen." : "Select Private Cloud AI (TEE) in Stage 5 to use this model." }),
+        el("span", { class: "badge " + (active ? (lvl === "verified_e2ee_proxy" ? "b-good" : "b-ask") : "b-off"), text: active ? (lvl === "verified_e2ee_proxy" ? "Verified E2EE \u00b7 Active" : (lvl === "provider_declared_tee" ? "Provider-declared TEE" : "Policy ZDR")) : "Not selected in Stage 5" }),
+        el("span", { class: "grow small muted", text: active ? "Used when Private Cloud AI (TEE) is chosen." : "Select Private Cloud AI (TEE) in Stage 5 to use this provider." }),
         button("Stage 5 Routing", "btn-quiet", function () { goTo(5, "default-engine-title"); })
       ]);
+      proxyField.hidden = prov === "openrouter_tee";
+      if (prov !== lastProv) {
+        lastProv = prov;
+        fill(setupBox, teeSetupSteps(prov), true);
+      }
     });
     return [
       statusLine,
-      modelList("openweight_zdr_model", teeOptions, { label: "Private Cloud AI (TEE)", text: "Use custom model\u2026", placeholder: "Model ID, for example my-model:tee", help: "Choose an ID ending in :tee for provider-declared Hardware TEE. IDs without :tee rely on contractual Policy ZDR." }),
-      el("details", { class: "care", id: "tee-setup", open: teeActive() && !inTee(ctrl.settings.openweight_zdr_model) }, [el("summary", { text: "Set up your API key" }), el("ol", { class: "how" }, [
-        el("li", null, el("div", null, ["Create an API key at ", el("b", { text: "OpenRouter" }), " or ", el("b", { text: "Venice AI" }), "."])),
-        el("li", null, el("div", null, ["Save the key in a file that only you can read: ", code("~/.config/openrouter/api-key"), copyBox("chmod 600 ~/.config/openrouter/api-key", "command that protects the key file")])),
-        el("li", null, el("div", null, ["Restart Privacy Shield and choose ", el("b", { text: "Private Cloud AI (TEE)" }), " in Stage 5."]))
-      ]), el("p", { class: "field-help", text: "Privacy Shield saves your choice locally, and your host calls the provider using this key. Until configured, Private Files stay local." })])
+      teeProviderButtons(),
+      proxyField,
+      modelList("openweight_zdr_model", teeOptions, { label: "Private Cloud AI (TEE)", text: "Use custom model\u2026", placeholder: "Model ID (e.g. gemma4-31b or vendor/model:tee)", help: "Tinfoil and Maple verify enclave attestation locally. OpenRouter :tee is provider-declared TEE; IDs without :tee are Policy ZDR." }),
+      setupDetails
     ];
+  }
+
+  function teeSetupSteps(provId) {
+    function code(text) { return el("code", { class: "mono", text: text }); }
+    var p = findTeeProvider(provId);
+    if (provId === "tinfoil") {
+      return [
+        el("div", { class: "tee-note" }, [el("b", { text: "Why Tinfoil: " }), "Your Mac verifies the hardware attestation quote and encrypts prompts before they leave ($0/mo, pennies per session)."]),
+        el("ol", { class: "how" }, [
+          el("li", null, el("div", null, ["Install ", code("tinfoil-proxy"), " (or download the Mac ", code(".pkg"), " from GitHub Releases):", copyBox(p.installCmd, "install tinfoil-proxy")])),
+          el("li", null, el("div", null, ["Start the local E2EE proxy on ", code("http://127.0.0.1:3301/v1"), ":", copyBox("tinfoil-proxy", "run tinfoil-proxy")])),
+          el("li", null, el("div", null, ["Save your Tinfoil API key with owner-only ", code("0600"), " permissions in ", code("~/.config/tinfoil/api-key"), ":", copyBox("chmod 600 ~/.config/tinfoil/api-key", "protect Tinfoil API key")]))
+        ])
+      ];
+    }
+    if (provId === "maple") {
+      return [
+        el("div", { class: "tee-note" }, [el("b", { text: "Good if you already use Maple: " }), "Local verified E2EE proxy on ", code("http://127.0.0.1:8080/v1"), " ($20/mo Pro plan)."]),
+        el("ol", { class: "how" }, [
+          el("li", null, el("div", null, ["Download ", code("maple-proxy"), " from ", code("MaplePrivacyLabs/Maple"), " Releases."])),
+          el("li", null, el("div", null, ["Run ", code("maple-proxy"), " on ", code("http://127.0.0.1:8080/v1"), ":", copyBox("maple-proxy", "run maple-proxy")])),
+          el("li", null, el("div", null, ["Save your Maple API key with owner-only ", code("0600"), " permissions in ", code("~/.config/maple/api-key"), ":", copyBox("chmod 600 ~/.config/maple/api-key", "protect Maple API key")]))
+        ])
+      ];
+    }
+    if (provId === "custom_tee_proxy") {
+      return [
+        el("div", { class: "tee-note" }, [el("b", { text: "Custom local E2EE TEE proxy: " }), "Point Privacy Shield at any loopback or Tailscale OpenAI-compatible E2EE proxy URL (public hosts are blocked)."])
+      ];
+    }
+    return [
+      el("div", { class: "tee-warn" }, [icon("warn"), el("div", null, [el("b", { text: "Honest warning (Provider-declared TEE): " }), "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Fine for masked work; keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple)."])]),
+      el("ol", { class: "how" }, [
+        el("li", null, el("div", null, ["Create an API key at ", el("b", { text: "OpenRouter" }), " (no local proxy required)."])),
+        el("li", null, el("div", null, ["Save the key with owner-only ", code("0600"), " permissions in ", code("~/.config/openrouter/api-key"), ":", copyBox("chmod 600 ~/.config/openrouter/api-key", "protect OpenRouter API key")])),
+        el("li", null, el("div", null, ["Pick a ", code(":tee"), " model above, and choose ", el("b", { text: "Private Cloud AI (TEE)" }), " in Stage 5."]))
+      ])
+    ];
+  }
+
+  function teeProviderButtons() {
+    var grid = el("div", { class: "tee-picks", role: "group", "aria-label": "Private Cloud AI (TEE) provider" });
+    var buttons = TEE_PROVIDERS.map(function (prov) {
+      return el("button", {
+        type: "button", class: "pick", "data-tee-provider": prov.id, "data-k": "tee-prov:" + prov.id,
+        onclick: function () { if (teeProvider() !== prov.id) selectTeeProvider(prov); }
+      }, [
+        el("b", null, [el("span", { class: "radio", "aria-hidden": "true" }), prov.name]),
+        el("div", { class: "tee-pick-head" }, el("span", { class: "badge " + prov.badgeLook, text: prov.shortBadge })),
+        prov.why
+      ]);
+    });
+    buttons.forEach(function (b) { grid.appendChild(b); });
+    syncers.push(function () {
+      var cur = teeProvider(), off = Boolean(lockReason("tee_provider"));
+      buttons.forEach(function (b, i) {
+        b.disabled = off;
+        b.setAttribute("aria-pressed", String(TEE_PROVIDERS[i].id === cur));
+      });
+    });
+    return grid;
+  }
+
+  function teeProviderPicker() {
+    var setupWrap = el("div"), modelChips = el("div", { class: "filters" }), lastProv = "";
+    var setupDetails = el("details", { class: "care", id: "models-tee-setup" }, [
+      el("summary", { text: "1-minute setup steps & proxy details" }),
+      setupWrap
+    ]);
+    syncers.push(function () {
+      var prov = teeProvider(), savedModel = String(ctrl.settings.openweight_zdr_model || ""), off = Boolean(lockReason("openweight_zdr_model"));
+      if (prov !== lastProv) {
+        lastProv = prov;
+        fill(setupWrap, teeSetupSteps(prov), true);
+      }
+      var opts = teeOptions(savedModel);
+      fillKeep(modelChips, [el("span", { class: "small muted", text: "Model:" })].concat(opts.slice(0, 5).map(function (m) {
+        return el("button", {
+          type: "button", class: "chip" + (m.id === savedModel ? " active" : ""), "data-k": "tee-chip:" + m.id, "aria-pressed": String(m.id === savedModel), disabled: off,
+          onclick: function () { if (m.id !== savedModel) onChange("openweight_zdr_model", m.id); }
+        }, m.id);
+      }), [button("Configure URL / custom\u2026", "btn-quiet", function () { openEngine("tee"); })]));
+    });
+    return el("div", { class: "mrow-below", "data-tee-picker": "1" }, [teeProviderButtons(), modelChips, setupDetails]);
   }
 
   // One row for each job: the name, its engines as pills, and one control at most. Everything else is in the window of a pill.
@@ -4445,9 +4716,9 @@ _DASHBOARD_JS = r"""
   function buildModels() {
     var learner = learnerParts(), ocr = "enable_ocr_fallback", teeState = el("span", { class: "badge b-off" });
     syncers.push(function () {
-      var active = teeActive();
-      teeState.className = "badge " + (active ? "b-tee" : "b-off");
-      teeState.textContent = active ? "Selected in Stage 5" : "Standby";
+      var active = teeActive(), lvl = teeTrustLevel();
+      teeState.className = "badge " + (active ? (lvl === "verified_e2ee_proxy" ? "b-good" : "b-ask") : "b-off");
+      teeState.textContent = active ? (lvl === "verified_e2ee_proxy" ? "Verified E2EE" : (lvl === "provider_declared_tee" ? "Provider-declared TEE" : "Policy ZDR")) : "Standby";
     });
     byId("models-root").appendChild(el("div", { class: "card" }, [
       { role: "local_vision_ocr", id: "vision-title", icon: "image", title: "Local Vision & OCR", pills: ["vision"], setting: ocr,
@@ -4461,7 +4732,7 @@ _DASHBOARD_JS = r"""
         info: [LEARNER_HELP + " The same switch as in Stage 1.", ["Without it", "The built-in rules still mask names, contact details and secrets."]],
         control: [learner.facts, learner.run, learner.toggle] },
       { role: "private_ai_tee", id: "tee-title", icon: "tee", title: "Private Cloud AI (TEE)", pills: ["tee"], setting: "openweight_zdr_model", info: TEE_INFO,
-        control: [teeState, button("Routing", "btn-quiet", function () { goTo(5, "default-engine-title"); })] }
+        control: [teeState, button("Routing", "btn-quiet", function () { goTo(5, "default-engine-title"); })], below: teeProviderPicker() }
     ].map(modelRow)));
     byId("models-tools").appendChild(probeButton("", "Test all"));
   }
@@ -4534,7 +4805,9 @@ _DASHBOARD_JS = r"""
       });
       engNote.textContent = lockReason("default_engine");
       engNote.hidden = !engNote.textContent;
-      if (curEng === "tee_or_zdr" && !inTee(s.openweight_zdr_model)) engRisk.set("Selected model ID has no :tee suffix (Policy ZDR contractual protection only, no Hardware TEE enclave).");
+      var teeLvl = teeTrustLevel(s.tee_provider, s.openweight_zdr_model);
+      if (curEng === "tee_or_zdr" && teeLvl === "policy_zdr") engRisk.set("Selected OpenRouter model has no :tee suffix (Policy ZDR contractual protection only, no Hardware TEE enclave).");
+      else if (curEng === "tee_or_zdr" && teeLvl === "provider_declared_tee") engRisk.set("OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave. Switch to Tinfoil or Maple for Verified E2EE.");
       else if (curEng === "local_only" && llm[1] === "ask") engRisk.set("Local AI model is not answering. Start your local model app or choose another engine.");
       else engRisk.set("");
 
@@ -4546,7 +4819,8 @@ _DASHBOARD_JS = r"""
       });
       privNote.textContent = lockReason("private_files_mode");
       privNote.hidden = !privNote.textContent;
-      if (curPriv === "tee_or_zdr" && !inTee(s.openweight_zdr_model)) privRisk.set("Selected model ID has no :tee suffix (Policy ZDR contractual protection only, no Hardware TEE enclave).");
+      if (curPriv === "tee_or_zdr" && teeLvl === "policy_zdr") privRisk.set("Selected OpenRouter model has no :tee suffix (Policy ZDR only). Keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple).");
+      else if (curPriv === "tee_or_zdr" && teeLvl === "provider_declared_tee") privRisk.set("OpenRouter terminates HTTPS before the enclave. Keep unmasked Private Files on Local AI or Verified E2EE (Tinfoil / Maple).");
       else if (curPriv === "local_only" && llm[1] === "ask") privRisk.set("Local AI model is not answering. Questions about Private Files stay blocked locally until it runs.");
       else privRisk.set("");
     });
@@ -5020,7 +5294,7 @@ _DASHBOARD_JS = r"""
 
     var llm = healthOf("local_chat").status, locked = ctrl.settings.lockdown === true;
     if (llm === "offline" || llm === "blocked" || llm === "degraded") add("llm", llm === "degraded" ? "Local AI: model not loaded" : "Local AI is offline", "Fix", function () { openEngine("chat"); });
-    if (teeActive() && !inTee(s.openweight_zdr_model)) add("tee", "Private Cloud AI (TEE) model has no :tee suffix", "Check", function () { openEngine("tee"); });
+    if (teeActive() && teeTrustLevel(s.tee_provider, s.openweight_zdr_model) === "policy_zdr") add("tee", "OpenRouter model has no :tee suffix (Policy ZDR only)", "Check", function () { openEngine("tee"); });
     if (!locked && on("desktop_control_mode") && engineStatus("desktop")[1] === "ask") add("desktop", "Desktop Control needs permission", "Set up", openDesktopSetup);
     if (!locked && on("browser_interaction_mode") && engineStatus("browse")[1] === "ask") add("browser", "Private Web Browser needs a driver", "Set up", function () { openEngine("browse"); });
     if (!locked && on("web_search_policy_mode") && s.web_search_backend === "searxng" && !s.searxng_url) add("search", "Web Search has no address", "Set up", function () { openEngine("search"); });
@@ -6495,7 +6769,9 @@ def _default_preview_control_state() -> dict[str, Any]:
             "web_search_backend": "duckduckgo",
             "searxng_url": "",
             "browser_allowed_domains": [],
-            "openweight_zdr_model": "google/gemma-4-31b-it:tee",
+            "openweight_zdr_model": "gemma4-31b",
+            "tee_provider": "tinfoil",
+            "tee_proxy_url": "http://127.0.0.1:3301/v1",
             "gliner_auto_learn_enabled": True,
         },
         "advisor": {
@@ -6529,13 +6805,13 @@ def _default_preview_control_state() -> dict[str, Any]:
                     "title": "Private Cloud AI (TEE)",
                     "badge": "Private Cloud (TEE)",
                     "privacy_label": "Private Cloud (TEE)",
-                    "leaves_machine": "Hard-stripped task context sent to a provider-declared Hardware TEE enclave (:tee) or contractual Policy ZDR model.",
+                    "leaves_machine": "Hard-stripped task context sent to a verified local E2EE TEE proxy (tinfoil-proxy / maple-proxy) or fallback OpenRouter :tee / Policy ZDR model.",
                     "best_for": [
-                        "Opt-in Private Files handling when Local AI is not strong enough",
+                        "Opt-in Private Files handling when Local AI is not strong enough (use Tinfoil or Maple Verified E2EE)",
                         "Fast self-contained prose, editing & launch copy",
                         "Backup when frontier subscription quota is limited",
                     ],
-                    "tradeoff": "Trails Frontier AI on complex multi-file debugging; Python checks :tee metadata locally and does not verify cryptographic remote attestation quotes.",
+                    "tradeoff": "Trails Frontier AI on complex multi-file debugging; OpenRouter :tee terminates HTTPS before the enclave while Tinfoil/Maple verify attestation locally.",
                     "settings_patch": {"default_engine": "tee_or_zdr"},
                     "active": False,
                 },

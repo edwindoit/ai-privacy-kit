@@ -127,6 +127,8 @@ Fail-closed guardrails enforced automatically by `privacy-kit run`:
 - Strips all cloud/proxy bypass variables (`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_VERTEX_BASE_URL`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` in both cases, `ANTHROPIC_API_URL`, `OPENAI_API_BASE`) before setting `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`.
 - **OAuth bypass fail-loud guard:** `agy` (proprietary OAuth ignores `BASE_URL`) and key-less `claude` / `codex` (missing `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`, which indicates OAuth/subscription login) fail closed with a prominent warning recommending API-key mode or Masked Mirror + MCP (`privacy-kit mcp`) unless `--allow-oauth-unproxied` is explicitly passed.
 
+> **Optional Wall-2 bypass lockdown (macOS, zero code):** Proxy Hygiene Mode masks API traffic but cannot stop an agent's Bash tool or OAuth login from dialing the internet directly. Install **[LuLu](https://objective-see.org/products/lulu.html)** (free, open-source macOS firewall) or **Little Snitch** to restrict agent binaries to `127.0.0.1:8787` only—or use **Masked Mirror + Sandbox** for full 3-Wall protection.
+
 #### Option B: Masked Mirror + Sandbox (Full 3-Wall Protection)
 
 After the user approves which folder(s) to onboard:
@@ -143,6 +145,22 @@ privacy-kit proposals list
 privacy-kit proposals show <proposal_id>
 privacy-kit proposals apply <proposal_id>
 ```
+
+---
+
+## Optional: Private Cloud AI (TEE) Providers
+
+If the user opts into **Private Cloud AI (TEE)** (`privacy-kit config set default_engine=tee_or_zdr` or `private_files_mode=tee_or_zdr`), explain the 3 provider choices with their exact trust levels (and wait for approval before installing any external binary):
+
+| Provider (`tee_provider`) | Trust level (`tee_trust_level`) | Setup & Trade-off |
+|---|---|---|
+| **Tinfoil (`tinfoil`) — Recommended** | **`verified_e2ee_proxy`** (`Verified E2EE · Pay-as-you-go $0/mo`) | Your Mac verifies the hardware attestation quote and encrypts prompts before they leave. Install via `curl -fsSL https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh \| sh` (or Mac `.pkg`), run `tinfoil-proxy` (`http://127.0.0.1:3301/v1`), save key `0600` at `~/.config/tinfoil/api-key` (never read/print the key). |
+| **Maple (`maple`) — Alternative** | **`verified_e2ee_proxy`** (`Verified E2EE · $20/mo Pro`) | Good if the user already uses Maple. Download `maple-proxy` from `MaplePrivacyLabs/Maple` Releases, run on `http://127.0.0.1:8080/v1`, save key `0600` at `~/.config/maple/api-key`. |
+| **OpenRouter `:tee` (`openrouter_tee`) — Fallback** | **`provider_declared_tee`** (`:tee`) / **`policy_zdr`** (non-`:tee`) | No local proxy needed, **but OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.** Fine for masked work; keep unmasked Private (`STRICT`) files on **Local AI** or **Verified E2EE (`Tinfoil` / `Maple`)**. |
+
+Configure via `privacy-kit config set tee_provider=tinfoil` (or `maple` / `openrouter_tee` / `custom_tee_proxy`), verify local proxy reachability with `privacy-kit doctor`, and rely on fail-closed behavior (HTTP 503 if the local TEE proxy is stopped — never silently falls back to OpenRouter or regular cloud).
+
+*Developer note:* Custom host adapters can also integrate **NEAR AI Cloud** (`cloud.near.ai`, pay-as-you-go E2EE v4 SDK) without adding core runtime dependencies.
 
 ---
 

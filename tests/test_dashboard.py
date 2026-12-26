@@ -214,14 +214,17 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
         self.assertEqual(len(scripts), 1)
         self.assertEqual(scripts[0], _DASHBOARD_JS)
 
-        # The page itself loads nothing from outside. The only outside addresses are the project links in the engine windows.
+        # The page itself loads nothing from outside. The only outside addresses are the project links
+        # in the engine windows plus the inert copy-box CLI install command for tinfoil-proxy.
+        inert_cli_urls = ["https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh"]
         non_local_urls = [
             u for u in re.findall(r"https?://[^\s\"'<>]+", html_doc)
             if not u.startswith(("http://www.w3.org/", "http://127.0.0.1", "http://localhost"))
         ]
-        self.assertEqual(sorted(non_local_urls), sorted(ENGINE_PROJECT_URLS.values()))
+        self.assertEqual(sorted(non_local_urls), sorted([*ENGINE_PROJECT_URLS.values(), *inert_cli_urls]))
         markup = html_doc.replace(_DASHBOARD_JS, "")
         self.assertEqual([u for u in non_local_urls if u in markup], [])
+        self.assertNotIn('href: "https://github.com/tinfoilsh/', _DASHBOARD_JS)
 
     def test_export_dashboard_html_enforces_0600_and_refuses_symlinks(self) -> None:
         entries = build_synthetic_demo_entries()
@@ -927,20 +930,22 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         self.assertIn("models|activity|advanced", _DASHBOARD_JS)
 
     def test_only_tee_models_are_offered_and_a_custom_model_gets_an_honest_label(self) -> None:
+        providers = _js_block("var TEE_PROVIDERS = [", "var TEE_MODELS = [")
+        prov_ids = re.findall(r'id: "(tinfoil|maple|openrouter_tee)"', providers)
+        self.assertEqual(prov_ids, ["tinfoil", "maple", "openrouter_tee"])
         models = _js_block("var TEE_MODELS = [", "\n  ];")
         ids = re.findall(r'\{ id: "([^"]+)"', models)
         self.assertEqual(ids, ["google/gemma-4-31b-it:tee", "deepseek/deepseek-v4.1-flash-1214:tee"])
-        for old in ("deepseek/deepseek-v4-pro", "z-ai/glm-5.3", "moonshotai/kimi-k3.1-pro", "Zero retention by policy only"):
-            self.assertNotIn(old, _DASHBOARD_JS)
         options = _js_block("function teeOptions(saved) {", "function teeControls() {")
-        self.assertIn("(m.tee_verified === true || inTee(m.id))", options)
-        self.assertIn('!tee ? "No TEE" : (m.id === best ? "Recommended \\u00b7 TEE" : "TEE")', options)
-        self.assertIn("No :tee ending, so it may run without an enclave", options)
+        self.assertIn("teeTrustLevel(prov, m.id)", options)
+        self.assertIn("Recommended \\u00b7 Verified E2EE", options)
+        self.assertIn("Recommended \\u00b7 Provider-declared TEE", options)
+        self.assertIn("Policy ZDR", options)
         controls = _js_block("function teeControls() {", "// One row for each job")
         self.assertIn('text: "Use custom model\\u2026"', controls)
         self.assertIn("function inTee(id) { return /:tee$/i.test(", _DASHBOARD_JS)
-        # Factual Hardware TEE vs Policy ZDR tooltip — never claims cryptographic attestation verification.
-        self.assertIn("Provider-declared confidential hardware enclave (Hardware TEE, e.g. :tee models) or contractual zero data retention (Policy ZDR).", _DASHBOARD_JS)
+        # Factual Hardware TEE vs Policy ZDR tooltip — never claims Python verifies remote attestation.
+        self.assertIn("Hardware TEE vs Policy ZDR", _DASHBOARD_JS)
         self.assertIn("Python does not verify cryptographic remote attestation quotes.", _DASHBOARD_JS)
 
     def test_stage_4_holds_safe_tools_and_stage_5_the_final_gate(self) -> None:
@@ -1006,10 +1011,20 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_private_ai_model_setup_steps(self) -> None:
         guide = _js_block("function teeControls() {", "// One row for each job")
-        for part in ("OpenRouter", "Venice AI", "chmod 600 ~/.config/openrouter/api-key", "Restart Privacy Shield", "Stage 5"):
+        for part in (
+            "tinfoil-proxy",
+            "http://127.0.0.1:3301/v1",
+            "chmod 600 ~/.config/tinfoil/api-key",
+            "maple-proxy",
+            "http://127.0.0.1:8080/v1",
+            "chmod 600 ~/.config/maple/api-key",
+            "OpenRouter",
+            "chmod 600 ~/.config/openrouter/api-key",
+            "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.",
+            "Stage 5",
+        ):
             self.assertIn(part, guide)
         self.assertNotIn("AI_PRIVACY_KIT_ZDR_API_KEY", _DASHBOARD_JS)
-        self.assertIn("your host calls the provider using this key", guide)
 
     def test_kept_local_threads_say_what_stayed(self) -> None:
         threads = _js_block("// ---- What stayed on this computer ----", "function narrow() {")
@@ -1273,15 +1288,19 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         in_tee_fn = _js_block("function inTee(", "function brandOf(")
         self.assertIn("/:tee$/i.test(", in_tee_fn)
 
-        # 3. recommended_tee_model capability override + SYNTHETIC_DEMO_CAPABILITIES parity.
+        # 3. recommended_tee_model capability override + SYNTHETIC_DEMO_CAPABILITIES parity (Brief #7 honest trust levels).
         tee_options_fn = _js_block("function teeOptions(saved) {", "function teeControls() {")
-        self.assertIn("best = caps.recommended_tee_model || TEE_MODELS[0].id, seen = Object.create(null)", tee_options_fn)
+        self.assertIn("teeTrustLevel(prov, m.id)", tee_options_fn)
         demo_caps = _page_payload(self.demo)["control_state"]["capabilities"]
-        self.assertEqual(SYNTHETIC_DEMO_CAPABILITIES["recommended_tee_model"], "google/gemma-4-31b-it:tee")
-        self.assertEqual(demo_caps["recommended_tee_model"], "google/gemma-4-31b-it:tee")
+        self.assertEqual(SYNTHETIC_DEMO_CAPABILITIES["recommended_tee_model"], "gemma4-31b")
+        self.assertEqual(demo_caps["recommended_tee_model"], "gemma4-31b")
+        self.assertEqual(demo_caps["tee_provider"], "tinfoil")
+        self.assertEqual(demo_caps["tee_trust_level"], "verified_e2ee_proxy")
+        self.assertTrue(demo_caps["tee_verified"])
         self.assertGreaterEqual(len(demo_caps["tee_models"]), 5)
-        self.assertEqual(demo_caps["tee_models"][0]["id"], demo_caps["recommended_tee_model"])
-        self.assertTrue(demo_caps["tee_models"][0]["tee_verified"])
+        self.assertEqual(demo_caps["tee_models"][0]["id"], "google/gemma-4-31b-it:tee")
+        self.assertFalse(demo_caps["tee_models"][0]["tee_verified"])
+        self.assertEqual(demo_caps["tee_models"][0]["tee_trust_level"], "provider_declared_tee")
 
         # 4. Singular/plural grammar for kept Sensitive labels.
         set_labels_fn = _js_block("function setLabels(", "function dropRule(")
@@ -1313,16 +1332,17 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 _js_block("function has(obj, key)", "function all("),
                 _js_block("function fmtNum(", "function fmtTime("),
                 _js_block("function textList(", "function sum("),
-                "var ctrl = { settings: { mirror_strict_allowlist: [], mirror_strict_additions: [], mirror_exclude_strict: true, openweight_zdr_model: 'vendor/custom-enclave:TEE' }, capabilities: { recommended_tee_model: 'vendor/custom-enclave:TEE', tee_models: [{ id: 'vendor/custom-enclave:TEE', tee_verified: true, recommended: false, summary: 'Custom TEE' }, { id: 'vendor/other-enclave:tee', tee_verified: true, recommended: false, summary: 'Other TEE' }, { id: 'vendor/promise-only', tee_verified: false, summary: 'No enclave' }, null, { id: 7 }] } };",
+                "var ctrl = { settings: { tee_provider: 'openrouter_tee', mirror_strict_allowlist: [], mirror_strict_additions: [], mirror_exclude_strict: true, openweight_zdr_model: 'vendor/custom-enclave:TEE' }, capabilities: { recommended_tee_model: 'vendor/custom-enclave:TEE', tee_models: [{ id: 'vendor/custom-enclave:TEE', tee_verified: false, recommended: false, summary: 'Custom TEE' }, { id: 'vendor/other-enclave:tee', tee_verified: false, recommended: false, summary: 'Other TEE' }, { id: 'vendor/promise-only', tee_verified: false, summary: 'No enclave' }, null, { id: 7 }] } };",
                 "var live = { mirrors: { items: [] } };",
                 "var syncers = [];",
                 "function choicesChanged() { return false; }",
                 "function lockReason() { return ''; }",
                 "function strictRoute() { return 'auto_local'; }",
+                _js_block("function teeProvider()", "var ICONS = {"),
                 _js_block("function inTee(", "function brandOf("),
                 _js_block("var STRICT_GROUPS = [", "// Labels files, folders or rules"),
                 _js_block("function explorerQuery(", "function buildExplorer("),
-                _js_block("var TEE_MODELS = [", "function teeControls() {"),
+                _js_block("var TEE_PROVIDERS = [", "function teeControls() {"),
                 "var demoLists = { mirrors: [{ project_id: 'p1', profile: 'vault', strict_reasons: {} }], files: { p1: [{ path: 'toString/note.md', reason: '' }, { path: 'constructor/doc.md', reason: '' }, { path: 'toString', reason: '' }, { path: 'constructor', reason: '' }] } };",
                 _js_block("function demoLabels(", "function demoAnswer("),
                 # Prototype-safe REASON_WORDS and REASON_GROUPS
@@ -1353,15 +1373,18 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
                 'assert.strictEqual(inTee("google/gemma-4-31b-it:TEE"), true);',
                 'assert.strictEqual(inTee("google/gemma-4-31b-it:Tee"), true);',
                 'assert.strictEqual(inTee("z-ai/glm-5.3"), false);',
-                # Real teeOptions() respects ctrl.capabilities.recommended_tee_model, and leaves out models without an enclave
+                # Real teeOptions() gives truthful trust-level badges (NEVER Verified E2EE for openrouter_tee!)
                 'var badges = Object.fromEntries(teeOptions(ctrl.settings.openweight_zdr_model).map(function (m) { return [m.id, m.badge]; }));',
-                'assert.strictEqual(badges["vendor/custom-enclave:TEE"], "Recommended \\u00b7 TEE");',
-                'assert.strictEqual(badges["vendor/other-enclave:tee"], "TEE");',
-                'assert.strictEqual(badges["google/gemma-4-31b-it:tee"], "TEE");',
-                'assert.strictEqual("vendor/promise-only" in badges, false);',
-                # A model that you chose yourself stays in the list. Without the :tee ending it gets no TEE label
-                'assert.strictEqual(teeOptions("toString").filter(function (m) { return m.id === "toString"; })[0].badge, "No TEE");',
-                'assert.strictEqual(teeOptions("vendor/mine:tee").filter(function (m) { return m.id === "vendor/mine:tee"; })[0].badge, "TEE");',
+                'assert.strictEqual(badges["vendor/custom-enclave:TEE"], "Recommended \\u00b7 Provider-declared TEE");',
+                'assert.strictEqual(badges["vendor/other-enclave:tee"], "Provider-declared TEE");',
+                'assert.strictEqual(badges["vendor/promise-only"], "Policy ZDR");',
+                'assert.strictEqual(teeOptions("toString").filter(function (m) { return m.id === "toString"; })[0].badge, "Policy ZDR");',
+                'assert.strictEqual(teeOptions("vendor/mine:tee").filter(function (m) { return m.id === "vendor/mine:tee"; })[0].badge, "Provider-declared TEE");',
+                # Switching to tinfoil yields Verified E2EE badges
+                'ctrl.settings.tee_provider = "tinfoil";',
+                'var tfBadges = Object.fromEntries(teeOptions("gemma4-31b").map(function (m) { return [m.id, m.badge]; }));',
+                'assert.strictEqual(tfBadges["gemma4-31b"], "Recommended \\u00b7 Verified E2EE");',
+                'assert.strictEqual(tfBadges["deepseek-v4-1-flash"], "Verified E2EE");',
                 # Singular/plural grammar
                 'assert.strictEqual(plural(1, "label inside it stays", "labels inside it stay") + " Sensitive", "1 label inside it stays Sensitive");',
                 'assert.strictEqual(plural(3, "label inside it stays", "labels inside it stay") + " Sensitive", "3 labels inside it stay Sensitive");',
@@ -2649,8 +2672,18 @@ class PrivacyControlCenterTests(unittest.TestCase):
             re.search(r'<meta\b[^>]*privacy-control-token', markup, re.IGNORECASE),
             "Static architecture-guide.html must contain zero embedded control token",
         )
+        allowed_inert_guide_urls = {
+            "https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh",
+        }
         for url in re.findall(r"https?://[^\s\"'<>)]+", html_doc):
-            self.assertTrue(url.startswith("http://127.0.0.1:"), f"External URL in guide: {url}")
+            self.assertTrue(
+                url.startswith("http://127.0.0.1:") or url in allowed_inert_guide_urls,
+                f"External URL in guide: {url}",
+            )
+        for inert_u in allowed_inert_guide_urls:
+            self.assertNotIn(inert_u, markup, "Inert CLI install URL must not appear in HTML markup")
+            self.assertNotIn(f'href="{inert_u}"', html_doc)
+            self.assertNotIn(f'src="{inert_u}"', html_doc)
         # Live mode reads the proxy-injected meta token into memory only; every live call is same-origin.
         self.assertIn('meta[name="privacy-control-token"]', script)
         self.assertEqual(re.findall(r"\bfetch\(([^,]+),", script), ['"/v1/control/" + path'])
@@ -2998,6 +3031,68 @@ class PrivacyControlCenterTests(unittest.TestCase):
         self.assertNotIn("out of 10", quality_fn)
         self.assertNotIn("/10", quality_fn)
         self.assertNotIn("\u2605", _DASHBOARD_JS)
+
+    def test_brief7_tee_provider_picker_honest_labels_and_docs_lulu_tip(self) -> None:
+        # 1. Published dashboard.html matches CSP SHA-256 parity and includes 3-choice provider picker
+        dash_html = (REPO_ROOT / "docs" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(html.escape(dashboard_csp_header(), quote=True), dash_html)
+        for token in (
+            "tinfoil-proxy",
+            "http://127.0.0.1:3301/v1",
+            "~/.config/tinfoil/api-key",
+            "maple-proxy",
+            "http://127.0.0.1:8080/v1",
+            "~/.config/maple/api-key",
+            "OpenRouter :tee",
+            "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.",
+            "Provider-declared TEE",
+            "Verified E2EE",
+            "teeProviderPicker()",
+        ):
+            self.assertIn(token, _DASHBOARD_JS)
+
+        # 2. Both architecture-guide.html copies are byte-identical and include 3-choice provider picker
+        docs_guide = (REPO_ROOT / "docs" / "architecture-guide.html").read_bytes()
+        pkg_guide = (REPO_ROOT / "gateway" / "assets" / "architecture-guide.html").read_bytes()
+        self.assertEqual(docs_guide, pkg_guide)
+        guide_txt = docs_guide.decode("utf-8")
+        for token in (
+            "tinfoil-proxy",
+            "http://127.0.0.1:3301/v1",
+            "~/.config/tinfoil/api-key",
+            "maple-proxy",
+            "http://127.0.0.1:8080/v1",
+            "~/.config/maple/api-key",
+            "OpenRouter :tee",
+            "OpenRouter terminates HTTPS and sees plaintext before forwarding to the enclave.",
+            "tee_provider",
+            "tee_proxy_url",
+        ):
+            self.assertIn(token, guide_txt)
+
+        # 3. Zero banned "0 (cloud )?bytes (out|sent)" strings across all 4 UI files
+        banned_re = re.compile(r"0 (?:cloud )?bytes (?:out|sent)", re.IGNORECASE)
+        for rel in (
+            "gateway/core/dashboard.py",
+            "docs/dashboard.html",
+            "docs/architecture-guide.html",
+            "gateway/assets/architecture-guide.html",
+        ):
+            self.assertIsNone(banned_re.search((REPO_ROOT / rel).read_text(encoding="utf-8")), rel)
+
+        # 4. README.md and llms-install.md both document LuLu, tinfoil-proxy, maple-proxy, and NEAR AI Cloud
+        for doc_rel in ("README.md", "llms-install.md"):
+            doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+            for required in (
+                "LuLu",
+                "Little Snitch",
+                "tinfoil-proxy",
+                "maple-proxy",
+                "NEAR AI Cloud",
+                "127.0.0.1:3301/v1",
+                "127.0.0.1:8080/v1",
+            ):
+                self.assertIn(required, doc_text, f"{doc_rel} missing {required!r}")
 
 
 if __name__ == "__main__":
