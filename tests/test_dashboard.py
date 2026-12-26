@@ -13,6 +13,7 @@ import base64
 import hashlib
 import html
 import http.client
+import importlib.metadata
 import json
 import os
 import re
@@ -21,7 +22,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +49,8 @@ from gateway.core.dashboard import (  # noqa: E402
     DASHBOARD_SCHEMA_VERSION,
     SYNTHETIC_DEMO_CAPABILITIES,
     _DASHBOARD_JS,
+    _is_loopback_url,
+    _resolve_repo_url,
     _sanitize_exported_control_state,
     build_synthetic_demo_entries,
     build_synthetic_shield_events,
@@ -72,6 +77,9 @@ from gateway.core.telemetry import (  # noqa: E402
     build_audit_record,
 )
 from gateway import v2_cli  # noqa: E402
+
+# The published project page, as the package metadata gives it.
+PROJECT_URL = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["urls"]["Repository"]
 
 _HOME_PATH_RE = re.compile(r"/" + r"(?:Users|home)/[A-Za-z0-9._-]+", re.IGNORECASE)
 
@@ -201,7 +209,8 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
 
     def test_csp_sha256_hash_matches_inline_script_and_zero_external_urls(self) -> None:
         entries = build_synthetic_demo_entries()
-        html_doc = render_dashboard_html(entries, live_api_path="/v1/audit/recent")
+        with mock.patch("gateway.core.dashboard._resolve_repo_url", return_value=PROJECT_URL):
+            html_doc = render_dashboard_html(entries, live_api_path="/v1/audit/recent")
         csp = dashboard_csp_header()
 
         expected_hash = base64.b64encode(hashlib.sha256(_DASHBOARD_JS.encode("utf-8")).digest()).decode("ascii")
@@ -214,17 +223,19 @@ class PrivacyDashboardAnalyticsTests(unittest.TestCase):
         self.assertEqual(len(scripts), 1)
         self.assertEqual(scripts[0], _DASHBOARD_JS)
 
-        # The page itself loads nothing from outside. The only outside addresses are the project page, for links
-        # that you select yourself, and the install command for tinfoil-proxy, which you copy.
+        # The page itself loads nothing from outside. The only outside addresses are the project page in the data, for
+        # links that you select yourself, and the install command for tinfoil-proxy in the script, which you copy.
         non_local_urls = [
             u for u in re.findall(r"https?://[^\s\"'<>]+", html_doc)
             if not u.startswith(("http://www.w3.org/", "http://127.0.0.1", "http://localhost"))
         ]
         self.assertEqual(
             sorted(non_local_urls),
-            ["https://github.com/edwindoit/ai-privacy-kit", "https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh"],
+            sorted([PROJECT_URL, "https://github.com/tinfoilsh/tinfoil-proxy/raw/main/install.sh"]),
         )
-        markup = html_doc.replace(_DASHBOARD_JS, "")
+        self.assertNotIn(PROJECT_URL, _DASHBOARD_JS)
+        self.assertEqual(_page_payload(html_doc)["repo_url"], PROJECT_URL)
+        markup = re.sub(r'<script id="dashboard-data".*?</script>', "", html_doc.replace(_DASHBOARD_JS, ""), flags=re.S)
         self.assertEqual([u for u in non_local_urls if u in markup], [])
 
     def test_export_dashboard_html_enforces_0600_and_refuses_symlinks(self) -> None:
@@ -278,6 +289,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
     LIVE = {"live_api_path": "/v1/audit/recent", "control_api_base": "/v1/control", "control_token": "t" * 32}
 
     def setUp(self) -> None:
+        # The same page for an installed package and for a checkout.
+        patcher = mock.patch("gateway.core.dashboard._resolve_repo_url", return_value=PROJECT_URL)
+        self.repo_url = patcher.start()
+        self.addCleanup(patcher.stop)
         self.demo = render_dashboard_html(build_synthetic_demo_entries(), is_demo=True)
 
     def _node(self, *parts: str) -> None:
@@ -293,13 +308,10 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def _views(self, page: str, *asserts: str) -> None:
         """Run the real view functions of `page` in Node. They are pure: data in, markup out."""
-        views = _js_block("function byId(id)", "  // ---- Drawing.")
-        icons = _js_block("var ICONS = {", "  var REPO = ")
-        head = _js_block("  var REPO = ", "  // ---- Data in this page.")
         self._node(
             f"const PAYLOAD = {json.dumps(json.dumps(_page_payload(page)))};",
             "const document = { getElementById: () => ({ textContent: PAYLOAD }), querySelector: () => null };",
-            icons, head, views,
+            _js_block("var ICONS = {", "  // ---- Drawing."),
             # Words that show a missing value, or markup that a value brought along.
             "function clean(name, html) {"
             " assert.ok(html.length > 200, name + ' is empty');"
@@ -309,6 +321,22 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "const VIEWS = { config: config, activity: activity, advanced: advanced, setup: setupRows };",
             "function every() { return Object.keys(VIEWS).map(k => clean(k, VIEWS[k]())).join('\\n'); }",
             *asserts,
+        )
+
+    def _actions(self, page: str, *asserts: str) -> None:
+        """Run the real actions and forms of `page` in Node. `answer(path, body)` plays the gateway; `sent` keeps each request."""
+        self._views(
+            page,
+            _js_block("  // ---- Small helpers for the page ----", "  // ---- Listeners"),
+            "const said = [], sent = [], state = () => ({ settings: Object.assign({}, truth, ...sent.filter(s => s.ok).map(s => s.body)) });",
+            "function toast(text) { said.push(text); } function render() {} function draw() {} function set(patch) { Object.assign(U, patch); } function focusOn() {} function openGuide() {}",
+            "let answer = () => ({});",
+            "var fetch = (path, opts) => { const s = { path, body: opts.body ? JSON.parse(opts.body) : null }, a = answer(path, s.body); s.ok = !a.refuse; sent.push(s);"
+            " return Promise.resolve({ ok: s.ok, status: s.ok ? 200 : 400, json: () => Promise.resolve(a.refuse ? { error: { message: a.refuse, code: 'invalid' } } : a.body || state()) }); };",
+            "const settled = () => new Promise(done => setTimeout(done, 5));",
+            "(async () => {",
+            *asserts,
+            "})().catch(e => { console.error(e); process.exit(1); });",
         )
 
     # ---- Page and Setup dialog ----
@@ -376,13 +404,53 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
     def test_agent_prompt_is_the_published_one(self) -> None:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8").replace("**", "")
-        prompt = _js_block("var AGENT_PROMPT = ", ";\n")
-        self.assertIn('var REPO = "https://github.com/edwindoit/ai-privacy-kit";', _DASHBOARD_JS)
-        self._node(
-            _js_block("var REPO = ", "\n"), prompt + ";",
+        self._views(
+            self.demo,
+            f"assert.strictEqual(REPO, {json.dumps(PROJECT_URL)});",
             f"assert.ok({json.dumps(readme)}.includes(AGENT_PROMPT), 'the README does not hold this prompt');",
             "assert.ok(AGENT_PROMPT.includes(REPO) && AGENT_PROMPT.includes('llms-install.md'));",
         )
+
+    def test_source_names_no_owner_or_private_connector(self) -> None:
+        source = (REPO_ROOT / "gateway/core/dashboard.py").read_text(encoding="utf-8").lower()
+        owner = PROJECT_URL.split("/")[3].lower()
+        for name in {owner, "edwindoit", "omnilord"}:
+            self.assertNotIn(name, source)
+        self.assertIn('["comms", "comms_connector", "personal_chats"].filter(', _DASHBOARD_JS)
+
+    def test_project_page_comes_from_the_package_metadata(self) -> None:
+        def found(*urls: str) -> str:
+            meta = Message()
+            for url in urls:
+                meta["Project-URL"] = url
+            with mock.patch("importlib.metadata.metadata", return_value=meta):
+                return _resolve_repo_url()
+
+        home, repo = "https://code.example/team/home", "https://code.example/team/ai-privacy-kit"
+        self.assertEqual(found(f"Homepage, {home}", f"Repository, {repo}/"), repo)
+        self.assertEqual(found(f"Homepage, {home}", f"Issues, {repo}/issues"), home)
+        self.assertEqual(found("Repository, http://code.example/x", f"Homepage, {home}"), home)
+        self.assertEqual(found(), "")
+        for bad in (
+            "http://code.example/x", "javascript:alert(1)", "https://", "https:///x", "https://user:pw@code.example/x", "https://user@code.example/x",
+            "https://code.example/x?a=1", "https://code.example/x#a", "https://code.example/x y", "https://code.example/x\ty", "https://code.example/x\x7f",
+            "https://code.example/$(id)", "https://code.example/`id`", 'https://code.example/"x', "https://code.example/<b>",
+        ):
+            self.assertEqual(found(f"Repository, {bad}"), "", bad)
+        with mock.patch("importlib.metadata.metadata", side_effect=importlib.metadata.PackageNotFoundError("ai-privacy-kit")):
+            self.assertEqual(_resolve_repo_url(), "")
+
+    def test_a_checkout_without_metadata_gets_general_install_text(self) -> None:
+        for value in ("", "javascript:alert(1)", "http://code.example/x"):
+            self.repo_url.return_value = value
+            self._views(
+                render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict()}),
+                "assert.strictEqual(REPO, ''); const html = every();",
+                "assert.ok(AGENT_PROMPT.includes('`llms-install.md` in the `ai-privacy-kit` folder') && !/https?:/.test(AGENT_PROMPT));",
+                "assert.ok(!/git\\+|javascript:|code\\.example|\\/blob\\/main/.test(html) && html.includes('docs/custom-tools.md'));",
+                # The command installs the local copy, never a package with the same name from a public index.
+                "U.guide = 'newmean|s1'; for (const c of ['pip install', 'uv tool install']) assert.ok(stage1().includes(c + ' &#34;./ai-privacy-kit[recommended]&#34;'), c);",
+            )
 
     # ---- Configuration ----
 
@@ -411,7 +479,7 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             # Not installed: the command shows in the same place, not on another tab.
             "C.capabilities.ner_backends = { stdlib: true, newmean_pii: false, gliner: false }; C.capabilities.gliner_learner = {};",
             "assert.ok(!stage1().includes('det:newmean') && stage1().includes('Not installed')); U.guide = 'newmean|s1';",
-            "for (const c of ['pip install', 'uv tool install']) assert.ok(stage1().includes(c + ' &#34;ai-privacy-kit[recommended] @ git+https://github.com/edwindoit/ai-privacy-kit.git&#34;'), c);",
+            "for (const c of ['pip install', 'uv tool install']) assert.ok(stage1().includes(c + ' &#34;ai-privacy-kit[recommended] @ git+' + REPO + '.git&#34;'), c);",
         )
 
     def test_folders_show_a_plain_private_count_until_a_model_is_ready(self) -> None:
@@ -485,6 +553,75 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
             "assert.strictEqual(five.split('Safety rule:').length, 3);",
             # A mode that only the command line can set is still shown as it is.
             "C.settings.browser_interaction_mode = 'interactive_auto'; assert.ok(/data-v=\"interactive_auto\"[^>]*aria-pressed=\"true\"/.test(stage3()));",
+        )
+
+    def test_image_reader_switch_never_clears_the_vision_model_address(self) -> None:
+        address = "http://100.64.99.88:11434"
+        settings = control_center.ControlCenterSettings.from_dict({"local_vision_url": address, "local_vision_model": "my-vision"})
+        self._actions(
+            render_dashboard_html([], **self.LIVE, control_state={"settings": settings.to_dict(), "model_health": {"local_vision": {"status": "online"}}}),
+            "const card = () => stage3().split('data-tool=').find(x => x.startsWith('\"image\"')), press = v => { const m = new RegExp('data-act=\"set:([a-z_]+)\" data-v=\"' + v + '\"').exec(card()); ACTS.set(v, m[1]); return settled(); };",
+            "assert.ok(/data-v=\"on\"[^>]*aria-pressed=\"true\"/.test(card()) && card().includes('is the backup'));",
+            "await press('off');",
+            "assert.deepStrictEqual(sent.map(s => s.body), [{ enable_ocr_fallback: false }]);",
+            f"assert.strictEqual(cfg('local_vision_url'), {json.dumps(address)});",
+            # Off stops only the offline text recognition. The model keeps its status and setup, and the text says so.
+            "assert.ok(/data-v=\"off\"[^>]*aria-pressed=\"true\"/.test(card()) && card().includes('The vision model still reads images.') && card().includes('my-vision') && card().includes('Running'));",
+            "assert.ok(ready('vision') && !missing(TOOLS[3]).includes('vision') && !missing(TOOLS[4]).includes('vision'));",
+            "C.model_health.local_vision.status = 'offline'; assert.ok(card().includes('only when the vision model runs'));",
+            "U.guide = 'vision|s3-image'; assert.ok(card().includes('data-form=\"endpoint:vision\"'));",
+            "await press('on'); assert.deepStrictEqual(sent[1].body, { enable_ocr_fallback: true });",
+            f"assert.strictEqual(cfg('local_vision_url'), {json.dumps(address)}); assert.ok(card().includes('works now'));",
+            # A refused change shows its reason in the same row.
+            "answer = () => ({ refuse: 'Settings file is read-only.' }); await press('off'); assert.ok(card().includes('Settings file is read-only.') && cfg('enable_ocr_fallback') === true);",
+        )
+        # The gateway keeps the address too.
+        for value in (False, True):
+            settings = settings.apply_patch({"enable_ocr_fallback": value})
+            self.assertEqual((settings.enable_ocr_fallback, settings.local_vision_url), (value, address))
+        self.assertNotRegex(_DASHBOARD_JS, r'local_vision_url: ""|lastVision')
+
+    def test_a_refused_change_keeps_the_real_error_text(self) -> None:
+        self._actions(
+            render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict()}),
+            "const input = v => ({ value: v, focus() {} }), refuse = text => { answer = () => ({ refuse: text }); };",
+            "refuse('tee_proxy_url must target localhost'); FORMS.teeurl({ elements: { q: input('http://x') } }); await settled(); assert.strictEqual(U.errors.tee, 'tee_proxy_url must target localhost');",
+            "for (const kind of ['chat', 'vision']) { const text = 'local_' + kind + '_url must target localhost'; refuse(text); FORMS.endpoint({ elements: { url: input('http://x'), model: input('m') } }, kind); await settled(); assert.strictEqual(U.errors['local_' + kind], text); }",
+            # Only an error under a list says "this list" for the name of the setting.
+            "refuse('custom_strip_terms exceeds 200 entries.'); const q = input('Falcon'); FORMS.list({ elements: { q } }, 'custom_strip_terms'); await settled();",
+            "assert.strictEqual(U.errors.custom_strip_terms, 'this list exceeds 200 entries.'); assert.strictEqual(q.value, 'Falcon');",
+            "truth.browser_blocked_domains = ['a.example']; settle(); refuse('Invalid domain in browser_blocked_domains.'); ACTS.rm('a.example', 'browser_blocked_domains'); await settled();",
+            "assert.strictEqual(U.errors.browser_blocked_domains, 'Invalid domain in this list.'); assert.deepStrictEqual(terms('browser_blocked_domains'), ['a.example']);",
+        )
+
+    def test_tee_check_says_what_doctor_really_checked(self) -> None:
+        self._actions(
+            render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict()}),
+            "const other = { id: 'python-version', status: 'pass' }, tee = status => ({ id: 'tee-proxy-reachability', status });",
+            "const check = async (...checks) => { answer = () => ({ body: { ok: true, passed: 1, failed: 0, checks } }); ACTS.teecheck(); await settled(); return U.errors.tee; };",
+            # Doctor skips the proxy while private files stay on this Mac. That says nothing about the proxy.
+            "assert.strictEqual(cfg('private_files_mode'), 'local_only');",
+            "assert.strictEqual(await check(other, null), 'Switch Private file handling to Private Cloud AI (TEE) first, then click Check connection.');",
+            "assert.ok(!U.tee && !ready('tee')); assert.strictEqual(sent[0].path, '/v1/diagnostics/doctor');",
+            "truth.private_files_mode = 'tee_or_zdr'; settle();",
+            "assert.ok(/^Doctor did not check the proxy/.test(await check(other)));",
+            "assert.ok(/does not answer yet/.test(await check(other, tee('warn'))) && !ready('tee'));",
+            "assert.strictEqual(await check(other, tee('pass')), undefined); assert.ok(ready('tee'));",
+        )
+
+    def test_odd_names_and_empty_items_never_break_a_view(self) -> None:
+        self._views(
+            render_dashboard_html([], **self.LIVE, control_state={"settings": control_center.ControlCenterSettings().to_dict()}),
+            "for (const odd of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {",
+            " for (const k of ['comms_personal_mode', 'web_search_policy_mode', 'browser_interaction_mode', 'desktop_control_mode', 'tee_provider', 'private_files_mode', 'reconciler_review_mode']) C.settings[k] = odd;",
+            " C.settings.encrypt_pseudonym_maps = true; C.capabilities.pseudonym_security = { encryption_available: true, keystore_backend: odd };",
+            " C.model_health = { local_chat: { status: 'online' }, local_vision: { status: 'online' } }; C.capabilities.browser_driver_available = true; C.capabilities.desktop_driver = { available: true };",
+            " diags.doctor = { passed: 1, failed: 0, checks: [{ status: odd, summary: 'Odd' }] };",
+            " assert.ok(!/native code|function |\\[object/.test(every()), odd); }",
+            "assert.ok(advanced().includes('The key stays in your system keychain.'));",
+            "const items = [null, 7, 'x', { label: 'PERSON', placeholder: '[PERSON_1]', action: 'masked' }];",
+            "assert.strictEqual(hiddenOf({ hidden: items, events: [{ hidden_items: items }] }).length, 1);",
+            "D.shield_events = [{ event_id: 'e1', timestamp: '2026-12-22T10:00:00Z', hidden_items: items }]; assert.strictEqual(sum(fromPage()[0].reversibly_masked), 1);",
         )
 
     def test_safety_scan_is_on_or_off_and_older_always_counts_as_on(self) -> None:
@@ -562,16 +699,22 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         )
 
     def test_blocked_apps_match_the_gateway_and_core_apps_ask_first(self) -> None:
-        def names(var: str) -> list[str]:
-            return json.loads("[" + _js_block(f"var {var} = [", "];").split("[", 1)[1] + "]")
-
-        self.assertEqual(tuple(names("DEFAULT_APPS")), control_center.DEFAULT_DESKTOP_BLOCKED_APPS)
-        self.assertEqual(set(names("CORE_APPS")), {"Bitwarden", "1Password", "Keychain Access", "Passwords", "Terminal", "System Settings"})
+        core = json.loads("[" + _js_block("var CORE_APPS = [", "];").split("[", 1)[1] + "]")
+        defaults = list(control_center.DEFAULT_DESKTOP_BLOCKED_APPS)
+        for page in (self.demo, render_dashboard_html([]), render_dashboard_html([], **self.LIVE)):
+            self.assertEqual(_page_payload(page)["default_desktop_blocked_apps"], defaults)
+        self._views(
+            self.demo,
+            f"assert.deepStrictEqual(DEFAULT_APPS, {json.dumps(defaults)});",
+            "assert.ok(permanent('obsidian') && permanent('Finder') && !permanent('Mail'));",
+        )
+        self.assertEqual(set(core), {"Bitwarden", "1Password", "Keychain Access", "Passwords", "Terminal", "System Settings"})
+        self.assertLessEqual(set(core), set(defaults))
         remove = _js_block("rm: function (word, key) {", "\n    },")
         self.assertIn('if (key !== "desktop_blocked_apps" || !CORE_APPS.some(function (a) { return same(a, word); })) { go(); return; }', remove)
         self.assertIn('ask("Remove " + word + " from Always blocked?"', remove)
         self.assertIn('byId("ask-no").focus();', _js_block("function ask(title", "\n  }\n"))
-        self.assertEqual(_page_payload(self.demo)["control_state"]["settings"]["desktop_blocked_apps"], list(control_center.DEFAULT_DESKTOP_BLOCKED_APPS))
+        self.assertEqual(_page_payload(self.demo)["control_state"]["settings"]["desktop_blocked_apps"], defaults)
 
     def test_lock_holds_the_same_settings_as_the_gateway(self) -> None:
         start = {
@@ -776,7 +919,8 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
 
         for good in ("https://chat.example.com/t/1", "http://127.0.0.1:3000/t/1", "t3-thread://env/thread-1"):
             self.assertEqual(shown(good)["thread_url"], good)
-        for bad in ("javascript:alert(1)", "data:text/html,x", "/local", "https://a b", "https://x\n", "https://" + "a" * 600, None, 7):
+        for bad in ("javascript:alert(1)", "data:text/html,x", "/local", "https://a b", "https://x\n", "https://" + "a" * 600, None, 7,
+                    "https://user:pw@example.com", "t3-thread://user@env/id", 'https://example.com/"x', "https://example.com/'x", "https://example.com/<b", "https://example.com/>", "https://example.com/\x85", "https://example.com/\x9f"):
             self.assertNotIn("thread_url", shown(bad))
 
     def test_demo_lists_are_made_up_and_only_in_the_demo(self) -> None:
@@ -827,6 +971,44 @@ class PrivacyShieldInterfaceTests(unittest.TestCase):
         for page in pages:
             for private in ("private-repo-beta", "private-beta", "0badbeta"):
                 self.assertNotIn(private, page)
+
+    def test_shared_copies_hide_addresses_of_your_own_network(self) -> None:
+        for kept in ("http://127.0.0.1:8080", "http://127.8.9.1/v1", "https://localhost:1234/v1", "http://LOCALHOST", "http://[::1]:11434/v1", "http://[::ffff:127.0.0.1]:1"):
+            self.assertTrue(_is_loopback_url(kept), kept)
+        private = (
+            "http://100.64.99.88:11434", "http://[fd7a:115c:a1e0::1]:8080", "https://node.example-net.ts.net/v1", "http://studio.local:1234",
+            "http://10.1.2.3", "http://172.16.0.9:1", "http://192.168.1.50:8888/search", "http://[::ffff:192.168.1.50]", "https://search.example.com", "http://169.254.1.1",
+        )
+        odd = (
+            "http://localhost.example.com", "http://127.0.0.1.example.com", "http://127.0.0.1@studio.example", "http://me:pw@127.0.0.1", "http://127.0.0.1:99999", "http://127.0.0.1/?key=abc",
+            "http://127.0.0.1/#abc", "http://127.0.0.1\\@studio.example", "//127.0.0.1", "127.0.0.1:80", "studio.local:80", "ftp://127.0.0.1", "http://", "http://[::1", "http://127.0.0.1/\n",
+        )
+        for hidden in (*private, *odd):
+            self.assertFalse(_is_loopback_url(hidden), hidden)
+
+        fields = ("local_chat_url", "local_vision_url", "tee_proxy_url", "searxng_url", "endpoint_url")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td).resolve() / "export.html"
+            for address in private:
+                state = {
+                    "settings": {**dict.fromkeys(fields, address), "local_chat_model": "my-model"},
+                    "tee_proxy_url": address,
+                    "model_health": {"local_chat": {"url": address, "status": "offline"}},
+                    "recommendations": [{"detail": f"Now: Local AI ({address}) is offline. Start {address}."}],
+                    "capabilities": {"local_models": {"chat_url": address, "vision_url": address}, "model_roles": [{"endpoint_url": address, "tee_proxy_url": address}]},
+                }
+                export_dashboard_html([], out, control_state=state)
+                for page in (out.read_text(encoding="utf-8"), render_dashboard_html([], control_state=state), render_dashboard_html([], control_state=state, is_demo=True)):
+                    shown = _page_payload(page)["control_state"]
+                    self.assertNotIn(address.split("://")[1], json.dumps(shown))
+                    self.assertEqual([shown["settings"][f] for f in fields], [""] * len(fields))
+                    self.assertEqual(shown["settings"]["local_chat_model"], "my-model")
+                    self.assertEqual(shown["recommendations"][0]["detail"], "Now: Local AI (hidden address) is offline. Start hidden address.")
+                # Your own live page still shows the real address, because you edit it there.
+                self.assertEqual(_page_payload(render_dashboard_html([], **self.LIVE, control_state=state))["control_state"], state)
+
+        local = {"settings": dict.fromkeys(fields, "http://127.0.0.1:8080/v1"), "note": "Runs on http://127.0.0.1:8080/v1 (or http://[::1]:1234)."}
+        self.assertEqual(_sanitize_exported_control_state(local), local)
 
     def test_published_demo_page_is_current(self) -> None:
         # Live rendered demo HTML enforces strict SHA-256 CSP parity directly without a checked-in duplicate.
@@ -930,6 +1112,28 @@ class PrivacyDashboardProxyAndCLITests(unittest.TestCase):
                 self.assertEqual(st_ok, 200)
             finally:
                 srv_auth.shutdown()
+
+    def test_public_link_never_shows_addresses_of_your_own_network(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ProxyConfig(host="127.0.0.1", port=0, audit_ledger_path=Path(td) / "audit.v2.jsonl", control_settings_path=Path(td) / "control-center.json")
+            srv = PrivacyProxyServer(cfg)
+            srv.start()
+            try:
+                address = "http://100.64.99.88"
+                patch = {"local_chat_url": f"{address}:11434", "local_vision_url": f"{address}:1234", "tee_proxy_url": f"{address}:3301/v1", "searxng_url": f"{address}:8888"}
+                st, _, _ = _http_call(srv, "POST", "/v1/control/config", headers={"X-Privacy-Control-Token": srv.control_token}, body=json.dumps(patch).encode("utf-8"))
+                self.assertEqual(st, 200)
+                srv._state.last_model_health = {"local_chat": {"url": f"{address}:11434", "status": "offline", "models": []}}
+                for path in ("/", "/dashboard"):
+                    st, _, own = _http_call(srv, "GET", path)
+                    self.assertEqual((st, _page_payload(own.decode("utf-8"))["control_state"]["settings"]["local_chat_url"]), (200, patch["local_chat_url"]))
+                    for headers in ({"Tailscale-Funnel-Request": "?1"}, {"X-Forwarded-For": "203.0.113.5"}):
+                        st, _, public = _http_call(srv, "GET", path, headers=headers)
+                        self.assertEqual(st, 200)
+                        self.assertNotIn("100.64.99.88", public.decode("utf-8"))
+                        self.assertNotIn(".ts.net", json.dumps(_page_payload(public.decode("utf-8"))))
+            finally:
+                srv.shutdown()
 
     def test_cli_dashboard_demo_and_ledger_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:

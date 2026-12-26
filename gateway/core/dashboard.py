@@ -23,10 +23,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import importlib.metadata
+import ipaddress
 import json
 import os
 import re
 import stat
+import urllib.parse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1129,6 +1132,7 @@ _SYNTHETIC_DEMO_GROUPS: Mapping[str, str] = {
 
 
 # The same public default as in `control_center`, which this module does not import (a test compares them).
+# The page gets this list in its data, so the script holds no second copy.
 DEFAULT_DESKTOP_BLOCKED_APPS = (
     "Bitwarden",
     "1Password",
@@ -1388,8 +1392,38 @@ def build_synthetic_demo_lists() -> dict[str, Any]:
     }
 
 
+# A web address inside a sentence, without the bracket or the full stop that follows it.
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>()]*[^\s\"'<>().,;:!?]", re.IGNORECASE)
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True only for a plain HTTP(S) address on this computer (no userinfo, query or fragment)."""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url) or any(ch in url for ch in "@?#\\"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").rstrip(".")
+        _ = parsed.port
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if host == "localhost":
+            return True
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def _sanitize_exported_text(value: str, key_name: str) -> str:
+    """Hide every address that is not on this computer, so a shared copy never shows your private network."""
+    key = key_name.strip().lower()
+    if key == "url" or key.endswith("_url"):
+        return value if _is_loopback_url(value) else ""
+    return _URL_IN_TEXT_RE.sub(lambda m: m[0] if _is_loopback_url(m[0]) else "hidden address", value)
+
+
 def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
-    """Recursively strip tokens, custom_strip_terms, file labels/reasons, and raw shield originals for shareable exports."""
+    """Recursively strip tokens, custom_strip_terms, file labels/reasons, private addresses, and raw shield originals for shareable exports."""
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for raw_k, raw_v in value.items():
@@ -1435,6 +1469,8 @@ def _sanitize_exported_value(value: Any, *, key_name: str = "") -> Any:
         return [_sanitize_exported_value(item, key_name=key_name) for item in value]
     if isinstance(value, tuple):
         return [_sanitize_exported_value(item, key_name=key_name) for item in value]
+    if isinstance(value, str):
+        return _sanitize_exported_text(value, key_name)
     return value
 
 
@@ -1444,7 +1480,27 @@ def _sanitize_exported_control_state(raw_state: Mapping[str, Any]) -> dict[str, 
 
 
 # A link to the thread in your own agent app. The page checks the address again before it makes a link.
-_THREAD_URL_RE = re.compile(r"(?:https?|t3-thread)://[^\s\x00-\x1f\x7f]{1,480}")
+_THREAD_URL_RE = re.compile(r"(?:https?|t3-thread)://[^\s\x00-\x1f\x7f-\x9f\"'<>@]{1,480}")
+
+# The project page ends up in a link and in shell commands that you copy, so only plain characters are allowed.
+_REPO_URL_RE = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?(?:/[A-Za-z0-9._~-]+)*/?")
+
+
+def _resolve_repo_url() -> str:
+    """Return the project page from the installed package metadata, or `""` for a checkout that is not installed."""
+    try:
+        entries = importlib.metadata.metadata("ai-privacy-kit").get_all("Project-URL") or ()
+    except Exception:
+        return ""
+    found: dict[str, str] = {}
+    for entry in entries:
+        label, _, url = str(entry).partition(",")
+        found.setdefault(label.strip().lower(), url.strip(" "))
+    for label in ("repository", "homepage"):
+        url = found.get(label, "")
+        if _REPO_URL_RE.fullmatch(url):
+            return url.rstrip("/")
+    return ""
 
 
 def _normalize_shield_events(raw: Any) -> list[dict[str, Any]] | None:
@@ -1815,8 +1871,6 @@ _DASHBOARD_JS = r"""
   "use strict";
   var ICONS = {"sun":"M12 8a4 4 0 100 8 4 4 0 000-8zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4","moon":"M20 14.5A8.5 8.5 0 019.5 4 8.5 8.5 0 1020 14.5z","shield":"M12 3l7.5 3v5.5c0 4.6-3.2 8-7.5 9.5-4.3-1.5-7.5-4.9-7.5-9.5V6zM8.8 12l2.2 2.2 4.2-4.4","folder":"M3 18.5V6a1.5 1.5 0 011.5-1.5H9l2.2 2.5h8.3A1.5 1.5 0 0121 8.5v10a1.5 1.5 0 01-1.5 1.5h-15A1.5 1.5 0 013 18.5z","mirror":"M5 4h7a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-7a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM17.5 7H19a2 2 0 012 2v9a2 2 0 01-2 2h-7M6.5 9h4M6.5 13h4","plug":"M9 3v5M15 3v5M6 8h12v3a6 6 0 01-12 0zM12 17v4","loop":"M20 11.5A8 8 0 006 6.6L3.5 9M3.5 4v5h5M4 12.5a8 8 0 0014 4.9l2.5-2.4M20.5 20v-5h-5","lock":"M7 11h10a2 2 0 0 1 2 2v5.5a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-5.5a2 2 0 0 1 2 -2zM8 11V7.5a4 4 0 018 0V11M12 15v2","user":"M8 8a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M4.5 20.5a7.5 7.5 0 0115 0","box":"M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9","table":"M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM3 9.5h18M3 14.5h18M9.5 4.5v15","term":"M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM7 9.5l3 2.7-3 2.8M12.5 15.5H17","image":"M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2zM6.8 9.5a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0M4 17.5l5-4.5 3 2.5 4-4 4.5 4","find":"M4 10.5a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0M15.5 15.5L21 21","web":"M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2zM3 9h18M6.5 6.5h.01M9.5 6.5h.01","desk":"M5 4h14a2 2 0 0 1 2 2v8.5a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-8.5a2 2 0 0 1 2 -2zM8.5 20.5h7M12 16.5v4M10 7.5l5 2.5-2.2.8-.8 2.2z","chip":"M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2zM10 10h4v4h-4zM9.5 3v3M14.5 3v3M9.5 18v3M14.5 18v3M3 9.5h3M3 14.5h3M18 9.5h3M18 14.5h3","cloud":"M7 18.5a4.5 4.5 0 01-.5-9 6 6 0 0111.5 1.2 4 4 0 01-.5 7.8z","stop":"M8.3 3h7.4L21 8.3v7.4L15.7 21H8.3L3 15.7V8.3zM9 9l6 6M15 9l-6 6","note":"M6 3h8l5 5v11.5a1.5 1.5 0 01-1.5 1.5h-11.5A1.5 1.5 0 014.5 19.5v-15A1.5 1.5 0 016 3zM14 3v5h5M8 13h8M8 17h5","check":"M5 12.5l4.5 4.5L19 7.5","close":"M6 6l12 12M18 6L6 18","right":"M9 5l7 7-7 7","plus":"M12 5v14M5 12h14","warn":"M12 4l9 15.5H3zM12 10v4M12 16.8v.01","sparkle":"M11 3.5l1.9 5.6 5.6 1.9-5.6 1.9L11 18.5l-1.9-5.6L3.5 11l5.6-1.9zM18.5 15.5v5M16 18h5","tee":"M12 3l7.5 3v5.5c0 4.6-3.2 8-7.5 9.5-4.3-1.5-7.5-4.9-7.5-9.5V6zM9 11.5h6v4.2H9zM10.2 11.5V10a1.8 1.8 0 013.6 0v1.5","filelock":"M18.5 9V8L13.5 3H6A1.5 1.5 0 004.5 4.5v15A1.5 1.5 0 006 21h4M13.5 3v5h5M13.5 14.5h6a1 1 0 011 1V20a1 1 0 01-1 1h-6a1 1 0 01-1-1v-4.5a1 1 0 011-1zM14.5 14.5V13a2 2 0 014 0v1.5","act":"M3.5 6a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M3.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M15.5 9a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M6 8.5v7M18 11.5c0 3.5-6 2-10.5 4.5","gate":"M4 21V7l8-4 8 4v14M4 11h16M9 21v-6h6v6","chat":"M4 5h16a1.5 1.5 0 011.5 1.5v9A1.5 1.5 0 0120 17h-8l-4.5 4v-4H4a1.5 1.5 0 01-1.5-1.5v-9A1.5 1.5 0 014 5zM7.5 9.5h9M7.5 12.5h5.5","branch":"M4.5 5.5a2.2 2.2 0 1 0 4.400 0a2.2 2.2 0 1 0 -4.400 0M4.5 18.500a2.2 2.2 0 1 0 4.400 0a2.2 2.2 0 1 0 -4.400 0M15.100 7.500a2.2 2.2 0 1 0 4.400 0a2.2 2.2 0 1 0 -4.400 0M6.700 7.700v8.600M17.300 9.700c0 3.800-4 4.300-8.200 6.800"};
   var MARKS = {"gemma":["","M12 1.8c.7 6 4.2 9.5 10.2 10.2-6 .7-9.5 4.2-10.2 10.2-.7-6-4.2-9.5-10.2-10.2 6-.7 9.5-4.2 10.2-10.2z"],"qwen":["M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9zM4.2 7.5h11.7M19.8 7.5l-5.85 10.13M12 21L6.15 10.87",""],"gliner":["M7.5 4.5H4v15h3.5M16.5 4.5H20v15h-3.5","M8.5 9.3h7a.8.8 0 01.8.8v3.8a.8.8 0 01-.8.8h-7a.8.8 0 01-.8-.8v-3.8a.8.8 0 01.8-.8z"],"holo":["M12 3a9 9 0 100 18 9 9 0 000-18zM9 8v8M15 8v8M9 12h6",""],"opencode":["M5.5 3.5h13v17h-13z","M9 9.5h6v7.5H9z"],"macos":["M12 3a9 9 0 100 18 9 9 0 000-18zM7.6 10.1c2.9.8 5.9.8 8.8 0M12 10.7v3.1M12 13.8l-1.9 3.9M12 13.8l1.9 3.9","M12 6.1a1.3 1.3 0 100 2.6 1.3 1.3 0 000-2.6z"]};
-  var REPO = "https://github.com/edwindoit/ai-privacy-kit";
-  var AGENT_PROMPT = "Read `" + REPO + "/blob/main/llms-install.md` first and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from `" + REPO + "`, run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and stop for my approval before onboarding folders, installing the background service, or editing any agent config.";
 
   // ---- Data in this page. A live page also has a control token; without it this is a preview and nothing is sent. ----
   function byId(id) { return document.getElementById(id); }
@@ -1824,6 +1878,8 @@ _DASHBOARD_JS = r"""
   function has(obj, key) { return Object.prototype.hasOwnProperty.call(obj || {}, key); }
   function obj(x) { return x && typeof x === "object" && !Array.isArray(x) ? x : {}; }
   function list(x) { return Array.isArray(x) ? x : []; }
+  // Looks up a value from the gateway in a fixed list of words, so a name like `toString` finds nothing.
+  function lookup(map, key, other) { return has(map, key) ? map[key] : other; }
   function num(x) { return Math.max(0, Math.floor(Number(x) || 0)); }
 
   var D = {};
@@ -1834,6 +1890,10 @@ _DASHBOARD_JS = r"""
   var LIVE = Boolean(TOKEN && D.control_api_base);
   var C = obj(D.control_state);
   C.settings = obj(C.settings); C.capabilities = obj(C.capabilities); C.model_health = obj(C.model_health);
+
+  // The project page comes from the installed package. A checkout that is not installed has none, so the text then stays general.
+  var REPO = /^https:/.test(safeUrl(D.repo_url)) ? safeUrl(D.repo_url).replace(/\/$/, "") : "";
+  var AGENT_PROMPT = "Read `" + (REPO ? REPO + "/blob/main/llms-install.md` first" : "llms-install.md` in the `ai-privacy-kit` folder first") + " and follow its strict rules. Install `ai-privacy-kit[recommended]` directly from " + (REPO ? "`" + REPO + "`" : "that folder") + ", run `privacy-kit setup --yes --no-open --no-service` (or `privacy-kit init --yes` followed by `privacy-kit doctor && privacy-kit selftest`), summarize the pass/fail results, and stop for my approval before onboarding folders, installing the background service, or editing any agent config.";
 
   function cfg(key) { return C.settings[key]; }
   function terms(key) { return list(C.settings[key]).filter(function (x) { return typeof x === "string"; }); }
@@ -1962,7 +2022,9 @@ _DASHBOARD_JS = r"""
   }
 
   // ---- Guided setup: one short step for every part that can be missing ----
-  var GIT = " @ git+" + REPO + '.git"';
+  // Without a project page, the command installs your local copy. It never falls back to a package with the same name on a public index.
+  function installCmd(tool, extras) { return tool + (REPO ? ' "ai-privacy-kit[' + extras + "] @ git+" + REPO + '.git"' : ' "./ai-privacy-kit[' + extras + ']"'); }
+  var INSTALL_AT = REPO ? "" : " Run it in the folder that holds `ai-privacy-kit`.";
   var LOCAL_APPS = [["Ollama", "http://127.0.0.1:11434"], ["LM Studio", "http://127.0.0.1:1234"], ["llama-server / MLX", "http://127.0.0.1:8080"]];
   function field(name, label, value, ph, cls) { return "<label" + (cls ? ' class="' + cls + '"' : "") + ">" + escHtml(label) + '<input class="line-in" type="text" name="' + name + '" value="' + escHtml(value || "") + '" placeholder="' + escHtml(ph || "") + '" autocomplete="off" spellcheck="false"></label>'; }
   function endpointForm(kind) {
@@ -1973,8 +2035,8 @@ _DASHBOARD_JS = r"""
   }
   function recheck(id, label) { return '<button type="button" class="btn-primary end"' + act("recheck", id) + (U.busy.caps ? " disabled" : "") + ">" + (U.busy.caps ? "Checking\u2026" : label || "Check again") + "</button>"; }
   var GUIDES = {
-    newmean: function () { return ["Install newmean-pii", "One small download (11 MB). It runs on this Mac. Use one of these commands, then restart Privacy Shield.", cmdBox('uv tool install "ai-privacy-kit[recommended]' + GIT) + cmdBox('pip install "ai-privacy-kit[recommended]' + GIT) + recheck("newmean")]; },
-    gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, on this Mac. Run this, then restart Privacy Shield.", cmdBox('uv tool install "ai-privacy-kit[recommended,gliner]' + GIT) + recheck("gliner")]; },
+    newmean: function () { return ["Install newmean-pii", "One small download (11 MB). It runs on this Mac. Use one of these commands, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended")) + cmdBox(installCmd("pip install", "recommended")) + recheck("newmean")]; },
+    gliner: function () { return ["Install GLiNER", "Optional, about 1 GB. It learns new names from your notes, on this Mac. Run this, then restart Privacy Shield." + INSTALL_AT, cmdBox(installCmd("uv tool install", "recommended,gliner")) + recheck("gliner")]; },
     chat: function () { return ["Local AI model", "Reads private files on this Mac, and scans edits before you apply them.", endpointForm("chat")]; },
     vision: function () { return ["Local vision model", "Looks at images, screenshots, websites, and apps on this Mac.", endpointForm("vision")]; },
     browser: function () { return ["Browser driver", "Opens websites in a separate browser on this Mac. Run this, then check again.", cmdBox(cap("browser_driver").install_command || "npm install -g playwright && playwright install chromium") + recheck("browser")]; },
@@ -2106,21 +2168,21 @@ _DASHBOARD_JS = r"""
 
   // ---- Safe Tools: five rows with the same shape ----
   var TOOLS_WHY = "Inside the sandbox, your AI cannot use your regular internet or MCP tools\u2014those could leak your files or cookies. Pick which privacy-checked replacements to give it instead.";
-  function imageOn() { return cfg("enable_ocr_fallback") === true || Boolean(cfg("local_vision_url")); }
   var TOOLS = [
     { k: "web", ico: "find", t: "Public Web Search", set: "web_search_policy_mode", opts: [["off", "Off", "off"], ["confirm_first", "Ask each time", "ask"], ["auto_minimize", "Auto"]], pills: [], needs: [], keeps: "web search" },
-    { k: "image", ico: "image", t: "Image & Screenshot Reader", set: "image", opts: ONOFF, pills: ["vision"], needs: [], keeps: "image reading" },
+    { k: "image", ico: "image", t: "Image & Screenshot Reader", set: "enable_ocr_fallback", opts: ONOFF, pills: ["vision"], needs: [], keeps: "image reading" },
     { k: "sheets", ico: "table", t: "Safe Spreadsheets & Tables", set: "sandbox_prefer_deterministic_tables", opts: ONOFF, pills: [], needs: [], keeps: "spreadsheets" },
     { k: "browser", ico: "web", t: "Browser Control", set: "browser_interaction_mode", opts: [["off", "Off", "off"], ["read_only", "View only"], ["interactive_confirm", "Click, ask first", "ask"]], pills: ["browser", "eyes"], needs: ["browser", "vision"] },
     { k: "desktop", ico: "desk", t: "Desktop Control", set: "desktop_control_mode", opts: [["off", "Off", "off"], ["inspect", "View only"], ["interactive_confirm", "Use, ask first", "ask"]], pills: ["vision", "perm"], needs: ["perm", "vision"] }
   ];
-  function toolNow(t) { return t.k === "image" ? (imageOn() ? "on" : "off") : t.k === "sheets" ? (cfg(t.set) !== false ? "on" : "off") : cfg(t.set) || "off"; }
+  function toolNow(t) { return t.k === "image" ? (cfg(t.set) === true ? "on" : "off") : t.k === "sheets" ? (cfg(t.set) !== false ? "on" : "off") : cfg(t.set) || "off"; }
   function toolsOn() { return TOOLS.filter(function (t) { return toolNow(t) !== "off"; }); }
   function missing(t) { return toolNow(t) === "off" ? [] : t.needs.filter(function (n) { return !ready(n); }); }
   function toolText(t) {
     var now = toolNow(t);
     if (t.k === "web") return "Searches and reads public pages logged-out, with no cookies or accounts. " + (now === "off" ? "Now off." : now === "confirm_first" ? "You see each cleaned query and approve it first." : "Private details leave each query first, then the search runs.");
-    if (t.k === "image") return "Reads text from images and screenshots on this Mac, before anything reaches cloud AI." + (now === "on" && !ready("vision") ? " Offline text recognition works now. The vision model also understands pictures." : "");
+    // The switch is only for offline text recognition (OCR). The vision model has its own status and setup next to it.
+    if (t.k === "image") return "Reads images and screenshots on this Mac, before anything reaches cloud AI. " + (now === "on" ? ready("vision") ? "The vision model reads them, and offline text recognition (OCR) is the backup." : "Offline text recognition (OCR) works now. The vision model also understands pictures." : "Offline text recognition (OCR) is off. " + (ready("vision") ? "The vision model still reads images." : "Images are read only when the vision model runs."));
     if (t.k === "sheets") return "Runs SQL on this Mac for CSV, Excel, and tables. Cloud AI sees only column structure and synthetic sample rows.";
     if (t.k === "browser") return "Lets your local model view or click websites.";
     return "Lets your local model view or use the Mac apps you allow.";
@@ -2132,7 +2194,7 @@ _DASHBOARD_JS = r"""
   function stage3() {
     return '<p class="lead">' + escHtml(TOOLS_WHY) + "</p>" + (cfg("lockdown") === true ? note("ask", "lock", "Lock all prompts is on, so web, browser, and desktop tools stay off. You can change that in Advanced.") : "") + TOOLS.map(function (t) {
       var where = "s3-" + t.k, now = toolNow(t), opts = now === "interactive_auto" ? t.opts.concat([["interactive_auto", "Automatic", "ask"]]) : t.opts;
-      return '<div class="tool' + (now === "off" ? " off" : "") + '" data-tool="' + t.k + '"><span class="tool-i">' + ic(t.ico) + '</span><div><div class="tool-h"><h3>' + escHtml(t.t) + '</h3></div><div class="d">' + escHtml(toolText(t)) + "</div></div>" + seg(t.t, "set:" + t.set, now, opts) +
+      return '<div class="tool' + (now === "off" ? " off" : "") + '" data-tool="' + t.k + '"><span class="tool-i">' + ic(t.ico) + '</span><div><div class="tool-h"><h3>' + escHtml(t.t) + '</h3></div><div class="d">' + escHtml(toolText(t)) + "</div>" + errorOf(t.set) + "</div>" + seg(t.t, "set:" + t.set, now, opts) +
         (t.pills.length ? '<div class="tool-x"><div class="tool-p">' + t.pills.map(function (p) { return pill(p, where); }).join("") + "</div>" + ["vision", "browser", "perm"].map(function (g) { return guide(g, where); }).join("") + (RULES[t.k] ? '<div class="rule">' + ic("shield") + "<span><b>Safety rule:</b> " + RULES[t.k] + "</span></div>" : "") + "</div>" : "") + "</div>";
     }).join("");
   }
@@ -2188,9 +2250,9 @@ _DASHBOARD_JS = r"""
     }
     var on = folders.items.map(function (m) { return m.project_id; }), dirs = !on.length ? "no folders yet" : on.length > 2 ? on[0] + ", + " + (on.length - 1) + " more" : on.join(", ");
     var ok = privReady(), tee = privMode() === "tee" && ok, lane = route(), words = terms("custom_strip_terms").length, edits = cfg("sandbox_allow_edits") !== false;
-    var modes = { off: "off", read_only: "view only", inspect: "view only", interactive_confirm: "ask first", interactive_auto: "automatic" }, web = { off: "off", confirm_first: "ask each time", auto_minimize: "auto" }[toolNow(TOOLS[0])] || "off";
+    var modes = { off: "off", read_only: "view only", inspect: "view only", interactive_confirm: "ask first", interactive_auto: "automatic" }, web = lookup({ off: "off", confirm_first: "ask each time", auto_minimize: "auto" }, toolNow(TOOLS[0]), "off");
     var where = !ok ? "Wait on this Mac" : tee ? "Private Cloud AI" : "Local AI only", masked = !autoMask() ? "names plain" : finds() ? "names masked" : "labeled names masked";
-    function hand(i) { var m = missing(TOOLS[i])[0]; return !m ? modes[toolNow(TOOLS[i])] || "off" : m === "perm" ? "needs OK" : "needs setup"; }
+    function hand(i) { var m = missing(TOOLS[i])[0]; return !m ? lookup(modes, toolNow(TOOLS[i]), "off") : m === "perm" ? "needs OK" : "needs setup"; }
     var waiting = toolsOn().filter(function (t) { return missing(t).length; }).length, count = toolsOn().length;
     var P = [29, 128, 186, 42], small = [20, 598, 186, 54], right = [214, 598, 186, 54], wide = [20, 598, 380, 54], out, wires = "", head = "Secrets blocked \u00b7 " + masked + " \u00b7 " + words + " on list";
     if (lane === "local") out = B(tee ? right : wide, "cloud", tee ? "Regular cloud AI: off" : "Cloud AI: off", ["prompts stay on this Mac"], 0, "dim");
@@ -2290,7 +2352,7 @@ _DASHBOARD_JS = r"""
   // Without the gateway log, each event in this page counts as its own thread.
   function fromPage() {
     var shields = list(D.shield_events).map(function (e) {
-      var perm = {}, rev = {}; list(e.hidden_items).forEach(function (i) { var m = i.action === "stripped" ? perm : rev; m[i.label] = num(m[i.label]) + 1; });
+      var perm = {}, rev = {}; list(e.hidden_items).forEach(function (i) { if (!i || typeof i !== "object") return; var m = i.action === "stripped" ? perm : rev; m[i.label] = num(m[i.label]) + 1; });
       return { thread_key: e.event_id, label: e.summary, last_at: e.timestamp, permanently_removed: perm, reversibly_masked: rev, kept_local_turns: num(e.bytes_outbound) ? 0 : 1, products: [e.product], images_processed_local: e.images_processed_local, tool_calls: list(e.tool_calls), hidden: list(e.hidden_items), thread_url: e.thread_url };
     });
     return shields.concat(list(obj(D.analytics).recent_events).map(function (e) {
@@ -2338,7 +2400,7 @@ _DASHBOARD_JS = r"""
   function hiddenOf(t) {
     var items = list(t.hidden), seen = Object.create(null);
     list(t.events).forEach(function (e) { items = items.concat(list(e.hidden_items)); });
-    return items.filter(function (i) { var k = i.label + "|" + i.placeholder; if (seen[k]) return false; seen[k] = true; return true; }).slice(0, 30);
+    return items.filter(function (i) { if (!i || typeof i !== "object") return false; var k = i.label + "|" + i.placeholder; if (seen[k]) return false; seen[k] = true; return true; }).slice(0, 30);
   }
   function threadLink(t) { return [t.thread_url, t.url].concat(list(t.events).map(function (e) { return e.thread_url; })).map(safeUrl).filter(Boolean)[0] || ""; }
   function activity() {
@@ -2359,11 +2421,11 @@ _DASHBOARD_JS = r"""
 
   // ---- Advanced ----
   var CORE_APPS = ["Bitwarden", "1Password", "Keychain Access", "Passwords", "Terminal", "System Settings"];
-  var DEFAULT_APPS = ["Bitwarden", "1Password", "Keychain Access", "Passwords", "Terminal", "Finder", "System Settings", "Obsidian"];
+  var DEFAULT_APPS = list(D.default_desktop_blocked_apps).length ? D.default_desktop_blocked_apps : CORE_APPS;
   function same(a, b) { return String(a).toLowerCase() === String(b).toLowerCase(); }
   function permanent(app) { return DEFAULT_APPS.concat(list(C.sensitive_system_apps_blocklist)).some(function (a) { return same(a, app); }); }
   function comms() {
-    var flags = ["comms", "comms_connector", "omnilord", "personal_chats"].filter(function (k) { return has(C.capabilities, k); });
+    var flags = ["comms", "comms_connector", "personal_chats"].filter(function (k) { return has(C.capabilities, k); });
     if (flags.length) return flags.some(function (k) { var v = C.capabilities[k]; return v === true || obj(v).available === true || obj(v).installed === true; });
     return has(C.settings, "comms_personal_mode");
   }
@@ -2381,11 +2443,11 @@ _DASHBOARD_JS = r"""
       '<div class="row"><div class="full"><div class="lists">' + wordList("Blocked websites", "browser_blocked_domains", "Add a website", "stop", ["Your AI never opens these websites, in any mode.", "Links to these sites fail, also when you ask for them."]) + wordList("Allowed websites", "browser_allowed_domains", "Add a website", "plain", ["`Ask first` opens these without a question. `Allowlist only` opens nothing else.", "Your AI can open every page on a site you add."]) + wordList("Allowed apps", "desktop_allowed_apps", "Add an app", "plain", ["`Ask first` uses these without a question. `Allowlist only` uses nothing else. You cannot add a sensitive app.", "Your local model can see everything in the window of an app you add."]) + "</div></div></div></div>";
   }
   function encryptRow() {
-    var sec = cap("pseudonym_security"), on = cfg("encrypt_pseudonym_maps") === true, plainMaps = folders.items.filter(function (m) { return m.encrypted === false; }).length, can = sec.encryption_available === true, store = { macos_keychain: "macOS Keychain", secret_tool: "secret-tool", linux_secret_tool: "secret-tool" }[sec.keystore_backend] || "system keychain";
+    var sec = cap("pseudonym_security"), on = cfg("encrypt_pseudonym_maps") === true, plainMaps = folders.items.filter(function (m) { return m.encrypted === false; }).length, can = sec.encryption_available === true, store = lookup({ macos_keychain: "macOS Keychain", secret_tool: "secret-tool", linux_secret_tool: "secret-tool" }, sec.keystore_backend, "system keychain");
     return row({ id: "adv-encrypt", ico: "lock", cls: "stackable", t: "Encrypt saved maps (AES-256-GCM)", tip: ["The maps turn stand-ins back into your real names. Encryption turns on automatically with `ai-privacy-kit[recommended]`: the key goes to macOS Keychain, or to `secret-tool` on Linux. You do nothing extra.", "Without the key in your keychain, the maps cannot be read. Then you sync the folders again."],
-      d: on && !plainMaps ? "On. The key stays in your " + store + "." : can ? on ? plural(plainMaps, "folder still has", "folders still have") + " an unencrypted map." : "Off. The maps are readable for anyone who can read your files." : "Not available yet. Install `ai-privacy-kit[recommended]`.",
+      d: on && !plainMaps ? "On. The key stays in your " + store + "." : can ? on ? plural(plainMaps, "folder still has", "folders still have") + " an unencrypted map." : "Off. The maps are readable for anyone who can read your files." : "Not available yet. Install `ai-privacy-kit[recommended]`." + INSTALL_AT,
       ctl: on && !plainMaps ? '<span class="need-s">' + badge("good", "Encrypted", "lock") + '<button type="button" class="link-btn"' + act("encrypt", "off") + (U.busy.encrypt ? " disabled" : "") + ">Turn off</button></span>" : can ? '<button type="button" class="btn-primary"' + act("encrypt", "on") + (U.busy.encrypt ? " disabled" : "") + ">" + (U.busy.encrypt ? "Encrypting\u2026" : "Encrypt now") + "</button>" : badge("ask", "Not encrypted"),
-      full: errorOf("encrypt") + (can || on ? "" : '<div class="cmds gap">' + cmdBox('uv tool install "ai-privacy-kit[recommended]' + GIT) + "</div>") });
+      full: errorOf("encrypt") + (can || on ? "" : '<div class="cmds gap">' + cmdBox(installCmd("uv tool install", "recommended")) + "</div>") });
   }
   function choose(name, label, value, opts) { return "<label>" + label + '<select class="line-in" name="' + name + '">' + opts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === value ? " selected" : "") + ">" + o[1] + "</option>"; }).join("") + "</select></label>"; }
   function endpointsCard() {
@@ -2398,7 +2460,7 @@ _DASHBOARD_JS = r"""
   function diag(id, ico, title, d, tip) {
     var r = diags[id], busy = U.busy[id], cmd = "privacy-kit " + id, done = U.copied === cmd, fails = r ? num(r.failed) : 0, warns = r ? num(r.warn) : 0;
     return '<section class="dg" aria-labelledby="diag-' + id + '"><div class="dg-h">' + ic(ico) + '<h3 id="diag-' + id + '">' + title + "</h3>" + info("diag-" + id, title, tip) + '<span role="status">' + (busy ? badge("off", "Running\u2026") : r ? badge(fails ? "warn" : warns ? "ask" : "good", fails ? plural(fails, "check", "checks") + " failed" : num(r.passed) + " passed" + (warns ? ", " + plural(warns, "warning", "warnings") : ""), fails ? "close" : "check") : badge("off", "Not run yet")) + '</span></div><div class="d">' + d + '</div><div class="dg-a"><button type="button" class="btn-primary"' + act("diag", id) + (busy ? " disabled" : "") + ">" + (busy ? "Running\u2026" : "Run now") + '</button><button type="button" class="btn"' + act("copy", cmd) + ' title="' + cmd + '">' + (done ? ic("check") + "Copied" : "Copy command") + "</button></div>" + (busy ? '<div class="bar"><i></i></div>' : "") + errorOf(id) +
-      (r ? "<details" + (fails ? " open" : "") + "><summary>" + ic("right", "ch") + "Show the checks</summary>" + '<ul class="checks">' + list(r.checks).map(function (c) { var k = has(CHECKS, c.status) ? CHECKS[c.status] : CHECKS.info; return '<li class="' + k[1] + '">' + ic(k[0]) + "<span>" + escHtml(plain(c.summary || c.id)) + "</span></li>"; }).join("") + "</ul></details>" : "") + "</section>";
+      (r ? "<details" + (fails ? " open" : "") + "><summary>" + ic("right", "ch") + "Show the checks</summary>" + '<ul class="checks">' + list(r.checks).map(function (c) { var k = lookup(CHECKS, c.status, CHECKS.info); return '<li class="' + k[1] + '">' + ic(k[0]) + "<span>" + escHtml(plain(c.summary || c.id)) + "</span></li>"; }).join("") + "</ul></details>" : "") + "</section>";
   }
   function bugCard() {
     var b = U.bug, issue = b ? link(b.url, "Open GitHub Issue \u2197", "btn") : "";
@@ -2422,10 +2484,10 @@ _DASHBOARD_JS = r"""
       pick({ k: "sandbox_git_mode", ico: "branch", t: "Git inside sandbox", d: cfg("sandbox_git_mode") === "disabled" ? "Your AI cannot propose commits or pushes." : "Your AI can propose a commit or push. It happens only after your OK.", tip: ["A commit or push never happens without your approval.", "`Off` is the strictest, but you do all Git work yourself."], opts: [["disabled", "Off", "off"], ["ask", "Ask each time", "ask"]] }) + "</div>" +
       '<h3 class="sub-head">Tools and saved data</h3><div class="card">' +
       pick({ k: "image_policy_mode", ico: "image", t: "Image cloud fallback", d: cfg("image_policy_mode") === "ask" ? "If this Mac cannot read an image, you decide for that one image." : "If this Mac cannot read an image, it stops there.", tip: ["Images are always read on this Mac first. `Ask` lets you approve one image for cloud AI when that fails.", "An image that you approve goes to cloud AI as it is, without masking."], opts: [["local_only", "Local only"], ["ask", "Ask before cloud", "ask"]] }) +
-      (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: { off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked on this Mac first.", on_demand: "It searches when needed. Names are masked on this Mac first." }[cfg("comms_personal_mode")] || "", tip: ["Needs a chat connector on this Mac, such as Omnilord. Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
+      (comms() ? pick({ k: "comms_personal_mode", ico: "chat", t: "Personal Chats", d: lookup({ off: "Your AI cannot search your personal chats.", ask_first: "It asks you before each lookup. Names are masked on this Mac first.", on_demand: "It searches when needed. Names are masked on this Mac first." }, cfg("comms_personal_mode"), ""), tip: ["Needs a local chat connector on this Mac. Your AI gets masked results, not the original messages.", "`Allow` is faster, but masked parts of your chats can reach cloud AI without a question."], opts: [["off", "Off", "off"], ["ask_first", "Ask each time", "ask"], ["on_demand", "Allow (masked)"]] }) : "") +
       flip({ k: "schema_exec_alias_columns", ico: "table", t: "Safe Spreadsheets column aliasing", d: "Cloud AI sees `col_1`, `col_2` instead of your real column names.", tip: ["Hides column names that say too much, such as a diagnosis or a client name.", "Your AI understands the table less well, so an answer can need a second try."] }) +
       encryptRow() + "</div>" + '<div class="gap">' + endpointsCard() + "</div>" +
-      note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") + "</span></div>") +
+      note("", "plug", "Do you want to connect your own script or API?").replace("</span></div>", " " + (REPO ? link(REPO + "/blob/main/docs/custom-tools.md", "Adding your own safe tools \u2197") : rich("See `docs/custom-tools.md` in your `ai-privacy-kit` folder.")) + "</span></div>") +
       '<h3 class="sub-head">Diagnostics</h3><div class="card">' +
       diag("selftest", "shield", "Self-test", "Does a test secret get out?", ["Sends made-up secrets through the shield and looks for them on the other side (Wall 2).", "It uses only test data. It takes a few seconds."]) +
       diag("doctor", "box", "Doctor", "Can anything break out of the sandbox?", ["Tries to escape from the sandbox in many ways, and checks your setup (Wall 3).", "It starts real sandbox processes, so it can take up to a minute."]) + bugCard() + "</div></div>";
@@ -2556,10 +2618,15 @@ _DASHBOARD_JS = r"""
     var job = queue.then(function () { return LIVE ? request(BASE + "/settings", patch) : pretend(patch); }).then(function (state) {
       end(); absorb(state); if (text) toast(text); render(); return true;
     }, function (e) {
-      end(); settle(); if (slot) U.errors[slot] = e.message.split(slot).join("this list"); else toast("Not saved. " + e.message); render(); return false;
+      end(); settle(); if (slot) U.errors[slot] = e.message; else toast("Not saved. " + e.message); render(); return false;
     });
     queue = job;
     return job;
+  }
+  // The gateway names a list by its setting. In an error under that list, "this list" is clearer.
+  function saveList(key, items) {
+    var patch = {}; patch[key] = items;
+    return save(patch, "", key).then(function (ok) { if (!ok && U.errors[key]) { U.errors[key] = U.errors[key].split(key).join("this list"); render(); } return ok; });
   }
   // Runs one longer action: shows it is busy, then its result or its error in the same place.
   function run(busy, slot, call, then) {
@@ -2628,11 +2695,12 @@ _DASHBOARD_JS = r"""
       });
     });
   }
+  function teeCheck(r) { return list(r.checks).filter(function (c) { return obj(c).id === "tee-proxy-reachability"; })[0]; }
   function diagnose(id) {
     var demo = { ok: true, passed: id === "doctor" ? 14 : 8, failed: 0, checks: [{ status: "pass", summary: "Example result. Run this in your own Privacy Shield for a real check." }] };
     return run(id, id, LIVE ? function () { return request(DIAG + "/" + id, {}); } : preview(demo), function (r) {
       diags[id] = r;
-      var tee = list(r.checks).filter(function (c) { return c.id === "tee-proxy-reachability"; })[0];
+      var tee = teeCheck(r);
       if (tee || !LIVE) { U.tee = (tee && tee.status !== "pass" ? "down|" : "ok|") + teeKey(); if (LIVE) { kept("tee", U.tee); kept("tee-at", String(Date.now())); } }
     });
   }
@@ -2670,7 +2738,6 @@ _DASHBOARD_JS = r"""
   function setTheme(v) { document.documentElement.setAttribute("data-theme", v === "dark" ? "dark" : "light"); }
 
   // ---- Actions: every button names one of these in `data-act` ----
-  var DEFAULT_VISION = "http://127.0.0.1:8788", lastVision = "";
   var ACTS = {
     setup: openSetup, close: closeSetup,
     start: function () { closeSetup(); set({ tab: "config" }); toast(privReady() ? "Privacy Shield is ready" : "Privacy Shield is ready. Private files wait on this Mac until you connect a model."); },
@@ -2689,12 +2756,7 @@ _DASHBOARD_JS = r"""
     yes: function () { var f = onYes; byId("ask").close(); if (f) f(); }, no: function () { byId("ask").close(); },
 
     set: function (v, k) {
-      if (k === "image") {
-        if (cfg("local_vision_url")) lastVision = cfg("local_vision_url");
-        save(v === "on" ? { enable_ocr_fallback: true, local_vision_url: cfg("local_vision_url") || lastVision || DEFAULT_VISION } : { enable_ocr_fallback: false, local_vision_url: "" }).then(function (ok) { if (ok && v === "on") loadHealth(); });
-        return;
-      }
-      var patch = {}; patch[k] = k === "sandbox_prefer_deterministic_tables" ? v === "on" : v; save(patch, "", k);
+      var patch = {}; patch[k] = k === "sandbox_prefer_deterministic_tables" || k === "enable_ocr_fallback" ? v === "on" : v; save(patch, "", k);
     },
     num: function (v, k) { var patch = {}; patch[k] = Number(v); save(patch); },
     flip: function (k, x, node) { var patch = {}; patch[k] = node.getAttribute("aria-checked") !== "true"; save(patch, "", k); },
@@ -2721,6 +2783,8 @@ _DASHBOARD_JS = r"""
       delete U.errors.tee;
       diagnose("doctor").then(function (r) {
         if (!r) U.errors.tee = U.errors.doctor;
+        // Doctor looks at the proxy only when a setting uses it.
+        else if (LIVE && !teeCheck(r)) U.errors.tee = privMode() === "tee" ? "Doctor did not check the proxy. Check again, or run Doctor in Advanced to see why." : "Switch Private file handling to Private Cloud AI (TEE) first, then click Check connection.";
         else if (teeState()[0]) U.errors.tee = "The proxy does not answer yet. Start it, then check again.";
         render();
       });
@@ -2746,7 +2810,7 @@ _DASHBOARD_JS = r"""
       });
     },
     rm: function (word, key) {
-      function go() { var patch = {}; patch[key] = terms(key).filter(function (w) { return w !== word; }); save(patch, "", key); focusOn((U.modal ? "#setup" : "#app") + ' [data-form="list:' + key + '"] input'); }
+      function go() { saveList(key, terms(key).filter(function (w) { return w !== word; })); focusOn((U.modal ? "#setup" : "#app") + ' [data-form="list:' + key + '"] input'); }
       if (key !== "desktop_blocked_apps" || !CORE_APPS.some(function (a) { return same(a, word); })) { go(); return; }
       ask("Remove " + word + " from Always blocked?", "This app can show your passwords or control your Mac." + (permanent(word) ? " It is also on a permanent safety list, so your AI still cannot use it." : " Your AI could then see it.") + " We recommend that you keep it in this list.", "Remove " + word, go);
     },
@@ -2764,7 +2828,7 @@ _DASHBOARD_JS = r"""
     },
     diag: function (id) { diagnose(id); },
     bug: function () {
-      var demo = { markdown: "# Privacy Shield bug report (example)\n\n- Self-test: 8 passed\n- Doctor: 14 passed\n", github_issue_url: REPO + "/issues/new" };
+      var demo = { markdown: "# Privacy Shield bug report (example)\n\n- Self-test: 8 passed\n- Doctor: 14 passed\n", github_issue_url: REPO && REPO + "/issues/new" };
       run("bug", "bug", LIVE ? function () { return request(DIAG + "/bug-report", {}); } : preview(demo), function (r) { U.bug = { markdown: plain(r.markdown), url: r.github_issue_url }; copyText(U.bug.markdown, "report"); });
     }
   };
@@ -2774,8 +2838,8 @@ _DASHBOARD_JS = r"""
     list: function (f, key) {
       var input = f.elements.q, v = input.value.trim().replace(/\s+/g, " "); if (!v) { input.focus(); return; }
       if (terms(key).some(function (w) { return same(w, v); })) { input.value = ""; toast("Already in the list"); return; }
-      var patch = {}; patch[key] = terms(key).concat(v); input.value = "";
-      save(patch, "", key).then(function (ok) { if (!ok && !input.value) input.value = v; });
+      input.value = "";
+      saveList(key, terms(key).concat(v)).then(function (ok) { if (!ok && !input.value) input.value = v; });
     },
     folder: function (f) { var v = f.elements.q.value.trim(); if (v) addNewFolder(v, f.elements.q); else f.elements.q.focus(); },
     find: function (f, id) { loadFiles(id, files[id].show, f.elements.q.value.trim()); },
@@ -2812,7 +2876,7 @@ _DASHBOARD_JS = r"""
       if (U.adding) set({ adding: "" }); else if (U.guide) set({ guide: "" }); else if (U.prompt) set({ prompt: false }); else if (U.modal) { e.preventDefault(); closeSetup(); }
       return;
     }
-    var step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key], group = step && at.matches("[role=tab], [role=radio]") && at.closest("[role=tablist], [role=radiogroup]");
+    var step = lookup({ ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }, e.key, 0), group = step && at.matches("[role=tab], [role=radio]") && at.closest("[role=tablist], [role=radiogroup]");
     if (!group) return;
     e.preventDefault();
     var items = all("[role=tab], [role=radio]", group), next = items[(items.indexOf(at) + step + items.length) % items.length];
@@ -3121,6 +3185,8 @@ def render_dashboard_html(
         "control_state": eff_control_state,
         "shield_events": shown_shield_events,
         "is_demo": bool(is_demo),
+        "repo_url": _resolve_repo_url(),
+        "default_desktop_blocked_apps": list(DEFAULT_DESKTOP_BLOCKED_APPS),
     }
     if is_demo and not safe_ctrl_token:
         payload["demo_lists"] = build_synthetic_demo_lists()
