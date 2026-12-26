@@ -212,6 +212,47 @@ class FrontmatterAndSensitivityTests(unittest.TestCase):
                 self.assertEqual(lvl, SensitivityLevel.STRICT)
                 self.assertEqual(reason, expected_reason)
 
+    def test_pzp_epd_pgo_acronyms_alone_cannot_bypass_strict_while_b2b_health_it_stays_non_strict(self) -> None:
+        strict_cases = (
+            ("notes/afstemming-epd-pgo.md", "Afstemming met mijn arts over het EPD en PGO.", "clinical_terms"),
+            ("notes/overleg-epd-pgo-pzp.md", "Overleg met mijn arts over het EPD, PGO en PZP.", "clinical_terms"),
+            ("notes/pgo-epd-pzp-labs.md", "PGO en EPD tonen de labuitslagen na PZP: 50 mg.", "blood_dosage"),
+            ("notes/pzp-epd-pgo.md", "Mijn arts belde vanochtend.", "clinical_terms"),
+        )
+        for rel_path, body, expected_reason in strict_cases:
+            with self.subTest(strict_case=rel_path):
+                self.assertEqual(_detect_hard_strict_reason(body, rel_path=rel_path), expected_reason)
+                self.assertEqual(
+                    classify_text_sensitivity(body, rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, expected_reason)
+
+        b2b_health_it_cases = (
+            (
+                "projects/fhir-pgo-epd-arch.md",
+                "FHIR interoperabiliteit architectuur voor EPD- en PGO-koppeling "
+                "volgens de informatiestandaard; UX walkthrough van mijn arts en labuitslagen: 50 mg voorbeeldwaarde.",
+            ),
+            (
+                "projects/pzp-informatiestandaard.md",
+                "Architectuur en koppeling voor PZP gegevensuitwisseling op basis van FHIR, "
+                "interoperabiliteit en de informatiestandaard voor patient portal integratie.",
+            ),
+        )
+        for rel_path, body in b2b_health_it_cases:
+            with self.subTest(b2b_case=rel_path):
+                self.assertIsNone(_detect_hard_strict_reason(body, rel_path=rel_path))
+                self.assertNotEqual(
+                    classify_text_sensitivity(body, rel_path=rel_path),
+                    SensitivityLevel.STRICT,
+                )
+                lvl, reason = classify_note_sensitivity_with_reason(rel_path, body)
+                self.assertNotEqual(lvl, SensitivityLevel.STRICT)
+                self.assertEqual(reason, "")
+
     def test_tax_and_finance_calibration_and_macro_negatives(self) -> None:
         # 1. Real EN + NL personal & company tax/finance notes -> STRICT (`tax_finance`).
         tax_finance_cases = (

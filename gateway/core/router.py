@@ -1520,7 +1520,7 @@ _B2B_HEALTH_IT_STRONG_RE = re.compile(
     r"kader(?:s)?|pilots?|beproeving(?:en)?|beleid|"
     r"koppeling(?:en)?|informatiestandaard(?:en)?|gegevensuitwisseling|stelsel|"
     r"leverancier(?:s)?|beheer|implementatie(?:s)?|standaard(?:en)?|richtlijn(?:en)?|"
-    r"snomed|loinc|ehds|ihe|zibs?|pzp|epd|pgo|bgz|wegiz|"
+    r"snomed|loinc|ehds|ihe|zibs?|bgz|wegiz|"
     r"nen[\s-]?\d{4}|npr[\s-]?\d{4}|iso[\s-]?\d{4,5})\b",
     re.IGNORECASE,
 )
