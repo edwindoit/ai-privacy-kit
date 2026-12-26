@@ -531,6 +531,35 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Heuristic domain cues complement explicit caller sensitivity tags"],
     },
     {
+        "id": "core/encoded_scanner.py",
+        "rel_path": "core/encoded_scanner.py",
+        "name": "Pure-Stdlib Encoded-Secret & Encoded-PII Scanner",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "sanitized/pseudonymized only",
+        "summary": (
+            "Zero-dependency scanner catching secrets, Hard Safety Floor identifiers, and "
+            "already-vaulted/seeded PII smuggled inside Base64/Base64URL, plain hex (`xxd -p`), "
+            "formatted hex/octal/char dumps (`xxd`, `hexdump -C`, `od -t x1`, `od -t o1`, `od -c`), "
+            "and delimited hex/decimal byte arrays with bounded depth-2 recursion and strict byte caps."
+        ),
+        "inputs": [
+            "Untrusted outbound text",
+            "Optional vaulted/seeded known PII values (`len >= 6`) & national-ID validator flags",
+        ],
+        "outputs": [
+            "Non-overlapping `EncodedSecretHit` spans with Wall-2 metadata fingerprints (`encoded_secret:<fmt>(len=<n>)`)",
+            "Redacted text replacing verified encoded-secret blocks with `[SECRET_REDACTED]`",
+        ],
+        "guarantees": [
+            "100% Python stdlib + `core/router.py` only; strictly acyclic and bounded by 64 KiB block / 512 KiB total / depth-2 caps",
+            "Printable UTF-8 ratio filtering ignores binary blobs, PNG fragments, Git SHA-256 digests, UUIDs, and benign base64",
+            "Wall-2 no-honeypot invariant: decoded plaintext is never stored, logged, returned, or echoed in fingerprints or errors",
+        ],
+        "caveats": ["Pairs with `core/airlock.py` and `redactor.py` to block encoded exfiltration across outbound paths"],
+    },
+    {
         "id": "core/person_scorer.py",
         "rel_path": "core/person_scorer.py",
         "name": "7-Language Stdlib PERSON Context Scorer",

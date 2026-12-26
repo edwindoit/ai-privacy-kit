@@ -9,6 +9,7 @@ import email.message
 import hashlib
 import http.client
 import http.server
+import importlib.util
 import json
 import os
 import re
@@ -2296,6 +2297,10 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "npm install -g playwright && playwright install chromium",
                 )
                 self.assertEqual(caps["reconciler_review_mode"], "auto")
+                self.assertIn("ner_backends", caps)
+                self.assertTrue(caps["ner_backends"]["stdlib"])
+                self.assertIsInstance(caps["ner_backends"]["newmean_pii"], bool)
+                self.assertIsInstance(caps["ner_backends"]["gliner"], bool)
 
                 # Also included in /v1/control/state without leaking control_token
                 st_state, _, raw_state = _http_raw_request("127.0.0.1", srv.port, "GET", "/v1/control/state")
@@ -2366,6 +2371,72 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
             self.assertTrue(caps["proposals_configured"])
             self.assertTrue(caps["browser_driver_available"])
             self.assertTrue(caps["browser_driver"]["available"])
+
+        # Verify ner_backends reflects importlib.util.find_spec lazily without importing weights.
+        real_find_spec = importlib.util.find_spec
+
+        def _mock_find_spec(name: str, *args: object, **kwargs: object) -> object | None:
+            if name == "newmean_pii":
+                return object()
+            if name == "gliner":
+                return None
+            return real_find_spec(name, *args, **kwargs)
+
+        with mock.patch("importlib.util.find_spec", side_effect=_mock_find_spec):
+            with PrivacyProxyServer(cfg_plain) as srv_ner:
+                st_n, _, raw_n = _http_raw_request("127.0.0.1", srv_ner.port, "GET", "/v1/control/capabilities")
+                self.assertEqual(st_n, 200)
+                ner = json.loads(raw_n.decode("utf-8"))["ner_backends"]
+                self.assertEqual(ner, {"stdlib": True, "newmean_pii": True, "gliner": False})
+
+    def test_encoded_secret_through_proxy_records_only_metadata_fingerprint_in_shield_log(self) -> None:
+        synth_secret = "sk" + "-proj-" + "ProxyEncodedWall2TestSecret998877"
+        b64_secret = base64.b64encode(synth_secret.encode("utf-8")).decode("ascii")
+        dispatcher = _RecordingDispatcher()
+        cfg_enc = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "enc_audit.jsonl",
+        )
+        with PrivacyProxyServer(
+            cfg_enc,
+            availability=_default_availability(),
+            dispatcher=dispatcher,
+        ) as srv:
+            req_body = json.dumps({
+                "model": "privacy:safe-frontier/gpt-5.4",
+                "messages": [{"role": "user", "content": f"Check this payload: {b64_secret}"}],
+                "stream": False,
+            }).encode("utf-8")
+            st, _, raw = _http_raw_request(
+                "127.0.0.1",
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                body=req_body,
+            )
+            self.assertEqual(st, 200, raw.decode("utf-8", errors="replace"))
+            self.assertEqual(len(dispatcher.requests), 1)
+            outbound_text = dispatcher.requests[0].messages[0]["content"]
+            self.assertNotIn(b64_secret, outbound_text)
+            self.assertNotIn(synth_secret, outbound_text)
+            self.assertIn("[SECRET_REDACTED]", outbound_text)
+
+            # Wall-2: LocalShieldEventLog stores ONLY metadata fingerprint, ZERO decoded plaintext or raw base64.
+            snap = srv.shield_event_log.snapshot()
+            snap_blob = json.dumps(snap)
+            self.assertIn(f"encoded_secret:base64(len={len(b64_secret)})", snap_blob)
+            self.assertNotIn(synth_secret, snap_blob)
+            self.assertNotIn(b64_secret, snap_blob)
+            enc_items = [
+                it
+                for ev in snap
+                for it in ev.get("hidden_items", [])
+                if it.get("label") == "ENCODED_SECRET"
+            ]
+            self.assertTrue(enc_items)
+            self.assertTrue(enc_items[0]["is_fingerprint"])
 
     def test_csrf_content_type_and_loopback_guards_on_all_new_post_endpoints(self) -> None:
         cfg = ProxyConfig(

@@ -72,6 +72,7 @@ from .airlock import (
     OptionalDependencyError,
     StreamRehydrator,
     TokenIdMode,
+    format_encoded_span_fingerprint,
 )
 from .browser_agent import (
     LocalBrowserDriverInfo,
@@ -5231,6 +5232,21 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "pq_level": _DEFAULT_PSEUDONYM_PQ_LEVEL,
         }
 
+    @staticmethod
+    def _build_ner_backends_capability() -> dict[str, bool]:
+        """Detect installed optional NER backends lazily without importing heavy weights."""
+        def _has_spec(module_name: str) -> bool:
+            try:
+                return importlib.util.find_spec(module_name) is not None
+            except (ImportError, ValueError):
+                return False
+
+        return {
+            "stdlib": True,
+            "newmean_pii": _has_spec("newmean_pii"),
+            "gliner": _has_spec("gliner"),
+        }
+
     def _build_capabilities_payload(
         self,
         *,
@@ -5332,6 +5348,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             "tee_models": [dict(m) for m in CURATED_ZDR_TEE_MODELS],
             "model_roles": model_roles,
             "gliner_learner": gliner_learner,
+            "ner_backends": self._build_ner_backends_capability(),
             "pseudonym_security": pseudonym_security,
         }
 
@@ -9518,13 +9535,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                             if len(shield_hidden_items) >= MAX_HIDDEN_ITEMS_PER_EVENT:
                                 break
                             norm_sp_lbl = str(sp.label or "").strip().upper()
-                            safe_orig = (
-                                mask_sensitive_fingerprint(norm_sp_lbl, sp.text)
-                                if norm_sp_lbl in SENSITIVE_FINGERPRINT_LABELS
-                                else sp.text
-                            )
+                            enc_fp = format_encoded_span_fingerprint(sp)
+                            if enc_fp is not None:
+                                safe_orig = enc_fp
+                                force_fp = True
+                            else:
+                                safe_orig = (
+                                    mask_sensitive_fingerprint(norm_sp_lbl, sp.text)
+                                    if norm_sp_lbl in SENSITIVE_FINGERPRINT_LABELS
+                                    else sp.text
+                                )
+                                force_fp = False
                             if sp.label == "SECRET" and airlock_session.config.hard_redact_secrets:
-                                item_key = ("SECRET", safe_orig, "[SECRET_REDACTED]", "stripped")
+                                item_lbl = "ENCODED_SECRET" if enc_fp is not None else "SECRET"
+                                item_key = (item_lbl, safe_orig, "[SECRET_REDACTED]", "stripped")
                             elif sp.label in perm_labels:
                                 item_key = (sp.label, safe_orig, f"[{sp.label}_REDACTED]", "stripped")
                             else:
@@ -9541,6 +9565,7 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
                                             original=item_key[1],
                                             placeholder=item_key[2],
                                             action=item_key[3],  # type: ignore[arg-type]
+                                            is_fingerprint=force_fp,
                                         )
                                     )
                                 except ContractValidationError:

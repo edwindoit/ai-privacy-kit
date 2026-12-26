@@ -802,6 +802,174 @@ class GlinerDetectorTests(unittest.TestCase):
         self.assertEqual(sess_clin.rehydrate(res_clin.masked_text), text_clin)
 
 
+class NewmeanPiiDetectorAndCompositeTests(unittest.TestCase):
+    """Tests for optional lazy-imported NewmeanPiiSpanDetector & CompositeEntityDetector precedence."""
+
+    def test_missing_newmean_pii_fails_closed_and_params_validated(self) -> None:
+        from gateway.core import (
+            CompositeEntityDetector as CoreComposite,
+            NewmeanPiiSpanDetector,
+        )
+
+        self.assertIs(CoreComposite, CompositeEntityDetector)
+        detector = NewmeanPiiSpanDetector()
+        self.assertIsInstance(detector, EntityDetector)
+
+        # Strict parameter validation.
+        with self.assertRaises(ValueError):
+            NewmeanPiiSpanDetector(size="huge")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            NewmeanPiiSpanDetector(sensitivity=2.5)
+        with self.assertRaises(ValueError):
+            NewmeanPiiSpanDetector(sensitivity=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            NewmeanPiiSpanDetector(include_level2=1)  # type: ignore[arg-type]
+
+        real_import = builtins.__import__
+
+        def _block_newmean(name: str, *args: object, **kwargs: object) -> object:
+            if name == "newmean_pii" or name.startswith("newmean_pii."):
+                raise ImportError("simulated missing newmean_pii")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_newmean):
+            with self.assertRaises(OptionalDependencyError):
+                detector.detect("Nora Lindqvist met with NordRail.")
+
+    def test_newmean_label_mappings_level2_and_checksum_guards(self) -> None:
+        from gateway.core import NewmeanPiiSpanDetector
+
+        class _FakeSpan:
+            def __init__(self, start: int, end: int, label: str, score: float = 0.95) -> None:
+                self.start = start
+                self.end = end
+                self.label = label
+                self.score = score
+
+        synth_secret = "tok" + "_syntheticNewmeanSecret998877"
+        sample = (
+            "Xanthe Kouris (alias X. Kouris) at VeldCore Labs, "
+            "742 Evergreen Terrace, "
+            "xanthe@veldcore.example, +31 6 9876 5432, "
+            "BSN 111222333, badID 111222334, SSN 123-45-6789, badSSN 666-45-6789, "
+            "IBAN NL91ABNA0417164300, badIBAN NL00ABNA0417164300, "
+            "card 4111 1111 1111 1111, badCard 4111 1111 1111 1112, "
+            f"secret {synth_secret}"
+        )
+
+        class _FakeNewmeanRedactor:
+            def detect(self, text: str) -> list[_FakeSpan]:
+                targets = [
+                    ("Xanthe Kouris", "PERSON"),
+                    ("X. Kouris", "PERSON_L2"),
+                    ("VeldCore Labs", "ORG"),
+                    ("742 Evergreen Terrace", "ADDRESS"),
+                    ("xanthe@veldcore.example", "EMAIL"),
+                    ("+31 6 9876 5432", "PHONE"),
+                    ("111222333", "ID_NUMBER"),
+                    ("111222334", "ID_NUMBER"),
+                    ("123-45-6789", "ID_NUMBER"),
+                    ("666-45-6789", "ID_NUMBER"),
+                    ("NL91ABNA0417164300", "FINANCIAL"),
+                    ("NL00ABNA0417164300", "FINANCIAL"),
+                    ("4111 1111 1111 1111", "FINANCIAL"),
+                    ("4111 1111 1111 1112", "FINANCIAL"),
+                    (synth_secret, "SECRET"),
+                ]
+                out: list[_FakeSpan] = []
+                for needle, lbl in targets:
+                    idx = text.find(needle)
+                    if idx != -1:
+                        out.append(_FakeSpan(idx, idx + len(needle), lbl, 0.94))
+                return out
+
+        # Default include_level2=False skips PERSON_L2 and enforces checksum guards.
+        det_l1 = NewmeanPiiSpanDetector(
+            size="small",
+            sensitivity=0.2,
+            include_level2=False,
+            redactor=_FakeNewmeanRedactor(),
+        )
+        spans_l1 = det_l1.detect(sample)
+        by_text_l1 = {sp.text: sp.label for sp in spans_l1}
+        self.assertEqual(by_text_l1.get("Xanthe Kouris"), "PERSON")
+        self.assertNotIn("X. Kouris", by_text_l1)
+        self.assertEqual(by_text_l1.get("VeldCore Labs"), "ORG")
+        self.assertEqual(by_text_l1.get("742 Evergreen Terrace"), "LOC")
+        self.assertEqual(by_text_l1.get("xanthe@veldcore.example"), "EMAIL")
+        self.assertEqual(by_text_l1.get("+31 6 9876 5432"), "PHONE")
+        self.assertEqual(by_text_l1.get("111222333"), "NATIONAL_ID")
+        self.assertNotIn("111222334", by_text_l1)
+        self.assertEqual(by_text_l1.get("123-45-6789"), "NATIONAL_ID")
+        self.assertNotIn("666-45-6789", by_text_l1)
+        self.assertEqual(by_text_l1.get("NL91ABNA0417164300"), "IBAN")
+        self.assertNotIn("NL00ABNA0417164300", by_text_l1)
+        self.assertEqual(by_text_l1.get("4111 1111 1111 1111"), "CARD")
+        self.assertNotIn("4111 1111 1111 1112", by_text_l1)
+        self.assertEqual(by_text_l1.get(synth_secret), "SECRET")
+
+        # include_level2=True maps PERSON_L2 -> PERSON; redactor_factory injection works.
+        det_l2 = NewmeanPiiSpanDetector(
+            size="nano",
+            include_level2=True,
+            redactor_factory=_FakeNewmeanRedactor,
+        )
+        by_text_l2 = {sp.text: sp.label for sp in det_l2.detect(sample)}
+        self.assertEqual(by_text_l2.get("X. Kouris"), "PERSON")
+
+        # SECRET from NewmeanPiiSpanDetector is permanently redacted and never restored in AirlockSession.
+        sess = AirlockSession("sess-newmean-sec", detector=det_l1)
+        res = sess.mask(f"Customer Xanthe Kouris uses {synth_secret}.")
+        self.assertNotIn("Xanthe Kouris", res.masked_text)
+        self.assertIn("[SECRET_REDACTED]", res.masked_text)
+        self.assertNotIn(synth_secret, res.masked_text)
+        restored = sess.rehydrate(res.masked_text)
+        self.assertIn("Xanthe Kouris", restored)
+        self.assertIn("[SECRET_REDACTED]", restored)
+        self.assertNotIn(synth_secret, restored)
+
+    def test_composite_detector_hard_floor_and_seeded_always_outrank_ml_ner(self) -> None:
+        from gateway.core import NewmeanPiiSpanDetector
+
+        synth_key = "sk" + "-proj-" + "CompositePrecedenceKey1234567890"
+        text = f"Contact Helios Bio about key {synth_key} and Xanthe Kouris."
+
+        class _ConflictingNewmean:
+            def detect(self, raw: str) -> list[dict]:
+                # Deliberately emit overlapping wider/conflicting spans against Hard-Floor & seeded ORG.
+                k_idx = raw.index(synth_key)
+                org_idx = raw.index("Helios Bio")
+                per_idx = raw.index("Xanthe Kouris")
+                return [
+                    # Wider span overlapping Hard-Floor SECRET
+                    {"start": k_idx - 4, "end": k_idx + len(synth_key), "label": "PERSON", "score": 0.99},
+                    # Conflicting PERSON label over deterministic seeded ORG
+                    {"start": org_idx, "end": org_idx + len("Helios Bio"), "label": "PERSON", "score": 0.99},
+                    # Non-overlapping genuine ML PERSON span that heuristic alone might miss
+                    {"start": per_idx, "end": per_idx + len("Xanthe Kouris"), "label": "PERSON", "score": 0.96},
+                ]
+
+        # Put ML detector FIRST to prove precedence is source-based, not list-order-based!
+        composite = CompositeEntityDetector([
+            NewmeanPiiSpanDetector(redactor=_ConflictingNewmean()),
+            HeuristicEntityDetector(extra_known_orgs=("Helios Bio",)),
+        ])
+        spans = composite.detect(text, extra_known_orgs=("Helios Bio",))
+        by_text = {sp.text: sp for sp in spans}
+
+        self.assertIn(synth_key, by_text)
+        self.assertEqual(by_text[synth_key].label, "SECRET")
+        self.assertEqual(by_text[synth_key].source, "redactor")
+
+        self.assertIn("Helios Bio", by_text)
+        self.assertEqual(by_text["Helios Bio"].label, "ORG")
+        self.assertEqual(by_text["Helios Bio"].source, "seeded_org")
+
+        self.assertIn("Xanthe Kouris", by_text)
+        self.assertEqual(by_text["Xanthe Kouris"].label, "PERSON")
+        self.assertEqual(by_text["Xanthe Kouris"].source, "newmean_pii")
+
+
 class PrivacyBenchIntegrationTests(unittest.TestCase):
     """End-to-end privacy_bench A/B benchmark and live-client integration tests."""
 

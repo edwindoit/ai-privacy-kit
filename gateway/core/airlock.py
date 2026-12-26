@@ -12,8 +12,9 @@ Hardened P1 safety guarantees:
    bijective ``SessionVault``; tokens from session A never resolve in session B.
 2. Optional Lazy-Imported Plugins: ``EncryptedVaultStore`` (AES-256-GCM via
    optional ``cryptography``, fresh 96-bit nonce, ``0600`` atomic writes,
-   symlink refusal) and ``GlinerSpanDetector`` (via optional ``gliner``) both
-   fail closed with ``OptionalDependencyError`` when unavailable.
+   symlink refusal), ``GlinerSpanDetector`` (via optional ``gliner``), and
+   ``NewmeanPiiSpanDetector`` (via optional ``newmean_pii``) all fail closed
+   with ``OptionalDependencyError`` when unavailable.
 3. Safe Streaming Re-Hydrator (``StreamRehydrator``): buffers ambiguous prefix
    tails across arbitrary chunk boundaries (including 1-char splits), enforces a
    bounded holdback buffer, and supports safe ``finish()`` / ``abort()``.
@@ -26,7 +27,9 @@ import contextlib
 import errno
 import hashlib
 import hmac
+import inspect
 import json
+import math
 import os
 import re
 import secrets
@@ -46,7 +49,15 @@ from ..redactor import (
     is_valid_bsn,
     is_valid_iban,
     is_valid_luhn,
+    is_valid_nl_bsn,
+    is_valid_us_ssn,
     redact_pii_and_secrets,
+)
+from .encoded_scanner import (
+    EncodedSecretHit,
+    format_encoded_secret_fingerprint,
+    redact_encoded_secrets,
+    scan_encoded_secrets,
 )
 from .person_scorer import MultiLangPersonScorer, compute_code_mask
 from .router import (
@@ -60,7 +71,9 @@ from .router import (
 
 AirlockMode = Literal["typed_token"]
 TokenIdMode = Literal["session_hmac", "random_opaque"]
+NewmeanModelSize = Literal["nano", "small", "medium", "large"]
 
+NEWMEAN_MODEL_SIZES: tuple[str, ...] = ("nano", "small", "medium", "large")
 SESSION_HMAC_HEX_LENGTHS: tuple[int, ...] = (8, 12, 16)
 MIN_VAULT_MAX_ENTRIES = 10
 
@@ -306,6 +319,7 @@ class AirlockConfig:
     strict_outbound_leak_check: bool = True
     hard_redact_secrets: bool = True
     enable_person_scorer: bool = True
+    enable_encoded_scanner: bool = True
     preserve_code_syntax: bool = False
     disabled_mask_labels: tuple[str, ...] = ()
     permanent_strip_labels: tuple[str, ...] = ()
@@ -319,6 +333,8 @@ class AirlockConfig:
             raise ValueError(
                 f"Unsupported airlock mode {self.mode!r}; only 'typed_token' is supported."
             )
+        if not isinstance(self.enable_encoded_scanner, bool):
+            raise ValueError("enable_encoded_scanner must be a bool.")
         if self.token_id_mode not in ("session_hmac", "random_opaque"):
             raise ValueError(
                 f"Unsupported token_id_mode {self.token_id_mode!r}; expected 'session_hmac' or 'random_opaque'."
@@ -1036,17 +1052,54 @@ def _detect_labeled_secret_spans(text: str) -> list[EntitySpan]:
     return spans
 
 
+_ML_NER_SOURCES: frozenset[str] = frozenset({"gliner", "newmean_pii"})
+
+
+def format_encoded_span_fingerprint(span: EntitySpan) -> str | None:
+    """Return a Wall-2 masked metadata fingerprint for `encoded_scanner:*` spans, else `None`."""
+    if not isinstance(span, EntitySpan):
+        return None
+    if not span.source.startswith("encoded_scanner:"):
+        return None
+    encoding = span.source.split(":", 1)[1] or "unknown"
+    return format_encoded_secret_fingerprint(encoding, len(span.text))
+
+
+def _span_source_tier(span: EntitySpan) -> int:
+    """Precedence tier for overlap resolution (lower = higher precedence).
+
+    - Tier 0: Hard Safety Floor deterministic spans (`redactor`, `redactor_labeled`,
+      `encoded_scanner:*` carrying Hard-Floor labels).
+    - Tier 1: Deterministic structured, encoded-PII, and explicit known/seeded/vault spans
+      (`redactor`, `redactor_labeled`, `encoded_scanner:*`, `known_entity`,
+      `session_vault`, `seeded_org`).
+    - Tier 2: Stdlib heuristic, 7-lang person scorer, and same-turn propagation spans.
+    - Tier 3: Optional ML NER spans (`newmean_pii`, `gliner`).
+    """
+    src = span.source
+    is_det = src in ("redactor", "redactor_labeled") or src.startswith("encoded_scanner:")
+    if is_det and span.label in _HARD_LOCKED_MASK_LABELS:
+        return 0
+    if is_det or src in ("known_entity", "session_vault", "seeded_org"):
+        return 1
+    if src in _ML_NER_SOURCES:
+        return 3
+    return 2
+
+
 def _resolve_overlapping_spans(spans: Sequence[EntitySpan]) -> list[EntitySpan]:
-    """Select non-overlapping spans by entity priority, then longer length, then left position."""
+    """Select non-overlapping spans with Hard-Floor & deterministic/seeded > ML NER precedence."""
     if not spans:
         return []
     ordered = sorted(
         spans,
         key=lambda s: (
+            _span_source_tier(s),
             -_ENTITY_PRIORITY.get(s.label, 0),
             -(s.end - s.start),
             s.start,
-            0 if s.source in ("known_entity", "redactor_labeled") else 1,
+            0 if s.source in ("known_entity", "redactor_labeled", "seeded_org", "session_vault") else 1,
+            -s.confidence,
         ),
     )
     accepted: list[EntitySpan] = []
@@ -1086,11 +1139,13 @@ class HeuristicEntityDetector:
         self,
         *,
         enable_person_scorer: bool = True,
+        enable_encoded_scanner: bool = True,
         person_scorer: MultiLangPersonScorer | None = None,
         extra_known_names: Iterable[str] = (),
         extra_known_orgs: Iterable[str] = (),
     ) -> None:
         self.enable_person_scorer = bool(enable_person_scorer)
+        self.enable_encoded_scanner = bool(enable_encoded_scanner)
         norm_names = _normalize_extra_known_entities(
             extra_known_names,
             field_name="extra_known_names",
@@ -1190,6 +1245,7 @@ class HeuristicEntityDetector:
         enable_person_detection: bool = True,
         extra_known_names: Iterable[str] = (),
         extra_known_orgs: Iterable[str] = (),
+        enable_encoded_scanner: bool | None = None,
     ) -> list[EntitySpan]:
         if not text:
             return []
@@ -1496,6 +1552,41 @@ class HeuristicEntityDetector:
                 s, e = m.start(1), m.end(1)
                 spans.append(EntitySpan(s, e, "AMOUNT", m.group(1), source="heuristic", confidence=0.9))
 
+        # 12. Pure-stdlib encoded-secret & encoded known-PII scanner (Base64/Hex/dumps/byte arrays).
+        run_encoded = (
+            self.enable_encoded_scanner
+            if enable_encoded_scanner is None
+            else bool(enable_encoded_scanner)
+        )
+        if run_encoded:
+            enc_known: list[tuple[str, str]] = []
+            if known_entities:
+                k_items = (
+                    list(known_entities.items())
+                    if isinstance(known_entities, Mapping)
+                    else list(known_entities)
+                )
+                for raw_val, raw_lbl in k_items:
+                    if isinstance(raw_val, str) and len(raw_val.strip()) >= 6:
+                        enc_known.append((raw_val.strip(), str(raw_lbl or "SECRET")))
+            for nm in (*self._extra_known_names, *extra_known_names):
+                if isinstance(nm, str) and len(nm.strip()) >= 6:
+                    enc_known.append((nm.strip(), "PERSON"))
+            for og in (*self._extra_known_orgs, *extra_known_orgs):
+                if isinstance(og, str) and len(og.strip()) >= 6:
+                    enc_known.append((og.strip(), "ORG"))
+            for hit in scan_encoded_secrets(text, known_pii_values=enc_known or None):
+                spans.append(
+                    EntitySpan(
+                        start=hit.start,
+                        end=hit.end,
+                        label=hit.label,
+                        text=text[hit.start : hit.end],
+                        source=f"encoded_scanner:{hit.encoding}",
+                        confidence=1.0,
+                    )
+                )
+
         return _resolve_overlapping_spans(spans)
 
 
@@ -1603,8 +1694,208 @@ class GlinerSpanDetector:
         return _resolve_overlapping_spans(spans)
 
 
+class NewmeanPiiSpanDetector:
+    """Optional lazy-imported ``newmean_pii`` span detector implementing ``EntityDetector``.
+
+    Fails closed with ``OptionalDependencyError`` if ``newmean_pii`` is not installed
+    (unless a pre-constructed ``redactor`` or ``redactor_factory`` is supplied).
+    """
+
+    DEFAULT_LABEL_MAP: Mapping[str, str] = {
+        "PERSON": "PERSON",
+        "PERSON_L2": "PERSON",
+        "ORG": "ORG",
+        "ADDRESS": "LOC",
+        "EMAIL": "EMAIL",
+        "PHONE": "PHONE",
+        "ID_NUMBER": "NATIONAL_ID",
+        "FINANCIAL": "FINANCIAL",
+        "SECRET": "SECRET",
+    }
+
+    def __init__(
+        self,
+        *,
+        size: NewmeanModelSize = "medium",
+        sensitivity: float = 0.0,
+        include_level2: bool = False,
+        label_map: Mapping[str, str] | None = None,
+        redactor: Any | None = None,
+        redactor_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        if not isinstance(size, str) or size not in NEWMEAN_MODEL_SIZES:
+            raise ValueError(
+                f"Unsupported newmean_pii size {size!r}; expected one of {NEWMEAN_MODEL_SIZES}."
+            )
+        if (
+            isinstance(sensitivity, bool)
+            or not isinstance(sensitivity, (int, float))
+            or not math.isfinite(float(sensitivity))
+            or not (-1.0 <= float(sensitivity) <= 1.0)
+        ):
+            raise ValueError("sensitivity must be a finite float in [-1.0, 1.0].")
+        if not isinstance(include_level2, bool):
+            raise ValueError("include_level2 must be a bool.")
+        if redactor is not None and redactor_factory is not None:
+            raise ValueError("Provide at most one of 'redactor' or 'redactor_factory'.")
+        if redactor_factory is not None and not callable(redactor_factory):
+            raise ValueError("redactor_factory must be callable.")
+
+        self.size: NewmeanModelSize = size  # type: ignore[assignment]
+        self.sensitivity: float = float(sensitivity)
+        self.include_level2: bool = include_level2
+        raw_map = dict(label_map or self.DEFAULT_LABEL_MAP)
+        self.label_map: dict[str, str] = {
+            str(k).strip().upper(): str(v).strip().upper() for k, v in raw_map.items()
+        }
+        self._redactor = redactor
+        self._redactor_factory = redactor_factory
+
+    def _ensure_redactor(self) -> Any:
+        if self._redactor is not None:
+            return self._redactor
+        if self._redactor_factory is not None:
+            self._redactor = self._redactor_factory()
+            return self._redactor
+        try:
+            import newmean_pii  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise OptionalDependencyError(
+                "Optional dependency 'newmean_pii' is required for NewmeanPiiSpanDetector. "
+                "Install it explicitly (e.g., `pip install newmean-pii`) or use HeuristicEntityDetector."
+            ) from exc
+
+        create_fn = getattr(newmean_pii, "create_redactor", None)
+        if not callable(create_fn):
+            raise OptionalDependencyError(
+                "Installed 'newmean_pii' package does not expose callable 'create_redactor'."
+            )
+        kwargs: dict[str, Any] = {
+            "size": self.size,
+            "sensitivity": self.sensitivity,
+        }
+        if not self.include_level2:
+            try:
+                sig = inspect.signature(create_fn)
+                params = sig.parameters
+            except (TypeError, ValueError):
+                params = {}
+            level1_labels = getattr(newmean_pii, "LEVEL1_LABELS", None)
+            if "include_level2" in params:
+                kwargs["include_level2"] = False
+            elif level1_labels is not None and "labels" in params:
+                kwargs["labels"] = level1_labels
+        self._redactor = create_fn(**kwargs)
+        return self._redactor
+
+    @staticmethod
+    def _extract_span_fields(raw_item: Any) -> tuple[int, int, str, float] | None:
+        if isinstance(raw_item, Mapping):
+            start = raw_item.get("start")
+            end = raw_item.get("end")
+            label = raw_item.get("label")
+            score = raw_item.get("score", raw_item.get("confidence", 1.0))
+        else:
+            start = getattr(raw_item, "start", None)
+            end = getattr(raw_item, "end", None)
+            label = getattr(raw_item, "label", None)
+            score = getattr(raw_item, "score", getattr(raw_item, "confidence", 1.0))
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+        ):
+            return None
+        if not isinstance(label, str) or not label.strip():
+            return None
+        try:
+            conf = float(score) if not isinstance(score, bool) else 1.0
+        except (TypeError, ValueError):
+            conf = 1.0
+        if not math.isfinite(conf):
+            conf = 1.0
+        return (start, end, label.strip().upper(), conf)
+
+    def detect(
+        self,
+        text: str,
+        *,
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        enable_date_detection: bool = True,
+        enable_amount_detection: bool = True,
+    ) -> list[EntitySpan]:
+        del known_entities
+        if not text:
+            return []
+        redactor = self._ensure_redactor()
+        raw_out = redactor.detect(text)
+        if raw_out is None:
+            raw_items: Iterable[Any] = ()
+        elif isinstance(raw_out, (list, tuple)):
+            raw_items = raw_out
+        elif hasattr(raw_out, "spans"):
+            raw_items = getattr(raw_out, "spans") or ()
+        elif hasattr(raw_out, "entities"):
+            raw_items = getattr(raw_out, "entities") or ()
+        else:
+            raw_items = raw_out
+
+        text_len = len(text)
+        spans: list[EntitySpan] = []
+        for raw_item in raw_items or ():
+            fields = self._extract_span_fields(raw_item)
+            if fields is None:
+                continue
+            start, end, raw_label, conf = fields
+            if start < 0 or end <= start or end > text_len:
+                continue
+            if not self.include_level2 and raw_label.endswith("_L2"):
+                continue
+
+            mapped = self.label_map.get(raw_label)
+            if not mapped:
+                continue
+            if mapped == "DATE" and not enable_date_detection:
+                continue
+            if mapped == "AMOUNT" and not enable_amount_detection:
+                continue
+
+            span_text = text[start:end]
+            if mapped == "NATIONAL_ID":
+                if _is_clinical_or_measurement_adjacent(text, start, end):
+                    continue
+                if not (is_valid_nl_bsn(span_text) or is_valid_us_ssn(span_text)):
+                    continue
+            elif mapped == "FINANCIAL":
+                if is_valid_iban(span_text):
+                    mapped = "IBAN"
+                elif is_valid_luhn(span_text):
+                    mapped = "CARD"
+                else:
+                    continue
+
+            if mapped not in _ENTITY_PRIORITY:
+                continue
+            spans.append(
+                EntitySpan(
+                    start=start,
+                    end=end,
+                    label=mapped,
+                    text=span_text,
+                    source="newmean_pii",
+                    confidence=conf,
+                )
+            )
+        return _resolve_overlapping_spans(spans)
+
+
 class CompositeEntityDetector:
-    """Combines multiple ``EntityDetector`` implementations deterministically."""
+    """Combines multiple ``EntityDetector`` implementations deterministically.
+
+    Overlap resolution enforces strict precedence:
+    Hard Safety Floor deterministic spans > deterministic/seeded/heuristic spans > ML NER spans.
+    """
 
     def __init__(self, detectors: Sequence[EntityDetector]) -> None:
         if not detectors:
@@ -1622,6 +1913,7 @@ class CompositeEntityDetector:
         enable_person_detection: bool = True,
         extra_known_names: Iterable[str] = (),
         extra_known_orgs: Iterable[str] = (),
+        enable_encoded_scanner: bool = True,
     ) -> list[EntitySpan]:
         all_spans: list[EntitySpan] = []
         for det in self.detectors:
@@ -1636,17 +1928,19 @@ class CompositeEntityDetector:
                         enable_person_detection=enable_person_detection,
                         extra_known_names=extra_known_names,
                         extra_known_orgs=extra_known_orgs,
+                        enable_encoded_scanner=enable_encoded_scanner,
                     )
                 )
             else:
-                all_spans.extend(
-                    det.detect(
-                        text,
-                        known_entities=known_entities,
-                        enable_date_detection=enable_date_detection,
-                        enable_amount_detection=enable_amount_detection,
-                    )
+                sub_spans = det.detect(
+                    text,
+                    known_entities=known_entities,
+                    enable_date_detection=enable_date_detection,
+                    enable_amount_detection=enable_amount_detection,
                 )
+                if not enable_person_detection:
+                    sub_spans = [sp for sp in sub_spans if sp.label != "PERSON"]
+                all_spans.extend(sub_spans)
         return _resolve_overlapping_spans(all_spans)
 
 
@@ -3452,6 +3746,7 @@ class AirlockSession:
             raise AirlockSecurityError("Vault session_id must match AirlockSession session_id.")
         self.detector: EntityDetector = detector or HeuristicEntityDetector(
             enable_person_scorer=config.enable_person_scorer,
+            enable_encoded_scanner=config.enable_encoded_scanner,
             extra_known_names=config.extra_known_names,
             extra_known_orgs=config.extra_known_orgs,
         )
@@ -3563,6 +3858,50 @@ class AirlockSession:
                 )
         return spans
 
+    def _collect_encoded_known_pii(
+        self,
+        *,
+        extra_spans: Sequence[EntitySpan] = (),
+        known_entities: Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Collect vaulted, seeded, and turn-detected real values (len >= 6) for encoded scanning."""
+        disabled_labels = set(self.config.disabled_mask_labels)
+        pairs: list[tuple[str, str]] = []
+        with self.vault._lock:
+            for real_val, lbl in self.vault._real_to_label.items():
+                if len(real_val) >= 6 and lbl not in {"DATE", "AMOUNT"}:
+                    pairs.append((real_val, lbl))
+        for sp in extra_spans:
+            if (
+                len(sp.text) >= 6
+                and sp.label not in {"DATE", "AMOUNT"}
+                and not sp.source.startswith("encoded_scanner:")
+                and (sp.label not in disabled_labels or sp.label in _HARD_LOCKED_MASK_LABELS)
+            ):
+                pairs.append((sp.text, sp.label))
+        if "PERSON" not in disabled_labels:
+            for name in self.config.extra_known_names:
+                if len(name) >= 6:
+                    pairs.append((name, "PERSON"))
+        if "ORG" not in disabled_labels:
+            for org in self.config.extra_known_orgs:
+                if len(org) >= 6:
+                    pairs.append((org, "ORG"))
+        if known_entities:
+            items = (
+                list(known_entities.items())
+                if isinstance(known_entities, Mapping)
+                else list(known_entities)
+            )
+            for raw_val, raw_lbl in items:
+                if isinstance(raw_val, str) and len(raw_val.strip()) >= 6:
+                    lbl = str(raw_lbl or "SECRET").strip().upper()
+                    if lbl not in {"DATE", "AMOUNT"} and (
+                        lbl not in disabled_labels or lbl in _HARD_LOCKED_MASK_LABELS
+                    ):
+                        pairs.append((raw_val.strip(), lbl))
+        return pairs
+
     def mask(
         self,
         text: str,
@@ -3586,6 +3925,7 @@ class AirlockSession:
                 enable_person_detection=("PERSON" not in disabled_labels),
                 extra_known_names=self.config.extra_known_names,
                 extra_known_orgs=self.config.extra_known_orgs,
+                enable_encoded_scanner=False,
             )
         else:
             detected = self.detector.detect(
@@ -3660,6 +4000,33 @@ class AirlockSession:
                 )
         if propagated:
             merged = _resolve_overlapping_spans([*merged, *propagated])
+
+        # Pure-stdlib encoded-secret & encoded vaulted/seeded PII scanner (Base64/Hex/dumps/arrays).
+        if self.config.enable_encoded_scanner and text:
+            enc_known = self._collect_encoded_known_pii(
+                extra_spans=merged,
+                known_entities=known_entities,
+            )
+            encoded_hits = scan_encoded_secrets(text, known_pii_values=enc_known or None)
+            if encoded_hits:
+                encoded_spans: list[EntitySpan] = []
+                for hit in encoded_hits:
+                    eff_label = "SECRET" if hit.is_hard_secret else hit.label
+                    if eff_label not in _ENTITY_PRIORITY or (
+                        eff_label in disabled_labels and eff_label not in _HARD_LOCKED_MASK_LABELS
+                    ):
+                        eff_label = "SECRET"
+                    encoded_spans.append(
+                        EntitySpan(
+                            start=hit.start,
+                            end=hit.end,
+                            label=eff_label,
+                            text=text[hit.start : hit.end],
+                            source=f"encoded_scanner:{hit.encoding}",
+                            confidence=1.0,
+                        )
+                    )
+                merged = _resolve_overlapping_spans([*merged, *encoded_spans])
 
         # Enforce explicit user entity policies and BSN/SSN measurement-adjacency guard.
         perm_labels = set(self.config.permanent_strip_labels)
@@ -3879,7 +4246,11 @@ class AirlockSession:
         if "PHONE" in disabled_labels:
             audit_for_redactor = _PHONE_INTL_RE.sub("SAFE_ALLOWED_PHONE", audit_for_redactor)
             audit_for_redactor = _PHONE_DOMESTIC_RE.sub("SAFE_ALLOWED_PHONE", audit_for_redactor)
-        redacted = redact_pii_and_secrets(audit_for_redactor, preserve_emails=frozenset())
+        redacted = redact_pii_and_secrets(
+            audit_for_redactor,
+            preserve_emails=frozenset(),
+            enable_encoded_scanner=self.config.enable_encoded_scanner,
+        )
         if redacted != audit_for_redactor:
             raise AirlockSecurityError(
                 "Outbound leak check failed: independent redactor detected surviving structured PII, "
@@ -3889,6 +4260,12 @@ class AirlockSession:
             raise AirlockSecurityError(
                 "Outbound leak check failed: surviving labeled secret assignment detected in outbound payload."
             )
+        if self.config.enable_encoded_scanner:
+            enc_known_audit = self._collect_encoded_known_pii(extra_spans=masked_spans)
+            if scan_encoded_secrets(audit_text, known_pii_values=enc_known_audit or None):
+                raise AirlockSecurityError(
+                    "Outbound leak check failed: encoded secret or protected entity survived masking."
+                )
 
         # 3. Independent percent-decoded URL and encoded-token secret scan (balanced-paren aware).
         for _u_start, _u_end, url_str in _iter_url_spans(audit_text):
@@ -3905,7 +4282,14 @@ class AirlockSession:
                 raise AirlockSecurityError(
                     "Outbound leak check failed: percent-encoded provider secret or nested credential survived inside URL."
                 )
-            if redact_pii_and_secrets(decoded_url, preserve_emails=frozenset()) != decoded_url:
+            if (
+                redact_pii_and_secrets(
+                    decoded_url,
+                    preserve_emails=frozenset(),
+                    enable_encoded_scanner=self.config.enable_encoded_scanner,
+                )
+                != decoded_url
+            ):
                 raise AirlockSecurityError(
                     "Outbound leak check failed: percent-decoded URL contains surviving secret or PII."
                 )
@@ -4222,6 +4606,7 @@ __all__ = [
     "DEFAULT_AIRLOCK_SYSTEM_PROMPT",
     "DEFAULT_MAX_HOLDBACK_CHARS",
     "ENTITY_TYPES",
+    "EncodedSecretHit",
     "EncryptedVaultStore",
     "EntityDetector",
     "EntitySpan",
@@ -4230,6 +4615,9 @@ __all__ = [
     "MIN_VAULT_MAX_ENTRIES",
     "MIRROR_AEAD_MAGIC",
     "MaskResult",
+    "NEWMEAN_MODEL_SIZES",
+    "NewmeanModelSize",
+    "NewmeanPiiSpanDetector",
     "OptionalDependencyError",
     "SESSION_HMAC_HEX_LENGTHS",
     "SessionVault",
@@ -4240,5 +4628,9 @@ __all__ = [
     "build_airlock_pipeline",
     "decrypt_aead_payload",
     "encrypt_aead_payload",
+    "format_encoded_secret_fingerprint",
+    "format_encoded_span_fingerprint",
+    "redact_encoded_secrets",
     "redact_pii_and_secrets",
+    "scan_encoded_secrets",
 ]

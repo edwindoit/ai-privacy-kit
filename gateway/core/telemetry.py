@@ -13,6 +13,8 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import errno
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -1052,6 +1054,7 @@ VALID_HIDDEN_ITEM_ACTIONS: frozenset[str] = frozenset({"masked", "stripped"})
 
 SENSITIVE_FINGERPRINT_LABELS: frozenset[str] = frozenset({
     "SECRET",
+    "ENCODED_SECRET",
     "IBAN",
     "NATIONAL_ID",
     "CARD",
@@ -1078,6 +1081,7 @@ _RECOGNIZED_SECRET_SHORT_PREFIXES: tuple[str, ...] = (
     "api-",
 )
 _FP_SECRET_ALREADY_RE = re.compile(r"^(?:[A-Za-z]{2,3}-|••••)\.\.\.[A-Za-z0-9._~+/=-]{4}$")
+_FP_ENCODED_SECRET_ALREADY_RE = re.compile(r"^encoded_secret:[a-z0-9_+-]{1,32}\(len=\d{1,9}\)$")
 _FP_IBAN_ALREADY_RE = re.compile(r"^[A-Z]{2}\d{2}••••[A-Z0-9]{4}$")
 _FP_NATID_ALREADY_RE = re.compile(r"^•••••[A-Za-z0-9]{4}$")
 _FP_CARD_ALREADY_RE = re.compile(r"^•••• \d{4}$")
@@ -1087,9 +1091,13 @@ def mask_sensitive_fingerprint(label: str, value: str) -> str:
     """Return an irreversible display fingerprint for Hard-Floor secret/ID/card labels.
 
     Idempotent across repeated calls (safe on both persistence and legacy reload):
-    - `SECRET` / `API_KEY` / `PASSWORD` / `TOKEN`: if `len(val) >= 12`, keep recognized
-      non-secret short prefix (`<=3` chars + `-`, e.g. `sk-`, else `••••`) + `...` + last 4
-      chars; if `< 12` chars, return `••••••`.
+    - `ENCODED_SECRET`: preserves metadata-only `encoded_secret:<fmt>(len=<n>)` format
+      unchanged; collapses any raw value to `encoded_secret:unknown(len=<n>)` with zero
+      raw prefix, suffix, or decoded plaintext.
+    - `SECRET` / `API_KEY` / `PASSWORD` / `TOKEN`: preserves `encoded_secret:<fmt>(len=<n>)`
+      unchanged; otherwise if `len(val) >= 12`, keep recognized non-secret short prefix
+      (`<=3` chars + `-`, e.g. `sk-`, else `••••`) + `...` + last 4 chars; if `< 12` chars,
+      return `••••••`.
     - `IBAN`: if cleaned length `>= 10`, first 4 chars + `••••` + last 4 chars (`NL91••••4300`);
       else `••••••`.
     - `NATIONAL_ID` / `SSN` / `BSN`: if cleaned length `>= 8`, `•••••` + last 4 chars;
@@ -1104,7 +1112,14 @@ def mask_sensitive_fingerprint(label: str, value: str) -> str:
     if not val or val == "••••••":
         return "••••••"
 
+    if norm_label == "ENCODED_SECRET":
+        if _FP_ENCODED_SECRET_ALREADY_RE.fullmatch(val):
+            return val
+        return f"encoded_secret:unknown(len={len(val)})"
+
     if norm_label in ("SECRET", "API_KEY", "PASSWORD", "TOKEN"):
+        if _FP_ENCODED_SECRET_ALREADY_RE.fullmatch(val):
+            return val
         if _FP_SECRET_ALREADY_RE.fullmatch(val):
             return val
         if len(val) < 12:
@@ -1675,6 +1690,138 @@ class LocalShieldEventLog:
             return cleared
 
 
+_MODEL_VERIFY_CHUNK_BYTES = 65_536
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+@dataclass(frozen=True)
+class ModelVerificationResult:
+    """Verified SHA-256 and exact byte-size attestation for a local model file."""
+
+    path: str
+    sha256: str
+    size_bytes: int
+    verified: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "verified": self.verified,
+        }
+
+
+def verify_local_model_file(
+    path: Path | str,
+    *,
+    expected_sha256: str,
+    expected_size_bytes: int | None = None,
+) -> ModelVerificationResult:
+    """Verify a local model file against a pinned SHA-256 digest and optional exact byte size.
+
+    Security invariants (fail-closed):
+    - Validates `expected_sha256` is strictly 64 hexadecimal characters (normalized lowercase)
+      and `expected_size_bytes` (when provided) is a non-negative `int` (not `bool`).
+    - Rejects symlinks on the target file and every ancestor directory (honoring only
+      macOS root-owned `/var`, `/tmp`, `/etc` compatibility symlinks) via
+      `open_parent_dir_nofollow` + `O_NOFOLLOW | O_NONBLOCK`.
+    - Confirms `stat.S_ISREG(os.fstat(fd).st_mode)` to reject directories, FIFOs, sockets,
+      and device nodes before reading a byte.
+    - Checks exact `st.st_size == expected_size_bytes` BEFORE hashing and verifies bytes
+      read match `st.st_size` to defend against concurrent file mutation.
+    - Streams in 64 KiB chunks into `hashlib.sha256()` and compares digests with
+      `hmac.compare_digest`. Never echoes file contents in error messages.
+    """
+    if not isinstance(path, (Path, str)) or not str(path).strip() or "\x00" in str(path):
+        raise ValueError("path must be a non-empty Path or string without NUL bytes.")
+    if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256):
+        raise ValueError("expected_sha256 must be strictly 64 hexadecimal characters.")
+    if expected_size_bytes is not None:
+        if (
+            isinstance(expected_size_bytes, bool)
+            or not isinstance(expected_size_bytes, int)
+            or expected_size_bytes < 0
+        ):
+            raise ValueError("expected_size_bytes must be a non-negative integer or None.")
+
+    expected_hex = expected_sha256.lower()
+    target = Path(path).expanduser()
+
+    try:
+        parent_fd, leaf_name = open_parent_dir_nofollow(
+            target,
+            create_missing=False,
+            error_cls=TelemetrySecurityError,
+            label="local model path",
+        )
+    except FileNotFoundError as exc:
+        raise TelemetrySecurityError("Local model parent directory does not exist.") from exc
+
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        try:
+            fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+        except FileNotFoundError as exc:
+            raise TelemetrySecurityError("Local model file does not exist.") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise TelemetrySecurityError("Refusing symlink at local model path.") from exc
+            raise TelemetrySecurityError(
+                f"Unable to safely open local model file: {exc.strerror or type(exc).__name__}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise TelemetrySecurityError("Local model path is not a regular file.")
+            if expected_size_bytes is not None and st.st_size != expected_size_bytes:
+                raise TelemetrySecurityError(
+                    f"Local model size mismatch: expected {expected_size_bytes} bytes, got {st.st_size} bytes."
+                )
+
+            hasher = hashlib.sha256()
+            bytes_read = 0
+            while True:
+                chunk = os.read(fd, _MODEL_VERIFY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                if expected_size_bytes is not None and bytes_read > expected_size_bytes:
+                    raise TelemetrySecurityError(
+                        f"Local model size exceeded expected {expected_size_bytes} bytes during verification."
+                    )
+                hasher.update(chunk)
+
+            if expected_size_bytes is not None and bytes_read != expected_size_bytes:
+                raise TelemetrySecurityError(
+                    f"Local model size mismatch after read: expected {expected_size_bytes} bytes, read {bytes_read} bytes."
+                )
+            if expected_size_bytes is None and bytes_read != st.st_size:
+                raise TelemetrySecurityError(
+                    "Local model file size changed during verification."
+                )
+
+            actual_hex = hasher.hexdigest().lower()
+            if not hmac.compare_digest(actual_hex, expected_hex):
+                raise TelemetrySecurityError(
+                    f"Local model SHA-256 mismatch: expected {expected_hex}, got {actual_hex}."
+                )
+            return ModelVerificationResult(
+                path=str(target),
+                sha256=actual_hex,
+                size_bytes=bytes_read,
+                verified=True,
+            )
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+
 __all__ = [
     "AuditLedger",
     "DEFAULT_RECENT_LIMIT",
@@ -1688,6 +1835,7 @@ __all__ = [
     "MAX_RECENT_LIMIT",
     "MAX_SHIELD_RING_EVENTS",
     "MAX_TOOL_DECISIONS_PER_EVENT",
+    "ModelVerificationResult",
     "SENSITIVE_FINGERPRINT_LABELS",
     "ShieldProduct",
     "TelemetryError",
@@ -1707,4 +1855,5 @@ __all__ = [
     "sanitize_tool_sink_decisions",
     "serialize_audit_entry",
     "utc_now_iso",
+    "verify_local_model_file",
 ]

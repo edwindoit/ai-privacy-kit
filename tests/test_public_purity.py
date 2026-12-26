@@ -55,6 +55,7 @@ _ALLOWED_SYNTHETIC_DEMO_DOMAINS = frozenset({
 _V2_TEST_FILES = frozenset({
     "tests/test_core.py",
     "tests/test_airlock.py",
+    "tests/test_encoded_scanner.py",
     "tests/test_person_scorer.py",
     "tests/test_proxy.py",
     "tests/test_dashboard.py",
@@ -77,7 +78,7 @@ _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+
 
 # Optional lazy imports allowed strictly inside gateway/core/airlock.py
 _ALLOWED_OPTIONAL_THIRD_PARTY: dict[str, frozenset[str]] = {
-    "core/airlock.py": frozenset({"cryptography", "gliner"}),
+    "core/airlock.py": frozenset({"cryptography", "gliner", "newmean_pii"}),
 }
 
 

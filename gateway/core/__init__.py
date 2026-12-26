@@ -2,6 +2,28 @@
 
 from __future__ import annotations
 
+from .encoded_scanner import (
+    DEFAULT_MAX_BLOCK_DECODED_BYTES,
+    DEFAULT_MAX_CANDIDATE_BLOCKS,
+    DEFAULT_MAX_RECURSION_DEPTH,
+    DEFAULT_MAX_TOTAL_DECODED_BYTES,
+    DEFAULT_MIN_PRINTABLE_RATIO,
+    EncodedSecretHit,
+    MIN_KNOWN_PII_MATCH_LEN,
+    format_encoded_secret_fingerprint,
+    redact_encoded_secrets,
+    scan_encoded_secrets,
+)
+from .airlock import (
+    CompositeEntityDetector,
+    GlinerSpanDetector,
+    HeuristicEntityDetector,
+    NEWMEAN_MODEL_SIZES,
+    NewmeanModelSize,
+    NewmeanPiiSpanDetector,
+    OptionalDependencyError,
+    format_encoded_span_fingerprint,
+)
 from .browser_agent import (
     BrowserAction,
     BrowserAgentError,
@@ -133,8 +155,10 @@ from .telemetry import (
     LocalHiddenItem,
     LocalShieldEvent,
     LocalShieldEventLog,
+    ModelVerificationResult,
     SENSITIVE_FINGERPRINT_LABELS,
     mask_sensitive_fingerprint,
+    verify_local_model_file,
 )
 from .tool_restore import (
     AnthropicToolCallStreamBuffer,
@@ -875,4 +899,24 @@ __all__ = [
     "validate_desktop_app",
     "validate_egress_url",
     "validate_local_endpoint_url",
+    "CompositeEntityDetector",
+    "DEFAULT_MAX_BLOCK_DECODED_BYTES",
+    "DEFAULT_MAX_CANDIDATE_BLOCKS",
+    "DEFAULT_MAX_RECURSION_DEPTH",
+    "DEFAULT_MAX_TOTAL_DECODED_BYTES",
+    "DEFAULT_MIN_PRINTABLE_RATIO",
+    "EncodedSecretHit",
+    "GlinerSpanDetector",
+    "HeuristicEntityDetector",
+    "MIN_KNOWN_PII_MATCH_LEN",
+    "ModelVerificationResult",
+    "NEWMEAN_MODEL_SIZES",
+    "NewmeanModelSize",
+    "NewmeanPiiSpanDetector",
+    "OptionalDependencyError",
+    "format_encoded_secret_fingerprint",
+    "format_encoded_span_fingerprint",
+    "redact_encoded_secrets",
+    "scan_encoded_secrets",
+    "verify_local_model_file",
 ]

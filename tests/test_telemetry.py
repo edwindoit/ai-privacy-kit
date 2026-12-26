@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -12,12 +14,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from gateway.core import (  # noqa: E402
+    ModelVerificationResult,
+    verify_local_model_file,
+)
 from gateway.core.telemetry import (  # noqa: E402
     LOCAL_SHIELD_SCHEMA_VERSION,
     LocalHiddenItem,
     LocalShieldEvent,
     LocalShieldEventLog,
     SENSITIVE_FINGERPRINT_LABELS,
+    TelemetrySecurityError,
     mask_sensitive_fingerprint,
 )
 
@@ -28,6 +35,7 @@ class SensitiveFingerprintTelemetryTests(unittest.TestCase):
             SENSITIVE_FINGERPRINT_LABELS,
             frozenset({
                 "SECRET",
+                "ENCODED_SECRET",
                 "IBAN",
                 "NATIONAL_ID",
                 "CARD",
@@ -39,6 +47,20 @@ class SensitiveFingerprintTelemetryTests(unittest.TestCase):
                 "CREDIT_CARD",
             }),
         )
+
+        # ENCODED_SECRET preserves Wall-2 metadata fingerprints and strips raw payloads completely.
+        self.assertEqual(
+            mask_sensitive_fingerprint("ENCODED_SECRET", "encoded_secret:base64(len=64)"),
+            "encoded_secret:base64(len=64)",
+        )
+        self.assertEqual(
+            mask_sensitive_fingerprint("SECRET", "encoded_secret:base64(len=64)"),
+            "encoded_secret:base64(len=64)",
+        )
+        raw_enc_fp = mask_sensitive_fingerprint("ENCODED_SECRET", "c2stcHJvai0xMjM0NTY3ODkwYWJj")
+        self.assertEqual(raw_enc_fp, "encoded_secret:unknown(len=28)")
+        self.assertNotIn("c2st", raw_enc_fp)
+        self.assertNotIn("YWJj", raw_enc_fp)
 
         # SECRET / API_KEY / TOKEN / PASSWORD (>=12 chars vs <12 chars)
         sk_val = "sk" + "-proj-syntheticKey123456789f2a"
@@ -226,6 +248,95 @@ class SensitiveFingerprintTelemetryTests(unittest.TestCase):
         self.assertNotIn("SynthAuditWebhook123456", scrubbed)
         self.assertNotIn(synth_slack, scrubbed)
         self.assertIn("[SECRET_REDACTED]", scrubbed)
+
+
+class VerifyLocalModelFileTests(unittest.TestCase):
+    """Tests for pure-stdlib pinned SHA-256 & exact-size local model verifier."""
+
+    def test_valid_model_file_passes_including_multichunk_and_uppercase_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            model_path = Path(td) / "weights.onnx"
+            payload = (b"synthetic-model-chunk-" * 5000) + b"end"  # > 64 KiB
+            model_path.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            res = verify_local_model_file(
+                model_path,
+                expected_sha256=digest.upper(),
+                expected_size_bytes=len(payload),
+            )
+            self.assertIsInstance(res, ModelVerificationResult)
+            self.assertTrue(res.verified)
+            self.assertEqual(res.sha256, digest)
+            self.assertEqual(res.size_bytes, len(payload))
+            self.assertEqual(res.to_dict()["sha256"], digest)
+
+            # Without expected_size_bytes still verifies SHA-256 cleanly.
+            res_nosize = verify_local_model_file(model_path, expected_sha256=digest)
+            self.assertTrue(res_nosize.verified)
+            self.assertEqual(res_nosize.size_bytes, len(payload))
+
+    def test_fails_closed_on_wrong_hash_wrong_size_symlinks_dir_fifo_and_bad_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            secret_marker = "SYNTHETIC_WEIGHT_CONTENT_NEVER_ECHO"
+            payload = secret_marker.encode("utf-8")
+            model_path = root / "model.bin"
+            model_path.write_bytes(payload)
+            good_hash = hashlib.sha256(payload).hexdigest()
+            wrong_hash = "0" * 64
+
+            # Wrong SHA-256 -> TelemetrySecurityError, never echoes file content.
+            with self.assertRaises(TelemetrySecurityError) as ctx_hash:
+                verify_local_model_file(model_path, expected_sha256=wrong_hash, expected_size_bytes=len(payload))
+            self.assertNotIn(secret_marker, str(ctx_hash.exception))
+
+            # Wrong size -> TelemetrySecurityError before hashing, never echoes file content.
+            with self.assertRaises(TelemetrySecurityError) as ctx_size:
+                verify_local_model_file(model_path, expected_sha256=good_hash, expected_size_bytes=len(payload) + 1)
+            self.assertNotIn(secret_marker, str(ctx_size.exception))
+
+            # Symlink target file -> TelemetrySecurityError.
+            file_link = root / "link.bin"
+            file_link.symlink_to(model_path)
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(file_link, expected_sha256=good_hash)
+
+            # Symlink parent directory -> TelemetrySecurityError.
+            real_sub = root / "real_dir"
+            real_sub.mkdir()
+            (real_sub / "sub.bin").write_bytes(payload)
+            dir_link = root / "link_dir"
+            dir_link.symlink_to(real_sub)
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(dir_link / "sub.bin", expected_sha256=good_hash)
+
+            # Directory instead of regular file -> TelemetrySecurityError.
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(real_sub, expected_sha256=good_hash)
+
+            # Missing file -> TelemetrySecurityError.
+            with self.assertRaises(TelemetrySecurityError):
+                verify_local_model_file(root / "missing.bin", expected_sha256=good_hash)
+
+            # Named pipe (FIFO) -> TelemetrySecurityError without blocking.
+            if hasattr(os, "mkfifo"):
+                fifo_path = root / "pipe.bin"
+                os.mkfifo(fifo_path)
+                with self.assertRaises(TelemetrySecurityError):
+                    verify_local_model_file(fifo_path, expected_sha256=good_hash)
+
+            # Strict parameter validation.
+            for bad_hash in ("", "abc", "g" * 64, "0" * 63, "0" * 65, f" {good_hash}"):
+                with self.assertRaises(ValueError):
+                    verify_local_model_file(model_path, expected_sha256=bad_hash)
+            for bad_size in (-1, True, False, "10"):
+                with self.assertRaises(ValueError):
+                    verify_local_model_file(
+                        model_path,
+                        expected_sha256=good_hash,
+                        expected_size_bytes=bad_size,  # type: ignore[arg-type]
+                    )
 
 
 if __name__ == "__main__":

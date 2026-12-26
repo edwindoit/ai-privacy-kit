@@ -475,6 +475,7 @@ def redact_pii_and_secrets(
     *,
     preserve_emails: frozenset[str] = frozenset(),
     national_id_validators: tuple[str, ...] = ("nl_bsn", "us_ssn"),
+    enable_encoded_scanner: bool = True,
 ) -> str:
     """Deterministic redaction of structured PII and secrets without pseudonymizing people/orgs.
 
@@ -490,6 +491,12 @@ def redact_pii_and_secrets(
     validators = {v.lower() for v in national_id_validators}
 
     out = _PEM_PRIVATE_KEY_RE.sub("[SECRET_REDACTED]", text)
+    if enable_encoded_scanner:
+        out = redact_encoded_secrets(
+            out,
+            replacement="[SECRET_REDACTED]",
+            national_id_validators=national_id_validators,
+        )
 
     # Step 1: Redact auth URLs and stash clean URLs past numeric steps so URL IDs do not false-positive.
     nonce = secrets.token_hex(6)
@@ -709,7 +716,11 @@ def assert_no_leaks(
 
 # Imported after redactor symbols are defined so eager `gateway.core.__init__` loading
 # never hits a partially-initialized `gateway.redactor` module while preserving a single
-# canonical implementation of provider secret & sk- key detection in `gateway.core.router`.
+# canonical implementation of provider secret & sk- key detection in `gateway.core.router`
+# and encoded-secret scanning in `gateway.core.encoded_scanner`.
+from gateway.core.encoded_scanner import (  # noqa: E402
+    redact_encoded_secrets,
+)
 from gateway.core.router import (  # noqa: E402
     PROVIDER_SECRET_RE as _PROVIDER_SECRET_RE,
     is_probable_unprefixed_sk_key,

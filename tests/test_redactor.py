@@ -147,6 +147,39 @@ class RedactorTests(unittest.TestCase):
         self.assertEqual(red["workspace"], "[EMAIL_REDACTED]")
         self.assertEqual(red["summary"], "Pay [IBAN_REDACTED] and call [PHONE_REDACTED].")
 
+    def test_encoded_secrets_redacted_and_benign_digests_preserved(self) -> None:
+        import base64
+
+        fake_sk = "sk" + "-proj-" + "RedactorEncodedSecret1234567890"
+        b64_sk = base64.b64encode(fake_sk.encode("utf-8")).decode("ascii")
+        double_b64 = base64.b64encode(b64_sk.encode("ascii")).decode("ascii")
+        hex_sk = fake_sk.encode("utf-8").hex()
+        hex_of_b64 = b64_sk.encode("ascii").hex()
+        dec_bytes = ", ".join(str(b) for b in fake_sk.encode("utf-8"))
+        space_hex = " ".join(f"{b:02x}" for b in fake_sk.encode("utf-8"))
+        git_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        sample_uuid = "550e8400-e29b-41d4-a716-446655440000"
+        benign_b64 = base64.b64encode(b"hello world").decode("ascii")
+
+        text = (
+            f"b64={b64_sk} "
+            f"b64x2={double_b64} "
+            f"hex={hex_sk} "
+            f"hexb64={hex_of_b64} "
+            f"dec=[{dec_bytes}] "
+            f"sphex={space_hex} "
+            f"sha={git_sha256} uuid={sample_uuid} ok={benign_b64}"
+        )
+        once = redact_pii_and_secrets(text)
+        twice = redact_pii_and_secrets(once)
+        self.assertEqual(once, twice)
+        for secret_blob in (b64_sk, double_b64, hex_sk, hex_of_b64, dec_bytes, space_hex, fake_sk):
+            self.assertNotIn(secret_blob, once)
+        self.assertIn("[SECRET_REDACTED]", once)
+        self.assertIn(git_sha256, once)
+        self.assertIn(sample_uuid, once)
+        self.assertIn(benign_b64, once)
+
     def test_fail_closed_leak_guard(self) -> None:
         assert_no_leaks('{"ok": true}', "Clean work digest", ["wa:priv-family-01"], ["Aunt Clara"])
         with self.assertRaises(PrivacyLeakError) as ctx:

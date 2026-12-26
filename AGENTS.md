@@ -2,13 +2,13 @@
 
 ## Scope & Single Source of Truth
 
-- `ai-privacy-kit` (`gateway/core/`) is the **single upstream source of truth** for the portable privacy engine (`contracts`, `egress`, `router`, `airlock`, `proxy`, `telemetry`, `schema_exec`, `vault_index`, `vault_gate`, `control_center`, `dashboard`, `masked_mirror`, `sandbox_agent`, `rules_inheritance`, `vision_reader`, `web_search`, `browser_agent`).
+- `ai-privacy-kit` (`gateway/core/`) is the **single upstream source of truth** for the portable privacy engine (`contracts`, `egress`, `router`, `encoded_scanner`, `airlock`, `proxy`, `telemetry`, `schema_exec`, `vault_index`, `vault_gate`, `control_center`, `dashboard`, `masked_mirror`, `sandbox_agent`, `rules_inheritance`, `vision_reader`, `web_search`, `browser_agent`).
 - Downstream host integrations should import `gateway.core` live via editable install (`pip install --no-build-isolation --no-deps -e .`) or a `.pth` link and a thin package alias shim — **never duplicate `core/*.py` files downstream**.
 - Keep all host-specific adapters, personal paths, credentials, private hostnames/IPs, and local service configs out of this public repository.
 
 ## Non-Negotiable Invariants
 
-- **Stdlib-only runtime:** Zero third-party dependencies (`dependencies = []` in `pyproject.toml`, Python 3.11+). Only `gateway/core/airlock.py` may lazily import optional `cryptography` or `gliner`.
+- **Stdlib-only runtime:** Zero third-party dependencies (`dependencies = []` in `pyproject.toml`, Python 3.11+). Only `gateway/core/airlock.py` may lazily import optional `cryptography`, `gliner`, or `newmean_pii`.
 - **Public purity:** Zero personal or client names, absolute local home paths, private tailnet hostnames/IPs, real email addresses, or secrets anywhere in code, docs, tests, or generated HTML. Always keep `tests/test_public_purity.py` green.
 - **Strict acyclic DAG & Atlas coverage:** Keep `gateway/core/` and `gateway/` strictly acyclic (verified by `tests/test_core.py` and `tests/test_public_purity.py`). Register every new live module in `gateway/atlas/model.py` so `python3 -m gateway.atlas.cli --check` passes.
 - **Filesystem & egress hygiene:** Never call `os.chmod` on pathnames — use `O_NOFOLLOW` + `fchmod` (`0600` files, `0700` dirs). Enforce fail-closed egress, outbound leak guards, and OS sandbox confinement on every outbound path.
