@@ -144,6 +144,7 @@ from .telemetry import (
 )
 from .router import (
     _STRICT_DUTCH_HARD_BODY_RE,
+    _STRICT_FOLDER_TOKENS as _ROUTER_STRICT_FOLDER_TOKENS,
     _WORK_GOVERNANCE_CUE_RE,
     _detect_hard_strict_reason,
     _has_hard_strict_content,
@@ -319,21 +320,7 @@ _GENERIC_ENTITY_STEMS: frozenset[str] = frozenset({
     "tasks",
 })
 
-_STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
-    "health",
-    "medical",
-    "clinical",
-    "therapy",
-    "diary",
-    "journal",
-    "private",
-    "hr",
-    "payroll",
-    "tax",
-    "taxes",
-    "secrets",
-    "secret",
-    "credentials",
+_STRICT_FOLDER_TOKENS: frozenset[str] = _ROUTER_STRICT_FOLDER_TOKENS | frozenset({
     # Dutch + bilingual medical/financial/personal folder terms
     "persoonlijk",
     "bloed",
@@ -342,7 +329,6 @@ _STRICT_FOLDER_TOKENS: frozenset[str] = frozenset({
     "gezondheid",
     "huisarts",
     "ziekenhuis",
-    "belasting",
     "fiscaal",
     "paspoort",
     "bsn",
@@ -358,13 +344,24 @@ _STRICT_FILENAME_HARD_TOKENS: frozenset[str] = frozenset({
     "private",
     "persoonlijk",
     "payroll",
+    "payslip",
+    "paystub",
     "salaris",
     "salarisstrook",
     "loonstrook",
+    "loonheffing",
     "tax",
     "taxes",
     "belasting",
     "belastingaangifte",
+    "belastingdienst",
+    "omzetbelasting",
+    "inkomstenbelasting",
+    "vennootschapsbelasting",
+    "jaarrekening",
+    "boekhouding",
+    "bankafschrift",
+    "declaratieoverzicht",
     "paspoort",
     "bsn",
     "bloed",
@@ -423,13 +420,24 @@ _STRICT_TOKEN_REASON_MAP: Mapping[str, str] = {
     "diagnose": "clinical_terms",
     "recept": "clinical_terms",
     "payroll": "tax_finance",
+    "payslip": "tax_finance",
+    "paystub": "tax_finance",
     "salaris": "tax_finance",
     "salarisstrook": "tax_finance",
     "loonstrook": "tax_finance",
+    "loonheffing": "tax_finance",
     "tax": "tax_finance",
     "taxes": "tax_finance",
     "belasting": "tax_finance",
     "belastingaangifte": "tax_finance",
+    "belastingdienst": "tax_finance",
+    "omzetbelasting": "tax_finance",
+    "inkomstenbelasting": "tax_finance",
+    "vennootschapsbelasting": "tax_finance",
+    "jaarrekening": "tax_finance",
+    "boekhouding": "tax_finance",
+    "bankafschrift": "tax_finance",
+    "declaratieoverzicht": "tax_finance",
     "fiscaal": "tax_finance",
     "diary": "personal_note",
     "dagboek": "personal_note",
@@ -446,7 +454,10 @@ _STRICT_BODY_NATIONAL_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _STRICT_BODY_TAX_FINANCE_RE = re.compile(
-    r"\b(?:tax\s+return|tax\s+filing|belastingaangifte|salarisstrook|fiscaal|fiscale)\b",
+    r"\b(?:tax\s+returns?|tax\s+filings?|vat\s+returns?|bank\s+statements?|pay\s*slips?|pay\s*stubs?|"
+    r"belastingaangifte|belastingdienst|btw[\s-]+aangifte|omzetbelasting|inkomstenbelasting|"
+    r"vennootschapsbelasting|loonheffing|loonstrook|salarisstrook|jaarrekening|bankafschrift|"
+    r"declaratieoverzicht|fiscaal|fiscale)\b",
     re.IGNORECASE,
 )
 _STRICT_BODY_CLINICAL_TERMS_RE = re.compile(
@@ -2063,9 +2074,15 @@ def classify_note_sensitivity_with_reason(rel_path: str, text: str) -> tuple[Sen
     if hard_name_hits:
         return SensitivityLevel.STRICT, _reason_for_strict_tokens(hard_name_hits)
 
+    title_str = str(fm.get("title") or "").strip()
     probe_body = body or text
-    if probe_body:
-        hard_reason = _detect_hard_strict_reason(probe_body, rel_path=rel_path)
+    probe_for_hard = (
+        f"{title_str}\n{probe_body}"
+        if title_str and title_str not in probe_body
+        else (probe_body or title_str)
+    )
+    if probe_for_hard:
+        hard_reason = _detect_hard_strict_reason(probe_for_hard, rel_path=rel_path)
         if hard_reason is not None:
             return (
                 SensitivityLevel.STRICT,
