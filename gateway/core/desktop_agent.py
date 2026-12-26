@@ -501,6 +501,63 @@ def _extract_app_name_candidates(app_name: str) -> tuple[str, tuple[str, ...]]:
     return primary, tuple(candidates)
 
 
+_REVERSE_DNS_GENERIC_HELPER_TAILS: frozenset[str] = frozenset({
+    "helper",
+    "agent",
+    "daemon",
+    "launcher",
+    "renderer",
+    "plugin",
+    "service",
+})
+
+
+def matches_desktop_blocked_apps(app_name: str, blocked_apps: Sequence[str]) -> bool:
+    """Return True if `app_name` matches any user-configured denylist entry in `blocked_apps`.
+
+    Denylist-only matcher (NEVER use for allowlists): inspects canonical identities, all path
+    segments from `_extract_app_name_candidates`, and trailing reverse-DNS bundle-ID segments
+    (e.g. `com.vendor.PrivateVaultApp` matches `PrivateVaultApp`).
+    """
+    if not isinstance(app_name, str) or not app_name.strip() or not blocked_apps:
+        return False
+    target_set: set[str] = set()
+    for ident in extract_desktop_app_target_identity(app_name):
+        if ident:
+            target_set.add(ident)
+    _primary, all_cands = _extract_app_name_candidates(app_name)
+    for cand in all_cands:
+        if not cand:
+            continue
+        target_set.add(cand)
+        if "." in cand and "/" not in cand and "\\" not in cand:
+            stripped = _strip_single_app_suffix(cand)
+            parts = [p.strip() for p in stripped.split(".") if p.strip()]
+            if len(parts) >= 2:
+                for idx in range(1, len(parts)):
+                    tail = ".".join(parts[idx:])
+                    if tail:
+                        target_set.add(tail)
+                if len(parts) >= 3 and parts[-1] in _REVERSE_DNS_GENERIC_HELPER_TAILS:
+                    target_set.add(parts[-2])
+    if not target_set:
+        return False
+    target_compacts = {
+        compact for c in target_set if (compact := re.sub(r"[\s._-]+", "", c))
+    }
+    for blocked_entry in blocked_apps:
+        if not isinstance(blocked_entry, str) or not blocked_entry.strip():
+            continue
+        b_idents = extract_desktop_app_target_identity(blocked_entry)
+        if not b_idents:
+            continue
+        b_cand = b_idents[0]
+        b_compact = re.sub(r"[\s._-]+", "", b_cand)
+        if b_cand in target_set or (b_compact and b_compact in target_compacts):
+            return True
+    return False
+
+
 def _match_sensitive_candidate(raw_candidate: str) -> bool:
     """Return True if a single normalized identifier/segment matches any sensitive system app or bundle ID."""
     norm = " ".join(raw_candidate.strip().rstrip("/\\").strip().lower().split())
@@ -1394,6 +1451,7 @@ class DesktopActArgsValidationResult:
     remediation: str = ""
     execution_lane: str = ""
     handoff_tool: str = ""
+    requires_confirmation: bool = False
 
 
 def parse_and_validate_desktop_act_args(
@@ -1707,48 +1765,63 @@ def parse_and_validate_desktop_act_args(
             remediation="Provide a valid AX+SoM desktop action kind and required parameters.",
         )
 
-    # Execution lane validation (handles Lane 1 mirror block, Lane 2 allowlist, Lane 3 target/mirror rules).
+    # Execution lane validation (handles Lane 1 mirror block, access modes, Lane 2/3 rules).
+    lane_confirm_dec: Any = None
     if lane_validator is not None:
         lane_dec = lane_validator(app_val)
         if not getattr(lane_dec, "allowed", True):
-            handoff_t = str(getattr(lane_dec, "handoff_tool", ""))
-            return DesktopActArgsValidationResult(
-                ok=False,
-                error_code="disabled_by_policy",
-                reason_code=str(getattr(lane_dec, "reason_code", "lane_blocked")),
-                message=str(getattr(lane_dec, "message", "Desktop action blocked by execution lane policy.")),
-                remediation=(
-                    "Use propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session."
-                    if handoff_t
-                    else "Choose an approved non-sensitive app for the active execution lane."
-                ),
-                execution_lane=str(getattr(lane_dec, "lane", "")),
-                handoff_tool=handoff_t,
-            )
-
-    # Enforce user-configured desktop_blocked_apps across canonical app identities.
-    if app_val is not None and desktop_blocked_apps:
-        target_idents = set(extract_desktop_app_target_identity(app_val))
-        target_compacts = {
-            c for ident in target_idents if (c := re.sub(r"[\s._-]+", "", ident))
-        }
-        for blocked_entry in desktop_blocked_apps:
-            b_idents = extract_desktop_app_target_identity(blocked_entry)
-            if not b_idents:
-                continue
-            b_cand = b_idents[0]
-            b_compact = re.sub(r"[\s._-]+", "", b_cand)
-            if b_cand in target_idents or (b_compact and b_compact in target_compacts):
+            if bool(getattr(lane_dec, "requires_confirmation", False)):
+                lane_confirm_dec = lane_dec
+            else:
+                handoff_t = str(getattr(lane_dec, "handoff_tool", ""))
                 return DesktopActArgsValidationResult(
                     ok=False,
                     error_code="disabled_by_policy",
-                    reason_code="desktop_app_blocked",
-                    message=(
-                        f"App {sanitize_audit_text(app_val, max_length=64)!r} is blocked "
-                        "by desktop_blocked_apps."
+                    reason_code=str(getattr(lane_dec, "reason_code", "lane_blocked")),
+                    message=str(getattr(lane_dec, "message", "Desktop action blocked by execution lane policy.")),
+                    remediation=(
+                        "Use propose_action to request a human-approved desktop handoff, or switch to an isolated local_hands or single_target_cloud session."
+                        if handoff_t
+                        else "Choose an approved non-sensitive app for the active execution lane."
                     ),
-                    remediation="Choose an application not listed in desktop_blocked_apps.",
+                    execution_lane=str(getattr(lane_dec, "lane", "")),
+                    handoff_tool=handoff_t,
                 )
+
+    # Enforce user-configured desktop_blocked_apps across canonical & reverse-DNS identities
+    # before returning any ask_first confirmation so blocked apps are always hard-denied.
+    if app_val is not None and desktop_blocked_apps and matches_desktop_blocked_apps(app_val, desktop_blocked_apps):
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="disabled_by_policy",
+            reason_code="desktop_app_blocked",
+            message=(
+                f"App {sanitize_audit_text(app_val, max_length=64)!r} is blocked "
+                "by desktop_blocked_apps."
+            ),
+            remediation="Choose an application not listed in desktop_blocked_apps.",
+        )
+
+    if lane_confirm_dec is not None:
+        return DesktopActArgsValidationResult(
+            ok=False,
+            error_code="requires_confirmation",
+            reason_code=str(getattr(lane_confirm_dec, "reason_code", "ask_first_requires_confirmation")),
+            message=str(
+                getattr(
+                    lane_confirm_dec,
+                    "message",
+                    "Target desktop app requires explicit confirmation before access.",
+                )
+            ),
+            remediation=(
+                "Ask the user to confirm controlling this desktop app, add it to "
+                "desktop_allowed_apps, or change browser_desktop_access_mode in Privacy Control Center."
+            ),
+            execution_lane=str(getattr(lane_confirm_dec, "lane", "")),
+            handoff_tool=str(getattr(lane_confirm_dec, "handoff_tool", "")),
+            requires_confirmation=True,
+        )
 
     # Validate resolved app/bundle against desktop_allowed_apps & validate_desktop_app.
     raw_allow_entries = tuple(
@@ -2333,6 +2406,7 @@ __all__ = [
     "extract_desktop_app_target_identity",
     "is_sensitive_system_app",
     "mask_desktop_snapshot",
+    "matches_desktop_blocked_apps",
     "parse_and_validate_desktop_act_args",
     "sanitize_desktop_snapshot",
     "validate_desktop_app",

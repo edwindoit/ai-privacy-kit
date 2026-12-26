@@ -1563,6 +1563,45 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
             )
             self.assertEqual(empty_url_payload["github_issue_url"], "")
 
+    def test_resolve_bug_report_issues_url_enforces_strict_https_hygiene(self) -> None:
+        from gateway.core.diagnostics import resolve_bug_report_issues_url
+
+        # Valid HTTPS URLs rebuild cleanly and append /new only once
+        self.assertEqual(
+            resolve_bug_report_issues_url("https://github.com/example-org/ai-privacy-kit/issues"),
+            "https://github.com/example-org/ai-privacy-kit/issues/new",
+        )
+        self.assertEqual(
+            resolve_bug_report_issues_url("https://github.com/example-org/ai-privacy-kit/issues/"),
+            "https://github.com/example-org/ai-privacy-kit/issues/new",
+        )
+        self.assertEqual(
+            resolve_bug_report_issues_url("https://github.com/example-org/ai-privacy-kit/issues/new"),
+            "https://github.com/example-org/ai-privacy-kit/issues/new",
+        )
+
+        # Reject non-HTTPS, credentials, query, fragment, whitespace, control chars, or missing host
+        for bad_url in (
+            "http://example.com/example-org/ai-privacy-kit/issues",
+            "javascript:alert(1)",
+            "https://user:pass@example.com/example-org/ai-privacy-kit/issues",
+            "https://user@example.com/example-org/ai-privacy-kit/issues",
+            "https://@example.com/example-org/ai-privacy-kit/issues",
+            "https://github.com/example-org/ai-privacy-kit/issues?x=1",
+            "https://github.com/example-org/ai-privacy-kit/issues?",
+            "https://github.com/example-org/ai-privacy-kit/issues#frag",
+            "https://github.com/example-org/ai-privacy-kit/issues#",
+            "https://github.com/example-org/ai-privacy-kit/issues\n",
+            "https://github.com/example-org/ai-privacy-kit/issues\r\n",
+            "https://github.com/example-org/ai-privacy-kit/issues\x00",
+            "https://github.com/example-org/ai-privacy-kit/issues\x7f",
+            "https://github.com/example-org/ai-privacy-kit/issues bad",
+            " https://github.com/example-org/ai-privacy-kit/issues",
+            "https:///example-org/ai-privacy-kit/issues",
+            "https://github.com:99999/example-org/ai-privacy-kit/issues",
+        ):
+            self.assertEqual(resolve_bug_report_issues_url(bad_url), "", f"Must reject {bad_url!r}")
+
     def test_scrub_host_text_redacts_tailscale_lan_hosts_urls_short_hostname_and_spaced_paths(self) -> None:
         from gateway.core.diagnostics import (
             _scrub_host_text,
@@ -1621,9 +1660,10 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
                 self.assertNotIn(leaked_frag, res)
                 self.assertNotIn("Second brain", res)
 
-            # Custom Mapping reports passed to sanitize_*_for_api are scrubbed and strip `detail`
+            # Custom Mapping reports passed to sanitize_*_for_api scrub id, category, schema_version & summary and strip `detail`
             raw_doc_map = {
                 "ok": True,
+                "schema_version": "doctor:100.64.10.20:node.example-net.ts.net",
                 "passed": 1,
                 "warn": 0,
                 "skipped": 0,
@@ -1632,9 +1672,9 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
                 "duration_ms": 5.0,
                 "checks": [
                     {
-                        "id": "custom-check",
+                        "id": "chk:node.example-net.ts.net:192.168.1.50",
                         "status": "pass",
-                        "category": "host",
+                        "category": f"cat:{spaced_unix_path}",
                         "summary": f"Node my-macbook at 100.64.10.20 read {spaced_unix_path}",
                         "detail": "MUST_NOT_LEAK_DETAIL",
                     }
@@ -1642,21 +1682,30 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
             }
             doc_out = sanitize_doctor_report_for_api(raw_doc_map)
             doc_blob = json.dumps(doc_out)
-            for forbidden in ("my-macbook", "100.64.10.20", "Second brain", "brain/secrets.json", "MUST_NOT_LEAK_DETAIL"):
+            for forbidden in (
+                "my-macbook",
+                "100.64.10.20",
+                "192.168.1.50",
+                "node.example-net.ts.net",
+                "Second brain",
+                "brain/secrets.json",
+                "MUST_NOT_LEAK_DETAIL",
+            ):
                 self.assertNotIn(forbidden, doc_blob)
 
             st_out = sanitize_selftest_report_for_api(
                 {
                     "ok": True,
+                    "schema_version": f"st-{spaced_unix_path}",
                     "passed": 1,
                     "failed": 0,
                     "total_checks": 1,
                     "duration_ms": 3.0,
                     "checks": [
                         {
-                            "id": "canary-check",
+                            "id": "canary-100.64.10.20",
                             "status": "pass",
-                            "category": "selftest",
+                            "category": "node.example-net.ts.net",
                             "summary": "Reached node.example-net.ts.net and 192.168.1.50",
                             "detail": "HIDDEN_DETAIL",
                         }
@@ -1664,7 +1713,14 @@ class TestSafeBugReportAndSanitizedApi(unittest.TestCase):
                 }
             )
             st_blob = json.dumps(st_out)
-            for forbidden in ("node.example-net.ts.net", "192.168.1.50", "HIDDEN_DETAIL"):
+            for forbidden in (
+                "node.example-net.ts.net",
+                "100.64.10.20",
+                "192.168.1.50",
+                "Second brain",
+                "brain/secrets.json",
+                "HIDDEN_DETAIL",
+            ):
                 self.assertNotIn(forbidden, st_blob)
 
     def test_bug_report_strict_enum_validation_rejects_arbitrary_unknown_strings(self) -> None:

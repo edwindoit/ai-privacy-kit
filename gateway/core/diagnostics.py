@@ -3403,13 +3403,14 @@ def resolve_bug_report_issues_url(issues_base_url: str | None = None) -> str:
     """Resolve the GitHub new-issue URL dynamically from package metadata or an explicit override.
 
     Reads `Project-URL` entries from `importlib.metadata.metadata("ai-privacy-kit")` for the
-    `Issues` URL and appends `/new` if needed; returns `""` when not installed or unavailable.
+    `Issues` URL and appends `/new` if needed; returns `""` when not installed, invalid, or
+    non-HTTPS.
     """
     raw_url = ""
     if issues_base_url is not None:
         if not isinstance(issues_base_url, str):
             return ""
-        raw_url = issues_base_url.strip()
+        raw_url = issues_base_url
     else:
         try:
             meta = importlib.metadata.metadata("ai-privacy-kit")
@@ -3421,17 +3422,30 @@ def resolve_bug_report_issues_url(issues_base_url: str | None = None) -> str:
                 continue
             label, candidate = entry.split(",", 1)
             if label.strip().lower() == "issues":
-                raw_url = candidate.strip()
+                raw_url = candidate.strip(" ")
                 break
     if not raw_url:
         return ""
-    parsed = urllib.parse.urlsplit(raw_url)
-    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+    if any(ch.isspace() or ord(ch) <= 31 or ord(ch) == 127 for ch in raw_url):
         return ""
-    cleaned = raw_url.rstrip("/")
-    if not cleaned.endswith("/new"):
-        cleaned = cleaned + "/new"
-    return cleaned
+    if "?" in raw_url or "#" in raw_url:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or not parsed.netloc or not hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    if parsed.query or parsed.fragment:
+        return ""
+    clean_path = parsed.path.rstrip("/")
+    if not clean_path.endswith("/new"):
+        clean_path = clean_path + "/new"
+    return f"https://{parsed.netloc}{clean_path}"
 
 
 BUG_REPORT_GITHUB_NEW_ISSUE_URL: str = resolve_bug_report_issues_url()
@@ -3617,6 +3631,26 @@ def _scrub_host_text(text: str, *, max_length: int = 240) -> str:
     return sanitize_audit_text(cleaned, max_length=max_length)
 
 
+_KNOWN_DIAG_CATEGORIES: frozenset[str] = frozenset({
+    "selftest",
+    "host",
+    "config",
+    "encryption",
+    "capabilities",
+    "sandbox_control",
+    "sandbox_probe",
+})
+
+
+def _sanitize_api_schema_version(raw: Any, default: str) -> str:
+    cleaned = str(raw or default).strip()
+    if not cleaned:
+        return default
+    if cleaned == default:
+        return default
+    return _scrub_host_text(cleaned, max_length=48) or default
+
+
 def _extract_sanitized_api_checks(
     raw_checks: Sequence[Any],
     *,
@@ -3636,11 +3670,16 @@ def _extract_sanitized_api_checks(
             summary = str(chk.get("summary") or "")
         else:
             continue
+        safe_cat = (
+            category
+            if category in _KNOWN_DIAG_CATEGORIES
+            else (_scrub_host_text(category, max_length=32) or default_category)
+        )
         out.append(
             {
-                "id": sanitize_audit_text(cid, max_length=64),
+                "id": _scrub_host_text(cid, max_length=64),
                 "status": status if status in _VALID_DIAG_STATUSES else "info",
-                "category": sanitize_audit_text(category, max_length=32) or default_category,
+                "category": safe_cat,
                 "summary": _scrub_host_text(summary, max_length=200),
             }
         )
@@ -3660,7 +3699,7 @@ def sanitize_selftest_report_for_api(report: SelftestReport | Mapping[str, Any])
         passed = sum(1 for c in report.checks if c.status == "pass")
         return {
             "ok": bool(report.ok),
-            "schema_version": report.schema_version,
+            "schema_version": _sanitize_api_schema_version(report.schema_version, SELFTEST_SCHEMA_VERSION),
             "passed": passed,
             "failed": int(report.failed_count),
             "total_checks": len(checks),
@@ -3686,7 +3725,7 @@ def sanitize_selftest_report_for_api(report: SelftestReport | Mapping[str, Any])
     passed = _coerce_nonneg_int(data.get("passed"), computed_passed)
     failed = _coerce_nonneg_int(data.get("failed", data.get("failed_count")), computed_failed)
     total_checks = _coerce_nonneg_int(data.get("total_checks"), len(checks))
-    schema_ver = sanitize_audit_text(str(data.get("schema_version") or SELFTEST_SCHEMA_VERSION), max_length=48) or SELFTEST_SCHEMA_VERSION
+    schema_ver = _sanitize_api_schema_version(data.get("schema_version"), SELFTEST_SCHEMA_VERSION)
     try:
         dur = round(float(data.get("duration_ms", 0.0)), 2)
         if not math.isfinite(dur) or dur < 0.0:
@@ -3711,7 +3750,7 @@ def sanitize_doctor_report_for_api(report: DoctorReport | Mapping[str, Any]) -> 
         passed = sum(1 for c in report.checks if c.status == "pass")
         return {
             "ok": bool(report.ok),
-            "schema_version": report.schema_version,
+            "schema_version": _sanitize_api_schema_version(report.schema_version, DOCTOR_SCHEMA_VERSION),
             "passed": passed,
             "warn": int(report.warn_count),
             "skipped": int(report.skipped_count),
@@ -3743,7 +3782,7 @@ def sanitize_doctor_report_for_api(report: DoctorReport | Mapping[str, Any]) -> 
     skipped = _coerce_nonneg_int(data.get("skipped", data.get("skipped_count")), computed_skipped)
     failed = _coerce_nonneg_int(data.get("failed", data.get("failed_count")), computed_failed)
     total_checks = _coerce_nonneg_int(data.get("total_checks"), len(checks))
-    schema_ver = sanitize_audit_text(str(data.get("schema_version") or DOCTOR_SCHEMA_VERSION), max_length=48) or DOCTOR_SCHEMA_VERSION
+    schema_ver = _sanitize_api_schema_version(data.get("schema_version"), DOCTOR_SCHEMA_VERSION)
     try:
         dur = round(float(data.get("duration_ms", 0.0)), 2)
         if not math.isfinite(dur) or dur < 0.0:
@@ -3975,6 +4014,7 @@ register_default_diagnostics_runners(
     bug_report_builder=build_safe_bug_report_payload,
     selftest_sanitizer=sanitize_selftest_report_for_api,
     doctor_sanitizer=sanitize_doctor_report_for_api,
+    text_sanitizer=_scrub_host_text,
 )
 
 

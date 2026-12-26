@@ -684,6 +684,72 @@ class DesktopAxMaskingAndPolicyTests(unittest.TestCase):
         with self.assertRaises(DesktopPolicyError):
             validate_desktop_app("/tmp/MyPrivate/Safari.app", cfg_blocked)
 
+    def test_ask_first_lane_confirmation_propagation_and_reverse_dns_blocked_apps(self) -> None:
+        from gateway.core.control_center import ControlCenterSettings, validate_execution_lane
+        from gateway.core.desktop_agent import matches_desktop_blocked_apps
+
+        # 1. Reverse-DNS bundle ID matching for user-configured desktop_blocked_apps (denylist ONLY)
+        self.assertTrue(matches_desktop_blocked_apps("com.vendor.PrivateVaultApp", ("PrivateVaultApp",)))
+        self.assertTrue(matches_desktop_blocked_apps("com.vendor.private-vault-app", ("Private Vault App",)))
+        self.assertTrue(matches_desktop_blocked_apps("com.vendor.PrivateVaultApp.helper", ("PrivateVaultApp",)))
+        self.assertFalse(matches_desktop_blocked_apps("com.vendor.Calculator", ("PrivateVaultApp",)))
+
+        # Allowlist stays strictly canonical (never matches reverse-DNS tail!)
+        cfg_allow_only = DesktopAgentConfig(mode="inspect", allowed_apps=("PrivateVaultApp",))
+        with self.assertRaises(DesktopPolicyError):
+            validate_desktop_app("com.vendor.PrivateVaultApp", cfg_allow_only)
+
+        # 2. parse_and_validate_desktop_act_args propagates requires_confirmation from lane_validator
+        s_ask = ControlCenterSettings(
+            execution_lane="local_hands",
+            desktop_control_mode="inspect",
+            browser_desktop_access_mode="ask_first",
+            desktop_allowed_apps=("Notes",),
+            desktop_blocked_apps=("PrivateVaultApp",),
+        )
+        res_unlisted = parse_and_validate_desktop_act_args(
+            {"action": "inspect", "app_name": "Calculator"},
+            desktop_control_mode="inspect",
+            desktop_blocked_apps=s_ask.desktop_blocked_apps,
+            lane_validator=lambda app: validate_execution_lane(s_ask, tool="desktop_act", target_app=app),
+        )
+        self.assertFalse(res_unlisted.ok)
+        self.assertTrue(res_unlisted.requires_confirmation)
+        self.assertEqual(res_unlisted.error_code, "requires_confirmation")
+        self.assertEqual(res_unlisted.reason_code, "ask_first_requires_confirmation")
+
+        # 3. Reverse-DNS blocked app is hard-denied (disabled_by_policy, NEVER requires_confirmation)
+        res_blocked_rdns = parse_and_validate_desktop_act_args(
+            {"action": "inspect", "app_name": "com.vendor.PrivateVaultApp"},
+            desktop_control_mode="inspect",
+            desktop_blocked_apps=("PrivateVaultApp",),
+            lane_validator=lambda app: validate_execution_lane(s_ask, tool="desktop_act", target_app=app),
+        )
+        self.assertFalse(res_blocked_rdns.ok)
+        self.assertFalse(res_blocked_rdns.requires_confirmation)
+        self.assertEqual(res_blocked_rdns.error_code, "disabled_by_policy")
+        self.assertEqual(res_blocked_rdns.reason_code, "desktop_app_blocked")
+
+        # Even if a custom lane_validator returns requires_confirmation, desktop_blocked_apps hard-denies
+        class _FakeConfirmDec:
+            allowed = False
+            requires_confirmation = True
+            reason_code = "ask_first_requires_confirmation"
+            message = "Confirm app"
+            lane = "local_hands"
+            handoff_tool = ""
+
+        res_blocked_override = parse_and_validate_desktop_act_args(
+            {"action": "inspect", "app_name": "com.vendor.PrivateVaultApp"},
+            desktop_control_mode="inspect",
+            desktop_blocked_apps=("PrivateVaultApp",),
+            lane_validator=lambda _app: _FakeConfirmDec(),
+        )
+        self.assertFalse(res_blocked_override.ok)
+        self.assertFalse(res_blocked_override.requires_confirmation)
+        self.assertEqual(res_blocked_override.error_code, "disabled_by_policy")
+        self.assertEqual(res_blocked_override.reason_code, "desktop_app_blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

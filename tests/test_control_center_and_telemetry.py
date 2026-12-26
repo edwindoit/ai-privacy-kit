@@ -1932,19 +1932,102 @@ class LocalShieldEventLogTests(unittest.TestCase):
                 desktop_allowed_apps=("Calculator", "PrivateVaultApp"),
                 desktop_blocked_apps=("PrivateVaultApp",),
             )
-            # Exact domain & subdomain blocked even if present in browser_allowed_domains
-            for dom in ("bank.example", "https://login.bank.example/auth"):
+            # Exact domain, subdomain, schemeless host:port, and trailing-dot/path variants blocked
+            for dom in (
+                "bank.example",
+                "https://login.bank.example/auth",
+                "bank.example:443",
+                "login.bank.example:8443",
+                "BANK.EXAMPLE.:443/login",
+                "https://bank.example:443/a",
+            ):
                 dec = validate_execution_lane(s, tool="web_browse", target_domain=dom)
                 self.assertFalse(dec.allowed, f"mode={mode} must block {dom}")
+                self.assertFalse(dec.requires_confirmation, f"mode={mode} must hard-block {dom}")
                 self.assertEqual(dec.reason_code, "browser_domain_blocked")
-            # Custom blocked app blocked by canonical identity, and sensitive system apps stay blocked
-            for app in ("PrivateVaultApp", "/Applications/PrivateVaultApp.app"):
+            # Custom blocked app blocked by canonical identity and reverse-DNS bundle ID, plus sensitive system apps
+            for app in (
+                "PrivateVaultApp",
+                "/Applications/PrivateVaultApp.app",
+                "com.vendor.PrivateVaultApp",
+                "com.vendor.private-vault-app",
+                "com.vendor.PrivateVaultApp.helper",
+            ):
                 dec_app = validate_execution_lane(s, tool="desktop_act", target_app=app)
                 self.assertFalse(dec_app.allowed, f"mode={mode} must block {app}")
+                self.assertFalse(dec_app.requires_confirmation, f"mode={mode} must hard-block {app}")
                 self.assertEqual(dec_app.reason_code, "desktop_app_blocked")
             dec_sens = validate_execution_lane(s, tool="desktop_act", target_app="Keychain Access")
             self.assertFalse(dec_sens.allowed)
+            self.assertFalse(dec_sens.requires_confirmation)
             self.assertEqual(dec_sens.reason_code, "sensitive_system_app_blocked")
+
+        # 3b. P1 #2: ask_first requires confirmation for unlisted targets (both empty and non-empty allowlists),
+        # allows allowlisted targets, and preserves Lane 3's stricter hard-deny requirement.
+        for lane in ("masked_mirror", "local_hands"):
+            s_ask_empty = ControlCenterSettings(
+                execution_lane=lane,  # type: ignore[arg-type]
+                browser_desktop_access_mode="ask_first",
+                browser_allowed_domains=(),
+                desktop_allowed_apps=(),
+                browser_blocked_domains=("bank.example",),
+                desktop_blocked_apps=("PrivateVaultApp",),
+            )
+            dec_w_empty = validate_execution_lane(s_ask_empty, tool="web_browse", target_domain="other.example")
+            self.assertFalse(dec_w_empty.allowed)
+            self.assertTrue(dec_w_empty.requires_confirmation)
+            self.assertEqual(dec_w_empty.reason_code, "ask_first_requires_confirmation")
+
+            dec_d_empty = validate_execution_lane(s_ask_empty, tool="desktop_act", target_app="Calculator")
+            self.assertFalse(dec_d_empty.allowed)
+            self.assertTrue(dec_d_empty.requires_confirmation)
+            self.assertEqual(dec_d_empty.reason_code, "ask_first_requires_confirmation")
+
+            s_ask_nonempty = ControlCenterSettings(
+                execution_lane=lane,  # type: ignore[arg-type]
+                browser_desktop_access_mode="ask_first",
+                browser_allowed_domains=("docs.example",),
+                desktop_allowed_apps=("Calculator",),
+                browser_blocked_domains=("bank.example",),
+                desktop_blocked_apps=("PrivateVaultApp",),
+            )
+            self.assertTrue(validate_execution_lane(s_ask_nonempty, tool="web_browse", target_domain="api.docs.example").allowed)
+            self.assertTrue(validate_execution_lane(s_ask_nonempty, tool="desktop_act", target_app="Calculator").allowed)
+
+            dec_w_unlisted = validate_execution_lane(s_ask_nonempty, tool="web_browse", target_domain="other.example")
+            self.assertFalse(dec_w_unlisted.allowed)
+            self.assertTrue(dec_w_unlisted.requires_confirmation)
+            self.assertEqual(dec_w_unlisted.reason_code, "ask_first_requires_confirmation")
+
+            dec_d_unlisted = validate_execution_lane(s_ask_nonempty, tool="desktop_act", target_app="Notes")
+            self.assertFalse(dec_d_unlisted.allowed)
+            self.assertTrue(dec_d_unlisted.requires_confirmation)
+            self.assertEqual(dec_d_unlisted.reason_code, "ask_first_requires_confirmation")
+
+            # Allowlist matching must NEVER be loosened by reverse-DNS bundle-ID tails
+            dec_d_rdns_allow = validate_execution_lane(
+                s_ask_nonempty, tool="desktop_act", target_app="com.vendor.Calculator"
+            )
+            self.assertFalse(dec_d_rdns_allow.allowed)
+            self.assertTrue(dec_d_rdns_allow.requires_confirmation)
+            self.assertEqual(dec_d_rdns_allow.reason_code, "ask_first_requires_confirmation")
+
+        # Lane 3 stays strictly hard-denied (requires_confirmation=False) even under ask_first
+        s_l3_ask = ControlCenterSettings(
+            execution_lane="single_target_cloud",
+            browser_desktop_access_mode="ask_first",
+            browser_allowed_domains=("docs.example",),
+            desktop_allowed_apps=("Calculator",),
+        )
+        dec_l3_w = validate_execution_lane(s_l3_ask, tool="web_browse", target_domain="other.example")
+        self.assertFalse(dec_l3_w.allowed)
+        self.assertFalse(dec_l3_w.requires_confirmation)
+        self.assertEqual(dec_l3_w.reason_code, "lane_3_target_not_allowlisted")
+
+        dec_l3_d = validate_execution_lane(s_l3_ask, tool="desktop_act", target_app="Notes")
+        self.assertFalse(dec_l3_d.allowed)
+        self.assertFalse(dec_l3_d.requires_confirmation)
+        self.assertEqual(dec_l3_d.reason_code, "lane_3_target_not_allowlisted")
 
         # 4. P1 #4: allowlist_only fails closed when allowlists are empty or target is unlisted
         s_empty_allow = ControlCenterSettings(

@@ -273,6 +273,7 @@ def register_default_diagnostics_runners(
     bug_report_builder: Callable[..., Mapping[str, Any]] | None = None,
     selftest_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
     doctor_sanitizer: Callable[[Any], dict[str, Any]] | None = None,
+    text_sanitizer: Callable[[str], str] | None = None,
 ) -> None:
     """Register default diagnostics callables without introducing a proxy -> diagnostics import cycle."""
     with _DEFAULT_DIAGNOSTICS_LOCK:
@@ -286,6 +287,8 @@ def register_default_diagnostics_runners(
             _DEFAULT_DIAGNOSTICS_RUNNERS["selftest_sanitizer"] = selftest_sanitizer
         if doctor_sanitizer is not None:
             _DEFAULT_DIAGNOSTICS_RUNNERS["doctor_sanitizer"] = doctor_sanitizer
+        if text_sanitizer is not None:
+            _DEFAULT_DIAGNOSTICS_RUNNERS["text_sanitizer"] = text_sanitizer
 _DEFAULT_BROWSER_INSTALL_COMMAND = "npm install -g playwright && playwright install chromium"
 _DEFAULT_DESKTOP_DRIVER_NAME = "macOS Accessibility + Local Vision"
 _DEFAULT_DESKTOP_PERMISSIONS_HINT = (
@@ -8606,12 +8609,20 @@ class _PrivacyProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         except _HttpRequestError:
             raise
         except Exception as exc:
+            text_sanitizer = self._resolve_diagnostics_runner("text_sanitizer")
+            if text_sanitizer is not None:
+                try:
+                    scrubbed_msg = self._scrub_warning(str(text_sanitizer(str(exc))))
+                except Exception:
+                    scrubbed_msg = f"Diagnostics error ({type(exc).__name__})."
+            else:
+                scrubbed_msg = f"Diagnostics error ({type(exc).__name__})."
             self._send_json(
                 500,
                 {
                     "ok": False,
                     "error": error_code,
-                    "message": self._scrub_warning(exc),
+                    "message": scrubbed_msg,
                 },
             )
         finally:

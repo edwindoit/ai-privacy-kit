@@ -4592,32 +4592,6 @@ class PrivacyMcpHandlers:
                 extra={"reason_code": "browser_domain_blocked"},
             )
 
-        if settings.browser_desktop_access_mode == "allowlist_only":
-            if not settings.browser_allowed_domains:
-                return self._safe_policy_error(
-                    "web_browse", "connector", "disabled_by_policy",
-                    "browser_desktop_access_mode='allowlist_only' requires a non-empty browser_allowed_domains list (0 bytes sent).",
-                    "Add allowed domains to browser_allowed_domains or change browser_desktop_access_mode in Privacy Control Center.",
-                    settings=settings, collector=collector,
-                    extra={"reason_code": "allowlist_only_requires_browser_domains"},
-                )
-            if not any(host == dom or host.endswith(f".{dom}") for dom in settings.browser_allowed_domains):
-                return self._safe_policy_error(
-                    "web_browse", "connector", "disabled_by_policy",
-                    "Target domain is not in browser_allowed_domains (allowlist_only mode; 0 bytes sent).",
-                    "Add the domain to browser_allowed_domains in Privacy Control Center.",
-                    settings=settings, collector=collector,
-                    extra={"reason_code": "allowlist_only_domain_not_allowed"},
-                )
-        elif settings.browser_desktop_access_mode != "blocklist" and settings.browser_allowed_domains:
-            if not any(host == dom or host.endswith(f".{dom}") for dom in settings.browser_allowed_domains):
-                return self._safe_policy_error(
-                    "web_browse", "connector", "disabled_by_policy",
-                    "Target domain is not in browser_allowed_domains (0 bytes sent).",
-                    "Add the domain to browser_allowed_domains in Privacy Control Center.",
-                    settings=settings, collector=collector,
-                )
-
         lane_dom = validate_execution_lane(
             settings,
             tool="web_browse",
@@ -4625,6 +4599,18 @@ class PrivacyMcpHandlers:
             target_domain=clean_url,
         )
         if not lane_dom.allowed:
+            if lane_dom.requires_confirmation:
+                return self._safe_policy_error(
+                    "web_browse", "connector", "requires_confirmation",
+                    lane_dom.message,
+                    "Ask the user to confirm browsing this domain, add it to browser_allowed_domains, or change browser_desktop_access_mode in Privacy Control Center.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                    extra={
+                        "requires_confirmation": True,
+                        "reason_code": lane_dom.reason_code,
+                        "execution_lane": lane_dom.lane,
+                    },
+                )
             return self._safe_policy_error(
                 "web_browse", "connector", "disabled_by_policy",
                 lane_dom.message,
@@ -4819,13 +4805,15 @@ class PrivacyMcpHandlers:
                 extra=extra_dl,
             )
 
+        # Hard allowlist enforcement in DesktopAgentConfig applies only to Lane 3 or allowlist_only;
+        # ask_first and blocklist delegate unlisted-target handling to validate_execution_lane.
         effective_desktop_allowed_apps = (
-            ()
+            settings.desktop_allowed_apps
             if (
-                settings.browser_desktop_access_mode == "blocklist"
-                and settings.execution_lane != "single_target_cloud"
+                settings.execution_lane == "single_target_cloud"
+                or settings.browser_desktop_access_mode == "allowlist_only"
             )
-            else settings.desktop_allowed_apps
+            else ()
         )
 
         parsed_da = parse_and_validate_desktop_act_args(
@@ -4843,9 +4831,17 @@ class PrivacyMcpHandlers:
         )
         if not parsed_da.ok or parsed_da.action is None or parsed_da.canonical_args is None:
             err_code_da: PolicyErrorCode = (
-                "invalid_params" if parsed_da.error_code == "invalid_params" else "disabled_by_policy"
+                "invalid_params"
+                if parsed_da.error_code == "invalid_params"
+                else (
+                    "requires_confirmation"
+                    if parsed_da.error_code == "requires_confirmation" or parsed_da.requires_confirmation
+                    else "disabled_by_policy"
+                )
             )
             extra_da: dict[str, Any] = {}
+            if err_code_da == "requires_confirmation":
+                extra_da["requires_confirmation"] = True
             if parsed_da.reason_code:
                 extra_da["reason_code"] = parsed_da.reason_code
             if parsed_da.execution_lane:
@@ -4904,6 +4900,18 @@ class PrivacyMcpHandlers:
                         target_app=pre_snap.app_name,
                     )
                     if not lane_snap.allowed:
+                        if lane_snap.requires_confirmation:
+                            return self._safe_policy_error(
+                                "desktop_act", "connector", "requires_confirmation",
+                                lane_snap.message,
+                                "Ask the user to confirm controlling this desktop app, add it to desktop_allowed_apps, or change browser_desktop_access_mode in Privacy Control Center.",
+                                settings=settings, collector=collector, strip_signatures=True,
+                                extra={
+                                    "requires_confirmation": True,
+                                    "reason_code": lane_snap.reason_code,
+                                    "execution_lane": lane_snap.lane,
+                                },
+                            )
                         return self._safe_policy_error(
                             "desktop_act", "connector", "disabled_by_policy",
                             lane_snap.message,
@@ -4978,6 +4986,7 @@ class PrivacyMcpHandlers:
                 else None,
             )
 
+        returned_top_app = ""
         try:
             if self._desktop_controller is not None:
                 exec_kwargs: dict[str, Any] = {
@@ -4997,6 +5006,8 @@ class PrivacyMcpHandlers:
                 else:
                     local_call_args["text"] = None
                 raw_d = self._desktop_act_fn(local_call_args)
+                if isinstance(raw_d, Mapping) and isinstance(raw_d.get("app_name"), str):
+                    returned_top_app = raw_d.get("app_name", "").strip()
                 with self._session_lock:
                     d_res = self._normalize_desktop_result(
                         raw_d, app_val, sess, settings, collector, d_cfg=d_cfg
@@ -5023,8 +5034,29 @@ class PrivacyMcpHandlers:
                 settings=settings, collector=collector,
             )
 
-        # Post-call defense-in-depth: validate any returned snapshot app_name against d_cfg
-        # and execution-lane / blocklist / access-mode policy before releasing snapshot text.
+        # Post-call defense-in-depth: validate any returned snapshot app_name (or top-level app_name)
+        # against d_cfg and execution-lane / blocklist / access-mode policy before releasing output.
+        if returned_top_app and (d_res.masked_snapshot is None or not d_res.masked_snapshot.app_name):
+            lane_top = validate_execution_lane(
+                settings,
+                tool="desktop_act",
+                has_mounted_mirror=bool(self._workspaces),
+                target_app=returned_top_app,
+            )
+            if not lane_top.allowed and not lane_top.requires_confirmation:
+                return self._safe_policy_error(
+                    "desktop_act", "connector", "disabled_by_policy",
+                    lane_top.message,
+                    "Blocked or unallowlisted desktop apps are disallowed by policy.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                    extra={"reason_code": lane_top.reason_code, "execution_lane": lane_top.lane},
+                )
+
+        snap_app = (
+            d_res.masked_snapshot.app_name.strip()
+            if d_res.masked_snapshot is not None and isinstance(d_res.masked_snapshot.app_name, str)
+            else ""
+        )
         if d_res.masked_snapshot is not None:
             try:
                 validate_desktop_app(d_res.masked_snapshot.app_name, d_cfg)
@@ -5035,14 +5067,26 @@ class PrivacyMcpHandlers:
                     "Desktop application is blocked by policy.",
                     settings=settings, collector=collector, strip_signatures=True,
                 )
-            if d_res.masked_snapshot.app_name:
+            if snap_app:
                 lane_post = validate_execution_lane(
                     settings,
                     tool="desktop_act",
                     has_mounted_mirror=bool(self._workspaces),
-                    target_app=d_res.masked_snapshot.app_name,
+                    target_app=snap_app,
                 )
                 if not lane_post.allowed:
+                    if lane_post.requires_confirmation:
+                        return self._safe_policy_error(
+                            "desktop_act", "connector", "requires_confirmation",
+                            lane_post.message,
+                            "Ask the user to confirm controlling this desktop app, add it to desktop_allowed_apps, or change browser_desktop_access_mode in Privacy Control Center.",
+                            settings=settings, collector=collector, strip_signatures=True,
+                            extra={
+                                "requires_confirmation": True,
+                                "reason_code": lane_post.reason_code,
+                                "execution_lane": lane_post.lane,
+                            },
+                        )
                     return self._safe_policy_error(
                         "desktop_act", "connector", "disabled_by_policy",
                         lane_post.message,
@@ -5050,6 +5094,42 @@ class PrivacyMcpHandlers:
                         settings=settings, collector=collector, strip_signatures=True,
                         extra={"reason_code": lane_post.reason_code, "execution_lane": lane_post.lane},
                     )
+        if (
+            not snap_app
+            and app_val is None
+            and d_res.status == "ok"
+            and (
+                settings.execution_lane == "single_target_cloud"
+                or settings.browser_desktop_access_mode in ("allowlist_only", "ask_first")
+                or bool(effective_desktop_allowed_apps)
+            )
+        ):
+            if (
+                settings.execution_lane == "single_target_cloud"
+                or settings.browser_desktop_access_mode == "allowlist_only"
+                or bool(effective_desktop_allowed_apps)
+            ):
+                return self._safe_policy_error(
+                    "desktop_act", "connector", "disabled_by_policy",
+                    "Desktop bridge returned no snapshot to verify the target application under allowlist policy.",
+                    "Specify an allowlisted app_name or ensure the desktop bridge returns a snapshot with app_name.",
+                    settings=settings, collector=collector, strip_signatures=True,
+                    extra={
+                        "reason_code": "unverified_target_app",
+                        "execution_lane": settings.execution_lane,
+                    },
+                )
+            return self._safe_policy_error(
+                "desktop_act", "connector", "requires_confirmation",
+                "Desktop bridge returned no snapshot to verify the target application (browser_desktop_access_mode='ask_first' requires confirmation).",
+                "Ask the user to confirm this desktop action, specify an allowlisted app_name, or ensure the desktop bridge returns a snapshot.",
+                settings=settings, collector=collector, strip_signatures=True,
+                extra={
+                    "requires_confirmation": True,
+                    "reason_code": "ask_first_requires_confirmation",
+                    "execution_lane": settings.execution_lane,
+                },
+            )
 
         collector.merge_hidden_items(d_res.hidden_items, d_res.entities_masked_counts)
 

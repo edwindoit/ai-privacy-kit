@@ -72,6 +72,7 @@ from .desktop_agent import (
     _desktop_app_path_syntax_error,
     extract_desktop_app_target_identity,
     is_sensitive_system_app,
+    matches_desktop_blocked_apps,
 )
 from .egress import build_safe_opener, validate_egress_url, validate_local_endpoint_url
 from .keystore import (
@@ -613,9 +614,15 @@ def is_irreversible_write_action(action: str | None, *, detail: str = "") -> boo
 
 
 def _domain_matches_allowlist(domain: str, allowlist: Sequence[str]) -> bool:
-    host = domain.strip().lower().rstrip(".")
-    if "://" in host:
-        host = (urllib.parse.urlsplit(host).hostname or "").lower().rstrip(".")
+    raw = str(domain or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (
+            urllib.parse.urlsplit(raw if "://" in raw else f"https://{raw}").hostname or ""
+        ).lower().rstrip(".")
+    except ValueError:
+        return False
     if not host:
         return False
     for raw_dom in allowlist:
@@ -819,7 +826,7 @@ def validate_execution_lane(
             message="Target website is blocked by browser_blocked_domains.",
         )
 
-    if target_app and eff_blocked_apps and _app_matches_allowlist(target_app, eff_blocked_apps):
+    if target_app and eff_blocked_apps and matches_desktop_blocked_apps(target_app, eff_blocked_apps):
         return ExecutionLaneDecision(
             allowed=False,
             lane=lane,
@@ -830,52 +837,83 @@ def validate_execution_lane(
             ),
         )
 
-    def _check_allowlist_only() -> ExecutionLaneDecision | None:
-        if eff_access_mode != "allowlist_only":
+    def _safe_non_blocked_allowed_apps() -> list[str]:
+        return [
+            a
+            for a in eff_apps
+            if not is_sensitive_system_app(a)
+            and not (eff_blocked_apps and matches_desktop_blocked_apps(a, eff_blocked_apps))
+            and bool(extract_desktop_app_target_identity(a))
+        ]
+
+    def _check_access_mode() -> ExecutionLaneDecision | None:
+        if eff_access_mode == "blocklist":
             return None
-        if norm_tool == "web_browse":
-            if not eff_domains:
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="allowlist_only_requires_browser_domains",
-                    message=(
-                        "browser_desktop_access_mode='allowlist_only' requires a non-empty "
-                        "browser_allowed_domains list."
-                    ),
-                )
-            if target_domain and not _domain_matches_allowlist(target_domain, eff_domains):
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="allowlist_only_domain_not_allowed",
-                    message="Target website is not in browser_allowed_domains (allowlist_only mode).",
-                )
-        if norm_tool == "desktop_act":
-            safe_allow = [
-                a
-                for a in eff_apps
-                if not is_sensitive_system_app(a)
-                and not (eff_blocked_apps and _app_matches_allowlist(a, eff_blocked_apps))
-                and bool(extract_desktop_app_target_identity(a))
-            ]
-            if not safe_allow:
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="allowlist_only_requires_desktop_apps",
-                    message=(
-                        "browser_desktop_access_mode='allowlist_only' requires a non-empty "
-                        "non-blocked desktop_allowed_apps list."
-                    ),
-                )
-            if target_app and not _app_matches_allowlist(target_app, safe_allow):
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="allowlist_only_app_not_allowed",
-                    message="Target app is not in desktop_allowed_apps (allowlist_only mode).",
-                )
+        if eff_access_mode == "allowlist_only":
+            if norm_tool == "web_browse":
+                if not eff_domains:
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="allowlist_only_requires_browser_domains",
+                        message=(
+                            "browser_desktop_access_mode='allowlist_only' requires a non-empty "
+                            "browser_allowed_domains list."
+                        ),
+                    )
+                if target_domain and not _domain_matches_allowlist(target_domain, eff_domains):
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="allowlist_only_domain_not_allowed",
+                        message="Target website is not in browser_allowed_domains (allowlist_only mode).",
+                    )
+            if norm_tool == "desktop_act":
+                safe_allow = _safe_non_blocked_allowed_apps()
+                if not safe_allow:
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="allowlist_only_requires_desktop_apps",
+                        message=(
+                            "browser_desktop_access_mode='allowlist_only' requires a non-empty "
+                            "non-blocked desktop_allowed_apps list."
+                        ),
+                    )
+                if target_app and not _app_matches_allowlist(target_app, safe_allow):
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="allowlist_only_app_not_allowed",
+                        message="Target app is not in desktop_allowed_apps (allowlist_only mode).",
+                    )
+            return None
+        if eff_access_mode == "ask_first":
+            if norm_tool == "web_browse" and target_domain:
+                if not (eff_domains and _domain_matches_allowlist(target_domain, eff_domains)):
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="ask_first_requires_confirmation",
+                        message=(
+                            "Target website is not in browser_allowed_domains "
+                            "(browser_desktop_access_mode='ask_first' requires confirmation)."
+                        ),
+                        requires_confirmation=True,
+                    )
+            if norm_tool == "desktop_act" and target_app:
+                safe_allow = _safe_non_blocked_allowed_apps()
+                if not (safe_allow and _app_matches_allowlist(target_app, safe_allow)):
+                    return ExecutionLaneDecision(
+                        allowed=False,
+                        lane=lane,
+                        reason_code="ask_first_requires_confirmation",
+                        message=(
+                            "Target app is not in desktop_allowed_apps "
+                            "(browser_desktop_access_mode='ask_first' requires confirmation)."
+                        ),
+                        requires_confirmation=True,
+                    )
         return None
 
     # ------------------------------------------------------------------
@@ -894,9 +932,9 @@ def validate_execution_lane(
                 ),
                 handoff_tool="propose_action",
             )
-        allow_only_dec = _check_allowlist_only()
-        if allow_only_dec is not None:
-            return allow_only_dec
+        access_dec = _check_access_mode()
+        if access_dec is not None:
+            return access_dec
         if is_irreversible_write_action(action_kind, detail=action_detail):
             return ExecutionLaneDecision(
                 allowed=False,
@@ -933,26 +971,9 @@ def validate_execution_lane(
                         "SpendGuard per-task cost cap."
                     ),
                 )
-        allow_only_dec = _check_allowlist_only()
-        if allow_only_dec is not None:
-            return allow_only_dec
-        if norm_tool == "web_browse" and target_domain and eff_domains and eff_access_mode != "blocklist":
-            if not _domain_matches_allowlist(target_domain, eff_domains):
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="lane_2_domain_not_allowlisted",
-                    message="Target website is not in browser_allowed_domains.",
-                )
-        if norm_tool == "desktop_act" and target_app and eff_apps and eff_access_mode != "blocklist":
-            safe_apps_l2 = [a for a in eff_apps if not is_sensitive_system_app(a)]
-            if not _app_matches_allowlist(target_app, safe_apps_l2):
-                return ExecutionLaneDecision(
-                    allowed=False,
-                    lane=lane,
-                    reason_code="lane_2_app_not_allowlisted",
-                    message="Target app is not in desktop_allowed_apps.",
-                )
+        access_dec = _check_access_mode()
+        if access_dec is not None:
+            return access_dec
         if is_irreversible_write_action(action_kind, detail=action_detail):
             return ExecutionLaneDecision(
                 allowed=False,
@@ -986,11 +1007,7 @@ def validate_execution_lane(
         )
 
     blocked_configured_apps = [a for a in eff_apps if is_sensitive_system_app(a)]
-    safe_configured_apps = [
-        a
-        for a in eff_apps
-        if not is_sensitive_system_app(a) and bool(extract_desktop_app_target_identity(a))
-    ]
+    safe_configured_apps = _safe_non_blocked_allowed_apps()
 
     if not eff_domains and not safe_configured_apps:
         if blocked_configured_apps:

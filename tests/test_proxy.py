@@ -12217,6 +12217,41 @@ class ToolCallAndMultimodalProxyTests(unittest.TestCase):
                             f"Untrusted {ui_path} ({untrusted_hdrs}) leaked {secret_entry!r}",
                         )
 
+        # 4. HTTP 500 diagnostics exceptions MUST scrub Tailscale/LAN IPs, *.ts.net, hostname, and spaced paths
+        def _exploding_doctor(*, state_dir: Any = None) -> dict[str, Any]:
+            raise RuntimeError(
+                f"Probe failed on my-macbook (100.64.10.20 / 192.168.1.50 / node.example-net.ts.net) reading {spaced_path}"
+            )
+
+        cfg_err = ProxyConfig(
+            host="127.0.0.1",
+            port=0,
+            audit_ledger_path=self.root / "scrub_err_audit.jsonl",
+            control_settings_path=self.root / "scrub_err_ctrl.json",
+        )
+        with (
+            mock.patch("platform.node", return_value="my-macbook.local"),
+            PrivacyProxyServer(cfg_err, doctor_runner=_exploding_doctor) as srv_err,
+        ):
+            st_500, _, raw_500 = _http_raw_request(
+                "127.0.0.1",
+                srv_err.port,
+                "POST",
+                "/v1/diagnostics/doctor",
+                headers={"X-Privacy-Control-Token": srv_err.control_token},
+            )
+            self.assertEqual(st_500, 500)
+            err_text = raw_500.decode("utf-8")
+            for forbidden in (
+                "my-macbook",
+                "100.64.10.20",
+                "192.168.1.50",
+                "node.example-net.ts.net",
+                "Second brain",
+                "brain/secrets.json",
+            ):
+                self.assertNotIn(forbidden, err_text)
+
 
 if __name__ == "__main__":
     unittest.main()

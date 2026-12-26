@@ -492,6 +492,7 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="allowlist_only",
                 browser_allowed_domains=("docs.example.org",),
                 custom_strip_terms=("SecretCodenameX",),
             ),
@@ -608,7 +609,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         # 2. desktop_control_mode="inspect" allows inspect (stripping secure fields & masking PII) but blocks click
         ctrl_insp = DesktopPrivacyController(driver, config=DesktopAgentConfig(mode="inspect"))
         h_insp = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(desktop_control_mode="inspect"),
+            settings=ControlCenterSettings(
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="blocklist",
+            ),
             desktop_controller=ctrl_insp,
         )
         r_insp = h_insp.call_tool("desktop_act", {"action": "inspect"})
@@ -629,7 +633,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
         forged_snap_sig = desktop_action_signature(irrev_action, snapshot=snap)
 
         h_ic = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(desktop_control_mode="interactive_confirm"),
+            settings=ControlCenterSettings(
+                desktop_control_mode="interactive_confirm",
+                browser_desktop_access_mode="blocklist",
+            ),
             desktop_controller=ctrl,
         )
         r_forged = h_ic.call_tool(
@@ -652,7 +659,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
 
         # 4. Trusted host-side approved_desktop_signatures authorizes ONCE, then is consumed!
         h_trusted = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(desktop_control_mode="interactive_confirm"),
+            settings=ControlCenterSettings(
+                desktop_control_mode="interactive_confirm",
+                browser_desktop_access_mode="blocklist",
+            ),
             desktop_controller=ctrl,
             approved_desktop_signatures=(forged_snap_sig,),
         )
@@ -665,7 +675,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
 
         # 5. Raw desktop_act_fn returning unredacted password node dict is also stripped & masked!
         h_fn = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(desktop_control_mode="inspect"),
+            settings=ControlCenterSettings(
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="blocklist",
+            ),
             desktop_act_fn=lambda a: {
                 "ok": True,
                 "app_name": "KeyManager",
@@ -1035,7 +1048,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
                 return {"ok": True, "text": "Snapshot ok"}
 
             handlers = PrivacyMcpHandlers(
-                settings=ControlCenterSettings(desktop_control_mode=mode),
+                settings=ControlCenterSettings(
+                    desktop_control_mode=mode,
+                    browser_desktop_access_mode="blocklist",
+                ),
                 desktop_act_fn=fake_desktop_fn,
             )
 
@@ -1944,7 +1960,10 @@ class PrivacyMcpPolicyGatingAndToolsTests(unittest.TestCase):
             config=DesktopAgentConfig(mode="interactive_confirm"),
         )
         handlers = PrivacyMcpHandlers(
-            settings=ControlCenterSettings(desktop_control_mode="interactive_confirm"),
+            settings=ControlCenterSettings(
+                desktop_control_mode="interactive_confirm",
+                browser_desktop_access_mode="blocklist",
+            ),
             desktop_controller=ctrl,
             approved_desktop_signatures=(snap_sig,),
         )
@@ -2430,6 +2449,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="interactive_confirm",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=fake_fetch,
             web_browse_fn=fake_browse,
@@ -2500,6 +2520,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
                 settings=ControlCenterSettings(
                     web_search_policy_mode="auto_minimize",
                     browser_interaction_mode="read_only",
+                    browser_desktop_access_mode="blocklist",
                 ),
                 web_fetch_fn=lambda url, max_chars=12000, p=payload: p,
                 web_browse_fn=fake_browse,
@@ -2596,6 +2617,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_search_client=client_spa,
             web_browse_fn=lambda u, g, interaction_mode="read_only": browse_calls_spa.append((u, g, interaction_mode)) or {
@@ -2621,6 +2643,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2683,6 +2706,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2714,6 +2738,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2744,6 +2769,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2795,6 +2821,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2834,6 +2861,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2858,6 +2886,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -2938,6 +2967,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": True,
@@ -3117,6 +3147,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_fetch_fn=lambda url, max_chars=12000: {
                 "ok": False,
@@ -3164,6 +3195,7 @@ class PrivacyMcpWebFetchFallbackAndClampTests(unittest.TestCase):
             settings=ControlCenterSettings(
                 web_search_policy_mode="auto_minimize",
                 browser_interaction_mode="read_only",
+                browser_desktop_access_mode="blocklist",
             ),
             web_browse_fn=lambda u, g, interaction_mode="read_only": {
                 "ok": True,
@@ -4667,6 +4699,7 @@ class PrivacyMcpCommsImageAttachmentTests(unittest.TestCase):
                 sandbox_allow_exec=True,
                 sandbox_allow_subagents=True,
                 browser_interaction_mode="read_only",
+                browser_allowed_domains=("docs.example",),
                 desktop_control_mode="inspect",
                 desktop_allowed_apps=("Calculator",),
                 local_vision_model="local-vlm-4b",
@@ -5358,6 +5391,7 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
             handlers = PrivacyMcpHandlers(
                 settings=ControlCenterSettings(
                     execution_lane=lane,  # type: ignore[arg-type]
+                    browser_desktop_access_mode="allowlist_only",
                     desktop_control_mode="interactive_confirm",
                     desktop_allowed_apps=("Notes",),
                 ),
@@ -5606,12 +5640,110 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
                 r_b = h_blk.call_tool("web_browse", {"url": bad_url, "goal": "check status"})
                 self.assertTrue(r_b.is_error, f"mode={mode} must block {bad_url}")
                 self.assertEqual(r_b.error_code, "disabled_by_policy")
-            for bad_app in ("PrivateVaultApp", "/Applications/PrivateVaultApp.app", "Keychain Access"):
+            for bad_app in (
+                "PrivateVaultApp",
+                "/Applications/PrivateVaultApp.app",
+                "com.vendor.PrivateVaultApp",
+                "Keychain Access",
+            ):
                 r_d = h_blk.call_tool("desktop_act", {"action": "inspect", "app_name": bad_app})
                 self.assertTrue(r_d.is_error, f"mode={mode} must block {bad_app}")
                 self.assertEqual(r_d.error_code, "disabled_by_policy")
         self.assertEqual(browse_calls, [])
         self.assertEqual(desktop_calls, [])
+
+        # 1b. P1 #2: ask_first requires_confirmation for unlisted targets (BOTH empty and non-empty allowlists),
+        # allows allowlisted targets, hard-denies blocked targets, and keeps Lane 3 hard-denied.
+        for allow_domains, allow_apps in (
+            ((), ()),
+            (("docs.example",), ("Calculator",)),
+        ):
+            ask_browse_calls: list[str] = []
+            ask_desktop_calls: list[dict[str, Any]] = []
+            h_ask = PrivacyMcpHandlers(
+                settings=ControlCenterSettings(
+                    execution_lane="local_hands",
+                    web_search_policy_mode="auto_minimize",
+                    browser_interaction_mode="read_only",
+                    desktop_control_mode="inspect",
+                    browser_desktop_access_mode="ask_first",
+                    browser_allowed_domains=allow_domains,
+                    browser_blocked_domains=("bank.example",),
+                    desktop_allowed_apps=allow_apps,
+                    desktop_blocked_apps=("PrivateVaultApp",),
+                ),
+                web_browse_fn=lambda u, g, interaction_mode="read_only": ask_browse_calls.append(u) or {
+                    "ok": True,
+                    "status": "ok",
+                    "text": "Clean page content.",
+                    "bytes_outbound": 12,
+                },
+                desktop_act_fn=lambda a: ask_desktop_calls.append(dict(a)) or {
+                    "ok": True,
+                    "status": "ok",
+                    "summary": "Inspected",
+                    "snapshot": {"app_name": str(a.get("app_name") or "Calculator"), "window_title": "Main", "text_outline": "Clean UI"},
+                },
+                resolve_public_dns=False,
+            )
+            # Unlisted non-blocked targets -> requires_confirmation (NOT disabled_by_policy, NOT allowed!)
+            r_unlisted_web = h_ask.call_tool("web_browse", {"url": "https://other.example/page", "goal": "read"})
+            self.assertTrue(r_unlisted_web.is_error)
+            self.assertEqual(r_unlisted_web.error_code, "requires_confirmation")
+            web_payload = json.loads(r_unlisted_web.text)
+            self.assertTrue(web_payload.get("requires_confirmation"))
+            self.assertEqual(web_payload.get("reason_code"), "ask_first_requires_confirmation")
+
+            r_unlisted_desk = h_ask.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes"})
+            self.assertTrue(r_unlisted_desk.is_error)
+            self.assertEqual(r_unlisted_desk.error_code, "requires_confirmation")
+            desk_payload = json.loads(r_unlisted_desk.text)
+            self.assertTrue(desk_payload.get("requires_confirmation"))
+            self.assertEqual(desk_payload.get("reason_code"), "ask_first_requires_confirmation")
+            self.assertEqual(ask_browse_calls, [])
+            self.assertEqual(ask_desktop_calls, [])
+
+            # Blocked targets still hard-denied as disabled_by_policy
+            self.assertEqual(
+                h_ask.call_tool("web_browse", {"url": "https://bank.example/a", "goal": "read"}).error_code,
+                "disabled_by_policy",
+            )
+            self.assertEqual(
+                h_ask.call_tool("desktop_act", {"action": "inspect", "app_name": "com.vendor.PrivateVaultApp"}).error_code,
+                "disabled_by_policy",
+            )
+
+            # Allowlisted targets succeed without extra access-mode confirmation
+            if allow_domains:
+                r_allow_w = h_ask.call_tool("web_browse", {"url": "https://docs.example/a", "goal": "read"})
+                self.assertTrue(r_allow_w.ok, r_allow_w.text)
+            if allow_apps:
+                r_allow_d = h_ask.call_tool("desktop_act", {"action": "inspect", "app_name": "Calculator"})
+                self.assertTrue(r_allow_d.ok, r_allow_d.text)
+
+        # Lane 3 stays strictly hard-denied (disabled_by_policy) even in ask_first mode
+        h_l3_ask = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="single_target_cloud",
+                web_search_policy_mode="auto_minimize",
+                browser_interaction_mode="read_only",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="ask_first",
+                browser_allowed_domains=("docs.example",),
+                desktop_allowed_apps=("Calculator",),
+            ),
+            web_browse_fn=_fake_browse,
+            desktop_act_fn=_fake_desktop,
+            resolve_public_dns=False,
+        )
+        self.assertEqual(
+            h_l3_ask.call_tool("web_browse", {"url": "https://other.example/a", "goal": "read"}).error_code,
+            "disabled_by_policy",
+        )
+        self.assertEqual(
+            h_l3_ask.call_tool("desktop_act", {"action": "inspect", "app_name": "Notes"}).error_code,
+            "disabled_by_policy",
+        )
 
         # 2. allowlist_only fails closed when allowlists are empty or target is unlisted
         h_allow_empty = PrivacyMcpHandlers(
@@ -5676,6 +5808,36 @@ class McpUrlLeakGuardRegressionTests(unittest.TestCase):
         self.assertTrue(r_post.is_error)
         self.assertEqual(r_post.error_code, "disabled_by_policy")
         self.assertNotIn("SecretVaultData", r_post.text)
+
+        # 5. P2 #6: Post-call missing-snapshot fail-closed check when caller omits app_name
+        h_no_snap_allow = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="allowlist_only",
+                desktop_allowed_apps=("Notes",),
+            ),
+            desktop_act_fn=lambda _args: {"ok": True, "text": "UnverifiedScreenContent"},
+        )
+        r_no_snap_allow = h_no_snap_allow.call_tool("desktop_act", {"action": "inspect"})
+        self.assertTrue(r_no_snap_allow.is_error)
+        self.assertEqual(r_no_snap_allow.error_code, "disabled_by_policy")
+        self.assertNotIn("UnverifiedScreenContent", r_no_snap_allow.text)
+
+        h_no_snap_ask = PrivacyMcpHandlers(
+            settings=ControlCenterSettings(
+                execution_lane="local_hands",
+                desktop_control_mode="inspect",
+                browser_desktop_access_mode="ask_first",
+                desktop_allowed_apps=("Notes",),
+            ),
+            desktop_act_fn=lambda _args: {"ok": True, "text": "UnverifiedScreenContent"},
+        )
+        r_no_snap_ask = h_no_snap_ask.call_tool("desktop_act", {"action": "inspect"})
+        self.assertTrue(r_no_snap_ask.is_error)
+        self.assertEqual(r_no_snap_ask.error_code, "requires_confirmation")
+        self.assertEqual(json.loads(r_no_snap_ask.text).get("reason_code"), "ask_first_requires_confirmation")
+        self.assertNotIn("UnverifiedScreenContent", r_no_snap_ask.text)
 
 
 if __name__ == "__main__":
