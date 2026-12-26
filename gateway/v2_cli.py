@@ -101,6 +101,12 @@ from .core.dashboard import (
     export_dashboard_html,
     load_ledger_dashboard_entries,
 )
+from .core.diagnostics import (
+    format_doctor_report,
+    format_selftest_report,
+    run_environment_doctor,
+    run_proxy_selftest,
+)
 from .core.proxy import (
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
@@ -163,6 +169,7 @@ _HARD_REDACTED_MARKER_RE = re.compile(r"^\[[A-Z_]+_REDACTED\]$")
 
 V2_COMMANDS: frozenset[str] = frozenset({
     "config",
+    "doctor",
     "init",
     "mcp",
     "proposals",
@@ -170,6 +177,7 @@ V2_COMMANDS: frozenset[str] = frozenset({
     "airlock",
     "restore",
     "schema-exec",
+    "selftest",
     "serve",
     "audit",
     "dashboard",
@@ -1893,6 +1901,28 @@ def register_v2_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentPars
         help="Required confirmation flag to reset settings to defaults.",
     )
     _add_cfg_common_flags(cfg_reset)
+
+    st_p = sub.add_parser(
+        "selftest",
+        help="Run Wall 2 live canary self-test against an in-process PrivacyProxyServer (0 external calls).",
+    )
+    st_p.add_argument("--json", action="store_true", help="Output strict JSON report.")
+
+    doc_p = sub.add_parser(
+        "doctor",
+        help="Run read-only host readiness checks and live Wall 3 OS sandbox escape probes.",
+    )
+    doc_p.add_argument("--json", action="store_true", help="Output strict JSON report.")
+    doc_p.add_argument(
+        "--skip-sandbox",
+        action="store_true",
+        help="Skip live OS sandbox escape probes (host/config/encryption checks still run).",
+    )
+    doc_p.add_argument(
+        "--state-dir",
+        default=None,
+        help="Optional state directory to inspect read-only (default: ~/.local/state/ai-privacy-kit).",
+    )
 
 
 def _run_route(args: argparse.Namespace) -> int:
@@ -4748,6 +4778,27 @@ def _run_config(args: argparse.Namespace) -> int:
     raise ContractValidationError(f"Unsupported config action: {action!r}.")
 
 
+def _run_selftest(args: argparse.Namespace) -> int:
+    report = run_proxy_selftest()
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(format_selftest_report(report))
+    return 0 if report.ok else 1
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    report = run_environment_doctor(
+        state_dir=getattr(args, "state_dir", None),
+        skip_sandbox=bool(getattr(args, "skip_sandbox", False)),
+    )
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(format_doctor_report(report))
+    return 0 if report.ok else 1
+
+
 def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     """Dispatch a v2 subcommand; returns `None` if `args.command` is a v1 command."""
     cmd = getattr(args, "command", None)
@@ -4756,6 +4807,10 @@ def dispatch_v2_command(args: argparse.Namespace) -> int | None:
     try:
         if cmd == "config":
             return _run_config(args)
+        if cmd == "selftest":
+            return _run_selftest(args)
+        if cmd == "doctor":
+            return _run_doctor(args)
         if cmd == "init":
             return _run_init(args)
         if cmd == "mcp":

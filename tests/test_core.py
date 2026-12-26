@@ -74,6 +74,7 @@ CORE_DIR = Path(core.__file__).resolve().parent
 TRACK_A_MODULES = (
     "__init__",
     "contracts",
+    "diagnostics",
     "diff_risk",
     "egress",
     "encoded_scanner",
@@ -101,6 +102,20 @@ class CoreDagAndPurityTests(unittest.TestCase):
     def test_core_modules_form_strict_acyclic_dag(self) -> None:
         allowed_internal_deps: dict[str, set[str]] = {
             "contracts": set(),
+            "diagnostics": {
+                "airlock",
+                "contracts",
+                "control_center",
+                "egress",
+                "entity_seeder",
+                "keystore",
+                "masked_mirror",
+                "proxy",
+                "router",
+                "telemetry",
+                "tool_restore",
+                "vault_index",
+            },
             "diff_risk": {"router"},
             "egress": {"contracts"},
             "encoded_scanner": {"router"},
@@ -148,6 +163,7 @@ class CoreDagAndPurityTests(unittest.TestCase):
                 "control_center",
                 "dashboard",
                 "desktop_agent",
+                "diagnostics",
                 "diff_risk",
                 "egress",
                 "encoded_scanner",

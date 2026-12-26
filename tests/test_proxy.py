@@ -43,6 +43,7 @@ from gateway.core.contracts import (  # noqa: E402
     SpendBudget,
     Tier,
 )
+from gateway.core.control_center import ControlCenterSettings, ControlCenterStore  # noqa: E402
 from gateway.core.egress import SpendGuard  # noqa: E402
 from gateway.core.proxy import (  # noqa: E402
     HttpUpstreamDispatcher,
@@ -247,7 +248,7 @@ class ProxyAndTelemetryPurityTests(unittest.TestCase):
         allowed_internal: dict[str, set[str]] = {
             "telemetry": {"contracts", "router"},
             "dashboard": {"contracts", "telemetry"},
-            "control_center": {"airlock", "contracts", "desktop_agent", "egress", "router", "telemetry", "vault_gate"},
+            "control_center": {"airlock", "contracts", "desktop_agent", "egress", "keystore", "router", "telemetry", "vault_gate"},
             "proxy": {
                 "airlock",
                 "browser_agent",
@@ -6589,7 +6590,11 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "pq_level": "NIST Level 5 (128-bit quantum symmetric)",
                 },
             )
-            with PrivacyProxyServer(cfg_unavail, mirror_keystore=ks) as srv_u:
+            with PrivacyProxyServer(
+                cfg_unavail,
+                mirror_keystore=ks,
+                control_store=ControlCenterStore(defaults=ControlCenterSettings(encrypt_pseudonym_maps=False)),
+            ) as srv_u:
                 hdrs_u = {
                     "Content-Type": "application/json",
                     "X-Privacy-Control-Token": srv_u.control_token,
@@ -6662,7 +6667,11 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 mirrors_root=mirrors_root,
                 proposals_dir=proposals_dir,
             )
-            with PrivacyProxyServer(cfg_live, mirror_keystore=ks) as srv:
+            with PrivacyProxyServer(
+                cfg_live,
+                mirror_keystore=ks,
+                control_store=ControlCenterStore(defaults=ControlCenterSettings(encrypt_pseudonym_maps=False)),
+            ) as srv:
                 hdrs = {
                     "Content-Type": "application/json",
                     "X-Privacy-Control-Token": srv.control_token,
@@ -6746,7 +6755,10 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                 port=0,
                 mirror_encrypt_fn=_enc_cb,
             )
-            with PrivacyProxyServer(cfg_cb) as srv_cb:
+            with PrivacyProxyServer(
+                cfg_cb,
+                control_store=ControlCenterStore(defaults=ControlCenterSettings(encrypt_pseudonym_maps=False)),
+            ) as srv_cb:
                 hdrs_cb = {
                     "Content-Type": "application/json",
                     "X-Privacy-Control-Token": srv_cb.control_token,
@@ -6870,7 +6882,14 @@ class Phase3LiveMirrorsPreviewAndProposalsTests(unittest.TestCase):
                     "_resolve_aesgcm",
                     side_effect=lambda key, aead_cls=None: (aead_cls or _TestAEAD)(bytes(key)),
                 ),
-                PrivacyProxyServer(cfg, mirror_keystore=ks) as srv,
+                PrivacyProxyServer(
+                    cfg,
+                    mirror_keystore=ks,
+                    control_store=ControlCenterStore(
+                        path=root / "control.json",
+                        defaults=ControlCenterSettings(encrypt_pseudonym_maps=False),
+                    ),
+                ) as srv,
             ):
                 hdrs = {
                     "Content-Type": "application/json",

@@ -776,6 +776,38 @@ COMPONENTS: list[dict[str, Any]] = [
         "caveats": ["Requires pre-synced masked mirror(s) via `mirror onboard` or `mirror sync`"],
     },
     {
+        "id": "core/diagnostics.py",
+        "rel_path": "core/diagnostics.py",
+        "name": "Wall 2 Canary Self-Test & Wall 3 Sandbox Escape Doctor",
+        "layer": "local_engine",
+        "subpackage": "core",
+        "map_primary": True,
+        "privacy_boundary": "never leaves host",
+        "summary": (
+            "Pure-stdlib live verification engine (`run_proxy_selftest` and `run_environment_doctor`). "
+            "Mints fresh random synthetic canaries per run to test real `PrivacyProxyServer` + "
+            "`AirlockSession` + `tool_restore` + `StreamRehydrator` end-to-end across 8 checks "
+            "(raw/encoded leaks, hard-floor non-restoration, reversible restoration, Rehydration Oracle, "
+            "network/shell tool blocks, multi-turn `tool_result` stripping, `local_only` fail-closed, "
+            "and no-honeypot logs), and runs read-only host/encryption checks plus 2 control + 12 live "
+            "Wall 3 Seatbelt sandbox escape probes (including `/usr/bin/pbpaste` and `.git/hooks`)."
+        ),
+        "inputs": [
+            "Optional `state_dir`, `--skip-sandbox`, and injectable test runner/server hooks",
+            "Freshly minted runtime synthetic canaries (zero hardcoded secrets)",
+        ],
+        "outputs": [
+            "`SelftestReport` (`privacy_selftest.v1`) & `DoctorReport` (`privacy_doctor.v1`)",
+            "Human-readable `✓`/`!`/`✗` CLI summaries and strict JSON reports",
+        ],
+        "guarantees": [
+            "Zero external network calls during `selftest`; zero persistent files left behind (all ephemeral servers, sockets, and temp dirs cleaned in `finally:`)",
+            "Strictly read-only on user config and state directories (`os.lstat` only); never calls `os.chmod` on pathnames, Apple Events, `/usr/bin/security`, or `/usr/bin/open`",
+            "Never echoes raw canary secrets or user file contents in report details or CLI output",
+        ],
+        "caveats": ["Live Wall 3 sandbox escape probes require macOS `/usr/bin/sandbox-exec` (or injectable runner for unit tests)"],
+    },
+    {
         "id": "core/diff_risk.py",
         "rel_path": "core/diff_risk.py",
         "name": "Layer 1 Deterministic Diff Risk Scanner ($0)",

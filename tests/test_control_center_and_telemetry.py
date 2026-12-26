@@ -1091,13 +1091,18 @@ class LocalShieldEventLogTests(unittest.TestCase):
         from gateway.core.control_center import (  # noqa: PLC0415
             DEFAULT_ADVISOR_BENCHMARKS,
             DEFAULT_ENGINE_OPTIONS,
+            is_pseudonym_encryption_available,
             run_ab_comparison,
         )
 
+        expected_default = is_pseudonym_encryption_available()
         base = ControlCenterSettings()
-        self.assertFalse(base.encrypt_pseudonym_maps)
+        self.assertIs(base.encrypt_pseudonym_maps, expected_default)
 
-        patched = base.apply_patch({"encrypt_pseudonym_maps": True})
+        base_plain = ControlCenterSettings(encrypt_pseudonym_maps=False)
+        self.assertFalse(base_plain.encrypt_pseudonym_maps)
+
+        patched = base_plain.apply_patch({"encrypt_pseudonym_maps": True})
         self.assertTrue(patched.encrypt_pseudonym_maps)
 
         # Round-trip to_dict / from_dict
@@ -1125,7 +1130,7 @@ class LocalShieldEventLogTests(unittest.TestCase):
 
             schema = build_control_settings_schema(reloaded)
             self.assertEqual(schema["encrypt_pseudonym_maps"]["type"], "boolean")
-            self.assertIs(schema["encrypt_pseudonym_maps"]["default"], False)
+            self.assertIs(schema["encrypt_pseudonym_maps"]["default"], expected_default)
             self.assertIs(schema["encrypt_pseudonym_maps"]["current"], True)
 
             # P1 #1: reset() and rollback() preserve encrypt_pseudonym_maps atomically

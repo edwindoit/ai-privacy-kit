@@ -32,6 +32,7 @@ Security & privacy invariants:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
@@ -71,6 +72,7 @@ from .desktop_agent import (
     is_sensitive_system_app,
 )
 from .egress import build_safe_opener, validate_egress_url
+from .keystore import KeyStoreError, resolve_default_keystore
 from .router import PrivacyRouter, TierAvailability
 from .telemetry import (
     DEFAULT_SHIELD_RING_MAX_EVENTS,
@@ -410,6 +412,36 @@ class ControlCenterValidationError(ContractValidationError):
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_pseudonym_encryption_available(
+    *,
+    key_file_dir: Path | str | None = None,
+    state_dir: Path | str | None = None,
+) -> bool:
+    """Return True when optional `cryptography` AES-256-GCM and a separated keystore are available.
+
+    Strictly read-only: checks module specs via `importlib.util.find_spec` and resolves the
+    separated keystore backend via `keystore.resolve_default_keystore` without invoking
+    `/usr/bin/security` or `secret-tool`.
+    """
+    try:
+        if importlib.util.find_spec("cryptography") is None:
+            return False
+        if importlib.util.find_spec("cryptography.hazmat.primitives.ciphers.aead") is None:
+            return False
+    except (ImportError, ValueError):
+        return False
+
+    try:
+        resolve_default_keystore(key_file_dir=key_file_dir, state_dir=state_dir)
+    except KeyStoreError:
+        return False
+    return True
+
+
+def _default_encrypt_pseudonym_maps() -> bool:
+    return is_pseudonym_encryption_available()
 
 
 # ---------------------------------------------------------------------------
@@ -1036,7 +1068,7 @@ class ControlCenterSettings:
     mirror_auto_onboard_projects: bool = True
     mirror_strict_allowlist: tuple[str, ...] = ()
     mirror_strict_additions: tuple[str, ...] = ()
-    encrypt_pseudonym_maps: bool = False
+    encrypt_pseudonym_maps: bool = field(default_factory=_default_encrypt_pseudonym_maps)
     reconciler_review_mode: str = "auto"
 
     # --- Sandbox Controls (Hardened: no auto_apply / no auto_commit) ---
@@ -2993,6 +3025,7 @@ __all__ = [
     "compute_recommendations",
     "is_irreversible_write_action",
     "is_local_only_lockdown",
+    "is_pseudonym_encryption_available",
     "is_sensitive_system_app",
     "probe_local_endpoints",
     "resolve_effective_strict_file_policy",

@@ -2712,13 +2712,15 @@ class TestConfigCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "state" / "control-center.json"
 
+            from gateway.core.control_center import is_pseudonym_encryption_available  # noqa: PLC0415
+
             rc_sch, out_sch, err_sch = self._run_cli([
                 "config", "schema", "--settings-path", str(settings_path), "--json",
             ])
             self.assertEqual(rc_sch, 0, err_sch)
             fields = json.loads(out_sch)["fields"]
             self.assertEqual(fields["encrypt_pseudonym_maps"]["type"], "boolean")
-            self.assertIs(fields["encrypt_pseudonym_maps"]["default"], False)
+            self.assertIs(fields["encrypt_pseudonym_maps"]["default"], is_pseudonym_encryption_available())
 
             rc_set, _, err_set = self._run_cli([
                 "config", "set", "--settings-path", str(settings_path),
@@ -2985,6 +2987,121 @@ class TestSeedAndMirrorNoSeedCli(unittest.TestCase):
             ])
             self.assertEqual(rc_ok, 0, err_ok)
             self.assertEqual(json.loads(out_ok)["settings"]["desktop_allowed_apps"], ["Calculator", "Notes"])
+
+
+class TestSelftestAndDoctorCli(unittest.TestCase):
+    """Verify `selftest` and `doctor` CLI subcommands, strict JSON schemas, and exit codes (0 vs 1)."""
+
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = v2_cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_selftest_cli_json_human_and_exit_codes(self) -> None:
+        from gateway.core.diagnostics import (  # noqa: PLC0415
+            DiagnosticCheck,
+            SELFTEST_CHECK_IDS,
+            SELFTEST_SCHEMA_VERSION,
+            SelftestReport,
+        )
+
+        # 1. Live offline selftest --json -> exit 0 + strict JSON schema
+        rc_j, out_j, err_j = self._run_cli(["selftest", "--json"])
+        self.assertEqual(rc_j, 0, err_j)
+        data = json.loads(out_j)
+        self.assertEqual(data["schema_version"], SELFTEST_SCHEMA_VERSION)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["failed_count"], 0)
+        self.assertEqual(data["total_checks"], len(SELFTEST_CHECK_IDS))
+        self.assertEqual([c["id"] for c in data["checks"]], list(SELFTEST_CHECK_IDS))
+
+        # 2. Human-readable output via unified gateway.cli too
+        out_h = io.StringIO()
+        with redirect_stdout(out_h):
+            rc_h = cli.main(["selftest"])
+        self.assertEqual(rc_h, 0)
+        self.assertIn("✓", out_h.getvalue())
+        self.assertIn("PASS", out_h.getvalue())
+
+        # 3. Failing selftest report -> exit 1
+        failing_report = SelftestReport(
+            ok=False,
+            checks=(
+                DiagnosticCheck(
+                    id="outbound_raw_and_encoded_leaks",
+                    status="fail",
+                    category="selftest",
+                    summary="Simulated outbound leak detected.",
+                    detail="openai_key(raw)",
+                ),
+            ),
+            failed_count=1,
+            duration_ms=12.5,
+        )
+        with mock.patch.object(v2_cli, "run_proxy_selftest", return_value=failing_report):
+            rc_fail, out_fail, _ = self._run_cli(["selftest", "--json"])
+            self.assertEqual(rc_fail, 1)
+            fail_data = json.loads(out_fail)
+            self.assertFalse(fail_data["ok"])
+            self.assertEqual(fail_data["failed_count"], 1)
+
+            rc_fail_txt, out_fail_txt, _ = self._run_cli(["selftest"])
+            self.assertEqual(rc_fail_txt, 1)
+            self.assertIn("✗", out_fail_txt)
+            self.assertIn("FAIL", out_fail_txt)
+
+    def test_doctor_cli_json_human_skip_sandbox_and_exit_codes(self) -> None:
+        from gateway.core.diagnostics import DOCTOR_SCHEMA_VERSION  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="cli-doctor-") as td:
+            root = Path(td)
+            clean_absent = root / "not-created"
+
+            # 1. --skip-sandbox --state-dir --json -> exit 0 + strict JSON schema
+            rc_j, out_j, err_j = self._run_cli([
+                "doctor",
+                "--skip-sandbox",
+                "--state-dir",
+                str(clean_absent),
+                "--json",
+            ])
+            self.assertEqual(rc_j, 0, err_j)
+            self.assertFalse(clean_absent.exists())
+            data = json.loads(out_j)
+            self.assertEqual(data["schema_version"], DOCTOR_SCHEMA_VERSION)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["failed_count"], 0)
+            self.assertEqual(data["skipped_count"], 14)
+
+            # 2. Human-readable output prints ✓ and ! lines
+            rc_h, out_h, err_h = self._run_cli([
+                "doctor",
+                "--skip-sandbox",
+                "--state-dir",
+                str(clean_absent),
+            ])
+            self.assertEqual(rc_h, 0, err_h)
+            self.assertIn("✓", out_h)
+            self.assertIn("!", out_h)
+            self.assertIn("PASS", out_h)
+
+            # 3. Symlinked state_dir -> exit 1 (fail)
+            real_dir = root / "real"
+            real_dir.mkdir(mode=0o700)
+            sym_state = root / "sym_state"
+            sym_state.symlink_to(real_dir)
+            rc_bad, out_bad, _ = self._run_cli([
+                "doctor",
+                "--skip-sandbox",
+                "--state-dir",
+                str(sym_state),
+            ])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("✗", out_bad)
+            self.assertIn("FAIL", out_bad)
 
 
 if __name__ == "__main__":
